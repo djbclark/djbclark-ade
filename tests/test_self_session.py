@@ -3880,9 +3880,9 @@ def test_quota_guard_fable_sublimit_and_codex_floor(setup, tmp_path, monkeypatch
              {'id': 'fable', 'pool_family': 'fable', 'quota_scope': 'model_sublimit',
               'remaining_percent': 8.0, 'used_percent': 92.0},
          ]},
-        {'provider': 'codex', 'pool_family': 'openai_api', 'age_seconds': 30,
-         'usable_now': True, 'headroom_percent': 18.0, 'binding_window': 'credits',
-         'windows': [{'id': 'credits', 'remaining_percent': 18.0, 'used_percent': 82.0}]},
+        {'provider': 'codex', 'pool_family': 'default', 'age_seconds': 30,
+         'usable_now': True, 'headroom_percent': 18.0, 'binding_window': 'weekly',
+         'windows': [{'id': 'weekly', 'remaining_percent': 18.0, 'used_percent': 82.0}]},
     ])
     monkeypatch.setenv('ROUTE_AGENT_AIUSE_JSON', str(canned))
     service, native, checkpoint = _cross_setup(
