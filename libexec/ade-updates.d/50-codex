@@ -1,38 +1,51 @@
 #!/usr/bin/env python3
-"""50-codex — update standalone native Codex CLI and Codex plugin marketplaces."""
+"""50-codex — update standalone native Codex CLI and Codex plugin marketplaces.
+
+Positive allowlist: only runs the official standalone installer when `codex`
+resolves inside `~/.codex/packages/standalone/`, so self-built forks, npm
+installs, and Homebrew installs are never overwritten.
+"""
 from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
+
+import ade_fork_guard
 
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 CODEX_INSTALL_URL = "https://chatgpt.com/codex/install.sh"
 
 
-def run(argv: list[str], *, input_text: str | None = None, env: dict[str, str] | None = None, timeout: int = 240) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        input=input_text,
-        stdin=None if input_text is not None else subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-    )
+def run(argv: list[str], *, input_text: str | None = None, env: dict[str, str] | None = None, timeout: int = 240):
+    return ade_fork_guard.run_safe(argv, input_text=input_text, env=env, timeout=timeout)
 
 
-def is_native_codex(codex_path: str) -> bool:
-    real = str(Path(codex_path).resolve())
-    if real.startswith(("/opt/homebrew/", "/usr/local/Cellar/", "/usr/local/Caskroom/")):
+def standalone_root() -> Path:
+    override = os.environ.get("CODEX_STANDALONE_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".codex" / "packages" / "standalone").resolve()
+
+
+def is_standalone_codex(codex_path: str) -> bool:
+    """True only when `codex_path` resolves inside the official standalone installer tree."""
+    try:
+        real = Path(codex_path).resolve()
+        root = standalone_root()
+        return real.is_relative_to(root)
+    except OSError:
         return False
-    return True
 
 
 def main() -> int:
+    # Fail closed if forks.toml is missing or malformed, matching every other unit.
+    catalog = ade_fork_guard.load_fork_catalog()
+    is_prot, prot_reason = ade_fork_guard.is_protected_app("codex", catalog)
+    if is_prot:
+        print(f"SKIPPED codex ({prot_reason})")
+        return 0
+
     codex_bin = shutil.which("codex")
     if not codex_bin:
         print("SKIPPED codex (codex not on PATH)")
@@ -40,10 +53,9 @@ def main() -> int:
 
     rc = 0
 
-    # 1. Native standalone Codex CLI update
-    if is_native_codex(codex_bin):
+    if is_standalone_codex(codex_bin):
         if DRY_RUN:
-            print(f"WOULD_UPDATE codex-cli (native installer for {codex_bin})")
+            print(f"WOULD_UPDATE codex-cli (standalone installer for {codex_bin})")
         else:
             curl_bin = shutil.which("curl")
             sh_bin = shutil.which("sh") or "/bin/sh"
@@ -53,31 +65,26 @@ def main() -> int:
             else:
                 dl = run([curl_bin, "-fsSL", CODEX_INSTALL_URL], timeout=60)
                 if dl.returncode != 0 or not dl.stdout.strip():
-                    print(f"FAILED codex-cli download (rc={dl.returncode}): {(dl.stderr or '').strip()[:200]}")
+                    print(f"FAILED codex-cli download (rc={dl.returncode}): {ade_fork_guard.first_detail_line(dl)}")
                     rc = 1
                 else:
                     env = dict(os.environ)
                     env["CODEX_NON_INTERACTIVE"] = "1"
                     inst = run([sh_bin, "-s"], input_text=dl.stdout, env=env, timeout=240)
                     if inst.returncode != 0:
-                        detail = (inst.stderr or inst.stdout).strip().splitlines()
-                        first = detail[0][:240] if detail else f"exit {inst.returncode}"
-                        print(f"FAILED codex-cli native installer: {first}")
+                        print(f"FAILED codex-cli standalone installer: {ade_fork_guard.first_detail_line(inst)}")
                         rc = 1
                     else:
-                        print("UPDATED codex-cli (native installer)")
+                        print("UPDATED codex-cli (standalone installer)")
     else:
-        print(f"SKIPPED codex-cli ({codex_bin} is Homebrew-managed)")
+        print(f"SKIPPED codex-cli ({codex_bin} is not under {standalone_root()})")
 
-    # 2. Codex plugin marketplaces
     if DRY_RUN:
         print("WOULD_UPDATE codex-marketplaces (codex plugin marketplace upgrade)")
     else:
         mp = run([codex_bin, "plugin", "marketplace", "upgrade"], timeout=180)
         if mp.returncode != 0:
-            detail = (mp.stderr or mp.stdout).strip().splitlines()
-            first = detail[0][:240] if detail else f"exit {mp.returncode}"
-            print(f"FAILED codex-marketplaces: {first}")
+            print(f"FAILED codex-marketplaces: {ade_fork_guard.first_detail_line(mp)}")
             rc = 1
         else:
             print("UPDATED codex-marketplaces")

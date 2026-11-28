@@ -3,7 +3,8 @@
 <!-- Template: bin/ade-sched install replaces __ADE__ (checkout), __HOME__, __STATE__ (log dir), __ADMISSION__.
      Daily modular fork-safe updater for ADE AI TUIs, Pi extensions, Paseo plugins, Claude plugins,
      Codex CLI/marketplaces, and other non-brew agent CLIs (libexec/ade-updates.d/).
-     Scheduled at 03:25 local time (after 03:10 host-updates and before 03:50 context-budget).
+     Scheduled at 04:30 local time (well after 03:10 host-updates, 03:30 mac-dns-apply,
+     03:50 context-budget, and 04:20 ade-backup-stores; also skips if the host updater flock is held).
      Never touches Homebrew, Paseo.app, or the Hermes fork.
      Inventoried in config/ade.toml [install.jobs] as `ade-tool-updates`; docs/ade-tool-updates.md. -->
 <plist version="1.0">
@@ -17,8 +18,8 @@
   </array>
   <key>StartCalendarInterval</key>
   <dict>
-    <key>Hour</key><integer>3</integer>
-    <key>Minute</key><integer>25</integer>
+    <key>Hour</key><integer>4</integer>
+    <key>Minute</key><integer>30</integer>
   </dict>
   <key>RunAtLoad</key><false/>
   <key>EnvironmentVariables</key>

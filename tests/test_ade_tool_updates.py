@@ -285,10 +285,10 @@ def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path:
     out = capsys.readouterr().out
     assert "SKIPPED pi-extension git:github.com/djbclark/my-fork" in out
     assert "SKIPPED pi-extension /Users/djbclark/local/pkg" in out
-    assert ["/usr/bin/pi", "update", "--extension", "npm:@netandreus/pi-cursor-provider"] in calls
-    assert ["/usr/bin/pi", "update", "--extension", "npm:pi-antigravity"] in calls
-    assert ["/usr/bin/pi", "update", "--extension", "git:github.com/stnly/pi-grok"] in calls
-    assert ["/usr/bin/pi", "update", "--models"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:@netandreus/pi-cursor-provider"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:pi-antigravity"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "git:github.com/stnly/pi-grok"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--models"] in calls
     assert not any("djbclark/my-fork" in " ".join(c) for c in calls)
 
 
@@ -381,18 +381,131 @@ def test_dropin_40_claude_plugins_never_passes_yes_and_skips_local_marketplaces(
         assert "-y" not in c and "--yes" not in c
 
 
-def test_dropin_50_codex_respects_homebrew_guard_and_updates_marketplaces(monkeypatch, capsys) -> None:
+def test_dropin_50_codex_uses_positive_standalone_allowlist_and_skips_forks_and_npm(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
     monkeypatch.setenv("ADE_DRY_RUN", "0")
-    mod = _load_script_module("dropin_50_codex", DROPIN_DIR / "50-codex")
-    monkeypatch.setattr(mod.shutil, "which", lambda name: "/opt/homebrew/bin/codex" if name == "codex" else None)
-    monkeypatch.setattr(mod, "is_native_codex", lambda p: False)
+    standalone = tmp_path / "standalone"
+    real_standalone = standalone / "current" / "bin" / "codex"
+    real_standalone.parent.mkdir(parents=True)
+    _write_exec(real_standalone, "#!/bin/sh\necho ok\n")
+    fork_bin = tmp_path / "src" / "codex-fork" / "target" / "release" / "codex"
+    fork_bin.parent.mkdir(parents=True)
+    _write_exec(fork_bin, "#!/bin/sh\necho ok\n")
+    npm_bin = tmp_path / "local" / "lib" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    npm_bin.parent.mkdir(parents=True)
+    _write_exec(npm_bin, "#!/bin/sh\necho ok\n")
 
+    monkeypatch.setenv("CODEX_STANDALONE_ROOT", str(standalone))
+    mod = _load_script_module("dropin_50_codex", DROPIN_DIR / "50-codex")
+
+    assert mod.is_standalone_codex(str(real_standalone)) is True
+    assert mod.is_standalone_codex(str(fork_bin)) is False
+    assert mod.is_standalone_codex(str(npm_bin)) is False
+
+    # Fork path must NEVER invoke curl/sh installer; still runs marketplace upgrade.
+    monkeypatch.setattr(mod.shutil, "which", lambda name: str(fork_bin) if name == "codex" else None)
     calls: list[list[str]] = []
     monkeypatch.setattr(mod, "run", lambda argv, **kw: (calls.append(argv), _cp(stdout="ok", rc=0))[1])
     assert mod.main() == 0
     out = capsys.readouterr().out
     assert "SKIPPED codex-cli" in out
-    assert ["/opt/homebrew/bin/codex", "plugin", "marketplace", "upgrade"] in calls
+    assert [str(fork_bin), "plugin", "marketplace", "upgrade"] in calls
+    assert not any("install.sh" in " ".join(c) for c in calls)
+
+
+def test_runner_skips_when_host_updater_lock_is_held(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    _write_exec(primary / "10-ok", "#!/bin/sh\necho 'UPDATED should-not-run'\n")
+
+    host_lock = tmp_path / "brew.lock"
+    with host_lock.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable, str(RUNNER_CLI),
+                    "--dir", str(primary),
+                    "--override-dir", str(override),
+                    "--state-dir", str(state),
+                    "--forks-toml", str(FORKS_TOML),
+                    "--host-lock", str(host_lock),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            assert proc.returncode == 0
+            data = json.loads(proc.stdout)
+            assert data["skipped_host_lock"] is True
+            assert data["units"] == []
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    _write_exec(
+        primary / "10-hang",
+        f"#!/bin/sh\nsleep 45 &\necho $! > '{pid_file}'\nwait\n",
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "unused.lock"),
+            "--timeout", "1",
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["units"][0]["status"] == "timeout"
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    # Grandchild must be dead (os.kill(gpid, 0) raises ProcessLookupError).
+    with pytest.raises(ProcessLookupError):
+        os.kill(gpid, 0)
+
+
+def test_dropin_10_npm_skips_symlink_and_non_registry_packages(tmp_path: Path, monkeypatch, capsys) -> None:
+    prefix = tmp_path / "local"
+    nm = prefix / "lib" / "node_modules"
+    nm.mkdir(parents=True)
+    linked_target = tmp_path / "linked-pkg"
+    linked_target.mkdir()
+    (nm / "linked-tool").symlink_to(linked_target)
+    git_pkg = nm / "git-tool"
+    git_pkg.mkdir()
+    (git_pkg / "package.json").write_text(json.dumps({"name": "git-tool", "_resolved": "git+https://github.com/someone/git-tool.git"}), encoding="utf-8")
+
+    monkeypatch.setenv("ADE_NPM_USER_PREFIX", str(prefix))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    mod = _load_script_module("dropin_10_npm_nr", DROPIN_DIR / "10-npm-agents")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
+
+    outdated = {
+        "linked-tool": {"current": "1.0.0", "latest": "2.0.0"},
+        "git-tool": {"current": "1.0.0", "latest": "2.0.0"},
+    }
+    monkeypatch.setattr(mod, "run", lambda argv, timeout=300: _cp(stdout=json.dumps(outdated), rc=1))
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED npm:linked-tool (symlinked npm install" in out
+    assert "SKIPPED npm:git-tool (non-registry _resolved" in out
 
 
 def test_dropin_60_other_agent_clis_skips_hermes_and_checks_macroscope_state(tmp_path: Path, monkeypatch, capsys) -> None:

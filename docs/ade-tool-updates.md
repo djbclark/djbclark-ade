@@ -13,13 +13,18 @@ and cross-platform on macOS and Linux.
 Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
 
 - **Primary directory:** `<ADE_ROOT>/libexec/ade-updates.d/`
-- **Local override/mask directory:** `~/.config/ade/updates.d/` (a file of the same basename
-  overrides the repo unit; a symlink to `/dev/null` masks/disables it).
+- **Local override/mask directory:** `~/.config/ade/updates.d/` (only an executable regular
+  file/symlink overrides a repo unit, or a symlink to `/dev/null` masks/disables it; non-executable
+  files or dangling symlinks are ignored with a stderr warning).
+- **Host-updater coordination:** skips cleanly (exit `0`) when the host updater (`brew_flock.py`
+  for `host-updates` / `brew-fast-upgrade`) holds its advisory flock.
 - **Naming & ordering:** executable regular files or symlinks matching
   `^[A-Za-z0-9][A-Za-z0-9_-]*$` (two-digit numeric prefix `NN-name`; no extensions,
   dotfiles, or `~` backups), run in strict ASCII lexical order.
-- **Isolation:** each unit runs non-interactively (`stdin` from `/dev/null`) with its own
-  timeout (default 600 s) and log file (`~/.local/state/djbclark-ade/tool-updates/<unit>.log`).
+- **Isolation:** each unit runs non-interactively (`stdin` from `/dev/null`) in its own
+  process group (`start_new_session=True`) with its own timeout (default 600 s; timeouts
+  `SIGTERM` then `SIGKILL` the entire process group so no grandchildren outlive the lock)
+  and log file (`~/.local/state/djbclark-ade/tool-updates/<unit>.log`).
   A failed or timed-out unit does not stop later units; the runner exits `1` if any unit failed.
 - **Structured stdout markers:** `UPDATED <detail>`, `WOULD_UPDATE <detail>`,
   `SKIPPED <detail>`, `WARNING <detail>`, `FAILED <detail>`.
@@ -28,12 +33,12 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
 
 | Unit | What it updates | Fork & safety guards |
 |---|---|---|
-| `10-npm-agents` | Outdated global npm packages in `~/.local` (`pi`, `pi-acp`, ACP servers, `zcode-app-cli`, etc.) | Skips `npm`, `@djbclark/*`, `@frdminc/*`, and `config/forks.toml` entries; never touches `/opt/homebrew`. |
-| `20-pi-extensions` | Every non-fork package in `~/.pi/agent/settings.json` (`pi update --extension <src>`) + `pi update --models` | Skips local `extensions`, local paths, `djbclark/*`, `frdminc/*`, and `config/forks.toml` slugs. |
-| `30-paseo-plugins` | All installed non-fork Paseo plugins (enabled & disabled) via per-plugin `paseo plugin update <id> --yes` | Parses `paseo plugin update --all --check --json` stdout even on rc 1; skips `directory` plugins, `config/forks.toml` (`baton`, `pr-radar`, `session-recovery`, `ade-*`), and `djbclark/*`/`frdminc/*` remotes. Disabled check errors log `WARNING`; never touches `Paseo.app` or restarts the daemon. |
+| `10-npm-agents` | Outdated global npm packages in `~/.local` (`pi`, `pi-acp`, ACP servers, `zcode-app-cli`, etc.) | Skips `npm`, `@djbclark/*`, `@frdminc/*`, `config/forks.toml`, symlinked (`npm link`) installs, and non-registry `_resolved` (git/file) installs; never touches `/opt/homebrew`. |
+| `20-pi-extensions` | Every non-fork package in `~/.pi/agent/settings.json` (`pi update --extension <src> --no-approve`) + `pi update --models --no-approve` | Runs with `cwd=Path.home()` and `--no-approve` so repo-local Pi packages are never picked up; skips local `extensions`, local paths, `djbclark/*`, `frdminc/*`, and `config/forks.toml` slugs. |
+| `30-paseo-plugins` | All installed non-fork Paseo plugins (enabled & disabled) via per-plugin `paseo plugin update <id> --yes` | Parses `paseo plugin update --all --check --json` stdout even on rc 1; skips `directory` plugins, `config/forks.toml` (`baton`, `pr-radar`, `session-recovery`, `ade-*`), and `djbclark/*`/`frdminc/*` remotes. Note: `paseo plugin update` tracks a git plugin's default-branch tip, so mask or list any third-party PR-branch install in `config/forks.toml`. Disabled check errors log `WARNING`; never touches `Paseo.app` or restarts the daemon. |
 | `40-claude-plugins` | Remote non-fork Claude Code marketplaces + installed non-fork plugins | Skips `local`, `djbclark-ade`, `macroscope-local`, `directory` marketplaces, and owned/forked repos. **Never passes `-y`/`--yes`** to `claude plugin update`. |
-| `50-codex` | Standalone native Codex CLI + `codex plugin marketplace upgrade` | Skips CLI self-install if `codex` resolves inside Homebrew (`/opt/homebrew`, `/usr/local/Cellar`). |
-| `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork and any `djbclark/*`/`frdminc/*` remote. |
+| `50-codex` | Standalone native Codex CLI + `codex plugin marketplace upgrade` | Positive allowlist: runs the standalone installer ONLY when `codex` resolves under `~/.codex/packages/standalone/` (skipping self-built forks, npm installs, and Homebrew installs); fails closed if `config/forks.toml` is missing. |
+| `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork, fails closed on unreadable `chrome-use` `origin` remote, and skips any `djbclark/*`/`frdminc/*` remote. |
 
 ## Shared fork guard (`bin/ade_fork_guard.py`)
 
@@ -49,8 +54,9 @@ ade-tool-updates --only 20-pi-extensions --only 30-paseo-plugins --dry-run
 ade-tool-updates --json
 ```
 
-Scheduled via `ade-sched` (`config/launchd/com.djbclark.ade-tool-updates.plist`, daily at `03:25`,
-after `03:10` `host-updates` and before `03:50` `context-budget`):
+Scheduled via `ade-sched` (`config/launchd/com.djbclark.ade-tool-updates.plist`, daily at `04:30`,
+well after `03:10` `host-updates`, `03:30` `mac-dns-apply`, `03:50` `context-budget`, and `04:20`
+`ade-backup-stores`):
 
 ```sh
 bin/ade-sched install config/launchd/com.djbclark.ade-tool-updates.plist \

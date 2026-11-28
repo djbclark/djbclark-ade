@@ -11,7 +11,8 @@ Contract for each drop-in script (regular executable file or symlink, filename
 matching `^[A-Za-z0-9][A-Za-z0-9_-]*$` — no extensions, dotfiles, or `~` backups):
   - Receives `ADE_ROOT`, `ADE_FORKS_TOML`, `ADE_DRY_RUN` (`1` or `0`),
     `ADE_UPDATE_STATE_DIR`, and `PYTHONPATH` containing `<ADE_ROOT>/bin`.
-  - Runs non-interactively (`stdin` from `/dev/null`).
+  - Runs non-interactively (`stdin` from `/dev/null`) in its own process group so
+    timeouts cleanly terminate grandchildren before the runner releases its lock.
   - Prints structured single-line markers to stdout (all output is also logged
     to `<state-dir>/<unit>.log`):
       UPDATED <detail>
@@ -25,10 +26,12 @@ matching `^[A-Za-z0-9][A-Za-z0-9_-]*$` — no extensions, dotfiles, or `~` backu
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -39,6 +42,7 @@ from typing import TextIO
 
 VALID_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_TIMEOUT_SEC = 600
+KILL_GRACE_SEC = 5.0
 DEVNULL_PATH = Path("/dev/null")
 
 MARKER_PREFIXES = (
@@ -98,6 +102,45 @@ def default_state_dir() -> Path:
     return base / "djbclark-ade" / "tool-updates"
 
 
+def default_host_update_lock_path() -> Path:
+    """Match site-public-djbclark `bin/brew_flock.py` default lock path resolution."""
+    for env_key in ("ADE_HOST_UPDATE_LOCK", "SITE_BREW_LOCK"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return Path(val).expanduser()
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        return Path(xdg_runtime) / "site-djbclark" / "brew.lock"
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    if tmpdir.startswith("/var/folders/"):
+        return Path(tmpdir) / "site-djbclark" / "brew.lock"
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    return base / "site-djbclark" / "brew.lock"
+
+
+def host_updater_lock_held(lock_path: Path) -> bool:
+    """Non-blocking probe: True iff `lock_path` exists and another process holds its flock."""
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+            return False
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
 def is_mask_symlink(path: Path) -> bool:
     if not path.is_symlink():
         return False
@@ -134,6 +177,12 @@ def discover_units(primary_dir: Path, override_dir: Path | None = None) -> list[
                 units[entry.name] = UnitSpec(name=entry.name, path=None, source="masked")
             elif is_runnable_unit(entry):
                 units[entry.name] = UnitSpec(name=entry.name, path=entry, source="override")
+            else:
+                print(
+                    f"ade-tool-updates: warning: ignoring non-executable or dangling override {entry} "
+                    "(only executable files or /dev/null symlinks override/mask units)",
+                    file=sys.stderr,
+                )
 
     return [units[k] for k in sorted(units.keys())]
 
@@ -194,6 +243,34 @@ def acquire_lock(lock_path: Path) -> TextIO | None:
     return fh
 
 
+def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Terminate the unit's whole process group (SIGTERM -> grace -> SIGKILL) and reap."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        out, err = proc.communicate(timeout=KILL_GRACE_SEC)
+        return out or "", err or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        out, err = proc.communicate()
+        return out or "", err or ""
+
+
 def run_unit(
     spec: UnitSpec,
     *,
@@ -224,27 +301,29 @@ def run_unit(
     status = "ok"
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [str(spec.path)],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            start_new_session=True,
             env=env,
         )
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
-        rc = proc.returncode
-        if rc != 0:
-            status = "failed"
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        rc = 124
-        status = "timeout"
-        error = f"timed out after {timeout}s"
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            stdout = out or ""
+            stderr = err or ""
+            rc = proc.returncode
+            if rc != 0:
+                status = "failed"
+        except subprocess.TimeoutExpired:
+            stdout, stderr = _terminate_process_group(proc)
+            rc = 124
+            status = "timeout"
+            error = f"timed out after {timeout}s"
     except OSError as exc:
         rc = 127
         status = "failed"
@@ -299,7 +378,7 @@ def maybe_notify(results: list[UnitResult], *, dry_run: bool, notify_updates: bo
             timeout=30,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
@@ -320,6 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--override-dir", type=Path, default=None, help="Local override/mask directory (default ~/.config/ade/updates.d).")
     p.add_argument("--state-dir", type=Path, default=None, help="Per-unit log and lock directory.")
     p.add_argument("--forks-toml", type=Path, default=None, help="Path to config/forks.toml.")
+    p.add_argument("--host-lock", type=Path, default=None, help="Host updater flock path to avoid overlapping with host-updates/brew-fast-upgrade.")
     return p
 
 
@@ -330,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
     override_dir = args.override_dir.expanduser() if args.override_dir else default_override_dir()
     state_dir = args.state_dir.expanduser() if args.state_dir else default_state_dir()
     forks_toml = args.forks_toml.expanduser() if args.forks_toml else (ade_root / "config" / "forks.toml")
+    host_lock = args.host_lock.expanduser() if args.host_lock else default_host_update_lock_path()
 
     if not primary_dir.is_dir():
         print(f"ade-tool-updates: primary drop-in dir not found: {primary_dir}", file=sys.stderr)
@@ -358,6 +439,24 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             print(f"ade-tool-updates: unknown --only unit(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
+
+    if host_updater_lock_held(host_lock):
+        msg = f"host updater holds lock ({host_lock}); skipping to avoid concurrent writes"
+        if args.json:
+            print(json.dumps({
+                "ok": True,
+                "dry_run": args.dry_run,
+                "skipped_host_lock": True,
+                "host_lock": str(host_lock),
+                "message": msg,
+                "failed_count": 0,
+                "updated_count": 0,
+                "would_update_count": 0,
+                "units": [],
+            }, indent=2))
+        else:
+            print(f"SKIPPED ade-tool-updates: {msg}")
+        return 0
 
     lock_fh = acquire_lock(state_dir / "ade-tool-updates.lock")
     if lock_fh is None:

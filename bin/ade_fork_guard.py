@@ -9,11 +9,56 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+
+def run_safe(
+    argv: list[str],
+    *,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
+    timeout: int = 240,
+) -> subprocess.CompletedProcess[str]:
+    """Run an argv list with timeout/OSError isolation so one hung tool never aborts a drop-in."""
+    try:
+        return subprocess.run(
+            argv,
+            input=input_text,
+            stdin=None if input_text is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=124,
+            stdout="",
+            stderr=f"timed out after {timeout}s",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=127,
+            stdout="",
+            stderr=str(exc),
+        )
+
+
+def first_detail_line(proc: subprocess.CompletedProcess[str], limit: int = 240) -> str:
+    text = (proc.stderr or proc.stdout or "").strip()
+    lines = text.splitlines()
+    return lines[0][:limit] if lines else f"exit {proc.returncode}"
 
 OWNED_GITHUB_ORGS = frozenset({"djbclark", "frdminc"})
 PROTECTED_APP_IDS = frozenset({"paseo", "hermes", "hermes-agent"})

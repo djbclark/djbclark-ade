@@ -1655,7 +1655,7 @@ class = "optional"
 chosen = true
 label = "com.djbclark.ade-tool-updates"
 plist = "config/launchd/com.djbclark.ade-tool-updates.plist"
-schedule = "StartCalendarInterval 03:25"
+schedule = "StartCalendarInterval 04:30"
 command = "bin/ade-tool-updates --notify"
 set = ["__STATE__={home}/.local/state/djbclark-ade/tool-updates"]
 platforms = ["mac", "linux"]

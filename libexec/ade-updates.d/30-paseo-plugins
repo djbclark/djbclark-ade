@@ -9,23 +9,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 
 import ade_fork_guard
 
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 
 
-def run(argv: list[str], timeout: int = 240) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+def run(argv: list[str], timeout: int = 240):
+    return ade_fork_guard.run_safe(argv, timeout=timeout)
 
 
 def short_rev(entry: dict) -> tuple[str, str]:
@@ -48,7 +39,6 @@ def main() -> int:
 
     catalog = ade_fork_guard.load_fork_catalog()
 
-    # Load `plugin ls --json` so we know enabled/disabled state and installation metadata.
     enabled_by_id: dict[str, bool] = {}
     ls_by_id: dict[str, dict] = {}
     ls_proc = run([paseo_bin, "plugin", "ls", "--json"], timeout=60)
@@ -64,13 +54,10 @@ def main() -> int:
         except json.JSONDecodeError:
             print("WARNING paseo-plugins: could not parse `paseo plugin ls --json`")
 
-    # Note: `paseo plugin update --all --check --json` exits 1 when any single
-    # plugin reports an error (e.g. disabled `paseo-screen`) while still emitting
-    # full JSON for every plugin to stdout.
     chk = run([paseo_bin, "plugin", "update", "--all", "--check", "--json"], timeout=180)
     raw = (chk.stdout or "").strip()
     if not raw:
-        print(f"FAILED paseo-plugins check (rc={chk.returncode}): {(chk.stderr or '').strip()[:240]}")
+        print(f"FAILED paseo-plugins check (rc={chk.returncode}): {ade_fork_guard.first_detail_line(chk)}")
         return 1
     try:
         items = json.loads(raw)
@@ -119,9 +106,7 @@ def main() -> int:
 
         up = run([paseo_bin, "plugin", "update", pid, "--yes"], timeout=240)
         if up.returncode != 0:
-            detail = (up.stderr or up.stdout).strip().splitlines()
-            first = detail[0][:240] if detail else f"exit {up.returncode}"
-            print(f"FAILED paseo-plugin {pid} ({before} -> {after}): {first}")
+            print(f"FAILED paseo-plugin {pid} ({before} -> {after}): {ade_fork_guard.first_detail_line(up)}")
             rc = 1
         else:
             print(f"UPDATED paseo-plugin {pid} ({before} -> {after}, {state_lbl})")

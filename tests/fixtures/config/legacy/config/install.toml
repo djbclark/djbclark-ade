@@ -954,6 +954,20 @@ platforms = ["mac"]
 notes = "Non-worker pin sweep (2026-11-20, updated 2026-11-23, operator request): first runs bin/ade-archive-retired --apply (safely re-archiving idle/closed RETIRED tabs and completed-handoff predecessors that Paseo un-archived on a late message), then re-applies the `ade.interactive=1` agent label (bin/ade-pin-interactive, skipping archived, RETIRED, and completed-handoff agents) and the native sidebar pin (bin/ade-pin-workspaces pin, the UI's workspace.pin.set.request RPC through the stdlib daemon client, skipping worker boxes and RETIRED windows) so a new lead or operator-started agent is pinned within 15 minutes. Zero-token; all three steps idempotent."
 
 [[install.jobs]]
+name = "ade-tool-updates"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = true
+label = "com.djbclark.ade-tool-updates"
+plist = "config/launchd/com.djbclark.ade-tool-updates.plist"
+schedule = "StartCalendarInterval 04:30"
+command = "bin/ade-tool-updates --notify"
+set = ["__STATE__={home}/.local/state/djbclark-ade/tool-updates"]
+platforms = ["mac", "linux"]
+notes = "Daily modular drop-in updater (libexec/ade-updates.d/) for non-brew AI TUIs, Pi extensions/models, Paseo plugins (enabled & disabled non-fork), Claude remote marketplaces/plugins (without -y), Codex CLI/marketplaces, and other non-brew agent CLIs; enforces config/forks.toml and never touches Homebrew, Paseo.app, or the Hermes fork (docs/ade-tool-updates.md)."
+
+[[install.jobs]]
 name = "ade-helper-prune"
 kind = "ade-sched"
 owner = "djbclark-ade"

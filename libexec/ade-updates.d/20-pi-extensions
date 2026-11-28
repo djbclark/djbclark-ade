@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import ade_fork_guard
@@ -13,16 +12,8 @@ import ade_fork_guard
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 
 
-def run(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+def run(argv: list[str], timeout: int = 240):
+    return ade_fork_guard.run_safe(argv, cwd=Path.home(), timeout=timeout)
 
 
 def extract_package_sources(settings: dict) -> list[str]:
@@ -71,11 +62,9 @@ def main() -> int:
         if DRY_RUN:
             print(f"WOULD_UPDATE pi-extension {src}")
             continue
-        proc = run([pi_bin, "update", "--extension", src], timeout=240)
+        proc = run([pi_bin, "update", "--no-approve", "--extension", src], timeout=240)
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip().splitlines()
-            first = detail[0][:240] if detail else f"exit {proc.returncode}"
-            print(f"FAILED pi-extension {src}: {first}")
+            print(f"FAILED pi-extension {src}: {ade_fork_guard.first_detail_line(proc)}")
             rc = 1
         else:
             summary = " ".join((proc.stdout or "").strip().split())[:160]
@@ -85,13 +74,11 @@ def main() -> int:
                 print(f"UPDATED pi-extension {src}")
 
     if DRY_RUN:
-        print("WOULD_UPDATE pi-models (pi update --models)")
+        print("WOULD_UPDATE pi-models (pi update --models --no-approve)")
     else:
-        proc = run([pi_bin, "update", "--models"], timeout=120)
+        proc = run([pi_bin, "update", "--no-approve", "--models"], timeout=120)
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip().splitlines()
-            first = detail[0][:240] if detail else f"exit {proc.returncode}"
-            print(f"FAILED pi-models: {first}")
+            print(f"FAILED pi-models: {ade_fork_guard.first_detail_line(proc)}")
             rc = 1
         else:
             print("UPDATED pi-models")
