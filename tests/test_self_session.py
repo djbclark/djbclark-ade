@@ -4610,7 +4610,8 @@ def _init_repo_with_remote(path: Path, remote_url: str | None) -> Path:
 
 
 def test_public_github_repo_docs_handoffs_checkpoint_refused_unless_allowed(tmp_path, monkeypatch):
-    repo = _init_repo_with_remote(tmp_path / 'PalmChord', 'https://github.com/djbclark/PalmChord.git')
+    # Worktree directory name differs from GitHub repo name: suggestion must use GitHub repo name (`PalmChord`), not dir name (`PalmChord-fix-wt`).
+    repo = _init_repo_with_remote(tmp_path / 'PalmChord-fix-wt', 'https://github.com/djbclark/PalmChord.git')
     cp = repo / 'docs' / 'handoffs' / 'HANDOFF_test.md'
     cp.parent.mkdir(parents=True)
     cp.write_text('# Handoff\n', encoding='utf-8')
@@ -4627,7 +4628,7 @@ def test_public_github_repo_docs_handoffs_checkpoint_refused_unless_allowed(tmp_
     monkeypatch.setattr(svc, '_github_repo_visibility', fake_vis)
 
     # Full handoff() call refuses before touching Paseo or creating a transaction record
-    with pytest.raises(ss.SessionError, match=r'PUBLIC GitHub repo djbclark/PalmChord.*site-private/memory/handoffs/PalmChord'):
+    with pytest.raises(ss.SessionError, match=r'PUBLIC GitHub repo djbclark/PalmChord.*site-private/memory/handoffs/PalmChord/'):
         svc.handoff(cp, quiesced=True)
     assert seen == ['djbclark/PalmChord']
 
@@ -4637,8 +4638,8 @@ def test_public_github_repo_docs_handoffs_checkpoint_refused_unless_allowed(tmp_
 
 
 def test_private_repo_outside_docs_handoffs_and_non_github_remotes_allowed(tmp_path, monkeypatch):
-    # 1. PRIVATE GitHub repo under docs/handoffs/ -> allowed
-    priv = _init_repo_with_remote(tmp_path / 'peer-link', 'git@github.com:frdminc/peer-link.git')
+    # 1. PRIVATE GitHub repo under docs/handoffs/ -> allowed (including ssh:// URL with port)
+    priv = _init_repo_with_remote(tmp_path / 'peer-link', 'ssh://git@github.com:22/frdminc/peer-link.git')
     cp_priv = priv / 'docs' / 'handoffs' / 'HANDOFF_priv.md'
     cp_priv.parent.mkdir(parents=True)
     cp_priv.write_text('# Handoff\n', encoding='utf-8')
@@ -4648,12 +4649,13 @@ def test_private_repo_outside_docs_handoffs_and_non_github_remotes_allowed(tmp_p
     svc._check_public_checkpoint(cp_priv, allow_public=False)
     assert calls == ['frdminc/peer-link']
 
-    # 2. Checkpoint outside docs/handoffs/ -> never calls gh
+    # 2. Checkpoint outside docs/handoffs/ (including docs/other/) -> never calls gh
     calls.clear()
-    cp_other = priv / 'notes' / 'brief.md'
-    cp_other.parent.mkdir(parents=True)
-    cp_other.write_text('# Brief\n', encoding='utf-8')
-    svc._check_public_checkpoint(cp_other, allow_public=False)
+    for rel in ('notes/brief.md', 'docs/other/brief.md'):
+        cp_other = priv / rel
+        cp_other.parent.mkdir(parents=True, exist_ok=True)
+        cp_other.write_text('# Brief\n', encoding='utf-8')
+        svc._check_public_checkpoint(cp_other, allow_public=False)
     assert calls == []
 
     # 3. Non-github.com remote (e.g. Forgejo) -> never calls gh

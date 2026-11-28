@@ -692,10 +692,20 @@ class Service:
         raw = (url or '').strip()
         if not raw:
             return None
-        m = re.match(r'^(?:https?://|ssh://git@|git@)github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$', raw)
+        m = re.match(
+            r'^(?:https?://(?:[^/@\s]+@)?|ssh://(?:[^/@\s]+@)?|git@)'
+            r'(?:www\.)?github\.com(?::\d+)?[:/]([^/\s]+)/([^/\s]+?)/?$',
+            raw,
+            re.IGNORECASE,
+        )
         if not m:
             return None
-        return f'{m.group(1)}/{m.group(2)}'
+        owner, repo = m.group(1), m.group(2)
+        if repo.lower().endswith('.git'):
+            repo = repo[:-4]
+        if not owner or not repo:
+            return None
+        return f'{owner}/{repo}'
 
     def _github_repo_for_checkpoint(self, path: Path) -> tuple[str, str] | None:
         """If `path` sits under `<repo>/docs/handoffs/` of a git repo with a github.com remote, return (owner/repo, repo_name)."""
@@ -711,7 +721,7 @@ class Service:
             rel = resolved.relative_to(top)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
-        if len(rel.parts) < 2 or rel.parts[0] != 'docs' or rel.parts[1] != 'handoffs':
+        if len(rel.parts) < 2 or rel.parts[0].lower() != 'docs' or rel.parts[1].lower() != 'handoffs':
             return None
         remotes = []
         try:
@@ -728,32 +738,32 @@ class Service:
                     )
                     if rr.returncode == 0 and rr.stdout.strip():
                         remotes.append(rr.stdout.strip())
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         if 'origin' not in remotes:
             remotes.append('origin')
         for rname in remotes:
             try:
                 ur = subprocess.run(
-                    ['git', '-C', str(top), 'config', '--get', f'remote.{rname}.url'],
+                    ['git', '-C', str(top), 'remote', 'get-url', rname],
                     capture_output=True, text=True, timeout=5,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, ValueError, subprocess.TimeoutExpired):
                 continue
             if ur.returncode == 0:
                 owner_repo = self._parse_github_owner_repo(ur.stdout)
                 if owner_repo:
-                    return owner_repo, top.name
+                    return owner_repo, owner_repo.split('/', 1)[1]
         return None
 
     def _github_repo_visibility(self, owner_repo: str) -> str | None:
-        """Query `gh repo view OWNER/REPO --json visibility`; returns uppercase visibility or None."""
+        """Query `gh repo view --json visibility -- OWNER/REPO`; returns uppercase visibility or None."""
         try:
             r = subprocess.run(
-                ['gh', 'repo', 'view', owner_repo, '--json', 'visibility', '--jq', '.visibility'],
+                ['gh', 'repo', 'view', '--json', 'visibility', '--jq', '.visibility', '--', owner_repo],
                 capture_output=True, text=True, timeout=10,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
         if r.returncode != 0:
             return None

@@ -972,8 +972,8 @@ def gh_watch_in(text: str, depth: int = 0) -> str | None:
     return None
 
 
-def _gh_subcmd(args: list[str]) -> tuple[str, str] | None:
-    """First two positional words of `gh ARGS` (skipping `-R`/`--repo` values and flags)."""
+def _gh_poll_subcmd(args: list[str]) -> str | None:
+    """Return polling subcommand label when `gh ARGS` is `run list/view`, `pr checks/view`, or `api`."""
     pos: list[str] = []
     i = 0
     while i < len(args) and len(pos) < 2:
@@ -985,7 +985,11 @@ def _gh_subcmd(args: list[str]) -> tuple[str, str] | None:
         elif not a.startswith("-"):
             pos.append(a)
         i += 1
-    return (pos[0], pos[1]) if len(pos) == 2 else None
+    if pos[:1] == ["api"]:
+        return "api"
+    if len(pos) == 2 and (pos[0], pos[1]) in GH_POLL_SUBCMDS:
+        return f"{pos[0]} {pos[1]}"
+    return None
 
 
 def _short_sleep_arg(stage: str) -> str | None:
@@ -1039,13 +1043,13 @@ def gh_poll_loop_warning(text: str, depth: int = 0) -> str | None:
                         short_sleep = _short_sleep_arg(stage)
                     if poll_subcmd is None:
                         for args in gh_args(stage):
-                            sub = _gh_subcmd(args)
-                            if sub in GH_POLL_SUBCMDS:
+                            sub = _gh_poll_subcmd(args)
+                            if sub is not None:
                                 poll_subcmd = sub
                                 break
             if short_sleep is not None and poll_subcmd is not None:
                 return GH_POLL_LOOP_WARNING.format(
-                    subcmd=f"{poll_subcmd[0]} {poll_subcmd[1]}",
+                    subcmd=poll_subcmd,
                     secs=short_sleep,
                 )
     raw = _drop_heredocs(text)

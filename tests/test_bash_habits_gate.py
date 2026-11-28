@@ -1643,6 +1643,8 @@ def test_without_a_usable_fork_the_check_error_still_passes_the_command_on_and_n
     ("bash -c 'while true; do sleep 20; gh run view 99; done'", "gh run view"),
     ('while true; do sleep "45"; gh run list; done', "gh run list"),
     ("while true; do gsleep 0.5m; gh run list; done", "gh run list"),
+    ("while true; do gh api repos/djbclark/PalmChord/actions/runs; sleep 5; done", "gh api"),
+    ("bash <<'EOF'\nwhile true; do sleep 10; gh run list; done\nEOF", "gh run list"),
 ])
 def test_gh_sub60s_poll_loop_warns(command, needle):
     out = run(command)
