@@ -11,7 +11,7 @@ and a differently named wrapper is treated as a build and refused (2026-10-28). 
 never shadows Homebrew's own `pytest`; call it by path.
 
 USAGE
-  ~/ops/site-private/bin/bgrun bin/pytest [PYTEST ARGS]     # always through bg; no args = tests/ -q
+  ~/ops/site-private/bin/bgrun bin/pytest [PYTEST ARGS]     # always through bg; adds tests/ and -q when omitted
   bin/pytest --print                                         # print the command, run nothing
 
 Runs from the repo root of the checkout this file is in (a worktree runs its own tests).
@@ -26,12 +26,76 @@ from pathlib import Path
 DEPS = ["pytest", "pyyaml"]
 ROOT = Path(os.path.realpath(__file__)).parent.parent
 
+# Pytest options that consume a separate following argument (so their value is not mistaken for a test path).
+_SHORT_VALUE_OPTS = frozenset("ckmnoprW")
+_VALUE_OPTS = frozenset({
+    "-c", "-k", "-m", "-n", "-o", "-p", "-r", "-W",
+    "--assert", "--basetemp", "--capture", "--color", "--confcutdir", "--deselect",
+    "--doctest-glob", "--durations", "--durations-min", "--ignore", "--ignore-glob",
+    "--import-mode", "--junitxml", "--junit-prefix", "--lfnf",
+    "--log-auto-indent", "--log-cli-date-format", "--log-cli-format",
+    "--log-cli-level", "--log-date-format", "--log-file",
+    "--log-file-date-format", "--log-file-format", "--log-file-level",
+    "--log-format", "--log-level", "--maxfail", "--override-ini",
+    "--pastebin", "--rootdir", "--show-capture", "--tb", "--verbosity",
+})
+
+
+def _has_explicit_target(args: list[str]) -> bool:
+    """True when `args` already names at least one positional test path or nodeid."""
+    skip_next = False
+    for idx, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return idx + 1 < len(args)
+        if arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_OPTS:
+                skip_next = True
+            continue
+        return True
+    return False
+
+
+def _has_verbosity_flag(args: list[str]) -> bool:
+    """True when `args` already sets quiet/verbose output (`-q`/`-v`/`--quiet`/`--verbose`, or short cluster like `-xvs`)."""
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            break
+        if arg in ("--quiet", "--verbose") or arg.startswith("--verbosity"):
+            return True
+        if arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_OPTS:
+                skip_next = True
+                continue
+            if not arg.startswith("--") and len(arg) > 1:
+                for ch in arg[1:]:
+                    if ch in ("q", "v"):
+                        return True
+                    if ch in _SHORT_VALUE_OPTS:
+                        break
+    return False
+
 
 def command(args: list[str]) -> list[str]:
     argv = ["uv", "run"]
     for dep in DEPS:
         argv += ["--with", dep]
-    return argv + ["python", "-m", "pytest", *(args or ["tests/", "-q"])]
+    extra = list(args)
+    if not _has_explicit_target(extra):
+        extra = ["tests/", *extra]
+    if not _has_verbosity_flag(extra):
+        if "--" in extra:
+            sep = extra.index("--")
+            extra = [*extra[:sep], "-q", *extra[sep:]]
+        else:
+            extra = [*extra, "-q"]
+    return argv + ["python", "-m", "pytest", *extra]
 
 
 def main(argv: list[str]) -> int:

@@ -260,7 +260,7 @@ Three independent fixes in one repository, one review:
    as an absolute path).
 3. While they run, the lead does its own part (standing order 3), then `paseo wait` on each agent id.
 4. A BLOCKED report: answer with `paseo send --json --no-wait`, or re-brief under a new `--label ade.name=…`.
-5. Each DONE slice: review its diff, push its branch, open the PR; one read-only review per PR through
+5. Each DONE slice: confirm it validated its focused changed-file tests on the working machine before pushing (never open or update a PR with unrun tests or "validation deferred to CI"; if `bgrun` exits 3 on a focused changed-file suite, the build slice records `~/src/djbclark-ade/bin/load-watch ci decide DIR local WHY`, installs deps, and runs the focused suite through `bgrun` — CI-first applies only to inordinate installs or full platform builds, `docs/dispatch-footer.md` rule 16; read-only reviews stay under rule 29). Review its diff, push its branch, open the PR; one read-only review per PR through
    `bin/review-launch` (Claude) or a judgment `paseo run` brief that says change nothing, in the same
    WORKER box, its brief naming the slice's worktree.
 
