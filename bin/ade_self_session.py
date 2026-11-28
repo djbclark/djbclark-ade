@@ -687,6 +687,128 @@ class Service:
         here = Path(os.path.realpath(cwd))
         return any(os.path.lexists(d / '.git') for d in (here, *here.parents))
 
+    @staticmethod
+    def _parse_github_owner_repo(url: str) -> str | None:
+        raw = (url or '').strip()
+        if not raw:
+            return None
+        m = re.match(
+            r'^(?:https?://(?:[^/@\s]+@)?|ssh://(?:[^/@\s]+@)?|git@)'
+            r'(?:www\.)?github\.com(?::\d+)?[:/]([^/\s]+)/([^/\s]+?)/?$',
+            raw,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        owner, repo = m.group(1), m.group(2)
+        if repo.lower().endswith('.git'):
+            repo = repo[:-4]
+        if not owner or not repo:
+            return None
+        return f'{owner}/{repo}'
+
+    def _github_repos_for_checkpoint(self, path: Path) -> list[tuple[str, str]]:
+        """If `path` sits under `<repo>/docs/handoffs/` of a git repo, return unique GitHub (owner/repo, repo_name) push/fetch targets."""
+        try:
+            resolved = Path(os.path.realpath(path))
+            top_r = subprocess.run(
+                ['git', '-C', str(resolved.parent), 'rev-parse', '--show-toplevel'],
+                capture_output=True, text=True, timeout=5,
+            )
+            if top_r.returncode != 0 or not top_r.stdout.strip():
+                return []
+            top = Path(os.path.realpath(top_r.stdout.strip()))
+            rel = resolved.relative_to(top)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return []
+        if len(rel.parts) < 2 or rel.parts[0].lower() != 'docs' or rel.parts[1].lower() != 'handoffs':
+            return []
+        remotes: list[str] = []
+        config_keys: list[str] = []
+        try:
+            br = subprocess.run(
+                ['git', '-C', str(top), 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+                capture_output=True, text=True, timeout=5,
+            )
+            if br.returncode == 0 and br.stdout.strip():
+                bname = br.stdout.strip()
+                config_keys.extend((f'branch.{bname}.pushRemote', 'remote.pushDefault', f'branch.{bname}.remote'))
+            else:
+                config_keys.append('remote.pushDefault')
+            for key in config_keys:
+                rr = subprocess.run(
+                    ['git', '-C', str(top), 'config', '--get', key],
+                    capture_output=True, text=True, timeout=5,
+                )
+                val = rr.stdout.strip()
+                if rr.returncode == 0 and val and val not in remotes:
+                    remotes.append(val)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        if 'origin' not in remotes:
+            remotes.append('origin')
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for rname in remotes:
+            for extra in (('--push', '--all'), ('--all',)):
+                try:
+                    ur = subprocess.run(
+                        ['git', '-C', str(top), 'remote', 'get-url', *extra, '--', rname],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    continue
+                if ur.returncode != 0:
+                    continue
+                for line in ur.stdout.splitlines():
+                    owner_repo = self._parse_github_owner_repo(line)
+                    if owner_repo and owner_repo.lower() not in seen:
+                        seen.add(owner_repo.lower())
+                        found.append((owner_repo, owner_repo.split('/', 1)[1]))
+        return found
+
+    def _github_repo_visibility(self, owner_repo: str) -> str | None:
+        """Query `gh repo view --json visibility -- OWNER/REPO`; returns uppercase visibility or None."""
+        try:
+            r = subprocess.run(
+                ['gh', 'repo', 'view', '--json', 'visibility', '--jq', '.visibility', '--', owner_repo],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        vis = r.stdout.strip().upper()
+        return vis or None
+
+    def _check_public_checkpoint(self, path: Path, *, allow_public: bool = False) -> None:
+        targets = self._github_repos_for_checkpoint(path)
+        if not targets:
+            return
+        unknown: list[str] = []
+        for owner_repo, repo_name in targets:
+            vis = self._github_repo_visibility(owner_repo)
+            if vis == 'PUBLIC':
+                if allow_public:
+                    self.progress(
+                        f'warning: checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo '
+                        f'{owner_repo} (allowed via --allow-public-checkpoint)'
+                    )
+                    return
+                raise SessionError(
+                    f'checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo {owner_repo}; '
+                    f'Tier 2 handoffs carry local paths, agent/session IDs, and operator rulings — '
+                    f'write to ~/ops/site-private/memory/handoffs/{repo_name}/ instead '
+                    f'(or pass --allow-public-checkpoint if explicitly approved)'
+                )
+            if vis is None:
+                unknown.append(owner_repo)
+        if unknown and not allow_public:
+            self.progress(
+                f'warning: could not verify GitHub visibility of {", ".join(unknown)} for checkpoint {path}; '
+                f'confirm the repository is private before pushing docs/handoffs/'
+            )
+
     def checkpoint(self, path, *, token):
         # User/agent-authored nonsecret briefing, not harvested credentials/logs.
         data = read_regular(path, 1024 * 1024)
@@ -931,7 +1053,7 @@ class Service:
 
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
-                allow_scarce_pool=False, predecessor=None):
+                allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1000,6 +1122,7 @@ class Service:
                 return existing  # duplicate/ambiguous creation is never replayed
             if not quiesced:
                 raise SessionError('finish other writes/jobs and attest --quiesced first')
+            self._check_public_checkpoint(checkpoint, allow_public=allow_public_checkpoint)
             source = self.inspect(predecessor)
             allowed_statuses = ('idle', 'running', 'error') if cross_agent else ('idle', 'running')
             if (source.get('Archived') is not False or source.get('PendingPermissions') != []

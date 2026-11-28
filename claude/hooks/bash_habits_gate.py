@@ -523,11 +523,24 @@ GH_WATCH_REASON = (
     "work, and a watcher also keeps you busy and deaf to the lead's messages. Instead: for "
     "github.com PRs, use `gh-pr-wait` or `gh event listen` (Event Streams SSE, event-driven "
     "with slow safety-net re-checks and >= 60 s polling fallback) in the lead's background; "
+    "for a pushed branch with no PR yet, open a draft PR first and use `gh-pr-wait`; "
     "workers still report \"CI running\" with the run URL and end the turn. Otherwise use "
     "one-shot `gh run view RUN --json status,conclusion`, or a background loop that sleeps "
     "60 s or more between one-shot checks. The lead's single polling watcher passes with "
     "`--interval 60` (or more)."
 )
+GH_POLL_LOOP_WARNING = (
+    "Sub-60 s polling loop around `gh {subcmd}` (`sleep {secs}`) draws on the shared 5000/h "
+    "GitHub API quota (docs/dispatch-footer.md item 20, skills/gh-event-streams/SKILL.md). "
+    "For github.com PRs, run `gh-pr-wait OWNER/REPO#N --for checks --json` (Event Streams SSE) "
+    "in the lead's background instead. For a pushed branch with no PR yet, open a draft PR first "
+    "and use `gh-pr-wait`, or sleep 60 s or more (`sleep 60`+) between one-shot checks."
+)
+GH_POLL_MIN_SLEEP = 60.0
+GH_POLL_SUBCMDS = frozenset({("run", "list"), ("run", "view"), ("pr", "checks"), ("pr", "view")})
+SLEEP_DUR_RE = re.compile(r"^(?P<num>(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))(?P<unit>[smhdSMHD])?$")
+SLEEP_UNITS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+LOOP_KW_RE = re.compile(r"(?:^|[;&|(\n{])\s*(?:while|until|for)\b")
 GH_FANOUT_WARNING = (
     "Parallel `gh` calls (`xargs -P` / `parallel`) draw on the one 5000/h API quota every agent "
     "shares (2026-11-14: it hit 0 for an hour). A script making more than ~200 GitHub API calls "
@@ -956,6 +969,115 @@ def gh_watch_in(text: str, depth: int = 0) -> str | None:
             reason = gh_watch_in("\n".join(body), depth + 1) if fed else None
             if reason:
                 return reason
+    return None
+
+
+def _gh_poll_subcmd(args: list[str]) -> str | None:
+    """Return polling subcommand label when `gh ARGS` is `run list/view`, `pr checks/view`, or `api`."""
+    pos: list[str] = []
+    i = 0
+    while i < len(args) and len(pos) < 2:
+        a = args[i]
+        if a == "--":
+            return None
+        if a in ("-R", "--repo"):
+            i += 1
+        elif not a.startswith("-"):
+            pos.append(a)
+        i += 1
+    if pos[:1] == ["api"]:
+        return "api"
+    if len(pos) == 2 and (pos[0], pos[1]) in GH_POLL_SUBCMDS:
+        return f"{pos[0]} {pos[1]}"
+    return None
+
+
+def _short_sleep_arg(stage: str) -> str | None:
+    """The raw duration token when `stage` runs `sleep` for strictly less than GH_POLL_MIN_SLEEP s."""
+    st = " ".join(_drop_redirections(stage))
+    for _ in range(8):
+        head, rest = command_word(st)
+        base = os.path.basename(head)
+        if base in SHELL_KW or base in EXTRA_WRAP:
+            while base in EXTRA_WRAP and rest and rest[0].startswith("-"):
+                rest = rest[1:]
+            if base == "rtk" and rest and rest[0] == "proxy":
+                rest = rest[1:]
+            st = " ".join(rest)
+            continue
+        if base not in ("sleep", "gsleep"):
+            return None
+        if not rest:
+            return None
+        total = 0.0
+        saw = False
+        first_tok = None
+        for tok in rest:
+            if tok == "--":
+                continue
+            m = SLEEP_DUR_RE.match(tok)
+            if not m:
+                return None
+            saw = True
+            if first_tok is None:
+                first_tok = tok
+            total += float(m.group("num")) * SLEEP_UNITS[(m.group("unit") or "").lower()]
+        if saw and total < GH_POLL_MIN_SLEEP:
+            return first_tok
+        return None
+    return None
+
+
+def gh_poll_loop_warning(text: str, depth: int = 0) -> str | None:
+    """Warn when a shell loop polls `gh run list/view` or `gh pr checks/view` with `sleep < 60`."""
+    orig = QUOTED_NUMBER.sub(r"\2", text)
+    text = _join_continuations(orig)
+    plain = strip_literals(text)
+    for view in command_views(plain):
+        if LOOP_KW_RE.search(view):
+            short_sleep = None
+            poll_subcmd = None
+            for pipeline in re.split(r"&&|\|\||;|\n|&", view):
+                for stage in re.split(r"\|&?", pipeline):
+                    if short_sleep is None:
+                        short_sleep = _short_sleep_arg(stage)
+                    if poll_subcmd is None:
+                        for args in gh_args(stage):
+                            sub = _gh_poll_subcmd(args)
+                            if sub is not None:
+                                poll_subcmd = sub
+                                break
+            if short_sleep is not None and poll_subcmd is not None:
+                return GH_POLL_LOOP_WARNING.format(
+                    subcmd=poll_subcmd,
+                    secs=short_sleep,
+                )
+    raw = _drop_heredocs(text)
+    if depth < 3:
+        spans = quoted_spans(raw)
+        for m in SHELL_C.finditer(raw):
+            if _in_prose(raw, spans, m.start("sh")):
+                continue
+            hit = gh_poll_loop_warning(m.group(2)[1:-1], depth + 1)
+            if hit:
+                return hit
+        lines = text.split("\n")
+        n = 0
+        while n < len(lines):
+            fed = (SHELL_HEREDOC.search(lines[n]) or SHELL_PIPED_HEREDOC.search(lines[n])) \
+                if "<<" in lines[n] else None
+            m = fed or (re.search(r"<<-?\s*['\"]?(\w+)['\"]?", lines[n]) if "<<" in lines[n] else None)
+            n += 1
+            if not m:
+                continue
+            body = []
+            while n < len(lines) and lines[n].strip() != m.group(1):
+                body.append(lines[n])
+                n += 1
+            n += 1
+            hit = gh_poll_loop_warning("\n".join(body), depth + 1) if fed else None
+            if hit:
+                return hit
     return None
 
 
@@ -1484,6 +1606,9 @@ def check(cmd: str) -> tuple[str | None, str | None]:
         return BG_REASON, None
     if fanout and GH_FANOUT_CMD.search(_drop_heredocs(cmd)):
         warn = (warn + " " if warn else "") + GH_FANOUT_WARNING
+    poll_warn = gh_poll_loop_warning(cmd)
+    if poll_warn:
+        warn = (warn + " " if warn else "") + poll_warn
     # the pipe-status check reads the whole command, substitutions and all, as it always did
     # (2026-11-02, Codex review of PR 254: no exemption and no trimming here)
     # control operators split pipelines; keep each operator to know what reads the status

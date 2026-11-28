@@ -23,20 +23,31 @@ changed Tier 1/`session-handoff`; this skill's Tier 2 mechanics are still the v0
 
 ## Project scope
 
-Two regimes — pick this first, it determines the output path and Step 6's commit flow:
+Three regimes — pick this first, it determines the output path and Step 6's commit flow:
 
 - **ops-djbclark suite** (target repo is `stayturgid`, `site-djbclark`, `site-private`, `Shizuku`, or
   `ops-djbclark`): unchanged existing behavior. Output `~/ops/site-private/memory/handoffs/<target-repo>/`
   — committed DIRECTLY TO MASTER under site-private's own memory-data exception, pushed immediately
   (Step 6 below).
-- **Any other project**: output lives inside that project's own repo, at `<repo-root>/docs/handoffs/`
-  — unless the project's always-loaded `AGENTS.md` names another directory, which wins (e.g. every
-  CFEngine/libntech tree writes to `~/src/cfengine-all/docs/handoffs/`, 2026-10-20). Commit, then push
-  to a remote the operator owns (his fork or his repo, including `origin`) without asking, at the
-  commit (djbclark, 2026-11-15: "you can always push to my forks and repos without asking, and do so
-  at opportune moments. Only upstream pushes are gated."). A push to an upstream remote he does not
-  own stays gated until he asks. If the only remote is an upstream he does not own, leave the commit
-  local and name that remote.
+- **Public or unverified-visibility repositories (privacy guard, 2026-11-28):** before writing or
+  committing any Tier 2 handoff inside a non-ops repo, check its GitHub visibility
+  (`gh repo view --json visibility --jq .visibility`, or check its remote). Tier 2 handoffs carry
+  home-directory and state paths, agent/session IDs, private tool names, and verbatim operator rulings.
+  If the repo is **`PUBLIC`** — or its visibility cannot be confirmed as `PRIVATE` — **do NOT write or
+  commit the handoff under `<repo-root>/docs/handoffs/`**. Write it to
+  `~/ops/site-private/memory/handoffs/<target-repo>/` instead (committed and pushed via the
+  `site-private` memory exception flow in Step 6, never pushed to the public repo), unless the
+  project's always-loaded `AGENTS.md` explicitly designates a directory (e.g. every CFEngine/libntech
+  tree writes to `~/src/cfengine-all/docs/handoffs/`, 2026-10-20). `bin/ade-self-session handoff`
+  also refuses `--checkpoint` paths under `docs/handoffs/` of a `PUBLIC` GitHub repo unless
+  `--allow-public-checkpoint` is explicitly passed.
+- **Confirmed `PRIVATE` repositories:** output lives inside that project's own repo, at
+  `<repo-root>/docs/handoffs/` — unless the project's always-loaded `AGENTS.md` names another
+  directory, which wins. Commit, then push to a remote the operator owns (his fork or his repo,
+  including `origin`) without asking, at the commit (djbclark, 2026-11-15: "you can always push to
+  my forks and repos without asking, and do so at opportune moments. Only upstream pushes are gated.").
+  A push to an upstream remote he does not own stays gated until he asks. If the only remote is an
+  upstream he does not own, leave the commit local and name that remote.
 
 ## Guards
 
@@ -234,12 +245,13 @@ and what to do with its report. The next `/baton` re-arms from these entries.
 - [ ] Parent linkage (ids, or explicit none)
 - [ ] `## Decisions` and `## Relations` use the indexed syntax; every `[ruling]` is quoted and dated
 - [ ] Redaction: no credentials, tokens, .env values, key material, anywhere in the doc
+- [ ] Repo visibility checked: Tier 2 file is NOT inside a `PUBLIC` (or unverified-visibility) git repository (routed to `~/ops/site-private/memory/handoffs/<repo>/` unless project `AGENTS.md` or the operator explicitly opts in)
 
 Any unchecked box: fix before proceeding. Thin sections: expand from the conversation, don't pad.
 
 ## Step 6 — Commit
 
-**ops-djbclark suite target (memory exception flow, EXACTLY this — plain git plus `git-commit-own`,
+**ops-djbclark suite target OR public/unverified-visibility repo routed to `~/ops/site-private/memory/handoffs/<repo>/` (memory exception flow, EXACTLY this — plain git plus `git-commit-own`,
 per the 2026-08-23 operator decision retiring `just ops-memory-sync`; that target's release-gating
 precondition was failing for site-djbclark):**
 
@@ -256,7 +268,7 @@ precondition was failing for site-djbclark):**
 3. `git-commit-own` already pushed the commit (the push the memory exception calls for); on its exit 3
    ask, never bare `git push`. Leave your own changes clean.
 
-**Any other project target:**
+**Confirmed `PRIVATE` non-ops project target:**
 
 0. If the repo's `.pre-commit-config.yaml` runs prettier, run `npx --no-install prettier --write
    <handoff file>` first: its check hook rejects the commit otherwise (2026-10-13, aiuse).
@@ -272,7 +284,8 @@ precondition was failing for site-djbclark):**
 ## Step 7 — Update Tier 1
 
 Via the `session-handoff` skill's writer protocol: set `latest_handoff` to the new handoff file's
-path (site-private-relative for the ops-djbclark suite, repo-relative otherwise), refresh Current
+path (`~/ops/site-private/memory/handoffs/<repo>/<file>` or site-private-relative when stored in
+`site-private`, repo-relative for confirmed `PRIVATE` project repos), refresh Current
 State, add a history entry. Then report to the operator: file path, chain + lineage, validation
 outcome, the next action, and which remote received the commit. A handoff on his fork or repo is
 already pushed. Name an upstream remote you left unpushed.
