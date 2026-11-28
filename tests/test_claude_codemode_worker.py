@@ -288,6 +288,53 @@ def test_paseo_early_exit_types_nothing_into_the_shell(rig):
     assert rig.paseo_calls()[-1][1] == "kill"
 
 
+# Waits longer than --timeout, so only the run deadline can end these quickly.
+LONG_WAITS = {"ADE_CODEMODE_PROMPT_WAIT_S": "60", "ADE_CODEMODE_LAUNCH_WAIT_S": "60"}
+
+
+@pytest.mark.parametrize("knob,phrase", [
+    ("FAKE_PASEO_SILENT_SHELL", "waiting for the terminal's shell"),
+    ("FAKE_PASEO_NO_LAUNCH", "waiting for the launcher"),
+])
+def test_timeout_bounds_paseo_startup_waits(rig, knob, phrase):
+    proc, result = rig.run(mode="paseo", timeout="2", **LONG_WAITS, **{knob: "1"})
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert phrase in result["error"] or "paseo terminal" in result["error"]
+    assert result["wall_seconds"] < 10 and "cleanup_error" not in result
+    assert rig.paseo_calls()[-1][1] == "kill"
+    assert not (rig.state / "claude.json").exists()
+    if knob == "FAKE_PASEO_SILENT_SHELL":
+        assert not any(c[1] == "send-keys" for c in rig.paseo_calls())
+
+
+@pytest.mark.parametrize("sub", ["create", "capture", "send-keys"])
+def test_timeout_cuts_off_a_hanging_paseo_call(rig, sub):
+    proc, result = rig.run(mode="paseo", timeout="2", FAKE_PASEO_HANG=sub, **LONG_WAITS)
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert f"paseo terminal {sub} failed" in result["error"]
+    assert result["wall_seconds"] < 15
+    assert_gone(int((rig.state / "hang.pid").read_text()))
+    if sub == "create":  # no id to kill: the result says what may be left
+        assert "may exist" in result["cleanup_error"]
+    else:
+        assert rig.paseo_calls()[-1][1] == "kill" and "cleanup_error" not in result
+
+
+def test_launcher_that_starts_after_the_timeout_is_ended(rig):
+    proc, result = rig.run(mode="paseo", timeout="2", FAKE_PASEO_LATE_LAUNCH="1", FAKE_CLAUDE="stubborn",
+                           FAKE_DIALOGS="", **LONG_WAITS)
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert "cleanup_error" not in result, result
+    assert_gone(rig.claude()["pid"])
+
+
+def test_pty_start_after_the_deadline_forks_nothing():
+    session = W.PtySession(["/bin/sh"], "/", {})
+    with pytest.raises(W.DeadlineExpired):
+        session.start(time.monotonic() - 1)
+    assert session.pid is None
+
+
 def test_paseo_create_failure(rig):
     proc, result = rig.run(mode="paseo", FAKE_PASEO_FAIL="create")
     assert (proc.returncode, result["status"], result["terminal_id"]) == (1, "error", None)

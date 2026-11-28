@@ -38,6 +38,8 @@ DEFAULT_TIMEOUT = 3600.0
 EXIT_CODES = {"done": 0, "error": 1, "blocked": 3, "exited": 4, "timeout": 124}
 USAGE_EXIT = 2
 PASEO_CALL_TIMEOUT = 60.0
+CLEANUP_CALL_S = 10.0  # a teardown call gets at least this, even with --timeout used up
+FINAL_SCREEN_S = 3.0  # and the diagnostic capture of the screen at least this
 PROMPT_WAIT_S = 15.0  # wait for the Paseo terminal's shell to draw something before typing into it
 LAUNCH_WAIT_S = 60.0  # the launcher writes its pid file within this, or the run is an error
 EXIT_GRACE_S = 8.0  # after /exit
@@ -84,6 +86,10 @@ class WorkerError(Exception):
 
 class TerminalGone(WorkerError):
     """Paseo no longer knows the terminal."""
+
+
+class DeadlineExpired(WorkerError):
+    """--timeout ran out in a startup wait or a Paseo call."""
 
 
 class Interrupted(Exception):
@@ -371,7 +377,9 @@ class PtySession:
         self._raw_tail = b""
         self.cleanup_error = None
 
-    def start(self):
+    def start(self, deadline):
+        if time.monotonic() >= deadline:
+            raise DeadlineExpired("--timeout ran out before claude was started")
         env = dict(self.env, TERM="xterm-256color")
         with signals_blocked() as mask:
             pid, fd = pty.fork()
@@ -571,27 +579,51 @@ class PaseoSession:
         self.tmp = None
         self.screen = ""
         self.cleanup_error = None
+        self.deadline = math.inf
 
-    def _call(self, argv):
+    def _time_left(self, doing):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise DeadlineExpired(f"--timeout ran out {doing}")
+        return left
+
+    def _call(self, argv, floor=None):
+        """One `paseo terminal` command, cut off at the run deadline. Teardown passes `floor`: seconds it always gets."""
+        doing = f"paseo terminal {argv[2]}"
+        if floor is None:
+            limit = min(PASEO_CALL_TIMEOUT, self._time_left(f"before {doing}"))
+        else:
+            limit = min(PASEO_CALL_TIMEOUT, max(floor, self.deadline - time.monotonic()))
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=PASEO_CALL_TIMEOUT)
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=limit)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise WorkerError(f"paseo terminal {argv[2]} failed: {exc}") from exc
+            expired = floor is None and time.monotonic() >= self.deadline
+            raise (DeadlineExpired if expired else WorkerError)(f"{doing} failed: {exc}") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[-500:]
             kind = TerminalGone if "TERMINAL_NOT_FOUND" in proc.stderr + proc.stdout else WorkerError
             raise kind(f"paseo terminal {argv[2]} exited {proc.returncode}: {detail}")
         return proc.stdout
 
-    def _capture(self):
-        out = self._call(paseo_capture_argv(self.paseo, self.terminal_id))
+    def _capture(self, floor=None):
+        out = self._call(paseo_capture_argv(self.paseo, self.terminal_id), floor)
         try:
             lines = json.loads(out)["lines"]
             return "\n".join(str(ln) for ln in lines)
         except (ValueError, KeyError, TypeError) as exc:
             raise WorkerError(f"paseo terminal capture: unreadable output: {out[:200]!r}") from exc
 
-    def start(self):
+    def _read_pid(self):
+        """Record the launcher's pid and identity once it has written its pid file."""
+        try:
+            self.pid = int(Path(self.pidfile).read_text())
+        except (OSError, ValueError):
+            return False
+        self.identity = proc_info(self.pid)
+        return True
+
+    def start(self, deadline):
+        self.deadline = deadline
         if not self.paseo:
             raise WorkerError(f"paseo not found: {self.paseo_bin}")
         self.tmp = tempfile.mkdtemp(prefix="claude-codemode-")
@@ -602,7 +634,12 @@ class PaseoSession:
             fh.write(launcher_source(sys.executable, self.argv, self.cwd, self.code_mode, self.pidfile,
                                      self.keep))
         with signals_blocked():  # an interrupt must not land between the daemon creating it and us knowing its id
-            out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
+            try:
+                out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
+            except WorkerError as exc:
+                if isinstance(exc.__cause__, subprocess.TimeoutExpired):  # the daemon may have made it; no id
+                    self.cleanup_error = f"a terminal named {self.name!r} may exist: `terminal create` was cut off"
+                raise
             try:
                 data = json.loads(out)
                 if isinstance(data, list):
@@ -615,19 +652,16 @@ class PaseoSession:
             self.terminal_id = terminal_id
         end = time.monotonic() + knob("ADE_CODEMODE_PROMPT_WAIT_S", PROMPT_WAIT_S)
         while time.monotonic() < end and not self._capture().strip():
-            time.sleep(0.5)
+            time.sleep(min(0.5, self._time_left("waiting for the terminal's shell")))
         # The leading space keeps it out of history where the shell ignores space-prefixed lines; exec leaves no shell.
         self._call(paseo_text_argv(self.paseo, self.terminal_id, f" exec {shlex.quote(launcher)}"))
         self._call(paseo_enter_argv(self.paseo, self.terminal_id))
         end = time.monotonic() + knob("ADE_CODEMODE_LAUNCH_WAIT_S", LAUNCH_WAIT_S)
-        while self.pid is None:
-            try:
-                self.pid = int(Path(self.pidfile).read_text())
-            except (OSError, ValueError):
-                if time.monotonic() >= end:
-                    raise WorkerError("the launcher did not start in the terminal")
-                time.sleep(0.2)
-        self.identity = proc_info(self.pid)
+        while not self._read_pid():
+            left = self._time_left("waiting for the launcher to start in the terminal")
+            if time.monotonic() >= end:
+                raise WorkerError("the launcher did not start in the terminal")
+            time.sleep(min(0.2, left))
 
     def _alive(self):
         info = proc_info(self.pid)
@@ -650,7 +684,7 @@ class PaseoSession:
         """The terminal as it looks now (it is only captured during startup otherwise)."""
         if self.terminal_id is not None:
             try:
-                return self._capture()
+                return self._capture(floor=FINAL_SCREEN_S)
             except WorkerError:
                 pass
         return self.screen
@@ -687,18 +721,20 @@ class PaseoSession:
             # Type /exit only into a started chat: at a dialog the Enter would pick its highlighted option.
             if graceful and self.pid is not None and self._alive():
                 try:
-                    self._call(paseo_text_argv(self.paseo, self.terminal_id, "/exit"))
+                    self._call(paseo_text_argv(self.paseo, self.terminal_id, "/exit"), CLEANUP_CALL_S)
                     time.sleep(0.5)
-                    self._call(paseo_enter_argv(self.paseo, self.terminal_id))
+                    self._call(paseo_enter_argv(self.paseo, self.terminal_id), CLEANUP_CALL_S)
                     self._wait_gone(knob("ADE_CODEMODE_GRACE_S", EXIT_GRACE_S))
                 except WorkerError:
                     pass  # the kill below is the real cleanup
             try:
-                self._call(paseo_kill_argv(self.paseo, self.terminal_id))
+                self._call(paseo_kill_argv(self.paseo, self.terminal_id), CLEANUP_CALL_S)
             except TerminalGone:
                 pass  # after `exec`, claude's exit already closed the terminal
             except WorkerError as exc:
                 self.cleanup_error = f"terminal {self.terminal_id} may still exist: {exc}"
+            if self.pid is None:
+                self._read_pid()  # the launcher may have started after start() gave up on it
             if self.pid is not None:
                 self._wait_gone(1.0)
                 self._end_processes()
@@ -805,6 +841,7 @@ def run(args):
         "cwd": cwd, "report": report,
     }
     started = time.monotonic()
+    deadline = started + args.timeout  # the whole run, startup included
     session = None
     previous = {}
     try:
@@ -824,10 +861,11 @@ def run(args):
         else:
             name = args.name or f"codemode-worker {session_id[:8]}"
             session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin, args.keep_env)
-        deadline = started + args.timeout
-        session.start()
+        session.start(deadline)
         answerable = {"bypass", "trust"} if args.accept_trust else {"bypass"}
         result["status"] = watch(session, rule, deadline, answerable)
+    except DeadlineExpired as exc:
+        result["status"], result["error"] = "timeout", str(exc)
     except (WorkerError, Interrupted, OSError) as exc:
         result["error"] = str(exc)
     except Exception as exc:  # still clean up and leave a result for the waiting caller
