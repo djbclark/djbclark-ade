@@ -1,0 +1,623 @@
+"""Unit and integration tests for bin/ade_fork_guard.py, bin/ade-tool-updates, and libexec/ade-updates.d/*."""
+from __future__ import annotations
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO / "bin"
+DROPIN_DIR = REPO / "libexec" / "ade-updates.d"
+FORKS_TOML = REPO / "config" / "forks.toml"
+RUNNER_CLI = BIN_DIR / "ade-tool-updates"
+PLIST_PATH = REPO / "config" / "launchd" / "com.djbclark.ade-tool-updates.plist"
+
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import ade_fork_guard  # noqa: E402
+
+
+def _load_script_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def _cp(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+# --- ade_fork_guard ----------------------------------------------------------------
+
+
+def test_fork_catalog_loads_repo_forks_and_fails_closed_when_missing(tmp_path: Path) -> None:
+    cat = ade_fork_guard.load_fork_catalog(FORKS_TOML)
+    assert "paseo" in cat.component_ids
+    assert "pr-radar" in cat.component_ids
+    assert "baton" in cat.component_ids
+    assert "session-recovery" in cat.component_ids
+    assert "paseo-plugin-pr-radar" in cat.catalog_ids
+    assert "frdminc/paseo-plugins-omercnet" in cat.github_slugs
+    assert "omercnet/paseo-plugins" in cat.github_slugs
+
+    with pytest.raises(FileNotFoundError):
+        ade_fork_guard.load_fork_catalog(tmp_path / "missing.toml")
+
+
+def test_normalize_github_slug_variants() -> None:
+    assert ade_fork_guard.normalize_github_slug("https://github.com/FRDMInc/Paseo.git") == "frdminc/paseo"
+    assert ade_fork_guard.normalize_github_slug("git:github.com/stnly/pi-grok") == "stnly/pi-grok"
+    assert ade_fork_guard.normalize_github_slug("git@github.com:djbclark/hermes-agent.git") == "djbclark/hermes-agent"
+    assert ade_fork_guard.normalize_github_slug("github.com/djbclark/foo#main") == "djbclark/foo"
+    assert ade_fork_guard.normalize_github_slug("https://gitlab.com/a/b") is None
+    assert ade_fork_guard.normalize_github_slug("/Users/djbclark/src/foo") is None
+
+
+def test_fork_guards_for_pi_paseo_claude_and_apps() -> None:
+    cat = ade_fork_guard.load_fork_catalog(FORKS_TOML)
+
+    # Apps
+    assert ade_fork_guard.is_protected_app("paseo", cat)[0] is True
+    assert ade_fork_guard.is_protected_app("hermes", cat)[0] is True
+    assert ade_fork_guard.is_protected_app("codex", cat)[0] is False
+
+    # Pi extensions
+    assert ade_fork_guard.is_fork_pi_extension("/Users/djbclark/src/djbclark-ade/pi-extensions/x.mjs", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/djbclark/pi-custom", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/frdminc/pi-custom", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("npm:@djbclark/foo", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("npm:@netandreus/pi-cursor-provider", cat)[0] is False
+    assert ade_fork_guard.is_fork_pi_extension("npm:pi-antigravity", cat)[0] is False
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/stnly/pi-grok", cat)[0] is False
+
+    # Paseo plugins
+    assert ade_fork_guard.is_fork_paseo_plugin({"id": "pr-radar", "outcome": "update"}, cat)[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin({"id": "ade-claim", "outcome": "local"}, cat)[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin(
+        {"id": "custom", "current": {"identity": {"kind": "directory", "path": "/x"}}}, cat
+    )[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin(
+        {"id": "custom", "current": {"identity": {"kind": "git", "remote": "https://github.com/frdminc/x.git"}}}, cat
+    )[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin(
+        {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}}},
+        cat,
+    )[0] is False
+
+    # Claude marketplaces & plugins
+    assert ade_fork_guard.is_fork_claude_marketplace("local", {}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_marketplace("djbclark-ade", {}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_marketplace("macroscope-local", {}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_marketplace("custom-dir", {"source": {"source": "directory", "path": "/tmp/x"}}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_marketplace("mine", {"source": {"source": "github", "repo": "djbclark/mp"}}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_marketplace("claude-plugins-official", {"source": {"source": "github", "repo": "anthropics/claude-plugins-official"}}, cat)[0] is False
+
+    assert ade_fork_guard.is_fork_claude_plugin("macroscope@macroscope-local", {"macroscope-local"}, cat)[0] is True
+    assert ade_fork_guard.is_fork_claude_plugin("composio@composio", {"local"}, cat)[0] is False
+
+
+# --- ade-tool-updates runner -------------------------------------------------------
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def test_runner_discovery_ordering_override_masking_and_filtering(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    primary.mkdir()
+    override.mkdir()
+
+    _write_exec(primary / "20-second", "#!/bin/sh\necho 'UPDATED second'\n")
+    _write_exec(primary / "10-first", "#!/bin/sh\necho 'UPDATED first'\n")
+    _write_exec(primary / "30-masked", "#!/bin/sh\necho 'UPDATED masked'\n")
+    _write_exec(primary / "bad.sh", "#!/bin/sh\necho 'SHOULD NOT RUN'\n")
+    _write_exec(primary / ".hidden", "#!/bin/sh\necho 'SHOULD NOT RUN'\n")
+    (primary / "40-nonexec").write_text("#!/bin/sh\necho 'NO'\n", encoding="utf-8")
+
+    _write_exec(override / "20-second", "#!/bin/sh\necho 'UPDATED second-override'\n")
+    (override / "30-masked").symlink_to("/dev/null")
+
+    runner = _load_script_module("ade_tool_updates_mod", RUNNER_CLI)
+    specs = runner.discover_units(primary, override)
+    assert [(s.name, s.source) for s in specs] == [
+        ("10-first", "repo"),
+        ("20-second", "override"),
+        ("30-masked", "masked"),
+    ]
+
+
+def test_runner_executes_with_isolation_timeout_dry_run_and_lock(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+
+    _write_exec(primary / "10-ok", "#!/bin/sh\necho \"UPDATED ok dry=$ADE_DRY_RUN\"\n")
+    _write_exec(primary / "20-fail", "#!/bin/sh\necho 'FAILED broken'\nexit 1\n")
+    _write_exec(primary / "30-after", "#!/bin/sh\necho 'UPDATED ran-after-fail'\n")
+
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "host.lock"),
+            "--dry-run", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["ok"] is False
+    assert data["dry_run"] is True
+    assert data["failed_count"] == 1
+    by_name = {u["name"]: u for u in data["units"]}
+    assert by_name["10-ok"]["status"] == "ok"
+    assert by_name["10-ok"]["updated"] == ["ok dry=1"]
+    assert by_name["20-fail"]["status"] == "failed"
+    assert by_name["30-after"]["status"] == "ok"
+    assert by_name["30-after"]["updated"] == ["ran-after-fail"]
+    assert (state / "10-ok.log").is_file()
+
+    # --only with unprefixed name
+    proc_only = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "host.lock"),
+            "--only", "after", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc_only.returncode == 0
+    only_data = json.loads(proc_only.stdout)
+    assert [u["name"] for u in only_data["units"]] == ["30-after"]
+
+    # Lock contention exits 3
+    lock_path = state / "ade-tool-updates.lock"
+    with lock_path.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            proc_locked = subprocess.run(
+                [
+                    sys.executable, str(RUNNER_CLI),
+                    "--dir", str(primary),
+                    "--override-dir", str(override),
+                    "--state-dir", str(state),
+                    "--forks-toml", str(FORKS_TOML),
+                    "--host-lock", str(tmp_path / "host.lock"),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            assert proc_locked.returncode == 3
+            assert json.loads(proc_locked.stdout)["locked"] is True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+# --- Individual drop-in units ------------------------------------------------------
+
+
+def test_dropin_10_npm_agents_skips_npm_and_owned_and_updates_rest(tmp_path: Path, monkeypatch, capsys) -> None:
+    prefix = tmp_path / "local"
+    (prefix / "lib" / "node_modules").mkdir(parents=True)
+    monkeypatch.setenv("ADE_NPM_USER_PREFIX", str(prefix))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+
+    mod = _load_script_module("dropin_10_npm", DROPIN_DIR / "10-npm-agents")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
+
+    calls: list[list[str]] = []
+    outdated = {
+        "npm": {"current": "10.0.0", "latest": "11.0.0"},
+        "@djbclark/internal": {"current": "1.0.0", "latest": "1.1.0"},
+        "pi-acp": {"current": "0.1.0", "latest": "0.2.0"},
+        "@earendil-works/pi-coding-agent": {"current": "1.6.0", "latest": "1.7.0"},
+    }
+
+    def fake_run(argv: list[str], timeout: int = 300):
+        calls.append(argv)
+        if "outdated" in argv:
+            return _cp(stdout=json.dumps(outdated), rc=1)
+        return _cp(stdout="added 2 packages", rc=0)
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED npm (self-managed by node)" in out
+    assert "SKIPPED npm:@djbclark/internal" in out
+    assert "UPDATED npm:pi-acp (0.1.0 -> 0.2.0)" in out
+    assert "UPDATED npm:@earendil-works/pi-coding-agent (1.6.0 -> 1.7.0)" in out
+    install_cmd = calls[1]
+    assert "@earendil-works/pi-coding-agent@latest" in install_cmd
+    assert "pi-acp@latest" in install_cmd
+    assert "npm@latest" not in install_cmd
+
+
+def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path: Path, monkeypatch, capsys) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "packages": [
+            "npm:@netandreus/pi-cursor-provider",
+            {"source": "npm:pi-antigravity", "extensions": ["src/index.ts"]},
+            "git:github.com/stnly/pi-grok",
+            "git:github.com/djbclark/my-fork",
+            "/Users/djbclark/local/pkg",
+        ],
+        "extensions": ["/Users/djbclark/src/djbclark-ade/pi-extensions/venice/index.mjs"],
+    }), encoding="utf-8")
+    monkeypatch.setenv("PI_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+
+    mod = _load_script_module("dropin_20_pi", DROPIN_DIR / "20-pi-extensions")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/pi" if name == "pi" else None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], timeout: int = 300):
+        calls.append(argv)
+        return _cp(stdout="Updated", rc=0)
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED pi-extension git:github.com/djbclark/my-fork" in out
+    assert "SKIPPED pi-extension /Users/djbclark/local/pkg" in out
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:@netandreus/pi-cursor-provider"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "npm:pi-antigravity"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "git:github.com/stnly/pi-grok"] in calls
+    assert ["/usr/bin/pi", "update", "--no-approve", "--models"] in calls
+    assert not any("djbclark/my-fork" in " ".join(c) for c in calls)
+
+
+def test_dropin_30_paseo_plugins_parses_rc1_skips_forks_and_updates_enabled_and_disabled(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+
+    mod = _load_script_module("dropin_30_paseo", DROPIN_DIR / "30-paseo-plugins")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/paseo" if name == "paseo" else None)
+
+    ls_rows = [
+        {"id": "better-paseo", "enabled": True},
+        {"id": "atrium", "enabled": False},
+        {"id": "pr-radar", "enabled": True},
+        {"id": "ade-claim", "enabled": True},
+        {"id": "paseo-screen", "enabled": False},
+    ]
+    check_rows = [
+        {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}, "currentRevision": "1111111111111111111111111111111111111111"}, "target": {"kind": "git", "commit": "2222222222222222222222222222222222222222"}},
+        {"id": "atrium", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/Mr-DooSun/atrium.git"}, "currentRevision": "aaaa"}, "target": {"kind": "git", "commit": "bbbb"}},
+        {"id": "pr-radar", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/omercnet/paseo-plugins.git"}, "currentRevision": "cccc"}, "target": {"kind": "git", "commit": "dddd"}},
+        {"id": "ade-claim", "outcome": "local", "current": {"identity": {"kind": "directory", "path": "/x"}}},
+        {"id": "paseo-screen", "outcome": "error", "error": "Registry artifact source changed"},
+    ]
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], timeout: int = 240):
+        calls.append(argv)
+        if argv[1:3] == ["plugin", "ls"]:
+            return _cp(stdout=json.dumps(ls_rows), rc=0)
+        if "--check" in argv:
+            # Simulates real Paseo exiting 1 because paseo-screen has outcome=error
+            return _cp(stdout=json.dumps(check_rows), rc=1)
+        return _cp(stdout="Updated", rc=0)
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED paseo-plugin pr-radar" in out
+    assert "SKIPPED paseo-plugin ade-claim" in out
+    assert "WARNING paseo-plugin paseo-screen (disabled): Registry artifact source changed" in out
+    assert "UPDATED paseo-plugin better-paseo" in out
+    assert "UPDATED paseo-plugin atrium" in out
+    assert ["/usr/bin/paseo", "plugin", "update", "better-paseo", "--yes"] in calls
+    assert ["/usr/bin/paseo", "plugin", "update", "atrium", "--yes"] in calls
+    assert not any("pr-radar" in c for c in calls)
+
+
+def test_dropin_40_claude_plugins_never_passes_yes_and_skips_local_marketplaces(tmp_path: Path, monkeypatch, capsys) -> None:
+    pdir = tmp_path / "plugins"
+    pdir.mkdir()
+    (pdir / "known_marketplaces.json").write_text(json.dumps({
+        "claude-plugins-official": {"source": {"source": "github", "repo": "anthropics/claude-plugins-official"}},
+        "local": {"source": {"source": "directory", "path": "/tmp/local"}},
+        "djbclark-ade": {"source": {"source": "directory", "path": "/Users/djbclark/src/djbclark-ade"}},
+        "macroscope-local": {"source": {"source": "directory", "path": "/Users/djbclark/.local/share/macroscope"}},
+    }), encoding="utf-8")
+    (pdir / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {
+            "foo@claude-plugins-official": [{"scope": "user", "version": "1.0.0"}],
+            "macroscope@macroscope-local": [{"scope": "user", "version": "1.0.0"}],
+            "bar@djbclark-ade": [{"scope": "user", "version": "1.0.0"}],
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_PLUGINS_DIR", str(pdir))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+
+    mod = _load_script_module("dropin_40_claude", DROPIN_DIR / "40-claude-plugins")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/claude" if name == "claude" else None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], timeout: int = 180):
+        calls.append(argv)
+        return _cp(stdout="Updated", rc=0)
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED claude-marketplace local" in out
+    assert "SKIPPED claude-marketplace macroscope-local" in out
+    assert "SKIPPED claude-plugin macroscope@macroscope-local" in out
+    assert "SKIPPED claude-plugin bar@djbclark-ade" in out
+    assert ["/usr/bin/claude", "plugin", "marketplace", "update", "claude-plugins-official"] in calls
+    assert ["/usr/bin/claude", "plugin", "update", "foo@claude-plugins-official"] in calls
+    for c in calls:
+        assert "-y" not in c and "--yes" not in c
+
+
+def test_dropin_50_codex_uses_positive_standalone_allowlist_and_skips_forks_and_npm(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    standalone = tmp_path / "standalone"
+    real_standalone = standalone / "current" / "bin" / "codex"
+    real_standalone.parent.mkdir(parents=True)
+    _write_exec(real_standalone, "#!/bin/sh\necho ok\n")
+    fork_bin = tmp_path / "src" / "codex-fork" / "target" / "release" / "codex"
+    fork_bin.parent.mkdir(parents=True)
+    _write_exec(fork_bin, "#!/bin/sh\necho ok\n")
+    npm_bin = tmp_path / "local" / "lib" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    npm_bin.parent.mkdir(parents=True)
+    _write_exec(npm_bin, "#!/bin/sh\necho ok\n")
+
+    monkeypatch.setenv("CODEX_STANDALONE_ROOT", str(standalone))
+    mod = _load_script_module("dropin_50_codex", DROPIN_DIR / "50-codex")
+
+    assert mod.is_standalone_codex(str(real_standalone)) is True
+    assert mod.is_standalone_codex(str(fork_bin)) is False
+    assert mod.is_standalone_codex(str(npm_bin)) is False
+
+    # Fork path must NEVER invoke curl/sh installer; still runs marketplace upgrade.
+    monkeypatch.setattr(mod.shutil, "which", lambda name: str(fork_bin) if name == "codex" else None)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(mod, "run", lambda argv, **kw: (calls.append(argv), _cp(stdout="ok", rc=0))[1])
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED codex-cli" in out
+    assert [str(fork_bin), "plugin", "marketplace", "upgrade"] in calls
+    assert not any("install.sh" in " ".join(c) for c in calls)
+
+
+def test_runner_skips_when_host_updater_lock_is_held(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    _write_exec(primary / "10-ok", "#!/bin/sh\necho 'UPDATED should-not-run'\n")
+
+    host_lock = tmp_path / "brew.lock"
+    with host_lock.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable, str(RUNNER_CLI),
+                    "--dir", str(primary),
+                    "--override-dir", str(override),
+                    "--state-dir", str(state),
+                    "--forks-toml", str(FORKS_TOML),
+                    "--host-lock", str(host_lock),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            assert proc.returncode == 0
+            data = json.loads(proc.stdout)
+            assert data["skipped_host_lock"] is True
+            assert data["units"] == []
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    _write_exec(
+        primary / "10-hang",
+        f"#!/bin/sh\nsleep 45 &\necho $! > '{pid_file}'\nwait\n",
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "unused.lock"),
+            "--timeout", "1",
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["units"][0]["status"] == "timeout"
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    # Grandchild must be dead (os.kill(gpid, 0) raises ProcessLookupError).
+    with pytest.raises(ProcessLookupError):
+        os.kill(gpid, 0)
+
+
+def test_run_safe_timeout_kills_descendant_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "inner-child.pid"
+    res = ade_fork_guard.run_safe(
+        ["/bin/sh", "-c", f"sleep 45 &\necho $! > '{pid_file}'\nwait\n"],
+        timeout=1,
+    )
+    assert res.returncode == 124
+    assert "timed out" in res.stderr
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(gpid, 0)
+
+
+def test_runner_holds_host_lock_during_dropin_execution(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    host_lock = tmp_path / "shared-brew.lock"
+    probe_out = tmp_path / "lock-held.txt"
+    _write_exec(
+        primary / "10-check-lock",
+        f"""#!/usr/bin/env python3
+import errno, fcntl, os
+fd = os.open({str(host_lock)!r}, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as exc:
+    open({str(probe_out)!r}, "w").write("held" if exc.errno in (errno.EACCES, errno.EAGAIN) else "other")
+else:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    open({str(probe_out)!r}, "w").write("unlocked")
+finally:
+    os.close(fd)
+""",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(host_lock),
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert probe_out.read_text() == "held"
+
+
+def test_dropin_10_npm_skips_symlink_and_non_registry_packages(tmp_path: Path, monkeypatch, capsys) -> None:
+    prefix = tmp_path / "local"
+    nm = prefix / "lib" / "node_modules"
+    nm.mkdir(parents=True)
+    linked_target = tmp_path / "linked-pkg"
+    linked_target.mkdir()
+    (nm / "linked-tool").symlink_to(linked_target)
+    git_pkg = nm / "git-tool"
+    git_pkg.mkdir()
+    (git_pkg / "package.json").write_text(json.dumps({"name": "git-tool", "_resolved": "git+https://github.com/someone/git-tool.git"}), encoding="utf-8")
+
+    monkeypatch.setenv("ADE_NPM_USER_PREFIX", str(prefix))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    mod = _load_script_module("dropin_10_npm_nr", DROPIN_DIR / "10-npm-agents")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
+
+    outdated = {
+        "linked-tool": {"current": "1.0.0", "latest": "2.0.0"},
+        "git-tool": {"current": "1.0.0", "latest": "2.0.0"},
+    }
+    monkeypatch.setattr(mod, "run", lambda argv, timeout=300: _cp(stdout=json.dumps(outdated), rc=1))
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED npm:linked-tool (symlinked npm install" in out
+    assert "SKIPPED npm:git-tool (non-registry _resolved" in out
+
+
+def test_dropin_60_other_agent_clis_skips_hermes_and_checks_macroscope_state(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".hermes" / "hermes-agent").mkdir(parents=True)
+    macro_bin = fake_home / ".local" / "bin" / "macroscope"
+    macro_bin.parent.mkdir(parents=True)
+    _write_exec(macro_bin, "#!/bin/sh\necho ok\n")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(fake_home / ".local" / "state"))
+    monkeypatch.setenv("MACROSCOPE_BIN", str(macro_bin))
+    monkeypatch.setenv("CHROME_USE_REPO", str(tmp_path / "no-chrome-use"))
+    monkeypatch.setenv("VENICECODE_SRC", str(tmp_path / "no-venice"))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+
+    mod = _load_script_module("dropin_60_other", DROPIN_DIR / "60-other-agent-clis")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "SKIPPED hermes (protected fork" in out
+    assert "SKIPPED macroscope (no install state" in out
+
+    # When XDG_STATE_HOME/macroscope/install.json exists, macroscope runs with MACROSCOPE_REQUIRE_CHECKSUM=1.
+    state_file = fake_home / ".local" / "state" / "macroscope" / "install.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text('{"tools": ["claude"], "pathPolicy": "skip"}', encoding="utf-8")
+    seen_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run(argv: list[str], *, env: dict[str, str] | None = None, timeout: int = 240):
+        seen_calls.append((argv, env))
+        return _cp(stdout="ok", rc=0)
+
+    monkeypatch.setattr(mod, "run", fake_run)
+    assert mod.main() == 0
+    out2 = capsys.readouterr().out
+    assert "UPDATED macroscope (CLI + plugin)" in out2
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == [str(macro_bin), "update", "--yes"]
+    assert (seen_calls[0][1] or {}).get("MACROSCOPE_REQUIRE_CHECKSUM") == "1"
+
+
+def test_plist_renders_cleanly_with_ade_sched() -> None:
+    for backend in ("launchd", "systemd", "cron"):
+        proc = subprocess.run(
+            [
+                sys.executable, str(BIN_DIR / "ade-sched"),
+                "--backend", backend,
+                "--set", "__STATE__=/tmp/ade-tool-updates-state",
+                "render", str(PLIST_PATH),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"{backend} render failed: {proc.stderr}"
+        assert "com.djbclark.ade-tool-updates" in proc.stdout
+        assert "ade-tool-updates" in proc.stdout

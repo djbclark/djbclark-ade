@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""30-paseo-plugins — update all installed non-fork Paseo plugins (enabled & disabled).
+
+Never touches Paseo.app or restarts the Paseo daemon. Skips local directory
+plugins, `config/forks.toml` entries, and `djbclark/*` / `frdminc/*` git remotes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+
+import ade_fork_guard
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+
+
+def run(argv: list[str], timeout: int = 240):
+    return ade_fork_guard.run_safe(argv, timeout=timeout)
+
+
+def short_rev(entry: dict) -> tuple[str, str]:
+    cur_obj = entry.get("current") or {}
+    tgt_obj = entry.get("target") or {}
+    before = str(cur_obj.get("currentRevision") or "?")
+    after = str(tgt_obj.get("version") or tgt_obj.get("commit") or "?")
+    if len(before) == 40:
+        before = before[:10]
+    if len(after) == 40:
+        after = after[:10]
+    return before, after
+
+
+def main() -> int:
+    paseo_bin = shutil.which("paseo")
+    if not paseo_bin:
+        print("SKIPPED paseo-plugins (paseo not on PATH)")
+        return 0
+
+    catalog = ade_fork_guard.load_fork_catalog()
+
+    enabled_by_id: dict[str, bool] = {}
+    ls_by_id: dict[str, dict] = {}
+    ls_proc = run([paseo_bin, "plugin", "ls", "--json"], timeout=60)
+    if ls_proc.returncode == 0 and (ls_proc.stdout or "").strip():
+        try:
+            ls_data = json.loads(ls_proc.stdout)
+            rows = ls_data if isinstance(ls_data, list) else (ls_data.get("plugins") or [])
+            for row in rows:
+                if isinstance(row, dict) and row.get("id"):
+                    pid = str(row["id"])
+                    enabled_by_id[pid] = bool(row.get("enabled", True))
+                    ls_by_id[pid] = row
+        except json.JSONDecodeError:
+            print("WARNING paseo-plugins: could not parse `paseo plugin ls --json`")
+
+    chk = run([paseo_bin, "plugin", "update", "--all", "--check", "--json"], timeout=180)
+    raw = (chk.stdout or "").strip()
+    if not raw:
+        print(f"FAILED paseo-plugins check (rc={chk.returncode}): {ade_fork_guard.first_detail_line(chk)}")
+        return 1
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"FAILED paseo-plugins check JSON parse: {exc}")
+        return 1
+    if not isinstance(items, list):
+        print(f"FAILED paseo-plugins check: expected list, got {type(items).__name__}")
+        return 1
+
+    rc = 0
+    for entry in sorted(items, key=lambda d: str(d.get("id") or "")):
+        if not isinstance(entry, dict):
+            continue
+        pid = str(entry.get("id") or "").strip()
+        if not pid:
+            continue
+
+        is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(entry, catalog)
+        if not is_fork and pid in ls_by_id:
+            is_fork, reason = ade_fork_guard.is_fork_paseo_plugin(ls_by_id[pid], catalog)
+        if is_fork:
+            print(f"SKIPPED paseo-plugin {pid} ({reason})")
+            continue
+
+        outcome = str(entry.get("outcome") or "").strip().lower()
+        enabled = enabled_by_id.get(pid, True)
+
+        if outcome == "error":
+            err_msg = str(entry.get("error") or "unknown check error").strip()
+            if enabled:
+                print(f"FAILED paseo-plugin {pid} (enabled): {err_msg}")
+                rc = 1
+            else:
+                print(f"WARNING paseo-plugin {pid} (disabled): {err_msg}")
+            continue
+
+        if outcome != "update":
+            continue
+
+        before, after = short_rev(entry)
+        state_lbl = "enabled" if enabled else "disabled"
+        if DRY_RUN:
+            print(f"WOULD_UPDATE paseo-plugin {pid} ({before} -> {after}, {state_lbl})")
+            continue
+
+        up = run([paseo_bin, "plugin", "update", pid, "--yes"], timeout=240)
+        if up.returncode != 0:
+            print(f"FAILED paseo-plugin {pid} ({before} -> {after}): {ade_fork_guard.first_detail_line(up)}")
+            rc = 1
+        else:
+            print(f"UPDATED paseo-plugin {pid} ({before} -> {after}, {state_lbl})")
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

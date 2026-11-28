@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""20-pi-extensions — update non-fork Pi packages (`pi update --extension`) and models."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import ade_fork_guard
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+
+
+def run(argv: list[str], timeout: int = 240):
+    return ade_fork_guard.run_safe(argv, cwd=Path.home(), timeout=timeout)
+
+
+def extract_package_sources(settings: dict) -> list[str]:
+    sources: list[str] = []
+    for item in settings.get("packages") or []:
+        if isinstance(item, str) and item.strip():
+            sources.append(item.strip())
+        elif isinstance(item, dict):
+            src = str(item.get("source") or "").strip()
+            if src:
+                sources.append(src)
+    return sources
+
+
+def main() -> int:
+    pi_bin = shutil.which("pi")
+    if not pi_bin:
+        print("SKIPPED pi-extensions (pi not on PATH)")
+        return 0
+
+    settings_path = Path(
+        os.environ.get("PI_SETTINGS_PATH", str(Path.home() / ".pi" / "agent" / "settings.json"))
+    ).expanduser()
+    if not settings_path.is_file():
+        print(f"SKIPPED pi-extensions (no settings file at {settings_path})")
+        return 0
+
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"FAILED pi-extensions reading {settings_path}: {exc}")
+        return 1
+
+    catalog = ade_fork_guard.load_fork_catalog()
+    rc = 0
+
+    for ext in settings.get("extensions") or []:
+        if isinstance(ext, str) and ext.strip():
+            print(f"SKIPPED pi-local-extension {ext.strip()} (local file path)")
+
+    for src in extract_package_sources(settings):
+        is_fork, reason = ade_fork_guard.is_fork_pi_extension(src, catalog)
+        if is_fork:
+            print(f"SKIPPED pi-extension {src} ({reason})")
+            continue
+        if DRY_RUN:
+            print(f"WOULD_UPDATE pi-extension {src}")
+            continue
+        proc = run([pi_bin, "update", "--no-approve", "--extension", src], timeout=240)
+        if proc.returncode != 0:
+            print(f"FAILED pi-extension {src}: {ade_fork_guard.first_detail_line(proc)}")
+            rc = 1
+        else:
+            summary = " ".join((proc.stdout or "").strip().split())[:160]
+            if summary:
+                print(f"UPDATED pi-extension {src} ({summary})")
+            else:
+                print(f"UPDATED pi-extension {src}")
+
+    if DRY_RUN:
+        print("WOULD_UPDATE pi-models (pi update --models --no-approve)")
+    else:
+        proc = run([pi_bin, "update", "--no-approve", "--models"], timeout=120)
+        if proc.returncode != 0:
+            print(f"FAILED pi-models: {ade_fork_guard.first_detail_line(proc)}")
+            rc = 1
+        else:
+            print("UPDATED pi-models")
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

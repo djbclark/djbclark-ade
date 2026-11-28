@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""10-npm-agents — update ADE global npm agent CLIs in ~/.local."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import ade_fork_guard
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+
+
+def run(argv: list[str], timeout: int = 300):
+    return ade_fork_guard.run_safe(argv, timeout=timeout)
+
+
+def _is_non_registry_install(node_modules: Path, pkg: str) -> tuple[bool, str]:
+    pkg_dir = node_modules / Path(*pkg.split("/"))
+    if pkg_dir.is_symlink():
+        return True, "symlinked npm install (npm link)"
+    pkg_json = pkg_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            meta = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, ""
+        resolved = str(meta.get("_resolved") or "").strip().lower()
+        if resolved and not resolved.startswith(("https://registry.npmjs.org/", "http://registry.npmjs.org/")):
+            return True, f"non-registry _resolved ({resolved[:60]})"
+    return False, ""
+
+
+def main() -> int:
+    npm = shutil.which("npm")
+    if not npm:
+        print("SKIPPED npm-agents (npm not on PATH)")
+        return 0
+
+    prefix = Path(os.environ.get("ADE_NPM_USER_PREFIX", str(Path.home() / ".local"))).expanduser()
+    node_modules = prefix / "lib" / "node_modules"
+    if not node_modules.is_dir():
+        print(f"SKIPPED npm-agents (no user npm tree at {node_modules})")
+        return 0
+
+    catalog = ade_fork_guard.load_fork_catalog()
+    proc = run([npm, "outdated", "-g", "--prefix", str(prefix), "--json"], timeout=120)
+    if proc.returncode not in (0, 1):
+        print(f"FAILED npm-agents outdated check (rc={proc.returncode}): {ade_fork_guard.first_detail_line(proc)}")
+        return 1
+
+    raw = (proc.stdout or "").strip()
+    try:
+        outdated = json.loads(raw) if raw else {}
+    except json.JSONDecodeError as exc:
+        print(f"FAILED npm-agents outdated JSON parse: {exc}")
+        return 1
+    if not isinstance(outdated, dict):
+        outdated = {}
+
+    to_upgrade: list[tuple[str, str, str]] = []
+    for pkg, info in sorted(outdated.items()):
+        if pkg == "npm":
+            print("SKIPPED npm (self-managed by node)")
+            continue
+        if pkg.startswith(("@djbclark/", "@frdminc/")):
+            print(f"SKIPPED npm:{pkg} (owned namespace)")
+            continue
+        is_prot, reason = ade_fork_guard.is_protected_app(pkg, catalog)
+        if is_prot:
+            print(f"SKIPPED npm:{pkg} ({reason})")
+            continue
+        non_reg, nr_reason = _is_non_registry_install(node_modules, pkg)
+        if non_reg:
+            print(f"SKIPPED npm:{pkg} ({nr_reason})")
+            continue
+        cur = str((info or {}).get("current") or "?") if isinstance(info, dict) else "?"
+        latest = str((info or {}).get("latest") or "latest") if isinstance(info, dict) else "latest"
+        to_upgrade.append((pkg, cur, latest))
+
+    if not to_upgrade:
+        print(f"SKIPPED npm-agents ({prefix}: all up to date)")
+        return 0
+
+    if DRY_RUN:
+        for pkg, cur, latest in to_upgrade:
+            print(f"WOULD_UPDATE npm:{pkg} ({cur} -> {latest})")
+        return 0
+
+    specs = [f"{pkg}@latest" for pkg, _, _ in to_upgrade]
+    up = run([npm, "install", "-g", "--prefix", str(prefix), *specs], timeout=300)
+    if up.returncode != 0:
+        print(f"FAILED npm install -g ({', '.join(specs)}): {ade_fork_guard.first_detail_line(up, 300)}")
+        return 1
+
+    for pkg, cur, latest in to_upgrade:
+        print(f"UPDATED npm:{pkg} ({cur} -> {latest})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
