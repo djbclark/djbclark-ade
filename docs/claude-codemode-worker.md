@@ -45,9 +45,10 @@ reaches it. Two variables are then set: `PASEO_AGENT_ID` to the empty string, wh
 caller's id from an ancestor process, and `ACP_RUN_AGENT=1`, so the worker still counts as an agent for the ADE git
 guard. `CLAUDE_CODE_ENTRYPOINT` is never set.
 
-`--keep-env` refuses, with no override: every `CLAUDE*`, `ANTHROPIC_*`, `CODEX_*`, `HERDR_*`, `ACP_*`, `OMP_*` and
-`PASEO_AGENT_*` name, `PASEO_WORKSPACE_ID`, and every name in the list above from `TERM_SESSION_ID` on. That leaves the
-other `PASEO_*` names, such as `PASEO_HOME`. Other variables, other secrets included, are inherited. In paseo mode the
+`--keep-env` refuses, with no override: every `CLAUDE*`, `ANTHROPIC_*`, `CODEX_*`, `HERDR_*`, `ACP_*`, `OMP_*`,
+`PASEO_AGENT_*`, `PASEO_TERMINAL_*` and `PASEO_ACTIVITY_*` name (the last two families hold Paseo's terminal-activity
+credentials), `PASEO_WORKSPACE_ID`, and every name in the list above from `TERM_SESSION_ID` on. That leaves the other
+`PASEO_*` names, such as `PASEO_HOME`. Other variables, other secrets included, are inherited. In paseo mode the
 terminal inherits the daemon's environment, so a mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (the leading space keeps
 it out of history where the shell ignores space-prefixed lines), and the launcher execs claude as a process-group
 leader. Because of `exec`, claude's exit closes the terminal (a
@@ -139,6 +140,10 @@ Data, driver and fixture:
 - Paseo mode needs a daemon on the same machine (the launcher and its pid file are local).
 - `paseo terminal create --cwd DIR` opens a workspace for `DIR`: a directory with none gets a new one, which stays
   after the terminal is killed (`paseo workspace archive <id>` removes it).
+- If `paseo terminal create` is cut off (no id came back), teardown lists the terminals and kills the one whose name
+  is exactly the generated `codemode-worker <first 8 of the session id>`. `cleanup_error` stays ("may exist") when none
+  or several match (the daemon can still make it later), when listing or killing fails, and always with `--name`, which
+  need not be unique.
 - Teardown signals claude's process group. A descendant that moved to its own group (a background task, some
   servers) can survive.
 - A caller killed with SIGKILL cannot clean up: find the terminal by its name in `paseo terminal ls --all --json`.

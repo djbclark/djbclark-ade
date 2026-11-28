@@ -62,6 +62,9 @@ class Rig:
             "ACP_RUN_AGENT": "1",
             "TERM_SESSION_ID": "t",
             "PASEO_HOME": "/parent/.paseo",
+            "PASEO_TERMINAL_ID": "parent-terminal",
+            "PASEO_ACTIVITY_TOKEN": "parent-activity",
+            "PASEO_TERMINAL_ACTIVITY_URL": "http://parent.invalid",
             "KEEP_ME": "yes",
             "ADE_CLAIM_ID": "parent-claim",
             "ADE_COORD_ROLE": "lead",
@@ -314,10 +317,43 @@ def test_timeout_cuts_off_a_hanging_paseo_call(rig, sub):
     assert f"paseo terminal {sub} failed" in result["error"]
     assert result["wall_seconds"] < 15
     assert_gone(int((rig.state / "hang.pid").read_text()))
-    if sub == "create":  # no id to kill: the result says what may be left
+    if sub == "create":  # nothing listed under the name: the result says what may be left
         assert "may exist" in result["cleanup_error"]
+        assert [c[1] for c in rig.paseo_calls()] == ["create", "ls"]
     else:
         assert rig.paseo_calls()[-1][1] == "kill" and "cleanup_error" not in result
+
+
+def test_cut_off_create_kills_only_the_terminal_with_the_generated_name(rig):
+    proc, result = rig.run(mode="paseo", timeout="4", FAKE_PASEO_CREATE_THEN_HANG="1")
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert "cleanup_error" not in result, result
+    calls = rig.paseo_calls()
+    assert calls[1:] == [["terminal", "ls", "--all", "--json"], ["terminal", "kill", "term-fake-0001", "--json"]]
+    assert calls[0][calls[0].index("--name") + 1] == f"codemode-worker {result['session_id'][:8]}"
+
+
+@pytest.mark.parametrize("knobs,tried", [
+    ({"FAKE_PASEO_FAIL": "ls"}, ["ls"]),
+    ({"FAKE_PASEO_FAIL": "kill"}, ["ls", "kill"]),
+    ({"FAKE_PASEO_LS": "garbage"}, ["ls"]),
+    ({"FAKE_PASEO_LS": "decoys-only"}, ["ls"]),  # near matches are never killed
+    ({"FAKE_PASEO_LS": "twice"}, ["ls"]),  # ambiguous
+    ({"FAKE_PASEO_LS": "option-id"}, ["ls"]),
+])
+def test_cut_off_create_keeps_the_report_when_cleanup_cannot_be_sure(rig, knobs, tried):
+    proc, result = rig.run(mode="paseo", timeout="4", FAKE_PASEO_CREATE_THEN_HANG="1", **knobs)
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert "may exist" in result["cleanup_error"]
+    assert [c[1] for c in rig.paseo_calls()] == ["create", *tried]
+
+
+def test_cut_off_create_with_a_caller_chosen_name_kills_nothing(rig):
+    # --name need not be unique, so an exact match may be somebody else's terminal
+    proc, result = rig.run("--name", "my worker", mode="paseo", timeout="4", FAKE_PASEO_CREATE_THEN_HANG="1")
+    assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
+    assert "may exist" in result["cleanup_error"]
+    assert [c[1] for c in rig.paseo_calls()] == ["create"]
 
 
 def test_launcher_that_starts_after_the_timeout_is_ended(rig):
@@ -398,11 +434,15 @@ def test_keep_env(rig, mode):
     ["--keep-env", "CLAUDE_CONFIG_DIR"], ["--keep-env", "CLAUDE_CODE_ENTRYPOINT"], ["--keep-env", "A=B"],
     ["--keep-env", "ANTHROPIC_API_KEY"], ["--keep-env", "ADE_CLAIM_ID"],
     ["--keep-env", "CLAUDE_CODE_USE_BEDROCK"], ["--keep-env", "ACP_OPERATOR_APPROVED"], ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
+    ["--keep-env", "PASEO_TERMINAL_ID"], ["--keep-env", "PASEO_ACTIVITY_TOKEN"],
+    ["--keep-env", "PASEO_TERMINAL_ACTIVITY_URL"],
 ])
-def test_bad_arguments_are_refused(rig, extra):
-    proc, result = rig.run(*extra)
+@pytest.mark.parametrize("mode", ["pty", "paseo"])
+def test_bad_arguments_are_refused(rig, mode, extra):
+    proc, result = rig.run(*extra, mode=mode)
     assert proc.returncode == 2 and result is None, proc.stderr
     assert not (rig.state / "claude.json").exists()
+    assert not (rig.state / "paseo-calls.jsonl").exists()
 
 
 @pytest.mark.parametrize("name", [
@@ -411,7 +451,8 @@ def test_bad_arguments_are_refused(rig, extra):
     "AGENT_ID", "CURSOR_CONVERSATION_ID", "TERM_SESSION_ID", "ITERM_SESSION_ID", "ANTHROPIC_API_KEY",
     "ANTHROPIC_BASE_URL", "ANTHROPIC_SOMETHING_NEW", "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-    "ACP_OPERATOR_APPROVED", "OMP_PROFILE",
+    "ACP_OPERATOR_APPROVED", "OMP_PROFILE", "PASEO_TERMINAL_ID", "PASEO_ACTIVITY_TOKEN",
+    "PASEO_TERMINAL_ACTIVITY_URL", "PASEO_TERMINAL_SOMETHING_NEW", "PASEO_ACTIVITY_SOMETHING_NEW",
 ])
 def test_identity_and_credential_names_are_never_kept(name):
     assert W.never_keep(name)
