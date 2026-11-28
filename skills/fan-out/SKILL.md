@@ -205,6 +205,13 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
 
 ## 4. Collect
 
+- **Waiting on GitHub CI (leads only):** never block on `gh run watch`, `gh pr checks --watch`, or sub-60 s
+  `gh run list`/`gh run view` sleep loops (every agent shares one 5000/h GitHub API quota). For `github.com` PRs,
+  load [skills/gh-event-streams/SKILL.md](../gh-event-streams/SKILL.md) and run
+  `~/.local/bin/gh-pr-wait OWNER/REPO#N --for checks --json` in the background (`run_in_background: true`).
+  For a pushed branch with no PR yet, open a draft PR first and use `gh-pr-wait`, or poll one-shot
+  `gh run list`/`gh run view` with `sleep 60` or more. Workers still report `"CI running"` with the run URL and end
+  their turn (`docs/dispatch-footer.md` item 20).
 - **Re-tasking a worker whose round is finished:** rename its `<report>.done` to `<report>.done.rN` before the `paseo send`
   (`skills/tidy` archives a worker only on a current `.done`; a re-task it cannot see could be archived mid-round).
 - **Re-tasking an ARCHIVED worker of yours (operator ruling 2026-11-21, no operator yes needed):** when resuming it with its

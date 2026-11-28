@@ -32,6 +32,22 @@ pushes, opens/updates the PR, reports `"CI running"` with the run URL (found via
 Streams waiting is for the **lead** (run with `run_in_background: true` in Claude Code /
 detached background wait, never blocking an interactive lead turn into deafness).
 
+## Branch Pushes with No PR Yet (Workflow Runs)
+
+GitHub Event Streams subscribes only to pull requests (there is no standalone workflow-run
+resource yet). When a lead needs to wait on a GitHub Actions run triggered by a pushed branch
+that has no PR yet:
+
+1. **Preferred — open a draft PR first, then use `gh-pr-wait`:** open a draft PR
+   (`gh pr create --draft ...` or `bin/ade-pr-open -- --draft ...`) and wait via
+   `gh-pr-wait OWNER/REPO#N --for checks --json` in the background. This gets Event Streams SSE
+   wakeups with zero rapid-polling quota burn.
+2. **Fallback when a draft PR is not appropriate (`>= 60 s` polling):** run a single background
+   loop that calls one-shot `gh run list` / `gh run view RUN --json status,conclusion` with
+   **`sleep 60` or more** between iterations (never `< 60 s`, and never `gh run watch` without
+   `--interval 60`). `claude/hooks/bash_habits_gate.py` nudges on sub-60 s `gh run list`/`view`
+   sleep loops to protect the shared 5000/h GitHub API quota.
+
 ## Recommended Tool: `gh-pr-wait`
 
 `bin/gh-pr-wait` (linked onto `~/.local/bin/gh-pr-wait` by `ade-update`) wraps `gh event`

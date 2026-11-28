@@ -4601,4 +4601,75 @@ sys.exit(1)
     assert lead_of.read_repo_lead('notes', state_dir=state, home=home) is None
 
 
+def _init_repo_with_remote(path: Path, remote_url: str | None) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['git', '-C', str(path), 'init', '-q', '-b', 'main'], check=True)
+    if remote_url:
+        subprocess.run(['git', '-C', str(path), 'remote', 'add', 'origin', remote_url], check=True)
+    return path
+
+
+def test_public_github_repo_docs_handoffs_checkpoint_refused_unless_allowed(tmp_path, monkeypatch):
+    repo = _init_repo_with_remote(tmp_path / 'PalmChord', 'https://github.com/djbclark/PalmChord.git')
+    cp = repo / 'docs' / 'handoffs' / 'HANDOFF_test.md'
+    cp.parent.mkdir(parents=True)
+    cp.write_text('# Handoff\n', encoding='utf-8')
+
+    progress_msgs: list[str] = []
+    svc = ss.Service(tmp_path / 'state', tmp_path / 'paseo-home', progress=progress_msgs.append,
+                     env={'PASEO_AGENT_ID': PRED, 'PASEO_WORKSPACE_ID': WS})
+    seen: list[str] = []
+
+    def fake_vis(owner_repo: str):
+        seen.append(owner_repo)
+        return 'PUBLIC'
+
+    monkeypatch.setattr(svc, '_github_repo_visibility', fake_vis)
+
+    # Full handoff() call refuses before touching Paseo or creating a transaction record
+    with pytest.raises(ss.SessionError, match=r'PUBLIC GitHub repo djbclark/PalmChord.*site-private/memory/handoffs/PalmChord'):
+        svc.handoff(cp, quiesced=True)
+    assert seen == ['djbclark/PalmChord']
+
+    # Explicit opt-in allows with warning
+    svc._check_public_checkpoint(cp, allow_public=True)
+    assert any('--allow-public-checkpoint' in m for m in progress_msgs)
+
+
+def test_private_repo_outside_docs_handoffs_and_non_github_remotes_allowed(tmp_path, monkeypatch):
+    # 1. PRIVATE GitHub repo under docs/handoffs/ -> allowed
+    priv = _init_repo_with_remote(tmp_path / 'peer-link', 'git@github.com:frdminc/peer-link.git')
+    cp_priv = priv / 'docs' / 'handoffs' / 'HANDOFF_priv.md'
+    cp_priv.parent.mkdir(parents=True)
+    cp_priv.write_text('# Handoff\n', encoding='utf-8')
+    svc = ss.Service(tmp_path / 'state', tmp_path / 'paseo-home')
+    calls: list[str] = []
+    monkeypatch.setattr(svc, '_github_repo_visibility', lambda repo: (calls.append(repo), 'PRIVATE')[1])
+    svc._check_public_checkpoint(cp_priv, allow_public=False)
+    assert calls == ['frdminc/peer-link']
+
+    # 2. Checkpoint outside docs/handoffs/ -> never calls gh
+    calls.clear()
+    cp_other = priv / 'notes' / 'brief.md'
+    cp_other.parent.mkdir(parents=True)
+    cp_other.write_text('# Brief\n', encoding='utf-8')
+    svc._check_public_checkpoint(cp_other, allow_public=False)
+    assert calls == []
+
+    # 3. Non-github.com remote (e.g. Forgejo) -> never calls gh
+    fg = _init_repo_with_remote(tmp_path / 'mit-repo', 'https://forgejo.mit.edu/djbclark/mit.git')
+    cp_fg = fg / 'docs' / 'handoffs' / 'HANDOFF_fg.md'
+    cp_fg.parent.mkdir(parents=True)
+    cp_fg.write_text('# Handoff\n', encoding='utf-8')
+    svc._check_public_checkpoint(cp_fg, allow_public=False)
+    assert calls == []
+
+    # 4. Unknown visibility -> warns and does not block offline handoff
+    msgs: list[str] = []
+    svc_unk = ss.Service(tmp_path / 'state2', tmp_path / 'paseo-home', progress=msgs.append)
+    monkeypatch.setattr(svc_unk, '_github_repo_visibility', lambda _repo: None)
+    svc_unk._check_public_checkpoint(cp_priv, allow_public=False)
+    assert any('could not verify GitHub visibility' in m for m in msgs)
+
+
 

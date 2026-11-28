@@ -1632,3 +1632,37 @@ def test_without_a_usable_fork_the_check_error_still_passes_the_command_on_and_n
             with pytest.raises(OSError):
                 os.fstat(fd)                              # both ends are closed
     assert bool(pipes) is (fork_is == "failing")
+
+
+@pytest.mark.parametrize("command, needle", [
+    ("while true; do sleep 45; gh run list --workflow probe; done", "gh run list"),
+    ("for i in 1 2 3; do gh run view 12345 --json status; sleep 30; done", "gh run view"),
+    ("while true; do gh -R djbclark/PalmChord pr checks 1; sleep 15s; done", "gh pr checks"),
+    ("until gh pr view 12 --json state; do sleep 0.5; done", "gh pr view"),
+    ("while sleep 10; do gh run list -R djbclark/PalmChord; done", "gh run list"),
+    ("bash -c 'while true; do sleep 20; gh run view 99; done'", "gh run view"),
+    ('while true; do sleep "45"; gh run list; done', "gh run list"),
+    ("while true; do gsleep 0.5m; gh run list; done", "gh run list"),
+])
+def test_gh_sub60s_poll_loop_warns(command, needle):
+    out = run(command)
+    assert out is not None, command
+    assert out.get("permissionDecision") is None, out
+    ctx = out.get("additionalContext", "")
+    assert needle in ctx and "gh-pr-wait" in ctx and "draft PR" in ctx, ctx
+
+
+@pytest.mark.parametrize("command", [
+    "while true; do sleep 60; gh run list --workflow probe; done",
+    "while true; do sleep 120; gh run view 12345; done",
+    "while true; do sleep 2m; gh pr checks 12; done",
+    "while true; do sleep 1h; gh pr view 12; done",
+    "gh run list --workflow probe",
+    "sleep 10; gh run view 12345",
+    "while true; do sleep 5; echo ok; done",
+    "echo 'while true; do sleep 10; gh run list; done'",
+    "cat <<'EOF'\nwhile true; do sleep 10; gh run list; done\nEOF",
+])
+def test_gh_poll_loop_allowed_cases_do_not_warn(command):
+    out = run(command)
+    assert out is None or "Sub-60 s polling loop" not in out.get("additionalContext", ""), (command, out)
