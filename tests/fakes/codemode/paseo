@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""A fake `paseo terminal` (0.17.5 argument and JSON shapes, packages/cli/src/commands/terminal) for
+tests/test_claude_codemode_worker.py.
+
+The first line entered runs as a detached process (the "shell" running it) with a FIFO as stdin and a log as its screen,
+in an environment dirtied like a daemon's. Later keys go into the FIFO. $FAKE_PASEO_FAIL names a subcommand that fails.
+"""
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+state = os.environ["FAKE_CODEMODE_DIR"]
+args = sys.argv[1:]
+with open(os.path.join(state, "paseo-calls.jsonl"), "a") as fh:
+    fh.write(json.dumps(args) + "\n")
+assert args[0] == "terminal", args
+sub, rest = args[1], args[2:]
+if os.environ.get("FAKE_PASEO_HANG") == sub:
+    with open(os.path.join(state, "hang.pid"), "w") as fh:
+        fh.write(str(os.getpid()))
+    time.sleep(600)
+if os.environ.get("FAKE_PASEO_FAIL") == sub:
+    print(f"fake paseo: {sub} refused", file=sys.stderr)
+    sys.exit(1)
+fifo, screen, pidfile, linefile = (os.path.join(state, n) for n in ("in.fifo", "screen.log", "shell.pid", "line"))
+TERM_ID = "term-fake-0001"
+
+def launch(line):
+    """Run the typed line as the terminal's shell would."""
+    env = dict(os.environ, CLAUDE_CODE_ENTRYPOINT="Paseo", CLAUDECODE="1", CLAUDE_CODE_CHILD_SESSION="1",
+               PASEO_AGENT_ID="daemon-agent", PASEO_AGENT_CWD="/x", PASEO_WORKSPACE_ID="wks_daemon",
+               CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0", DAEMON_MARKER="kept")
+    stdin = os.open(fifo, os.O_RDWR)
+    assert line.startswith(" exec "), line
+    env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key",
+               ADE_CLAIM_ID="daemon-claim", ADE_COORD_ROLE="lead", REF_AGENT="daemon-ref", AGENT_ID="daemon-id",
+               CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile", PASEO_HOME="daemon-home")
+    with open(screen, "ab") as echo:  # the shell shows the line it runs
+        echo.write(f"{line}\n".encode())
+    with open(screen, "ab") as out:  # an exec'd shell leaves a session leader; the knob leaves a non-leader
+        proc = subprocess.Popen(shlex.split(line)[1:], stdin=stdin, stdout=out, stderr=out, env=env,
+                                start_new_session=not os.environ.get("FAKE_PASEO_NOT_LEADER"))
+    with open(pidfile, "w") as fh:
+        fh.write(str(proc.pid))
+
+
+if sub == "create":
+    if os.environ.get("FAKE_PASEO_SIGNAL_CREATE"):  # the caller is signalled while the daemon is creating
+        os.kill(os.getppid(), signal.SIGTERM)
+    os.mkfifo(fifo)
+    with open(screen, "w") as fh:
+        noise = os.environ.get("FAKE_PASEO_PROMPT_NOISE", "")  # text a shell prompt shows above the typed line
+        fh.write("" if os.environ.get("FAKE_PASEO_SILENT_SHELL") else f"{noise}fake% ")
+    print(json.dumps({"id": TERM_ID, "name": rest[rest.index("--name") + 1], "cwd": rest[rest.index("--cwd") + 1]}))
+    sys.exit(0)
+
+assert rest[0] == TERM_ID, rest
+if sub == "capture":
+    with open(screen, "rb") as fh:
+        text = fh.read().decode("utf-8", "replace")
+    # A real capture is the rendered screen: a cleared screen no longer shows what came before.
+    text = text.split("\x1b[2J")[-1]
+    print(json.dumps({"terminalId": TERM_ID, "lines": text.split("\n"), "totalLines": text.count("\n") + 1}))
+elif sub == "send-keys":
+    cut = rest.index("--")
+    keys = rest[cut + 1:]
+    literal = "--literal" in rest[:cut]
+    data = "".join(keys) if literal else "".join({"Enter": "\r"}.get(k, k) for k in keys)
+    if not os.path.exists(pidfile):
+        line = open(linefile).read() if os.path.exists(linefile) else ""
+        if data != "\r":
+            with open(linefile, "w") as fh:
+                fh.write(line + data)
+        elif not os.environ.get("FAKE_PASEO_NO_LAUNCH") and not os.environ.get("FAKE_PASEO_LATE_LAUNCH"):
+            launch(line)
+    else:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, data.encode())
+            os.close(fd)
+        except OSError:
+            pass
+    print(json.dumps({"terminalId": TERM_ID, "keysSent": len(keys)}))
+elif sub == "kill":
+    if os.environ.get("FAKE_PASEO_LATE_LAUNCH"):  # the shell ran the line only as the terminal was being killed
+        launch(open(linefile).read())
+        end = time.time() + 20
+        while not os.path.exists(os.path.join(state, "claude.json")) and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.2)
+    elif os.path.exists(pidfile):
+        gone = subprocess.run(["ps", "-o", "state=", "-p", open(pidfile).read()], capture_output=True, text=True)
+        if not gone.stdout.strip() or gone.stdout.startswith("Z"):  # an exec'd shell: the terminal left with it
+            print('{"error": {"code": "TERMINAL_NOT_FOUND"}}', file=sys.stderr)
+            sys.exit(1)
+        try:
+            os.kill(int(open(pidfile).read()), signal.SIGHUP)
+        except OSError:
+            pass
+    print(json.dumps({"terminalId": TERM_ID, "success": True}))
+else:
+    sys.exit(f"fake paseo: unknown {sub}")

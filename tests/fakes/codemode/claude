@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""A fake interactive `claude` for tests/test_claude_codemode_worker.py.
+
+Records its argv, environment and every byte typed at it in $FAKE_CODEMODE_DIR. $FAKE_CLAUDE picks the behaviour:
+  done (default) | blocked | noend (report written, turn never ends) | noreport | hang | exit (dies at once) |
+  stubborn (ignores /exit, SIGTERM and SIGHUP) | flood (writes 1 MB before exiting) | quote (prints the trust dialog
+  again mid-session)
+$FAKE_DIALOGS: comma list of startup dialogs, of trust,bypass (default trust). Dialog bytes copy 2.1.332's layout:
+words placed with CSI column moves, "No, exit" highlighted.
+"""
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+import tty
+
+state = os.environ["FAKE_CODEMODE_DIR"]
+scenario = os.environ.get("FAKE_CLAUDE", "done")
+argv = sys.argv[1:]
+sid = argv[argv.index("--session-id") + 1]
+prompt = argv[-1]
+typed = b""
+
+if scenario == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+if os.isatty(0):
+    tty.setraw(0)
+
+with open(os.path.join(state, "claude.json"), "w") as fh:
+    json.dump({"argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "pid": os.getpid()}, fh)
+
+
+def out(text):
+    try:
+        os.write(1, text.encode())
+    except OSError:
+        pass
+
+
+def record():
+    with open(os.path.join(state, "typed.bin"), "wb") as fh:
+        fh.write(typed)
+
+
+def read_some(wait):
+    global typed
+    if not select.select([0], [], [], wait)[0]:
+        return b""
+    try:
+        data = os.read(0, 4096)
+    except OSError:
+        data = b""
+    if not data:
+        time.sleep(min(wait, 0.05))
+    typed += data
+    record()
+    return data
+
+
+def wait_for(pattern, since, seconds=15):
+    end = time.time() + seconds
+    while not re.search(pattern, typed[since:]):
+        if time.time() > end:
+            sys.exit(f"fake claude: never got {pattern!r}")
+        read_some(0.1)
+
+
+def trust_dialog():
+    out("\x1b[2G\x1b[1mAccessing\x1b[12Gworkspace:\x1b[22m\r\r\n\r\r\n"
+        "\x1b[2GQuick\x1b[8Gsafety\x1b[15Gcheck:\x1b[22GIs\x1b[25Gthis\x1b[30Ga\x1b[32Gproject\x1b[40Gyou trust?\r\r\n"
+        "\x1b[2G\x1b[38;5;153m❯\x1b[4GNo,\x1b[8Gexit\x1b[39m\r\r\n"
+        "\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\r\r\n"
+        "\x1b[2G\x1b]8;id=a;https://example.invalid\x07Security guide\x1b]8;;\x07\r\r\n")
+
+
+def bypass_dialog():
+    out("\x1b[2GWARNING:\x1b[11GClaude Code running in Bypass\x1b[42GPermissions\x1b[54Gmode\r\r\n"
+        "\x1b[2G❯\x1b[4G1.\x1b[7GNo,\x1b[11Gexit\r\r\n\x1b[4G2.\x1b[7GYes,\x1b[12GI\x1b[14Gaccept\r\r\n"
+        "\x1b[2GBy\x1b[5Gproceeding,\x1b[17Gyou\x1b[21Gaccept\x1b[28Gall\x1b[32Gresponsibility\r\r\n")
+
+
+if os.isatty(1):
+    for query, answer in (("\x1b[6n", rb"\x1b\[1;1R"), ("\x1b[c", rb"\x1b\[\?62;22c")):
+        if os.environ.get("FAKE_QUERIES"):
+            since = len(typed)
+            out(query)
+            wait_for(answer, since)
+
+for name in filter(None, os.environ.get("FAKE_DIALOGS", "trust").split(",")):
+    since = len(typed)
+    {"trust": trust_dialog, "bypass": bypass_dialog}[name]()
+    wait_for(rb"\x1b\[B|\r", since)
+    if name == "trust":  # like the TUI, redraw the options when the highlight moves
+        out("\x1b[4G❯\x1b[6GYes,\x1b[11GI\x1b[13Gtrust\x1b[19Gthis\x1b[24Gfolder\r\r\n")
+    wait_for(rb"\r", since)
+    if b"\x1b[B" not in typed[since:].split(b"\r")[0]:
+        sys.exit("fake claude: chose No, exit")
+    out("\x1b[2J")
+
+if scenario == "exit":
+    sys.exit(1)
+if os.environ.get("FAKE_ORPHAN"):  # like an MCP server: same process group, ignores the hangup, outlives claude
+    child = subprocess.Popen(["/bin/sh", "-c", "trap '' HUP; exec sleep 60"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(state, "orphan.pid"), "w") as fh:
+        fh.write(str(child.pid))
+if scenario == "silent":  # running, but no dialog, no input box and no transcript
+    while True:
+        read_some(0.1)
+if scenario == "prompt-then-quote":  # the input box is up, no transcript, then text quoting the dialog
+    out("\x1b[2J  bypass permissions on (shift+tab to cycle)\r\n")
+    time.sleep(0.6)
+    since = len(typed)
+    out("\x1b[2J")
+    trust_dialog()
+    while True:
+        read_some(0.1)
+        with open(os.path.join(state, "typed-after-quote.bin"), "wb") as fh:
+            fh.write(typed[since:])
+
+project = os.path.join(os.path.expanduser("~"), ".claude", "projects", "-fake")
+os.makedirs(project, exist_ok=True)
+transcript = os.path.join(project, f"{sid}.jsonl")
+
+
+def log(**rec):
+    with open(transcript, "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+if os.environ.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE") == "1":
+    log(type="repl-mode", replMode=True, sessionId=sid)
+log(type="user", uuid="u1", message={"role": "user", "content": prompt})
+if scenario == "quote":
+    since = len(typed)
+    trust_dialog()
+    end = time.time() + 1.0
+    while time.time() < end:
+        read_some(0.1)
+    with open(os.path.join(state, "typed-after-quote.bin"), "wb") as fh:
+        fh.write(typed[since:])
+
+report = re.search(r"Write your full report to (.+?)\. Make the last line", prompt).group(1)
+if scenario not in ("hang", "noreport"):
+    with open(report, "w") as fh:
+        fh.write("BLOCKED: which colour?\n" if scenario == "blocked" else "# report\nall good\nDONE\n\n")
+if scenario != "hang":
+    log(type="assistant", uuid="a1",
+        message={"role": "assistant", "stop_reason": "tool_use" if scenario == "noend" else "end_turn", "content": []})
+    log(type="system", subtype="turn_duration")
+
+start = len(typed)
+while True:
+    read_some(0.1)
+    if scenario != "stubborn" and re.search(rb"/exit\r", typed[start:]):
+        break
+if scenario == "flood":
+    out("x" * (1024 * 1024))
+sys.exit(0)
