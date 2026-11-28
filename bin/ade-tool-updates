@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""ade-tool-updates — modular drop-in updater for ADE AI TUIs, extensions, and plugins.
+
+Runs executable drop-in units from `libexec/ade-updates.d/` (overridable/maskable
+from `~/.config/ade/updates.d/` like systemd `*.d` drop-ins) in lexical order.
+Every drop-in shares `bin/ade_fork_guard.py` + `config/forks.toml` so forked apps
+and plugins (`Paseo.app`, `hermes`, `djbclark/*`, `frdminc/*`, local `directory`
+plugins, local Claude marketplaces) are never overwritten.
+
+Contract for each drop-in script (regular executable file or symlink, filename
+matching `^[A-Za-z0-9][A-Za-z0-9_-]*$` — no extensions, dotfiles, or `~` backups):
+  - Receives `ADE_ROOT`, `ADE_FORKS_TOML`, `ADE_DRY_RUN` (`1` or `0`),
+    `ADE_UPDATE_STATE_DIR`, and `PYTHONPATH` containing `<ADE_ROOT>/bin`.
+  - Runs non-interactively (`stdin` from `/dev/null`).
+  - Prints structured single-line markers to stdout (all output is also logged
+    to `<state-dir>/<unit>.log`):
+      UPDATED <detail>
+      WOULD_UPDATE <detail>
+      SKIPPED <detail>
+      WARNING <detail>
+      FAILED <detail>
+  - Non-zero exit or timeout is isolated: recorded as a failure without stopping
+    later units, and causes `ade-tool-updates` to exit 1 after finishing all units.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TextIO
+
+VALID_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+DEFAULT_TIMEOUT_SEC = 600
+DEVNULL_PATH = Path("/dev/null")
+
+MARKER_PREFIXES = (
+    ("UPDATED ", "updated"),
+    ("WOULD_UPDATE ", "would_update"),
+    ("SKIPPED ", "skipped"),
+    ("WARNING ", "warnings"),
+    ("FAILED ", "failed"),
+)
+
+
+@dataclass
+class UnitSpec:
+    name: str
+    path: Path | None
+    source: str  # "repo", "override", "masked"
+
+
+@dataclass
+class UnitResult:
+    name: str
+    source: str
+    status: str  # "ok", "failed", "timeout", "masked", "skipped_filter"
+    exit_code: int | None
+    duration_s: float
+    log_path: str | None = None
+    updated: list[str] = field(default_factory=list)
+    would_update: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def resolve_ade_root() -> Path:
+    env_root = os.environ.get("ADE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    return Path(__file__).resolve().parent.parent
+
+
+def default_override_dir() -> Path:
+    env_dir = os.environ.get("ADE_UPDATES_OVERRIDE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "ade" / "updates.d"
+
+
+def default_state_dir() -> Path:
+    env_dir = os.environ.get("ADE_UPDATE_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "djbclark-ade" / "tool-updates"
+
+
+def is_mask_symlink(path: Path) -> bool:
+    if not path.is_symlink():
+        return False
+    try:
+        return os.path.realpath(path) == str(DEVNULL_PATH)
+    except OSError:
+        return False
+
+
+def is_runnable_unit(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return path.is_file() and bool(st.st_mode & 0o111)
+
+
+def discover_units(primary_dir: Path, override_dir: Path | None = None) -> list[UnitSpec]:
+    """Discover drop-in units in lexical order, applying override/mask precedence."""
+    units: dict[str, UnitSpec] = {}
+
+    if primary_dir.is_dir():
+        for entry in sorted(primary_dir.iterdir(), key=lambda p: p.name):
+            if not VALID_UNIT_NAME_RE.match(entry.name):
+                continue
+            if is_runnable_unit(entry):
+                units[entry.name] = UnitSpec(name=entry.name, path=entry, source="repo")
+
+    if override_dir is not None and override_dir.is_dir():
+        for entry in sorted(override_dir.iterdir(), key=lambda p: p.name):
+            if not VALID_UNIT_NAME_RE.match(entry.name):
+                continue
+            if is_mask_symlink(entry):
+                units[entry.name] = UnitSpec(name=entry.name, path=None, source="masked")
+            elif is_runnable_unit(entry):
+                units[entry.name] = UnitSpec(name=entry.name, path=entry, source="override")
+
+    return [units[k] for k in sorted(units.keys())]
+
+
+def unit_matches_selector(unit_name: str, selectors: set[str]) -> bool:
+    if unit_name in selectors:
+        return True
+    unprefixed = re.sub(r"^\d+[-_]", "", unit_name)
+    return unprefixed in selectors
+
+
+def parse_markers(stdout: str) -> dict[str, list[str]]:
+    parsed: dict[str, list[str]] = {
+        "updated": [],
+        "would_update": [],
+        "skipped": [],
+        "warnings": [],
+        "failed": [],
+    }
+    for line in stdout.splitlines():
+        for prefix, bucket in MARKER_PREFIXES:
+            if line.startswith(prefix):
+                parsed[bucket].append(line[len(prefix):].strip())
+                break
+    return parsed
+
+
+def append_unit_log(log_path: Path, unit_name: str, rc: int | None, stdout: str, stderr: str, error: str | None) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+        fh.write(f"\n=== {unit_name} {stamp} (exit {rc}) ===\n")
+        if stdout:
+            fh.write(stdout)
+            if not stdout.endswith("\n"):
+                fh.write("\n")
+        if stderr:
+            fh.write("--- stderr ---\n")
+            fh.write(stderr)
+            if not stderr.endswith("\n"):
+                fh.write("\n")
+        if error:
+            fh.write(f"--- runner error: {error} ---\n")
+
+
+def acquire_lock(lock_path: Path) -> TextIO | None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    return fh
+
+
+def run_unit(
+    spec: UnitSpec,
+    *,
+    ade_root: Path,
+    forks_toml: Path,
+    state_dir: Path,
+    dry_run: bool,
+    timeout: int,
+) -> UnitResult:
+    if spec.source == "masked" or spec.path is None:
+        return UnitResult(name=spec.name, source="masked", status="masked", exit_code=0, duration_s=0.0)
+
+    env = dict(os.environ)
+    env["ADE_ROOT"] = str(ade_root)
+    env["ADE_FORKS_TOML"] = str(forks_toml)
+    env["ADE_DRY_RUN"] = "1" if dry_run else "0"
+    env["ADE_UPDATE_STATE_DIR"] = str(state_dir)
+    bin_dir = str(ade_root / "bin")
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{bin_dir}:{prev_py}" if prev_py else bin_dir
+
+    log_path = state_dir / f"{spec.name}.log"
+    t0 = time.monotonic()
+    stdout = ""
+    stderr = ""
+    rc: int | None = None
+    error: str | None = None
+    status = "ok"
+
+    try:
+        proc = subprocess.run(
+            [str(spec.path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        rc = proc.returncode
+        if rc != 0:
+            status = "failed"
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        rc = 124
+        status = "timeout"
+        error = f"timed out after {timeout}s"
+    except OSError as exc:
+        rc = 127
+        status = "failed"
+        error = str(exc)
+
+    duration = round(time.monotonic() - t0, 3)
+    append_unit_log(log_path, spec.name, rc, stdout, stderr, error)
+    markers = parse_markers(stdout)
+
+    return UnitResult(
+        name=spec.name,
+        source=spec.source,
+        status=status,
+        exit_code=rc,
+        duration_s=duration,
+        log_path=str(log_path),
+        updated=markers["updated"],
+        would_update=markers["would_update"],
+        skipped=markers["skipped"],
+        warnings=markers["warnings"],
+        failed=markers["failed"],
+        error=error,
+    )
+
+
+def maybe_notify(results: list[UnitResult], *, dry_run: bool, notify_updates: bool) -> None:
+    if dry_run:
+        return
+    failed_units = [r.name for r in results if r.status in ("failed", "timeout")]
+    updated_items = [f"{r.name}: {item}" for r in results for item in r.updated]
+    if not failed_units and not (notify_updates and updated_items):
+        return
+
+    ping_bin = Path(
+        os.environ.get("ADE_TOOL_UPDATES_PING", str(Path.home() / "ops/site-public-djbclark/bin/hermes-ping"))
+    ).expanduser()
+    if not (ping_bin.is_file() and os.access(ping_bin, os.X_OK)):
+        return
+
+    parts: list[str] = []
+    if failed_units:
+        parts.append(f"failed: {', '.join(failed_units)}")
+    if updated_items:
+        parts.append(f"updated {len(updated_items)} item(s)")
+    msg = f"djbclark-ade: ade-tool-updates {'; '.join(parts)}"
+    try:
+        subprocess.run(
+            [str(ping_bin), msg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ade-tool-updates",
+        description="Run modular fork-safe ADE TUI, extension, and plugin drop-in updaters.",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Report what would update without modifying installed tools.")
+    p.add_argument("--json", action="store_true", help="Emit one machine-readable JSON summary to stdout.")
+    p.add_argument("--list", action="store_true", help="List discovered drop-in units and exit.")
+    p.add_argument("--only", action="append", default=[], metavar="UNIT", help="Run only matching unit(s) (repeatable; full or unprefixed name).")
+    p.add_argument("--skip", action="append", default=[], metavar="UNIT", help="Skip matching unit(s) (repeatable; full or unprefixed name).")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help=f"Per-unit timeout in seconds (default {DEFAULT_TIMEOUT_SEC}).")
+    p.add_argument("--notify", action="store_true", help="Send one hermes-ping notice if any unit fails.")
+    p.add_argument("--notify-updates", action="store_true", help="With --notify, also ping when items are updated.")
+    p.add_argument("--dir", type=Path, default=None, help="Primary drop-in directory (default <ADE_ROOT>/libexec/ade-updates.d).")
+    p.add_argument("--override-dir", type=Path, default=None, help="Local override/mask directory (default ~/.config/ade/updates.d).")
+    p.add_argument("--state-dir", type=Path, default=None, help="Per-unit log and lock directory.")
+    p.add_argument("--forks-toml", type=Path, default=None, help="Path to config/forks.toml.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    ade_root = resolve_ade_root()
+    primary_dir = args.dir.expanduser() if args.dir else Path(os.environ.get("ADE_UPDATES_DIR", str(ade_root / "libexec" / "ade-updates.d"))).expanduser()
+    override_dir = args.override_dir.expanduser() if args.override_dir else default_override_dir()
+    state_dir = args.state_dir.expanduser() if args.state_dir else default_state_dir()
+    forks_toml = args.forks_toml.expanduser() if args.forks_toml else (ade_root / "config" / "forks.toml")
+
+    if not primary_dir.is_dir():
+        print(f"ade-tool-updates: primary drop-in dir not found: {primary_dir}", file=sys.stderr)
+        return 2
+    if not forks_toml.is_file():
+        print(f"ade-tool-updates: forks catalog not found: {forks_toml}", file=sys.stderr)
+        return 2
+
+    units = discover_units(primary_dir, override_dir)
+
+    if args.list:
+        if args.json:
+            print(json.dumps([{"name": u.name, "source": u.source, "path": str(u.path) if u.path else None} for u in units], indent=2))
+        else:
+            for u in units:
+                target = str(u.path) if u.path else "/dev/null"
+                print(f"{u.name}\t{u.source}\t{target}")
+        return 0
+
+    only_set = {s.strip() for raw in args.only for s in raw.split(",") if s.strip()}
+    skip_set = {s.strip() for raw in args.skip for s in raw.split(",") if s.strip()}
+
+    if only_set:
+        known = {u.name for u in units} | {re.sub(r"^\d+[-_]", "", u.name) for u in units}
+        unknown = sorted(s for s in only_set if s not in known)
+        if unknown:
+            print(f"ade-tool-updates: unknown --only unit(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+
+    lock_fh = acquire_lock(state_dir / "ade-tool-updates.lock")
+    if lock_fh is None:
+        msg = "another ade-tool-updates instance holds the lock"
+        if args.json:
+            print(json.dumps({"ok": False, "locked": True, "error": msg}))
+        else:
+            print(f"ade-tool-updates: {msg}", file=sys.stderr)
+        return 3
+
+    results: list[UnitResult] = []
+    try:
+        for spec in units:
+            if only_set and not unit_matches_selector(spec.name, only_set):
+                continue
+            if skip_set and unit_matches_selector(spec.name, skip_set):
+                results.append(UnitResult(name=spec.name, source=spec.source, status="skipped_filter", exit_code=0, duration_s=0.0))
+                continue
+            results.append(
+                run_unit(
+                    spec,
+                    ade_root=ade_root,
+                    forks_toml=forks_toml,
+                    state_dir=state_dir,
+                    dry_run=args.dry_run,
+                    timeout=args.timeout,
+                )
+            )
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+    if args.notify:
+        maybe_notify(results, dry_run=args.dry_run, notify_updates=args.notify_updates)
+
+    failed_count = sum(1 for r in results if r.status in ("failed", "timeout"))
+    summary = {
+        "ok": failed_count == 0,
+        "dry_run": args.dry_run,
+        "primary_dir": str(primary_dir),
+        "override_dir": str(override_dir),
+        "state_dir": str(state_dir),
+        "failed_count": failed_count,
+        "updated_count": sum(len(r.updated) for r in results),
+        "would_update_count": sum(len(r.would_update) for r in results),
+        "units": [asdict(r) for r in results],
+    }
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        mode = "dry-run" if args.dry_run else "apply"
+        print(f"ade-tool-updates ({mode}): {len(results)} unit(s), {summary['updated_count']} updated, {summary['would_update_count']} would-update, {failed_count} failed")
+        for r in results:
+            parts = [f"{r.name} [{r.status}, {r.duration_s:.1f}s]"]
+            if r.updated:
+                parts.append(f"updated={len(r.updated)}")
+            if r.would_update:
+                parts.append(f"would_update={len(r.would_update)}")
+            if r.skipped:
+                parts.append(f"skipped={len(r.skipped)}")
+            if r.warnings:
+                parts.append(f"warnings={len(r.warnings)}")
+            if r.error:
+                parts.append(f"error={r.error}")
+            print("  " + " ".join(parts))
+            for item in r.updated:
+                print(f"    UPDATED {item}")
+            for item in r.would_update:
+                print(f"    WOULD_UPDATE {item}")
+            for item in r.warnings:
+                print(f"    WARNING {item}")
+            for item in r.failed:
+                print(f"    FAILED {item}")
+
+    return 0 if failed_count == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

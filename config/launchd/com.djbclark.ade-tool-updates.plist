@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: bin/ade-sched install replaces __ADE__ (checkout), __HOME__, __STATE__ (log dir), __ADMISSION__.
+     Daily modular fork-safe updater for ADE AI TUIs, Pi extensions, Paseo plugins, Claude plugins,
+     Codex CLI/marketplaces, and other non-brew agent CLIs (libexec/ade-updates.d/).
+     Scheduled at 03:25 local time (after 03:10 host-updates and before 03:50 context-budget).
+     Never touches Homebrew, Paseo.app, or the Hermes fork.
+     Inventoried in config/ade.toml [install.jobs] as `ade-tool-updates`; docs/ade-tool-updates.md. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-tool-updates</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-tool-updates</string><string>--</string>
+    <string>__ADE__/bin/ade-tool-updates</string>
+    <string>--notify</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>3</integer>
+    <key>Minute</key><integer>25</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/ade-tool-updates.out</string>
+  <key>StandardErrorPath</key><string>__STATE__/ade-tool-updates.err</string>
+</dict>
+</plist>

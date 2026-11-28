@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""50-codex — update standalone native Codex CLI and Codex plugin marketplaces."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+CODEX_INSTALL_URL = "https://chatgpt.com/codex/install.sh"
+
+
+def run(argv: list[str], *, input_text: str | None = None, env: dict[str, str] | None = None, timeout: int = 240) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        input=input_text,
+        stdin=None if input_text is not None else subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+
+
+def is_native_codex(codex_path: str) -> bool:
+    real = str(Path(codex_path).resolve())
+    if real.startswith(("/opt/homebrew/", "/usr/local/Cellar/", "/usr/local/Caskroom/")):
+        return False
+    return True
+
+
+def main() -> int:
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        print("SKIPPED codex (codex not on PATH)")
+        return 0
+
+    rc = 0
+
+    # 1. Native standalone Codex CLI update
+    if is_native_codex(codex_bin):
+        if DRY_RUN:
+            print(f"WOULD_UPDATE codex-cli (native installer for {codex_bin})")
+        else:
+            curl_bin = shutil.which("curl")
+            sh_bin = shutil.which("sh") or "/bin/sh"
+            if not curl_bin:
+                print("FAILED codex-cli (curl not on PATH)")
+                rc = 1
+            else:
+                dl = run([curl_bin, "-fsSL", CODEX_INSTALL_URL], timeout=60)
+                if dl.returncode != 0 or not dl.stdout.strip():
+                    print(f"FAILED codex-cli download (rc={dl.returncode}): {(dl.stderr or '').strip()[:200]}")
+                    rc = 1
+                else:
+                    env = dict(os.environ)
+                    env["CODEX_NON_INTERACTIVE"] = "1"
+                    inst = run([sh_bin, "-s"], input_text=dl.stdout, env=env, timeout=240)
+                    if inst.returncode != 0:
+                        detail = (inst.stderr or inst.stdout).strip().splitlines()
+                        first = detail[0][:240] if detail else f"exit {inst.returncode}"
+                        print(f"FAILED codex-cli native installer: {first}")
+                        rc = 1
+                    else:
+                        print("UPDATED codex-cli (native installer)")
+    else:
+        print(f"SKIPPED codex-cli ({codex_bin} is Homebrew-managed)")
+
+    # 2. Codex plugin marketplaces
+    if DRY_RUN:
+        print("WOULD_UPDATE codex-marketplaces (codex plugin marketplace upgrade)")
+    else:
+        mp = run([codex_bin, "plugin", "marketplace", "upgrade"], timeout=180)
+        if mp.returncode != 0:
+            detail = (mp.stderr or mp.stdout).strip().splitlines()
+            first = detail[0][:240] if detail else f"exit {mp.returncode}"
+            print(f"FAILED codex-marketplaces: {first}")
+            rc = 1
+        else:
+            print("UPDATED codex-marketplaces")
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

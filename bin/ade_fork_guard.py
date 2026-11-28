@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Shared fork-protection policy for ADE tool/plugin updaters.
+
+Reads `config/forks.toml` (plus hard-coded owned GitHub namespaces and protected
+forked runtimes) so every drop-in under `libexec/ade-updates.d/` enforces the
+exact same never-overwrite-a-fork boundary.
+"""
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+OWNED_GITHUB_ORGS = frozenset({"djbclark", "frdminc"})
+PROTECTED_APP_IDS = frozenset({"paseo", "hermes", "hermes-agent"})
+LOCAL_CLAUDE_MARKETPLACES = frozenset({"local", "djbclark-ade", "macroscope-local"})
+
+_GITHUB_SSH_RE = re.compile(r"^(?:git@|ssh://git@)github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/\s#?]+?)(?:\.git)?/?$", re.I)
+_GITHUB_GIT_PREFIX_RE = re.compile(r"^git:(?:https?://)?github\.com/(?P<owner>[^/]+)/(?P<repo>[^/\s#?]+?)(?:\.git)?(?:[#@].*)?$", re.I)
+_GITHUB_SLUG_RE = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?$")
+
+
+@dataclass(frozen=True)
+class ForkCatalog:
+    """Normalized set of protected component IDs, catalog IDs, and GitHub slugs."""
+
+    component_ids: frozenset[str] = field(default_factory=frozenset)
+    catalog_ids: frozenset[str] = field(default_factory=frozenset)
+    github_slugs: frozenset[str] = field(default_factory=frozenset)
+    owned_orgs: frozenset[str] = OWNED_GITHUB_ORGS
+    protected_apps: frozenset[str] = PROTECTED_APP_IDS
+
+
+def normalize_github_slug(value: str) -> str | None:
+    """Extract lowercase `owner/repo` from a GitHub URL, git: ref, or owner/repo string."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    for pat in (_GITHUB_GIT_PREFIX_RE, _GITHUB_SSH_RE):
+        m = pat.match(raw)
+        if m:
+            return f"{m.group('owner').lower()}/{m.group('repo').lower()}"
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if (parsed.hostname or "").lower() == "github.com":
+            parts = [p for p in parsed.path.strip("/").split("/") if p]
+            if len(parts) >= 2:
+                repo = parts[1][:-4] if parts[1].lower().endswith(".git") else parts[1]
+                return f"{parts[0].lower()}/{repo.lower()}"
+        return None
+    if raw.lower().startswith("github.com/"):
+        parts = [p for p in raw.split("/", 3)[1:] if p]
+        if len(parts) >= 2:
+            repo = parts[1].split("#", 1)[0].split("@", 1)[0]
+            repo = repo[:-4] if repo.lower().endswith(".git") else repo
+            return f"{parts[0].lower()}/{repo.lower()}"
+        return None
+    if not raw.startswith(("/", ".", "~", "npm:", "file:")):
+        m = _GITHUB_SLUG_RE.match(raw)
+        if m:
+            return f"{m.group('owner').lower()}/{m.group('repo').lower()}"
+    return None
+
+
+def is_local_source(value: str) -> bool:
+    """True when `value` points to a local filesystem path or file: URI."""
+    raw = (value or "").strip()
+    if not raw:
+        return False
+    return (
+        raw.startswith(("/", "~/", "./", "../", "file:"))
+        or raw in (".", "..", "~")
+    )
+
+
+def default_forks_toml(ade_root: Path | None = None) -> Path:
+    env_override = os.environ.get("ADE_FORKS_TOML", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    if ade_root is not None:
+        return ade_root / "config" / "forks.toml"
+    env_root = os.environ.get("ADE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser() / "config" / "forks.toml"
+    return Path(__file__).resolve().parent.parent / "config" / "forks.toml"
+
+
+def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
+    """Load `config/forks.toml`. Missing file raises FileNotFoundError (fail closed)."""
+    target = path if path is not None else default_forks_toml()
+    with target.open("rb") as fh:
+        data = tomllib.load(fh)
+    comp_ids: set[str] = set()
+    cat_ids: set[str] = set()
+    slugs: set[str] = set()
+    for comp in data.get("component") or []:
+        if not isinstance(comp, dict):
+            continue
+        cid = str(comp.get("id") or "").strip().lower()
+        if cid:
+            comp_ids.add(cid)
+        for item in comp.get("catalog_ids") or []:
+            s = str(item or "").strip().lower()
+            if s:
+                cat_ids.add(s)
+        for key in ("fork", "upstream"):
+            slug = normalize_github_slug(str(comp.get(key) or ""))
+            if slug:
+                slugs.add(slug)
+    return ForkCatalog(
+        component_ids=frozenset(comp_ids),
+        catalog_ids=frozenset(cat_ids),
+        github_slugs=frozenset(slugs),
+    )
+
+
+def is_protected_app(name: str, catalog: ForkCatalog) -> tuple[bool, str]:
+    key = (name or "").strip().lower()
+    if not key:
+        return False, ""
+    if key in catalog.protected_apps:
+        return True, f"protected fork/app ({key})"
+    if key in catalog.component_ids or key in catalog.catalog_ids:
+        return True, f"listed in config/forks.toml ({key})"
+    return False, ""
+
+
+def is_fork_git_source(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
+    raw = (source or "").strip()
+    if not raw:
+        return False, ""
+    if is_local_source(raw):
+        return True, "local path"
+    slug = normalize_github_slug(raw)
+    if slug:
+        owner = slug.split("/", 1)[0]
+        if owner in catalog.owned_orgs:
+            return True, f"owned fork namespace ({owner}/*)"
+        if slug in catalog.github_slugs:
+            return True, f"matches config/forks.toml ({slug})"
+    return False, ""
+
+
+def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
+    raw = (source or "").strip()
+    if not raw:
+        return True, "empty source"
+    if is_local_source(raw):
+        return True, "local extension path"
+    if raw.lower().startswith("npm:"):
+        pkg = raw[4:].strip().lower()
+        if pkg.startswith(("@djbclark/", "@frdminc/")):
+            return True, f"owned npm scope ({pkg})"
+        if pkg in catalog.component_ids or pkg in catalog.catalog_ids:
+            return True, f"listed in config/forks.toml ({pkg})"
+        return False, ""
+    return is_fork_git_source(raw, catalog)
+
+
+def is_fork_paseo_plugin(plugin: dict[str, Any], catalog: ForkCatalog) -> tuple[bool, str]:
+    """Judge a Paseo plugin row (from `plugin ls --json` or `plugin update --all --check --json`)."""
+    pid = str(plugin.get("id") or "").strip().lower()
+    if pid in catalog.component_ids or pid in catalog.catalog_ids or f"paseo-plugin-{pid}" in catalog.catalog_ids:
+        return True, f"listed in config/forks.toml ({pid})"
+
+    outcome = str(plugin.get("outcome") or "").strip().lower()
+    if outcome == "local":
+        return True, "local directory plugin"
+
+    identity = (
+        (plugin.get("current") or {}).get("identity")
+        or (plugin.get("installation") or {}).get("identity")
+        or {}
+    )
+    if isinstance(identity, dict):
+        kind = str(identity.get("kind") or "").strip().lower()
+        if kind == "directory":
+            return True, "directory plugin"
+        for field_name in ("remote", "url", "repo", "gitUrl", "path"):
+            val = identity.get(field_name)
+            if isinstance(val, str) and val.strip():
+                is_fork, reason = is_fork_git_source(val, catalog)
+                if is_fork:
+                    return True, reason
+        reg = identity.get("registry")
+        if isinstance(reg, dict):
+            reg_id = str(reg.get("id") or "").strip().lower()
+            if reg_id:
+                owner = reg_id.split("/", 1)[0]
+                if owner in catalog.owned_orgs:
+                    return True, f"owned registry namespace ({reg_id})"
+                if reg_id in catalog.github_slugs:
+                    return True, f"matches config/forks.toml ({reg_id})"
+
+    for field_name in ("remote", "url", "repo", "gitUrl", "source"):
+        val = plugin.get(field_name)
+        if isinstance(val, str) and val.strip():
+            is_fork, reason = is_fork_git_source(val, catalog)
+            if is_fork:
+                return True, reason
+
+    return False, ""
+
+
+def is_fork_claude_marketplace(name: str, meta: dict[str, Any], catalog: ForkCatalog) -> tuple[bool, str]:
+    mname = (name or "").strip().lower()
+    if mname in LOCAL_CLAUDE_MARKETPLACES:
+        return True, f"local/owned Claude marketplace ({mname})"
+    src = meta.get("source") if isinstance(meta, dict) else None
+    if isinstance(src, dict):
+        src_kind = str(src.get("source") or "").strip().lower()
+        if src_kind in ("directory", "local", "path", "file"):
+            return True, f"local directory marketplace ({mname})"
+        for field_name in ("repo", "url", "path"):
+            val = src.get(field_name)
+            if isinstance(val, str) and val.strip():
+                is_fork, reason = is_fork_git_source(val, catalog)
+                if is_fork:
+                    return True, reason
+    return False, ""
+
+
+def is_fork_claude_plugin(
+    plugin_id: str,
+    local_marketplaces: set[str] | frozenset[str],
+    catalog: ForkCatalog,
+) -> tuple[bool, str]:
+    raw = (plugin_id or "").strip()
+    if not raw:
+        return True, "empty plugin id"
+    name_part, _, market = raw.partition("@")
+    m_lower = market.strip().lower()
+    if m_lower and (m_lower in local_marketplaces or m_lower in LOCAL_CLAUDE_MARKETPLACES):
+        return True, f"from local/fork marketplace ({m_lower})"
+    p_lower = name_part.strip().lower()
+    if p_lower in catalog.component_ids or p_lower in catalog.catalog_ids:
+        return True, f"listed in config/forks.toml ({p_lower})"
+    return False, ""

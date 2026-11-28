@@ -1,0 +1,59 @@
+# ADE tool and plugin updates (`bin/ade-tool-updates`, 2026-11-28)
+
+`bin/ade-tool-updates` runs modular, fork-safe drop-in updaters for all non-Homebrew
+AI TUIs, Pi extensions, Paseo plugins, Claude Code plugins/marketplaces, Codex CLI/marketplaces,
+and other ADE agent CLIs. Host/OS package managers (Homebrew formulae & casks, including
+the `paseo` fork hold and Homebrew-installed agent casks, plus `uv` and non-ADE packages)
+stay in the host layer (`site-public-djbclark`'s `host-updates` + `host-updates.d/`,
+moving to `tendcf` once its executor is deployed), so `djbclark-ade` stays 100% Homebrew-free
+and cross-platform on macOS and Linux.
+
+## Drop-in directory contract (`libexec/ade-updates.d/`)
+
+Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
+
+- **Primary directory:** `<ADE_ROOT>/libexec/ade-updates.d/`
+- **Local override/mask directory:** `~/.config/ade/updates.d/` (a file of the same basename
+  overrides the repo unit; a symlink to `/dev/null` masks/disables it).
+- **Naming & ordering:** executable regular files or symlinks matching
+  `^[A-Za-z0-9][A-Za-z0-9_-]*$` (two-digit numeric prefix `NN-name`; no extensions,
+  dotfiles, or `~` backups), run in strict ASCII lexical order.
+- **Isolation:** each unit runs non-interactively (`stdin` from `/dev/null`) with its own
+  timeout (default 600 s) and log file (`~/.local/state/djbclark-ade/tool-updates/<unit>.log`).
+  A failed or timed-out unit does not stop later units; the runner exits `1` if any unit failed.
+- **Structured stdout markers:** `UPDATED <detail>`, `WOULD_UPDATE <detail>`,
+  `SKIPPED <detail>`, `WARNING <detail>`, `FAILED <detail>`.
+
+## Built-in drop-in units
+
+| Unit | What it updates | Fork & safety guards |
+|---|---|---|
+| `10-npm-agents` | Outdated global npm packages in `~/.local` (`pi`, `pi-acp`, ACP servers, `zcode-app-cli`, etc.) | Skips `npm`, `@djbclark/*`, `@frdminc/*`, and `config/forks.toml` entries; never touches `/opt/homebrew`. |
+| `20-pi-extensions` | Every non-fork package in `~/.pi/agent/settings.json` (`pi update --extension <src>`) + `pi update --models` | Skips local `extensions`, local paths, `djbclark/*`, `frdminc/*`, and `config/forks.toml` slugs. |
+| `30-paseo-plugins` | All installed non-fork Paseo plugins (enabled & disabled) via per-plugin `paseo plugin update <id> --yes` | Parses `paseo plugin update --all --check --json` stdout even on rc 1; skips `directory` plugins, `config/forks.toml` (`baton`, `pr-radar`, `session-recovery`, `ade-*`), and `djbclark/*`/`frdminc/*` remotes. Disabled check errors log `WARNING`; never touches `Paseo.app` or restarts the daemon. |
+| `40-claude-plugins` | Remote non-fork Claude Code marketplaces + installed non-fork plugins | Skips `local`, `djbclark-ade`, `macroscope-local`, `directory` marketplaces, and owned/forked repos. **Never passes `-y`/`--yes`** to `claude plugin update`. |
+| `50-codex` | Standalone native Codex CLI + `codex plugin marketplace upgrade` | Skips CLI self-install if `codex` resolves inside Homebrew (`/opt/homebrew`, `/usr/local/Cellar`). |
+| `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork and any `djbclark/*`/`frdminc/*` remote. |
+
+## Shared fork guard (`bin/ade_fork_guard.py`)
+
+Every drop-in imports `ade_fork_guard` (injected via `PYTHONPATH`), reading `config/forks.toml`
+(fail closed if missing) and enforcing the same protection across Pi, Paseo, Claude, npm, and git.
+
+## Usage & scheduling (`ade-sched`)
+
+```sh
+ade-tool-updates --list
+ade-tool-updates --dry-run
+ade-tool-updates --only 20-pi-extensions --only 30-paseo-plugins --dry-run
+ade-tool-updates --json
+```
+
+Scheduled via `ade-sched` (`config/launchd/com.djbclark.ade-tool-updates.plist`, daily at `03:25`,
+after `03:10` `host-updates` and before `03:50` `context-budget`):
+
+```sh
+bin/ade-sched install config/launchd/com.djbclark.ade-tool-updates.plist \
+  --ade ~/src/djbclark-ade \
+  --set __STATE__=$HOME/.local/state/djbclark-ade/tool-updates
+```

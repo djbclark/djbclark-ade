@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""60-other-agent-clis — update remaining non-brew ADE agent CLIs (dsh, macroscope, chrome-use, venicecode).
+
+Explicitly skips the Hermes fork (`~/.hermes/hermes-agent`) and any forked
+upstream repo under `djbclark/*` or `frdminc/*`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import ade_fork_guard
+
+DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+
+
+def run(argv: list[str], *, env: dict[str, str] | None = None, timeout: int = 240) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+
+
+def update_dsh() -> int:
+    rc = 0
+    pnpm = shutil.which("pnpm")
+    if pnpm:
+        lst = run([pnpm, "list", "-g", "--depth", "0", "--json"], timeout=60)
+        has_dsh = False
+        if lst.returncode == 0 and (lst.stdout or "").strip():
+            try:
+                data = json.loads(lst.stdout)
+                entries = data if isinstance(data, list) else [data]
+                for entry in entries:
+                    deps = entry.get("dependencies") if isinstance(entry, dict) else None
+                    if isinstance(deps, dict) and "@deepseek-ai/dsh" in deps:
+                        has_dsh = True
+                        break
+            except json.JSONDecodeError:
+                pass
+        if has_dsh:
+            if DRY_RUN:
+                print("WOULD_UPDATE pnpm:@deepseek-ai/dsh")
+            else:
+                up = run([pnpm, "add", "-g", "@deepseek-ai/dsh@latest"], timeout=240)
+                if up.returncode != 0:
+                    print(f"FAILED pnpm:@deepseek-ai/dsh: {(up.stderr or up.stdout).strip()[:200]}")
+                    rc = 1
+                else:
+                    print("UPDATED pnpm:@deepseek-ai/dsh")
+                repair = Path(os.environ.get("DSH_REPAIR_BIN", str(Path.home() / "ops/site-public-djbclark/bin/dsh_repair_native_binding.py"))).expanduser()
+                if repair.is_file() and os.access(repair, os.X_OK):
+                    rep = run([str(repair)], timeout=60)
+                    if rep.returncode != 0:
+                        print(f"FAILED dsh-native-binding-repair: {(rep.stderr or rep.stdout).strip()[:200]}")
+                        rc = 1
+
+    dsh_bin = shutil.which("dsh")
+    profiles_root = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh"))).expanduser() / "profiles"
+    if dsh_bin and profiles_root.is_dir():
+        for prof in sorted(profiles_root.iterdir(), key=lambda p: p.name):
+            if not prof.is_dir() or prof.name == "node_modules" or not (prof / "package.json").is_file():
+                continue
+            if DRY_RUN:
+                print(f"WOULD_UPDATE dsh-profile:{prof.name}")
+                continue
+            up = run([dsh_bin, "plugin", "--profile", prof.name, "update"], timeout=180)
+            if up.returncode != 0:
+                print(f"FAILED dsh-profile:{prof.name}: {(up.stderr or up.stdout).strip()[:200]}")
+                rc = 1
+            else:
+                print(f"UPDATED dsh-profile:{prof.name}")
+    return rc
+
+
+def update_macroscope() -> int:
+    cli = Path(os.environ.get("MACROSCOPE_BIN", str(Path.home() / ".local" / "bin" / "macroscope"))).expanduser()
+    if not (cli.is_file() and os.access(cli, os.X_OK)):
+        return 0
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    state_file = state_root / "macroscope" / "install.json"
+    if not state_file.is_file():
+        print(f"SKIPPED macroscope (no install state at {state_file})")
+        return 0
+    if DRY_RUN:
+        print("WOULD_UPDATE macroscope (CLI + plugin, MACROSCOPE_REQUIRE_CHECKSUM=1)")
+        return 0
+    env = dict(os.environ)
+    env["MACROSCOPE_REQUIRE_CHECKSUM"] = "1"
+    proc = run([str(cli), "update", "--yes"], env=env, timeout=240)
+    if proc.returncode != 0:
+        print(f"FAILED macroscope: {(proc.stderr or proc.stdout).strip()[:240]}")
+        return 1
+    print("UPDATED macroscope (CLI + plugin)")
+    return 0
+
+
+def update_chrome_use(catalog: ade_fork_guard.ForkCatalog) -> int:
+    rc = 0
+    cli = shutil.which("chrome-use")
+    if cli:
+        if DRY_RUN:
+            print("WOULD_UPDATE chrome-use (CLI + skills)")
+        else:
+            proc = run([cli, "upgrade"], timeout=180)
+            if proc.returncode != 0:
+                print(f"FAILED chrome-use upgrade: {(proc.stderr or proc.stdout).strip()[:200]}")
+                rc = 1
+            else:
+                print("UPDATED chrome-use (CLI + skills)")
+
+    repo = Path(os.environ.get("CHROME_USE_REPO", str(Path.home() / "src" / "chrome-use"))).expanduser()
+    if (repo / ".git").exists():
+        rem = run(["git", "-C", str(repo), "remote", "get-url", "origin"], timeout=15)
+        origin_url = (rem.stdout or "").strip()
+        is_fork, reason = ade_fork_guard.is_fork_git_source(origin_url, catalog)
+        if is_fork:
+            print(f"SKIPPED chrome-use-repo ({reason})")
+        elif DRY_RUN:
+            print(f"WOULD_UPDATE chrome-use-repo (git pull --ff-only {repo})")
+        else:
+            pull = run(["git", "-C", str(repo), "pull", "--ff-only", "--quiet"], timeout=120)
+            if pull.returncode != 0:
+                print(f"FAILED chrome-use-repo pull: {(pull.stderr or pull.stdout).strip()[:200]}")
+                rc = 1
+            else:
+                print("UPDATED chrome-use-repo")
+    return rc
+
+
+def update_venicecode() -> int:
+    script = Path(
+        os.environ.get("VENICECODE_UPGRADE", str(Path.home() / "ops/site-private-djbclark/bin/venicecode-upgrade"))
+    ).expanduser()
+    src = Path(os.environ.get("VENICECODE_SRC", str(Path.home() / "src" / "venicecode"))).expanduser()
+    if not (src / ".git").exists():
+        return 0
+    if not (script.is_file() and os.access(script, os.X_OK)):
+        print(f"SKIPPED venicecode ({script} missing)")
+        return 0
+    if DRY_RUN:
+        print(f"WOULD_UPDATE venicecode ({script})")
+        return 0
+    proc = run([str(script)], timeout=240)
+    if proc.returncode != 0:
+        print(f"FAILED venicecode: {(proc.stderr or proc.stdout).strip()[:200]}")
+        return 1
+    print("UPDATED venicecode")
+    return 0
+
+
+def main() -> int:
+    catalog = ade_fork_guard.load_fork_catalog()
+    hermes_repo = Path.home() / ".hermes" / "hermes-agent"
+    if hermes_repo.exists():
+        print(f"SKIPPED hermes (protected fork at {hermes_repo})")
+
+    rc = 0
+    for sub_rc in (
+        update_dsh(),
+        update_macroscope(),
+        update_chrome_use(catalog),
+        update_venicecode(),
+    ):
+        if sub_rc != 0:
+            rc = 1
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
