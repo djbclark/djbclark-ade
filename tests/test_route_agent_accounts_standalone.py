@@ -47,14 +47,15 @@ def test_several_accounts_keep_every_window_sublimit_and_reset(order):
     assert pool["sublimit_resets"]["fable"] == "2099-01-02T00:00:00+00:00"   # the later reset, for the wait message
 
 
-def test_codex_prepaid_credits_are_a_separate_pool_from_subscription():
-    # The codex provider's subscription window (pool_family default) and its
-    # OpenAI API prepaid credits (pool_family openai_api) are separate routing
-    # pools: the subscription must not be presented as authority for the
-    # prepaid API-only models gpt-6.1-sol / gpt-6-astra (2026-11-17).
+def test_codex_prepaid_credits_are_isolated_from_subscription():
+    # The codex provider's subscription window (pool_family default) powers `codex`
+    # (operator ruling + live verification 2026-11-28), and an exhausted OpenAI API
+    # prepaid balance (pool_family openai_api) must stay isolated and never poison it.
     accounts = [
         {
             "provider": "codex",
+            "vendor": "openai",
+            "pool_id": "openai:codex",
             "age_seconds": 60,
             "windows": [
                 {"label": "Codex weekly quota (2)", "pool_family": "default", "window_id": "secondary",
@@ -65,13 +66,11 @@ def test_codex_prepaid_credits_are_a_separate_pool_from_subscription():
         }
     ]
     pools = r._providers_from_accounts(accounts, 60)
-    assert pools["codex-subscription"]["remaining"] == 96.0   # subscription window keeps its headroom
-    assert pools["codex"]["remaining"] == 0.0                  # prepaid credits exhausted -> fail closed
+    assert pools["codex"]["remaining"] == 96.0   # subscription window keeps its headroom despite $0 API credits
 
 
-def test_codex_prepaid_pool_is_the_openai_api_canary():
-    assert r.canary_pool(r.BY_NAME["codex"]) == "openai_api"
-    assert r.canary_pool(r.BY_NAME["codex-subscription"]) is None
+def test_codex_subscription_is_not_an_openai_api_canary():
+    assert r.canary_pool(r.BY_NAME["codex"]) is None
 
 
 def test_one_account_is_unchanged_by_the_merge():

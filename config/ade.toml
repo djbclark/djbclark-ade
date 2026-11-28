@@ -333,57 +333,41 @@ models = { api-only = "anthropic/claude-sonnet-5-5 --effort high", judgment = "a
 
 [[service]]
 name = "codex"
-cli = "codex (newest gpt-*-astra for frontier; newest gpt-*-sol for judgment/code/research on the OpenAI API prepaid credits)"
-# The Codex CLI's OpenAI API prepaid credits (its `credits` balance) gate the API-only models
-# gpt-6.1-sol and gpt-6-astra; they do NOT bill the ChatGPT subscription. aiuse surfaces that
-# balance as the codex provider's `openai_api` pool family, distinct from the subscription
-# windows (`default` family, the codex-subscription service below). A zero/negative balance reads
-# exhausted and an unmeasured one reads unknown, so this pool fails closed and the router passes
-# off instead of borrowing the subscription window's headroom (2026-11-17, operator).
+cli = "codex (newest gpt-*-astra for frontier; newest gpt-*-sol for judgment/code/research/ui-automation; newest gpt-*-luna for bulk/mechanical on the ChatGPT/Codex subscription)"
+# The Codex/ChatGPT monthly subscription windows (aiuse `openai:codex`, pool family `default`) gate
+# the Codex CLI models — gpt-*-astra, gpt-*-sol, and gpt-*-luna. Live-verified 2026-11-28 (operator
+# ruling: `gpt-6.2-astra` runs on the monthly plan while OpenAI API prepaid credits are at $0).
+# `pool = ["codex", "default"]` keeps the separate `openai_api` prepaid credits row isolated so a $0
+# API credit balance never poisons the subscription headroom, and malformed/contradictory identity
+# rows still fail closed.
 # frontier rank 1 is a COST ordering, not a model-quality claim: astra takes a frontier slice
 # before Fable because the astra family is the cheaper one. model-tiers still ranks Fable 5.2
 # above astra, so this inverts the tier order on purpose (2026-11-16). Per-repo exceptions:
 # [dispatch.repo_overrides.REPO].frontier_order.
 # code 15 -> 13 (2026-11-21, Neon A7/H3): codex's gpt-*-sol goes ahead of cursor-auto (14) for code; ties neon (13) on rank.
-good_at = { frontier = 1, judgment = 3, code = 13, research = 13, ui-automation = 4 }
-billing = "prepaid"
-pool = ["codex", "openai_api"]
-agent = "codex"
-note = "OpenAI API prepaid credits (pool family openai_api), independent of the Codex subscription windows; frontier astra one per wave, judgment/code/research on the newest gpt-*-sol only while the prepaid balance is fresh and >= plenty_min"
-judgment_tier = true
-max_parallel = 1
-# Tolerated rather than committed: OpenAI neither permits nor
-# prohibits API-key use inside a non-OpenAI tool, and
-# tolerated is fine. The real reason to keep it out of Hermes's
-# chain is capability, not licensing — these are among the
-# strongest coding models available here, so the API credits are
-# worth reserving for coding judgment rather than spending on
-# background agent turns.
-access = "cli-only"
-# Everyday kinds (operator 2026-10-25, updated 2026-11-17): `plenty_kinds` makes those kinds
-# eligible only while the prepaid credits pool has a fresh reading of at least [routing].plenty_min
-# percent; below it (or with no fresh reading, or with no % since the balance has no limit) codex
-# is frontier-only again. gpt-6-astra stays frontier-only (`[dispatch].frontier_models`).
-plenty_kinds = ["judgment", "code", "research", "ui-automation"]
-# Families, not pinned ids (2026-11-21): the newest `gpt-*-astra` / `gpt-*-sol` the codex provider lists (gpt-6.2-astra and gpt-6.2-sol
-# today), see [routing]. Pin an older id only with a [routing.model_holds] entry.
-models = { frontier = "gpt-*-astra --effort high", judgment = "gpt-*-sol --effort high", code = "gpt-*-sol --effort medium", research = "gpt-*-sol --effort high", ui-automation = "gpt-*-sol --effort high" }
-
-# The Codex/ChatGPT subscription windows (the codex provider's `default` pool family) gate the
-# subscription models — gpt-6-luna for bulk and mechanical. These genuinely use the subscription,
-# not the OpenAI API prepaid credits above (operator 2026-11-17).
-[[service]]
-name = "codex-subscription"
-cli = "codex (gpt-6-luna for bulk/mechanical on the ChatGPT subscription)"
-good_at = { mechanical = 12, bulk = 20 }
+good_at = { frontier = 1, judgment = 3, code = 13, research = 13, ui-automation = 4, mechanical = 12, bulk = 20 }
 billing = "subscription"
 pool = ["codex", "default"]
 agent = "codex"
-note = "Codex/ChatGPT subscription windows (pool family default) gate gpt-6-luna bulk/mechanical; the gpt-*-sol / gpt-*-astra families are OpenAI-API prepaid models and live on the codex service"
+note = "Codex/ChatGPT monthly subscription windows (pool family default), isolated from OpenAI API prepaid credits; frontier astra one per wave, everyday kinds (sol/luna) only while the subscription window is fresh and >= plenty_min"
+judgment_tier = true
 max_parallel = 1
+# Tolerated rather than committed: OpenAI neither permits nor
+# prohibits subscription use inside a non-OpenAI tool, and
+# tolerated is fine. The real reason to keep it out of Hermes's
+# chain is capability, not licensing — these are among the
+# strongest coding models available here, so the weekly pool is
+# worth reserving for coding judgment rather than spending on
+# background agent turns.
 access = "cli-only"
-plenty_kinds = ["bulk", "mechanical"]
-models = { bulk = "gpt-*-luna --effort low", mechanical = "gpt-*-luna --effort low" }
+# Everyday kinds (operator 2026-10-25, updated 2026-11-28): `plenty_kinds` makes those kinds
+# eligible only while the subscription pool has a fresh reading of at least [routing].plenty_min
+# percent; below it (or with no fresh reading) codex is frontier-only again.
+# gpt-*-astra stays frontier-only (`[dispatch].frontier_models`).
+plenty_kinds = ["judgment", "code", "bulk", "mechanical", "research", "ui-automation"]
+# Families, not pinned ids (2026-11-21): the newest `gpt-*-astra` / `gpt-*-sol` / `gpt-*-luna` the codex provider lists (gpt-6.2-astra and gpt-6.2-sol
+# today), see [routing]. Pin an older id only with a [routing.model_holds] entry.
+models = { frontier = "gpt-*-astra --effort high", judgment = "gpt-*-sol --effort high", code = "gpt-*-sol --effort medium", bulk = "gpt-*-luna --effort low", mechanical = "gpt-*-luna --effort low", research = "gpt-*-sol --effort high", ui-automation = "gpt-*-sol --effort high" }
 
 # opencode-zen-free is NOT a separate provider — it is the free subset of
 # opencode-zen's models. Kept as its own row because the free and paid
