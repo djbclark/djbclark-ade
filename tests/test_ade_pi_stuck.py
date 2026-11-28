@@ -410,6 +410,55 @@ def test_venice_and_rfab_unusable_pool_marks_account_exhausted_without_path_muta
     assert [s["id"] for s in report["stuck"]] == ["r1"]
 
 
+def test_xai_oauth_maps_grok_default_without_becoming_auto_alternative() -> None:
+    """pi-grok (xai-oauth) shares the grok:default subscription pool and never becomes an auto alt() target."""
+    mod = _load_pi_stuck_module()
+    assert mod.account_of("xai-oauth/grok-4.7") == "xai-oauth"
+
+    avail = _pools(**{
+        "grok:default": (98.0, True, False),
+        "openai:openai_api": (0.0, True, False),
+    })
+    accounts = mod.quota_by_account(avail)
+    assert accounts["xai-oauth"] == {"headroom": 98.0, "usable": True, "stale": False, "pool": "grok:default"}
+
+    alt_choice = mod.alt("openai/gpt-6.1-sol", "openai", {"openai"}, accounts)
+    assert alt_choice is None or not alt_choice.startswith("pi/xai-oauth/")
+
+
+def test_xai_oauth_grok_default_healthy_and_exhausted_without_path_mutation(monkeypatch) -> None:
+    """In-process main() check: healthy grok:default clears unmapped; unusable grok:default flags stuck."""
+    import io
+
+    mod = _load_pi_stuck_module()
+    agents = [
+        {"id": "x1", "name": "grok tab", "provider": "pi/xai-oauth/grok-4.7", "status": "running"},
+    ]
+
+    monkeypatch.setattr(mod, "list_agents_rows", lambda timeout=30: agents)
+    monkeypatch.setattr(mod.sys, "argv", ["ade-pi-stuck", "--json"])
+
+    # Healthy grok:default: mapped, not unmapped, not stuck.
+    monkeypatch.setattr(mod, "j", lambda cmd, timeout=30, ok=(0,): _pools(**{"grok:default": (98.0, True, False)}))
+    buf = io.StringIO()
+    monkeypatch.setattr(mod.sys, "stdout", buf)
+    assert mod.main() == 0
+    healthy = json.loads(buf.getvalue())
+    assert healthy["unmapped"] == []
+    assert "xai-oauth" in healthy["accounts"] and "xai-oauth" not in healthy["exhausted"]
+    assert healthy["stuck"] == []
+
+    # Unusable grok:default: mapped, exhausted, flagged stuck.
+    monkeypatch.setattr(mod, "j", lambda cmd, timeout=30, ok=(0,): _pools(**{"grok:default": (0.0, False, False)}))
+    buf = io.StringIO()
+    monkeypatch.setattr(mod.sys, "stdout", buf)
+    assert mod.main() == 0
+    exhausted = json.loads(buf.getvalue())
+    assert exhausted["unmapped"] == []
+    assert "xai-oauth" in exhausted["exhausted"]
+    assert [s["id"] for s in exhausted["stuck"]] == ["x1"]
+
+
 def test_unavailable_array_marks_subaccount_exhausted_not_unmapped(monkeypatch) -> None:
     """aiuse schema 1.8 puts exhausted/near-empty pools in `unavailable` without `usable_now` (Carried 88)."""
     import io
