@@ -707,8 +707,8 @@ class Service:
             return None
         return f'{owner}/{repo}'
 
-    def _github_repo_for_checkpoint(self, path: Path) -> tuple[str, str] | None:
-        """If `path` sits under `<repo>/docs/handoffs/` of a git repo with a github.com remote, return (owner/repo, repo_name)."""
+    def _github_repos_for_checkpoint(self, path: Path) -> list[tuple[str, str]]:
+        """If `path` sits under `<repo>/docs/handoffs/` of a git repo, return unique GitHub (owner/repo, repo_name) push/fetch targets."""
         try:
             resolved = Path(os.path.realpath(path))
             top_r = subprocess.run(
@@ -716,14 +716,15 @@ class Service:
                 capture_output=True, text=True, timeout=5,
             )
             if top_r.returncode != 0 or not top_r.stdout.strip():
-                return None
+                return []
             top = Path(os.path.realpath(top_r.stdout.strip()))
             rel = resolved.relative_to(top)
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            return None
+            return []
         if len(rel.parts) < 2 or rel.parts[0].lower() != 'docs' or rel.parts[1].lower() != 'handoffs':
-            return None
-        remotes = []
+            return []
+        remotes: list[str] = []
+        config_keys: list[str] = []
         try:
             br = subprocess.run(
                 ['git', '-C', str(top), 'symbolic-ref', '--quiet', '--short', 'HEAD'],
@@ -731,30 +732,40 @@ class Service:
             )
             if br.returncode == 0 and br.stdout.strip():
                 bname = br.stdout.strip()
-                for key in (f'branch.{bname}.pushRemote', f'branch.{bname}.remote'):
-                    rr = subprocess.run(
-                        ['git', '-C', str(top), 'config', '--get', key],
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    if rr.returncode == 0 and rr.stdout.strip():
-                        remotes.append(rr.stdout.strip())
+                config_keys.extend((f'branch.{bname}.pushRemote', 'remote.pushDefault', f'branch.{bname}.remote'))
+            else:
+                config_keys.append('remote.pushDefault')
+            for key in config_keys:
+                rr = subprocess.run(
+                    ['git', '-C', str(top), 'config', '--get', key],
+                    capture_output=True, text=True, timeout=5,
+                )
+                val = rr.stdout.strip()
+                if rr.returncode == 0 and val and val not in remotes:
+                    remotes.append(val)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
         if 'origin' not in remotes:
             remotes.append('origin')
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
         for rname in remotes:
-            try:
-                ur = subprocess.run(
-                    ['git', '-C', str(top), 'remote', 'get-url', rname],
-                    capture_output=True, text=True, timeout=5,
-                )
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                continue
-            if ur.returncode == 0:
-                owner_repo = self._parse_github_owner_repo(ur.stdout)
-                if owner_repo:
-                    return owner_repo, owner_repo.split('/', 1)[1]
-        return None
+            for extra in (('--push', '--all'), ('--all',)):
+                try:
+                    ur = subprocess.run(
+                        ['git', '-C', str(top), 'remote', 'get-url', *extra, '--', rname],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    continue
+                if ur.returncode != 0:
+                    continue
+                for line in ur.stdout.splitlines():
+                    owner_repo = self._parse_github_owner_repo(line)
+                    if owner_repo and owner_repo.lower() not in seen:
+                        seen.add(owner_repo.lower())
+                        found.append((owner_repo, owner_repo.split('/', 1)[1]))
+        return found
 
     def _github_repo_visibility(self, owner_repo: str) -> str | None:
         """Query `gh repo view --json visibility -- OWNER/REPO`; returns uppercase visibility or None."""
@@ -771,27 +782,30 @@ class Service:
         return vis or None
 
     def _check_public_checkpoint(self, path: Path, *, allow_public: bool = False) -> None:
-        info = self._github_repo_for_checkpoint(path)
-        if info is None:
+        targets = self._github_repos_for_checkpoint(path)
+        if not targets:
             return
-        owner_repo, repo_name = info
-        vis = self._github_repo_visibility(owner_repo)
-        if vis == 'PUBLIC':
-            if allow_public:
-                self.progress(
-                    f'warning: checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo '
-                    f'{owner_repo} (allowed via --allow-public-checkpoint)'
+        unknown: list[str] = []
+        for owner_repo, repo_name in targets:
+            vis = self._github_repo_visibility(owner_repo)
+            if vis == 'PUBLIC':
+                if allow_public:
+                    self.progress(
+                        f'warning: checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo '
+                        f'{owner_repo} (allowed via --allow-public-checkpoint)'
+                    )
+                    return
+                raise SessionError(
+                    f'checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo {owner_repo}; '
+                    f'Tier 2 handoffs carry local paths, agent/session IDs, and operator rulings — '
+                    f'write to ~/ops/site-private/memory/handoffs/{repo_name}/ instead '
+                    f'(or pass --allow-public-checkpoint if explicitly approved)'
                 )
-                return
-            raise SessionError(
-                f'checkpoint {path} is inside docs/handoffs/ of PUBLIC GitHub repo {owner_repo}; '
-                f'Tier 2 handoffs carry local paths, agent/session IDs, and operator rulings — '
-                f'write to ~/ops/site-private/memory/handoffs/{repo_name}/ instead '
-                f'(or pass --allow-public-checkpoint if explicitly approved)'
-            )
-        if vis is None and not allow_public:
+            if vis is None:
+                unknown.append(owner_repo)
+        if unknown and not allow_public:
             self.progress(
-                f'warning: could not verify GitHub visibility of {owner_repo} for checkpoint {path}; '
+                f'warning: could not verify GitHub visibility of {", ".join(unknown)} for checkpoint {path}; '
                 f'confirm the repository is private before pushing docs/handoffs/'
             )
 

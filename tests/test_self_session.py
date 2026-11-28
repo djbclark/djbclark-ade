@@ -4674,4 +4674,30 @@ def test_private_repo_outside_docs_handoffs_and_non_github_remotes_allowed(tmp_p
     assert any('could not verify GitHub visibility' in m for m in msgs)
 
 
+def test_private_fetch_with_public_pushurl_is_refused(tmp_path, monkeypatch):
+    """Codex P2 #4727597006: a remote fetching from a private repo but pushing to a public pushurl must be refused."""
+    repo = _init_repo_with_remote(tmp_path / 'mirror-wt', 'https://github.com/frdminc/private-src.git')
+    subprocess.run(
+        ['git', '-C', str(repo), 'remote', 'set-url', '--push', '--add', 'origin', 'https://github.com/frdminc/private-src.git'],
+        check=True,
+    )
+    subprocess.run(
+        ['git', '-C', str(repo), 'remote', 'set-url', '--push', '--add', 'origin', 'https://github.com/djbclark/public-mirror.git'],
+        check=True,
+    )
+    cp = repo / 'docs' / 'handoffs' / 'HANDOFF_mirror.md'
+    cp.parent.mkdir(parents=True)
+    cp.write_text('# Handoff\n', encoding='utf-8')
+
+    svc = ss.Service(tmp_path / 'state', tmp_path / 'paseo-home',
+                     env={'PASEO_AGENT_ID': PRED, 'PASEO_WORKSPACE_ID': WS})
+    vis_map = {'frdminc/private-src': 'PRIVATE', 'djbclark/public-mirror': 'PUBLIC'}
+    seen: list[str] = []
+    monkeypatch.setattr(svc, '_github_repo_visibility', lambda r: (seen.append(r), vis_map.get(r))[1])
+
+    with pytest.raises(ss.SessionError, match=r'PUBLIC GitHub repo djbclark/public-mirror.*site-private/memory/handoffs/public-mirror/'):
+        svc.handoff(cp, quiesced=True)
+    assert 'djbclark/public-mirror' in seen
+
+
 
