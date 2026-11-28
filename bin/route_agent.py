@@ -1907,11 +1907,12 @@ def usage_from_paseo(rows: list[Any], now: datetime | None = None) -> dict[str, 
             continue
         key = _usage_service(source)
         who = _identity(row.get("id"))
-        # Paseo's native Claude report is the subscription's default pool and
-        # currently omits family metadata (verified 2026-11-12). Normalize only
-        # that source; other providers and explicit families stay fail-closed.
+        # Paseo's native Claude and Codex reports are each provider's subscription
+        # default pool and currently omit family metadata (Claude verified 2026-11-12;
+        # Codex verified 2026-11-28). Normalize only those sources; other providers
+        # and explicit families stay fail-closed.
         family = row.get("pool_family")
-        if key == "claude" and family is None:
+        if key in ("claude", "codex") and family is None:
             family = "default"
         scoped = any((svc.name == key and svc.pool_family)
                      or (svc.pool and svc.pool[0] == key) for svc in SERVICES)
@@ -3744,12 +3745,10 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
             return "cursor", "auto"
         return "cursor", "third_party"
     if agent == "codex":
-        # codex is split by billing identity: gpt-6-luna bills the ChatGPT
-        # subscription (default family), gpt-6.1-sol / gpt-6-astra bill the
-        # OpenAI API prepaid credits (openai_api family).
-        if model and "luna" in model.lower():
-            return "codex", "default"
-        return "codex", "openai_api"
+        # Codex CLI models (gpt-*-astra, gpt-*-sol, gpt-*-luna) bill the ChatGPT/Codex
+        # monthly subscription windows (`default` family, `openai:codex`), not the
+        # separate OpenAI API prepaid credits (operator ruling + live proof 2026-11-28).
+        return "codex", "default"
     if agent == "antigravity":
         # the Gemini 4 Argon window is its own aiuse pool family; Neon draws the shared Gemini family; other pools not routed
         m = (model or "").lower()

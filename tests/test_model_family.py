@@ -168,7 +168,7 @@ class TestRouteAgentResolution:
         assert r.suggest_model(svc("codex"), "frontier", {}) == "gpt-6.2-astra --effort high"
         assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort high"
         assert r.suggest_model(svc("codex"), "code", {}) == "gpt-6.2-sol --effort medium"
-        assert r.suggest_model(svc("codex-subscription"), "bulk", {}) == "gpt-6-luna --effort low"
+        assert r.suggest_model(svc("codex"), "bulk", {}) == "gpt-6-luna --effort low"
         assert r.suggest_model(svc("antigravity-neon"), "frontier", {}) == "gemini-4-neon --effort high"
         assert r.suggest_model(svc("antigravity-argon"), "frontier", {}) == "gemini-4-argon --effort high"
 
