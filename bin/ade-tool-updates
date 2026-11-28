@@ -119,26 +119,45 @@ def default_host_update_lock_path() -> Path:
     return base / "site-djbclark" / "brew.lock"
 
 
-def host_updater_lock_held(lock_path: Path) -> bool:
-    """Non-blocking probe: True iff `lock_path` exists and another process holds its flock."""
-    if not lock_path.exists():
-        return False
+def acquire_host_update_lock(lock_path: Path, *, dry_run: bool) -> tuple[bool, int | None]:
+    """Non-blocking acquisition of the shared host-updater lock (`brew_flock.py`).
+
+    Returns `(acquired, fd)`. When `acquired` is False, another host updater
+    holds the lock and this run must skip. When `acquired` is True, the caller
+    MUST hold `fd` open until all drop-ins finish so a host updater cannot
+    start mid-run. In `--dry-run`, if the lock file does not exist yet we do
+    not create it (`(True, None)`).
+    """
+    if dry_run and not lock_path.exists():
+        return True, None
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDONLY if dry_run else (os.O_CREAT | os.O_RDWR)
+        fd = os.open(str(lock_path), flags, 0o600)
     except OSError:
-        return False
+        return True, None
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN):
-                return True
-            return False
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-    finally:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
         os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False, None
+        return True, None
+    return True, fd
+
+
+def release_host_update_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def is_mask_symlink(path: Path) -> bool:
@@ -267,8 +286,17 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
                 proc.kill()
             except OSError:
                 pass
-        out, err = proc.communicate()
-        return out or "", err or ""
+        try:
+            out, err = proc.communicate(timeout=KILL_GRACE_SEC)
+            return out or "", err or ""
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            return "", ""
 
 
 def run_unit(
@@ -440,7 +468,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ade-tool-updates: unknown --only unit(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
 
-    if host_updater_lock_held(host_lock):
+    host_ok, host_fd = acquire_host_update_lock(host_lock, dry_run=args.dry_run)
+    if not host_ok:
         msg = f"host updater holds lock ({host_lock}); skipping to avoid concurrent writes"
         if args.json:
             print(json.dumps({
@@ -460,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
 
     lock_fh = acquire_lock(state_dir / "ade-tool-updates.lock")
     if lock_fh is None:
+        release_host_update_lock(host_fd)
         msg = "another ade-tool-updates instance holds the lock"
         if args.json:
             print(json.dumps({"ok": False, "locked": True, "error": msg}))
@@ -490,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         finally:
             lock_fh.close()
+        release_host_update_lock(host_fd)
 
     if args.notify:
         maybe_notify(results, dry_run=args.dry_run, notify_updates=args.notify_updates)

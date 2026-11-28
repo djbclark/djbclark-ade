@@ -160,6 +160,7 @@ def test_runner_executes_with_isolation_timeout_dry_run_and_lock(tmp_path: Path)
             "--override-dir", str(override),
             "--state-dir", str(state),
             "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "host.lock"),
             "--dry-run", "--json",
         ],
         capture_output=True, text=True, check=False,
@@ -185,6 +186,7 @@ def test_runner_executes_with_isolation_timeout_dry_run_and_lock(tmp_path: Path)
             "--override-dir", str(override),
             "--state-dir", str(state),
             "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(tmp_path / "host.lock"),
             "--only", "after", "--json",
         ],
         capture_output=True, text=True, check=False,
@@ -205,6 +207,7 @@ def test_runner_executes_with_isolation_timeout_dry_run_and_lock(tmp_path: Path)
                     "--override-dir", str(override),
                     "--state-dir", str(state),
                     "--forks-toml", str(FORKS_TOML),
+                    "--host-lock", str(tmp_path / "host.lock"),
                     "--json",
                 ],
                 capture_output=True, text=True, check=False,
@@ -478,6 +481,60 @@ def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
     # Grandchild must be dead (os.kill(gpid, 0) raises ProcessLookupError).
     with pytest.raises(ProcessLookupError):
         os.kill(gpid, 0)
+
+
+def test_run_safe_timeout_kills_descendant_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "inner-child.pid"
+    res = ade_fork_guard.run_safe(
+        ["/bin/sh", "-c", f"sleep 45 &\necho $! > '{pid_file}'\nwait\n"],
+        timeout=1,
+    )
+    assert res.returncode == 124
+    assert "timed out" in res.stderr
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(gpid, 0)
+
+
+def test_runner_holds_host_lock_during_dropin_execution(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    override = tmp_path / "override"
+    state = tmp_path / "state"
+    primary.mkdir()
+    override.mkdir()
+    host_lock = tmp_path / "shared-brew.lock"
+    probe_out = tmp_path / "lock-held.txt"
+    _write_exec(
+        primary / "10-check-lock",
+        f"""#!/usr/bin/env python3
+import errno, fcntl, os
+fd = os.open({str(host_lock)!r}, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as exc:
+    open({str(probe_out)!r}, "w").write("held" if exc.errno in (errno.EACCES, errno.EAGAIN) else "other")
+else:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    open({str(probe_out)!r}, "w").write("unlocked")
+finally:
+    os.close(fd)
+""",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable, str(RUNNER_CLI),
+            "--dir", str(primary),
+            "--override-dir", str(override),
+            "--state-dir", str(state),
+            "--forks-toml", str(FORKS_TOML),
+            "--host-lock", str(host_lock),
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert probe_out.read_text() == "held"
 
 
 def test_dropin_10_npm_skips_symlink_and_non_registry_packages(tmp_path: Path, monkeypatch, capsys) -> None:

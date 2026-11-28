@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Shared fork-protection policy for ADE tool/plugin updaters.
 
 Reads `config/forks.toml` (plus hard-coded owned GitHub namespaces and protected
@@ -9,12 +8,47 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+_KILL_GRACE_SEC = 5.0
+
+
+def _terminate_pg(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        out, err = proc.communicate(timeout=_KILL_GRACE_SEC)
+        return out or "", err or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            out, err = proc.communicate(timeout=_KILL_GRACE_SEC)
+            return out or "", err or ""
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            return "", ""
 
 
 def run_safe(
@@ -25,26 +59,19 @@ def run_safe(
     cwd: Path | str | None = None,
     timeout: int = 240,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an argv list with timeout/OSError isolation so one hung tool never aborts a drop-in."""
+    """Run an argv list in its own process group with timeout/OSError isolation."""
     try:
-        return subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            input=input_text,
-            stdin=None if input_text is not None else subprocess.DEVNULL,
-            capture_output=True,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=env,
             cwd=cwd,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
-            args=argv,
-            returncode=124,
-            stdout="",
-            stderr=f"timed out after {timeout}s",
+            start_new_session=True,
         )
     except OSError as exc:
         return subprocess.CompletedProcess(
@@ -52,6 +79,24 @@ def run_safe(
             returncode=127,
             stdout="",
             stderr=str(exc),
+        )
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=proc.returncode,
+            stdout=out or "",
+            stderr=err or "",
+        )
+    except subprocess.TimeoutExpired:
+        out, err = _terminate_pg(proc)
+        detail = f"timed out after {timeout}s"
+        stderr = f"{err}\n{detail}".strip() if err else detail
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=124,
+            stdout=out,
+            stderr=stderr,
         )
 
 
