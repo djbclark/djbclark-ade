@@ -492,21 +492,58 @@ def utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def notify_operator(text: str) -> bool:
-    """`hermes-ping TEXT` (or $REVIEW_LAUNCH_NOTIFY); False and a note when it is missing or fails: the run dir's
-    ASK.txt is the record either way."""
+def start_notify_operator(text: str) -> subprocess.Popen | None:
+    """Start `hermes-ping TEXT` (or $REVIEW_LAUNCH_NOTIFY) on the caller's thread so the child inherits
+    an unblocked signal mask (R2-1); returns None and logs a note when missing or exec fails."""
     binary = shutil.which(os.environ.get("REVIEW_LAUNCH_NOTIFY") or "hermes-ping")
     if not binary:
         note("no hermes-ping on PATH: the operator was not pinged (see ASK.txt in the run dir)")
+        return None
+    try:
+        return subprocess.Popen(
+            [binary, text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError as e:
+        note(f"hermes-ping failed: {e}")
+        return None
+
+
+def reap_notify_operator(proc: subprocess.Popen | None, timeout: float = 60.0) -> bool:
+    """Wait up to `timeout` seconds for a started notifier process; kill its process group on timeout."""
+    if proc is None:
         return False
     try:
-        r = subprocess.run([binary, text], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        note(f"hermes-ping failed: {e}")
+        return False
     except (OSError, subprocess.SubprocessError) as e:
         note(f"hermes-ping failed: {e}")
         return False
-    if r.returncode != 0:
-        note(f"hermes-ping exited {r.returncode}")
-    return r.returncode == 0
+    if rc != 0:
+        note(f"hermes-ping exited {rc}")
+    return rc == 0
+
+
+def notify_operator(text: str) -> bool:
+    """`hermes-ping TEXT` (or $REVIEW_LAUNCH_NOTIFY); False and a note when it is missing or fails: the run dir's
+    ASK.txt is the record either way."""
+    return reap_notify_operator(start_notify_operator(text))
+
+
+_DEFAULT_NOTIFY_OPERATOR = notify_operator
 
 
 class PauseCtl:
@@ -1015,12 +1052,23 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
                f"more is being paid for. Resume: review-launch resume {ctl.dir} [--extend SECONDS]; abort (keeps the "
                f"notes): review-launch abort {ctl.dir}. Unanswered in {ctl.pause_max:g} s it aborts.")
         write_private(ctl.dir / "ASK.txt", ask + "\n")
-        # Run notifier in a daemon thread (with SIGNALS masked) so a slow/hung hermes-ping never delays check_signal() (Carried 112a/L2).
-        def _run_notify() -> None:
-            _mask_block()
-            notify_operator(ask)
+        # Start hermes-ping on the main thread (unblocked signal mask, R2-1) and reap it in a masked daemon thread
+        # so a slow/hung ping never delays check_signal() (Carried 112a/L2). If a test monkeypatched notify_operator,
+        # run the stub in a daemon thread instead.
+        if notify_operator is _DEFAULT_NOTIFY_OPERATOR:
+            notify_proc = start_notify_operator(ask)
 
-        threading.Thread(target=_run_notify, daemon=True).start()
+            def _reap_notify() -> None:
+                _mask_block()
+                reap_notify_operator(notify_proc)
+
+            threading.Thread(target=_reap_notify, daemon=True).start()
+        else:
+            def _run_notify_stub() -> None:
+                _mask_block()
+                notify_operator(ask)
+
+            threading.Thread(target=_run_notify_stub, daemon=True).start()
         while True:
             dec = read_json(ctl.dir / "decision.json")
             if dec and dec.get("decision") in ("resume", "abort"):

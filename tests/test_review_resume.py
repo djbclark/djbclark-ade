@@ -963,6 +963,56 @@ def test_sigterm_during_pause_is_not_blocked_by_a_slow_notify_operator(world, tm
     assert time.monotonic() - t0 < 5.0, "SIGTERM waited for slow notify_operator"
 
 
+def test_pause_notifier_child_inherits_unblocked_sigterm(world, tmp_path, monkeypatch, outer_signals):
+    """R2-1 regression: the real REVIEW_LAUNCH_NOTIFY subprocess started during pause_and_wait must NOT inherit
+    blocked SIGTERM/SIGHUP/SIGINT (otherwise hermes-ping's `timeout 3` hangs indefinitely)."""
+    import threading
+
+    mod = load_launcher()
+    out_file = tmp_path / "notify-term-check.txt"
+    script = tmp_path / "fake-hermes-ping.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "p = subprocess.Popen(['/bin/sleep', '20'])\n"
+        "time.sleep(0.1)\n"
+        "p.terminate()\n"
+        "try:\n"
+        "    rc = p.wait(timeout=2.0)\n"
+        "    Path(sys.argv[0]).with_name('notify-term-check.txt').write_text(f'terminated:{rc}\\n')\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    p.kill()\n"
+        "    p.wait()\n"
+        "    Path(sys.argv[0]).with_name('notify-term-check.txt').write_text('blocked\\n')\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("REVIEW_LAUNCH_NOTIFY", str(script))
+
+    ev_dir = tmp_path / "ev-notify-mask"
+    ev_dir.mkdir()
+    mod.update_launch(ev_dir, schema=1, state="running", pid=os.getpid(), pid_started=mod.proc_start(os.getpid()))
+    ctl = mod.PauseCtl(ev_dir, on_timeout=True, pause_max=30.0)
+
+    def abort_after_check():
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end and not out_file.exists():
+            time.sleep(0.05)
+        (ev_dir / "decision.json").write_text(json.dumps({"decision": "abort"}))
+
+    t = threading.Thread(target=abort_after_check, daemon=True)
+    t.start()
+    try:
+        argv = stub_claude(tmp_path, world.wt, [], tail=60)
+        run = mod.run_claude(argv, os.path.realpath(world.wt), "review", 0.3, evidence_dir=ev_dir / "evid", ctl=ctl)
+    finally:
+        t.join(timeout=5.0)
+        mod.update_launch(ev_dir, state="finished")
+    assert run.pause_aborted
+    assert out_file.exists(), "notifier did not run"
+    assert out_file.read_text().strip().startswith("terminated:"), out_file.read_text()
+
+
 def test_a_failing_final_kill_still_restores_the_callers_handlers(world, tmp_path, monkeypatch, outer_signals):
     mod = load_launcher()
     seen = []
