@@ -804,24 +804,28 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
     # caller's own handler is back and claude is dead.
     pending: list[int] = []
     _can_mask = hasattr(signal, "pthread_sigmask")
-    if _can_mask:
-        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+
+    def _mask_block():
+        return signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS) if _can_mask else None
+
+    def _mask_restore(prev) -> None:
+        if _can_mask and prev is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+
+    prev_mask = _mask_block()
     try:
         old = {s: signal.signal(s, lambda signum, _frame: pending.append(signum)) for s in SIGNALS}
     finally:
-        if _can_mask:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        _mask_restore(prev_mask)
     seen = 0           # recorded signals already turned into Interrupted
 
     def restore_signals() -> None:
-        if _can_mask:
-            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        prev = _mask_block()
         try:
             for s, h in old.items():
                 signal.signal(s, h)
         finally:
-            if _can_mask:
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+            _mask_restore(prev)
 
     def close_streams() -> None:
         try:
@@ -853,6 +857,7 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
     lines: queue.Queue = queue.Queue()
 
     def reader() -> None:
+        _mask_block()  # keep SIGNALS on the main thread so pthread_sigmask around restore_signals() is effective (L2)
         for raw in iter(proc.stdout.readline, b""):
             lines.put(raw)
         lines.put(None)
@@ -1010,8 +1015,12 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
                f"more is being paid for. Resume: review-launch resume {ctl.dir} [--extend SECONDS]; abort (keeps the "
                f"notes): review-launch abort {ctl.dir}. Unanswered in {ctl.pause_max:g} s it aborts.")
         write_private(ctl.dir / "ASK.txt", ask + "\n")
-        # Run notifier in a daemon thread so a slow/hung hermes-ping (up to 60 s) never delays check_signal() (Carried 112a).
-        threading.Thread(target=notify_operator, args=(ask,), daemon=True).start()
+        # Run notifier in a daemon thread (with SIGNALS masked) so a slow/hung hermes-ping never delays check_signal() (Carried 112a/L2).
+        def _run_notify() -> None:
+            _mask_block()
+            notify_operator(ask)
+
+        threading.Thread(target=_run_notify, daemon=True).start()
         while True:
             dec = read_json(ctl.dir / "decision.json")
             if dec and dec.get("decision") in ("resume", "abort"):

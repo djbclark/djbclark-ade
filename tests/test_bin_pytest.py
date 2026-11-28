@@ -48,7 +48,10 @@ class BinPytestTests(unittest.TestCase):
         self.assertEqual(mod.command(["tests/test_bin_pytest.py"]), [*prefix, "tests/test_bin_pytest.py", "-q"])
         self.assertEqual(mod.command(["tests/test_bin_pytest.py", "-vv"]), [*prefix, "tests/test_bin_pytest.py", "-vv"])
         self.assertEqual(mod.command(["tests/test_bin_pytest.py", "-q"]), [*prefix, "tests/test_bin_pytest.py", "-q"])
-        self.assertEqual(mod.command(["--", "tests/test_bin_pytest.py"]), [*prefix, "--", "tests/test_bin_pytest.py", "-q"])
+        self.assertEqual(mod.command(["tests/test_bin_pytest.py", "-xvs"]), [*prefix, "tests/test_bin_pytest.py", "-xvs"])
+        self.assertEqual(mod.command(["--pyargs", "pkg"]), [*prefix, "--pyargs", "pkg", "-q"])
+        self.assertEqual(mod.command(["--", "tests/test_bin_pytest.py"]), [*prefix, "-q", "--", "tests/test_bin_pytest.py"])
+        self.assertEqual(mod.command(["-k", "foo", "--"]), [*prefix, "tests/", "-k", "foo", "-q", "--"])
 
 
 if __name__ == "__main__":

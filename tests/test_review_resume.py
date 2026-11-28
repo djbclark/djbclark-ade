@@ -941,6 +941,8 @@ def test_sigterm_during_pause_is_not_blocked_by_a_slow_notify_operator(world, tm
 
     monkeypatch.setattr(mod, "notify_operator", slow_notify)
     ev_dir = tmp_path / "ev-pause"
+    ev_dir.mkdir()
+    mod.update_launch(ev_dir, schema=1, state="running", pid=os.getpid(), pid_started=mod.proc_start(os.getpid()))
     ctl = mod.PauseCtl(ev_dir, on_timeout=True, pause_max=60.0)
 
     def send_stop():
@@ -952,10 +954,11 @@ def test_sigterm_during_pause_is_not_blocked_by_a_slow_notify_operator(world, tm
     t0 = time.monotonic()
     try:
         argv = stub_claude(tmp_path, world.wt, [], tail=60)
-        run = mod.run_claude(argv, os.path.realpath(world.wt), "review", 0.4, evidence_dir=ev_dir, ctl=ctl)
+        run = mod.run_claude(argv, os.path.realpath(world.wt), "review", 0.4, evidence_dir=ev_dir / "evid", ctl=ctl)
     finally:
         release.set()
         t.join(timeout=2.0)
+        mod.update_launch(ev_dir, state="finished")  # lets the pause watchdog exit cleanly (N3)
     assert run.exit == 3 and "interrupted (signal" in run.reason
     assert time.monotonic() - t0 < 5.0, "SIGTERM waited for slow notify_operator"
 
