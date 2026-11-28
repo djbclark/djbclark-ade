@@ -328,6 +328,26 @@ def test_launcher_that_starts_after_the_timeout_is_ended(rig):
     assert_gone(rig.claude()["pid"])
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_dialog_text_above_the_exec_line_is_not_a_dialog(rig, accept):
+    rig.trust(rig.cwd)
+    noise = "Quick safety check:\n \u276f No, exit\n   Yes, I trust this folder\n"
+    proc, result = rig.run(mode="paseo", accept=accept, FAKE_CLAUDE="silent", FAKE_DIALOGS="",
+                           FAKE_PASEO_PROMPT_NOISE=noise, ADE_CODEMODE_STARTUP_S="3")
+    assert (proc.returncode, result["status"]) == (1, "error"), proc.stderr
+    assert "no transcript" in result["error"]
+    assert b"\r" not in rig.typed() and b"\x1b[B" not in rig.typed()
+
+
+def test_below_line():
+    mark = "/tmp/x/launch"
+    assert W.below_line("above\n$  exec /tmp/x/launch\nbelow\n", mark) == "below\n"
+    assert W.below_line("above\n$  exec /tmp/x/lau\nnch\nbelow", mark) == "below"
+    assert W.below_line("exec /tmp/x/launch\nmid\nexec /tmp/x/launch\nlast", mark) == "last"
+    assert W.below_line("exec /tmp/x/launch", mark) == ""
+    assert W.below_line("claude cleared the screen", mark) == "claude cleared the screen"
+
+
 def test_pty_start_after_the_deadline_forks_nothing():
     session = W.PtySession(["/bin/sh"], "/", {})
     with pytest.raises(W.DeadlineExpired):
@@ -364,10 +384,11 @@ def test_child_gets_default_sigpipe(rig, mode):
 
 @pytest.mark.parametrize("mode", ["pty", "paseo"])
 def test_keep_env(rig, mode):
-    proc, result = rig.run("--keep-env", "OMP_PROFILE", "--permission-mode", "plan", mode=mode)
+    proc, result = rig.run("--keep-env", "PASEO_HOME", "--permission-mode", "plan", mode=mode)
     assert result["status"] == "done", proc.stderr
     env = rig.claude()["env"]
-    assert env["OMP_PROFILE"] == ("parent-profile" if mode == "pty" else "daemon-profile")
+    assert env["PASEO_HOME"] == ("/parent/.paseo" if mode == "pty" else "daemon-home")
+    assert "OMP_PROFILE" not in env
     assert "ANTHROPIC_API_KEY" not in env and "CODEX_THREAD_ID" not in env and "ADE_CLAIM_ID" not in env
     assert rig.claude()["argv"][4:6] == ["--permission-mode", "plan"]
     assert "--dangerously-skip-permissions" not in rig.claude()["argv"]
@@ -375,7 +396,8 @@ def test_keep_env(rig, mode):
 
 @pytest.mark.parametrize("extra", [
     ["--keep-env", "CLAUDE_CONFIG_DIR"], ["--keep-env", "CLAUDE_CODE_ENTRYPOINT"], ["--keep-env", "A=B"],
-    ["--keep-env", "ANTHROPIC_API_KEY"], ["--keep-env", "ADE_CLAIM_ID"], ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
+    ["--keep-env", "ANTHROPIC_API_KEY"], ["--keep-env", "ADE_CLAIM_ID"],
+    ["--keep-env", "CLAUDE_CODE_USE_BEDROCK"], ["--keep-env", "ACP_OPERATOR_APPROVED"], ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
 ])
 def test_bad_arguments_are_refused(rig, extra):
     proc, result = rig.run(*extra)
@@ -388,6 +410,8 @@ def test_bad_arguments_are_refused(rig, extra):
     "CLAUDECODE", "CODEX_THREAD_ID", "HERDR_PANE_ID", "ACP_RUN_AGENT", "ADE_CLAIM_ID", "ADE_COORD_ROLE", "REF_AGENT",
     "AGENT_ID", "CURSOR_CONVERSATION_ID", "TERM_SESSION_ID", "ITERM_SESSION_ID", "ANTHROPIC_API_KEY",
     "ANTHROPIC_BASE_URL", "ANTHROPIC_SOMETHING_NEW", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "ACP_OPERATOR_APPROVED", "OMP_PROFILE",
 ])
 def test_identity_and_credential_names_are_never_kept(name):
     assert W.never_keep(name)

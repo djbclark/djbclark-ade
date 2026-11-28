@@ -54,11 +54,10 @@ ENV_DENY_NAMES = ("TERM_SESSION_ID", "ITERM_SESSION_ID", "ADE_CLAIM_ID", "ADE_CO
 # process; ACP_RUN_AGENT keeps the worker an agent for the ADE git guard.
 ENV_FORCED = {"PASEO_AGENT_ID": "", "ACP_RUN_AGENT": "1"}
 # --keep-env cannot restore these: the tool sets the first two, and reads transcripts and trust from the default config dir.
-# --keep-env refuses these, with no override: what the tool sets or reads, identity, and Anthropic credentials or routes.
-ENV_NEVER_KEEP_PREFIXES = ("ANTHROPIC_", "CODEX_", "HERDR_", "PASEO_AGENT_")
-ENV_NEVER_KEEP = ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CONFIG_DIR", "CLAUDECODE",
-                  "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_OAUTH_TOKEN",
-                  "PASEO_WORKSPACE_ID", *ENV_FORCED, *ENV_DENY_NAMES)
+# --keep-env refuses these, with no override: what the tool sets or reads, identity, Claude Code's provider switches,
+# operator approvals (ACP_*) and Anthropic credentials or routes.
+ENV_NEVER_KEEP_PREFIXES = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_AGENT_")
+ENV_NEVER_KEEP = ("PASEO_WORKSPACE_ID", *ENV_DENY_NAMES)
 MAIN_PROMPT_MARKERS = ("shift+tabtocycle", "?forshortcuts")  # the input box footer, squashed
 BLOCKED_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 MODEL_RE = re.compile(r"[A-Za-z0-9._\[\]-]+")
@@ -238,6 +237,15 @@ def squash(text):
 def trust_marked(screen):
     flat = squash(screen)
     return any(marker in flat for marker in TRUST_MARKERS)
+
+
+def below_line(screen, mark):
+    """`screen` below the last line holding `mark` (matched ignoring whitespace, so wrapped counts), else all of it."""
+    pattern = r"\s*".join(map(re.escape, "".join(mark.split())))
+    ends = [m.end() for m in re.finditer(pattern, screen)]
+    if not ends:
+        return screen
+    return screen[ends[-1]:].partition("\n")[2]
 
 
 def match_dialog(screen, handled):
@@ -627,7 +635,7 @@ class PaseoSession:
         if not self.paseo:
             raise WorkerError(f"paseo not found: {self.paseo_bin}")
         self.tmp = tempfile.mkdtemp(prefix="claude-codemode-")
-        launcher = os.path.join(self.tmp, "launch")
+        launcher = self.launcher = os.path.join(self.tmp, "launch")
         self.pidfile = os.path.join(self.tmp, "pid")
         fd = os.open(launcher, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
         with os.fdopen(fd, "w") as fh:
@@ -671,7 +679,8 @@ class PaseoSession:
         time.sleep(wait)
         if want_screen:
             try:
-                self.screen = self._capture()
+                # Dialogs are drawn below the typed ` exec` line; the shell prompt above it is not claude's.
+                self.screen = below_line(self._capture(), self.launcher)
             except WorkerError:
                 if self._alive():
                     raise

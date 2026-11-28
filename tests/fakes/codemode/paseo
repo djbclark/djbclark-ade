@@ -38,7 +38,9 @@ def launch(line):
     assert line.startswith(" exec "), line
     env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key",
                ADE_CLAIM_ID="daemon-claim", ADE_COORD_ROLE="lead", REF_AGENT="daemon-ref", AGENT_ID="daemon-id",
-               CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile")
+               CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile", PASEO_HOME="daemon-home")
+    with open(screen, "ab") as echo:  # the shell shows the line it runs
+        echo.write(f"{line}\n".encode())
     with open(screen, "ab") as out:  # an exec'd shell leaves a session leader; the knob leaves a non-leader
         proc = subprocess.Popen(shlex.split(line)[1:], stdin=stdin, stdout=out, stderr=out, env=env,
                                 start_new_session=not os.environ.get("FAKE_PASEO_NOT_LEADER"))
@@ -51,7 +53,8 @@ if sub == "create":
         os.kill(os.getppid(), signal.SIGTERM)
     os.mkfifo(fifo)
     with open(screen, "w") as fh:
-        fh.write("" if os.environ.get("FAKE_PASEO_SILENT_SHELL") else "fake% ")
+        noise = os.environ.get("FAKE_PASEO_PROMPT_NOISE", "")  # text a shell prompt shows above the typed line
+        fh.write("" if os.environ.get("FAKE_PASEO_SILENT_SHELL") else f"{noise}fake% ")
     print(json.dumps({"id": TERM_ID, "name": rest[rest.index("--name") + 1], "cwd": rest[rest.index("--cwd") + 1]}))
     sys.exit(0)
 

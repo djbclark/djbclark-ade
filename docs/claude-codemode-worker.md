@@ -45,11 +45,10 @@ reaches it. Two variables are then set: `PASEO_AGENT_ID` to the empty string, wh
 caller's id from an ancestor process, and `ACP_RUN_AGENT=1`, so the worker still counts as an agent for the ADE git
 guard. `CLAUDE_CODE_ENTRYPOINT` is never set.
 
-`--keep-env` refuses, with no override: `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CONFIG_DIR`, the Code Mode variable,
-`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`,
-`CODEX_*`, `HERDR_*`, `PASEO_AGENT_*`, `PASEO_WORKSPACE_ID`, `ACP_RUN_AGENT` and every name in the list above from
-`TERM_SESSION_ID` on. Other variables, other secrets included, are inherited. In paseo mode the terminal inherits the daemon's environment, so a
-mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (the leading space keeps
+`--keep-env` refuses, with no override: every `CLAUDE*`, `ANTHROPIC_*`, `CODEX_*`, `HERDR_*`, `ACP_*`, `OMP_*` and
+`PASEO_AGENT_*` name, `PASEO_WORKSPACE_ID`, and every name in the list above from `TERM_SESSION_ID` on. That leaves the
+other `PASEO_*` names, such as `PASEO_HOME`. Other variables, other secrets included, are inherited. In paseo mode the
+terminal inherits the daemon's environment, so a mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (the leading space keeps
 it out of history where the shell ignores space-prefixed lines), and the launcher execs claude as a process-group
 leader. Because of `exec`, claude's exit closes the terminal (a
 `TERMINAL_NOT_FOUND` from the final kill is expected).
@@ -107,6 +106,7 @@ printed with `--json`.
   anything that is not a git work-tree root (a linked worktree counts).
 - The **bypass-permissions confirmation** is answered without a flag. Accepting it is a global setting
   (`skipDangerousModePermissionPrompt`): it does not appear again in any session.
+- In paseo mode only the screen below the typed ` exec` line is matched, not the shell prompt above it.
 - A startup screen with any trust-dialog wording is never treated as another dialog; without `--accept-trust` it ends
   the run. The bypass confirmation is matched only on its full warning title and sentence.
 - Dialogs are matched on their specific text with "No, exit" highlighted, only before the session has a transcript,
