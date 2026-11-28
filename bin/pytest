@@ -26,12 +26,61 @@ from pathlib import Path
 DEPS = ["pytest", "pyyaml"]
 ROOT = Path(os.path.realpath(__file__)).parent.parent
 
+# Pytest options that consume a separate following argument (so their value is not mistaken for a test path).
+_VALUE_OPTS = frozenset({
+    "-c", "-k", "-m", "-n", "-o", "-p", "-r", "-W",
+    "--basetemp", "--capture", "--color", "--confcutdir", "--deselect",
+    "--durations", "--durations-min", "--ignore", "--ignore-glob",
+    "--import-mode", "--junitxml", "--junit-prefix", "--lfnf",
+    "--log-auto-indent", "--log-cli-date-format", "--log-cli-format",
+    "--log-cli-level", "--log-date-format", "--log-file",
+    "--log-file-date-format", "--log-file-format", "--log-file-level",
+    "--log-format", "--log-level", "--maxfail", "--override-ini",
+    "--pyargs", "--rootdir", "--show-capture", "--tb", "--verbosity",
+})
+
+
+def _has_explicit_target(args: list[str]) -> bool:
+    """True when `args` already names at least one positional test path or nodeid."""
+    skip_next = False
+    for idx, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return idx + 1 < len(args)
+        if arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_OPTS:
+                skip_next = True
+            continue
+        return True
+    return False
+
+
+def _has_verbosity_flag(args: list[str]) -> bool:
+    """True when `args` already sets quiet/verbose output (`-q`/`-v`/`--quiet`/`--verbose`)."""
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in ("--quiet", "--verbose") or arg.startswith("--verbosity"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            flags = arg[1:]
+            if set(flags) <= {"q", "v"}:
+                return True
+    return False
+
 
 def command(args: list[str]) -> list[str]:
     argv = ["uv", "run"]
     for dep in DEPS:
         argv += ["--with", dep]
-    return argv + ["python", "-m", "pytest", *(args or ["tests/", "-q"])]
+    extra = list(args)
+    if not _has_explicit_target(extra):
+        extra = ["tests/", *extra]
+    if not _has_verbosity_flag(extra):
+        extra = [*extra, "-q"]
+    return argv + ["python", "-m", "pytest", *extra]
 
 
 def main(argv: list[str]) -> int:

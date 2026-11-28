@@ -535,11 +535,11 @@ def pause_request(run_dir: Path) -> str | None:
 
 # ---- process control ------------------------------------------------------------------------------------
 
-def descendants(pid: int) -> dict[int, str]:
+def descendants(pid: int, timeout: float = 20.0) -> dict[int, str]:
     """{pid: start time} of every live descendant of PID, from one `ps` snapshot (macOS and Linux procps).
     The start time lets the kill skip a pid that was reused meanwhile."""
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     kids: dict[int, list[tuple[int, str]]] = {}
@@ -803,12 +803,32 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
     # Interrupted (check_signal, at the top of every loop turn), and one that arrives after that is re-delivered once the
     # caller's own handler is back and claude is dead.
     pending: list[int] = []
-    old = {s: signal.signal(s, lambda signum, _frame: pending.append(signum)) for s in SIGNALS}
+    _can_mask = hasattr(signal, "pthread_sigmask")
+    if _can_mask:
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        old = {s: signal.signal(s, lambda signum, _frame: pending.append(signum)) for s in SIGNALS}
+    finally:
+        if _can_mask:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
     seen = 0           # recorded signals already turned into Interrupted
 
     def restore_signals() -> None:
-        for s, h in old.items():
-            signal.signal(s, h)
+        if _can_mask:
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            for s, h in old.items():
+                signal.signal(s, h)
+        finally:
+            if _can_mask:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+
+    def close_streams() -> None:
+        try:
+            if evidence:
+                evidence.close()
+        finally:
+            err.close()
 
     def check_signal() -> None:
         nonlocal seen
@@ -820,10 +840,10 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
         proc = subprocess.Popen(argv, cwd=worktree, env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=err, start_new_session=True)
     except BaseException as e:
-        restore_signals()
-        if evidence:
-            evidence.close()
-        err.close()
+        try:
+            restore_signals()
+        finally:
+            close_streams()
         if not isinstance(e, OSError):
             raise
         run.reason = f"cannot start claude: {e}"
@@ -845,11 +865,13 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
                 pass
         threading.Thread(target=reader, daemon=True).start()
     except BaseException:
-        kill_all(proc, {})
-        restore_signals()
-        if evidence:
-            evidence.close()
-        err.close()
+        try:
+            kill_all(proc, {})
+        finally:
+            try:
+                restore_signals()
+            finally:
+                close_streams()
         raise
     tracked: dict[int, str] = {}
     deadline = time.monotonic() + timeout
@@ -988,7 +1010,8 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
                f"more is being paid for. Resume: review-launch resume {ctl.dir} [--extend SECONDS]; abort (keeps the "
                f"notes): review-launch abort {ctl.dir}. Unanswered in {ctl.pause_max:g} s it aborts.")
         write_private(ctl.dir / "ASK.txt", ask + "\n")
-        notify_operator(ask)
+        # Run notifier in a daemon thread so a slow/hung hermes-ping (up to 60 s) never delays check_signal() (Carried 112a).
+        threading.Thread(target=notify_operator, args=(ask,), daemon=True).start()
         while True:
             dec = read_json(ctl.dir / "decision.json")
             if dec and dec.get("decision") in ("resume", "abort"):
@@ -1042,7 +1065,7 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
                 run.exit, run.reason = EXIT_TIMEOUT, f"claude did not finish in {timeout:g} s"
                 break
             if now - last_ps >= 1.0:
-                tracked.update(descendants(proc.pid))
+                tracked.update(descendants(proc.pid, timeout=5.0))
                 last_ps = now
             try:
                 raw = lines.get(timeout=min(1.0, max(0.05, deadline - now)))
@@ -1093,21 +1116,22 @@ def run_claude(argv: list[str], worktree: str, mode: str, timeout: float, path_t
         run.exit, run.reason = (EXIT_TRIP if run.exit == EXIT_TRIP else EXIT_NO_OUTPUT), f"interrupted ({e})"
     finally:
         try:
-            kill_all(proc, tracked)
+            try:
+                kill_all(proc, tracked)
+            finally:
+                restore_signals()
+            run.returncode = proc.returncode
+            try:
+                err.seek(0)
+                tail = err.read()[-2000:].decode("utf-8", "replace").strip()
+            except OSError:
+                tail = ""
+            if evidence:
+                err.seek(0)
+                write_private(evidence_dir / "stderr.txt", err.read().decode("utf-8", "replace"))
+            run.raw = "".join(raw_parts)
         finally:
-            restore_signals()
-        run.returncode = proc.returncode
-        try:
-            err.seek(0)
-            tail = err.read()[-2000:].decode("utf-8", "replace").strip()
-        except OSError:
-            tail = ""
-        if evidence:
-            evidence.close()
-            err.seek(0)
-            write_private(evidence_dir / "stderr.txt", err.read().decode("utf-8", "replace"))
-        err.close()
-        run.raw = "".join(raw_parts)
+            close_streams()
     for late in pending[seen:]:         # a signal during the final kill: now that claude is dead, hand it to the caller
         signal.raise_signal(late)
     if run.reason:

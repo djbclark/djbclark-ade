@@ -903,6 +903,63 @@ def test_signals_during_the_final_kill_neither_cut_it_short_nor_get_lost(world, 
     assert signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
 
 
+def test_signals_during_final_kill_with_raising_on_signal_handler_complete_kill_and_restore(world, tmp_path, monkeypatch, kept_signals):
+    """Carried #112(c): test under main()'s real raising `_on_signal` handler so a mutant that restores
+    signals before `kill_all` fails instead of sneaking past a recording handler."""
+    mod = load_launcher()
+    for s in mod.SIGNALS:
+        signal.signal(s, mod._on_signal)
+    real_kill_all = mod.kill_all
+    killed = []
+
+    def kill_all_under_sigterm(proc, tracked):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real_kill_all(proc, tracked)
+        killed.append(proc)
+
+    monkeypatch.setattr(mod, "kill_all", kill_all_under_sigterm)
+    argv = stub_claude(tmp_path, world.wt, [], tail=60)
+    with pytest.raises(mod.Interrupted, match="signal"):
+        mod.run_claude(argv, os.path.realpath(world.wt), "review", 1.0, evidence_dir=tmp_path / "ev-raise")
+    assert len(killed) == 1 and killed[0].poll() is not None
+    assert {s: signal.getsignal(s) for s in mod.SIGNALS} == {s: mod._on_signal for s in mod.SIGNALS}
+
+
+def test_sigterm_during_pause_is_not_blocked_by_a_slow_notify_operator(world, tmp_path, monkeypatch, outer_signals):
+    """Carried #112(a): notify_operator runs in a daemon thread so a slow/hung hermes-ping never blocks
+    check_signal() during pause_and_wait."""
+    import threading
+
+    mod = load_launcher()
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow_notify(_text):
+        started.set()
+        release.wait(30.0)
+        return False
+
+    monkeypatch.setattr(mod, "notify_operator", slow_notify)
+    ev_dir = tmp_path / "ev-pause"
+    ctl = mod.PauseCtl(ev_dir, on_timeout=True, pause_max=60.0)
+
+    def send_stop():
+        assert started.wait(5.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = threading.Thread(target=send_stop, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    try:
+        argv = stub_claude(tmp_path, world.wt, [], tail=60)
+        run = mod.run_claude(argv, os.path.realpath(world.wt), "review", 0.4, evidence_dir=ev_dir, ctl=ctl)
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+    assert run.exit == 3 and "interrupted (signal" in run.reason
+    assert time.monotonic() - t0 < 5.0, "SIGTERM waited for slow notify_operator"
+
+
 def test_a_failing_final_kill_still_restores_the_callers_handlers(world, tmp_path, monkeypatch, outer_signals):
     mod = load_launcher()
     seen = []
