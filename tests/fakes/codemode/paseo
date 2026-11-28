@@ -26,7 +26,8 @@ if os.environ.get("FAKE_PASEO_HANG") == sub:
 if os.environ.get("FAKE_PASEO_FAIL") == sub:
     print(f"fake paseo: {sub} refused", file=sys.stderr)
     sys.exit(1)
-fifo, screen, pidfile, linefile = (os.path.join(state, n) for n in ("in.fifo", "screen.log", "shell.pid", "line"))
+fifo, screen, pidfile, linefile, created = (
+    os.path.join(state, n) for n in ("in.fifo", "screen.log", "shell.pid", "line", "created.json"))
 TERM_ID = "term-fake-0001"
 
 def launch(line):
@@ -38,7 +39,9 @@ def launch(line):
     assert line.startswith(" exec "), line
     env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key",
                ADE_CLAIM_ID="daemon-claim", ADE_COORD_ROLE="lead", REF_AGENT="daemon-ref", AGENT_ID="daemon-id",
-               CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile", PASEO_HOME="daemon-home")
+               CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile", PASEO_HOME="daemon-home",
+               PASEO_TERMINAL_ID=TERM_ID, PASEO_ACTIVITY_TOKEN="daemon-activity",
+               PASEO_TERMINAL_ACTIVITY_URL="http://daemon.invalid")
     with open(screen, "ab") as echo:  # the shell shows the line it runs
         echo.write(f"{line}\n".encode())
     with open(screen, "ab") as out:  # an exec'd shell leaves a session leader; the knob leaves a non-leader
@@ -55,7 +58,32 @@ if sub == "create":
     with open(screen, "w") as fh:
         noise = os.environ.get("FAKE_PASEO_PROMPT_NOISE", "")  # text a shell prompt shows above the typed line
         fh.write("" if os.environ.get("FAKE_PASEO_SILENT_SHELL") else f"{noise}fake% ")
-    print(json.dumps({"id": TERM_ID, "name": rest[rest.index("--name") + 1], "cwd": rest[rest.index("--cwd") + 1]}))
+    row = {"id": TERM_ID, "name": rest[rest.index("--name") + 1], "cwd": rest[rest.index("--cwd") + 1]}
+    if os.environ.get("FAKE_PASEO_CREATE_THEN_HANG"):  # the daemon made it, but the reply never arrives
+        with open(created, "w") as fh:
+            json.dump(row, fh)
+        time.sleep(600)
+    print(json.dumps(row))
+    sys.exit(0)
+
+if sub == "ls":
+    mode, rows = os.environ.get("FAKE_PASEO_LS"), []
+    if mode == "garbage":
+        print("not json")
+        sys.exit(0)
+    if os.path.exists(created):
+        with open(created) as fh:
+            row = json.load(fh)
+        name = row["name"]
+        near = [f"{name} 2", f"old {name}", name.upper(), name[:-1], f"{name} "]
+        rows = [dict(row, id=f"term-decoy-{i}", name=other) for i, other in enumerate(near)]
+        if mode == "twice":
+            rows += [row, dict(row, id="term-twin")]
+        elif mode == "option-id":
+            rows.append(dict(row, id="--all"))
+        elif mode != "decoys-only":
+            rows.append(row)
+    print(json.dumps(rows))
     sys.exit(0)
 
 assert rest[0] == TERM_ID, rest

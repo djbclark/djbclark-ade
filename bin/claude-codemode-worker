@@ -53,10 +53,11 @@ ENV_DENY_NAMES = ("TERM_SESSION_ID", "ITERM_SESSION_ID", "ADE_CLAIM_ID", "ADE_CO
 # Set after stripping. The empty PASEO_AGENT_ID stops bin/paseo_identity.py recovering the caller's id from an ancestor
 # process; ACP_RUN_AGENT keeps the worker an agent for the ADE git guard.
 ENV_FORCED = {"PASEO_AGENT_ID": "", "ACP_RUN_AGENT": "1"}
-# --keep-env cannot restore these: the tool sets the first two, and reads transcripts and trust from the default config dir.
-# --keep-env refuses these, with no override: what the tool sets or reads, identity, Claude Code's provider switches,
-# operator approvals (ACP_*) and Anthropic credentials or routes.
-ENV_NEVER_KEEP_PREFIXES = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_AGENT_")
+# --keep-env refuses these, with no override: what the tool sets or reads (it reads transcripts and trust from the default
+# config dir), identity, Paseo's terminal-activity credentials (PASEO_TERMINAL_*, PASEO_ACTIVITY_*), Claude Code's
+# provider switches, operator approvals (ACP_*) and Anthropic credentials or routes.
+ENV_NEVER_KEEP_PREFIXES = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_AGENT_",
+                           "PASEO_TERMINAL_", "PASEO_ACTIVITY_")
 ENV_NEVER_KEEP = ("PASEO_WORKSPACE_ID", *ENV_DENY_NAMES)
 MAIN_PROMPT_MARKERS = ("shift+tabtocycle", "?forshortcuts")  # the input box footer, squashed
 BLOCKED_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
@@ -533,6 +534,10 @@ def paseo_create_argv(paseo, cwd, name):
     return [paseo, "terminal", "create", "--cwd", cwd, "--name", name, "--json"]
 
 
+def paseo_ls_argv(paseo):
+    return [paseo, "terminal", "ls", "--all", "--json"]
+
+
 def paseo_text_argv(paseo, terminal_id, text):
     return [paseo, "terminal", "send-keys", terminal_id, "--literal", "--json", "--", text]
 
@@ -547,6 +552,11 @@ def paseo_capture_argv(paseo, terminal_id):
 
 def paseo_kill_argv(paseo, terminal_id):
     return [paseo, "terminal", "kill", terminal_id, "--json"]
+
+
+def usable_terminal_id(value):
+    """True for an id that is safe to pass to a `paseo terminal` command."""
+    return isinstance(value, str) and bool(value) and not value.startswith("-")
 
 
 def launcher_source(python, argv, cwd, code_mode, pidfile, keep=()):
@@ -576,8 +586,10 @@ os.execve(argv[0], argv, env)
 
 
 class PaseoSession:
-    def __init__(self, argv, cwd, code_mode, name, paseo_bin="paseo", keep=()):
+    def __init__(self, argv, cwd, code_mode, name, paseo_bin="paseo", keep=(), own_name=False):
         self.keep = keep
+        self.own_name = own_name  # `name` was generated for this run, so no other terminal carries it
+        self.create_cut_off = False
         self.identity = None
         self.argv, self.cwd, self.code_mode, self.name = argv, cwd, code_mode, name
         self.paseo_bin = paseo_bin
@@ -646,6 +658,7 @@ class PaseoSession:
                 out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
             except WorkerError as exc:
                 if isinstance(exc.__cause__, subprocess.TimeoutExpired):  # the daemon may have made it; no id
+                    self.create_cut_off = True
                     self.cleanup_error = f"a terminal named {self.name!r} may exist: `terminal create` was cut off"
                 raise
             try:
@@ -655,7 +668,7 @@ class PaseoSession:
                 terminal_id = data["id"]
             except (ValueError, KeyError, TypeError, IndexError) as exc:
                 raise WorkerError(f"paseo terminal create: no terminal id in {out[:300]!r}") from exc
-            if not isinstance(terminal_id, str) or not terminal_id or terminal_id.startswith("-"):
+            if not usable_terminal_id(terminal_id):
                 raise WorkerError(f"paseo terminal create: bad terminal id {terminal_id!r}")
             self.terminal_id = terminal_id
         end = time.monotonic() + knob("ADE_CODEMODE_PROMPT_WAIT_S", PROMPT_WAIT_S)
@@ -723,9 +736,24 @@ class PaseoSession:
         if not end_group(self.pid):
             self.cleanup_error = f"processes remain in group {self.pid}"
 
+    def _kill_cut_off_terminal(self):
+        """After a cut-off `terminal create`: kill the one terminal named exactly as ours, and only then drop the error."""
+        try:
+            rows = json.loads(self._call(paseo_ls_argv(self.paseo), CLEANUP_CALL_S))
+            ids = [row["id"] for row in rows if row["name"] == self.name]
+            if len(ids) != 1 or not usable_terminal_id(ids[0]):
+                return  # none yet (the daemon may still make it), ambiguous, or unusable
+            with contextlib.suppress(TerminalGone):
+                self._call(paseo_kill_argv(self.paseo, ids[0]), CLEANUP_CALL_S)
+        except (WorkerError, ValueError, KeyError, TypeError):
+            return  # start()'s cleanup_error stands
+        self.cleanup_error = None
+
     def close(self, graceful=True):
         try:
             if self.terminal_id is None:
+                if self.create_cut_off and self.own_name:
+                    self._kill_cut_off_terminal()
                 return
             # Type /exit only into a started chat: at a dialog the Enter would pick its highlighted option.
             if graceful and self.pid is not None and self._alive():
@@ -869,7 +897,7 @@ def run(args):
             session = PtySession(argv, cwd, clean_env(os.environ, code_mode, args.keep_env))
         else:
             name = args.name or f"codemode-worker {session_id[:8]}"
-            session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin, args.keep_env)
+            session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin, args.keep_env, own_name=not args.name)
         session.start(deadline)
         answerable = {"bypass", "trust"} if args.accept_trust else {"bypass"}
         result["status"] = watch(session, rule, deadline, answerable)
