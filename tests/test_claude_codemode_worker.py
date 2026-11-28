@@ -32,6 +32,7 @@ class Rig:
         self.state, self.home, self.cwd, out = (tmp_path / n for n in ("state", "home", "repo", "out"))
         for d in (self.state, self.home, self.cwd, out):
             d.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True, timeout=30)
         self.brief = tmp_path / "brief.md"
         self.brief.write_text("SECRET-BRIEF-BODY: create a file\n")
         self.report = out / "report.md"
@@ -53,26 +54,40 @@ class Rig:
             "PASEO_AGENT_ID": "parent-agent",
             "PASEO_AGENT_CWD": "/parent",
             "PASEO_WORKSPACE_ID": "wks_parent",
+            "ANTHROPIC_API_KEY": "parent-key",
+            "ANTHROPIC_BASE_URL": "https://example.invalid",
+            "HERDR_PANE_ID": "parent-pane",
+            "CODEX_THREAD_ID": "parent-thread",
+            "OMP_X": "1",
+            "ACP_RUN_AGENT": "1",
+            "TERM_SESSION_ID": "t",
+            "PASEO_HOME": "/parent/.paseo",
             "KEEP_ME": "yes",
         }
 
-    def argv(self, *extra, mode="pty", timeout="40"):
+    def argv(self, *extra, mode="pty", timeout="40", accept=True):
         # Both fakes are always passed, so no test can reach the real claude or Paseo; a later flag in `extra` wins.
         return [sys.executable, str(TOOL), "run", "--cwd", str(self.cwd), "--brief", str(self.brief),
                 "--report", str(self.report), "--mode", mode, "--timeout", timeout, "--json",
-                "--claude-bin", str(FAKES / "claude"), "--paseo-bin", str(FAKES / "paseo"), *extra]
+                "--claude-bin", str(FAKES / "claude"), "--paseo-bin", str(FAKES / "paseo"),
+                *(["--accept-trust"] if accept else []), *extra]
 
-    def run(self, *extra, mode="pty", timeout="40", **env):
-        proc = subprocess.run(self.argv(*extra, mode=mode, timeout=timeout), env=dict(self.env, **env),
+    def run(self, *extra, mode="pty", timeout="40", accept=True, **env):
+        proc = subprocess.run(self.argv(*extra, mode=mode, timeout=timeout, accept=accept), env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=90)
         result = json.loads(proc.stdout) if proc.stdout.strip() else None
         return proc, result
+
+    def trust(self, path):
+        entry = {os.path.realpath(path): {"hasTrustDialogAccepted": True}}
+        (self.home / ".claude.json").write_text(json.dumps({"projects": entry}))
 
     def claude(self):
         return json.loads((self.state / "claude.json").read_text())
 
     def typed(self):
-        return (self.state / "typed.bin").read_bytes()
+        path = self.state / "typed.bin"
+        return path.read_bytes() if path.exists() else b""
 
     def paseo_calls(self):
         return [json.loads(ln) for ln in (self.state / "paseo-calls.jsonl").read_text().splitlines()]
@@ -83,11 +98,15 @@ def rig(tmp_path):
     r = Rig(tmp_path)
     yield r
     # A failing test must not leave a fake behind.
-    if (r.state / "claude.json").exists():
-        try:
-            os.kill(r.claude()["pid"], signal.SIGKILL)
-        except (OSError, ValueError):
-            pass
+    for name, mark in (("claude.json", str(FAKES / "claude")), ("orphan.pid", "sleep 60")):
+        path = r.state / name
+        if not path.exists():
+            continue
+        pid = r.claude()["pid"] if name == "claude.json" else int(path.read_text())
+        # The pid may have been reused: kill only what still looks like the fake.
+        ps = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+        if mark in ps.stdout:
+            os.kill(pid, signal.SIGKILL)
 
 
 def assert_gone(pid):
@@ -101,7 +120,8 @@ def assert_gone(pid):
 
 
 def assert_clean_env(env, code_mode):
-    leaked = sorted(k for k in env if k.startswith(("CLAUDE", "PASEO_AGENT_")) or k == "PASEO_WORKSPACE_ID")
+    denied = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_")
+    leaked = sorted(k for k in env if k.startswith(denied) or k in ("TERM_SESSION_ID", "ITERM_SESSION_ID"))
     assert leaked == ["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"]
     assert env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == code_mode
 
@@ -238,9 +258,10 @@ def test_paseo_done_end_to_end(rig):
     assert calls[0] == ["terminal", "create", "--cwd", str(rig.cwd), "--name", "my worker", "--json"]
     assert calls[-1] == ["terminal", "kill", "term-fake-0001", "--json"]
     sent = [c[c.index("--") + 1] for c in calls if c[1] == "send-keys"]
-    assert sent[0].strip("'").endswith("/launch") and sent[1] == "Enter"
+    launcher = sent[0].removeprefix(" exec ").strip("'")
+    assert sent[0].startswith(" exec ") and launcher.endswith("/launch") and sent[1] == "Enter"
     assert sent[2:] == ["\x1b[B", "Enter", "/exit", "Enter"]
-    assert not Path(sent[0].strip("'")).parent.exists()  # the launcher directory is removed
+    assert not Path(launcher).parent.exists()  # the launcher directory is removed
     assert_gone(claude["pid"])
 
 
@@ -282,6 +303,133 @@ def test_child_gets_default_sigpipe(rig, mode):
     assert (rig.state / "yes-status").read_text().strip() == "141"  # killed by SIGPIPE, as from a shell
 
 
+# --- repair: env, trust, cwd, teardown --------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["pty", "paseo"])
+def test_keep_env(rig, mode):
+    proc, result = rig.run("--keep-env", "HERDR_PANE_ID", "--permission-mode", "plan", mode=mode)
+    assert result["status"] == "done", proc.stderr
+    env = rig.claude()["env"]
+    assert env["HERDR_PANE_ID"] == ("parent-pane" if mode == "pty" else "daemon-pane")
+    assert "ANTHROPIC_API_KEY" not in env and "CODEX_THREAD_ID" not in env
+    assert rig.claude()["argv"][4:6] == ["--permission-mode", "plan"]
+    assert "--dangerously-skip-permissions" not in rig.claude()["argv"]
+
+
+@pytest.mark.parametrize("extra", [
+    ["--keep-env", "CLAUDE_CONFIG_DIR"], ["--keep-env", "CLAUDE_CODE_ENTRYPOINT"], ["--keep-env", "A=B"],
+    ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
+])
+def test_bad_arguments_are_refused(rig, extra):
+    proc, result = rig.run(*extra)
+    assert proc.returncode == 2 and result is None, proc.stderr
+    assert not (rig.state / "claude.json").exists()
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_report_that_is_the_brief_is_refused(rig, link):
+    link(rig.brief, rig.report)
+    proc, _ = rig.run()
+    assert proc.returncode == 2 and "same file" in proc.stderr
+
+
+def test_untrusted_cwd_needs_accept_trust(rig):
+    proc, result = rig.run(accept=False)
+    assert proc.returncode == 2 and result is None and "--accept-trust" in proc.stderr
+    assert not (rig.state / "claude.json").exists() and not (rig.home / ".claude.json").exists()
+
+
+def test_trust_recorded_elsewhere_or_declined_is_not_trust(rig):
+    cwd = os.path.realpath(rig.cwd)
+    others = {os.path.join(cwd, "sub"): True, cwd + "-sibling": True, cwd: False}
+    entries = {path: {"hasTrustDialogAccepted": ok} for path, ok in others.items()}
+    (rig.home / ".claude.json").write_text(json.dumps({"projects": entries}))
+    proc, result = rig.run(accept=False)
+    assert proc.returncode == 2 and result is None and "--accept-trust" in proc.stderr
+    assert not (rig.state / "claude.json").exists()
+
+
+def test_trusted_ancestor_needs_no_flag(rig):
+    rig.trust(rig.tmp)
+    before = (rig.home / ".claude.json").read_bytes()
+    proc, result = rig.run(accept=False, FAKE_DIALOGS="bypass")
+    assert result["status"] == "done", proc.stderr
+    assert (rig.home / ".claude.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["pty", "paseo"])
+def test_trust_dialog_is_never_answered_without_the_flag(rig, mode):
+    rig.trust(rig.cwd)
+    proc, result = rig.run(mode=mode, accept=False)
+    assert (proc.returncode, result["status"]) == (1, "error"), proc.stderr
+    assert "trust dialog" in result["error"]
+    typed = rig.typed() if (rig.state / "typed.bin").exists() else b""
+    assert b"\r" not in typed and b"\x1b[B" not in typed and b"/exit" not in typed
+    assert_gone(rig.claude()["pid"])
+
+
+def test_cwd_refusals(tmp_path, monkeypatch):
+    home = tmp_path / "up" / "home"
+    shared = tmp_path / "shared"
+    repo = tmp_path / "repo"
+    for d in (home, shared, repo / "sub"):
+        d.mkdir(parents=True)
+    for d in (home, home.parent, shared, repo):
+        subprocess.run(["git", "init", "-q", str(d)], check=True, timeout=30)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(shared))
+    for bad in (home, home.parent, tmp_path, Path("/"), Path("/tmp"), Path("/private/tmp"), shared, repo / "sub"):
+        if bad.exists():
+            assert W.cwd_refusal(str(bad)), bad
+    assert W.cwd_refusal(str(repo)) is None
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True, timeout=30)
+    subprocess.run([*git, "worktree", "add", "-q", str(tmp_path / "linked")], check=True, timeout=30)
+    assert W.cwd_refusal(str(tmp_path / "linked")) is None
+
+
+@pytest.mark.parametrize("mode", ["pty", "paseo"])
+def test_no_transcript_is_an_early_error_and_prompt_disarms_dialogs(rig, mode):
+    proc, result = rig.run(mode=mode, FAKE_CLAUDE="prompt-then-quote", FAKE_DIALOGS="", ADE_CODEMODE_STARTUP_S="4")
+    assert (proc.returncode, result["status"]) == (1, "error"), proc.stderr
+    assert "no transcript" in result["error"] and result["wall_seconds"] < 20
+    assert (rig.state / "typed-after-quote.bin").read_bytes() == b""
+    assert b"/exit" not in rig.typed()
+
+
+@pytest.mark.parametrize("mode,knobs", [("pty", {}), ("paseo", {}), ("paseo", {"FAKE_PASEO_NOT_LEADER": "1"})])
+def test_the_whole_process_group_is_ended(rig, mode, knobs):
+    proc, result = rig.run(mode=mode, FAKE_ORPHAN="1", **knobs)
+    assert result["status"] == "done", proc.stderr
+    assert "cleanup_error" not in result
+    assert_gone(int((rig.state / "orphan.pid").read_text()))
+
+
+def test_signal_during_terminal_create_still_kills_it(rig):
+    proc, result = rig.run(mode="paseo", FAKE_PASEO_SIGNAL_CREATE="1")
+    assert (proc.returncode, result["status"]) == (1, "error"), proc.stderr
+    assert "interrupted" in result["error"] and result["terminal_id"] == "term-fake-0001"
+    assert [c[1] for c in rig.paseo_calls()] == ["create", "capture", "kill"]  # nothing is typed
+
+
+@pytest.mark.parametrize("field,reported", [(0, False), (1, True)])
+def test_a_pid_that_changed_identity_is_not_signalled(field, reported):
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        session = W.PaseoSession([], "/", True, "n")
+        session.pid = child.pid
+        identity = list(W.proc_info(child.pid))
+        identity[field] = "something else"
+        session.identity = tuple(identity)
+        session._end_processes()
+        assert child.poll() is None
+        assert bool(session.cleanup_error) is reported
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
 # --- units -------------------------------------------------------------------
 
 
@@ -294,9 +442,11 @@ def test_paseo_command_lines():
 
 
 def test_clean_env_never_sets_entrypoint():
-    env = W.clean_env({"CLAUDE_X": "1", "CLAUDECODE": "1", "PASEO_AGENT_ID": "a", "PASEO_WORKSPACE_ID": "w",
-                       "PASEO_HOST": "h", "CLAUDE_CODE_ENTRYPOINT": "sdk-ts"}, True)
-    assert env == {"PASEO_HOST": "h", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}
+    dirty = {"CLAUDE_X": "1", "CLAUDECODE": "1", "PASEO_HOST": "h", "ITERM_SESSION_ID": "i", "OTHER": "o",
+             "CLAUDE_CODE_ENTRYPOINT": "sdk-ts", "ANTHROPIC_AUTH_TOKEN": "t"}
+    assert W.clean_env(dirty, True) == {"OTHER": "o", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}
+    kept = W.clean_env(dirty, False, ["PASEO_HOST"])
+    assert kept == {"OTHER": "o", "PASEO_HOST": "h", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}
 
 
 @pytest.mark.parametrize("text,verdict", [

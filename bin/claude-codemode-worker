@@ -9,6 +9,7 @@ for the report and the end of the session's turn, then exits it. See docs/claude
 Exit codes: 0 done, 1 error, 2 usage (nothing was launched or written), 3 blocked, 4 claude exited early, 124 timeout.
 """
 import argparse
+import contextlib
 import errno
 import fcntl
 import glob
@@ -42,6 +43,15 @@ LAUNCH_WAIT_S = 60.0  # the launcher writes its pid file within this, or the run
 EXIT_GRACE_S = 8.0  # after /exit
 SCREEN_TAIL_CHARS = 2000
 DOWN = "\x1b[B"
+STARTUP_WINDOW_S = 60.0  # no transcript by then is an error; dialogs are only answered inside it
+# The one denylist of the parent session's identity and Anthropic credentials, also rendered into the paseo launcher.
+ENV_DENY_PREFIXES = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_")
+ENV_DENY_NAMES = ("TERM_SESSION_ID", "ITERM_SESSION_ID")
+# --keep-env cannot restore these: the tool sets the first two, and reads transcripts and trust from the default config dir.
+ENV_NEVER_KEEP = ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CONFIG_DIR")
+MAIN_PROMPT_MARKERS = ("shift+tabtocycle", "?forshortcuts")  # the input box footer, squashed
+BLOCKED_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+MODEL_RE = re.compile(r"[A-Za-z0-9._\[\]-]+")
 
 ANSI_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC
@@ -61,6 +71,10 @@ class WorkerError(Exception):
     pass
 
 
+class TerminalGone(WorkerError):
+    """Paseo no longer knows the terminal."""
+
+
 class Interrupted(Exception):
     pass
 
@@ -73,15 +87,112 @@ def knob(name, default):
         return default
 
 
-def clean_env(base, code_mode):
-    """`base` without the parent session's identity, with Code Mode set explicitly. Never sets CLAUDE_CODE_ENTRYPOINT."""
-    env = {k: v for k, v in base.items() if not is_session_var(k)}
+def clean_env(base, code_mode, keep=()):
+    """`base` without the parent session's identity and credentials, with Code Mode set explicitly."""
+    env = {k: v for k, v in base.items() if k in keep or not is_session_var(k)}
     env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1" if code_mode else "0"
     return env
 
 
 def is_session_var(name):
-    return name.startswith("CLAUDE") or name.startswith("PASEO_AGENT_") or name == "PASEO_WORKSPACE_ID"
+    return name.startswith(ENV_DENY_PREFIXES) or name in ENV_DENY_NAMES
+
+
+@contextlib.contextmanager
+def signals_blocked():
+    """Hold SIGTERM/SIGINT/SIGHUP while a child is created and recorded; yields the previous mask."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, BLOCKED_SIGNALS)
+    try:
+        yield old
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def cwd_refusal(cwd):
+    """Why `cwd` must never host a worker (trust covers every subfolder), or None."""
+    real = os.path.realpath(cwd)
+    ancestor = os.path.realpath(os.path.expanduser("~"))
+    while True:
+        if same_file(real, ancestor):
+            return f"--cwd is the home directory or an ancestor of it: {cwd}"
+        if os.path.dirname(ancestor) == ancestor:
+            break
+        ancestor = os.path.dirname(ancestor)
+    shared = ["/", "/tmp", "/private/tmp", os.environ.get("TMPDIR")]
+    if any(d and same_file(real, d) for d in shared):
+        return f"--cwd is a root or temporary directory: {cwd}"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(["git", "-C", real, "rev-parse", "--show-toplevel"], env=env, capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"cannot check that --cwd is a git work-tree root: {exc}"
+    top = proc.stdout.rstrip("\n")
+    if proc.returncode != 0 or not top or not same_file(real, top):
+        return f"--cwd is not a git work-tree root: {cwd}"
+    return None
+
+
+def trusted_by_claude(cwd):
+    """True when ~/.claude.json (only read) records folder trust for `cwd` or an ancestor of it."""
+    try:
+        data = json.loads(Path(os.path.expanduser("~/.claude.json")).read_text(encoding="utf-8"))
+        projects = data["projects"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(projects, dict):
+        return False
+    path = os.path.realpath(cwd)
+    while True:
+        entry = projects.get(path)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            return True
+        if os.path.dirname(path) == path:
+            return False
+        path = os.path.dirname(path)
+
+
+def proc_info(pid):
+    """(start time, command name) of a live, non-zombie process, else None."""
+    try:
+        proc = subprocess.run(["ps", "-o", "state=,lstart=,comm=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=10, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    parts = proc.stdout.split(None, 6)
+    if proc.returncode != 0 or len(parts) < 7 or parts[0].startswith("Z"):
+        return None
+    return " ".join(parts[1:6]), parts[6].strip()
+
+
+def end_group(pgid, grace=3.0):
+    """SIGTERM then SIGKILL whatever is left in process group `pgid`. False if members survive."""
+    if pgid <= 1 or pgid == os.getpgrp():
+        return True
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, signum)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass  # macOS: only zombies left; the check below decides
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+    return False
 
 
 def build_prompt(brief, report):
@@ -93,8 +204,9 @@ def build_prompt(brief, report):
     )
 
 
-def claude_argv(claude, model, session_id, prompt):
-    return [claude, "--model", model, "--session-id", session_id, "--dangerously-skip-permissions", prompt]
+def claude_argv(claude, model, session_id, prompt, permission_mode=None):
+    mode = ["--permission-mode", permission_mode] if permission_mode else ["--dangerously-skip-permissions"]
+    return [claude, "--model", model, "--session-id", session_id, *mode, prompt]
 
 
 def squash(text):
@@ -240,9 +352,16 @@ class PtySession:
 
     def start(self):
         env = dict(self.env, TERM="xterm-256color")
-        pid, fd = pty.fork()
+        with signals_blocked() as mask:
+            pid, fd = pty.fork()
+            if pid == 0:
+                for signum in BLOCKED_SIGNALS:
+                    signal.signal(signum, signal.SIG_DFL)
+            else:
+                self.pid, self.fd = pid, fd
         if pid == 0:  # child: only exec or _exit
             try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
                 os.chdir(self.cwd)
                 for signum in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these; exec would pass that on
@@ -251,7 +370,6 @@ class PtySession:
             except BaseException as exc:
                 os.write(2, f"{PROG}: exec failed: {exc}\n".encode())
             os._exit(127)
-        self.pid, self.fd = pid, fd
 
     def _write(self, data):
         if self.fd is None:
@@ -345,10 +463,11 @@ class PtySession:
             except OSError:
                 continue
 
-    def close(self):
+    def close(self, graceful=True):
+        """`graceful` types /exit; without a started chat an Enter could accept a dialog, so only kill."""
         if self.pid is None:
             return
-        if not self._try_reap():
+        if graceful and not self._try_reap():
             self._write(b"/exit")
             time.sleep(0.5)
             self._write(b"\r")
@@ -366,6 +485,8 @@ class PtySession:
                 self._signal(signal.SIGKILL)
                 if not self._wait_reap(5.0, drain=False):
                     self.cleanup_error = f"claude pid {self.pid} not reaped after SIGKILL"
+        if not end_group(self.pid):  # MCP servers and the like outlive claude in its group
+            self.cleanup_error = f"processes remain in group {self.pid}"
 
 
 # --- paseo mode --------------------------------------------------------------
@@ -391,18 +512,22 @@ def paseo_kill_argv(paseo, terminal_id):
     return [paseo, "terminal", "kill", terminal_id, "--json"]
 
 
-def launcher_source(python, argv, cwd, code_mode, pidfile):
+def launcher_source(python, argv, cwd, code_mode, pidfile, keep=()):
     """The script typed into the terminal: the terminal inherits the daemon's env, so it cleans it and execs claude."""
     return f"""#!{python}
 import os, signal, sys
+if os.getpgrp() != os.getpid():  # teardown kills this process group; a group leader (after `exec`) already has one
+    os.setsid()
 try:
     fd = os.open({pidfile!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 except FileExistsError:
     sys.exit("{PROG}: this launcher already ran")
 os.write(fd, str(os.getpid()).encode())
 os.close(fd)
-env = {{k: v for k, v in os.environ.items()
-       if not (k.startswith("CLAUDE") or k.startswith("PASEO_AGENT_") or k == "PASEO_WORKSPACE_ID")}}
+prefixes = {ENV_DENY_PREFIXES!r}
+names = {ENV_DENY_NAMES!r}
+keep = {tuple(keep)!r}
+env = {{k: v for k, v in os.environ.items() if k in keep or not (k.startswith(prefixes) or k in names)}}
 env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = {"1" if code_mode else "0"!r}
 os.chdir({cwd!r})
 argv = {argv!r}
@@ -412,18 +537,10 @@ os.execve(argv[0], argv, env)
 """
 
 
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 class PaseoSession:
-    def __init__(self, argv, cwd, code_mode, name, paseo_bin="paseo"):
+    def __init__(self, argv, cwd, code_mode, name, paseo_bin="paseo", keep=()):
+        self.keep = keep
+        self.identity = None
         self.argv, self.cwd, self.code_mode, self.name = argv, cwd, code_mode, name
         self.paseo_bin = paseo_bin
         self.paseo = shutil.which(paseo_bin)
@@ -440,7 +557,8 @@ class PaseoSession:
             raise WorkerError(f"paseo terminal {argv[2]} failed: {exc}") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[-500:]
-            raise WorkerError(f"paseo terminal {argv[2]} exited {proc.returncode}: {detail}")
+            kind = TerminalGone if "TERMINAL_NOT_FOUND" in proc.stderr + proc.stdout else WorkerError
+            raise kind(f"paseo terminal {argv[2]} exited {proc.returncode}: {detail}")
         return proc.stdout
 
     def _capture(self):
@@ -459,22 +577,25 @@ class PaseoSession:
         self.pidfile = os.path.join(self.tmp, "pid")
         fd = os.open(launcher, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
         with os.fdopen(fd, "w") as fh:
-            fh.write(launcher_source(sys.executable, self.argv, self.cwd, self.code_mode, self.pidfile))
-        out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
-        try:
-            data = json.loads(out)
-            if isinstance(data, list):
-                data = data[0]
-            terminal_id = data["id"]
-        except (ValueError, KeyError, TypeError, IndexError) as exc:
-            raise WorkerError(f"paseo terminal create: no terminal id in {out[:300]!r}") from exc
-        if not isinstance(terminal_id, str) or not terminal_id or terminal_id.startswith("-"):
-            raise WorkerError(f"paseo terminal create: bad terminal id {terminal_id!r}")
-        self.terminal_id = terminal_id
+            fh.write(launcher_source(sys.executable, self.argv, self.cwd, self.code_mode, self.pidfile,
+                                     self.keep))
+        with signals_blocked():  # an interrupt must not land between the daemon creating it and us knowing its id
+            out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
+            try:
+                data = json.loads(out)
+                if isinstance(data, list):
+                    data = data[0]
+                terminal_id = data["id"]
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                raise WorkerError(f"paseo terminal create: no terminal id in {out[:300]!r}") from exc
+            if not isinstance(terminal_id, str) or not terminal_id or terminal_id.startswith("-"):
+                raise WorkerError(f"paseo terminal create: bad terminal id {terminal_id!r}")
+            self.terminal_id = terminal_id
         end = time.monotonic() + knob("ADE_CODEMODE_PROMPT_WAIT_S", PROMPT_WAIT_S)
         while time.monotonic() < end and not self._capture().strip():
             time.sleep(0.5)
-        self._call(paseo_text_argv(self.paseo, self.terminal_id, shlex.quote(launcher)))
+        # The leading space keeps it out of shell history; exec leaves no shell behind to type into.
+        self._call(paseo_text_argv(self.paseo, self.terminal_id, f" exec {shlex.quote(launcher)}"))
         self._call(paseo_enter_argv(self.paseo, self.terminal_id))
         end = time.monotonic() + knob("ADE_CODEMODE_LAUNCH_WAIT_S", LAUNCH_WAIT_S)
         while self.pid is None:
@@ -484,6 +605,11 @@ class PaseoSession:
                 if time.monotonic() >= end:
                     raise WorkerError("the launcher did not start in the terminal")
                 time.sleep(0.2)
+        self.identity = proc_info(self.pid)
+
+    def _alive(self):
+        info = proc_info(self.pid)
+        return bool(info and self.identity and info[0] == self.identity[0])
 
     def poll(self, wait, want_screen):
         time.sleep(wait)
@@ -491,9 +617,12 @@ class PaseoSession:
             try:
                 self.screen = self._capture()
             except WorkerError:
-                if pid_alive(self.pid):
+                if self._alive():
                     raise
-        return pid_alive(self.pid)
+            info = proc_info(self.pid)
+            if info and self.identity and info[0] == self.identity[0]:
+                self.identity = info  # the command name settles once the launcher has exec'd claude
+        return self._alive()
 
     def final_screen(self):
         """The terminal as it looks now (it is only captured during startup otherwise)."""
@@ -514,17 +643,27 @@ class PaseoSession:
     def _wait_gone(self, seconds):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            if not pid_alive(self.pid):
+            if not self._alive():
                 return True
             time.sleep(0.2)
-        return not pid_alive(self.pid)
+        return not self._alive()
 
-    def close(self):
+    def _end_processes(self):
+        """Kill claude's process group, unless the pid now names something else."""
+        info = proc_info(self.pid)
+        if info and info != self.identity:
+            if not self.identity or info[0] == self.identity[0]:
+                self.cleanup_error = f"pid {self.pid} is now {info[1]!r}: not signalled"
+            return  # another start time: the pid was reused, so our group is gone
+        if not end_group(self.pid):
+            self.cleanup_error = f"processes remain in group {self.pid}"
+
+    def close(self, graceful=True):
         try:
             if self.terminal_id is None:
                 return
-            # Type /exit only into a live claude: after it has gone the keys would land in the shell.
-            if self.pid is not None and pid_alive(self.pid):
+            # Type /exit only into a started chat: at a dialog the Enter would pick its highlighted option.
+            if graceful and self.pid is not None and self._alive():
                 try:
                     self._call(paseo_text_argv(self.paseo, self.terminal_id, "/exit"))
                     time.sleep(0.5)
@@ -534,18 +673,13 @@ class PaseoSession:
                     pass  # the kill below is the real cleanup
             try:
                 self._call(paseo_kill_argv(self.paseo, self.terminal_id))
+            except TerminalGone:
+                pass  # after `exec`, claude's exit already closed the terminal
             except WorkerError as exc:
                 self.cleanup_error = f"terminal {self.terminal_id} may still exist: {exc}"
-            if self.pid is not None and not self._wait_gone(3.0):
-                for signum in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.kill(self.pid, signum)
-                    except OSError:
-                        break
-                    if self._wait_gone(3.0):
-                        break
-                else:
-                    self.cleanup_error = f"claude pid {self.pid} still alive after SIGKILL"
+            if self.pid is not None:
+                self._wait_gone(1.0)
+                self._end_processes()
         finally:
             if self.tmp:
                 shutil.rmtree(self.tmp, ignore_errors=True)
@@ -554,10 +688,13 @@ class PaseoSession:
 # --- run ---------------------------------------------------------------------
 
 
-def watch(session, rule, deadline):
+def watch(session, rule, deadline, answerable):
     """Drive the session until it is done, blocked, exited or out of time."""
     handled = set()
+    armed = True
     poll_s = knob("ADE_CODEMODE_POLL_S", 1.0)
+    window = knob("ADE_CODEMODE_STARTUP_S", STARTUP_WINDOW_S)
+    startup_end = time.monotonic() + window
     while True:
         now = time.monotonic()
         if now >= deadline:
@@ -565,13 +702,20 @@ def watch(session, rule, deadline):
         # Dialogs exist only before the session has a transcript. Afterwards the screen shows model output, which may
         # quote a dialog's text, and must never trigger keystrokes.
         starting = find_transcript(rule.session_id) is None
+        if starting and now >= startup_end:
+            raise WorkerError(f"no transcript {window:g}s after launch (unknown dialog, or transcripts are off)")
         alive = session.poll(min(poll_s, max(0.0, deadline - now)), starting)
-        if starting and alive and find_transcript(rule.session_id) is None:
+        if armed and starting and alive and find_transcript(rule.session_id) is None:
             name = match_dialog(session.screen, handled)
             if name:
+                if name not in answerable:
+                    raise WorkerError("the folder-trust dialog appeared and was not answered (see --accept-trust)")
                 handled.add(name)
                 session.accept_dialog()
                 continue
+            flat = squash(session.screen)
+            if any(marker in flat for marker in MAIN_PROMPT_MARKERS):
+                armed = False  # the input box is up: no startup dialog can follow
         if not alive:
             found = rule.current()
             return found[0] if found else "exited"
@@ -607,14 +751,26 @@ def run(args):
         problem = f"--brief is not a file: {brief}"
     elif os.path.isdir(report):
         problem = f"--report is a directory: {report}"
-    elif report == brief:
+    elif same_file(report, brief):
         problem = "--report and --brief are the same file"
     elif not (math.isfinite(args.timeout) and args.timeout > 0):
         problem = "--timeout must be a positive number of seconds"
     else:
+        bad_keep = [n for n in args.keep_env if n in ENV_NEVER_KEEP or not re.fullmatch(r"[A-Za-z_]\w*", n)]
         existing = read_report(report)
         if existing is not None and report_verdict(existing):
             problem = f"--report already ends in DONE or starts with BLOCKED (an earlier run's?): {report}"
+        elif not MODEL_RE.fullmatch(args.model):
+            problem = f"--model has unexpected characters: {args.model!r}"
+        elif args.permission_mode is not None and not re.fullmatch(r"[A-Za-z]+", args.permission_mode):
+            problem = f"--permission-mode has unexpected characters: {args.permission_mode!r}"
+        elif bad_keep:
+            problem = f"--keep-env cannot keep: {', '.join(bad_keep)}"
+        else:
+            problem = cwd_refusal(cwd)
+            if not problem and not args.accept_trust and not trusted_by_claude(cwd):
+                problem = (f"neither --cwd nor a folder above it is trusted by Claude Code: {cwd} "
+                           "(--accept-trust accepts the dialog; trust persists and covers every subfolder)")
     if problem:
         print(f"{PROG}: {problem}", file=sys.stderr)
         return USAGE_EXIT
@@ -637,17 +793,19 @@ def run(args):
         claude = shutil.which(args.claude_bin)
         if not claude:
             raise WorkerError(f"claude not found: {args.claude_bin}")
-        argv = claude_argv(os.path.abspath(claude), args.model, session_id, build_prompt(brief, report))
+        argv = claude_argv(os.path.abspath(claude), args.model, session_id, build_prompt(brief, report),
+                           args.permission_mode)
         rule = DoneRule(report, session_id, file_digest(report), knob("ADE_CODEMODE_STABLE_S", 8.0))
         code_mode = args.code_mode == "on"
         if args.mode == "pty":
-            session = PtySession(argv, cwd, clean_env(os.environ, code_mode))
+            session = PtySession(argv, cwd, clean_env(os.environ, code_mode, args.keep_env))
         else:
             name = args.name or f"codemode-worker {session_id[:8]}"
-            session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin)
+            session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin, args.keep_env)
         deadline = started + args.timeout
         session.start()
-        result["status"] = watch(session, rule, deadline)
+        answerable = {"bypass", "trust"} if args.accept_trust else {"bypass"}
+        result["status"] = watch(session, rule, deadline, answerable)
     except (WorkerError, Interrupted, OSError) as exc:
         result["error"] = str(exc)
     except Exception as exc:  # still clean up and leave a result for the waiting caller
@@ -661,7 +819,7 @@ def run(args):
                 if tail:
                     result["screen_tail"] = tail
             try:
-                session.close()
+                session.close(graceful=find_transcript(session_id) is not None)
             except Exception as exc:
                 session.cleanup_error = f"{type(exc).__name__}: {exc}"
             result["terminal_id"] = session.terminal_id
@@ -704,6 +862,11 @@ def build_parser():
     p.add_argument("--name", help="Paseo terminal name")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds (default 3600)")
     p.add_argument("--json", action="store_true", help="print the result JSON")
+    p.add_argument("--accept-trust", action="store_true",
+                   help="accept the folder-trust dialog (persists, and covers every subfolder of --cwd)")
+    p.add_argument("--permission-mode", help="pass to claude instead of --dangerously-skip-permissions")
+    p.add_argument("--keep-env", action="append", default=[], metavar="NAME",
+                   help="keep a variable the cleaning would remove (repeatable)")
     p.add_argument("--claude-bin", default="claude", help="claude executable: a name on PATH or a path")
     p.add_argument("--paseo-bin", default="paseo", help="paseo executable for --mode paseo: a name on PATH or a path")
     p.set_defaults(func=run)

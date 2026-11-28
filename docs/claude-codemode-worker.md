@@ -18,12 +18,15 @@ It is not a routing target: `bin/route_agent.py` and the model-routing skill do 
 ```
 bin/claude-codemode-worker run --cwd DIR --brief FILE --report FILE
     [--model claude-sonnet-5-5] [--mode paseo|pty] [--code-mode on|off] [--name NAME] [--timeout 3600] [--json]
-    [--claude-bin claude] [--paseo-bin paseo]
+    [--accept-trust] [--permission-mode MODE] [--keep-env NAME]... [--claude-bin claude] [--paseo-bin paseo]
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--cwd` | directory the session works in |
+| `--cwd` | git work-tree root the session works in (see Safety for what is refused) |
+| `--accept-trust` | allow a directory Claude Code does not yet trust, and answer its trust dialog |
+| `--permission-mode` | passed to `claude` in place of `--dangerously-skip-permissions` (a mode that asks can stall until the timeout) |
+| `--keep-env NAME` | keep a variable the cleaning removes (repeatable); in paseo mode the terminal's own value, the caller's is not forwarded |
 | `--brief` | file the session is told to read; its text is never typed or put in argv |
 | `--report` | file the session writes; a `STATUS: working` stub may exist, a finished report may not |
 | `--model` | default `claude-sonnet-5-5` |
@@ -34,10 +37,14 @@ bin/claude-codemode-worker run --cwd DIR --brief FILE --report FILE
 | `--json` | print the result JSON on stdout |
 | `--claude-bin`, `--paseo-bin` | the executables: a name looked up on `PATH`, or a path (tests inject fakes this way) |
 
-The session is started as `claude --model M --session-id <uuid4> --dangerously-skip-permissions "<prompt>"` with every
-`CLAUDE*` and `PASEO_AGENT_*` variable and `PASEO_WORKSPACE_ID` removed; `CLAUDE_CODE_ENTRYPOINT` is never set. In
-paseo mode the terminal inherits the daemon's environment, so a mode-0700 launcher in a private temp directory does the
-cleaning and `exec`s claude; only the launcher's path is typed.
+The session is started as `claude --model M --session-id <uuid4> --dangerously-skip-permissions "<prompt>"` without
+the variables `CLAUDE*`, `ANTHROPIC_*`, `CODEX_*`, `HERDR_*`, `ACP_*`, `OMP_*`, `PASEO_*` (`PASEO_HOME` included),
+`TERM_SESSION_ID` and `ITERM_SESSION_ID`, so neither the caller's identity nor an API key or base URL reaches it.
+`CLAUDE_CODE_ENTRYPOINT` is never set; `--keep-env` refuses it, `CLAUDE_CONFIG_DIR` and the Code Mode variable. Other
+variables, other secrets included, are inherited. In paseo mode the terminal inherits the daemon's environment, so a
+mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (leading space), and the
+launcher execs claude as a process-group leader. Because of `exec`, claude's exit closes the terminal (a
+`TERMINAL_NOT_FOUND` from the final kill is expected).
 
 Run it in the background from an agent (it blocks until the worker ends).
 
@@ -50,8 +57,9 @@ All of these, unchanged for 8 s:
 2. the session transcript (`~/.claude/projects/*/<session id>.jsonl`) ends, among its assistant and user records, with
    an assistant record whose `stop_reason` is `end_turn`.
 
-Then `/exit`, an 8 s grace, and a kill (`paseo terminal kill`, or close the pty, SIGTERM, SIGKILL). Every wait is
-bounded. A SIGTERM, SIGHUP or SIGINT to the tool ends the worker too and records `error`.
+Then `/exit`, an 8 s grace, and a kill (`paseo terminal kill` or close the pty, then SIGTERM and SIGKILL to claude's
+process group; paseo mode first checks the pid still has the recorded start time and command name). `/exit` is typed
+only once a transcript exists. No transcript 60 s after launch is an error. Every wait is bounded. A SIGTERM, SIGHUP or SIGINT to the tool ends the worker too and records `error`.
 
 ### Result
 
@@ -74,20 +82,26 @@ printed with `--json`.
 |---|---|
 | 0 | done |
 | 1 | error |
-| 2 | usage: nothing launched, nothing written (bad path or timeout, or `--report` already finished) |
+| 2 | usage: nothing launched, nothing written (bad or refused argument, untrusted `--cwd`, or `--report` already finished) |
 | 3 | blocked |
 | 4 | claude exited before the done rule held |
 | 124 | timeout |
 
 ## Safety
 
-- The session runs with `--dangerously-skip-permissions`, and the tool **accepts the folder-trust dialog** (and the
-  bypass-permissions confirmation) on the caller's behalf. Claude Code remembers that trust for the directory, and the
-  directory's own settings, hooks and instructions then apply. Point it only at a repository you trust, and give it only
-  a brief you trust: never an outside contributor's checkout.
-- Dialogs are matched on their specific text with "No, exit" highlighted, and only before the session has a transcript,
-  so model output that quotes a dialog never causes a keystroke. Any other dialog is left alone and the run ends at its
-  timeout; `screen_tail` shows it.
+- The session runs with `--dangerously-skip-permissions`: the brief is code you are executing. Never point it at an
+  outside contributor's checkout.
+- **Folder trust.** The tool reads (never writes) `~/.claude.json`. Unless `--cwd` or a folder above it is already
+  trusted there, it exits 2 without `--accept-trust`, and without that flag it never answers a trust dialog. Accepting
+  makes Claude Code record trust **for that directory and every folder below it**, permanently, for your own later
+  sessions too; their settings, hooks and MCP servers then apply.
+- Always refused, flag or not: `/`, the home directory or an ancestor of it, `/tmp`, `/private/tmp`, `$TMPDIR`, and
+  anything that is not a git work-tree root (a linked worktree counts).
+- The **bypass-permissions confirmation** is answered without a flag. Accepting it is a global setting
+  (`skipDangerousModePermissionPrompt`): it does not appear again in any session.
+- Dialogs are matched on their specific text with "No, exit" highlighted, only before the session has a transcript,
+  before the input prompt shows, and within 60 s of launch, so quoted dialog text never causes a keystroke. Any other
+  dialog is left alone and the run ends as an error; `screen_tail` shows it.
 
 ## Gating facts (Claude Code 2.1.332)
 
@@ -115,5 +129,7 @@ Data, driver and fixture:
 - Paseo mode needs a daemon on the same machine (the launcher and its pid file are local).
 - `paseo terminal create --cwd DIR` opens a workspace for `DIR`: a directory with none gets a new one, which stays
   after the terminal is killed (`paseo workspace archive <id>` removes it).
+- Teardown signals claude's process group. A descendant that moved to its own group (a background task, some
+  servers) can survive.
 - A caller killed with SIGKILL cannot clean up: find the terminal by its name in `paseo terminal ls --all --json`.
 - `pty` mode answers only the cursor-position and device-attribute queries.

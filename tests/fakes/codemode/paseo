@@ -25,6 +25,8 @@ fifo, screen, pidfile, linefile = (os.path.join(state, n) for n in ("in.fifo", "
 TERM_ID = "term-fake-0001"
 
 if sub == "create":
+    if os.environ.get("FAKE_PASEO_SIGNAL_CREATE"):  # the caller is signalled while the daemon is creating
+        os.kill(os.getppid(), signal.SIGTERM)
     os.mkfifo(fifo)
     with open(screen, "w") as fh:
         fh.write("fake% ")
@@ -53,9 +55,11 @@ elif sub == "send-keys":
                        PASEO_AGENT_ID="daemon-agent", PASEO_AGENT_CWD="/x", PASEO_WORKSPACE_ID="wks_daemon",
                        CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0", DAEMON_MARKER="kept")
             stdin = os.open(fifo, os.O_RDWR)
-            with open(screen, "ab") as out:
-                proc = subprocess.Popen(shlex.split(line), stdin=stdin, stdout=out, stderr=out, env=env,
-                                        start_new_session=True)
+            assert line.startswith(" exec "), line
+            env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key")
+            with open(screen, "ab") as out:  # an exec'd shell leaves a session leader; the knob leaves a non-leader
+                proc = subprocess.Popen(shlex.split(line)[1:], stdin=stdin, stdout=out, stderr=out, env=env,
+                                        start_new_session=not os.environ.get("FAKE_PASEO_NOT_LEADER"))
             with open(pidfile, "w") as fh:
                 fh.write(str(proc.pid))
     else:
@@ -68,8 +72,12 @@ elif sub == "send-keys":
     print(json.dumps({"terminalId": TERM_ID, "keysSent": len(keys)}))
 elif sub == "kill":
     if os.path.exists(pidfile):
+        gone = subprocess.run(["ps", "-o", "state=", "-p", open(pidfile).read()], capture_output=True, text=True)
+        if not gone.stdout.strip() or gone.stdout.startswith("Z"):  # an exec'd shell: the terminal left with it
+            print('{"error": {"code": "TERMINAL_NOT_FOUND"}}', file=sys.stderr)
+            sys.exit(1)
         try:
-            os.killpg(int(open(pidfile).read()), signal.SIGHUP)
+            os.kill(int(open(pidfile).read()), signal.SIGHUP)
         except OSError:
             pass
     print(json.dumps({"terminalId": TERM_ID, "success": True}))
