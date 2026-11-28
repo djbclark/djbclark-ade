@@ -1876,3 +1876,70 @@ def test_committed_policy_is_what_the_hook_reads_by_default(env):
     hook = load_hook()
     os.environ.pop("SECRET_DENY_POLICY", None)
     assert Path(hook.policy_path()).resolve() == POLICY.resolve()
+
+
+# ---- 2026-11-28: Markdown `**Label:**` and `set -e` around quoted heredocs ----------------------------------------
+# A session's `set -e; …; cat > AGENTS.md <<'EOF' … **Owners covered:** … EOF; ln -s …` from cwd ~/src was denied
+# "blocked Bash on **: glob analysis budget exceeded": the `:` split of `covered:**` left a bare `**` word, and `ln`
+# outside sends every body to full analysis, so a globstar walk of all of ~/src hit MAX_GLOB_SCAN.
+def _many_dirs(root, n=30):
+    for i in range(n):
+        (root / ("d%02d" % i)).mkdir()
+        (root / ("d%02d" % i) / "f.txt").write_text("x\n")
+
+
+def test_colon_split_part_of_only_wildcards_is_not_a_glob_word():
+    hook = load_hook()
+    words = hook.shell_words("**Owners covered:** a:*? b:~/.ssh/id_* -v ~/.ssh/id_rsa:/x")
+    assert "**" not in words and "*?" not in words
+    assert "covered:**" in words and "a:*?" in words           # the whole word, which the shell globs, stays
+    assert "~/.ssh/id_*" in words and "~/.ssh/id_rsa" in words  # parts with any literal stay
+
+
+def test_markdown_bold_label_heredoc_with_ln_outside_is_not_a_globstar_walk(monkeypatch, tmp_path):
+    """Full analysis still runs (`ln` outside); a one-level listing fits the cap, only a recursive `**` walk would not."""
+    hook = load_hook()
+    for i in range(3):
+        (tmp_path / ("d%d" % i)).mkdir()
+        for j in range(20):
+            (tmp_path / ("d%d" % i) / ("f%02d.txt" % j)).write_text("x\n")
+    ck = checker(hook, tmp_path)
+    monkeypatch.setattr(hook, "MAX_GLOB_SCAN", 20)
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    cmd = ("set -e; R=proj; mkdir -p $R; cat > $R/AGENTS.md <<'EOF'\n# Notes\n\n3. **Owners covered:** GitHub `x`.\n"
+           "EOF\nln -s AGENTS.md $R/CLAUDE.md; ls -la $R\n")
+    assert hook.check_command(ck, cmd) is None
+
+
+@pytest.mark.parametrize("prefix", ["set -e; ", "set -euo pipefail\n", "set -eux; set +x; ",
+                                    "set -o errexit -o nounset; "])
+def test_option_only_set_outside_keeps_heredoc_body_pattern_only(monkeypatch, tmp_path, prefix):
+    hook = load_hook()
+    _many_dirs(tmp_path)
+    ck = checker(hook, tmp_path)
+    monkeypatch.setattr(hook, "MAX_GLOB_SCAN", 5)
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    cmd = prefix + "cat > notes.md <<'EOF'\n" + _markdown_with_bold_tokens(40) + "\n* bullet\nx = y ** 2\nEOF\n"
+    assert hook.check_command(ck, cmd) is None
+    assert ck._scanned == 0
+
+
+@pytest.mark.parametrize("outside", ["set", "set -A arr x", "set -- $(bash s.sh)", "set -e; bash s.sh",
+                                     "set -e && ln -sf /bin/sh mysh && mysh s.sh"])
+def test_set_outside_that_is_not_option_only_still_fails_closed(env, outside):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    cmd = "cat > s.sh <<'EOF'\ncat *\nEOF\n" + outside + "\n"
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_option_only_set_is_the_only_new_outside_form():
+    hook = load_hook()
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    for outside, want in [("set -e", True), ("set -euo pipefail", True), ("set +eux", True), ("set", False),
+                          ("set -A a b", False), ("set -- x", False), ("set foo", False), ("set -o vi", False),
+                          ("/bin/set -e", False), ("ln -s a b", False)]:
+        assert hook._outside_is_safe(outside)[0] is want, outside
+
+
+def test_colon_glob_with_a_literal_still_denies(env):
+    assert blocked(env, "Bash", {"command": "docker run -v ~/.ssh/id_*:/k alpine true"})

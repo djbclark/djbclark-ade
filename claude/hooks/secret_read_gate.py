@@ -6,8 +6,8 @@ this hook reads (found from this file's realpath: <repo>/claude/hooks/ -> <repo>
 it). docs/secret-deny.md says what is enforced where and the honest limits.
 
 What it inspects: Read/Edit/MultiEdit/Write/NotebookEdit `file_path`/`notebook_path`; Grep `path` and `glob`; a Bash
-`command` (shlex tokens, `<file`, `--x=file`, `a:b` parts, `~`/`~user`/`$HOME`/`${HOME}`, glob tokens; every word, the
-lines of a `*** Begin Patch` block included, since the shell runs them); Codex `apply_patch` file headers (`*** Add|Update|
+`command` (shlex tokens, `<file`, `--x=file`, `a:b` parts bar all-wildcard ones, `~`/`~user`/`$HOME`/`${HOME}`, glob
+tokens; every word, the lines of a `*** Begin Patch` block included, since the shell runs them); Codex `apply_patch` file headers (`*** Add|Update|
 Delete File:`, `*** Move to:`) in any string of a non-file tool's input, and only for a genuine patch payload (SHELL_TOOLS,
 PATCH_TOOLS, patch_payload) is a patch block's body left out of the shell words. Glob
 is not gated (it returns names only). Each candidate path is evaluated as given, absolutized against the payload's `cwd`,
@@ -1374,6 +1374,27 @@ def _pipeline_is_safe_sink(pipe_text: str):
     return True, targets
 
 
+SET_OPTION_FLAGS = re.compile(r"^[-+][euxo]+$")
+SET_OPTION_NAMES = frozenset({"errexit", "nounset", "xtrace", "pipefail"})
+
+
+def _is_option_only_set(args: list) -> bool:
+    """True for the `set` builtin with shell-option arguments only (`set -e`, `set -euo pipefail`, `set +x`), which
+    runs nothing (2026-11-28). Bare `set` (dumps variables), positional parameters (`set -- x`, `set foo`), zsh
+    `set -A`, any other option name, and an `o` flag not followed by a listed name stay outside the allowlist."""
+    if not args:
+        return False
+    names_due = 0
+    for a in args:
+        if SET_OPTION_FLAGS.match(a):
+            names_due += a.count("o")
+        elif a in SET_OPTION_NAMES and names_due:
+            names_due -= 1
+        else:
+            return False
+    return names_due == 0
+
+
 def _outside_is_safe(cleaned_outside: str):
     """Single O(N) pass over all non-heredoc lines: `(safe, all_cmd_words)`.
 
@@ -1393,6 +1414,8 @@ def _outside_is_safe(cleaned_outside: str):
         if has_compound or unsafe_redir or _has_unsafe_assigns(assigns):
             return False, set()
         if not head:
+            continue
+        if head == "set" and _is_option_only_set(args):
             continue
         if not _is_allowlisted_cmd(head, SAFE_OUTSIDE_CMDS):
             return False, set()
@@ -1774,7 +1797,10 @@ def shell_words(cmd: str) -> list:
         if "=" in tok:
             out.append(tok.split("=", 1)[1])
         if ":" in tok:
-            out.extend(part for part in tok.split(":") if part)
+            # A part made only of `*`/`?` is skipped: the shell globs the whole word (kept above), never a `:` part
+            # on its own, and a bare `**` part from Markdown `**Label:**` walked the whole cwd tree, which the walk
+            # caps turn into a fail-closed denial (2026-11-28). A part with any literal (`~/.ssh/id_*`) stays.
+            out.extend(part for part in tok.split(":") if part.strip("*?"))
     return out
 
 

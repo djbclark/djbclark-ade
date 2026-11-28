@@ -71,7 +71,8 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
     or the walk was cut short by a bound (2026-11-04: after a complete walk the files themselves have answered, so
     `glob: ".env*"` passes in a project with no `.env`-named file and blocks beside one).
   - **B1c.** `Bash`: the `command`, split with `shlex` into words; also the part after `=` (`--config=.env`) and each
-    `:`-separated part (`-v ~/.aws/credentials:/c`), with `~`, `~user`, `$HOME` and `${HOME}` expanded. Every literal
+    `:`-separated part (`-v ~/.aws/credentials:/c`; a part of only `*`/`?`, such as the `**` of Markdown
+    `**Label:**`, is skipped, since the shell globs the whole word, which is still checked; 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded. Every literal
     word is checked first; then the words with glob characters are expanded against the disk by the hook's own walk,
     one path segment at a time (corrected 2026-11-04: the earlier `glob.iglob` checked its time only per match, so `ls
     /*/*/*/*/*/*/*/zzqq*`, which matches nothing and loops through `/proc/*/root`, ran past 60 s). The walk follows the
@@ -100,7 +101,9 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
     `jq`, `yq`, `python3`, `python`, `head`, `tail`, `wc`, `sort`, `uniq`, `tr`, `cut`, `base64`,
     `shasum`, `sha256sum`, `md5`, `md5sum`, `git`, `diff`) and whose outside commands are all in a tight
     outside allowlist (`SAFE_OUTSIDE_CMDS = SAFE_HEREDOC_SINKS | {echo, printf, true, false, cd, mkdir,
-    pwd, ls, stat, test, [, touch, rm}`) — bare names or direct paths in `/bin`, `/usr/bin`,
+    pwd, ls, stat, test, [, touch, rm}`, plus the `set` builtin with option-only arguments: `-e`/`-u`/`-x`/`-o`
+    flags and the names `errexit`, `nounset`, `xtrace`, `pipefail`, so `set -euo pipefail` but never bare `set`,
+    `set --`, or zsh `set -A`; 2026-11-28) — bare names or direct paths in `/bin`, `/usr/bin`,
     `/opt/homebrew/bin`, or `/usr/local/bin` only (blocking `./cat` and `/tmp/cat` spoofing), excluding
     `python`/`python3` `-c`/`-m`/script-file operands, `git -c*`/`--config-env`/`--exec-path`,
     `sort --compress-program*`, and sensitive inline env assignments (`GIT_*`, `PATH`, `LD_*`, `DYLD_*`,
