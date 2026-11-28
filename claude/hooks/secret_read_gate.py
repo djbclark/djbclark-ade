@@ -6,8 +6,8 @@ this hook reads (found from this file's realpath: <repo>/claude/hooks/ -> <repo>
 it). docs/secret-deny.md says what is enforced where and the honest limits.
 
 What it inspects: Read/Edit/MultiEdit/Write/NotebookEdit `file_path`/`notebook_path`; Grep `path` and `glob`; a Bash
-`command` (shlex tokens, `<file`, `--x=file`, `a:b` parts bar all-wildcard ones, `~`/`~user`/`$HOME`/`${HOME}`, glob
-tokens; every word, the lines of a `*** Begin Patch` block included, since the shell runs them); Codex `apply_patch` file headers (`*** Add|Update|
+`command` (shlex tokens, `<file`, `--x=file`, `a:b` parts, `~`/`~user`/`$HOME`/`${HOME}`, glob tokens; every word, the
+lines of a `*** Begin Patch` block included, since the shell runs them); Codex `apply_patch` file headers (`*** Add|Update|
 Delete File:`, `*** Move to:`) in any string of a non-file tool's input, and only for a genuine patch payload (SHELL_TOOLS,
 PATCH_TOOLS, patch_payload) is a patch block's body left out of the shell words. Glob
 is not gated (it returns names only). Each candidate path is evaluated as given, absolutized against the payload's `cwd`,
@@ -1157,7 +1157,10 @@ COMPOUND_KEYWORDS = frozenset({
     "do", "done", "case", "esac", "coproc", "select", "function",
 })
 SHELL_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-UNSAFE_ASSIGN_EXACT = frozenset({"PATH", "BASH_ENV", "ENV", "IFS"})
+# PS0-PS4 / PROMPT_COMMAND: bash expands PS4 (command substitution included) on every `set -x` trace line
+# (2026-11-28 adversary: `PS4='$(. ./p)'; set -x; true` ran a heredoc-written file).
+UNSAFE_ASSIGN_EXACT = frozenset({"PATH", "BASH_ENV", "ENV", "IFS", "PS0", "PS1", "PS2", "PS3", "PS4",
+                                 "PROMPT_COMMAND"})
 UNSAFE_ASSIGN_PREFIXES = ("GIT_", "LD_", "DYLD_", "PYTHON")
 PYTHON_EXEC_FLAG = re.compile(r"^-[A-Za-z]*[cm]")
 REDIR_TOKENS = frozenset({"<", ">", ">>", ">|", "<>", "<<<", "<<", "<&", ">&", "&>", "&>>"})
@@ -1374,14 +1377,16 @@ def _pipeline_is_safe_sink(pipe_text: str):
     return True, targets
 
 
-SET_OPTION_FLAGS = re.compile(r"^[-+][euxo]+$")
-SET_OPTION_NAMES = frozenset({"errexit", "nounset", "xtrace", "pipefail"})
+# No `x`/`xtrace`: a trace expands PS4 under bash (2026-11-28 adversary finding 2).
+SET_OPTION_FLAGS = re.compile(r"^[-+][euo]+$")
+SET_OPTION_NAMES = frozenset({"errexit", "nounset", "pipefail"})
 
 
 def _is_option_only_set(args: list) -> bool:
-    """True for the `set` builtin with shell-option arguments only (`set -e`, `set -euo pipefail`, `set +x`), which
+    """True for the `set` builtin with shell-option arguments only (`set -e`, `set -euo pipefail`, `set +u`), which
     runs nothing (2026-11-28). Bare `set` (dumps variables), positional parameters (`set -- x`, `set foo`), zsh
-    `set -A`, any other option name, and an `o` flag not followed by a listed name stay outside the allowlist."""
+    `set -A`, `set -x`/`xtrace`, any other option name, and an `o` flag not followed by a listed name stay outside
+    the allowlist."""
     if not args:
         return False
     names_due = 0
@@ -1797,10 +1802,7 @@ def shell_words(cmd: str) -> list:
         if "=" in tok:
             out.append(tok.split("=", 1)[1])
         if ":" in tok:
-            # A part made only of `*`/`?` is skipped: the shell globs the whole word (kept above), never a `:` part
-            # on its own, and a bare `**` part from Markdown `**Label:**` walked the whole cwd tree, which the walk
-            # caps turn into a fail-closed denial (2026-11-28). A part with any literal (`~/.ssh/id_*`) stays.
-            out.extend(part for part in tok.split(":") if part.strip("*?"))
+            out.extend(part for part in tok.split(":") if part)
     return out
 
 
@@ -2003,6 +2005,12 @@ def notice(msg: str) -> None:
         pass
 
 
+# 2026-11-28: a Markdown heredoc sent with `ln -s` was denied this way from cwd ~/src, and the denial did not say why.
+HEREDOC_HINT = ("; a quoted heredoc body is scanned as shell unless every command outside it is a listed data command"
+                " (cat, tee, mkdir, ls, set -e, ...): run others (ln, cp, scripts) in a separate call or write the"
+                " file with the Write tool")
+
+
 def main() -> int:
     if os.environ.get("SECRET_DENY_OFF") == "1":
         return 0
@@ -2024,9 +2032,12 @@ def main() -> int:
     except GlobBudgetExceeded as e:
         tool = payload.get("tool_name") or "Bash"
         shown = e.word if len(e.word) <= 200 else e.word[:200] + "..."
+        ti = payload.get("tool_input")
+        cmd = ti.get("command") if isinstance(ti, dict) and tool in SHELL_TOOLS else None
         sys.stderr.write(
-            "secret-read-gate: blocked %s on %s: glob analysis budget exceeded (fail closed); see %s\n"
-            % (tool, shown.replace("\n", " ") or "(glob)", DOC))
+            "secret-read-gate: blocked %s on %s: glob analysis budget exceeded (fail closed)%s; see %s\n"
+            % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if isinstance(cmd, str) and "<<" in cmd
+               else "", DOC))
         return 2
     except Exception as e:
         notice("internal error (%s: %s)" % (type(e).__name__, str(e)[:120]))
