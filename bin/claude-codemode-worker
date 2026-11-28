@@ -46,9 +46,17 @@ DOWN = "\x1b[B"
 STARTUP_WINDOW_S = 60.0  # no transcript by then is an error; dialogs are only answered inside it
 # The one denylist of the parent session's identity and Anthropic credentials, also rendered into the paseo launcher.
 ENV_DENY_PREFIXES = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_")
-ENV_DENY_NAMES = ("TERM_SESSION_ID", "ITERM_SESSION_ID")
+ENV_DENY_NAMES = ("TERM_SESSION_ID", "ITERM_SESSION_ID", "ADE_CLAIM_ID", "ADE_COORD_ROLE", "REF_AGENT", "AGENT_ID",
+                  "CURSOR_CONVERSATION_ID")
+# Set after stripping. The empty PASEO_AGENT_ID stops bin/paseo_identity.py recovering the caller's id from an ancestor
+# process; ACP_RUN_AGENT keeps the worker an agent for the ADE git guard.
+ENV_FORCED = {"PASEO_AGENT_ID": "", "ACP_RUN_AGENT": "1"}
 # --keep-env cannot restore these: the tool sets the first two, and reads transcripts and trust from the default config dir.
-ENV_NEVER_KEEP = ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CONFIG_DIR")
+# --keep-env refuses these, with no override: what the tool sets or reads, identity, and Anthropic credentials or routes.
+ENV_NEVER_KEEP_PREFIXES = ("ANTHROPIC_", "CODEX_", "HERDR_", "PASEO_AGENT_")
+ENV_NEVER_KEEP = ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CONFIG_DIR", "CLAUDECODE",
+                  "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_OAUTH_TOKEN",
+                  "PASEO_WORKSPACE_ID", *ENV_FORCED, *ENV_DENY_NAMES)
 MAIN_PROMPT_MARKERS = ("shift+tabtocycle", "?forshortcuts")  # the input box footer, squashed
 BLOCKED_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 MODEL_RE = re.compile(r"[A-Za-z0-9._\[\]-]+")
@@ -63,8 +71,11 @@ ANSI_RE = re.compile(
 DEFAULT_NO_RE = re.compile(r"❯(?:\d\.)?No,exit")
 DIALOGS = {
     "trust": ("Quicksafetycheck", "Yes,Itrustthisfolder"),
-    "bypass": ("BypassPermissionsmode", "Yes,Iaccept"),
+    "bypass": ("WARNING:ClaudeCoderunninginBypassPermissionsmode", "Byproceeding,youacceptallresponsibility",
+               "Yes,Iaccept"),
 }
+# Any of these on a startup screen means it may be the trust dialog, however it is worded: never treat it as another.
+TRUST_MARKERS = ("Quicksafetycheck", "trustthisfolder", "Accessingworkspace", "Doyoutrust")
 
 
 class WorkerError(Exception):
@@ -90,12 +101,17 @@ def knob(name, default):
 def clean_env(base, code_mode, keep=()):
     """`base` without the parent session's identity and credentials, with Code Mode set explicitly."""
     env = {k: v for k, v in base.items() if k in keep or not is_session_var(k)}
+    env.update(ENV_FORCED)
     env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1" if code_mode else "0"
     return env
 
 
 def is_session_var(name):
     return name.startswith(ENV_DENY_PREFIXES) or name in ENV_DENY_NAMES
+
+
+def never_keep(name):
+    return name.startswith(ENV_NEVER_KEEP_PREFIXES) or name in ENV_NEVER_KEEP
 
 
 @contextlib.contextmanager
@@ -213,14 +229,19 @@ def squash(text):
     return re.sub(r"\s+", "", ANSI_RE.sub("", text))
 
 
+def trust_marked(screen):
+    flat = squash(screen)
+    return any(marker in flat for marker in TRUST_MARKERS)
+
+
 def match_dialog(screen, handled):
     """The name of a not-yet-handled startup dialog shown on `screen`, or None."""
     flat = squash(screen)
     if not DEFAULT_NO_RE.search(flat):
         return None
-    for name, needles in DIALOGS.items():
-        if name not in handled and all(n in flat for n in needles):
-            return name
+    name = "trust" if trust_marked(screen) else "bypass"  # exclusive: a trust screen is never answered as bypass
+    if name not in handled and all(n in flat for n in DIALOGS[name]):
+        return name
     return None
 
 
@@ -426,7 +447,7 @@ class PtySession:
     def accept_dialog(self):
         time.sleep(0.5)
         self._write(DOWN.encode())
-        time.sleep(0.3)
+        self.poll(0.3, False)  # consume the highlight redraw: its text must not linger beside a following dialog
         self._write(b"\r")
         self.screen = ""
 
@@ -528,6 +549,7 @@ prefixes = {ENV_DENY_PREFIXES!r}
 names = {ENV_DENY_NAMES!r}
 keep = {tuple(keep)!r}
 env = {{k: v for k, v in os.environ.items() if k in keep or not (k.startswith(prefixes) or k in names)}}
+env.update({ENV_FORCED!r})
 env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = {"1" if code_mode else "0"!r}
 os.chdir({cwd!r})
 argv = {argv!r}
@@ -594,7 +616,7 @@ class PaseoSession:
         end = time.monotonic() + knob("ADE_CODEMODE_PROMPT_WAIT_S", PROMPT_WAIT_S)
         while time.monotonic() < end and not self._capture().strip():
             time.sleep(0.5)
-        # The leading space keeps it out of shell history; exec leaves no shell behind to type into.
+        # The leading space keeps it out of history where the shell ignores space-prefixed lines; exec leaves no shell.
         self._call(paseo_text_argv(self.paseo, self.terminal_id, f" exec {shlex.quote(launcher)}"))
         self._call(paseo_enter_argv(self.paseo, self.terminal_id))
         end = time.monotonic() + knob("ADE_CODEMODE_LAUNCH_WAIT_S", LAUNCH_WAIT_S)
@@ -706,10 +728,10 @@ def watch(session, rule, deadline, answerable):
             raise WorkerError(f"no transcript {window:g}s after launch (unknown dialog, or transcripts are off)")
         alive = session.poll(min(poll_s, max(0.0, deadline - now)), starting)
         if armed and starting and alive and find_transcript(rule.session_id) is None:
+            if "trust" not in answerable and trust_marked(session.screen):
+                raise WorkerError("the folder-trust dialog appeared and was not answered (see --accept-trust)")
             name = match_dialog(session.screen, handled)
             if name:
-                if name not in answerable:
-                    raise WorkerError("the folder-trust dialog appeared and was not answered (see --accept-trust)")
                 handled.add(name)
                 session.accept_dialog()
                 continue
@@ -756,7 +778,7 @@ def run(args):
     elif not (math.isfinite(args.timeout) and args.timeout > 0):
         problem = "--timeout must be a positive number of seconds"
     else:
-        bad_keep = [n for n in args.keep_env if n in ENV_NEVER_KEEP or not re.fullmatch(r"[A-Za-z_]\w*", n)]
+        bad_keep = [n for n in args.keep_env if never_keep(n) or not re.fullmatch(r"[A-Za-z_]\w*", n)]
         existing = read_report(report)
         if existing is not None and report_verdict(existing):
             problem = f"--report already ends in DONE or starts with BLOCKED (an earlier run's?): {report}"

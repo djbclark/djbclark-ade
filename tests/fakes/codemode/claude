@@ -80,7 +80,8 @@ def trust_dialog():
 
 def bypass_dialog():
     out("\x1b[2GWARNING:\x1b[11GClaude Code running in Bypass\x1b[42GPermissions\x1b[54Gmode\r\r\n"
-        "\x1b[2G❯\x1b[4G1.\x1b[7GNo,\x1b[11Gexit\r\r\n\x1b[4G2.\x1b[7GYes,\x1b[12GI\x1b[14Gaccept\r\r\n")
+        "\x1b[2G❯\x1b[4G1.\x1b[7GNo,\x1b[11Gexit\r\r\n\x1b[4G2.\x1b[7GYes,\x1b[12GI\x1b[14Gaccept\r\r\n"
+        "\x1b[2GBy\x1b[5Gproceeding,\x1b[17Gyou\x1b[21Gaccept\x1b[28Gall\x1b[32Gresponsibility\r\r\n")
 
 
 if os.isatty(1):
@@ -93,6 +94,9 @@ if os.isatty(1):
 for name in filter(None, os.environ.get("FAKE_DIALOGS", "trust").split(",")):
     since = len(typed)
     {"trust": trust_dialog, "bypass": bypass_dialog}[name]()
+    wait_for(rb"\x1b\[B|\r", since)
+    if name == "trust":  # like the TUI, redraw the options when the highlight moves
+        out("\x1b[4G❯\x1b[6GYes,\x1b[11GI\x1b[13Gtrust\x1b[19Gthis\x1b[24Gfolder\r\r\n")
     wait_for(rb"\r", since)
     if b"\x1b[B" not in typed[since:].split(b"\r")[0]:
         sys.exit("fake claude: chose No, exit")

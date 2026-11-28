@@ -56,7 +56,9 @@ elif sub == "send-keys":
                        CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0", DAEMON_MARKER="kept")
             stdin = os.open(fifo, os.O_RDWR)
             assert line.startswith(" exec "), line
-            env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key")
+            env.update(HERDR_PANE_ID="daemon-pane", CODEX_THREAD_ID="daemon-codex", ANTHROPIC_API_KEY="daemon-key",
+                       ADE_CLAIM_ID="daemon-claim", ADE_COORD_ROLE="lead", REF_AGENT="daemon-ref", AGENT_ID="daemon-id",
+                       CURSOR_CONVERSATION_ID="daemon-cursor", OMP_PROFILE="daemon-profile")
             with open(screen, "ab") as out:  # an exec'd shell leaves a session leader; the knob leaves a non-leader
                 proc = subprocess.Popen(shlex.split(line)[1:], stdin=stdin, stdout=out, stderr=out, env=env,
                                         start_new_session=not os.environ.get("FAKE_PASEO_NOT_LEADER"))

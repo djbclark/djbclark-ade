@@ -63,6 +63,12 @@ class Rig:
             "TERM_SESSION_ID": "t",
             "PASEO_HOME": "/parent/.paseo",
             "KEEP_ME": "yes",
+            "ADE_CLAIM_ID": "parent-claim",
+            "ADE_COORD_ROLE": "lead",
+            "REF_AGENT": "parent-ref",
+            "AGENT_ID": "parent-agent-id",
+            "CURSOR_CONVERSATION_ID": "parent-cursor",
+            "OMP_PROFILE": "parent-profile",
         }
 
     def argv(self, *extra, mode="pty", timeout="40", accept=True):
@@ -121,8 +127,11 @@ def assert_gone(pid):
 
 def assert_clean_env(env, code_mode):
     denied = ("CLAUDE", "ANTHROPIC_", "CODEX_", "HERDR_", "ACP_", "OMP_", "PASEO_")
-    leaked = sorted(k for k in env if k.startswith(denied) or k in ("TERM_SESSION_ID", "ITERM_SESSION_ID"))
-    assert leaked == ["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"]
+    names = ("TERM_SESSION_ID", "ITERM_SESSION_ID", "ADE_CLAIM_ID", "ADE_COORD_ROLE", "REF_AGENT", "AGENT_ID",
+             "CURSOR_CONVERSATION_ID")
+    leaked = sorted(k for k in env if k.startswith(denied) or k in names)
+    assert leaked == ["ACP_RUN_AGENT", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "PASEO_AGENT_ID"]
+    assert (env["PASEO_AGENT_ID"], env["ACP_RUN_AGENT"]) == ("", "1")
     assert env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == code_mode
 
 
@@ -308,23 +317,33 @@ def test_child_gets_default_sigpipe(rig, mode):
 
 @pytest.mark.parametrize("mode", ["pty", "paseo"])
 def test_keep_env(rig, mode):
-    proc, result = rig.run("--keep-env", "HERDR_PANE_ID", "--permission-mode", "plan", mode=mode)
+    proc, result = rig.run("--keep-env", "OMP_PROFILE", "--permission-mode", "plan", mode=mode)
     assert result["status"] == "done", proc.stderr
     env = rig.claude()["env"]
-    assert env["HERDR_PANE_ID"] == ("parent-pane" if mode == "pty" else "daemon-pane")
-    assert "ANTHROPIC_API_KEY" not in env and "CODEX_THREAD_ID" not in env
+    assert env["OMP_PROFILE"] == ("parent-profile" if mode == "pty" else "daemon-profile")
+    assert "ANTHROPIC_API_KEY" not in env and "CODEX_THREAD_ID" not in env and "ADE_CLAIM_ID" not in env
     assert rig.claude()["argv"][4:6] == ["--permission-mode", "plan"]
     assert "--dangerously-skip-permissions" not in rig.claude()["argv"]
 
 
 @pytest.mark.parametrize("extra", [
     ["--keep-env", "CLAUDE_CONFIG_DIR"], ["--keep-env", "CLAUDE_CODE_ENTRYPOINT"], ["--keep-env", "A=B"],
-    ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
+    ["--keep-env", "ANTHROPIC_API_KEY"], ["--keep-env", "ADE_CLAIM_ID"], ["--model=--settings=/x"], ["--model", "a b"], ["--permission-mode=--x"],
 ])
 def test_bad_arguments_are_refused(rig, extra):
     proc, result = rig.run(*extra)
     assert proc.returncode == 2 and result is None, proc.stderr
     assert not (rig.state / "claude.json").exists()
+
+
+@pytest.mark.parametrize("name", [
+    "PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDECODE", "CODEX_THREAD_ID", "HERDR_PANE_ID", "ACP_RUN_AGENT", "ADE_CLAIM_ID", "ADE_COORD_ROLE", "REF_AGENT",
+    "AGENT_ID", "CURSOR_CONVERSATION_ID", "TERM_SESSION_ID", "ITERM_SESSION_ID", "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_SOMETHING_NEW", "CLAUDE_CODE_OAUTH_TOKEN",
+])
+def test_identity_and_credential_names_are_never_kept(name):
+    assert W.never_keep(name)
 
 
 @pytest.mark.parametrize("link", [os.symlink, os.link])
@@ -444,9 +463,10 @@ def test_paseo_command_lines():
 def test_clean_env_never_sets_entrypoint():
     dirty = {"CLAUDE_X": "1", "CLAUDECODE": "1", "PASEO_HOST": "h", "ITERM_SESSION_ID": "i", "OTHER": "o",
              "CLAUDE_CODE_ENTRYPOINT": "sdk-ts", "ANTHROPIC_AUTH_TOKEN": "t"}
-    assert W.clean_env(dirty, True) == {"OTHER": "o", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}
+    forced = {"PASEO_AGENT_ID": "", "ACP_RUN_AGENT": "1"}
+    assert W.clean_env(dirty, True) == {"OTHER": "o", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1", **forced}
     kept = W.clean_env(dirty, False, ["PASEO_HOST"])
-    assert kept == {"OTHER": "o", "PASEO_HOST": "h", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"}
+    assert kept == {"OTHER": "o", "PASEO_HOST": "h", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", **forced}
 
 
 @pytest.mark.parametrize("text,verdict", [
@@ -525,6 +545,15 @@ def test_match_dialog():
     # Down from a highlighted "Yes" would pick "No": do not touch another layout.
     assert W.match_dialog(" ❯ Yes, I trust this folder\n   No, exit\n", set()) is None
     assert W.match_dialog("Do you trust the files in this folder?", set()) is None
-    bypass = "WARNING: Claude Code running in Bypass Permissions mode\n ❯ 1. No, exit\n 2. Yes, I accept\n"
+    warning = "WARNING: Claude Code running in Bypass Permissions mode\n"
+    sentence = "By proceeding, you accept all responsibility for actions taken\n while running in Bypass Permissions mode.\n"
+    options = " ❯ 1. No, exit\n 2. Yes, I accept\n"
+    bypass = warning + sentence + options
     assert W.match_dialog(bypass, set()) == "bypass"
+    assert W.match_dialog(warning + options, set()) is None
+    assert W.match_dialog("Bypass Permissions mode, Yes, I accept\n" + options, set()) is None
+    # A trust screen with reworded options that also shows bypass text is never answered as bypass.
+    for marker in ("Quick safety check:", "trust this folder", "Accessing workspace:", "Do you trust this?"):
+        assert W.match_dialog(f"{marker}\n{bypass}", set()) is None
+        assert W.match_dialog(f"{marker}\n{bypass}", {"trust"}) is None
     assert W.match_dialog("❯ No, exit\n Yes, I accept\n", set()) is None

@@ -39,11 +39,19 @@ bin/claude-codemode-worker run --cwd DIR --brief FILE --report FILE
 
 The session is started as `claude --model M --session-id <uuid4> --dangerously-skip-permissions "<prompt>"` without
 the variables `CLAUDE*`, `ANTHROPIC_*`, `CODEX_*`, `HERDR_*`, `ACP_*`, `OMP_*`, `PASEO_*` (`PASEO_HOME` included),
-`TERM_SESSION_ID` and `ITERM_SESSION_ID`, so neither the caller's identity nor an API key or base URL reaches it.
-`CLAUDE_CODE_ENTRYPOINT` is never set; `--keep-env` refuses it, `CLAUDE_CONFIG_DIR` and the Code Mode variable. Other
-variables, other secrets included, are inherited. In paseo mode the terminal inherits the daemon's environment, so a
-mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (leading space), and the
-launcher execs claude as a process-group leader. Because of `exec`, claude's exit closes the terminal (a
+`TERM_SESSION_ID`, `ITERM_SESSION_ID`, `ADE_CLAIM_ID`, `ADE_COORD_ROLE`, `REF_AGENT`, `AGENT_ID` and
+`CURSOR_CONVERSATION_ID`, so neither the caller's identity (its workspace claim included) nor an API key or base URL
+reaches it. Two variables are then set: `PASEO_AGENT_ID` to the empty string, which stops the ADE tools recovering the
+caller's id from an ancestor process, and `ACP_RUN_AGENT=1`, so the worker still counts as an agent for the ADE git
+guard. `CLAUDE_CODE_ENTRYPOINT` is never set.
+
+`--keep-env` refuses, with no override: `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CONFIG_DIR`, the Code Mode variable,
+`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`,
+`CODEX_*`, `HERDR_*`, `PASEO_AGENT_*`, `PASEO_WORKSPACE_ID`, `ACP_RUN_AGENT` and every name in the list above from
+`TERM_SESSION_ID` on. Other variables, other secrets included, are inherited. In paseo mode the terminal inherits the daemon's environment, so a
+mode-0700 launcher in a private temp directory does the cleaning; ` exec <launcher>` is typed (the leading space keeps
+it out of history where the shell ignores space-prefixed lines), and the launcher execs claude as a process-group
+leader. Because of `exec`, claude's exit closes the terminal (a
 `TERMINAL_NOT_FOUND` from the final kill is expected).
 
 Run it in the background from an agent (it blocks until the worker ends).
@@ -99,6 +107,8 @@ printed with `--json`.
   anything that is not a git work-tree root (a linked worktree counts).
 - The **bypass-permissions confirmation** is answered without a flag. Accepting it is a global setting
   (`skipDangerousModePermissionPrompt`): it does not appear again in any session.
+- A startup screen with any trust-dialog wording is never treated as another dialog; without `--accept-trust` it ends
+  the run. The bypass confirmation is matched only on its full warning title and sentence.
 - Dialogs are matched on their specific text with "No, exit" highlighted, only before the session has a transcript,
   before the input prompt shows, and within 60 s of launch, so quoted dialog text never causes a keystroke. Any other
   dialog is left alone and the run ends as an error; `screen_tail` shows it.
