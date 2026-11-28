@@ -1876,3 +1876,110 @@ def test_committed_policy_is_what_the_hook_reads_by_default(env):
     hook = load_hook()
     os.environ.pop("SECRET_DENY_POLICY", None)
     assert Path(hook.policy_path()).resolve() == POLICY.resolve()
+
+
+# ---- 2026-11-28: Markdown `**Label:**` and `set -e` around quoted heredocs ----------------------------------------
+# A session's `set -e; …; cat > AGENTS.md <<'EOF' … **Owners covered:** … EOF; ln -s …` from cwd ~/src was denied
+# "blocked Bash on **: glob analysis budget exceeded". `set` and `ln` outside sent the body to full analysis (it may be
+# run), whose glob walks of a large cwd fail closed. `set` with option-only args is now a safe outside command; `ln`
+# stays out (it can put a shell under an allowlisted name), and the denial now says how to split the call.
+def _many_dirs(root, n=30):
+    for i in range(n):
+        (root / ("d%02d" % i)).mkdir()
+        (root / ("d%02d" % i) / "f.txt").write_text("x\n")
+
+
+def test_colon_split_keeps_every_part():
+    hook = load_hook()
+    words = hook.shell_words("**Owners covered:** a:*? b:~/.ssh/id_*")
+    assert "**" in words and "*?" in words and "covered:**" in words and "~/.ssh/id_*" in words
+
+
+# Adversary BLOCK on b44878e3 (2026-11-28): each of these expands a `:` part by itself or runs a heredoc-written file
+# through a bash `set -x` PS4 trace, so each must stay blocked.
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -h -e . -- ':*'",
+    "git grep --no-index -h -e . ':*'",
+    "git grep --no-index -h -e . -- ':??????????'",
+    "git grep --no-index -h -e . -- ':**'",
+    "v='a:*'; IFS=:; cat $v",
+    "v='a:*'; IFS=:; cat ${=~v}",
+    "scp localhost:* /tmp/x",
+    "rsync -a localhost:* /tmp/x",
+    "cat > p <<'X'\ncat *\nX\nPS4='$(. ./p)'\nset -x\ntrue\n",
+    "cat > p <<'X'\ncat *\nX\nPS4='$(. ./p)'\nset -o xtrace\ntrue\n",
+    "cat > p <<'X'\ncat *\nX\nset -x; PS4='$(. ./p)' true\n",
+    "cat > p <<'X'\ncat *\nX\nset -e; PS4='$(. ./p)' true\n",
+])
+def test_adversary_colon_part_and_ps4_trace_reads_stay_blocked(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+MD_LABEL_BODY = "# Notes\n\n3. **Owners covered:** GitHub `x`.\n1. **Public repositories only.** Never.\n"
+
+
+def test_markdown_label_heredoc_with_set_mkdir_git_outside_skips_the_walk(monkeypatch, tmp_path):
+    """The denied command without `ln`: every outside command is now safe, so the body is pattern-only."""
+    hook = load_hook()
+    _many_dirs(tmp_path)
+    ck = checker(hook, tmp_path)
+    monkeypatch.setattr(hook, "MAX_GLOB_SCAN", 5)
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    cmd = ("set -e; R=proj; mkdir -p $R/.github; git -C $R init -q -b main; cat > $R/AGENTS.md <<'EOF'\n"
+           + MD_LABEL_BODY + "EOF\nls -la $R\n")
+    assert hook.check_command(ck, cmd) is None
+    assert ck._scanned == 0
+
+
+def test_heredoc_with_ln_outside_in_a_large_cwd_fails_closed_with_a_split_hint(env):
+    for i in range(510):   # past MAX_GLOB_HITS: a one-level `*` walk of this cwd cannot finish
+        (env["proj"] / ("f%03d.txt" % i)).write_text("x\n")
+    cmd = "cat > AGENTS.md <<'EOF'\n" + MD_LABEL_BODY + "EOF\nln -s AGENTS.md CLAUDE.md\n"
+    rc, err = run(env, "Bash", {"command": cmd})
+    assert rc == 2 and "glob analysis budget exceeded" in err
+    assert "separate call" in err and "Write tool" in err
+    rc, err = run(env, "Bash", {"command": "cat > AGENTS.md <<'EOF'\n" + MD_LABEL_BODY + "EOF\n"})
+    assert rc == 0, err   # split off the `ln`, the same heredoc passes
+
+
+def test_budget_denial_without_a_heredoc_has_no_split_hint(env):
+    for i in range(510):
+        (env["proj"] / ("f%03d.txt" % i)).write_text("x\n")
+    rc, err = run(env, "Bash", {"command": "cat *"})
+    assert rc == 2 and "glob analysis budget exceeded" in err and "separate call" not in err
+
+
+@pytest.mark.parametrize("prefix", ["set -e; ", "set -euo pipefail\n", "set -eu; set +u; ",
+                                    "set -o errexit -o nounset; "])
+def test_option_only_set_outside_keeps_heredoc_body_pattern_only(monkeypatch, tmp_path, prefix):
+    hook = load_hook()
+    _many_dirs(tmp_path)
+    ck = checker(hook, tmp_path)
+    monkeypatch.setattr(hook, "MAX_GLOB_SCAN", 5)
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    cmd = prefix + "cat > notes.md <<'EOF'\n" + _markdown_with_bold_tokens(40) + "\n* bullet\nx = y ** 2\nEOF\n"
+    assert hook.check_command(ck, cmd) is None
+    assert ck._scanned == 0
+
+
+@pytest.mark.parametrize("outside", ["set", "set -A arr x", "set -- $(bash s.sh)", "set -e; bash s.sh",
+                                     "set -e && ln -sf /bin/sh mysh && mysh s.sh"])
+def test_set_outside_that_is_not_option_only_still_fails_closed(env, outside):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    cmd = "cat > s.sh <<'EOF'\ncat *\nEOF\n" + outside + "\n"
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_option_only_set_is_the_only_new_outside_form():
+    hook = load_hook()
+    hook._DEADLINE[0] = time.monotonic() + 5.0
+    for outside, want in [("set -e", True), ("set -euo pipefail", True), ("set +eu", True), ("set", False),
+                          ("set -A a b", False), ("set -- x", False), ("set foo", False), ("set -o vi", False),
+                          ("set -x", False), ("set -eux", False), ("set -o xtrace", False), ("set -eo", False),
+                          ("PS4=x set -e", False), ("PS4=x", False), ("/bin/set -e", False), ("ln -s a b", False)]:
+        assert hook._outside_is_safe(outside)[0] is want, outside
+
+
+def test_colon_glob_with_a_literal_still_denies(env):
+    assert blocked(env, "Bash", {"command": "docker run -v ~/.ssh/id_*:/k alpine true"})

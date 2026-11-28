@@ -1157,7 +1157,10 @@ COMPOUND_KEYWORDS = frozenset({
     "do", "done", "case", "esac", "coproc", "select", "function",
 })
 SHELL_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-UNSAFE_ASSIGN_EXACT = frozenset({"PATH", "BASH_ENV", "ENV", "IFS"})
+# PS0-PS4 / PROMPT_COMMAND: bash expands PS4 (command substitution included) on every `set -x` trace line
+# (2026-11-28 adversary: `PS4='$(. ./p)'; set -x; true` ran a heredoc-written file).
+UNSAFE_ASSIGN_EXACT = frozenset({"PATH", "BASH_ENV", "ENV", "IFS", "PS0", "PS1", "PS2", "PS3", "PS4",
+                                 "PROMPT_COMMAND"})
 UNSAFE_ASSIGN_PREFIXES = ("GIT_", "LD_", "DYLD_", "PYTHON")
 PYTHON_EXEC_FLAG = re.compile(r"^-[A-Za-z]*[cm]")
 REDIR_TOKENS = frozenset({"<", ">", ">>", ">|", "<>", "<<<", "<<", "<&", ">&", "&>", "&>>"})
@@ -1374,6 +1377,29 @@ def _pipeline_is_safe_sink(pipe_text: str):
     return True, targets
 
 
+# No `x`/`xtrace`: a trace expands PS4 under bash (2026-11-28 adversary finding 2).
+SET_OPTION_FLAGS = re.compile(r"^[-+][euo]+$")
+SET_OPTION_NAMES = frozenset({"errexit", "nounset", "pipefail"})
+
+
+def _is_option_only_set(args: list) -> bool:
+    """True for the `set` builtin with shell-option arguments only (`set -e`, `set -euo pipefail`, `set +u`), which
+    runs nothing (2026-11-28). Bare `set` (dumps variables), positional parameters (`set -- x`, `set foo`), zsh
+    `set -A`, `set -x`/`xtrace`, any other option name, and an `o` flag not followed by a listed name stay outside
+    the allowlist."""
+    if not args:
+        return False
+    names_due = 0
+    for a in args:
+        if SET_OPTION_FLAGS.match(a):
+            names_due += a.count("o")
+        elif a in SET_OPTION_NAMES and names_due:
+            names_due -= 1
+        else:
+            return False
+    return names_due == 0
+
+
 def _outside_is_safe(cleaned_outside: str):
     """Single O(N) pass over all non-heredoc lines: `(safe, all_cmd_words)`.
 
@@ -1393,6 +1419,8 @@ def _outside_is_safe(cleaned_outside: str):
         if has_compound or unsafe_redir or _has_unsafe_assigns(assigns):
             return False, set()
         if not head:
+            continue
+        if head == "set" and _is_option_only_set(args):
             continue
         if not _is_allowlisted_cmd(head, SAFE_OUTSIDE_CMDS):
             return False, set()
@@ -1977,6 +2005,12 @@ def notice(msg: str) -> None:
         pass
 
 
+# 2026-11-28: a Markdown heredoc sent with `ln -s` was denied this way from cwd ~/src, and the denial did not say why.
+HEREDOC_HINT = ("; a quoted heredoc body is scanned as shell unless every command outside it is a listed data command"
+                " (cat, tee, mkdir, ls, set -e, ...): run others (ln, cp, scripts) in a separate call or write the"
+                " file with the Write tool")
+
+
 def main() -> int:
     if os.environ.get("SECRET_DENY_OFF") == "1":
         return 0
@@ -1998,9 +2032,12 @@ def main() -> int:
     except GlobBudgetExceeded as e:
         tool = payload.get("tool_name") or "Bash"
         shown = e.word if len(e.word) <= 200 else e.word[:200] + "..."
+        ti = payload.get("tool_input")
+        cmd = ti.get("command") if isinstance(ti, dict) and tool in SHELL_TOOLS else None
         sys.stderr.write(
-            "secret-read-gate: blocked %s on %s: glob analysis budget exceeded (fail closed); see %s\n"
-            % (tool, shown.replace("\n", " ") or "(glob)", DOC))
+            "secret-read-gate: blocked %s on %s: glob analysis budget exceeded (fail closed)%s; see %s\n"
+            % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if isinstance(cmd, str) and "<<" in cmd
+               else "", DOC))
         return 2
     except Exception as e:
         notice("internal error (%s: %s)" % (type(e).__name__, str(e)[:120]))
