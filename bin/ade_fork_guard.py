@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,38 +18,94 @@ from typing import Any
 from urllib.parse import urlparse
 
 _KILL_GRACE_SEC = 5.0
+_REAP_POLL_SEC = 0.02
 
 
-def _terminate_pg(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _pgrp_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_pgrp_gone(pgid: int, deadline: float) -> bool:
+    while True:
+        if not _pgrp_alive(pgid):
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False
+        time.sleep(min(_REAP_POLL_SEC, rem))
+
+
+def _close_proc_streams(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def terminate_process_group(
+    proc: subprocess.Popen[str],
+    *,
+    grace_sec: float = _KILL_GRACE_SEC,
+) -> tuple[str, str]:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         try:
             proc.terminate()
         except OSError:
             pass
+
+    term_deadline = time.monotonic() + grace_sec
+    out = ""
+    err = ""
+    communicated = False
     try:
-        out, err = proc.communicate(timeout=_KILL_GRACE_SEC)
-        return out or "", err or ""
+        rem = max(0.0, term_deadline - time.monotonic())
+        out_r, err_r = proc.communicate(timeout=rem)
+        out = out_r or ""
+        err = err_r or ""
+        communicated = True
+        if _wait_pgrp_gone(pgid, term_deadline):
+            return out, err
     except subprocess.TimeoutExpired:
+        pass
+
+    # Leader or surviving descendant in the process group is still alive -> SIGKILL the whole group.
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            proc.kill()
+        except OSError:
+            pass
+
+    kill_deadline = time.monotonic() + grace_sec
+    if not communicated:
         try:
-            out, err = proc.communicate(timeout=_KILL_GRACE_SEC)
-            return out or "", err or ""
+            rem = max(0.0, kill_deadline - time.monotonic())
+            out_r, err_r = proc.communicate(timeout=rem)
+            out = out_r or out
+            err = err_r or err
         except subprocess.TimeoutExpired:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            return "", ""
+            _close_proc_streams(proc)
+            proc.poll()
+
+    if not _wait_pgrp_gone(pgid, kill_deadline):
+        note = f"warning: process group {pgid} still present after SIGKILL"
+        err = f"{err}\n{note}".strip() if err else note
+    return out, err
+
+
+_terminate_pg = terminate_process_group
 
 
 def run_safe(

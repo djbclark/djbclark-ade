@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -457,7 +458,7 @@ def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     _write_exec(
         primary / "10-hang",
-        f"#!/bin/sh\nsleep 45 &\necho $! > '{pid_file}'\nwait\n",
+        f"#!/bin/sh\nsleep 45 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n",
     )
 
     proc = subprocess.run(
@@ -478,23 +479,99 @@ def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
     assert data["units"][0]["status"] == "timeout"
     assert pid_file.is_file()
     gpid = int(pid_file.read_text().strip())
-    # Grandchild must be dead (os.kill(gpid, 0) raises ProcessLookupError).
-    with pytest.raises(ProcessLookupError):
-        os.kill(gpid, 0)
+    # Grandchild must be dead (not still running after process-group teardown).
+    _assert_pid_terminated(gpid)
+
+
+def _assert_pid_terminated(pid: int) -> None:
+    """Assert `pid` is gone (or a Linux zombie awaiting PID 1 reap, never running)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    # On Linux, an orphan killed by SIGKILL can briefly remain a zombie ('Z') until PID 1 reaps it,
+    # or vanish between os.kill(pid, 0) and reading /proc/<pid>/stat.
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise AssertionError(f"descendant pid={pid} is still alive after process-group teardown") from None
+    rparen = raw.rfind(")")
+    if rparen != -1:
+        fields = raw[rparen + 2 :].split()
+        if fields and fields[0] == "Z":
+            return
+    raise AssertionError(f"descendant pid={pid} is still alive after process-group teardown")
 
 
 def test_run_safe_timeout_kills_descendant_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "inner-child.pid"
     res = ade_fork_guard.run_safe(
-        ["/bin/sh", "-c", f"sleep 45 &\necho $! > '{pid_file}'\nwait\n"],
+        ["/bin/sh", "-c", f"sleep 45 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n"],
         timeout=1,
     )
     assert res.returncode == 124
     assert "timed out" in res.stderr
     assert pid_file.is_file()
     gpid = int(pid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(gpid, 0)
+    _assert_pid_terminated(gpid)
+
+
+def test_run_safe_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(tmp_path: Path) -> None:
+    """Regression: a SIGTERM-ignoring grandchild that closes stdio is still SIGKILLed after leader exits."""
+    pid_file = tmp_path / "stubborn-child.pid"
+    py = shlex.quote(sys.executable)
+    pf = shlex.quote(str(pid_file))
+    res = ade_fork_guard.run_safe(
+        [
+            "/bin/sh",
+            "-c",
+            (
+                f"{py} -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(45)' "
+                "</dev/null >/dev/null 2>&1 &\n"
+                f"echo $! > {pf}\n"
+                "echo leader-diag >&2\n"
+                "trap 'exit 0' TERM\n"
+                "while true; do sleep 0.1; done\n"
+            ),
+        ],
+        timeout=2,
+    )
+    assert res.returncode == 124
+    assert "leader-diag" in res.stderr
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    _assert_pid_terminated(gpid)
+
+
+def test_run_safe_drains_buffered_output_when_descendant_holds_pipes_until_sigkill(tmp_path: Path) -> None:
+    """Regression: output written before timeout is drained after SIGKILL even when leader exited during TERM."""
+    pid_file = tmp_path / "pipe-holder.pid"
+    py = shlex.quote(sys.executable)
+    pf = shlex.quote(str(pid_file))
+    res = ade_fork_guard.run_safe(
+        [
+            "/bin/sh",
+            "-c",
+            (
+                f"{py} -c 'import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "sys.stderr.write(\"pipe-holder-diag\\n\"); sys.stderr.flush(); time.sleep(45)' &\n"
+                f"echo $! > {pf}\n"
+                "trap 'exit 0' TERM\n"
+                "while true; do sleep 0.1; done\n"
+            ),
+        ],
+        timeout=2,
+    )
+    assert res.returncode == 124
+    assert "pipe-holder-diag" in res.stderr
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    _assert_pid_terminated(gpid)
 
 
 def test_runner_holds_host_lock_during_dropin_execution(tmp_path: Path) -> None:

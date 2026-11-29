@@ -31,7 +31,6 @@ import fcntl
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -39,6 +38,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import ade_fork_guard  # noqa: E402
 
 VALID_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_TIMEOUT_SEC = 600
@@ -263,40 +268,8 @@ def acquire_lock(lock_path: Path) -> TextIO | None:
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    """Terminate the unit's whole process group (SIGTERM -> grace -> SIGKILL) and reap."""
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        out, err = proc.communicate(timeout=KILL_GRACE_SEC)
-        return out or "", err or ""
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            out, err = proc.communicate(timeout=KILL_GRACE_SEC)
-            return out or "", err or ""
-        except subprocess.TimeoutExpired:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            return "", ""
+    """Terminate the unit's whole process group (SIGTERM -> grace -> SIGKILL) and wait for all members."""
+    return ade_fork_guard.terminate_process_group(proc, grace_sec=KILL_GRACE_SEC)
 
 
 def run_unit(
