@@ -2,6 +2,7 @@
 """Collect the Scholar7 key without echoing it, then notify the requesting agent."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,12 +22,14 @@ URLS = (
 
 
 def verified(broker):
+    env = os.environ.copy()
+    env.pop(SECRET, None)
     return subprocess.run([
         broker, "run", "--reason", "verify CSPaper key enrollment", "--", sys.executable,
         "-I", "-c",
-        'import os, re, sys; sys.exit(not bool(re.fullmatch(r"csp_live_[A-Za-z0-9_-]+", '
+        'import os, re, sys; sys.exit(not bool(re.fullmatch(r"[A-Za-z0-9_-]+", '
         'os.environ.get("CSPAPER_API_KEY", ""))))',
-    ]).returncode == 0
+    ], env=env).returncode == 0
 
 
 def main():
@@ -52,7 +55,7 @@ def main():
         if result.returncode:
             return result.returncode
         if not verified(broker):
-            print("The stored value did not match CSPaper's documented key format.", file=sys.stderr)
+            print("The broker did not return a usable CSPaper key.", file=sys.stderr)
             return 1
     print("CSPaper key is present. Sign in to arXiv separately in your browser.")
 
@@ -61,11 +64,14 @@ def main():
         if not paseo:
             print("Key is stored. The Paseo CLI is unavailable for notification.", file=sys.stderr)
             return 1
+        env = os.environ.copy()
+        for name in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID", SECRET):
+            env.pop(name, None)
         return subprocess.run([
             paseo, "send", "--no-wait", "--json", str(args.notify_agent),
             "CSPAPER_API_KEY is enrolled in sudo-secretspec and its format was verified. "
             "Continue the CSPaper review when ready.",
-        ]).returncode
+        ], env=env).returncode
     return 0
 
 

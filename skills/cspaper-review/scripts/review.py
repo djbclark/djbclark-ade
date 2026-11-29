@@ -17,11 +17,12 @@ from uuid import uuid4
 HOST = "cspaper.org"
 REVIEW_PATH = "/api/platform/review"
 RESPONSE_LIMIT = 8 * 1024 * 1024
+KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def request(method, path, body=None, headers=None):
     key = os.environ.pop("CSPAPER_API_KEY", "")
-    if not re.fullmatch(r"csp_live_[A-Za-z0-9_-]+", key):
+    if not KEY_FORMAT.fullmatch(key):
         raise ValueError("enroll CSPAPER_API_KEY and start this command with sudo-secretspec run")
     connection = HTTPSConnection(HOST, timeout=60)
     try:
@@ -90,7 +91,7 @@ def submit(args):
         return
     if args.confirm_upload != digest:
         raise ValueError("PDF SHA-256 changed since preview")
-    if not re.fullmatch(r"csp_live_[A-Za-z0-9_-]+", os.environ.get("CSPAPER_API_KEY", "")):
+    if not KEY_FORMAT.fullmatch(os.environ.get("CSPAPER_API_KEY", "")):
         raise ValueError("enroll CSPAPER_API_KEY and start this command with sudo-secretspec run")
 
     record = {"pdf_sha256": digest, "agent_id": args.agent, "status": "SUBMISSION_UNCONFIRMED"}
