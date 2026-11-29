@@ -123,8 +123,11 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-unistyles-cssom-portal-perf"]["status"] == "upstreamed"
     assert by_id["paseo-ws-chunked-transfers"]["pr"] == 10651
     assert by_id["paseo-ws-chunked-transfers"]["status"] == "upstreamed"
+    assert by_id["paseo-ws-permessage-deflate"]["pr"] == 10622
+    assert by_id["paseo-ws-permessage-deflate"]["targets"] == ["desktop-build-5"]
+    assert by_id["paseo-ws-permessage-deflate"]["status"] == "landed:5"
+    assert by_id["paseo-ws-permessage-deflate"]["trial_required"] is False
     for pid, pr_num in (
-        ("paseo-ws-permessage-deflate", 10622),
         ("paseo-defer-archived-snapshots", 10664),
         ("paseo-slow-plugin-rpc-names", 10074),
     ):
@@ -148,17 +151,21 @@ def test_shipped_registry_is_valid():
         assert by_id[b4_id]["commit"] == sha
     assert by_id["paseo-settings-search"]["pr"] == 9875
     assert by_id["paseo-settings-search"]["expected_head"] == "084d2be0cc12e38bb961684bf45fac7de34e50c6"
-    assert by_id["paseo-settings-search"]["targets"] == ["desktop-build-4", "android-build-4"]
-    assert by_id["paseo-settings-search"]["status"] == "landed:4"
+    assert by_id["paseo-settings-search"]["targets"] == ["desktop-build-5", "android-build-5"]
+    assert by_id["paseo-settings-search"]["status"] == "landed:5"
     assert by_id["paseo-settings-search"]["trial_required"] is False
-    for pid, branch, head, order in (
-        ("paseo-tab-deep-links", "feat/tab-deep-links", "bc244df242f7c55672bdc2b227ea873c66c1ccf9", 70),
-        ("paseo-reveal-pin-active-workspace", "feat/reveal-pin-active-workspace", "e9fa4100fd48bae8a9ffdec47b332428628f5ef0", 71),
-    ):
-        assert by_id[pid]["branch"] == branch and by_id[pid]["expected_head"] == head
-        assert by_id[pid]["targets"] == ["desktop-build-4", "android-build-4"]
-        assert by_id[pid]["status"] == "landed:4" and by_id[pid]["trial_required"] is False
-        assert by_id[pid]["order"] == order
+    assert by_id["paseo-tab-deep-links"]["branch"] == "feat/tab-deep-links"
+    assert by_id["paseo-tab-deep-links"]["expected_head"] == "bc244df242f7c55672bdc2b227ea873c66c1ccf9"
+    assert by_id["paseo-tab-deep-links"]["targets"] == ["desktop-build-4", "android-build-4"]
+    assert by_id["paseo-tab-deep-links"]["status"] == "landed:4"
+    assert by_id["paseo-tab-deep-links"]["trial_required"] is False
+    assert by_id["paseo-tab-deep-links"]["order"] == 70
+    assert by_id["paseo-reveal-pin-active-workspace"]["branch"] == "feat/reveal-pin-active-workspace"
+    assert by_id["paseo-reveal-pin-active-workspace"]["expected_head"] == "e9fa4100fd48bae8a9ffdec47b332428628f5ef0"
+    assert by_id["paseo-reveal-pin-active-workspace"]["targets"] == ["desktop-build-5", "android-build-5"]
+    assert by_id["paseo-reveal-pin-active-workspace"]["status"] == "landed:5"
+    assert by_id["paseo-reveal-pin-active-workspace"]["trial_required"] is False
+    assert by_id["paseo-reveal-pin-active-workspace"]["order"] == 71
     codex_pid = by_id["paseo-codex-parent-agent-id"]
     assert codex_pid["pr"] == 10768
     assert codex_pid["expected_head"] == "73967f6fb33e476ed602f05f1f067bb767b4ed80"
@@ -167,18 +174,24 @@ def test_shipped_registry_is_valid():
     assert "0b243cc19ab37dedb65865fdca51ec5b93692ca3" in codex_pid["notes"]
     for pid in (
         "paseo-settings-search",
+        "paseo-ws-permessage-deflate",
+        "paseo-reveal-pin-active-workspace",
+    ):
+        assert by_id[pid]["status"] == "landed:5"
+        assert "1e6f6023af886dc24cfb8612780dfec7486aaee6" in by_id[pid]["notes"]
+        if "android-build-5" in by_id[pid]["targets"]:
+            assert "fork-android-v0.18.1-r1" in by_id[pid]["notes"]
+    for pid in (
         "paseo-daemon-status-capabilities",
         "paseo-agent-id-search-p2-fixes",
         "paseo-defer-mermaid-runtime",
         "paseo-defer-web-terminal",
         "paseo-release-inactive-decks",
         "paseo-cached-chat-timeline-sync",
-        "paseo-ws-permessage-deflate",
         "paseo-defer-archived-snapshots",
         "paseo-slow-plugin-rpc-names",
         "paseo-android-idle-repaints",
         "paseo-tab-deep-links",
-        "paseo-reveal-pin-active-workspace",
         "paseo-codex-parent-agent-id",
     ):
         assert by_id[pid]["status"] == "landed:4"
