@@ -1676,6 +1676,9 @@ WORKER_RUN_DENY = [
     'env -u FOO ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'env -i ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'sudo -n ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo -D /tmp/echo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo --chdir /tmp/echo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'ssh -S /tmp/ssh-ctl/echo host ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'env -u git ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'env -C /tmp/paseo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'A=1 ade-worker-run --lead L --slice s -- --no-wait "brief with $(whoami)"',
@@ -1697,6 +1700,9 @@ def test_worker_run_backtick_or_dollar_paren_in_double_quotes_is_denied(command)
     'env -i paseo send ab "`x`"',
     'sudo -n paseo send ab "$(date)"',
     'sudo -u cat paseo send ab "$(date)"',
+    'sudo -D /tmp/echo paseo send ab "$(date)"',
+    'sudo --chdir /tmp/echo paseo send ab "$(date)"',
+    'ssh -S /tmp/ssh-ctl/echo host paseo send ab "$(date)"',
 ])
 def test_wrapped_send_with_inert_option_operand_still_denied(command):
     assert denied(command), command

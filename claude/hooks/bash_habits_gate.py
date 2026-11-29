@@ -1416,7 +1416,11 @@ def risky_send_reason(cmd: str) -> str | None:
 _WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir"}),
     "genv": frozenset({"-u", "-C", "-S", "--unset", "--chdir"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--prompt", "--other-user"}),
+    "sudo": frozenset({
+        "-C", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-U", "-u",
+        "--close-from", "--chdir", "--group", "--host", "--prompt", "--chroot",
+        "--role", "--command-timeout", "--type", "--other-user", "--user",
+    }),
     "doas": frozenset({"-u"}),
     "nice": frozenset({"-n", "--adjustment"}),
     "gnice": frozenset({"-n", "--adjustment"}),
@@ -1426,7 +1430,10 @@ _WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
     "stdbuf": frozenset({"-i", "-o", "-e"}),
     "gstdbuf": frozenset({"-i", "-o", "-e"}),
     "deadline": frozenset({"--max"}),
-    "ssh": frozenset({"-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-W", "-c", "-b"}),
+    "ssh": frozenset({
+        "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+        "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+    }),
     "flock": frozenset({"-w", "--timeout"}),
     "xargs": frozenset({"-I", "-n", "-P", "-L", "-d", "-E"}),
     "script": frozenset({"-t"}),
