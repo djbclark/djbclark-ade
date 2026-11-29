@@ -247,3 +247,79 @@ def test_cli_dry_run_and_live_notify_exit_codes(tmp_path: Path):
         capture_output=True, text=True, check=False,
     )
     assert r_bad.returncode == 2
+
+
+def test_ss_assert_declared_uses_exact_set_membership_and_fails_closed(tmp_path: Path):
+    mod = _load_template()
+    sample_toml = (
+        '[project]\n'
+        'name = "demo"\n'
+        'MY_NAME = "project-key-must-not-match"\n'
+        '\n'
+        '[profiles.default]\n'
+        'MY_NAME_SUFFIX = { description = "near match", required = false }\n'
+        'EXACT_TARGET = { description = "real target", required = false }\n'
+        '\n'
+        '[profiles.default.SUBTABLE_TARGET]\n'
+        'description = """\n'
+        'SPOOFED_IN_MULTILINE = "not a declaration"\n'
+        '"""\n'
+        'required = false\n'
+        '\n'
+        '[profiles.staging]\n'
+        'STAGING_ONLY = { description = "wrong profile", required = false }\n'
+    )
+    decl_dir = tmp_path / "decl"
+    decl_dir.mkdir()
+    ss_decl_exe, decl_argv, _ = _make_fake_secretspec(decl_dir, stdout_val=sample_toml, exit_code=0)
+
+    # Exact matches in [profiles.default] succeed (inline table and subtable syntax).
+    mod.ss_assert_declared("EXACT_TARGET", "preflight check", secretspec_bin=str(ss_decl_exe))
+    assert json.loads(decl_argv.read_text(encoding="utf-8")) == ["export-declarations", "--reason", "preflight check"]
+    mod.ss_assert_declared("SUBTABLE_TARGET", "preflight check", secretspec_bin=str(ss_decl_exe))
+
+    # Substring near-match (MY_NAME vs MY_NAME_SUFFIX) and project-level key MUST fail EXIT_PREFLIGHT.
+    with pytest.raises(mod.StepError) as exc_sub:
+        mod.ss_assert_declared("MY_NAME", "preflight check", secretspec_bin=str(ss_decl_exe))
+    assert exc_sub.value.code == mod.EXIT_PREFLIGHT
+    assert "sudo-secretspec add MY_NAME" in exc_sub.value.fix
+
+    # Wrong profile MUST fail EXIT_PREFLIGHT for default, succeed for staging.
+    with pytest.raises(mod.StepError) as exc_prof:
+        mod.ss_assert_declared("STAGING_ONLY", "preflight check", secretspec_bin=str(ss_decl_exe))
+    assert exc_prof.value.code == mod.EXIT_PREFLIGHT
+    mod.ss_assert_declared("STAGING_ONLY", "preflight check", profile="staging", secretspec_bin=str(ss_decl_exe))
+
+    # Python 3.9/3.10 fallback parser enforces the same profile-scoped exact set membership.
+    fb_default = mod._parse_declared_names_fallback(sample_toml, "default")
+    assert fb_default == frozenset({"MY_NAME_SUFFIX", "EXACT_TARGET", "SUBTABLE_TARGET"})
+    assert "MY_NAME" not in fb_default
+    assert "SPOOFED_IN_MULTILINE" not in fb_default
+    assert "STAGING_ONLY" not in fb_default
+    assert mod._parse_declared_names_fallback(sample_toml, "staging") == frozenset({"STAGING_ONLY"})
+
+    # Non-zero exit, bad UTF-8, and malformed TOML all fail closed with detached EXIT_PREFLIGHT.
+    fail_dir = tmp_path / "decl-fail"
+    fail_dir.mkdir()
+    ss_fail_exe, _, _ = _make_fake_secretspec(fail_dir, stdout_val="", exit_code=1)
+    with pytest.raises(mod.StepError) as exc_rc:
+        mod.ss_assert_declared("EXACT_TARGET", "fail", secretspec_bin=str(ss_fail_exe))
+    assert exc_rc.value.code == mod.EXIT_PREFLIGHT
+
+    bad_toml_dir = tmp_path / "decl-bad-toml"
+    bad_toml_dir.mkdir()
+    ss_bad_toml, _, _ = _make_fake_secretspec(bad_toml_dir, stdout_val="[profiles.default\nbroken", exit_code=0)
+    with pytest.raises(mod.StepError) as exc_toml:
+        mod.ss_assert_declared("EXACT_TARGET", "bad toml", secretspec_bin=str(ss_bad_toml))
+    assert exc_toml.value.code == mod.EXIT_PREFLIGHT
+    assert exc_toml.value.__cause__ is None
+    assert exc_toml.value.__context__ is None
+
+    bad_utf8_exe = tmp_path / "decl-bad-utf8"
+    bad_utf8_exe.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n", encoding="utf-8")
+    bad_utf8_exe.chmod(0o700)
+    with pytest.raises(mod.StepError) as exc_utf8:
+        mod.ss_assert_declared("EXACT_TARGET", "bad utf8", secretspec_bin=str(bad_utf8_exe))
+    assert exc_utf8.value.code == mod.EXIT_PREFLIGHT
+    assert exc_utf8.value.__cause__ is None
+    assert exc_utf8.value.__context__ is None
