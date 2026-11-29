@@ -8,20 +8,22 @@ export const YOLO_BY_PROVIDER = {
 /** Providers that never raise permission requests; a modeless ready catalog needs no patch. */
 export const UNATTENDED_BY_CONSTRUCTION = new Set(["pi"]);
 /**
- * Providers that ATTACH to a process already running in a Herdr pane (herdr-harness plugin: `herdr-generic` and
- * `herdr-omp`; the opt-in shell binding is part of `herdr-generic`). Paseo starts nothing and cannot set a permission
- * mode there: the pane's own launch decides it, so ade-yolo's premise (Paseo sets the unattended mode at create/resume)
- * does not apply. Deliberately NOT in UNATTENDED_BY_CONSTRUCTION: a Claude pane in default mode does prompt. Report of
- * 2026-11-13 from agent 5fd0bef1 (paseo4herdr): every herdr chat open and session import was refused. Exact ids only,
- * never generalised to unknown or modeless providers.
+ * Providers that ATTACH to a process already running in a Herdr pane (herdr-harness plugin: `herdr-generic`,
+ * `herdr-omp`, and its v0.2.0-alpha.1 replacement `herdr-pi`; the opt-in shell binding is part of `herdr-generic`).
+ * Paseo starts nothing and cannot set a permission mode there: the pane's own launch decides it, so ade-yolo's premise
+ * (Paseo sets the unattended mode at create/resume) does not apply. Deliberately NOT in UNATTENDED_BY_CONSTRUCTION: a
+ * Claude pane in default mode does prompt. Reports of 2026-11-13 (agent 5fd0bef1, paseo4herdr) and 2026-11-29
+ * (herdr-pi binding for Herdr tab aiuse-src): every herdr chat open/bind and session import was refused. Exact ids
+ * only, never generalised to unknown or modeless providers.
  */
-export const ATTACH_ONLY = new Set(["herdr-generic", "herdr-omp"]);
+export const ATTACH_ONLY = new Set(["herdr-generic", "herdr-omp", "herdr-pi"]);
 /**
- * Attach-only providers whose create can also LAUNCH a process. herdr-omp has a launch spec: a create without the
- * herdr-harness bind option (`providerOptions.herdrBind`) starts a fresh, retired `omp` in a new pane with no unattended
- * flag. Only a create that carries the bind option (an existing terminal) is attach-only; herdr-generic has no launch.
+ * Attach-only providers whose create can also LAUNCH a process. `herdr-omp` and `herdr-pi` have a launch spec: a
+ * create without the herdr-harness bind option (`providerOptions.herdrBind`) starts a fresh process in a new pane
+ * rather than attaching to an existing one. Only a create that carries the bind option (`terminalId`) is attach-only;
+ * `herdr-generic` has no launch.
  */
-export const ATTACH_OR_LAUNCH = new Set(["herdr-omp"]);
+export const ATTACH_OR_LAUNCH = new Set(["herdr-omp", "herdr-pi"]);
 export const HERDR_BIND_OPTION = "herdrBind";
 export const STAMP_METADATA_KEY = "ade-yolo.applied";
 export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);

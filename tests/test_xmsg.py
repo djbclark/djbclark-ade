@@ -143,3 +143,179 @@ def test_agent_surfaces_skill_never_routes_keystrokes_into_an_agent_pane() -> No
     assert re.search(r"Never `herdr agent prompt`, `send-keys` or `pane run` into an agent pane", flat)
     allowed = flat.replace("Never `herdr agent prompt`, `send-keys` or `pane run` into an agent pane", "")
     assert "herdr agent prompt" not in allowed and "pane run" not in allowed.replace("`pane run` has no", "")
+
+
+def _fake_herdr(tmp_path: Path, tabs: list[dict], agents: list[dict]) -> Path:
+    import json
+    bin_dir = tmp_path / "herdrbin"
+    bin_dir.mkdir(exist_ok=True)
+    tabs_json = json.dumps({"id": "cli:tab:list", "result": {"tabs": tabs, "type": "tab_list"}})
+    agents_json = json.dumps({"id": "cli:agent:list", "result": {"agents": agents, "type": "agent_list"}})
+    script = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        f"if args == ['tab', 'list']: print({tabs_json!r})\n"
+        f"elif args == ['agent', 'list']: print({agents_json!r})\n"
+        "else: sys.exit(2)\n"
+    )
+    herdr_path = bin_dir / "herdr"
+    herdr_path.write_text(script)
+    herdr_path.chmod(0o755)
+    return herdr_path
+
+
+def _load_xmsg_module():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("xmsg_mod", str(XMSG))
+    spec = importlib.util.spec_from_loader("xmsg_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_herdr_bind_creates_and_reuses_herdr_pi_binding(tmp_path: Path, monkeypatch) -> None:
+    herdr_bin = _fake_herdr(
+        tmp_path,
+        tabs=[{"tab_id": "w3H:t2B", "label": "aiuse-src"}],
+        agents=[{
+            "agent": "pi",
+            "pane_id": "w3H:p2B",
+            "tab_id": "w3H:t2B",
+            "terminal_id": "term_aiuse_1",
+            "cwd": "/Users/djbclark/src/aiuse",
+        }],
+    )
+    monkeypatch.setenv("ADE_HERDR_BIN", str(herdr_bin))
+    mod = _load_xmsg_module()
+
+    rpc_calls: list[dict] = []
+    existing_rows: list[dict] = []
+
+    class FakeWs:
+        def rpc(self, msg, timeout=None):
+            rpc_calls.append(msg)
+            return {"agent": {"id": "11111111-2222-3333-4444-555555555555"}}, []
+        def close(self):
+            pass
+
+    class FakeClient:
+        def fetch_agents(self, include_archived=False, labels=None):
+            return list(existing_rows)
+        def _ws(self):
+            return FakeWs()
+
+    class FakeModule:
+        PaseoClient = FakeClient
+
+    monkeypatch.setattr(mod, "_load_paseo_client_module", lambda: FakeModule)
+
+    # First bind creates a new herdr-pi binding with herdrBind + labels.
+    info = mod.bind_herdr_agent(tab="aiuse-src")
+    assert info["agentId"] == "11111111-2222-3333-4444-555555555555"
+    assert info["provider"] == "herdr-pi"
+    assert info["reused"] is False
+    assert len(rpc_calls) == 1
+    cfg = rpc_calls[0]["config"]
+    assert cfg["provider"] == "herdr-pi"
+    assert cfg["model"] == "native-default"
+    assert cfg["providerOptions"] == {"herdrBind": {"terminalId": "term_aiuse_1", "paneId": "w3H:p2B"}}
+    assert rpc_calls[0]["labels"]["ade.herdr-terminal"] == "term_aiuse_1"
+
+    # Closed bindings are ignored; a live binding is reused idempotently.
+    existing_rows.append({
+        "id": "old-closed-id",
+        "provider": "herdr-pi",
+        "status": "closed",
+        "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+    })
+    existing_rows.append({
+        "id": "11111111-2222-3333-4444-555555555555",
+        "provider": "herdr-pi",
+        "status": "idle",
+        "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+    })
+    reused = mod.bind_herdr_agent(tab="aiuse-src")
+    assert reused["agentId"] == "11111111-2222-3333-4444-555555555555"
+    assert reused["reused"] is True
+    assert len(rpc_calls) == 1  # no duplicate create_agent_request
+
+
+def test_herdr_bind_uses_herdr_generic_for_claude_and_refuses_plain_shells(tmp_path: Path, monkeypatch) -> None:
+    herdr_bin = _fake_herdr(
+        tmp_path,
+        tabs=[
+            {"tab_id": "w1:t1", "label": "claude-tab"},
+            {"tab_id": "w1:t2", "label": "shell-tab"},
+        ],
+        agents=[
+            {"agent": "claude", "pane_id": "w1:p1", "tab_id": "w1:t1", "terminal_id": "term_c1", "cwd": "/repo"},
+            {"agent": "", "pane_id": "w1:p2", "tab_id": "w1:t2", "terminal_id": "term_s1", "cwd": "/repo"},
+        ],
+    )
+    monkeypatch.setenv("ADE_HERDR_BIN", str(herdr_bin))
+    mod = _load_xmsg_module()
+
+    rpc_calls: list[dict] = []
+
+    class FakeWs:
+        def rpc(self, msg, timeout=None):
+            rpc_calls.append(msg)
+            return {"agent": {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}, []
+        def close(self):
+            pass
+
+    class FakeClient:
+        def fetch_agents(self, include_archived=False, labels=None):
+            return []
+        def _ws(self):
+            return FakeWs()
+
+    class FakeModule:
+        PaseoClient = FakeClient
+
+    monkeypatch.setattr(mod, "_load_paseo_client_module", lambda: FakeModule)
+
+    info = mod.bind_herdr_agent(tab="claude-tab")
+    assert info["provider"] == "herdr-generic"
+    assert rpc_calls[0]["config"]["provider"] == "herdr-generic"
+
+    try:
+        mod.bind_herdr_agent(tab="shell-tab")
+        assert False, "plain shell pane must be refused"
+    except RuntimeError as exc:
+        assert "no detected agent" in str(exc)
+
+
+def test_to_paseo_from_herdr_stamps_paseo_agent_id_and_reply_ack(tmp_path: Path, monkeypatch) -> None:
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    env_log = tmp_path / "paseo.env"
+    argv_log = tmp_path / "paseo.argv"
+    script = (
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"open({str(env_log)!r}, 'w').write(os.environ.get('PASEO_AGENT_ID', ''))\n"
+        f"open({str(argv_log)!r}, 'w').write('\\n'.join(sys.argv[1:]))\n"
+        "print('{\"status\": \"sent\"}')\n"
+    )
+    paseo_path = bin_dir / "paseo"
+    paseo_path.write_text(script)
+    paseo_path.chmod(0o755)
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    mod = _load_xmsg_module()
+    monkeypatch.setattr(
+        mod,
+        "bind_herdr_agent",
+        lambda **kwargs: {"agentId": "99999999-1111-2222-3333-444444444444", "provider": "herdr-pi", "reused": True},
+    )
+    rc = mod.to_paseo("da998a19-1776-433d-8ac2-eaefdfa5d6da", "hello from aiuse-src", None, None, from_herdr=True)
+    assert rc == 0
+    assert env_log.read_text() == "99999999-1111-2222-3333-444444444444"
+    sent_argv = argv_log.read_text()
+    assert "ack 99999999-1111-2222-3333-444444444444" in sent_argv
+    assert "hello from aiuse-src" in sent_argv

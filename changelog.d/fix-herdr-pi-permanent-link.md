@@ -1,0 +1,2 @@
+### Fixed
+- Allow `herdr-pi` bindings (`providerOptions.herdrBind.terminalId`) and attach-only opens/imports in `plugins/ade-yolo/server/yolo-lib.mjs` (matching `paseo4herdr v0.2.0-alpha.1`'s replacement of `herdr-omp`), and add `xmsg herdr-bind` plus `xmsg to-paseo --from-herdr` (linked via `bin/ade-update` `BIN_LINKS`, documented in `docs/cross-harness-messaging.md` and `skills/agent-surfaces/SKILL.md`) for permanent bidirectional Paseo ↔ Herdr messaging (#TBD).

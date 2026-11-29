@@ -19,13 +19,13 @@ requests (with no UI-prompting Pi extension installed: a Pi `extension_ui_reques
 unmarked modes refuse. A Pi catalog that is not enabled/ready gets no exemption. The
 allowlist (`UNATTENDED_BY_CONSTRUCTION`) is not generalised to other providers. Retired omp/OpenCode routes are not restored.
 
-**Attach-only providers (2026-11-13):** `herdr-generic` and `herdr-omp` (the herdr-harness plugin; its opt-in shell binding
+**Attach-only providers (2026-11-13; `herdr-pi` added 2026-11-29):** `herdr-generic`, `herdr-omp`, and `herdr-pi` (the herdr-harness plugin; `herdr-pi` replaced `herdr-omp` in `paseo4herdr v0.2.0-alpha.1`, and its opt-in shell binding
 is part of `herdr-generic`) ATTACH to a process already running in a Herdr pane. Paseo starts nothing and cannot set a
 permission mode, so the pane's own launch decides it and ade-yolo's premise does not apply. They are a separate exact-id
 allowlist, `ATTACH_ONLY`, not `UNATTENDED_BY_CONSTRUCTION` (a Claude pane in default mode does prompt) and not generalised to
 unknown or modeless providers (Hermes and the rest still refuse). A create binds an existing pane for `herdr-generic` (it has
-no launch spec) and for `herdr-omp` only when it carries the harness bind option `providerOptions.herdrBind.terminalId`; an
-`herdr-omp` create without it LAUNCHES a fresh, retired `omp` with no unattended flag, so it is not attach-only and still
+no launch spec) and for `herdr-omp`/`herdr-pi` only when it carries the harness bind option `providerOptions.herdrBind.terminalId`; an
+`herdr-omp` or `herdr-pi` create without it LAUNCHES a fresh process rather than attaching, so it is not attach-only and still
 refuses. An attach-only create passes unchanged and unstamped, with no catalog lookup; resume, refresh and import pass. Where
 the open hook can read the agent snapshot, the resume identity check (id and provider) still applies and refuses a mismatch,
 and a resume or refresh with no readable snapshot refuses as for any provider. Only an `import` (no agent record yet) may lack
