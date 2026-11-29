@@ -1,4 +1,5 @@
 """Archive search remains available without clients and never prunes history."""
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -246,12 +247,15 @@ def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypa
     (paseo / "agent.json").write_text(json.dumps({"id": agent_id, "provider": "claude",
         "cwd": "/project", "title": "Archived task", "updatedAt": "2026-11-29",
         "archivedAt": "2026-11-29", "runtimeInfo": {"sessionId": sid}}))
+    (paseo / "deep.json").write_text("[" * 5000 + "]" * 5000)
+    (project / "33333333-3333-4333-8333-333333333333.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "invalid \ud800 text"}}) + "\n")
     monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(root))
     monkeypatch.setenv("PASEO_AGENTS_DIR", str(paseo.parent))
     reader = history.load_reader("claude")
     db = sqlite3.connect(":memory:")
     db.executescript(history.SCHEMA)
-    assert history.refresh(db, [reader])["claude"]["updated"] == 1
+    assert history.refresh(db, [reader])["claude"] == {"seen": 2, "updated": 1, "skipped": 1}
     row = history.search(db, [url], ["claude"], 10, literal=True)[0]
     assert (row["sid"], row["paseo_agent_id"], row["title"], row["log_path"]) == (
         sid, agent_id, "Archived task", str(log))
@@ -260,7 +264,53 @@ def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypa
     before = db.total_changes
     history.search(db, [url], [], 10, literal=True)
     assert db.total_changes == before
-    log.write_text(log.read_text() + '{"broken":\n')
-    assert history.refresh(db, [reader])["claude"]["skipped"] == 1
+    monkeypatch.setattr(reader, "RECORD_BYTES", 4096)
+    with log.open("a") as fh:
+        fh.write(json.dumps({"type": "user", "message": {"content": "x" * 4096}}) + "\n")
+    assert history.refresh(db, [reader])["claude"]["skipped"] == 2
     assert history.search(db, [url], ["claude"], 10, literal=True)
     db.close()
+
+
+def test_claude_source_swap_does_not_read_replacement(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    project = root / "project"
+    project.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sid = "11111111-1111-4111-8111-111111111111.jsonl"
+    for directory, content in ((project, "original text"), (outside, "outside text")):
+        (directory / sid).write_text(json.dumps({"type": "user", "message": {"content": content}}))
+    monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(root))
+    monkeypatch.setenv("PASEO_AGENTS_DIR", str(tmp_path / "absent"))
+    with closing(history.load_reader("claude").sessions()) as entries:
+        entry = next(entries)
+        project.rename(root / "original")
+        project.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ValueError, match="moved during refresh"):
+            entry["load"]()
+
+
+def test_claude_cli_refuses_shared_index_and_escapes_control_text(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SESSION_INDEX_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path / "absent"))
+    monkeypatch.setenv("PASEO_AGENTS_DIR", str(tmp_path / "absent"))
+    assert history.main(["--agent", "claude", "--update-only"]) == 0
+    path = history.database_path()
+    assert path.stat().st_mode & 0o777 == 0o600
+    with sqlite3.connect(path) as db:
+        key = "claude:/retained/transcript.jsonl"
+        db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?)",
+                   (key, "claude", "one", "fingerprint", "", "title\nLog: fake", 1))
+        db.execute("INSERT INTO msgs VALUES(?,?,?)", (key, "user", "needle \u009b31m"))
+    path.chmod(0o644)
+    before = path.read_bytes()
+    assert history.main(["--agent", "claude", "--update-only"]) == 2
+    assert path.read_bytes() == before
+    capsys.readouterr()
+    assert history.main(["--literal", "needle"]) == 0
+    output = capsys.readouterr().out
+    assert "title\\nLog: fake" in output and "\u009b" not in output
+    assert history.main(["--json", "--literal", "needle"]) == 0
+    output = capsys.readouterr().out
+    assert "\u009b" not in output and "\u009b" in json.loads(output)[0]["excerpt"]

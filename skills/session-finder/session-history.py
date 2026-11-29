@@ -12,8 +12,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import time
+import unicodedata
 
 HERE = Path(__file__).resolve().parent
 READERS = ("omp", "opencode", "crush", "pi", "claude")
@@ -32,6 +34,24 @@ def database_path() -> Path:
 def connect(path: Path, *, writable: bool = False) -> sqlite3.Connection:
     mode = "rw" if writable else "ro"
     return sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=30)
+
+
+def require_private_index(path: Path) -> None:
+    directory = path.parent.stat()
+    if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+        raise PermissionError("Claude index directory must be owner controlled")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("Claude index files must be private and owned by the caller")
+
+
+def terminal_text(value: str) -> str:
+    return "".join(ascii(char)[1:-1] if unicodedata.category(char) in
+                   ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in value)
 
 
 def status(db: sqlite3.Connection) -> dict:
@@ -134,6 +154,11 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                 skipped += 1
                 break
             seen += 1
+            try:
+                entry["key"].encode("utf-8")
+            except UnicodeError:
+                skipped += 1
+                continue
             old = db.execute("SELECT fp FROM files WHERE key=?", (entry["key"],)).fetchone()
             if old and old[0] == entry["fp"]:
                 continue
@@ -142,6 +167,11 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                 messages = [(role, text if reader.AGENT == "claude" else text[:4000 if role == "user" else 2000])
                             for role, text in messages
                             if role in ("user", "assistant") and isinstance(text, str) and len(text) > 3]
+                if reader.AGENT == "claude":
+                    for value in (cwd, title, entry.get("paseo_id", "")):
+                        value.encode("utf-8")
+                    for _, text in messages:
+                        text.encode("utf-8")
             except Exception:
                 skipped += 1
                 continue
@@ -188,12 +218,18 @@ def main(argv=None) -> int:
             # Resolve all readers BEFORE any DB mutation; a missing reader is an
             # error, never a reason to delete the histories belonging to it.
             readers = [load_reader(n) for n in (args.agent or READERS)]
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if any(reader.AGENT == "claude" for reader in readers):
+                require_private_index(path)
             if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                with sqlite3.connect(path) as db:
-                    db.executescript(SCHEMA)
-                path.chmod(0o600)
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
             with connect(path, writable=True) as db:
+                db.executescript(SCHEMA)
                 result = refresh(db, readers)
         else:
             with connect(path) as db:
@@ -212,15 +248,15 @@ def main(argv=None) -> int:
                         print("[]" if args.json else "No indexed session matched.")
                         return 1
         if args.json or not isinstance(result, list):
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(json.dumps(result, indent=2))
         else:
             for row in result:
-                print(f"{row['agent']} {row['sid']} — {row['title']}")
+                print(terminal_text(f"{row['agent']} {row['sid']} — {row['title']}"))
                 if row.get("paseo_agent_id"):
-                    print(f"Paseo agent: {row['paseo_agent_id']}")
+                    print(terminal_text(f"Paseo agent: {row['paseo_agent_id']}"))
                 if row.get("log_path"):
-                    print(f"Log: {row['log_path']}")
-                print(f"{row['excerpt']}\n")
+                    print(terminal_text(f"Log: {row['log_path']}"))
+                print(terminal_text(row["excerpt"] or "") + "\n")
         return 0
     except (OSError, ValueError, sqlite3.Error, ImportError) as error:
         print("session-history: " + type(error).__name__ +

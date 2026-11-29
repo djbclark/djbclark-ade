@@ -1,45 +1,107 @@
 """Read Claude Code transcripts and associate them with retained Paseo agents."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import uuid
 
-from jsonl_session import open_regular, records
+from jsonl_session import open_regular
 
 AGENT = "claude"
 ROOT = Path.home() / ".claude/projects"
 PASEO_ROOT = Path.home() / ".paseo/agents"
+METADATA_BYTES = 512 * 1024
+RECORD_BYTES = 8 * 1024 * 1024
+TRANSCRIPT_BYTES = 128 * 1024 * 1024
+MESSAGE_CHARS = 256 * 1024
+TRANSCRIPT_CHARS = 16 * 1024 * 1024
+TRANSCRIPT_RECORDS = 100_000
+
+
+@contextmanager
+def _directory(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _source_files(root, suffix):
+    """Yield open regular files under a pinned root and project directory."""
+    try:
+        with _directory(root) as root_fd:
+            for bucket in os.listdir(root_fd):
+                try:
+                    with _directory(bucket, dir_fd=root_fd) as bucket_fd:
+                        for name in os.listdir(bucket_fd):
+                            if not name.endswith(suffix):
+                                continue
+                            try:
+                                with open_regular(name, dir_fd=bucket_fd) as fh:
+                                    yield root / bucket / name, fh
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except FileNotFoundError:
+        return
+
+
+def _uuid(value):
+    if isinstance(value, str):
+        try:
+            return str(uuid.UUID(value)) == value
+        except ValueError:
+            pass
+    return False
 
 
 def _agents(root):
     result = {}
-    for path in root.glob("*/*.json"):
-        if path.is_symlink() or path.parent.is_symlink():
-            continue
+    for _, fh in _source_files(root, ".json"):
         try:
-            with open_regular(path) as fh:
-                data = json.load(fh)
-            runtime = data.get("runtimeInfo") or {}
-            if data.get("provider") != "claude" or not isinstance(runtime, dict):
+            raw = fh.read(METADATA_BYTES + 1)
+            if len(raw) > METADATA_BYTES:
                 continue
-            sid = runtime.get("sessionId")
-            if not isinstance(sid, str):
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or data.get("provider") != "claude":
                 continue
-            # A native session should map to the most recently updated agent.
-            candidate = (str(data.get("updatedAt") or ""), str(data.get("id") or ""),
-                         str(data.get("title") or ""), str(data.get("cwd") or ""),
-                         str(data.get("archivedAt") or ""))
-            if candidate > result.get(sid, ("", "", "", "", "")):
+            runtime = data.get("runtimeInfo")
+            sid = runtime.get("sessionId") if isinstance(runtime, dict) else None
+            agent_id = data.get("id")
+            if not _uuid(sid) or not _uuid(agent_id):
+                continue
+            fields = tuple(data.get(key) or "" for key in ("updatedAt", "title", "cwd"))
+            if any(not isinstance(value, str) for value in fields):
+                continue
+            for value in fields:
+                value.encode("utf-8")
+            updated, title, cwd = fields
+            candidate = (updated, agent_id, title, cwd)
+            if candidate > result.get(sid, ("", "", "", "")):
                 result[sid] = candidate
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, RecursionError):
             continue
     return result
 
 
-def _read(path, agent):
+def _read(path, fh, agent, snapshot):
     cwd, title = agent[3], agent[2]
-    messages = []
-    for entry in records(path):
+    messages, records, total_bytes, total_chars = [], 0, 0, 0
+    if snapshot.st_size > TRANSCRIPT_BYTES:
+        raise ValueError("Claude transcript exceeds byte budget")
+    while raw := fh.readline(RECORD_BYTES + 1):
+        records += 1
+        total_bytes += len(raw)
+        if (len(raw) > RECORD_BYTES or total_bytes > TRANSCRIPT_BYTES
+                or records > TRANSCRIPT_RECORDS):
+            raise ValueError("Claude transcript exceeds record or byte budget")
+        if not raw.strip():
+            continue
+        entry = json.loads(raw.decode("utf-8"))
+        if not isinstance(entry, dict):
+            raise ValueError("Claude session record is not a JSON object")
         role = entry.get("type")
         message = entry.get("message")
         if role not in ("user", "assistant") or not isinstance(message, dict):
@@ -55,29 +117,35 @@ def _read(path, agent):
                              and isinstance(block.get("text"), str))
         else:
             continue
-        if text.strip():
-            messages.append((role, text.strip()))
+        text = text.strip()
+        if text:
+            total_chars += len(text)
+            if len(text) > MESSAGE_CHARS or total_chars > TRANSCRIPT_CHARS:
+                raise ValueError("Claude transcript exceeds indexed text budget")
+            messages.append((role, text))
+    current = os.fstat(fh.fileno())
+    named = path.stat(follow_symlinks=False)
+    if (current.st_size, current.st_mtime_ns) != (snapshot.st_size, snapshot.st_mtime_ns):
+        raise ValueError("Claude transcript changed during refresh")
+    if (named.st_dev, named.st_ino) != (snapshot.st_dev, snapshot.st_ino):
+        raise ValueError("Claude transcript moved during refresh")
     if not title:
         title = " ".join(next((text for role, text in messages if role == "user"), "").split())[:80]
     return cwd, title, messages
 
 
 def sessions():
-    root = Path(os.environ.get("CLAUDE_PROJECTS_DIR", ROOT)).expanduser()
+    root = Path(os.environ.get("CLAUDE_PROJECTS_DIR", ROOT)).expanduser().absolute()
     paseo_root = Path(os.environ.get("PASEO_AGENTS_DIR", PASEO_ROOT)).expanduser()
     agents = _agents(paseo_root)
-    for path in root.glob("*/*.jsonl"):
-        if path.is_symlink() or path.parent.is_symlink():
+    for path, fh in _source_files(root, ".jsonl"):
+        sid = path.stem
+        if not _uuid(sid):
             continue
-        try:
-            sid = str(uuid.UUID(path.stem))
-            if sid != path.stem:
-                continue
-            stat = path.stat()
-        except (OSError, ValueError):
-            continue
-        agent = agents.get(sid, ("", "", "", "", ""))
-        yield {"key": f"claude:{path.resolve()}", "sid": sid,
-               "fp": json.dumps([stat.st_size, stat.st_mtime_ns, agent]),
-               "mtime": stat.st_mtime, "paseo_id": agent[1],
-               "load": lambda p=path, a=agent: _read(p, a)}
+        snapshot = os.fstat(fh.fileno())
+        agent = agents.get(sid, ("", "", "", ""))
+        yield {"key": f"claude:{path}", "sid": sid,
+               "fp": json.dumps([snapshot.st_dev, snapshot.st_ino, snapshot.st_size,
+                                 snapshot.st_mtime_ns, agent]),
+               "mtime": snapshot.st_mtime, "paseo_id": agent[1],
+               "load": lambda p=path, f=fh, a=agent, s=snapshot: _read(p, f, a, s)}

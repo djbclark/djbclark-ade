@@ -38,6 +38,10 @@ does not launch, resume, restore, message or install a retired client.
    Claude results include `log_path` and, when available, `paseo_agent_id`; refresh
    explicitly with `--update-only --agent claude` before searching recent sessions.
    Search does not refresh automatically.
+   Claude refresh requires owner-controlled storage and an owner-only index.
+   It skips transcripts with records over 8 MiB, files over 128 MiB or
+   100,000 records, messages over 256 Ki characters, or more than 16 Mi
+   characters of indexed text. A skipped transcript retains its prior entry.
 5. The default index is `~/.local/state/session-index/history.v2.sqlite`;
    `SESSION_INDEX_DIR` selects another index directory for isolated verification.
    Keep the database and all search output private. Do not paste transcript
