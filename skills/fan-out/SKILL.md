@@ -153,12 +153,15 @@ ade-worker-run rename-lead --lead LEAD [--window-middle "Wave 7"] [--repo NAME] 
    own window (resolved from your own agent record, not `PASEO_WORKSPACE_ID`; you must be the caller), never refuses because a human renamed
    the window away from `LEAD …` (2026-11-25 ruling; `rename-lead` refreshes the display name, and a 2026-11-13 `MAIN …` name is still migrated),
    labels it `ade.placement=main` and `ade.box=LEAD`, and never archives it. `--placement other` puts the worker in the OTHER box (labels `ade.placement=other`, `ade.box=OTHER`).
-3. When the run ends, archive the finished agents and box yourself without asking the operator to close them by hand
-   (operator ruling 2026-11-28: *"You can always archive things yourself when appropriate."*,
-   `site-private-djbclark/memory/feedback_archive_finished_yourself.md`): first verify via `paseo ls -g --json` /
-   `paseo agent inspect <id> --json` that no running agent, pending permission, or unread report remains (and for a
-   managed `worktree` workspace, verify its branch is merged or pushed first, since archiving deletes it; `local_checkout`
-   and `directory` workspaces keep their files), archive the finished agents, then run `ade-worker-run archive-window --lead LEAD [--placement worker|other] [--window-middle …]
+3. When the run ends, archive the finished agents and box yourself from the top-level lead without asking the operator
+   to close them by hand (operator ruling 2026-11-28: *"You can always archive things yourself when appropriate."*,
+   `site-private-djbclark/memory/feedback_archive_finished_yourself.md`): verify completion and safety preconditions per
+   `skills/tidy` §G (do not rely on `paseo ls` / `paseo agent inspect` alone — confirm each worker's current-round report
+   ends `DONE`, `.done` exists, and its completion is handled via `.done.ack` or `--handled`, then live-recheck no
+   running agent, pending card, open terminal, or active worktree claim remains; `local_checkout` and `directory`
+   workspaces keep their files, `ade-tidy` restricts window archive to `isolation=local`, and before archiving any
+   managed `worktree` workspace verify both that its branch is merged or pushed **and** that no local-only staged/unstaged
+   changes, untracked deliverables, or relevant ignored artifacts would be deleted), archive the finished agents, then run `ade-worker-run archive-window --lead LEAD [--placement worker|other] [--window-middle …]
    [--idle-handled]`: it runs `paseo workspace archive` only if every live agent labelled `ade.lead=<LEAD>` in that window is closed (or
    idle, with `--idle-handled` once its report is handled), no other live agent sits in the window, and structured ownership metadata shows the window is this
    lead's WORKER (or OTHER) box (even if a human renamed it); otherwise it lists the blockers and archives nothing (`--dry-run` to only
