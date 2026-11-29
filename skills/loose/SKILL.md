@@ -215,17 +215,39 @@ the audit found nothing:
 
 1. **Handoff and continue** — the `self-handoff` skill (`/self-handoff`, `skills/self-handoff/SKILL.md`): write a Tier 2 handoff, then
    (its Step 9) start an acknowledged successor session that resumes from it, so
-   work carries on with nobody typing. Recommend it when anything is still open or
-   deferred, or the session was long or produced context that is not already
-   durable. Anything he must read goes into the handoff document, the Tier 1
-   pointer and the hermes-ping, not only the final message.
+   work carries on with nobody typing. Recommend it when the session was long,
+   context is heavy, or it produced active non-durable state that needs a fresh
+   window — **not** solely because external waits (pending upstream reviews,
+   open PRs/CI, or human/peer replies) remain open, and **not** for a fresh
+   successor that just accepted a self-handoff. Anything he must read goes into
+   the handoff document, the Tier 1 pointer and the hermes-ping, not only the
+   final message.
 2. **Finish and archive this session** — write the final results as the last
    message, then end the session. Recommend it when the audit closed everything
    and all work is committed and pushed.
-3. **Keep working** — stay in the session; nothing else happens.
+3. **Keep working** — stay in the session; nothing else happens. Recommend it
+   when this session is a fresh successor with healthy context, or when the only
+   remaining open items are external waits and current context has room to keep
+   going.
 
 Put the recommended one first with `(Recommended)` and give the reason in its
-description, e.g. "2 items deferred; a handoff keeps them findable".
+description, e.g. "2 items deferred; a handoff keeps them findable" or
+"fresh successor with low context; only upstream reviews are waiting".
+
+**Fresh successor / external-wait guard (operator, 2026-11-28):** If this
+session is a fresh successor that just accepted a self-handoff (low context, no
+new non-durable context pressure), recommend **Keep working** and **omit**
+**Handoff and continue** from the Rule 4 prompt instead of offering an immediate
+redundant transfer. External waits alone (pending upstream reviews, CI, or
+queued replies) never justify recommending **Handoff and continue** while the
+current session's context is healthy (keep **Handoff and continue** available
+as a non-recommended option when the session is not a fresh successor, and
+recommend **Keep working**). When omitting **Handoff and continue** leaves only
+**Keep working** as a valid action — for example, a fresh, healthy successor
+that also holds a standing watcher role (so **Finish and archive** is omitted
+too) — skip the Rule 4 chooser (which requires 2–4 options per
+`skills/steps/SKILL.md`), state in prose that you are keeping working to
+preserve the standing role, and stay in the session.
 
 On Grok Bot the three options are the same but act differently (G6); ask
 with the widget, the recommended option first with `style: "primary"`, the
