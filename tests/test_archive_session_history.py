@@ -290,6 +290,25 @@ def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypa
     db.close()
 
 
+@pytest.mark.parametrize("source", ["persistence_only", "runtime_only", "malformed_persistence", "both"])
+def test_claude_metadata_resolves_retained_paseo_session(tmp_path, source):
+    project = tmp_path / "project"
+    project.mkdir()
+    sid = "11111111-1111-4111-8111-111111111111"
+    agent_id = "22222222-2222-4222-8222-222222222222"
+    data = {"id": agent_id, "provider": "claude", "archivedAt": "2026-11-29"}
+    if source in ("persistence_only", "both"):
+        data["persistence"] = {"sessionId": sid}
+    elif source == "malformed_persistence":
+        data["persistence"] = {"sessionId": "not-a-uuid"}
+    if source != "persistence_only":
+        runtime_sid = "33333333-3333-4333-8333-333333333333" if source == "both" else sid
+        data["runtimeInfo"] = {"sessionId": runtime_sid}
+    (project / "agent.json").write_text(json.dumps(data))
+    matches = history.load_reader("claude")._agents(tmp_path)
+    assert matches == {sid: ("", agent_id, "", "")}
+
+
 def test_claude_source_swap_does_not_read_replacement(tmp_path, monkeypatch):
     root = tmp_path / "projects"
     project = root / "project"

@@ -60,6 +60,15 @@ def _uuid(value):
     return False
 
 
+def _paseo_session_id(data):
+    for key in ("persistence", "runtimeInfo"):
+        block = data.get(key)
+        sid = block.get("sessionId") if isinstance(block, dict) else None
+        if _uuid(sid):
+            return sid
+    return None
+
+
 def _agents(root):
     result = {}
     total_bytes = 0
@@ -79,10 +88,9 @@ def _agents(root):
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict) or data.get("provider") != "claude":
                 continue
-            runtime = data.get("runtimeInfo")
-            sid = runtime.get("sessionId") if isinstance(runtime, dict) else None
+            sid = _paseo_session_id(data)
             agent_id = data.get("id")
-            if not _uuid(sid) or not _uuid(agent_id):
+            if sid is None or not _uuid(agent_id):
                 continue
             fields = tuple(data.get(key) or "" for key in ("updatedAt", "title", "cwd"))
             if any(not isinstance(value, str) for value in fields):
