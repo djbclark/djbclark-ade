@@ -459,14 +459,23 @@ Three steps now prevent that:
 0. **Pre-archive disambiguation and woken-predecessor guard (2026-11-29).** Immediately after `handoff` spawns the successor
    (`status = awaiting-ack`), when the live predecessor's title matches the successor's title, `mark_predecessor_handing_off`
    renames the live predecessor to `HANDING OFF <old name>` (never embedding the live successor's id, preserving paseo#9668
-   safety) and stamps structured label `ade.handed_off_to=<successor>` (never `ade.retired=1`). It is a no-op when names
-   already differ or the predecessor is unnamed/archived, records outcome in `record.pre_archive_rename`, and never fails
-   `handoff`. A later handoff never inherits a `HANDING OFF ...` title. In addition, the Claude Code `UserPromptSubmit` hook
-   `claude/hooks/handed_off_predecessor_guard.py` (wired in `agents/claude/settings.json.tmpl`) checks
-   `$ADE_SELF_SESSION_STATE/handoff-$PASEO_AGENT_ID.json` in O(1) and emits a `[handed-off-predecessor-guard]` system reminder
-   whenever an active handoff (`awaiting-ack`, `ack-pending-turn`, `acknowledged`, or `archived`) exists for the current agent,
-   warning a woken predecessor not to run edits, commits, deploys, or host writes without coordinating with its successor or
-   receiving explicit operator override.
+   safety), stamps structured label `ade.handed_off_to=<successor>` (never `ade.retired=1`), and reads back `agent inspect`
+   to confirm the rename. It is a no-op when names already differ or the predecessor is unnamed/archived, records outcome
+   (including `original_name`) in `record.pre_archive_rename`, and never fails `handoff`. When a routed attempt fails its
+   first turn (`status = first-turn-failed`) and preserves the predecessor as live owner, `restore_predecessor_from_handing_off`
+   best-effort restores `original_name` (only if still live and still carrying the exact `HANDING OFF ...` title we applied,
+   never clobbering a manual rename; `ade.handed_off_to` is advisory metadata that Paseo merges without delete and is
+   overwritten on retry or superseded by `ade.retired=1` on `finish`). If rollback fails or `retry` re-enters `handoff` while
+   the banner is still present, `plan_identity` preserves the human title (from the failed record's `identity.title`, or by
+   stripping `HANDING OFF ` only when `ade.handed_off_to` is present), whereas an unlabeled `HANDING OFF ...` title is never
+   inherited. When `finish` preserves both live sessions on checkpoint/HEAD drift, the `HANDING OFF ` banner intentionally
+   remains until `finish` succeeds or the operator resolves the duplicate (`paseo agent update <id> --name=...`). In addition,
+   the Claude Code `UserPromptSubmit` hook `claude/hooks/handed_off_predecessor_guard.py` (wired in
+   `agents/claude/settings.json.tmpl`) checks `$ADE_SELF_SESSION_STATE/handoff-$PASEO_AGENT_ID.json` in O(1) and emits a
+   `[handed-off-predecessor-guard]` system reminder whenever an active handoff (`awaiting-ack`, `ack-pending-turn`,
+   `acknowledged`, `archive-unknown`, or `archived`) exists for the current agent (staying silent on `first-turn-failed`,
+   `retry-ready`, `creation-refused`, and `creation-unknown`), warning a woken predecessor not to run edits, commits, deploys,
+   or host writes without coordinating with its successor or receiving explicit operator override.
 
 Two steps of `finish` run after the archive is confirmed (and again on a re-run of an archived record), and neither ever fails `finish`:
 

@@ -27,6 +27,7 @@ ACTIVE_HANDOFF_STATUSES = frozenset({
     "awaiting-ack",
     "ack-pending-turn",
     "acknowledged",
+    "archive-unknown",
     "archived",
 })
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")

@@ -41,7 +41,7 @@ def test_warns_for_all_active_handoff_statuses(tmp_path: Path) -> None:
     home = tmp_path / "paseo"
     home.mkdir()
     state = tmp_path / "self-session"
-    for status in ("awaiting-ack", "ack-pending-turn", "acknowledged", "archived"):
+    for status in ("awaiting-ack", "ack-pending-turn", "acknowledged", "archive-unknown", "archived"):
         _write_record(state, home, status=status)
         r = _run_hook({"PASEO_AGENT_ID": PRED, "ADE_SELF_SESSION_STATE": str(state), "PASEO_HOME": str(home)})
         assert r.returncode == 0
@@ -54,7 +54,7 @@ def test_silent_for_failed_or_aborted_handoff_statuses(tmp_path: Path) -> None:
     home = tmp_path / "paseo"
     home.mkdir()
     state = tmp_path / "self-session"
-    for status in ("creation-refused", "creation-unknown", "aborted", "first-turn-failed"):
+    for status in ("creation-refused", "creation-unknown", "aborted", "first-turn-failed", "retry-ready"):
         _write_record(state, home, status=status)
         r = _run_hook({"PASEO_AGENT_ID": PRED, "ADE_SELF_SESSION_STATE": str(state), "PASEO_HOME": str(home)})
         assert r.returncode == 0

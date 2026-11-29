@@ -3107,9 +3107,97 @@ def test_handoff_pre_archive_rename_truncates_utf16_and_never_embeds_live_id(set
     record = service.handoff(checkpoint, quiesced=True)
     assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
     assert SUCC[:7] not in native.rows[PRED]['Name']  # paseo#9668: no live successor id in live title
-    assert record['pre_archive_rename'] == {'state': 'ok', 'name': 'HANDING OFF NATS soak readiness on vps-hub', 'successor': SUCC}
+    assert record['pre_archive_rename'] == {
+        'state': 'ok',
+        'name': 'HANDING OFF NATS soak readiness on vps-hub',
+        'original_name': 'NATS soak readiness on vps-hub',
+        'successor': SUCC,
+    }
     long_title = ss.handing_off_title('\U0001F600' * 120)
     assert long_title.startswith('HANDING OFF ') and ss.utf16_len(long_title) <= 200
+
+
+def test_handoff_pre_archive_rename_readback_catches_silent_failure(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'NATS soak readiness on vps-hub'
+    native.rename_ignored = True
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['pre_archive_rename']['state'] == 'failed'
+    assert record['pre_archive_rename']['reason'] == 'name-readback-mismatch'
+
+
+def test_failed_first_turn_restores_predecessor_title_and_retry_preserves_human_title(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'NATS soak readiness on vps-hub'
+    record = service.handoff(checkpoint, quiesced=True, route_kind='judgment')
+    path = Path(record['record'])
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    first_succ = record['successor']
+    native.rows[first_succ]['Status'] = 'error'
+    failed = service.verify_turn(path)
+    assert failed['status'] == 'first-turn-failed'
+    assert native.rows[PRED]['Name'] == 'NATS soak readiness on vps-hub'
+    assert failed['pre_archive_rename']['restored'] == {
+        'state': 'ok',
+        'name': 'NATS soak readiness on vps-hub',
+        'trigger': 'first-turn-failed',
+    }
+    native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
+    retried = service.retry(path)
+    assert retried['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert retried['identity']['title_source'] == 'predecessor-name'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    assert retried['pre_archive_rename']['successor'] == retried['successor']
+
+
+def test_retry_preserves_human_title_even_if_predecessor_restore_failed(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'NATS soak readiness on vps-hub'
+    record = service.handoff(checkpoint, quiesced=True, route_kind='judgment')
+    path = Path(record['record'])
+    first_succ = record['successor']
+    native.rows[first_succ]['Status'] = 'error'
+    native.update_result = (1, '', '{"error":{"code":"TEMP_FAIL","message":"update failed"}}')
+    failed = service.verify_turn(path)
+    assert failed['status'] == 'first-turn-failed'
+    assert failed['pre_archive_rename']['restored']['state'] == 'failed'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    native.update_result = None
+    native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
+    retried = service.retry(path)
+    assert retried['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert retried['identity']['title_source'] == 'retry-record'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    assert retried['pre_archive_rename']['state'] == 'ok'
+    assert retried['pre_archive_rename']['successor'] == retried['successor']
+
+
+def test_restore_predecessor_skips_when_human_renamed_tab(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'NATS soak readiness on vps-hub'
+    record = service.handoff(checkpoint, quiesced=True, route_kind='judgment')
+    path = Path(record['record'])
+    native.rows[PRED]['Name'] = 'Operator custom title'
+    native.rows[record['successor']]['Status'] = 'error'
+    failed = service.verify_turn(path)
+    assert failed['status'] == 'first-turn-failed'
+    assert native.rows[PRED]['Name'] == 'Operator custom title'
+    assert failed['pre_archive_rename']['restored'] == {
+        'state': 'skipped',
+        'reason': 'name-changed',
+        'trigger': 'first-turn-failed',
+    }
+
+
+def test_labeled_handing_off_name_recovers_base_title_on_direct_handoff(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'HANDING OFF NATS soak readiness on vps-hub'
+    native.rows[PRED]['labels'] = {'ade.handed_off_to': OTHER}
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['identity']['title'] == 'NATS soak readiness on vps-hub'
+    assert record['identity']['title_source'] == 'predecessor-name'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    assert record['pre_archive_rename']['successor'] == SUCC
 
 
 WORKER_RUN = str(Path(ss.__file__).with_name('ade-worker-run').resolve())
