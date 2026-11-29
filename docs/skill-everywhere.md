@@ -41,12 +41,22 @@ churn can no longer break skill loading):
 - handqa skills (since 2026-11-29): `~/src/handqa/skills/<name>/`, our
   `frdminc/handqa` repo's router skill(s) kept alongside its README §8 single source of truth
   (`SKILL_EVERYWHERE_HANDQA` overrides it) — resolves after public, private and site, and
-  before `chrome-use`. Because `handqa` is ours, a foreign real dir colliding with a `handqa`
-  skill name stays an error (exit 1).
+  before `secretspec` and `chrome-use`. Because `handqa` is ours, a foreign real dir colliding with
+  a `handqa` skill name stays an error (exit 1).
+- sudo-secretspec skills (since 2026-11-29): `~/src/sudo-secretspec/skills/<name>/`, our
+  `frdminc/sudo-secretspec` repo's unified `secretspec` skill (`skills/secretspec/`, including its
+  `references/` and `scripts/`) and `/sudo-secretspec` managed-mode compatibility entry
+  (`skills/sudo-secretspec/`) (`SKILL_EVERYWHERE_SECRETSPEC` overrides it) — resolves after public,
+  private, site and handqa, and before `chrome-use`. Both complete skill directories are symlinked
+  directly so relative references (`../secretspec/SKILL.md`, `references/broker.md`,
+  `references/collect.md`) resolve cleanly (and Grok Bot `ade-*` rendered copies rewrite sibling
+  `../<name>/` links to `../ade-<name>/`) while preserving the managed `sudo-secretspec` broker
+  policy without duplicating it in `djbclark-ade`. Because `sudo-secretspec` is ours, a foreign
+  real dir colliding with a `sudo-secretspec` skill name stays an error (exit 1).
 - chrome-use skills (since 2026-11-17): `~/src/chrome-use/skill-data/<name>/`,
   the third-party `leeguooooo/chrome-use` repo's skills (e.g. `real-chrome`, `core`),
-  `SKILL_EVERYWHERE_CHROME` overrides it — resolves after public, private, site and handqa, so a
-  same-named ADE or handqa skill wins over a chrome-use one.
+  `SKILL_EVERYWHERE_CHROME` overrides it — resolves after public, private, site, handqa and
+  secretspec, so a same-named ADE, handqa or sudo-secretspec skill wins over a chrome-use one.
 
 **Site-root transition reconciliation & per-entry provenance ledger (2026-11-24).** Link runs
 record each individual site/private symlink (`link\t<dest>\t<target>`) and Grok Bot copy
