@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Make a shared skill visible to every agent TUI on this machine by
 # symlinking it into each TUI's user-level skills dir.
-#     skill-everywhere --all                sync every public/private/site/handqa/chrome-use shared skill
+#     skill-everywhere --all                sync every public/private/site/handqa/secretspec/chrome-use shared skill
 #     skill-everywhere --adopt-legacy-links --all  also migrate/clean pre-ledger canonical ~/ops/site-{private,public-djbclark} links/copies
 #     skill-everywhere --check --all        verify every installed target; exit 1 for gaps; one warning per absent root
 #     skill-everywhere <name>...            link (idempotent, collapses chains)
@@ -26,13 +26,14 @@
 # Switching active roots between ~/ops and ~/tendcf-ops reconciles provably managed site links and
 # Grok Bot copies in --all / --check --all while leaving foreign entries untouched.
 #   ~/src/handqa/skills/<name>                  handqa skills (repo-local; SKILL_EVERYWHERE_HANDQA overrides)
+#   ~/src/sudo-secretspec/skills/<name>         sudo-secretspec skills (secretspec + sudo-secretspec compat; SKILL_EVERYWHERE_SECRETSPEC overrides)
 #   ~/src/chrome-use/skill-data/<name>          chrome-use skills (third-party git repo; SKILL_EVERYWHERE_CHROME overrides)
 # and every TUI links DIRECTLY at that path — no hub layers, no chained
 # symlinks (the old TUI -> site-private/skills -> site-djbclark/skills ->
 # djbclark-ade chain is retired; ops-repo churn can no longer break skill
 # loading). Editing the skill in its git repo updates it everywhere; never
 # copy (copies drift, e.g. ~/.agents/skills/self-handoff).
-# A name found in more than one root resolves in that order: public, private, site, handqa, chrome-use.
+# A name found in more than one root resolves in that order: public, private, site, handqa, secretspec, chrome-use.
 # In link mode, any existing link whose realpath equals the target but whose
 # readlink differs (a leftover chain) is atomically replaced with the direct
 # link.
@@ -114,6 +115,7 @@ fi
 priv_root="${SKILL_EVERYWHERE_PRIVATE:-$default_priv_root}"
 site_root="${SKILL_EVERYWHERE_SITE:-$default_site_root}"
 handqa_root="${SKILL_EVERYWHERE_HANDQA:-$HOME/src/handqa/skills}"
+secretspec_root="${SKILL_EVERYWHERE_SECRETSPEC:-$HOME/src/sudo-secretspec/skills}"
 chrome_root="${SKILL_EVERYWHERE_CHROME:-$HOME/src/chrome-use/skill-data}"
 
 _is_valid_tendcf_slug() {
@@ -302,7 +304,7 @@ done
 if ((all)); then
   [[ $# == 0 && $mode != remove ]] || { echo 'error: --all accepts no names and cannot be used with --remove' >&2; exit 2; }
   names=()
-  for root in "$ade_root" "$priv_root" "$site_root" "$handqa_root" "$chrome_root"; do
+  for root in "$ade_root" "$priv_root" "$site_root" "$handqa_root" "$secretspec_root" "$chrome_root"; do
     if [[ ! -d $root ]]; then
       # An absent root is skipped, but a check says so: its skills would otherwise vanish from the report unseen.
       [[ $mode != check ]] || echo "warning: skill root $root does not exist; its skills are not checked" >&2
@@ -317,7 +319,7 @@ if ((all)); then
       [[ " ${names[*]:-} " == *" $name "* ]] || names+=("$name")
     done
   done
-  ((${#names[@]})) || { echo "error: no readable shared SKILL.md files under $ade_root, $priv_root, $site_root, $handqa_root or $chrome_root" >&2; exit 2; }
+  ((${#names[@]})) || { echo "error: no readable shared SKILL.md files under $ade_root, $priv_root, $site_root, $handqa_root, $secretspec_root or $chrome_root" >&2; exit 2; }
   set -- "${names[@]}"
 fi
 [[ $# -gt 0 ]] || { gsed -n '2,17p' "$0" >&2; exit 2; }
@@ -404,6 +406,8 @@ render_copy() {  # render_copy <src> <out>; refuses (rc 1, nothing copied) a sou
       esac ;;
     "$handqa_root"/*) repo=handqa
       from_md="handqa [\`skills/$name\`](https://github.com/frdminc/handqa/tree/main/skills/$name)" ;;
+    "$secretspec_root"/*) repo=sudo-secretspec
+      from_md="sudo-secretspec [\`skills/$name\`](https://github.com/frdminc/sudo-secretspec/tree/sudo-main/skills/$name)" ;;
     "$chrome_root"/*) repo=chrome-use
       from_md="chrome-use [\`skill-data/$name\`](https://github.com/leeguooooo/chrome-use/tree/main/skill-data/$name)" ;;
     *) repo=djbclark-ade
@@ -518,20 +522,21 @@ for name in "$@"; do
   elif [[ -f $priv_root/$name/SKILL.md ]]; then src="$priv_root/$name"
   elif [[ -f $site_root/$name/SKILL.md ]]; then src="$site_root/$name"
   elif [[ -f $handqa_root/$name/SKILL.md ]]; then src="$handqa_root/$name"
+  elif [[ -f $secretspec_root/$name/SKILL.md ]]; then src="$secretspec_root/$name"
   elif [[ -f $chrome_root/$name/SKILL.md ]]; then src="$chrome_root/$name"
   elif [[ $name == paseo ]]; then
     paseo_named=1
     continue  # not a skill of ours: `skill-everywhere paseo` is only the paseo_step below (ade-update's fix command)
   else
     if [[ $mode != remove ]]; then
-      echo "error: no SKILL.md under $ade_root/$name, $priv_root/$name, $site_root/$name, $handqa_root/$name or $chrome_root/$name" >&2; rc=1; continue
+      echo "error: no SKILL.md under $ade_root/$name, $priv_root/$name, $site_root/$name, $handqa_root/$name, $secretspec_root/$name or $chrome_root/$name" >&2; rc=1; continue
     fi
     # --remove still works once the skill dir is gone: it only unlinks links
     # whose target is exactly <root>/<name> for one of the configured roots, so
     # retiring a skill can run in either order. Without a source there is
     # nothing to compare realpaths against: each link is matched against the
     # root paths (gone_srcs) below, the public one by default.
-    src="$ade_root/$name"; gone_srcs=("$ade_root/$name" "$priv_root/$name" "$site_root/$name" "$handqa_root/$name" "$chrome_root/$name")
+    src="$ade_root/$name"; gone_srcs=("$ade_root/$name" "$priv_root/$name" "$site_root/$name" "$handqa_root/$name" "$secretspec_root/$name" "$chrome_root/$name")
   fi
   echo "== $name"
   while IFS='|' read -r bin dir; do
@@ -711,7 +716,7 @@ retired_step() {
     local l="$tdir/$tname" tgt m=0 s
     [[ -L $l ]] || return 0
     tgt="$(greadlink -- "$l" 2>/dev/null)" || return 0
-    for s in "$ade_root/$tname" "$priv_root/$tname" "$site_root/$tname" "$handqa_root/$tname" "$chrome_root/$tname"; do
+    for s in "$ade_root/$tname" "$priv_root/$tname" "$site_root/$tname" "$handqa_root/$tname" "$secretspec_root/$tname" "$chrome_root/$tname"; do
       [[ $tgt == "$s" ]] && { m=1; break; }
     done
     ((m)) || return 0
@@ -729,7 +734,7 @@ retired_step() {
     # Never treat a name as retired while any root still ships a live SKILL.md for it.
     if [[ -f $ade_root/$rname/SKILL.md || -f $priv_root/$rname/SKILL.md \
        || -f $site_root/$rname/SKILL.md || -f $handqa_root/$rname/SKILL.md \
-       || -f $chrome_root/$rname/SKILL.md ]]; then
+       || -f $secretspec_root/$rname/SKILL.md || -f $chrome_root/$rname/SKILL.md ]]; then
       continue
     fi
     seen_dirs="|"
@@ -825,7 +830,7 @@ stale_site_step() {
       tgt="$(greadlink -- "$l" 2>/dev/null)" || continue
       if [[ $tgt == "$ade_root/$sname" || $tgt == "$priv_root/$sname" \
          || $tgt == "$site_root/$sname" || $tgt == "$handqa_root/$sname" \
-         || $tgt == "$chrome_root/$sname" ]]; then
+         || $tgt == "$secretspec_root/$sname" || $tgt == "$chrome_root/$sname" ]]; then
         continue
       fi
       if _ledger_has_link "$l" "$tgt"; then

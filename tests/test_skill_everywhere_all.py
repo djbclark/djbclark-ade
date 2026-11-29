@@ -21,6 +21,8 @@ def catalog(tmp_path):
     site.mkdir()
     handqa = tmp_path / "handqa skills"
     handqa.mkdir()
+    secretspec = tmp_path / "secretspec skills"
+    secretspec.mkdir()
     chrome = tmp_path / "chrome skills"
     chrome.mkdir()
     bindir = tmp_path / "bin"
@@ -32,6 +34,7 @@ def catalog(tmp_path):
                BASH_ENV="/dev/null", SKILL_EVERYWHERE_ADE=str(public),
                SKILL_EVERYWHERE_PRIVATE=str(private), SKILL_EVERYWHERE_SITE=str(site),
                SKILL_EVERYWHERE_HANDQA=str(handqa),
+               SKILL_EVERYWHERE_SECRETSPEC=str(secretspec),
                SKILL_EVERYWHERE_CHROME=str(chrome),
                SKILL_EVERYWHERE_ONLY="codex",
                SKILL_EVERYWHERE_BIN_DIR=str(bindir))
@@ -141,6 +144,56 @@ def test_handqa_root_resolves_between_site_and_chrome_and_treats_foreign_dir_as_
     removed = run(catalog, "--remove", "handqa-only")
     assert removed.returncode == 0, removed.stdout + removed.stderr
     assert not (links / "handqa-only").is_symlink()
+
+
+def test_secretspec_root_links_both_complete_dirs_resolves_before_chrome_and_treats_foreign_dir_as_error(catalog):
+    home, _, _, env = catalog
+    handqa = Path(env["SKILL_EVERYWHERE_HANDQA"])
+    secretspec = Path(env["SKILL_EVERYWHERE_SECRETSPEC"])
+    chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
+
+    handqa_win = skill(handqa, "shared-handqa")
+    skill(secretspec, "shared-handqa")
+    ss_main = skill(secretspec, "secretspec")
+    (ss_main / "references").mkdir()
+    (ss_main / "references" / "broker.md").write_text("# managed broker policy\n")
+    (ss_main / "scripts").mkdir()
+    (ss_main / "scripts" / "secrets-collect.py").write_text("#!/usr/bin/env python3\n")
+    ss_compat = skill(secretspec, "sudo-secretspec")
+    skill(chrome, "secretspec")
+
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stderr + applied.stdout
+    links = home / ".agents" / "skills"
+    assert (links / "shared-handqa").readlink() == handqa_win
+    assert (links / "secretspec").readlink() == ss_main
+    assert (links / "sudo-secretspec").readlink() == ss_compat
+    # Both complete skill directories resolve intact, including sibling relative references
+    assert (links / "secretspec" / "references" / "broker.md").is_file()
+    assert (links / "secretspec" / "scripts" / "secrets-collect.py").is_file()
+    assert ((links / "sudo-secretspec").resolve().parent / "secretspec" / "SKILL.md").is_file()
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+    # sudo-secretspec is ours: a foreign real dir colliding with secretspec stays an error
+    (links / "secretspec").unlink()
+    foreign = links / "secretspec"
+    foreign.mkdir()
+    (foreign / "SKILL.md").write_text("foreign secretspec")
+    assert run(catalog, "--all").returncode == 1
+    assert run(catalog, "--check", "--all").returncode == 1
+    assert (foreign / "SKILL.md").read_text() == "foreign secretspec"
+    shutil.rmtree(foreign)
+
+    # Removing a gone secretspec-only skill unlinks cleanly
+    only = skill(secretspec, "secretspec-only")
+    assert run(catalog, "secretspec-only").returncode == 0
+    assert (links / "secretspec-only").readlink() == only
+    (only / "SKILL.md").unlink()
+    only.rmdir()
+    removed = run(catalog, "--remove", "secretspec-only")
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not (links / "secretspec-only").is_symlink()
 
 
 def test_chrome_root_is_a_fourth_root_after_site(catalog):
@@ -338,6 +391,7 @@ def _default_root_env(home: Path, tmp_path: Path) -> dict:
                SKILL_EVERYWHERE_PRIVATE=str(tmp_path / "none-private"),
                SKILL_EVERYWHERE_SITE=str(tmp_path / "none-site"),
                SKILL_EVERYWHERE_HANDQA=str(tmp_path / "none-handqa"),
+               SKILL_EVERYWHERE_SECRETSPEC=str(tmp_path / "none-secretspec"),
                SKILL_EVERYWHERE_CHROME=str(tmp_path / "none-chrome"),
                SKILL_EVERYWHERE_ONLY="nonesuch")
     env.pop("SKILL_EVERYWHERE_ADE", None)

@@ -81,7 +81,7 @@ add getpaseo/paseo`, `docs/skill-everywhere.md` 3a); the Claude template keeps t
 `docs/history/bottom-config-uncapped-command-2026-11-10.md`; land in site-djbclark, do not restore the skill here),
 coderabbit-feeder, diskfree, firecrawl, gmail-search, greptile, ovhcloud-api, report, setup-modern-cli, teach,
 terminus-kira, todo. Unlinked from here (2026-11-06, E1); the operator relinks them from their own repositories in the final-merge batch
-(`docs/slim/operator-batch.md`): sudo-secretspec, forgejo, forgejo-ci, hyades-docker, sipb-llm-bench. Deleted: herdr-tidy, reorg-orca (2026-10-31); siyuan and its three companions,
+(`docs/slim/operator-batch.md`): sudo-secretspec (now distributed via `bin/skill-everywhere` from `~/src/sudo-secretspec/skills/` as unified `secretspec` + `/sudo-secretspec` managed-mode compatibility entry, 2026-11-29), forgejo, forgejo-ci, hyades-docker, sipb-llm-bench. Deleted: herdr-tidy, reorg-orca (2026-10-31); siyuan and its three companions,
 `_shared`, cow-workspaces, ralph-tui-orchestration, skillopt-sleep-learned, jevlike (E1, E2); helm, autorename (E4);
 session-finder's skill and peer-relay (E3); loadwatch (E5; alias restored #539); skills-everywhere, skillopt-sleep (E10); watch, paseowatch,
 cfenginewatch and the six vendored `ade-paseo*` copies (Wave 3b; watch restored #539); bigteam (E6, now `fan-out`); effort-routing and
