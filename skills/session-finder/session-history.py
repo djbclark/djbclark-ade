@@ -215,7 +215,12 @@ def main(argv=None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             for row in result:
-                print(f"{row['agent']} {row['sid']} — {row['title']}\n{row['excerpt']}\n")
+                print(f"{row['agent']} {row['sid']} — {row['title']}")
+                if row.get("paseo_agent_id"):
+                    print(f"Paseo agent: {row['paseo_agent_id']}")
+                if row.get("log_path"):
+                    print(f"Log: {row['log_path']}")
+                print(f"{row['excerpt']}\n")
         return 0
     except (OSError, ValueError, sqlite3.Error, ImportError) as error:
         print("session-history: " + type(error).__name__ +
