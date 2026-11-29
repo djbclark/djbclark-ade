@@ -330,7 +330,7 @@ def test_cut_off_create_kills_only_the_terminal_with_the_generated_name(rig):
     assert "cleanup_error" not in result, result
     calls = rig.paseo_calls()
     assert calls[1:] == [["terminal", "ls", "--all", "--json"], ["terminal", "kill", "term-fake-0001", "--json"]]
-    assert calls[0][calls[0].index("--name") + 1] == f"codemode-worker {result['session_id'][:8]}"
+    assert calls[0][calls[0].index("--name") + 1] == f"codemode-worker {result['session_id']}"
 
 
 @pytest.mark.parametrize("knobs,tried", [
@@ -354,6 +354,50 @@ def test_cut_off_create_with_a_caller_chosen_name_kills_nothing(rig):
     assert (proc.returncode, result["status"]) == (124, "timeout"), proc.stderr
     assert "may exist" in result["cleanup_error"]
     assert [c[1] for c in rig.paseo_calls()] == ["create"]
+
+
+# Replies of a `terminal create` that exits 0 without a usable id, and the error each one raises.
+UNUSABLE_REPLIES = [
+    ("not json", "no terminal id"),
+    ("", "no terminal id"),
+    ("[]", "no terminal id"),
+    ('{"name": "x"}', "no terminal id"),
+    ('{"id": ""}', "bad terminal id"),
+    ('{"id": "--all"}', "bad terminal id"),
+    ('[{"id": 7}]', "bad terminal id"),
+]
+
+
+@pytest.mark.parametrize("reply,phrase", UNUSABLE_REPLIES)
+def test_unreadable_create_output_kills_the_terminal_with_the_generated_name(rig, reply, phrase):
+    proc, result = rig.run(mode="paseo", FAKE_PASEO_CREATE_REPLY=reply)
+    assert (proc.returncode, result["status"], result["terminal_id"]) == (1, "error", None), proc.stderr
+    assert phrase in result["error"]
+    assert "cleanup_error" not in result, result
+    calls = rig.paseo_calls()
+    assert calls[1:] == [["terminal", "ls", "--all", "--json"], ["terminal", "kill", "term-fake-0001", "--json"]]
+
+
+@pytest.mark.parametrize("reply,phrase", [UNUSABLE_REPLIES[0], UNUSABLE_REPLIES[-2]])
+@pytest.mark.parametrize("extra,knobs,tried", [
+    ((), {"FAKE_PASEO_LS": "decoys-only"}, ["ls"]),
+    ((), {"FAKE_PASEO_FAIL": "kill"}, ["ls", "kill"]),
+    (("--name", "my worker"), {}, []),
+])
+def test_unreadable_create_output_reports_what_it_could_not_clean(rig, reply, phrase, extra, knobs, tried):
+    proc, result = rig.run(*extra, mode="paseo", FAKE_PASEO_CREATE_REPLY=reply, **knobs)
+    assert (proc.returncode, result["status"]) == (1, "error"), proc.stderr
+    assert phrase in result["error"]
+    assert "may exist" in result["cleanup_error"] and "no usable id" in result["cleanup_error"]
+    assert [c[1] for c in rig.paseo_calls()] == ["create", *tried]
+
+
+def test_default_name_carries_the_full_session_id(rig):
+    proc, result = rig.run(mode="paseo")
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    create = rig.paseo_calls()[0]
+    assert len(result["session_id"]) == 36
+    assert create[create.index("--name") + 1] == f"codemode-worker {result['session_id']}"
 
 
 def test_launcher_that_starts_after_the_timeout_is_ended(rig):

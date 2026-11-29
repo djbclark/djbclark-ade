@@ -589,7 +589,7 @@ class PaseoSession:
     def __init__(self, argv, cwd, code_mode, name, paseo_bin="paseo", keep=(), own_name=False):
         self.keep = keep
         self.own_name = own_name  # `name` was generated for this run, so no other terminal carries it
-        self.create_cut_off = False
+        self.create_unconfirmed = False  # the daemon may have made a terminal whose id we never got
         self.identity = None
         self.argv, self.cwd, self.code_mode, self.name = argv, cwd, code_mode, name
         self.paseo_bin = paseo_bin
@@ -642,6 +642,10 @@ class PaseoSession:
         self.identity = proc_info(self.pid)
         return True
 
+    def _mark_create_unconfirmed(self, why):
+        self.create_unconfirmed = True
+        self.cleanup_error = f"a terminal named {self.name!r} may exist: `terminal create` {why}"
+
     def start(self, deadline):
         self.deadline = deadline
         if not self.paseo:
@@ -658,8 +662,7 @@ class PaseoSession:
                 out = self._call(paseo_create_argv(self.paseo, self.cwd, self.name))
             except WorkerError as exc:
                 if isinstance(exc.__cause__, subprocess.TimeoutExpired):  # the daemon may have made it; no id
-                    self.create_cut_off = True
-                    self.cleanup_error = f"a terminal named {self.name!r} may exist: `terminal create` was cut off"
+                    self._mark_create_unconfirmed("was cut off")
                 raise
             try:
                 data = json.loads(out)
@@ -667,8 +670,10 @@ class PaseoSession:
                     data = data[0]
                 terminal_id = data["id"]
             except (ValueError, KeyError, TypeError, IndexError) as exc:
+                self._mark_create_unconfirmed("returned no usable id")
                 raise WorkerError(f"paseo terminal create: no terminal id in {out[:300]!r}") from exc
             if not usable_terminal_id(terminal_id):
+                self._mark_create_unconfirmed("returned no usable id")
                 raise WorkerError(f"paseo terminal create: bad terminal id {terminal_id!r}")
             self.terminal_id = terminal_id
         end = time.monotonic() + knob("ADE_CODEMODE_PROMPT_WAIT_S", PROMPT_WAIT_S)
@@ -736,8 +741,8 @@ class PaseoSession:
         if not end_group(self.pid):
             self.cleanup_error = f"processes remain in group {self.pid}"
 
-    def _kill_cut_off_terminal(self):
-        """After a cut-off `terminal create`: kill the one terminal named exactly as ours, and only then drop the error."""
+    def _kill_unconfirmed_terminal(self):
+        """After an unconfirmed `terminal create`: kill the one terminal named exactly as ours, then drop the error."""
         try:
             rows = json.loads(self._call(paseo_ls_argv(self.paseo), CLEANUP_CALL_S))
             ids = [row["id"] for row in rows if row["name"] == self.name]
@@ -752,8 +757,8 @@ class PaseoSession:
     def close(self, graceful=True):
         try:
             if self.terminal_id is None:
-                if self.create_cut_off and self.own_name:
-                    self._kill_cut_off_terminal()
+                if self.create_unconfirmed and self.own_name:
+                    self._kill_unconfirmed_terminal()
                 return
             # Type /exit only into a started chat: at a dialog the Enter would pick its highlighted option.
             if graceful and self.pid is not None and self._alive():
@@ -896,7 +901,7 @@ def run(args):
         if args.mode == "pty":
             session = PtySession(argv, cwd, clean_env(os.environ, code_mode, args.keep_env))
         else:
-            name = args.name or f"codemode-worker {session_id[:8]}"
+            name = args.name or f"codemode-worker {session_id}"
             session = PaseoSession(argv, cwd, code_mode, name, args.paseo_bin, args.keep_env, own_name=not args.name)
         session.start(deadline)
         answerable = {"bypass", "trust"} if args.accept_trust else {"bypass"}

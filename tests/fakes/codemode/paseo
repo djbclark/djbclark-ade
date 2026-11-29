@@ -63,6 +63,12 @@ if sub == "create":
         with open(created, "w") as fh:
             json.dump(row, fh)
         time.sleep(600)
+    reply = os.environ.get("FAKE_PASEO_CREATE_REPLY")  # the daemon made it, but this is what the reply says
+    if reply is not None:
+        with open(created, "w") as fh:
+            json.dump(row, fh)
+        print(reply)
+        sys.exit(0)
     print(json.dumps(row))
     sys.exit(0)
 
