@@ -95,9 +95,9 @@ def terminate_process_group(
             out_r, err_r = proc.communicate(timeout=rem)
             out = out_r or out
             err = err_r or err
-            communicated = True
         except subprocess.TimeoutExpired:
             _close_proc_streams(proc)
+            proc.poll()
 
     if not _wait_pgrp_gone(pgid, kill_deadline):
         note = f"warning: process group {pgid} still present after SIGKILL"

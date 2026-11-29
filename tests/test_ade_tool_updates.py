@@ -458,7 +458,7 @@ def test_runner_timeout_kills_grandchild_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     _write_exec(
         primary / "10-hang",
-        f"#!/bin/sh\nsleep 45 &\necho $! > '{pid_file}'\nwait\n",
+        f"#!/bin/sh\nsleep 45 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n",
     )
 
     proc = subprocess.run(
@@ -489,22 +489,29 @@ def _assert_pid_terminated(pid: int) -> None:
         os.kill(pid, 0)
     except ProcessLookupError:
         return
-    # On Linux, an orphan killed by SIGKILL can briefly remain a zombie ('Z') until PID 1 reaps it.
+    # On Linux, an orphan killed by SIGKILL can briefly remain a zombie ('Z') until PID 1 reaps it,
+    # or vanish between os.kill(pid, 0) and reading /proc/<pid>/stat.
     stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.is_file():
+    try:
         raw = stat_path.read_text(encoding="utf-8", errors="replace")
-        rparen = raw.rfind(")")
-        if rparen != -1:
-            fields = raw[rparen + 2 :].split()
-            if fields and fields[0] == "Z":
-                return
+    except (FileNotFoundError, ProcessLookupError):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise AssertionError(f"descendant pid={pid} is still alive after process-group teardown") from None
+    rparen = raw.rfind(")")
+    if rparen != -1:
+        fields = raw[rparen + 2 :].split()
+        if fields and fields[0] == "Z":
+            return
     raise AssertionError(f"descendant pid={pid} is still alive after process-group teardown")
 
 
 def test_run_safe_timeout_kills_descendant_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "inner-child.pid"
     res = ade_fork_guard.run_safe(
-        ["/bin/sh", "-c", f"sleep 45 &\necho $! > '{pid_file}'\nwait\n"],
+        ["/bin/sh", "-c", f"sleep 45 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n"],
         timeout=1,
     )
     assert res.returncode == 124
@@ -518,6 +525,7 @@ def test_run_safe_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(t
     """Regression: a SIGTERM-ignoring grandchild that closes stdio is still SIGKILLed after leader exits."""
     pid_file = tmp_path / "stubborn-child.pid"
     py = shlex.quote(sys.executable)
+    pf = shlex.quote(str(pid_file))
     res = ade_fork_guard.run_safe(
         [
             "/bin/sh",
@@ -525,7 +533,7 @@ def test_run_safe_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(t
             (
                 f"{py} -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(45)' "
                 "</dev/null >/dev/null 2>&1 &\n"
-                f"echo $! > '{pid_file}'\n"
+                f"echo $! > {pf}\n"
                 "echo leader-diag >&2\n"
                 "trap 'exit 0' TERM\n"
                 "while true; do sleep 0.1; done\n"
@@ -544,6 +552,7 @@ def test_run_safe_drains_buffered_output_when_descendant_holds_pipes_until_sigki
     """Regression: output written before timeout is drained after SIGKILL even when leader exited during TERM."""
     pid_file = tmp_path / "pipe-holder.pid"
     py = shlex.quote(sys.executable)
+    pf = shlex.quote(str(pid_file))
     res = ade_fork_guard.run_safe(
         [
             "/bin/sh",
@@ -551,7 +560,7 @@ def test_run_safe_drains_buffered_output_when_descendant_holds_pipes_until_sigki
             (
                 f"{py} -c 'import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                 "sys.stderr.write(\"pipe-holder-diag\\n\"); sys.stderr.flush(); time.sleep(45)' &\n"
-                f"echo $! > '{pid_file}'\n"
+                f"echo $! > {pf}\n"
                 "trap 'exit 0' TERM\n"
                 "while true; do sleep 0.1; done\n"
             ),
