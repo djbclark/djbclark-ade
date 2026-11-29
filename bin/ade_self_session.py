@@ -222,24 +222,35 @@ def _paseo_yolo():
     return paseo_yolo
 
 
-# Concrete `PROVIDER/MODEL` for `--provider` (2026-11-23): single `/`, lowercase provider ID,
-# no whitespace/control chars, no wildcards, no leading `-`, concrete non-default model.
+# Concrete `PROVIDER/MODEL` for `--provider` (2026-11-23; multi-segment Pi IDs 2026-11-29, #1066):
+# split on the first `/`; lowercase provider ID, no whitespace/control chars, no wildcards, no leading `-`,
+# concrete non-default model. Pi uses hierarchical model IDs (`pi/<pool>/<model>` or
+# `pi/<pool>/<subprovider>/<model>`); non-Pi providers remain single-segment.
 # Retired providers are rejected case-insensitively via `paseo_yolo.RETIRED_PROVIDERS` before any native call.
 PROVIDER_RE = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}')
 MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}')
+MAX_PI_MODEL_SEGMENTS = 4
+MAX_PI_MODEL_LEN = 256
 
 
 def provider_model_ident(value: str) -> tuple[str, str]:
     if (not isinstance(value, str) or not value or any(c.isspace() or not c.isprintable() for c in value)
-            or value.count('/') != 1):
-        raise SessionError('a concrete PROVIDER/MODEL (single /, no whitespace or control characters) is required')
+            or '/' not in value):
+        raise SessionError('a concrete PROVIDER/MODEL (no whitespace or control characters) is required')
     provider, model = value.split('/', 1)
-    if MODEL_RE.fullmatch(model) is None or model.lower() == 'default' or model in ('', '-'):
-        raise SessionError('a concrete PROVIDER/MODEL (lowercase provider, no wildcards, leading hyphens or default model) is required')
     if provider.lower() in _paseo_yolo().RETIRED_PROVIDERS:
         raise SessionError(f'retired provider {provider!r} is not supported for handoff')
     if PROVIDER_RE.fullmatch(provider) is None:
         raise SessionError('a concrete PROVIDER/MODEL (lowercase provider, no wildcards, leading hyphens or default model) is required')
+    if provider == 'pi':
+        segments = model.split('/')
+        if (not model or len(model) > MAX_PI_MODEL_LEN or len(segments) > MAX_PI_MODEL_SEGMENTS
+                or any(MODEL_RE.fullmatch(seg) is None for seg in segments)
+                or segments[-1].lower() == 'default' or model.lower() == 'default'):
+            raise SessionError('a concrete PROVIDER/MODEL (lowercase provider, no wildcards, leading hyphens or default model) is required')
+    else:
+        if '/' in model or MODEL_RE.fullmatch(model) is None or model.lower() == 'default' or model in ('', '-'):
+            raise SessionError('a concrete PROVIDER/MODEL (lowercase provider, no wildcards, leading hyphens or default model) is required')
     return provider, model
 
 
@@ -837,6 +848,26 @@ class Service:
                 or row.get('enabled') not in (True, 'Enabled') or row.get('error')):
             raise SessionError(f'provider unavailable: {provider}')
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
+        # Same-provider Pi -> Pi handoff (#1066, operator ruling 2026-11-29): Pi exposes no selectable modes
+        # on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder) and carries the majority of
+        # token spend. Allow ordinary (non-restrictive) same-provider modeless Pi handoffs while still refusing
+        # explicit restrictive modes (modeless Pi cannot enforce them) and failing closed if Pi ever adds modes.
+        if same_provider and provider == 'pi' and requested is None:
+            src_modes = source.get('AvailableModes')
+            row_modes = row.get('modes')
+            row_modeless = (
+                row_modes == []
+                or (isinstance(row_modes, str) and not _paseo_yolo().has_label_modes(row_modes))
+            )
+            if src_modes == [] and row_modeless:
+                return {
+                    'status': 'ready',
+                    'provider': 'pi',
+                    'mode_id': None,
+                    'mechanism': 'modeless-pi',
+                    'evidence': 'source-modeless',
+                    'provider_options': {},
+                }
         planner = self.planner
         if planner is None:
             yolo = _paseo_yolo()
@@ -877,7 +908,12 @@ class Service:
                 and isinstance(observed_thinking, str) and observed_thinking not in ('', '-')
                 and observed_thinking != expected_thinking):
             raise SessionError('successor thinking level readback mismatch')
-        if record.get('requires_first_turn') and record['provider'] == 'pi':
+        if record['provider'] == 'pi' and (
+            record.get('requires_first_turn')
+            or (isinstance(record.get('mode_plan'), dict)
+                and record['mode_plan'].get('evidence') == 'source-modeless'
+                and record['mode_plan'].get('mode_id') is None)
+        ):
             if row.get('AvailableModes') != []:
                 raise SessionError('Pi modeless catalog changed; preserve predecessor')
             return row
