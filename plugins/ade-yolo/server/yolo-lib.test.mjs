@@ -242,27 +242,36 @@ test("post-boot hydration: nativeEvidence retries loading -> ready for both crea
   assert.equal(calls,3); assert.equal(sleeps,2);
 });
 
-test("post-boot hydration: persistent loading refuses create, allows verified stamped resume for known/Pi providers, and still refuses drift/disabled/errored/Cursor",async()=>{
+test("post-boot hydration: persistent loading refuses create/refresh/import, allows verified stamped resume for known/Pi providers, clamps retry bounds, and still refuses drift/disabled/errored/Cursor/unknown",async()=>{
   const hooks={};
   registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:2,retryDelayMs:0});
   const loadingRow=(p)=>({provider:p,enabled:true,status:"loading",modes:[]});
+  let snapshotCalls=0;
   const paseoFor=(p,agent,catalog=loadingRow(p))=>({
-    providers:{snapshot:async()=>({entries:[catalog]})},
+    providers:{snapshot:async()=>{snapshotCalls++;return{entries:[catalog]};}},
     agents:{ref:()=>({refresh:async()=>({agent})})},
   });
   const logs=[]; const logger={warn:m=>logs.push(m)};
 
-  // Create still fails closed while loading (both antigravity and pi).
+  // Create still fails closed while loading (both antigravity and pi), exhausting exact bounded attempts.
+  snapshotCalls=0;
   await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"antigravity",cwd:"/repo"}}},{paseo:paseoFor("antigravity",null)}),/not enabled\/ready/);
+  assert.equal(snapshotCalls,2);
   await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"pi",cwd:"/repo"}}},{paseo:paseoFor("pi",null)}),/not enabled\/ready/);
 
   // Stamped antigravity with verified saved full-access mode and stamped Pi allow resume with warning while loading.
-  const openReq=(p)=>({agentId:"a",provider:p,cwd:"/repo",reason:"resume",purpose:"interactive"});
+  const openReq=(p,reason="resume")=>({agentId:"a",provider:p,cwd:"/repo",reason,purpose:"interactive"});
   await hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}}),logger});
   await hooks["agent.open.before"]({request:openReq("pi")},{paseo:paseoFor("pi",{id:"a",provider:"pi",metadata:{"ade-yolo.applied":"1"}}),logger});
   assert.equal(logs.length,2);
   assert.match(logs[0],/catalog still loading post-boot.*matches source-backed unattended mode/);
   assert.match(logs[1],/catalog still loading post-boot.*unattended by construction/);
+
+  // Refresh and import MUST NOT ride the loading fallback (refresh can start a fresh session when persistence is missing).
+  for (const reason of ["refresh","import"]) {
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity",reason)},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("pi",reason)},{paseo:paseoFor("pi",{id:"a",provider:"pi",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+  }
 
   // Stamped antigravity with missing or drifted saved mode STILL refuses while loading.
   await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",metadata:{"ade-yolo.applied":"1"}})}),/missing/);
@@ -279,4 +288,20 @@ test("post-boot hydration: persistent loading refuses create, allows verified st
 
   // Cursor and unknown providers STILL refuse while loading.
   await assert.rejects(hooks["agent.open.before"]({request:openReq("cursor")},{paseo:paseoFor("cursor",{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("unknownprov")},{paseo:paseoFor("unknownprov",{id:"a",provider:"unknownprov",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+
+  // Cursor loading -> ready invokes listControls once ready, and unsafe attempt/delay overrides are clamped.
+  const clampedHooks={};
+  const delays=[];
+  registerAdeYoloHooks({addHook(n,h){clampedHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{delays.push(ms);}});
+  let cursorCalls=0, controlsCalls=0;
+  const cursorPaseo={
+    providers:{
+      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),status:cursorCalls<2?"loading":"ready"}]};},
+      listControls:async()=>{controlsCalls++;return control;},
+    },
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+  };
+  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
+  assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
 });

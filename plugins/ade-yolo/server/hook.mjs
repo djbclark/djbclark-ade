@@ -2,17 +2,19 @@ import { applyYoloToCreateRequest, assertAttachOnlyOpen, assertNotRetired, asser
   isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId } from "./yolo-lib.mjs";
 
 const DEFAULT_HYDRATION_ATTEMPTS = 10;
+const MAX_HYDRATION_ATTEMPTS = 20;
 const DEFAULT_HYDRATION_DELAY_MS = 200;
+const MAX_HYDRATION_DELAY_MS = 1000;
 const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function nativeEvidence(paseo, config, retry = {}) {
   if (!paseo?.providers?.snapshot) throw new Error("ade-yolo: native catalog API unavailable; update host");
   const provider = providerId(config.provider);
-  const maxAttempts = Number.isInteger(retry.maxHydrationAttempts) && retry.maxHydrationAttempts >= 1
-    ? retry.maxHydrationAttempts
+  const maxAttempts = Number.isSafeInteger(retry.maxHydrationAttempts) && retry.maxHydrationAttempts >= 1
+    ? Math.min(retry.maxHydrationAttempts, MAX_HYDRATION_ATTEMPTS)
     : DEFAULT_HYDRATION_ATTEMPTS;
   const delayMs = Number.isFinite(retry.retryDelayMs) && retry.retryDelayMs >= 0
-    ? retry.retryDelayMs
+    ? Math.min(retry.retryDelayMs, MAX_HYDRATION_DELAY_MS)
     : DEFAULT_HYDRATION_DELAY_MS;
   const sleep = typeof retry.sleep === "function" ? retry.sleep : defaultSleep;
 

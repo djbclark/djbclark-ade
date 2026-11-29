@@ -152,7 +152,7 @@ export function assertResumeConfig(snapshot, request, catalog, controls, log = (
     return;
   }
   const provider = providerId(request.provider);
-  if (isTransientCatalogHydrating(catalog, provider)) {
+  if (request.reason === "resume" && isTransientCatalogHydrating(catalog, provider)) {
     const expectedMode = YOLO_BY_PROVIDER[provider]?.modeId;
     if (expectedMode) {
       if (blank(snapshot.currentModeId)) {
