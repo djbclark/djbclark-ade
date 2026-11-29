@@ -36,8 +36,11 @@ from typing import Callable, NoReturn, Sequence
 
 try:
     import tomllib  # Python 3.11+ stdlib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 optional backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 SCRIPT_NAME = "operator-script-template"
 DEFAULT_REASON = f"{SCRIPT_NAME}: operator-run workflow"
@@ -198,57 +201,22 @@ def ss_get(
     return val
 
 
-def _parse_declared_names_fallback(toml_text: str, profile: str) -> frozenset[str]:
-    """Minimal profile-scoped TOML key extractor for Python 3.9/3.10 (when tomllib is absent)."""
-    profile_header = f"profiles.{profile}"
-    prefix = f"{profile_header}."
-    in_profile = False
-    multiline_delim: str | None = None
-    found: set[str] = set()
-    for raw_line in toml_text.splitlines():
-        if multiline_delim is not None:
-            if multiline_delim in raw_line and raw_line.count(multiline_delim) % 2 == 1:
-                multiline_delim = None
-            continue
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and not line.startswith("[["):
-            section = line.split("#", 1)[0].strip()
-            if not section.endswith("]"):
-                raise ValueError("unclosed TOML table header")
-            inner = section[1:-1].strip()
-            in_profile = inner == profile_header
-            if inner.startswith(prefix):
-                sub = inner[len(prefix):]
-                if _SECRET_NAME_RE.fullmatch(sub):
-                    found.add(sub)
-            continue
-        if in_profile:
-            m = re.match(r"^([A-Z][A-Z0-9_]*)\s*=", line)
-            if m:
-                found.add(m.group(1))
-        for delim in ('"""', "'''"):
-            if delim in line and line.count(delim) % 2 == 1:
-                multiline_delim = delim
-                break
-    if multiline_delim is not None:
-        raise ValueError("unterminated multiline TOML string")
-    return frozenset(found)
-
-
 def _parse_declared_names(toml_text: str, profile: str) -> frozenset[str]:
-    """Extract exact declared secret names for `profile` from `export-declarations` TOML."""
-    if tomllib is not None:
-        doc = tomllib.loads(toml_text)
-        profiles = doc.get("profiles")
-        if not isinstance(profiles, dict):
-            return frozenset()
-        prof_table = profiles.get(profile)
-        if not isinstance(prof_table, dict):
-            return frozenset()
-        return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _SECRET_NAME_RE.fullmatch(k))
-    return _parse_declared_names_fallback(toml_text, profile)
+    """Extract exact declared secret names for `profile` using a real TOML parser (fail-closed)."""
+    if tomllib is None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            "cannot parse sudo-secretspec declarations without a real TOML parser (Python 3.11+ tomllib or tomli)",
+            fix="run under Python 3.11+ or install tomli (`uv run --with tomli ...`)",
+        )
+    doc = tomllib.loads(toml_text)
+    profiles = doc.get("profiles")
+    if not isinstance(profiles, dict):
+        return frozenset()
+    prof_table = profiles.get(profile)
+    if not isinstance(prof_table, dict):
+        return frozenset()
+    return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _SECRET_NAME_RE.fullmatch(k))
 
 
 def ss_declared_names(
