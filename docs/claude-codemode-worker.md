@@ -32,7 +32,7 @@ bin/claude-codemode-worker run --cwd DIR --brief FILE --report FILE
 | `--model` | default `claude-sonnet-5-5` |
 | `--mode` | `paseo` (default): a visible Paseo terminal (`paseo terminal create/send-keys/capture/kill`); `pty`: a private pseudo-terminal, no Paseo needed |
 | `--code-mode` | `on` (default) sets the variable to `1`, `off` to `0` |
-| `--name` | Paseo terminal name (default `codemode-worker <8 hex of the session id>`) |
+| `--name` | Paseo terminal name (default `codemode-worker <session id>`, the full uuid) |
 | `--timeout` | seconds for the whole run (default 3600; must be a positive finite number) |
 | `--json` | print the result JSON on stdout |
 | `--claude-bin`, `--paseo-bin` | the executables: a name looked up on `PATH`, or a path (tests inject fakes this way) |
@@ -140,10 +140,10 @@ Data, driver and fixture:
 - Paseo mode needs a daemon on the same machine (the launcher and its pid file are local).
 - `paseo terminal create --cwd DIR` opens a workspace for `DIR`: a directory with none gets a new one, which stays
   after the terminal is killed (`paseo workspace archive <id>` removes it).
-- If `paseo terminal create` is cut off (no id came back), teardown lists the terminals and kills the one whose name
-  is exactly the generated `codemode-worker <first 8 of the session id>`. `cleanup_error` stays ("may exist") when none
-  or several match (the daemon can still make it later), when listing or killing fails, and always with `--name`, which
-  need not be unique.
+- If `paseo terminal create` is cut off, or exits 0 without a usable id in its output, the daemon may still have made
+  the terminal: teardown lists the terminals and kills the one whose name is exactly the generated
+  `codemode-worker <session id>`. `cleanup_error` stays ("may exist") when none or several match (the daemon can still
+  make it later), when listing or killing fails, and always with `--name`, which need not be unique.
 - Teardown signals claude's process group. A descendant that moved to its own group (a background task, some
   servers) can survive.
 - A caller killed with SIGKILL cannot clean up: find the terminal by its name in `paseo terminal ls --all --json`.
