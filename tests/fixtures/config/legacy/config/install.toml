@@ -600,6 +600,33 @@ platforms = ["mac", "linux"]
 notes = "2026-11-14: operator chose it; installed on the Mac by `paseo plugin add gpambrozio/github-board` (0.11.0, running). No paseo_plugin key, like the other offered plugin rows (doctor: unknown; apply: blocked; nothing runs): with one, a chosen row fails doctor wherever the plugin is absent. Writes to GitHub with the gh login; see docs/install-catalog.md section G."
 
 [[component]]
+id = "kokoro-cli"
+class = "offered"
+chosen = true
+summary = "Local neural TTS CLI (Kokoro-82M ONNX) backing Herald's official djbclark-ade voice (am_echo, fast)"
+source = "https://pypi.org/project/kokoro-cli/"
+install = "uv tool install kokoro-cli && kokoro setup --model int8"
+install_argv = ["uv", "tool", "install", "kokoro-cli"]
+update = "uv tool upgrade kokoro-cli"
+update_argv = ["uv", "tool", "upgrade", "kokoro-cli"]
+probe = "kokoro doctor"
+probe_argv = ["kokoro", "doctor"]
+platforms = ["mac", "linux"]
+notes = "2026-11-28: operator set Kokoro `am_echo` at rate `1.5` (Fast) as the official voice of djbclark-ade. After `uv tool install kokoro-cli`, run `kokoro setup --model int8` once to fetch the ONNX model and voices; see docs/install-catalog.md section G."
+
+[[component]]
+id = "paseo-plugin-herald"
+class = "offered"
+chosen = true
+summary = "Spoken agent attention announcements (gpambrozio/herald) — official djbclark-ade voice: kokoro am_echo fast"
+source = "https://paseo.sh/plugins/gpambrozio/herald"
+install = "UNKNOWN"
+update = "UNKNOWN"
+probe = "UNKNOWN"
+platforms = ["mac", "linux"]
+notes = "2026-11-28: operator designated Kokoro `am_echo` at rate `1.5` (Fast) with technical-term speech normalization and spoken-form summarizer prompt as the official voice of djbclark-ade. Until https://github.com/gpambrozio/paseo-plugins/pull/126 merges, install from fork `frdminc/paseo-plugins-gpambrozio` branch `feat/herald-kokoro-tts` (`herald/`), then set `~/.paseo/plugin-settings/herald/speech.json` values `engine: \"kokoro\"`, `kokoroVoice: \"am_echo\"`, `rate: \"1.5\"` (keeping `summarizer.prompt: \"\"` in `~/.paseo/plugin-data/herald/config.json` to inherit the spoken-form default prompt). No paseo_plugin key, like the other offered plugin rows; see docs/install-catalog.md section G."
+
+[[component]]
 id = "paseo-plugin-skills"
 class = "offered"
 chosen = true
