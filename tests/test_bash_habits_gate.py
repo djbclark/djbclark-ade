@@ -1693,6 +1693,8 @@ def test_worker_run_backtick_or_dollar_paren_in_double_quotes_is_denied(command)
     'ade-worker-run --lead L --slice s -- --no-wait "plain brief with $VAR and $((2+2))"',
     'ade-worker-run --lead L --slice s -- --no-wait "escaped \\`foo\\` and \\$(bar)"',
     'echo ade-worker-run --lead L -- --no-wait "`foo`"',
+    "env printf '%s\\n' ade-worker-run \"$(date)\"",
+    'env paseo run --provider codex/gpt-6.2-sol --no-wait "mentions ade-worker-run $(date)"',
     "cat <<'EOF'\nade-worker-run --lead L -- --no-wait \"`foo`\"\nEOF",
 ])
 def test_worker_run_safe_forms_pass(command):

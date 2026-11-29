@@ -1431,6 +1431,8 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
         for k, name in enumerate(names):
             if k > lead and not wrapped:
                 break
+            if k > lead and name in NOT_A_SENDER:
+                break  # wrapped inert command (`env printf ... ade-worker-run "$(date)"`): remaining tokens are data
             if name == "paseo":
                 rest = names[k + 1:]
                 while rest and rest[0].startswith("-"):        # a global option before the verb
@@ -1441,6 +1443,8 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                     start = k
                     kind = "send"
                     break
+                if k > lead:
+                    break  # wrapped non-send paseo subcommand (`env paseo run ... ade-worker-run "$(date)"`)
             elif name == "ade-worker-run":
                 start = k
                 kind = "worker-run"

@@ -3615,3 +3615,62 @@ def test_brief_file_rejects_duplicate_positional_brief_trailing_flag_empty_dash_
     r_utf8 = env.run("--lead", LEAD, "--slice", "bf8", "--cwd", "/repo", "--brief-file", str(bad_utf8),
                      "--", "--no-wait")
     assert r_utf8.returncode == 1 and "UTF-8" in r_utf8.stderr and not env.calls()
+
+    # Mixed-order positional brief followed by a boolean flag is caught before launch.
+    r_mix = env.run("--lead", LEAD, "--slice", "bf9", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "OLD BRIEF", "--json")
+    assert r_mix.returncode == 1 and "both --brief-file and a positional brief" in r_mix.stderr and not env.calls()
+
+    # Repeated --brief-file (file+file and file+stdin) refused.
+    bf2 = tmp_path / "good2.md"
+    bf2.write_text("Second brief", encoding="utf-8")
+    r_rep1 = env.run("--lead", LEAD, "--slice", "bf10", "--cwd", "/repo", "--brief-file", str(bf),
+                     "--brief-file", str(bf2), "--", "--no-wait")
+    assert r_rep1.returncode == 1 and "at most once" in r_rep1.stderr and not env.calls()
+    r_rep2 = env.run("--lead", LEAD, "--slice", "bf11", "--cwd", "/repo", "--brief-file", str(bf),
+                     "--brief-file", "-", "--", "--no-wait")
+    assert r_rep2.returncode == 1 and "at most once" in r_rep2.stderr and not env.calls()
+
+    # NUL byte and over-64 KiB boundary refused for both file and stdin.
+    nul_f = tmp_path / "nul.md"
+    nul_f.write_bytes(b"hello\x00world")
+    r_nul = env.run("--lead", LEAD, "--slice", "bf12", "--cwd", "/repo", "--brief-file", str(nul_f),
+                    "--", "--no-wait")
+    assert r_nul.returncode == 1 and "NUL" in r_nul.stderr and not env.calls()
+
+    big_f = tmp_path / "big.md"
+    big_f.write_text("x" * (64 * 1024 + 1), encoding="utf-8")
+    r_big_f = env.run("--lead", LEAD, "--slice", "bf13", "--cwd", "/repo", "--brief-file", str(big_f),
+                      "--", "--no-wait")
+    assert r_big_f.returncode == 1 and "exceeds" in r_big_f.stderr and not env.calls()
+    r_big_stdin = env.run("--lead", LEAD, "--slice", "bf14", "--cwd", "/repo", "--brief-file", "-",
+                          "--", "--no-wait", input="y" * (64 * 1024 + 1))
+    assert r_big_stdin.returncode == 1 and "exceeds" in r_big_stdin.stderr and not env.calls()
+
+
+def test_brief_file_pre_exec_failure_drops_generated_report_stub(env, tmp_path, monkeypatch):
+    """If paseo cannot be exec'd (e.g. missing binary / E2BIG / EACCES), the reserved stub is cleaned up."""
+    bf = tmp_path / "stub.md"
+    bf.write_text("Valid brief text for pre-exec cleanup test.", encoding="utf-8")
+    fake_bin = tmp_path / "flaky-paseo"
+    counter = tmp_path / "ws_count"
+    stub_path = tmp_path / "reports" / LEAD / "bf-preexec-report.md"
+    fake_bin.write_text(
+        f"#!/bin/sh\n"
+        f"if [ \"$1\" = \"ls\" ]; then echo '[]'; exit 0; fi\n"
+        f"if [ \"$1\" = \"workspace\" ]; then\n"
+        f"  echo '[]'\n"
+        f"  if [ -f '{counter}' ]; then chmod 000 '{fake_bin}'; else touch '{counter}'; fi\n"
+        f"  exit 0\n"
+        f"fi\n"
+        f"exit 99\n"
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", str(fake_bin))
+    try:
+        r = env.run("--lead", LEAD, "--slice", "bf-preexec", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--provider", "codex/gpt-6.2-sol", "--no-wait")
+    finally:
+        fake_bin.chmod(0o755)
+    assert r.returncode == 1 and "could not start" in r.stderr
+    assert not stub_path.exists(), "generated stub must be deleted on pre-exec failure"
