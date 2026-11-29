@@ -204,6 +204,28 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         log({"op": "listen_exited", "rc": 8})
         raise SystemExit(8)
 
+    # REST GET repos/<owner>/<repo>/actions/runs?...
+    if argv[:1] == ["api"] and any("/actions/runs?" in a for a in argv):
+        ep = next(a for a in argv if "/actions/runs?" in a)
+        call_no = next_count("workflow_runs")
+        log({"op": "workflow_runs", "call": call_no, "endpoint": ep, "argv": argv, "gh_host": os.environ.get("GH_HOST")})
+        seq = cfg.get("workflow_runs_seq")
+        if isinstance(seq, list) and seq:
+            resp = seq[min(call_no - 1, len(seq) - 1)]
+        elif "workflow_runs" in cfg:
+            resp = cfg["workflow_runs"]
+        else:
+            resp = {"total_count": 0, "workflow_runs": []}
+        if isinstance(resp, dict) and resp.get("error"):
+            print(resp["error"], file=sys.stderr)
+            raise SystemExit(int(resp.get("rc", 1)))
+        if isinstance(resp, dict) and "raw_stdout" in resp:
+            sys.stdout.write(str(resp["raw_stdout"]))
+            sys.stdout.flush()
+            raise SystemExit(0)
+        print(json.dumps(resp))
+        raise SystemExit(0)
+
     if argv[:1] == ["api"] and "graphql" in argv:
         call_no = next_count("pr_view")
         log({"op": "pr_view", "kind": "graphql", "call": call_no, "argv": argv})
@@ -1276,3 +1298,155 @@ def test_supervised_abbreviated_flag_and_single_url_inference(tmp_path):
     assert inner[1] == "https://github.com/djbclark/inferred/pull/99"
     assert "--delete-on-exit" in inner
     assert "--timeout" in inner and inner[inner.index("--timeout") + 1].endswith("s")
+
+
+def test_checks_waits_for_unregistered_in_progress_workflow_run(tmp_path):
+    """Regression: 3/3 passed in statusCheckRollup must still wait while an Actions workflow run is active."""
+    passing_checks = [
+        {"__typename": "CheckRun", "name": f"fast-{i}", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        for i in range(3)
+    ]
+    cfg = {
+        "created_sub_id": "sub_wf_race",
+        "create_http_status": 201,
+        "pr_views": [
+            # First view still has a pending check: actions/runs must NOT be queried yet.
+            pr_state(
+                head="deadbeef1234",
+                checks=[
+                    {"__typename": "CheckRun", "name": "fast-0", "status": "IN_PROGRESS", "conclusion": None},
+                ],
+            ),
+            # Subsequent views show 3/3 passed in statusCheckRollup while NixOS build is still active.
+            pr_state(head="deadbeef1234", checks=passing_checks),
+            pr_state(head="deadbeef1234", checks=passing_checks),
+            pr_state(head="deadbeef1234", checks=passing_checks),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 101, "name": "NixOS build", "status": "in_progress", "head_sha": "deadbeef1234"},
+                ],
+            },
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 101, "name": "NixOS build", "status": "queued", "head_sha": "deadbeef1234"},
+                ],
+            },
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 101, "name": "NixOS build", "status": "completed", "conclusion": "success", "head_sha": "deadbeef1234"},
+                ],
+            },
+        ],
+        "listen_actions": [
+            {
+                "after_pr_views": 1,
+                "kind": "event",
+                "event": {"id": "ev-wf-1", "type": "com.github.pull_request.check_suite.status.changed.v1"},
+            },
+        ],
+    }
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--safety-interval", "300", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is True
+    assert res["reason"] == "checks_passed"
+    assert "checks_pending_workflow_runs" in r.stderr
+    assert "NixOS build=in_progress" in r.stderr
+    entries = read_log(log_path)
+    wf_calls = [e for e in entries if e["op"] == "workflow_runs"]
+    pr_calls = [e for e in entries if e["op"] == "pr_view"]
+    # First pr_view had pending checks, so workflow_runs was only queried on the 3 all-passed reads.
+    assert len(pr_calls) == 4
+    assert len(wf_calls) == 3
+    assert all("head_sha=deadbeef1234" in e["endpoint"] for e in wf_calls)
+    assert all("--hostname=github.com" in e["argv"] for e in wf_calls)
+
+
+def test_checks_workflow_runs_api_error_and_malformed_fail_closed(tmp_path):
+    """API errors, malformed JSON, missing status, or invalid headRefOid fail closed instead of declaring green."""
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    cfg = {
+        "created_sub_id": "sub_wf_err",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(head="not-a-sha!!", checks=passing_checks),
+            pr_state(head="abcdef123456", checks=passing_checks),
+            pr_state(head="abcdef123456", checks=passing_checks),
+            pr_state(head="abcdef123456", checks=passing_checks),
+            pr_state(head="abcdef123456", checks=passing_checks),
+        ],
+        "workflow_runs_seq": [
+            {"error": "HTTP 502 Bad Gateway", "rc": 1},
+            {"raw_stdout": "{broken json"},
+            {"total_count": 1, "workflow_runs": [{"id": 1, "name": "x", "status": ""}]},
+            {"total_count": 0, "workflow_runs": []},
+        ],
+    }
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--safety-interval", "300", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["reason"] == "checks_passed"
+    assert "invalid headRefOid" in r.stderr
+    assert "HTTP 502 Bad Gateway" in r.stderr
+    assert "invalid JSON" in r.stderr
+    assert "missing status" in r.stderr
+    wf_calls = [e for e in read_log(log_path) if e["op"] == "workflow_runs"]
+    assert len(wf_calls) == 4
+
+
+def test_checks_workflow_runs_poll_fallback_and_status_semantics(tmp_path):
+    """Poll fallback enforces the cross-check; waiting blocks while completed/cancelled and mismatched SHA do not."""
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(head="cafe12345678", checks=passing_checks),
+            pr_state(head="cafe12345678", checks=passing_checks),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 2,
+                "workflow_runs": [
+                    {"id": 1, "name": "Deploy\x1b[31mGate\nInject", "status": "waiting", "head_sha": "cafe12345678"},
+                    {"id": 2, "name": "old", "status": "completed", "conclusion": "cancelled", "head_sha": "cafe12345678"},
+                ],
+            },
+            {
+                "total_count": 2,
+                "workflow_runs": [
+                    # Mismatched head_sha active run must be ignored; completed cancelled run must not block.
+                    {"id": 3, "name": "other-sha", "status": "in_progress", "head_sha": "000000000000"},
+                    {"id": 2, "name": "old", "status": "completed", "conclusion": "cancelled", "head_sha": "cafe12345678"},
+                ],
+            },
+        ],
+    }
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert res["mode"] == "poll-fallback"
+    assert res["reason"] == "checks_passed"
+    assert "\x1b" not in r.stderr
+    assert "checks_pending_workflow_runs" in r.stderr
+    wf_calls = [e for e in read_log(log_path) if e["op"] == "workflow_runs"]
+    assert len(wf_calls) == 2

@@ -18,6 +18,9 @@ Operational invariants:
   - Mode-specific, field-limited PR queries (never fetches untrusted review bodies, and
     always pins `--hostname=github.com` / `--repo=github.com/...` for public GitHub PRs):
       --for checks : `gh pr view --repo=HOST/O/R --json=url,state,mergedAt,headRefOid,mergeable,statusCheckRollup`
+                     plus a fail-closed cross-check of `repos/O/R/actions/runs?head_sha=HEAD&per_page=100`
+                     before declaring `checks_passed`, so in-flight GitHub Actions workflow runs that
+                     have not yet registered CheckRuns in `statusCheckRollup` still keep the waiter active.
       --for merge  : `gh pr view --repo=HOST/O/R --json=url,state,mergedAt,headRefOid`
       --for review : `gh api --hostname=HOST graphql` selecting only `url`, `state`, `mergedAt`,
                      `headRefOid`, and `reviews(last: 100) { nodes { id databaseId state submittedAt author { login } } }`
@@ -146,6 +149,8 @@ CHECK_FAIL_CONCLUSIONS = frozenset({
 STATUS_PENDING_STATES = frozenset({"PENDING", "EXPECTED"})
 STATUS_PASS_STATES = frozenset({"SUCCESS"})
 STATUS_FAIL_STATES = frozenset({"FAILURE", "ERROR"})
+WORKFLOW_RUN_COMPLETED_STATUS = "completed"
+WORKFLOW_RUN_ACTIVE_STATUS_FILTERS = ("in_progress", "queued", "waiting", "pending", "requested")
 
 PR_URL_RE = re.compile(
     r"^https://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]*)/?$"
@@ -161,6 +166,10 @@ REPO_SPEC_RE = re.compile(
     r"^(?:([A-Za-z0-9.-]+)/)?([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$"
 )
 SUB_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$")
+HEAD_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+MAX_WORKFLOW_RUN_NAME_CHARS = 60
+MAX_WORKFLOW_RUN_LOG_ITEMS = 5
 ISO8601_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
@@ -740,6 +749,117 @@ def fetch_pr_state(
     return data, None, False
 
 
+def _sanitize_run_label(raw: Any) -> str:
+    """Strip control characters and bound untrusted workflow names for stderr logs."""
+    if not isinstance(raw, str):
+        return "workflow"
+    cleaned = CTRL_CHAR_RE.sub(" ", raw).strip()
+    if not cleaned:
+        return "workflow"
+    if len(cleaned) > MAX_WORKFLOW_RUN_NAME_CHARS:
+        return cleaned[: MAX_WORKFLOW_RUN_NAME_CHARS - 1] + "…"
+    return cleaned
+
+
+def _parse_workflow_runs_payload(
+    out: str,
+    head_sha: str,
+) -> tuple[list[dict[str, str]] | None, int | None, int | None, str | None]:
+    """Parse and validate a GitHub Actions workflow runs JSON response.
+
+    Returns (active_runs, total_count, returned_count, error_message).
+    """
+    try:
+        data = json.loads(out)
+    except (ValueError, RecursionError) as exc:
+        return None, None, None, f"gh api actions/runs returned invalid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, None, None, "gh api actions/runs returned non-object JSON"
+    runs = data.get("workflow_runs")
+    if not isinstance(runs, list):
+        return None, None, None, "gh api actions/runs missing workflow_runs list"
+    total_raw = data.get("total_count")
+    total_count = total_raw if isinstance(total_raw, int) and not isinstance(total_raw, bool) else len(runs)
+
+    want_sha = head_sha.lower()
+    active: list[dict[str, str]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            return None, None, None, "gh api actions/runs returned malformed workflow_runs entry"
+        run_sha = run.get("head_sha")
+        if run_sha is not None and not isinstance(run_sha, str):
+            return None, None, None, "gh api actions/runs returned malformed head_sha"
+        if isinstance(run_sha, str) and run_sha.strip() and run_sha.strip().lower() != want_sha:
+            continue
+        status_raw = run.get("status")
+        if not isinstance(status_raw, str) or not status_raw.strip():
+            return None, None, None, "gh api actions/runs returned workflow run with missing status"
+        status = status_raw.strip().lower()
+        if status != WORKFLOW_RUN_COMPLETED_STATUS:
+            active.append({
+                "name": _sanitize_run_label(run.get("name")),
+                "status": _sanitize_run_label(status),
+            })
+    return active, total_count, len(runs), None
+
+
+def fetch_active_workflow_runs(
+    pr_ref: PRRef,
+    head_sha: str,
+    *,
+    timeout: float = GH_CMD_CAP,
+) -> tuple[list[dict[str, str]] | None, str | None, bool]:
+    """Cross-check GitHub Actions workflow runs for `head_sha` before declaring `checks_passed`.
+
+    Returns (active_runs, error_message, is_rate_limited). Any API, SHA, or parse failure
+    returns (None, err, rl) so callers fail closed and keep waiting.
+    """
+    if not isinstance(head_sha, str) or not HEAD_SHA_RE.fullmatch(head_sha.strip()):
+        return None, f"invalid headRefOid {head_sha!r} for workflow run cross-check", False
+    sha = head_sha.strip()
+    start_mono = time.monotonic()
+
+    def _query(extra_query: str = "") -> tuple[list[dict[str, str]] | None, int | None, int | None, str | None, bool]:
+        rem = timeout - (time.monotonic() - start_mono)
+        if rem <= 0:
+            return None, None, None, "workflow run cross-check timed out", False
+        endpoint = f"repos/{pr_ref.owner}/{pr_ref.repo}/actions/runs?head_sha={sha}&per_page=100{extra_query}"
+        rc, out, err = run_gh(
+            [
+                "api",
+                f"--hostname={pr_ref.host}",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "--",
+                endpoint,
+            ],
+            timeout=rem,
+        )
+        if rc != 0:
+            detail = (err or out).strip().splitlines()[:1]
+            msg = f"gh api actions/runs failed (exit {rc}): {detail[0] if detail else 'unknown error'}"
+            return None, None, None, msg, is_rate_limit_error(err or out)
+        active_r, total_c, ret_c, parse_err = _parse_workflow_runs_payload(out, sha)
+        return active_r, total_c, ret_c, parse_err, False
+
+    active, total_count, returned_count, err_msg, rl = _query()
+    if err_msg is not None or active is None:
+        return None, err_msg, rl
+    if active:
+        return active, None, False
+
+    # Rare >100-run commit safeguard: query active statuses directly so page-2 runs are not missed.
+    if total_count is not None and returned_count is not None and total_count > returned_count:
+        for st_filter in WORKFLOW_RUN_ACTIVE_STATUS_FILTERS:
+            f_active, _, _, f_err, f_rl = _query(f"&status={st_filter}")
+            if f_err is not None or f_active is None:
+                return None, f_err, f_rl
+            if f_active:
+                return f_active, None, False
+
+    return [], None, False
+
+
 def pr_state_name(pr: dict[str, Any]) -> str:
     val = pr.get("state")
     return val.strip().upper() if isinstance(val, str) else ""
@@ -888,6 +1008,7 @@ class EvalState:
     reconciled_event_review_ids: set[str] = field(default_factory=set)
     baseline_sig: str | None = None
     noted_empty_head: str | None = None
+    noted_active_runs_sig: str | None = None
 
 
 @dataclass
@@ -899,6 +1020,7 @@ class EvalDecision:
     checks_summary: dict[str, int] = field(
         default_factory=lambda: {"total": 0, "passed": 0, "failed": 0, "pending": 0}
     )
+    active_workflow_runs: int = 0
 
 
 def evaluate_pr(
@@ -1006,6 +1128,73 @@ def evaluate_pr(
         return EvalDecision(done=False, reason="waiting_for_event", checks_summary=checks)
 
     raise UsageError(f"unknown --for mode: {ev_state.for_mode!r}")
+
+
+def _evaluate_with_workflow_runs(
+    pr_ref: PRRef,
+    pr_data: dict[str, Any],
+    ev_state: EvalState,
+    *,
+    deadline_mono: float,
+    event_review_ids: set[str] | None = None,
+    log_fn=None,
+) -> tuple[EvalDecision, bool]:
+    """Evaluate PR state and, before returning `checks_passed`, cross-check active Actions workflow runs.
+
+    Returns (decision, is_rate_limited). Only queries `actions/runs` when `statusCheckRollup`
+    already looks all-green, keeping API use minimal during normal pending ticks.
+    """
+    dec = evaluate_pr(
+        pr_data,
+        ev_state,
+        event_review_ids=event_review_ids,
+        log_fn=log_fn,
+    )
+    if not (ev_state.for_mode == "checks" and dec.done and dec.ok and dec.reason == "checks_passed"):
+        return dec, False
+
+    t_runs = call_timeout(deadline_mono)
+    if t_runs is None:
+        return EvalDecision(done=False, reason="checks_workflow_runs_timeout", checks_summary=dec.checks_summary), False
+
+    head = str(pr_data.get("headRefOid") or "")
+    active, runs_err, rl = fetch_active_workflow_runs(pr_ref, head, timeout=t_runs)
+    if runs_err is not None or active is None:
+        if log_fn:
+            log_fn(f"warning: {runs_err}; continuing wait (fail-closed)")
+        return (
+            EvalDecision(
+                done=False,
+                reason="checks_workflow_runs_error",
+                checks_summary=dec.checks_summary,
+            ),
+            rl,
+        )
+    if active:
+        shown = ", ".join(
+            f"{r['name']}={r['status']}" for r in active[:MAX_WORKFLOW_RUN_LOG_ITEMS]
+        )
+        if len(active) > MAX_WORKFLOW_RUN_LOG_ITEMS:
+            shown += f", +{len(active) - MAX_WORKFLOW_RUN_LOG_ITEMS} more"
+        sig = f"{head.lower()}:{len(active)}:{shown}"
+        if log_fn and ev_state.noted_active_runs_sig != sig:
+            ev_state.noted_active_runs_sig = sig
+            log_fn(
+                f"checks_pending_workflow_runs: statusCheckRollup passed but {len(active)} "
+                f"Actions workflow run(s) still active on head {head[:12] or 'unknown'} "
+                f"({shown}); continuing wait"
+            )
+        return (
+            EvalDecision(
+                done=False,
+                reason="checks_pending_workflow_runs",
+                checks_summary=dec.checks_summary,
+                active_workflow_runs=len(active),
+            ),
+            False,
+        )
+    ev_state.noted_active_runs_sig = None
+    return dec, False
 
 
 class SubscriptionCoord:
@@ -1824,6 +2013,7 @@ def _run_event_stream(
         deadline_wait.beat()
         pr_data, fetch_err, rl = fetch_pr_state(pr_ref, for_mode, timeout=t_init)
         last_read_mono = time.monotonic()
+        active_runs_safety_tighten = False
         if fetch_err is not None:
             log_fn(f"warning: initial {fetch_err}")
             if rl:
@@ -1832,13 +2022,28 @@ def _run_event_stream(
         elif pr_data is not None:
             rate_backoff_s = 0.0
             last_pr = pr_data
-            dec = evaluate_pr(pr_data, ev_state, log_fn=log_fn)
+            dec, runs_rl = _evaluate_with_workflow_runs(
+                pr_ref,
+                pr_data,
+                ev_state,
+                deadline_mono=deadline_mono,
+                log_fn=log_fn,
+            )
             last_checks = dec.checks_summary
             if dec.done:
                 return _finish(dec.ok, dec.exit_code, dec.reason)
+            if runs_rl:
+                base_b = min_poll_interval()
+                rate_backoff_s = min(300.0, max(base_b, rate_backoff_s * 2 if rate_backoff_s else base_b))
+                log_fn(f"rate limit hit; backing off {rate_backoff_s:g}s")
+            elif dec.reason in ("checks_pending_workflow_runs", "checks_workflow_runs_error"):
+                active_runs_safety_tighten = True
 
         # Phase 3: Event loop with bounded per-tick drain, coalescing, cooldown, rate backoff, and safety-net timer.
-        next_safety = time.monotonic() + safety_interval
+        if active_runs_safety_tighten:
+            next_safety = time.monotonic() + min(safety_interval, min_poll_interval())
+        else:
+            next_safety = time.monotonic() + safety_interval
         pending_lines = buffered_stdout_lines
         buffered_stdout_lines = []
         need_reread = False
@@ -1906,15 +2111,24 @@ def _run_event_stream(
                 elif pr_data is not None:
                     rate_backoff_s = 0.0
                     last_pr = pr_data
-                    dec = evaluate_pr(
+                    dec, runs_rl = _evaluate_with_workflow_runs(
+                        pr_ref,
                         pr_data,
                         ev_state,
+                        deadline_mono=deadline_mono,
                         event_review_ids=rev_ids_batch,
                         log_fn=log_fn,
                     )
                     last_checks = dec.checks_summary
                     if dec.done:
                         return _finish(dec.ok, dec.exit_code, dec.reason)
+                    if runs_rl:
+                        base_b = min_poll_interval()
+                        rate_backoff_s = min(300.0, max(base_b, rate_backoff_s * 2 if rate_backoff_s else base_b))
+                        log_fn(f"rate limit hit; backing off {rate_backoff_s:g}s")
+                    elif dec.reason in ("checks_pending_workflow_runs", "checks_workflow_runs_error"):
+                        tight_gap = min(safety_interval, min_poll_interval())
+                        next_safety = min(next_safety, time.monotonic() + tight_gap)
 
             now = time.monotonic()
             rem = deadline_mono - now
@@ -1935,9 +2149,11 @@ def _run_event_stream(
                     pr_data, _, _ = fetch_pr_state(pr_ref, for_mode, timeout=t_end)
                     if pr_data is not None:
                         last_pr = pr_data
-                        dec = evaluate_pr(
+                        dec, _ = _evaluate_with_workflow_runs(
+                            pr_ref,
                             pr_data,
                             ev_state,
+                            deadline_mono=deadline_mono,
                             event_review_ids=set(pending_event_review_ids),
                             log_fn=log_fn,
                         )
@@ -2037,10 +2253,19 @@ def _run_poll_fallback(
         elif pr_data is not None:
             rate_backoff_s = 0.0
             last_pr = pr_data
-            dec = evaluate_pr(pr_data, ev_state, log_fn=log_fn)
+            dec, runs_rl = _evaluate_with_workflow_runs(
+                pr_ref,
+                pr_data,
+                ev_state,
+                deadline_mono=deadline_mono,
+                log_fn=log_fn,
+            )
             last_checks = dec.checks_summary
             if dec.done:
                 return _poll_result(dec.ok, dec.exit_code, dec.reason)
+            if runs_rl:
+                rate_backoff_s = min(300.0, max(interval, rate_backoff_s * 2 if rate_backoff_s else interval * 2))
+                log_fn(f"rate limit hit; backing off {rate_backoff_s:g}s")
 
         now = time.monotonic()
         if now >= deadline_mono:
