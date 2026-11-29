@@ -497,6 +497,29 @@ def test_run_safe_timeout_kills_descendant_process_group(tmp_path: Path) -> None
         os.kill(gpid, 0)
 
 
+def test_run_safe_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(tmp_path: Path) -> None:
+    """Regression: even when the leader exits immediately on SIGTERM, a SIGTERM-ignoring grandchild is SIGKILLed."""
+    pid_file = tmp_path / "stubborn-child.pid"
+    res = ade_fork_guard.run_safe(
+        [
+            "/bin/sh",
+            "-c",
+            (
+                "python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(45)' &\n"
+                f"echo $! > '{pid_file}'\n"
+                "trap 'exit 0' TERM\n"
+                "while true; do sleep 0.1; done\n"
+            ),
+        ],
+        timeout=1,
+    )
+    assert res.returncode == 124
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(gpid, 0)
+
+
 def test_runner_holds_host_lock_during_dropin_execution(tmp_path: Path) -> None:
     primary = tmp_path / "primary"
     override = tmp_path / "override"
