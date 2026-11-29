@@ -1,0 +1,575 @@
+{
+  "schema_version": 1,
+  "note": "Untouched upstream-mirror forks across djbclark, frdminc, and djbcsipb preserved without diverging mirror branches. Covered by independently scheduled read-only exact-default-branch-SHA scans (.github/workflows/gitleaks-mirrors.yml), NOT counted as push/PR enforcement gates.",
+  "mirror_count": 71,
+  "mirrors": [
+    {
+      "repo": "djbclark/api-anything",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "goodnight000/api-anything",
+      "upstream_has_gitleaks": true
+    },
+    {
+      "repo": "djbclark/AppManager",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "Itsfitts/AppManager",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/AutoTask",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "Itsfitts/AutoTask",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/AxManager",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Itsfitts/AxManager",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/better-paseo",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "RoundRedDot/better-paseo",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/BGShellBB10",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "BGmot/BGShellBB10",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/core",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "cfengine/core",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/homebrew-core",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "sjackman/linuxbrew-core",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/huginn",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "huginn/huginn",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/jbosstools-gitmigration",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "maxandersen/jbosstools-gitmigration",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/lamda",
+      "owner": "djbclark",
+      "default_branch": "10",
+      "private": false,
+      "upstream": "firerpa/lamda",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/libconfig",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "hyperrealm/libconfig",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/libntech",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "NorthernTechHQ/libntech",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/libterm",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "jsvader/libterm",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/mobile",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "lichess-org/mobile",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/OpenCLI",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "jackwener/OpenCLI",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/plektra-djbclark",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "pkb-rocks/plektra",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/Project-Anti",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Itsfitts/Project-Anti",
+      "upstream_has_gitleaks": true
+    },
+    {
+      "repo": "djbclark/pushybullet",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "kstep/pushybullet",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/SaneBar",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "sane-apps/SaneBar",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/SDL",
+      "owner": "djbclark",
+      "default_branch": "emulate",
+      "private": false,
+      "upstream": "mordak/SDL",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/SettingsObserver",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Itsfitts/SettingsObserver",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/ShizukuCrimson",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "Itsfitts/ShizukuCrimson",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/shizukugemini",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Itsfitts/shizukugemini",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/ShizukuPlusCrimson",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Itsfitts/ShizukuPlusCrimson",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/telegram-bot-mux",
+      "owner": "djbclark",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "osolmaz/telegram-bot-mux",
+      "upstream_has_gitleaks": true
+    },
+    {
+      "repo": "djbclark/telegram-bot-mux-legacy",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "m13253/telegram-bot-mux",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/termhack",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "mordak/Term48",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/Thaw",
+      "owner": "djbclark",
+      "default_branch": "development",
+      "private": false,
+      "upstream": "thaw-app/Thaw",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/TouchControlOverlay",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "blackberry/TouchControlOverlay",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/WADB",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "Itsfitts/WADB",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/warbl",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "amowry/warbl",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/wastebin",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "matze/wastebin",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbclark/weakchess",
+      "owner": "djbclark",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "peterosterlund2/droidfish",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbcsipb/caddy-oidc",
+      "owner": "djbcsipb",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "sipb/caddy-oidc",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbcsipb/crun",
+      "owner": "djbcsipb",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "sipb/crun",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbcsipb/libkrun-sipb",
+      "owner": "djbcsipb",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "sipb/libkrun",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "djbcsipb/matrix-zephyr-bridge",
+      "owner": "djbcsipb",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "sipb/matrix-zephyr-bridge",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/AutoJs6",
+      "owner": "frdminc",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "SuperMonster003/AutoJs6",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/barnowl",
+      "owner": "frdminc",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "barnowl/barnowl",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/bb",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "get-bb/bb",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/bcfg3",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "bcfg3/bcfg3",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/bottom",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "ClementTsang/bottom",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/claude-code-mods",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "hamzafer/claude-code-mods",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/cline",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "cline/cline",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/CodexBar",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "steipete/CodexBar",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/coding_agent_account_manager",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "Dicklesworthstone/coding_agent_account_manager",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/collie",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "AltanS/collie",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/crush",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "charmbracelet/crush",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/firecrawl",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "firecrawl/firecrawl",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/Graft",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "trailhq/Trail-Code",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/herdr-park",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "prabhatCH/herdr-park",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/libkrun",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "libkrun/libkrun",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/libkrunfw",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "libkrun/libkrunfw",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/litellm",
+      "owner": "frdminc",
+      "default_branch": "litellm_internal_staging",
+      "private": false,
+      "upstream": "BerriAI/litellm",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/litellm-docs",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "BerriAI/litellm-docs",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/openusage",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "janekbaraniewski/openusage",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/orca",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "stablyai/orca",
+      "upstream_has_gitleaks": true
+    },
+    {
+      "repo": "frdminc/paseo-plugins-gpambrozio",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "gpambrozio/paseo-plugins",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/paseo-plugins-omercnet",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "omercnet/paseo-plugins",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/paseo-transcript-search",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "tomgrin10/paseo-transcript-search",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/paseo-vitals",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "tomgrin10/paseo-vitals",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/physiboard",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "brobata/physiboard",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/plocate-macos",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "ylluminate/plocate-macos",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/ralph-tui",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "subsy/ralph-tui",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/refined-antigravity-acp",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "simonepri/refined-antigravity-acp",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/right-folder",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "stanczykwyatt/right-folder",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/rtk",
+      "owner": "frdminc",
+      "default_branch": "develop",
+      "private": false,
+      "upstream": "rtk-ai/rtk",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/snipe",
+      "owner": "frdminc",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "asedeno/snipe",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/termux-packages",
+      "owner": "frdminc",
+      "default_branch": "master",
+      "private": false,
+      "upstream": "termux/termux-packages",
+      "upstream_has_gitleaks": false
+    },
+    {
+      "repo": "frdminc/tgcli",
+      "owner": "frdminc",
+      "default_branch": "main",
+      "private": false,
+      "upstream": "tksohishi/tgcli",
+      "upstream_has_gitleaks": false
+    }
+  ]
+}
