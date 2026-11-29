@@ -121,7 +121,7 @@ and security sequencing in the older plan; other unfinished planning stays intac
           daemon has onto the daemons that lack it, which is how `just update` keeps the Mac and vps-primary in step.
           An earlier draft of this plan listed it as a consumer of djbclark-ade; that was wrong, corrected 2026-11-07.
         - `frdminc/paseo-plugin-questions-please` (above) and `frdminc/paseo-plugin-dann-workspace-accent`.
-        - The forks `frdminc/paseo-baton`, `frdminc/paseo-plugins-omercnet` (PR Radar), `frdminc/paseo-plugins-gpambrozio` and `frdminc/paseo-transcript-search`: install
+        - The forks `frdminc/paseo-baton`, `frdminc/paseo-plugins-omercnet` (PR Radar), `frdminc/paseo-plugins-gpambrozio` (Herald — with `kokoro-cli` `am_echo` at rate `1.5` / Fast as the official voice of `djbclark-ade`, upstream PR `gpambrozio/paseo-plugins#126`) and `frdminc/paseo-transcript-search`: install
           the upstream unless the fork carries a change not yet upstreamed (standing order 8), and record which one in
           `[install]`. The baton fork was pushed on 2026-11-07, while the J6 set names upstream baton (dennyferra):
           decide which one at build time.
