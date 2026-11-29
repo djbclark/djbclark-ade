@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -189,6 +190,81 @@ def write_repo_lead(
     path = repo_record_path(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
     _write_atomic(path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return record
+
+
+def advance_repo_lead(
+    repo: str,
+    lead: str,
+    *,
+    predecessor: str | None = None,
+    source: str = "finish",
+    cwd: str | None = None,
+    force: bool = False,
+    repo_leads_dir: Path | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Atomically advance `<repo_leads_dir>/<repo>.json` under a per-repo flock.
+
+    When `force` is False (the default for `ade-self-session finish` and auto-inferred `link`),
+    writes only if no valid record exists for this `PASEO_HOME`, or if the existing record's
+    `lead` is `predecessor` (normal chain advance) or already `lead` (idempotent re-run).
+    Otherwise returns `(False, existing_record)` without overwriting another chain's repo lead.
+    """
+    clean = validate_repo(repo)
+    if not isinstance(lead, str) or not UUID_RE.fullmatch(lead):
+        raise ValueError(f"lead must be a full lowercase UUID (got {lead!r})")
+    if predecessor is not None and (not isinstance(predecessor, str) or not UUID_RE.fullmatch(predecessor)):
+        raise ValueError(f"predecessor must be a full lowercase UUID (got {predecessor!r})")
+    path = repo_record_path(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    lock_path = path.parent / f".{clean}.lock"
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise OSError(f"lock path is not a regular file: {lock_path}")
+        try:
+            os.fchmod(lock_fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if not force:
+            existing = read_repo_lead(
+                clean,
+                repo_leads_dir=repo_leads_dir,
+                state_dir=state_dir,
+                home=home,
+                env=env,
+            )
+            if existing is not None:
+                allowed = {lead}
+                if predecessor is not None:
+                    allowed.add(predecessor)
+                if existing.get("lead") not in allowed:
+                    return False, existing
+        written = write_repo_lead(
+            clean,
+            lead,
+            source=source,
+            predecessor=predecessor,
+            cwd=cwd,
+            repo_leads_dir=repo_leads_dir,
+            state_dir=state_dir,
+            home=home,
+            env=env,
+        )
+        return True, written
+    finally:
+        os.close(lock_fd)
 
 
 def list_repo_leads(

@@ -4552,6 +4552,71 @@ def test_finish_records_repo_lead_from_cwd_and_frontmatter(tmp_path):
     assert stored is not None and stored['lead'] == SUCC and stored['source'] == 'finish'
 
 
+def test_finish_non_lead_chain_does_not_clobber_existing_repo_lead(tmp_path):
+    """Two chains sharing one repo: a secondary/non-lead chain's `finish` must NOT overwrite
+    `repo-leads/<repo>.json` when it already points to another lead, while the real lead chain
+    advances it cleanly (reported by c997bc0a, 2026-11-28)."""
+    import ade_lead_of as lead_of
+
+    repo_dir = tmp_path / 'paseo'
+    repo_dir.mkdir()
+    state = tmp_path / 'state'
+    home = tmp_path / 'paseo-home'
+    home.mkdir()
+
+    # Pre-existing authoritative repo lead from Chain A (an unrelated lead UUID).
+    chain_a_pred = 'cccccccc-1111-4111-8111-111111111111'
+    chain_a_lead = 'dddddddd-2222-4222-8222-222222222222'
+    lead_of.write_repo_lead('paseo', chain_a_lead, source='finish', predecessor=chain_a_pred, state_dir=state, home=home)
+
+    # Independent Chain B (PRED -> SUCC) running in ~/src/paseo.
+    env = {'PASEO_AGENT_ID': PRED, 'PASEO_AGENT_CWD': str(repo_dir), 'PASEO_WORKSPACE_ID': WS, 'PASEO_HOME': str(home)}
+    native = Native(repo_dir)
+    service = ss.Service(
+        state, home, env=env, runner=native,
+        planner=lambda p, c, **k: {'status': 'ready', 'provider': 'claude', 'mode_id': 'bypassPermissions', 'provider_options': {}},
+        verifier=lambda plan, row: {'ok': row['Mode'] == plan['mode_id'], 'reason': 'readback'},
+        clock=native.clock, sleep=native.clock.sleep,
+    )
+    cp = tmp_path / 'chain-b-brief.md'
+    cp.write_text('---\nrepo: paseo\n---\nFollow-up work in paseo.\n')
+    record = service.handoff(cp, quiesced=True)
+    rec_path = Path(record['record'])
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    ack_file = tmp_path / 'ack-b.json'
+    ack_file.write_text(json.dumps({
+        'token': record['token'],
+        'checkpoint_sha256': record['checkpoint_sha256'],
+        'head': record['head'],
+        'next_action': 'continue follow-up',
+    }))
+    service.accept(rec_path, ack_file)
+    native.rows[PRED]['Status'] = 'idle'
+    finished = service.finish(rec_path, stable=0, timeout=0, poll=0.5)
+    assert finished['status'] == 'archived'
+    assert finished['repo_lead'] == {'status': 'skipped-not-repo-lead', 'repo': 'paseo', 'lead': chain_a_lead}
+
+    # Authoritative repo-leads/paseo.json is untouched.
+    stored = lead_of.read_repo_lead('paseo', state_dir=state, home=home)
+    assert stored is not None and stored['lead'] == chain_a_lead
+
+    # Idempotent re-run of Chain B's finish still does not clobber chain_a_lead.
+    rerun = service.finish(rec_path, stable=0, timeout=0, poll=0.5)
+    assert rerun['repo_lead'] == {'status': 'skipped-not-repo-lead', 'repo': 'paseo', 'lead': chain_a_lead}
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == chain_a_lead
+
+    # Chain A advancing (chain_a_lead -> succ2) DOES update repo-leads/paseo.json.
+    succ2 = 'eeeeeeee-3333-4333-8333-333333333333'
+    updated, written = lead_of.advance_repo_lead('paseo', succ2, predecessor=chain_a_lead, source='finish', state_dir=state, home=home)
+    assert updated is True and written['lead'] == succ2
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == succ2
+
+    # Idempotent re-run of Chain A's finish (existing lead == succ2) stays updated=True.
+    updated_again, _ = lead_of.advance_repo_lead('paseo', succ2, predecessor=chain_a_lead, source='finish', state_dir=state, home=home)
+    assert updated_again is True
+
+
 def test_link_cli_subcommand_and_no_title_fallback_repo_write(tmp_path):
     """INFO-1 + LOW-1: CLI `bin/ade-self-session link` works end to end without PASEO_AGENT_ID,
     and `record_repo_lead` does NOT persist an authoritative repo record from a display title alone."""
