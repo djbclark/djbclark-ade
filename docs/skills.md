@@ -48,6 +48,14 @@ For the migration choices, compatibility names and Linux/macOS handoffs, read
 | `dialogue` | A multi-model dialogue that produces one artifact with a final-word model: fixed rounds through pinned routes (a `paseo` route runs `paseo run --no-wait`, then `paseo wait`, and reads the reply file), footers with point ids and dissent. | "have the models chat about it and write X". Script: `skills/dialogue/scripts/dialogue.py`. |
 | `research` | Evidence-grounded research: every claim logged with a verbatim quote, a counter-evidence pass, a script that checks quotes and citations. | "deep research on X". Script: `skills/research/scripts/research_check.py`. |
 
+## Academic papers
+
+| Skill | What it does | How to use |
+|---|---|---|
+| [`arxiv-search`](../skills/arxiv-search/SKILL.md) | Searches the public arXiv API and returns structured metadata and full-text links. | Find papers by topic, category, or submission date. |
+| [`cspaper-review`](../skills/cspaper-review/SKILL.md) | Enrolls a Scholar7 key through sudo-secretspec, submits a manuscript PDF for private review, and retrieves the finished report using the job receipt. | Request a CSPaper Agentic Review before submission. |
+| [`arxiv-submit`](../skills/arxiv-submit/SKILL.md) | Prepares a preprint package and guides the author through arXiv submission and public-version verification. | Prepare or submit a preprint to arXiv. |
+
 ## Tools and pointers
 
 | Skill | What it does | How to use |
