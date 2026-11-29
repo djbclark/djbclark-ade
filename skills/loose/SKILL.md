@@ -240,7 +240,14 @@ new non-durable context pressure), recommend **Keep working** and **omit**
 **Handoff and continue** from the Rule 4 prompt instead of offering an immediate
 redundant transfer. External waits alone (pending upstream reviews, CI, or
 queued replies) never justify recommending **Handoff and continue** while the
-current session's context is healthy.
+current session's context is healthy (keep **Handoff and continue** available
+as a non-recommended option when the session is not a fresh successor, and
+recommend **Keep working**). When omitting **Handoff and continue** leaves only
+**Keep working** as a valid action — for example, a fresh, healthy successor
+that also holds a standing watcher role (so **Finish and archive** is omitted
+too) — skip the Rule 4 chooser (which requires 2–4 options per
+`skills/steps/SKILL.md`), state in prose that you are keeping working to
+preserve the standing role, and stay in the session.
 
 On Grok Bot the three options are the same but act differently (G6); ask
 with the widget, the recommended option first with `style: "primary"`, the
