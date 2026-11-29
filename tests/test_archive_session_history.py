@@ -223,3 +223,44 @@ def test_damaged_jsonl_never_replaces_previous_complete_transcript(tmp_path, mon
     assert history.search(db, ["canary"], [agent], 1)
     assert db.execute("SELECT count(*) FROM msgs").fetchone()[0] == 3
     db.close()
+
+
+def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    project = root / "project"
+    project.mkdir(parents=True)
+    paseo = tmp_path / "agents" / "project"
+    paseo.mkdir(parents=True)
+    sid = "11111111-1111-4111-8111-111111111111"
+    agent_id = "22222222-2222-4222-8222-222222222222"
+    log = project / (sid + ".jsonl")
+    url = "https://github.com/settings/tokens"
+    records = [
+        {"type": "user", "cwd": "/project", "message": {"role": "user", "content": "hello"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "x" * 2500 + url},
+            {"type": "thinking", "thinking": "hidden canary"},
+            {"type": "tool_use", "input": {"secret": "tool canary"}}]}},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    (paseo / "agent.json").write_text(json.dumps({"id": agent_id, "provider": "claude",
+        "cwd": "/project", "title": "Archived task", "updatedAt": "2026-11-29",
+        "archivedAt": "2026-11-29", "runtimeInfo": {"sessionId": sid}}))
+    monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(root))
+    monkeypatch.setenv("PASEO_AGENTS_DIR", str(paseo.parent))
+    reader = history.load_reader("claude")
+    db = sqlite3.connect(":memory:")
+    db.executescript(history.SCHEMA)
+    assert history.refresh(db, [reader])["claude"]["updated"] == 1
+    row = history.search(db, [url], ["claude"], 10, literal=True)[0]
+    assert (row["sid"], row["paseo_agent_id"], row["title"], row["log_path"]) == (
+        sid, agent_id, "Archived task", str(log))
+    assert not history.search(db, ["hidden canary"], ["claude"], 10, literal=True)
+    assert not history.search(db, ["tool canary"], ["claude"], 10, literal=True)
+    before = db.total_changes
+    history.search(db, [url], [], 10, literal=True)
+    assert db.total_changes == before
+    log.write_text(log.read_text() + '{"broken":\n')
+    assert history.refresh(db, [reader])["claude"]["skipped"] == 1
+    assert history.search(db, [url], ["claude"], 10, literal=True)
+    db.close()

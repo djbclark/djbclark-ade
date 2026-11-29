@@ -14,7 +14,7 @@ does not launch, resume, restore, message or install a retired client.
    python3 -I -B ~/src/djbclark-ade/skills/session-finder/session-history.py --json -- query words
    ```
 
-2. `--agent pi` (live third-party TUI) or `--agent omp` / `--agent opencode` /
+2. `--agent claude` (Claude Code, including archived Paseo agents), `--agent pi` (live third-party TUI) or `--agent omp` / `--agent opencode` /
    `--agent crush` (archived clients under the Pi-only ruling) narrows results.
    Repeat `--agent` for several clients. Other already-indexed client names are
    searchable too. `--limit 20` bounds results. `--literal` performs a literal
@@ -23,7 +23,7 @@ does not launch, resume, restore, message or install a retired client.
    `--check` checks the existing SQLite database and FTS engine. Normal search
    is read-only and never refreshes, prunes or rebuilds the database.
 4. If a source log is newer than its index, explicitly run `--update-only`
-   with `--agent` for the relevant restored data reader. Readers support Pi
+   with `--agent` for the relevant restored data reader. Readers support Claude Code and Pi
    plus the archived omp, OpenCode and Crush stores. They parse retained
    JSONL/SQLite stores without calling any TUI executable. A refresh preserves
    all other clients' rows, missing-source rows and successfully indexed history
@@ -35,6 +35,9 @@ does not launch, resume, restore, message or install a retired client.
    Legacy and path-based keys can both match one session; these retained
    duplicates can consume more than one result slot. `--status` separates the
    old global `legacy_refresh` timestamp from per-client refresh attempts.
+   Claude results include `log_path` and, when available, `paseo_agent_id`; refresh
+   explicitly with `--update-only --agent claude` before searching recent sessions.
+   Search does not refresh automatically.
 5. The default index is `~/.local/state/session-index/history.v2.sqlite`;
    `SESSION_INDEX_DIR` selects another index directory for isolated verification.
    Keep the database and all search output private. Do not paste transcript

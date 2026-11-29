@@ -16,7 +16,7 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-READERS = ("omp", "opencode", "crush", "pi")
+READERS = ("omp", "opencode", "crush", "pi", "claude")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY, agent TEXT, sid TEXT, fp TEXT, cwd TEXT, title TEXT, mtime REAL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v REAL);
@@ -70,8 +70,17 @@ def search(db: sqlite3.Connection, words: list[str], agents: list[str], limit: i
         if key in seen:
             continue
         seen.add(key)
-        results.append(dict(key=key, agent=agent, sid=sid, cwd=cwd, title=title,
-                            mtime=mtime, excerpt=excerpt))
+        row = dict(key=key, agent=agent, sid=sid, cwd=cwd, title=title,
+                   mtime=mtime, excerpt=excerpt)
+        if agent == "claude" and key.startswith("claude:/"):
+            row["log_path"] = key[len("claude:"):]
+            try:
+                source = db.execute("SELECT paseo_id FROM session_sources WHERE key=?", (key,)).fetchone()
+                if source and source[0]:
+                    row["paseo_agent_id"] = source[0]
+            except sqlite3.OperationalError:
+                pass  # legacy database before its first explicit refresh
+        results.append(row)
         if len(results) == limit:
             break
     return results
@@ -96,6 +105,8 @@ def load_reader(name: str):
 
 def refresh(db: sqlite3.Connection, readers) -> dict:
     """Upsert successfully parsed sources; never prune an absent agent/source."""
+    db.execute("CREATE TABLE IF NOT EXISTS session_sources(key TEXT PRIMARY KEY, paseo_id TEXT)")
+    db.commit()
     stats = {}
     for reader in readers:
         seen = updated = skipped = 0
@@ -128,7 +139,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                 continue
             try:
                 cwd, title, messages = entry["load"]()
-                messages = [(role, text[:4000 if role == "user" else 2000])
+                messages = [(role, text if reader.AGENT == "claude" else text[:4000 if role == "user" else 2000])
                             for role, text in messages
                             if role in ("user", "assistant") and isinstance(text, str) and len(text) > 3]
             except Exception:
@@ -144,6 +155,9 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                 db.execute("INSERT OR REPLACE INTO files(key,agent,sid,fp,cwd,title,mtime) VALUES(?,?,?,?,?,?,?)",
                            (entry["key"], reader.AGENT, entry["sid"], entry["fp"],
                             cwd or "", title or "", entry["mtime"]))
+                if reader.AGENT == "claude":
+                    db.execute("INSERT OR REPLACE INTO session_sources VALUES(?,?)",
+                               (entry["key"], entry.get("paseo_id", "")))
             updated += 1
         with db:
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
