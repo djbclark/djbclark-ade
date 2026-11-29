@@ -1053,9 +1053,94 @@ class Service:
         # Let daemon workspace_ls failures propagate fail-closed rather than minting a stray workspace.
         return (ws, 'existing') if self.workspace_exists(ws) else (ws, 'new-local')
 
+    def _normalize_worktree_inputs(self, worktrees):
+        if worktrees is None:
+            return None
+        if isinstance(worktrees, (str, Path)):
+            worktrees = [worktrees]
+        if not isinstance(worktrees, (list, tuple)):
+            raise SessionError('worktrees must be a sequence of absolute paths')
+        cleaned = []
+        for raw in worktrees:
+            if not isinstance(raw, (str, Path)):
+                raise SessionError('each --worktree must be an absolute path string')
+            text = str(raw).strip()
+            if not text or any(not c.isprintable() or c in '\r\n' for c in text):
+                raise SessionError('each --worktree must be a printable non-empty absolute path')
+            p = Path(text)
+            if not p.is_absolute():
+                raise SessionError(f'each --worktree must be an absolute path: {text}')
+            cleaned.append(p)
+        return cleaned or None
+
+    def audit_intended_worktrees(self, worktrees, predecessor):
+        """Pre-handoff ownership audit for explicitly declared git worktrees (e.g. under a non-Git parent).
+
+        Canonicalizes each path to its git worktree root via `ade_claims.find_workspace`, records its current
+        HEAD and claim status (`owned-by-predecessor` or `unclaimed`), and fails closed if any listed worktree
+        is actively claimed by another owner.
+        """
+        if not worktrees:
+            return None
+        try:
+            import ade_claims
+        except ImportError:
+            raise SessionError('ade_claims unavailable to verify --worktree ownership') from None
+        entries = []
+        seen_roots = set()
+        for raw_path in worktrees:
+            try:
+                resolved = raw_path.resolve(strict=True)
+            except OSError:
+                raise SessionError(f'intended worktree does not exist: {raw_path}') from None
+            if not resolved.is_dir():
+                raise SessionError(f'intended worktree is not a directory: {raw_path}')
+            ws = ade_claims.find_workspace(resolved)
+            if ws is None:
+                raise SessionError(f'intended worktree is not inside a git repository/worktree: {raw_path}')
+            root = str(ws.root)
+            if root in seen_roots:
+                continue
+            seen_roots.add(root)
+            wt_head = self.git_head(root)
+            claim = ade_claims.find_claim(ws, active_only=True)
+            if claim is not None:
+                if ade_claims._owned_by_agent(claim, predecessor):
+                    entries.append({
+                        'path': root,
+                        'head': wt_head,
+                        'claim_status': 'owned-by-predecessor',
+                        'claim_id': str(claim['id']),
+                        'owner': predecessor,
+                    })
+                else:
+                    owner_dict = claim.get('owner') if isinstance(claim.get('owner'), dict) else {}
+                    other = str(owner_dict.get('agent') or owner_dict.get('record')
+                                or owner_dict.get('session') or 'unknown')
+                    cid = str(claim.get('id') or '?')
+                    raise SessionError(
+                        f'intended worktree {root} is actively claimed by another owner '
+                        f'({other}, claim {cid}); resolve conflict before handoff'
+                    )
+            else:
+                entries.append({
+                    'path': root,
+                    'head': wt_head,
+                    'claim_status': 'unclaimed',
+                    'claim_id': None,
+                    'owner': None,
+                })
+                self.progress(
+                    f'advisory: intended worktree {root} has no active ade_claims entry '
+                    '(unclaimed, not a conflict); predecessor may register via ade_claims.py new before handoff, '
+                    'or successor may safely claim after verifying paths, checkpoint SHAs, ade_claims.py list, '
+                    'and live peers'
+                )
+        return entries
+
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
-                allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None):
+                allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1069,6 +1154,7 @@ class Service:
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
         explicit_role = None if requested_role is None else role_ident(requested_role)
+        explicit_worktrees = self._normalize_worktree_inputs(worktrees)
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
             # replaces it, keeping the earlier reason as `refused_before`. Every other record is never replayed.
@@ -1121,10 +1207,30 @@ class Service:
                         (explicit_title is not None and prior.get('title') != explicit_title)
                         or (explicit_role is not None and (prior['labels'] if isinstance(prior.get('labels'), dict) else {}).get('ade.role') != explicit_role)):
                     raise SessionError('existing transaction has a different requested title or role; no create replayed')
+                if explicit_worktrees is not None:
+                    prior_wts = {
+                        w.get('path') for w in (existing.get('intended_worktrees') or [])
+                        if isinstance(w, dict) and isinstance(w.get('path'), str)
+                    }
+                    req_wts = set()
+                    try:
+                        import ade_claims as _ac
+                    except ImportError:
+                        _ac = None
+                    for raw_p in explicit_worktrees:
+                        try:
+                            res_p = raw_p.resolve(strict=True)
+                            ws = _ac.find_workspace(res_p) if _ac is not None else None
+                            req_wts.add(str(ws.root) if ws is not None else str(res_p))
+                        except OSError:
+                            req_wts.add(str(raw_p))
+                    if req_wts != prior_wts:
+                        raise SessionError('existing transaction has different intended worktrees; no create replayed')
                 return existing  # duplicate/ambiguous creation is never replayed
             if not quiesced:
                 raise SessionError('finish other writes/jobs and attest --quiesced first')
             self._check_public_checkpoint(checkpoint, allow_public=allow_public_checkpoint)
+            audited_worktrees = self.audit_intended_worktrees(explicit_worktrees, predecessor)
             source = self.inspect(predecessor)
             allowed_statuses = ('idle', 'running', 'error') if cross_agent else ('idle', 'running')
             if (source.get('Archived') is not False or source.get('PendingPermissions') != []
@@ -1250,6 +1356,8 @@ class Service:
                               route=route, attempts=retry_history, excluded_pools=excluded)
             if refused_before is not None:
                 record['refused_before'] = refused_before
+            if audited_worktrees:
+                record['intended_worktrees'] = audited_worktrees
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
@@ -1257,9 +1365,14 @@ class Service:
             ack_arg = '--ack-file ' + shlex.quote(str(self.state / (token + '.ack.json')))
             mode_instruction = ('Preserve the explicit operator-requested restrictive mode. '
                                 if plan['status'] == 'exempt' else 'Ordinary trusted successor; retain unattended mode. ')
+            wt_note = (
+                f' Intended worktrees recorded in transaction ({len(audited_worktrees)}): '
+                + ', '.join(w['path'] for w in audited_worktrees) + '.'
+                if audited_worktrees else ''
+            )
             prompt = (
                 f'Self-handoff {token}. {mode_instruction}'
-                f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet. '
+                f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet.{wt_note} '
                 f'Write your own nonsecret JSON acknowledgement at {self.state / (token + ".ack.json")} '
                 'containing token, checkpoint_sha256, head and next_action; head must equal the '
                 'transaction record\'s head, which is null (JSON null) when the cwd is not a git repository. Read and confirm the '
@@ -1275,8 +1388,15 @@ class Service:
                 'From acknowledgement on, the send guard redirects a peer message addressed to the predecessor to you; tell your '
                 'peers you took over right after accept, not only after finish. '
                 'Never force/archive a workspace. Continue project work only after finish confirms archived '
-                'and you have reconciled exclusive workspace ownership under the repository rules. '
-                'If any check fails, preserve both sessions and report it.'
+                'and you have reconciled exclusive workspace ownership under the repository rules: '
+                'claims in rebound_claims are already yours (never release and re-new them); '
+                'if claims_not_rebound is non-empty or an intended worktree shows conflict, STOP and resolve with the listed owner; '
+                'if predecessor_claims and rebound_claims are both empty for worktrees named in the checkpoint '
+                '(for example under a non-Git parent), verify paths, checkpoint SHAs, ade_claims.py list, and live peers, '
+                'register exclusive claims via ade_claims.py new, and verify by registry readback (stop only on a live owner conflict). '
+                'transcript_capture is best-effort and never blocks retirement; if transcript_capture.status is error, '
+                'retirement is still complete and capture is recoverable separately via transcript_capture.recovery. '
+                'If any required verification check fails (accept, HEAD/checkpoint drift, or archive), preserve both sessions and report it.'
             )
             if route:
                 verifier = 'The predecessor (or cross-agent requester)' if cross_agent else 'The predecessor'
@@ -1721,7 +1841,11 @@ class Service:
             self.save(target, record)
             checkpoint = Path(record['checkpoint'])
             target_predecessor = record['predecessor']
-        return self.handoff(checkpoint, quiesced=True, predecessor=target_predecessor)
+            saved_worktrees = [
+                w['path'] for w in (record.get('intended_worktrees') or [])
+                if isinstance(w, dict) and isinstance(w.get('path'), str)
+            ] or None
+        return self.handoff(checkpoint, quiesced=True, predecessor=target_predecessor, worktrees=saved_worktrees)
 
     def head_drift(self, record):
         """None while HEAD is the recorded head; {'to', 'commits', 'more'} when it moved forward; else SessionError.
@@ -2055,6 +2179,15 @@ class Service:
                     }
             except Exception as error:
                 info = {'status': 'error', 'error': bounded(f'{type(error).__name__}: {error}', 240)}
+            if info.get('status') == 'error':
+                recovery_cmd = f'{shlex.quote(_resolve_sibling("ade-transcript-capture"))} capture {shlex.quote(predecessor)}'
+                info['recoverable'] = True
+                info['recovery'] = recovery_cmd
+                self.progress(
+                    f'warning: best-effort transcript capture for {predecessor} failed '
+                    f'({info.get("error")}); retirement is NOT blocked and capture is recoverable separately via: '
+                    f'{recovery_cmd}'
+                )
         record['transcript_capture'] = info
         try:
             self.save(target, record)
@@ -2510,9 +2643,64 @@ class Service:
             record['rebound_claims'] = sorted(set(ids) | set(earlier if isinstance(earlier, list) else []))
             record.pop('claims_rebind_error', None)
             self.reconcile_claims(record, ade_claims)
+            self.reconcile_intended_worktrees(record, ade_claims)
         except Exception as error:  # noqa: BLE001 - recorded, never raised
             record['claims_rebind_error'] = bounded(f'{type(error).__name__}: {error}', MESSAGE_LIMIT)
         self.save(target, record)
+
+    def reconcile_intended_worktrees(self, record, ade_claims):
+        """Re-check any `intended_worktrees` recorded at handoff (and emit unclaimed guidance on non-Git parents)."""
+        intended = record.get('intended_worktrees')
+        if isinstance(intended, list) and intended:
+            statuses = []
+            conflicts = []
+            unclaimed = []
+            actor = self.actor()
+            for item in intended:
+                if not isinstance(item, dict) or not isinstance(item.get('path'), str) or not item['path']:
+                    continue
+                wt_path = item['path']
+                claim = ade_claims.claim_at(wt_path)
+                if claim is None:
+                    statuses.append({'path': wt_path, 'status': 'unclaimed', 'claim_id': None, 'owner': None})
+                    unclaimed.append(wt_path)
+                elif ade_claims._owned_by_agent(claim, actor):
+                    statuses.append({
+                        'path': wt_path,
+                        'status': 'owned-by-successor',
+                        'claim_id': str(claim.get('id') or ''),
+                        'owner': actor,
+                    })
+                else:
+                    owner_dict = claim.get('owner') if isinstance(claim.get('owner'), dict) else {}
+                    other = str(owner_dict.get('agent') or owner_dict.get('record')
+                                or owner_dict.get('session') or '?')
+                    cid = str(claim.get('id') or '?')
+                    statuses.append({'path': wt_path, 'status': 'conflict', 'claim_id': cid, 'owner': other})
+                    conflicts.append(f'{wt_path} ({cid} -> {other})')
+            prev = record.get('intended_worktrees_status')
+            if prev != statuses:
+                if conflicts:
+                    self.progress(
+                        'STOP: intended worktree(s) are actively claimed by another owner: '
+                        + '; '.join(conflicts) + '; resolve with the listed owner before writing there'
+                    )
+                if unclaimed:
+                    self.progress(
+                        'intended worktree(s) have no active ade_claims entry (unclaimed, not a conflict): '
+                        + ', '.join(unclaimed)
+                        + '; verify paths, checkpoint SHAs, ade_claims.py list, and live peers, then register '
+                        'exclusive claims via ade_claims.py new and verify by registry readback'
+                    )
+            record['intended_worktrees_status'] = statuses
+            return
+        if (record.get('head') is None and not record.get('predecessor_claims')
+                and not record.get('rebound_claims') and not record.get('claims_not_rebound')):
+            self.progress(
+                'no ade_claims entries existed for predecessor under this non-Git parent cwd (unclaimed, not a conflict): '
+                'if your checkpoint names child worktrees, verify paths, checkpoint SHAs, ade_claims.py list, and live '
+                'peers, then register exclusive claims via ade_claims.py new and verify by readback (stop only on a live conflict)'
+            )
 
     def snapshot_claims(self, record, target):
         """M2: the predecessor's active claim ids, recorded as `predecessor_claims` while it is still alive (the last call

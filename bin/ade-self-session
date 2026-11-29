@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """Explicit native self-session operations (local daemon only).
 
-ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE]
+ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--worktree PATH ...]
 ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
 ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S]
@@ -45,6 +45,7 @@ def main():
             q.add_argument('--role', help='ade.role label for the successor; default: the one the predecessor\'s handoff record carried (Paseo\'s CLI cannot read labels back, so a chain\'s first handoff names it here)')
             q.add_argument('--route-kind', choices=('code', 'judgment', 'research', 'bulk', 'mechanical'), help='explicit routed Pi successor; requires post-ack first-real-turn verification')
             q.add_argument('--predecessor', help='re-hand this agent instead of the caller (a cross-agent / supervisor re-handoff); default: the caller')
+            q.add_argument('--worktree', action='append', dest='worktrees', default=None, metavar='PATH', help='repeatable absolute path to a git worktree owned by this session (especially when cwd is a non-Git parent); audits ade_claims before handoff and refuses if another live owner holds a listed path')
             q.add_argument('--quiesced', action='store_true', help='attest other jobs/writes finished; successor waits for retirement')
         else:
             q.add_argument('--request-id', required=True, help='reuse on retry; new ID only for a deliberately new request')
@@ -78,7 +79,8 @@ def main():
                                      requested_provider=a.provider,
                                      allow_scarce_pool=a.allow_scarce_pool,
                                      allow_public_checkpoint=a.allow_public_checkpoint,
-                                     predecessor=a.predecessor)
+                                     predecessor=a.predecessor,
+                                     worktrees=a.worktrees)
         elif a.command == 'appoint':
             result = service.appoint(a.record, appointed=a.appointed, pool=a.pool,
                                      operator_appointed=a.operator_appointed, quiesced=a.quiesced)
