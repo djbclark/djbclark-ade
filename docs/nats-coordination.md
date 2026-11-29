@@ -260,6 +260,14 @@ Python derives this root from its real path; the plugin uses relative bin paths.
 `ADE_COORD_NODE` can choose a supported Node binary (otherwise PATH node).
 No local npm build is required; root owns separate bundle/distribution CI.
 
+Runtime root (2026-11-29): `ade_coord.runtime_root()` picks the root whose `lib/ade-coord/cli.js` and
+`bin/ade_coord_consumer.py` run, in order: `$ADE_COORD_BUNDLE_ROOT` (absolute, must hold `cli.js` and
+`node_modules`, else `COORD_BUNDLE_UNUSABLE`); the calling checkout when its `lib/ade-coord/node_modules` exists;
+the installed bundle `~/.local/share/djbclark-ade/coord/current` when loadable; else the checkout (the call then
+fails closed with `UNKNOWN_COORDINATION_OUTCOME`). This keeps `archived_send_gate` / `ade_send_guard` enrolled-role
+lookups working from a checkout with no `node_modules`; any lookup failure still refuses ("enrolled authority
+unavailable; no local fallback").
+
 Managed launch recovery is explicit: `job inspect` takes `{job_id}`; `job reconcile`
 adds independent `evidence` proving no launch/child; `job bind` adds observed `pid`
 and endpoint `evidence`; `job complete` adds `result` and verifies the recorded
