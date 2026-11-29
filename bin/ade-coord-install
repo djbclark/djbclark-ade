@@ -42,7 +42,8 @@ def install(archive: Path, expected: str, root: Path):
         head = manifest.get("source_head", "")
         if manifest.get("schema") != 1 or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
             raise ValueError("invalid runtime build provenance")
-        for required in ("bin/ade-coord", "lib/ade-coord/cli.js", "lib/ade-coord/node_modules", "plugins/ade-coord"):
+        for required in ("bin/ade-coord", "lib/ade-coord/cli.js", "lib/ade-coord/node_modules", "plugins/ade-coord",
+                         "claude/hooks/archived_send_gate.py", "libexec/agent-bin/paseo"):
             if not (temporary / required).exists():
                 raise ValueError("incomplete runtime layout")
         release = releases / f"{head[:12]}-{expected[:12]}"

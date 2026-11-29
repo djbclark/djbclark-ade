@@ -12,6 +12,12 @@ on:
       - 'bin/ade_claims.py'
       - 'bin/ade_self_session.py'
       - 'bin/ade_send_guard.py'
+      - 'bin/adversary_marker.py'
+      - 'claude/hooks/archived_send_gate.py'
+      - 'claude/hooks/adversary_marker_gate.py'
+      - 'libexec/agent-bin/**'
+      - 'libexec/git-hooks/**'
+      - 'tests/test_coord_bundle_guard_modules.py'
       - 'bin/ade_lead_succession.py'
       - 'bin/completion-notice'
       - 'plugins/ade-coord/**'
@@ -68,7 +74,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import hashlib, json, pathlib, subprocess, datetime
-          for required in ['bin/ade-coord', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md']:
+          for required in ['bin/ade-coord', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
               assert pathlib.Path(required).exists(), 'adapters must be integrated before distributing runtime'
           data = {'schema': 1, 'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -77,7 +83,7 @@ jobs:
                   'authority': 'distribution only; never ownership or enrollment evidence'}
           pathlib.Path('ade-runtime-build.json').write_text(json.dumps(data, sort_keys=True))
           PYCODE
-          tar --exclude='__pycache__' --exclude='*.pyc' -czf "$RUNNER_TEMP/ade-coord-runtime.tar.gz" bin config lib/ade-coord libexec/agent-bin plugins/ade-coord docs/nats-coordination.md vendor/natscli ade-runtime-build.json
+          tar --exclude='__pycache__' --exclude='*.pyc' -czf "$RUNNER_TEMP/ade-coord-runtime.tar.gz" bin config lib/ade-coord libexec/agent-bin libexec/git-hooks claude/hooks/archived_send_gate.py claude/hooks/adversary_marker_gate.py plugins/ade-coord docs/nats-coordination.md vendor/natscli ade-runtime-build.json
           python3 - <<'PYCODE'
           import hashlib, os, pathlib
           root = pathlib.Path(os.environ['RUNNER_TEMP'])
@@ -93,6 +99,28 @@ jobs:
           python3 "$RUNNER_TEMP/ade-runtime-extracted/bin/ade-nats-cli" --version
           python3 -m compileall -q "$RUNNER_TEMP/ade-runtime-extracted/bin"
           test -s "$RUNNER_TEMP/ade-runtime-extracted/docs/nats-coordination.md"
+      - name: Verify the bundled shims resolve their imports from the bundle alone
+        run: |
+          python3 - <<'PYCODE'
+          import os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'ade-runtime-extracted'
+          # Same sys.path the guards set for themselves, in an interpreter that never sees the checkout.
+          probe = ("import sys; sys.path.insert(0, 'bin'); sys.path.insert(0, 'claude/hooks'); "
+                   "import archived_send_gate, ade_send_guard, adversary_marker_gate, adversary_marker")
+          subprocess.run([sys.executable, '-I', '-c', probe], cwd=root, check=True)
+          # Exercise ade-paseo-guard end to end: a fake `send` through a stub real paseo; the guard must not fail open.
+          stub = root.parent / 'stub-bin'
+          stub.mkdir()
+          (stub / 'paseo').write_text('#!/bin/sh\nexit 0\n')
+          (stub / 'paseo').chmod(0o755)
+          env = dict(os.environ, ADE_REAL_PASEO=str(stub / 'paseo'), PATH=str(stub) + os.pathsep + os.environ['PATH'])
+          result = subprocess.run([sys.executable, str(root / 'bin/ade-paseo-guard'), 'send', '--host', 'x:1', 'agent-1', 'hi'],
+                                  env=env, capture_output=True, text=True)
+          assert 'unguarded' not in result.stderr and 'ModuleNotFoundError' not in result.stderr, result.stderr
+          result = subprocess.run([sys.executable, str(root / 'bin/ade-paseo-guard'), 'send', 'agent-1', 'hi'],
+                                  env=env, capture_output=True, text=True)
+          assert 'unguarded' not in result.stderr and 'ModuleNotFoundError' not in result.stderr, result.stderr
+          PYCODE
       - name: Verify the actual installer and atomic pointer
         run: |
           python3 - <<'PYCODE'
