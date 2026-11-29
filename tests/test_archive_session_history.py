@@ -269,6 +269,16 @@ def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypa
         fh.write(json.dumps({"type": "user", "message": {"content": "x" * 4096}}) + "\n")
     assert history.refresh(db, [reader])["claude"]["skipped"] == 2
     assert history.search(db, [url], ["claude"], 10, literal=True)
+    before = db.execute("SELECT * FROM session_sources").fetchall()
+    with monkeypatch.context() as limit:
+        limit.setattr(reader, "METADATA_SCAN_FILES", 1)
+        assert history.refresh(db, [reader])["claude"] == {"seen": 0, "updated": 0, "skipped": 1}
+    assert db.execute("SELECT * FROM session_sources").fetchall() == before
+    (paseo / "agent.json").unlink()
+    log.write_text("".join(json.dumps(r) + "\n" for r in reversed(records)))
+    assert history.refresh(db, [reader])["claude"]["updated"] == 1
+    row = history.search(db, [url], ["claude"], 10, literal=True)[0]
+    assert (row["paseo_agent_id"], row["title"]) == (agent_id, "Archived task")
     db.close()
 
 
@@ -314,3 +324,45 @@ def test_claude_cli_refuses_shared_index_and_escapes_control_text(tmp_path, monk
     assert history.main(["--json", "--literal", "needle"]) == 0
     output = capsys.readouterr().out
     assert "\u009b" not in output and "\u009b" in json.loads(output)[0]["excerpt"]
+
+
+def test_default_refresh_requires_explicit_opt_in_for_claude(database, monkeypatch):
+    path, _ = database
+    monkeypatch.setenv("SESSION_INDEX_DIR", str(path.parent))
+    seen = []
+
+    def reader(name):
+        seen.append(name)
+        return SimpleNamespace(AGENT=name, sessions=lambda **_: ())
+
+    monkeypatch.setattr(history, "load_reader", reader)
+    path.chmod(0o644)
+    assert history.main(["--update-only"]) == 0
+    assert seen == ["omp", "opencode", "crush", "pi"]
+
+
+def test_claude_cli_refuses_untrusted_index_ancestor(tmp_path, monkeypatch):
+    ancestor = tmp_path / "shared"
+    index = ancestor / "index"
+    index.mkdir(parents=True, mode=0o700)
+    ancestor.chmod(0o777)
+    monkeypatch.setenv("SESSION_INDEX_DIR", str(index))
+    assert history.main(["--agent", "claude", "--update-only"]) == 2
+    assert not history.database_path().exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS extended ACL regression")
+def test_claude_cli_refuses_granting_acl_on_private_index(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_INDEX_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path / "absent"))
+    monkeypatch.setenv("PASEO_AGENTS_DIR", str(tmp_path / "absent"))
+    assert history.main(["--agent", "claude", "--update-only"]) == 0
+    path = history.database_path()
+    subprocess.run(["/bin/chmod", "+a", "everyone allow read", path], check=True)
+    try:
+        assert path.stat().st_mode & 0o777 == 0o600
+        before = path.read_bytes()
+        assert history.main(["--agent", "claude", "--update-only"]) == 2
+        assert path.read_bytes() == before
+    finally:
+        subprocess.run(["/bin/chmod", "-N", path], check=True)

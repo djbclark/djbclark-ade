@@ -7,6 +7,7 @@ data adapters; absence of a client, adapter or log never deletes indexed history
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import os
@@ -18,7 +19,8 @@ import time
 import unicodedata
 
 HERE = Path(__file__).resolve().parent
-READERS = ("omp", "opencode", "crush", "pi", "claude")
+DEFAULT_READERS = ("omp", "opencode", "crush", "pi")
+READERS = (*DEFAULT_READERS, "claude")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(key TEXT PRIMARY KEY, agent TEXT, sid TEXT, fp TEXT, cwd TEXT, title TEXT, mtime REAL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v REAL);
@@ -36,17 +38,100 @@ def connect(path: Path, *, writable: bool = False) -> sqlite3.Connection:
     return sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=30)
 
 
+def darwin_acl_grants_access(fd: int) -> bool:
+    import ctypes as c
+
+    libc = c.CDLL(None, use_errno=True)
+    pointer = c.c_void_p
+    libc.acl_get_fd_np.argtypes = [c.c_int, c.c_int]
+    libc.acl_get_fd_np.restype = pointer
+    libc.acl_get_entry.argtypes = [pointer, c.c_int, c.POINTER(pointer)]
+    libc.acl_get_tag_type.argtypes = [pointer, c.POINTER(c.c_int)]
+    libc.acl_free.argtypes = [pointer]
+    # Darwin sys/acl.h: ACL_TYPE_EXTENDED, ACL_FIRST_ENTRY, ACL_NEXT_ENTRY,
+    # and ACL_EXTENDED_DENY. A deny entry cannot grant access.
+    acl = libc.acl_get_fd_np(fd, 0x100)
+    if not acl:
+        if c.get_errno() == errno.ENOENT:
+            return False
+        raise PermissionError("could not inspect macOS index ACL")
+    try:
+        entry = pointer()
+        selector = 0
+        while libc.acl_get_entry(acl, selector, c.byref(entry)) == 0:
+            tag = c.c_int()
+            if libc.acl_get_tag_type(entry, c.byref(tag)) != 0 or tag.value != 2:
+                return True
+            selector = 1
+        if c.get_errno() != errno.EINVAL:  # no more entries
+            raise PermissionError("could not iterate macOS index ACL")
+        return False
+    finally:
+        libc.acl_free(acl)
+
+
+def require_no_acl_grant(fd: int) -> None:
+    if sys.platform == "darwin":
+        if darwin_acl_grants_access(fd):
+            raise PermissionError("macOS index ACL grants access")
+    elif sys.platform.startswith("linux"):
+        for attribute in ("system.posix_acl_access", "system.posix_acl_default"):
+            try:
+                os.getxattr(fd, attribute)
+            except OSError as error:
+                if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+            else:
+                raise PermissionError("index has a POSIX ACL")
+    else:
+        raise PermissionError("Claude index ACL checks require macOS or Linux")
+
+
 def require_private_index(path: Path) -> None:
-    directory = path.parent.stat()
-    if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
-        raise PermissionError("Claude index directory must be owner controlled")
+    """Establish a stable pathname for SQLite and check its existing files."""
+    uid = os.geteuid()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", dir_flags)
+    try:
+        for name in (*path.parent.parts[1:], None):
+            info = os.fstat(fd)
+            if (info.st_uid not in (0, uid)
+                    or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                raise PermissionError("Claude index has an untrusted ancestor")
+            require_no_acl_grant(fd)
+            if name is None:
+                if info.st_uid != uid or info.st_mode & 0o077:
+                    raise PermissionError("Claude index directory must be private and owned by the caller")
+                break
+            try:
+                child = os.open(name, dir_flags, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(name, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        require_private_index_files(fd, path.name, uid)
+    finally:
+        os.close(fd)
+
+
+def require_private_index_files(directory: int, filename: str, uid: int) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
-            info = path.with_name(path.name + suffix).lstat()
+            fd = os.open(filename + suffix, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise PermissionError("Claude index files must be private and owned by the caller")
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+                raise PermissionError("Claude index files must be private and owned by the caller")
+            require_no_acl_grant(fd)
+        finally:
+            os.close(fd)
 
 
 def terminal_text(value: str) -> str:
@@ -159,7 +244,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             except UnicodeError:
                 skipped += 1
                 continue
-            old = db.execute("SELECT fp FROM files WHERE key=?", (entry["key"],)).fetchone()
+            old = db.execute("SELECT fp,cwd,title FROM files WHERE key=?", (entry["key"],)).fetchone()
             if old and old[0] == entry["fp"]:
                 continue
             try:
@@ -178,6 +263,11 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             if not messages:
                 skipped += 1
                 continue
+            paseo_id = entry.get("paseo_id")
+            if reader.AGENT == "claude" and not paseo_id and old:
+                source = db.execute("SELECT paseo_id FROM session_sources WHERE key=?", (entry["key"],)).fetchone()
+                if source and source[0]:
+                    paseo_id, cwd, title = source[0], old[1], old[2]
             with db:
                 db.execute("DELETE FROM msgs WHERE key=?", (entry["key"],))
                 db.executemany("INSERT INTO msgs(key,role,text) VALUES(?,?,?)",
@@ -187,7 +277,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                             cwd or "", title or "", entry["mtime"]))
                 if reader.AGENT == "claude":
                     db.execute("INSERT OR REPLACE INTO session_sources VALUES(?,?)",
-                               (entry["key"], entry.get("paseo_id", "")))
+                               (entry["key"], paseo_id))
             updated += 1
         with db:
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
@@ -217,10 +307,11 @@ def main(argv=None) -> int:
         if args.update_only:
             # Resolve all readers BEFORE any DB mutation; a missing reader is an
             # error, never a reason to delete the histories belonging to it.
-            readers = [load_reader(n) for n in (args.agent or READERS)]
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            readers = [load_reader(n) for n in (args.agent or DEFAULT_READERS)]
             if any(reader.AGENT == "claude" for reader in readers):
                 require_private_index(path)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not path.exists():
                 try:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

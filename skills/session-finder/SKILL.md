@@ -37,8 +37,11 @@ does not launch, resume, restore, message or install a retired client.
    old global `legacy_refresh` timestamp from per-client refresh attempts.
    Claude results include `log_path` and, when available, `paseo_agent_id`; refresh
    explicitly with `--update-only --agent claude` before searching recent sessions.
-   Search does not refresh automatically.
-   Claude refresh requires owner-controlled storage and an owner-only index.
+   Unqualified refresh keeps the existing Pi, omp, OpenCode and Crush readers.
+   Claude refresh on macOS and Linux requires an owner-only index directory and
+   files under trusted ancestors, without ACLs granting access.
+   Paseo metadata scans stop at 30,000 files or 256 MiB and retain prior results
+   if either limit is exceeded.
    It skips transcripts with records over 8 MiB, files over 128 MiB or
    100,000 records, messages over 256 Ki characters, or more than 16 Mi
    characters of indexed text. A skipped transcript retains its prior entry.

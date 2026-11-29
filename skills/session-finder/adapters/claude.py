@@ -1,5 +1,6 @@
 """Read Claude Code transcripts and associate them with retained Paseo agents."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ AGENT = "claude"
 ROOT = Path.home() / ".claude/projects"
 PASEO_ROOT = Path.home() / ".paseo/agents"
 METADATA_BYTES = 512 * 1024
+METADATA_SCAN_BYTES = 256 * 1024 * 1024
+METADATA_SCAN_FILES = 30_000
 RECORD_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_BYTES = 128 * 1024 * 1024
 MESSAGE_CHARS = 256 * 1024
@@ -30,16 +33,16 @@ def _directory(path, *, dir_fd=None):
 def _source_files(root, suffix):
     """Yield open regular files under a pinned root and project directory."""
     try:
-        with _directory(root) as root_fd:
-            for bucket in os.listdir(root_fd):
+        with _directory(root) as root_fd, os.scandir(root_fd) as buckets:
+            for bucket in buckets:
                 try:
-                    with _directory(bucket, dir_fd=root_fd) as bucket_fd:
-                        for name in os.listdir(bucket_fd):
-                            if not name.endswith(suffix):
+                    with _directory(bucket.name, dir_fd=root_fd) as bucket_fd, os.scandir(bucket_fd) as files:
+                        for entry in files:
+                            if not entry.name.endswith(suffix):
                                 continue
                             try:
-                                with open_regular(name, dir_fd=bucket_fd) as fh:
-                                    yield root / bucket / name, fh
+                                with open_regular(entry.name, dir_fd=bucket_fd) as fh:
+                                    yield root / bucket.name / entry.name, fh
                             except OSError:
                                 continue
                 except OSError:
@@ -59,9 +62,18 @@ def _uuid(value):
 
 def _agents(root):
     result = {}
-    for _, fh in _source_files(root, ".json"):
+    total_bytes = 0
+    for number, (_, fh) in enumerate(_source_files(root, ".json"), 1):
+        if number > METADATA_SCAN_FILES:
+            raise ValueError("Paseo metadata exceeds scan file budget")
         try:
             raw = fh.read(METADATA_BYTES + 1)
+        except OSError:
+            continue
+        total_bytes += len(raw)
+        if total_bytes > METADATA_SCAN_BYTES:
+            raise ValueError("Paseo metadata exceeds scan byte budget")
+        try:
             if len(raw) > METADATA_BYTES:
                 continue
             data = json.loads(raw.decode("utf-8"))
@@ -75,8 +87,9 @@ def _agents(root):
             fields = tuple(data.get(key) or "" for key in ("updatedAt", "title", "cwd"))
             if any(not isinstance(value, str) for value in fields):
                 continue
-            for value in fields:
-                value.encode("utf-8")
+            if any(len(value.encode("utf-8")) > limit
+                   for value, limit in zip(fields, (64, 512, 4096))):
+                continue
             updated, title, cwd = fields
             candidate = (updated, agent_id, title, cwd)
             if candidate > result.get(sid, ("", "", "", "")):
@@ -144,8 +157,9 @@ def sessions():
             continue
         snapshot = os.fstat(fh.fileno())
         agent = agents.get(sid, ("", "", "", ""))
+        fingerprint = json.dumps([snapshot.st_dev, snapshot.st_ino, snapshot.st_size,
+                                  snapshot.st_mtime_ns, agent])
         yield {"key": f"claude:{path}", "sid": sid,
-               "fp": json.dumps([snapshot.st_dev, snapshot.st_ino, snapshot.st_size,
-                                 snapshot.st_mtime_ns, agent]),
+               "fp": hashlib.sha256(fingerprint.encode("ascii")).hexdigest(),
                "mtime": snapshot.st_mtime, "paseo_id": agent[1],
                "load": lambda p=path, f=fh, a=agent, s=snapshot: _read(p, f, a, s)}
