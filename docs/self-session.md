@@ -7,10 +7,20 @@ a daemon, pick a new provider/model unasked (operator-authorized cross-provider
 handoffs pass `--provider PROVIDER/MODEL`, Section C), transfer files between computers or decide
 unattended crash recovery. Tests use fake native commands; live acceptance remains
 unverified. Ordinary successors use positively supported unattended modes.
-Modeless providers (Pi, Go) expose no verified unattended mode and are blocked for
-ordinary unattended succession: a standing role that must self-handoff with no operator
-typing runs on a provider with a positively catalogued unattended mode (Codex
-`full-access`, Claude `bypassPermissions`, Antigravity `full-access`).
+Modeless providers (such as Go, and cross-provider handoffs into Pi) expose no
+verified unattended mode and remain blocked for ordinary unattended succession:
+standing roles on modeful providers run with a positively catalogued unattended
+mode (Codex `full-access`, Claude `bypassPermissions`, Antigravity `full-access`).
+**Same-provider Pi -> Pi exception (operator ruling 2026-11-29, relayed via Dann 8 /
+`adc10229` on #1066: *"Pi is the most important to be able to handoff as the
+majority of tokens are expended via it"*):** ordinary (non-restrictive) same-provider
+`pi -> pi` handoffs (plain `handoff`, `--provider pi/<pool>/<model>`, cross-agent
+`--predecessor <pi>`, and scarce-pool `auto_route_scarce` Pi -> Pi) are allowed when
+no `--mode` is requested and both predecessor `AvailableModes == []` and the live
+`paseo provider ls` Pi row report modeless Pi (`[]` or empty/placeholder labels);
+the helper omits `--mode` on launch and fails closed at plan, accept, and finish if
+Pi exposes selectable modes or if an explicit `--mode` is requested. Cross-provider
+`X -> pi` handoffs remain refused outside `--route-kind` / `appoint`.
 Explicit operator-requested restrictions remain restrictions.
 
 ## A. Prepare a durable checkpoint
@@ -80,8 +90,10 @@ writes. The helper preserves the checkpoint and creation intent before launching
 one top-level successor in the explicit existing workspace. It scrubs ambient
 caller-agent/workspace variables, labels the successor with a unique token,
 keeps the exact provider/model by default and passes a positively catalogued unattended
-mode. It never silently falls back to Always Ask. Unsupported modeless/control
-providers are blocked rather than assigned an invented mode. An explicit
+mode (or omits `--mode` on same-provider modeless `pi -> pi` handoffs under the
+2026-11-29 operator ruling above). It never silently falls back to Always Ask. Other
+unsupported modeless/control providers (and cross-provider `X -> pi` handoffs) are
+blocked rather than assigned an invented mode. An explicit
 `--mode plan|read-only|dontAsk` is retained only when the actual catalog supports
 it; this is for operator-requested restrictive work, not the ordinary default.
 
@@ -106,17 +118,22 @@ Claude Opus to Antigravity Gemini 4 Neon: `--provider antigravity/gemini-4-neon`
 pass `--provider PROVIDER/MODEL` instead of falling back to manual C1 so the
 transaction record, `ade_send_guard` redirect, claim rebind, `supervisor/lead`
 repoint and `RETIRED` rename all run automatically. Validation runs before any
-native call: `--provider` must split cleanly on a single `/` into a lowercase
-concrete `provider` and non-empty concrete `model` (no whitespace, control
-characters, wildcards, leading hyphens or `default` model), is mutually
-exclusive with `--route-kind`, and rejects retired providers case-insensitively
-(`paseo_yolo.RETIRED_PROVIDERS`). Mode planning
+native call: `--provider` splits on the first `/` into a lowercase concrete
+`provider` and non-empty concrete `model` (no whitespace, control characters,
+wildcards, leading hyphens or `default` model; non-Pi providers remain single-segment,
+while `pi` accepts 1–4 `/`-separated model segments up to 256 characters such as
+`pi/opencode-go-t-e/deepseek-v4.1-flash` and `pi/clinepass/cline-pass/deepseek-v4.1-flash`,
+#1066), is mutually exclusive with `--route-kind`, and rejects retired providers
+case-insensitively (`paseo_yolo.RETIRED_PROVIDERS`). Mode planning
 evaluates the **target** provider's own `paseo provider ls --json` entry via
 `paseo_yolo.plan_launch_config` (never the predecessor's `AvailableModes`):
 structured mode lists validate all entries (unique non-empty `id` strings) and
 check exact membership before launch (including restrictive `--mode` requests),
-empty/placeholder/modeless catalogs (`""`, `"-"`, `","`, `[]`; e.g. `pi`, `go`)
-stay fail-closed (they remain on `--route-kind` / `appoint`), and live
+empty/placeholder/modeless catalogs (`""`, `"-"`, `","`, `[]`; e.g. `go`, or
+cross-provider `X -> pi`) stay fail-closed (they remain on `--route-kind` /
+`appoint`), while same-provider `pi -> pi` with no `--mode` and modeless
+predecessor + catalog uses the `modeless-pi` (`source-modeless`) plan and verifies
+`AvailableModes == []` at accept and finish; live
 `provider ls` entries that expose non-placeholder display labels only admit
 providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `codex`,
 `antigravity`, `copilot`) with exact native `AvailableModes` + `Mode` readback
@@ -140,8 +157,10 @@ predecessor's provider/model. When the predecessor's pool is under its router
 floor (or exhausted):
 
 - Unless `--allow-scarce-pool` is passed, `handoff` asks `route_agent.py plan`
-  (`judgment`, then `code`, excluding the scarce pool) for an eligible
-  unattended-mode-capable alternative verified through `mode_plan`. When found,
+  (`judgment`, then `code`, excluding the scarce pool) for an eligible alternative
+  verified through `mode_plan` (an unattended-mode-capable provider, or another
+  modeless Pi pool when the predecessor itself is a modeless Pi session under the
+  2026-11-29 ruling). When found,
   it auto-routes the successor there, logs the reroute to stderr, sets
   `predecessor_provider` / `predecessor_model` / `cross_provider` (when the
   provider changes), and records `quota_reroute` (`source_pool`,

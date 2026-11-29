@@ -5076,4 +5076,159 @@ def test_retry_ready_recovery_inherits_intended_worktrees(setup, tmp_path):
     assert [w['path'] for w in resumed['intended_worktrees']] == [str(wt.resolve())]
 
 
+# --- 2026-11-29: Issue #1066 multi-segment Pi provider IDs & same-provider modeless Pi handoff ------------------------
+
+@pytest.mark.parametrize(('raw', 'expected'), [
+    ('pi/test-model', ('pi', 'test-model')),
+    ('pi/opencode-go-t-e/deepseek-v4.1-flash', ('pi', 'opencode-go-t-e/deepseek-v4.1-flash')),
+    ('pi/opencode-go-dclark/deepseek-v4.1-flash', ('pi', 'opencode-go-dclark/deepseek-v4.1-flash')),
+    ('pi/clinepass/cline-pass/deepseek-v4.1-flash', ('pi', 'clinepass/cline-pass/deepseek-v4.1-flash')),
+])
+def test_provider_model_ident_accepts_multi_segment_pi_ids(raw, expected):
+    assert ss.provider_model_ident(raw) == expected
+
+
+@pytest.mark.parametrize('bad', [
+    'pi/', 'pi//deepseek-v4.1-flash', 'pi/opencode-go-t-e/',
+    'pi/-opencode-go-t-e/deepseek-v4.1-flash', 'pi/opencode-go-t-e/-deepseek',
+    'pi/opencode-go-t-e/default', 'pi/opencode-go-t-e/DEFAULT',
+    'pi/a/b/c/d/e', 'pi/opencode-go-t-e/deepseek v4',
+    'antigravity/a/b', 'claude/a/b', 'codex/a/b',
+])
+def test_provider_model_ident_rejects_malformed_pi_and_multi_segment_non_pi(bad):
+    with pytest.raises(ss.SessionError, match='PROVIDER/MODEL'):
+        ss.provider_model_ident(bad)
+
+
+@pytest.mark.parametrize('target', [
+    'pi/opencode-go-t-e/deepseek-v4.1-flash',
+    'pi/clinepass/cline-pass/deepseek-v4.1-flash',
+])
+def test_same_provider_pi_handoff_with_multi_segment_provider_lifecycle(setup, target):
+    """Issue #1066: Pi lead hands off to a 3- or 4-segment Pi provider ID end-to-end (handoff -> accept -> finish)."""
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='pi',
+        pred_model='opencode-go-dclark/deepseek-v4.1-flash',
+        pred_mode='',
+        pred_modes=[],
+        succ_modes=[],
+    )
+    record = service.handoff(checkpoint, quiesced=True, requested_provider=target)
+    call = run_args(native)
+    assert call[call.index('--provider') + 1] == target
+    assert '--mode' not in call
+    assert record['status'] == 'awaiting-ack'
+    assert record['provider'] == 'pi'
+    assert record['model'] == target.split('/', 1)[1]
+    assert record['predecessor_model'] == 'opencode-go-dclark/deepseek-v4.1-flash'
+    assert record['mode_plan']['mechanism'] == 'modeless-pi'
+    assert record['mode_plan']['evidence'] == 'source-modeless'
+    assert record['mode_plan']['mode_id'] is None
+
+    path = Path(record['record'])
+    acked = accept(service, record, path)
+    assert acked['status'] == 'acknowledged'
+    native.rows[PRED]['Status'] = 'idle'
+    finished = service.finish(path)
+    assert finished['status'] == 'archived'
+    assert native.rows[PRED]['Archived'] is True
+
+
+def test_same_provider_pi_handoff_refuses_restrictive_mode_and_fails_closed_if_modes_appear(setup):
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='pi',
+        pred_model='opencode-go-dclark/deepseek-v4.1-flash',
+        pred_mode='',
+        pred_modes=[],
+        succ_modes=[],
+    )
+    with pytest.raises(ss.SessionError, match='supported unattended'):
+        service.handoff(
+            checkpoint, quiesced=True,
+            requested_provider='pi/opencode-go-t-e/deepseek-v4.1-flash',
+            requested_mode='plan',
+        )
+    assert native.created == 0
+
+    record = service.handoff(
+        checkpoint, quiesced=True,
+        requested_provider='pi/opencode-go-t-e/deepseek-v4.1-flash',
+    )
+    path = Path(record['record'])
+    native.rows[SUCC]['AvailableModes'] = [{'id': 'default'}]
+    with pytest.raises(ss.SessionError, match='Pi modeless catalog changed'):
+        accept(service, record, path)
+
+
+@pytest.mark.parametrize(('pred_modes', 'row_modes', 'req_mode'), [
+    ([{'id': 'x'}], '', None),             # L3a: predecessor AvailableModes non-empty
+    ([], 'Ask, Auto', None),               # L3b: live Pi provider ls exposes display labels
+    ([], None, None),                      # L3c: live Pi provider ls omits/nulls modes
+    ([], '', 'full-access'),               # L3d: explicit non-restrictive mode requested on Pi -> Pi
+])
+def test_same_provider_pi_handoff_plan_time_fail_closed_guards(setup, pred_modes, row_modes, req_mode):
+    providers = copy.deepcopy(LIVE_PROVIDERS)
+    for row in providers:
+        if row['provider'] == 'pi':
+            if row_modes is None:
+                row.pop('modes', None)
+            else:
+                row['modes'] = row_modes
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='pi',
+        pred_model='opencode-go-dclark/deepseek-v4.1-flash',
+        pred_mode='',
+        pred_modes=pred_modes,
+        providers=providers,
+        succ_modes=[],
+    )
+    with pytest.raises(ss.SessionError, match='supported unattended'):
+        service.handoff(
+            checkpoint, quiesced=True,
+            requested_provider='pi/opencode-go-t-e/deepseek-v4.1-flash',
+            requested_mode=req_mode,
+        )
+    assert native.created == 0
+
+
+def test_scarce_pi_predecessor_auto_routes_to_alternate_pi_pool(setup):
+    """L2: scarce Pi predecessor auto-routes to another Pi pool via auto_route_scarce and verifies cleanly."""
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='pi',
+        pred_model='opencode-go-dclark/deepseek-v4.1-flash',
+        pred_mode='',
+        pred_modes=[],
+        succ_modes=[],
+    )
+    service.quota_checker = lambda prov, mod, cwd: {
+        'pool': 'opencode-go-dclark', 'remaining': 0.0, 'floor': 15.0, 'scarce': True, 'window': 'daily',
+    }
+    native.route_choice = {
+        'service': 'opencode-go-t-e',
+        'agent': 'pi',
+        'model': 'opencode-go-t-e/deepseek-v4.1-flash',
+        'remaining': 85.0,
+    }
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert call[call.index('--provider') + 1] == 'pi/opencode-go-t-e/deepseek-v4.1-flash'
+    assert '--mode' not in call
+    assert record['provider'] == 'pi'
+    assert record['model'] == 'opencode-go-t-e/deepseek-v4.1-flash'
+    assert record['predecessor_model'] == 'opencode-go-dclark/deepseek-v4.1-flash'
+    assert 'cross_provider' not in record
+    assert record['quota_reroute']['routed_to'] == 'pi/opencode-go-t-e/deepseek-v4.1-flash'
+    assert record['mode_plan']['mechanism'] == 'modeless-pi'
+    path = Path(record['record'])
+    accept(service, record, path)
+    native.rows[PRED]['Status'] = 'idle'
+    assert service.finish(path)['status'] == 'archived'
+
+
+
+
 
