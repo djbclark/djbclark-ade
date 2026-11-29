@@ -991,10 +991,11 @@ class Service:
                     os.environ[key] = old
 
     def auto_route_scarce(self, source, source_pool, requested_mode, cwd):
-        """Find an eligible unattended-mode-capable alternative pool via `route_agent.py plan --json`.
+        """Find an eligible alternative pool verified through `mode_plan` via `route_agent.py plan --json`.
 
         Tries `judgment` first, then `code`, always excluding `source_pool` and any candidate whose provider/model
-        lacks a verified concrete identifier or unattended mode plan. Returns a candidate dict or None.
+        lacks a verified concrete identifier or eligible mode plan (including another modeless Pi pool when
+        `source` itself is a modeless Pi session, #1066). Returns a candidate dict or None.
         """
         route_script = _resolve_sibling('route_agent.py')
         base_excluded = set()
@@ -1413,8 +1414,12 @@ class Service:
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
             record_arg = '--record ' + shlex.quote(str(path))
             ack_arg = '--ack-file ' + shlex.quote(str(self.state / (token + '.ack.json')))
-            mode_instruction = ('Preserve the explicit operator-requested restrictive mode. '
-                                if plan['status'] == 'exempt' else 'Ordinary trusted successor; retain unattended mode. ')
+            if plan['status'] == 'exempt':
+                mode_instruction = 'Preserve the explicit operator-requested restrictive mode. '
+            elif plan.get('evidence') == 'source-modeless' and plan.get('mode_id') is None:
+                mode_instruction = 'Ordinary trusted modeless Pi successor; verify identity and continue normally. '
+            else:
+                mode_instruction = 'Ordinary trusted successor; retain unattended mode. '
             wt_note = (
                 f' Intended worktrees recorded in transaction ({len(audited_worktrees)}): '
                 + ', '.join(w['path'] for w in audited_worktrees) + '.'
