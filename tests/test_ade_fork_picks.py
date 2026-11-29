@@ -153,7 +153,7 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-settings-search"]["trial_required"] is False
     for pid, branch, head, order in (
         ("paseo-tab-deep-links", "feat/tab-deep-links", "bc244df242f7c55672bdc2b227ea873c66c1ccf9", 70),
-        ("paseo-reveal-pin-active-workspace", "feat/reveal-pin-active-workspace", "f374f0c592def22aa2b7b8f5b1f46ae42103f4f5", 71),
+        ("paseo-reveal-pin-active-workspace", "feat/reveal-pin-active-workspace", "e9fa4100fd48bae8a9ffdec47b332428628f5ef0", 71),
     ):
         assert by_id[pid]["branch"] == branch and by_id[pid]["expected_head"] == head
         assert by_id[pid]["targets"] == ["desktop-build-4", "android-build-4"]
