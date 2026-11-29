@@ -794,6 +794,12 @@ def build_mit_bridge(env: dict[str, str], log=sys.stderr) -> MitBridge | None:
     if mit_host and not MIT_HOST_RE.fullmatch(mit_host):
         print("firecrawl-router: invalid FIRECRAWL_ROUTER_MIT_HOST; failing closed", file=log, flush=True)
         return None
+    if not mit_host:
+        print(
+            "firecrawl-router: empty FIRECRAWL_ROUTER_MIT_HOST; PDF fetch lane disabled (mit-host-unset)",
+            file=log,
+            flush=True,
+        )
     socks_host = (env.get("FIRECRAWL_ROUTER_MIT_SOCKS_HOST") or DEFAULT_SOCKS_HOST).strip()
     if socks_host not in ("127.0.0.1", "localhost", "::1"):
         print("firecrawl-router: FIRECRAWL_ROUTER_MIT_SOCKS_HOST must be loopback; failing closed", file=log, flush=True)
@@ -1072,6 +1078,9 @@ class MitBridge:
     # -- Lane 1: fetch.py -> pdftotext / pdfinfo
 
     def _run_fetch_lane(self, url: str, host: str, req_doc: dict, reply_cls) -> tuple[object | None, str]:
+        # Never fall through to fetch.py's own SSH host default: that would send our SSH agent to a name nobody chose.
+        if not self.config.mit_host:
+            return None, "mit-host-unset"
         if self._in_cooldown(host, "mit-fetch"):
             return None, "cooldown"
         if not os.path.isfile(self.config.fetch_bin):
@@ -1101,9 +1110,7 @@ class MitBridge:
                 "--timeout",
                 str(self.config.fetch_cli_timeout),
             ]
-            if self.config.mit_host:
-                argv.extend(["--mit-host", self.config.mit_host])
-            argv.extend(["--", url])
+            argv.extend(["--mit-host", self.config.mit_host, "--", url])
             env = scrubbed_env(include_ssh_auth_sock=True, tmpdir=run_dir)
             res = run_bounded(
                 argv,

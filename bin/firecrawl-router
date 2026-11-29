@@ -71,6 +71,8 @@ Environment:
                                /v{1,2}/scrape: "off" (default), "pdf" (fetch.py + pdftotext), or
                                "all" (adds browserfetch.py + pandoc --sandbox / page.txt)
   FIRECRAWL_ROUTER_MIT_SNAPSHOT path to fresh (<= 7d), user-owned, non-writable enrollment snapshot
+  FIRECRAWL_ROUTER_MIT_HOST    SSH host for the PDF fetch lane; required for it (empty: that lane is skipped as
+                               mit-host-unset, the "all" mode browser lane still runs)
   FIRECRAWL_ROUTER_MIT_ALLOWLIST optional comma-separated exact FQDNs intersected with snapshot (automated AI-safe subset)
   FIRECRAWL_ROUTER_SANITIZE    "on" (default) or "off": strip invisible Unicode/ASCII-smuggling & HTML comments
                                on /scrape and /search responses and spotlight Extractor prompts
@@ -79,7 +81,7 @@ Environment:
                                non-OA scrapes (default: known AI-banned scholarly publishers; "none" disables)
   FIRECRAWL_ROUTER_MIT_FETCH_BIN / FIRECRAWL_ROUTER_MIT_BROWSER_BIN / FIRECRAWL_ROUTER_MIT_STATE_DIR /
   FIRECRAWL_ROUTER_MIT_MAX_FETCH / FIRECRAWL_ROUTER_MIT_MAX_BROWSER / FIRECRAWL_ROUTER_MIT_COOLDOWN_S /
-  FIRECRAWL_ROUTER_MIT_SOCKS_HOST / FIRECRAWL_ROUTER_MIT_SOCKS_PORT / FIRECRAWL_ROUTER_MIT_HOST /
+  FIRECRAWL_ROUTER_MIT_SOCKS_HOST / FIRECRAWL_ROUTER_MIT_SOCKS_PORT /
   FIRECRAWL_ROUTER_MIT_CHROME  optional overrides for bin/firecrawl_mit_bridge.py (never from requests)
   FIRECRAWL_ROUTER_OA_FALLBACK OpenAlex + Crossref Free-OA fallback for failed scholarly POST /v{1,2}/scrape:
                                "off" (default), "allowlist" (vetted OA repositories), or "pinned"
