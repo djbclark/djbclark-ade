@@ -1050,7 +1050,7 @@ class WsClient:
         daemon_filter: Dict[str, Any] = {}
         if include_archived:
             daemon_filter["includeArchived"] = True
-        if include_background or include_archived:
+        if include_background:
             daemon_filter["includeBackground"] = True
         if labels:
             daemon_filter["labels"] = dict(labels)

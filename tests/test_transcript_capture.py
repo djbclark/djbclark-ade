@@ -392,6 +392,41 @@ def test_out_rejects_writable_dir_and_bounded_lock_timeout_and_bg_filter(tmp_pat
     assert res["captured"] == 1
     assert [r["agent_id"] for r in cap.list_captures(store_dir=bg_store)] == ["fg-1"]
 
+    # R2 Finding 3 + R3 Finding 1: WS request must NOT set includeBackground when include_background=False,
+    # even when include_archived=True, so an unflagged foreground agent in a background workspace is excluded by server.
+    seen_ws_reqs = []
+
+    class FakeWsClient:
+        def __init__(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def rpc(self, req, *, expected_type, timeout=None):
+            seen_ws_reqs.append(req)
+            flt = req.get("filter") or {}
+            inc_bg = bool(flt.get("includeBackground", False))
+            entries = [
+                {"agent": {"id": "fg-visible", "cwd": str(tmp_path), "updatedAt": "2026-11-29T01:00:00Z", "archivedAt": "2026-11-29T00:00:00Z"}},
+            ]
+            if inc_bg:
+                # Foreground agent inside a background workspace (no agent-level background flag!)
+                entries.append(
+                    {"agent": {"id": "fg-in-bg-ws", "cwd": str(tmp_path), "updatedAt": "2026-11-29T01:00:00Z", "archivedAt": "2026-11-29T00:00:00Z"}}
+                )
+            return {"type": expected_type, "entries": entries, "nextCursor": None}, {}
+
+    real_ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    real_ws.rpc = FakeWsClient().rpc
+    ws_agents = real_ws.fetch_agents(include_background=False, include_archived=True)
+    assert seen_ws_reqs[0]["filter"] == {"includeArchived": True}
+    assert "includeBackground" not in seen_ws_reqs[0]["filter"]
+    assert [a["id"] for a in ws_agents] == ["fg-visible"]
+
     # R2 Finding 2: bounded lock_timeout fails fast on lock contention instead of hanging
     lock_store = tmp_path / "lock-store"
     lock_store.mkdir(mode=0o700)
@@ -528,35 +563,70 @@ def test_self_session_finish_captures_before_final_guards_and_refreshes_after_re
     assert "new work after refusal" in cap.load_capture(pred_id, store_dir=capture_dir)["content"]
 
 
-def test_self_session_finish_aborts_archive_if_checkpoint_drifts_during_capture(tmp_path):
+def test_self_session_finish_aborts_archive_if_checkpoint_drifts_during_capture_and_refreshes_on_recovery(tmp_path):
     events = []
+    capture_dir = tmp_path / "captures"
     pred_id = "55555555-5555-4555-8555-555555555555"
     succ_id = "66666666-6666-4666-8666-666666666666"
     state_dir, paseo_home, ckpt, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
+    orig_ckpt = ckpt.read_text(encoding="utf-8")
+    calls = {"n": 0}
 
-    def mutating_capturer(agent_id):
-        events.append(("capture", agent_id))
-        ckpt.write_text("# Mutated while capture ran\n", encoding="utf-8")
-        return {"status": "captured", "path": "/tmp/x", "update_count": 1, "content_bytes": 1, "content_sha256": "0"}
+    def mutating_then_fresh_capturer(agent_id):
+        calls["n"] += 1
+        events.append(("capture", calls["n"]))
+        if calls["n"] == 1:
+            ckpt.write_text("# Mutated while capture ran\n", encoding="utf-8")
+            return cap.capture_agent(
+                agent_id,
+                client=FakeClient(activities={agent_id: {"agentId": agent_id, "updateCount": 5, "content": "pre-abort"}}),
+                store_dir=capture_dir,
+            )
+        return cap.capture_agent(
+            agent_id,
+            client=FakeClient(
+                activities={agent_id: {"agentId": agent_id, "updateCount": 14, "content": "post-abort new work"}}
+            ),
+            store_dir=capture_dir,
+        )
 
     svc = ss.Service(
         state_dir,
         paseo_home,
-        env={"PASEO_AGENT_ID": succ_id},
+        env={"PASEO_AGENT_ID": succ_id, "ADE_TRANSCRIPT_CAPTURE_DIR": str(capture_dir)},
         runner=fake_runner,
         verifier=lambda _plan, _row: {"ok": True},
         clock=lambda: 0.0,
         sleep=lambda _: None,
-        transcript_capturer=mutating_capturer,
+        transcript_capturer=mutating_then_fresh_capturer,
     )
     target = state_dir / f"handoff-{pred_id}.json"
     state_dir.mkdir(parents=True, exist_ok=True)
     svc.save(target, record)
 
+    # First attempt aborts on checkpoint drift -> NO archive issued
     with pytest.raises(ss.SessionError):
         svc.finish(target, stable=0, timeout=0)
-    assert ("capture", pred_id) in events
+    assert ("capture", 1) in events
     assert ("archive", pred_id) not in events
+
+    # Restore checkpoint so guards pass on retry; a fresh Service MUST refresh capture to get intervening work
+    ckpt.write_text(orig_ckpt, encoding="utf-8")
+    svc2 = ss.Service(
+        state_dir,
+        paseo_home,
+        env={"PASEO_AGENT_ID": succ_id, "ADE_TRANSCRIPT_CAPTURE_DIR": str(capture_dir)},
+        runner=fake_runner,
+        verifier=lambda _plan, _row: {"ok": True},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+        transcript_capturer=mutating_then_fresh_capturer,
+    )
+    out = svc2.finish(target, stable=0, timeout=0)
+    assert out["status"] == "archived"
+    assert ("capture", 2) in events
+    assert out["transcript_capture"]["update_count"] == 14
+    assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "post-abort new work"
 
 
 def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_on_rerun(tmp_path):

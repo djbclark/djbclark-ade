@@ -1910,8 +1910,10 @@ class Service:
                 if predecessor.get('Archived') is True:
                     break
                 # Capture predecessor transcript BEFORE the final retirement/listing guards so those
-                # checks stay fresh right before `agent archive`, and refresh after any AGENT_RUNNING refusal.
-                self.capture_predecessor_transcript(record, target, refresh=refused_running > 0)
+                # checks stay fresh right before `agent archive`. Always refresh on every still-live
+                # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
+                # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
+                self.capture_predecessor_transcript(record, target, refresh=True)
                 guarded(self.check_retirement, record, target)  # time passed since the check above
                 if not guarded(self.listed, record['predecessor']):
                     # paseo#9668: `agent archive ID` resolves client-side from this listing and, when ID is
