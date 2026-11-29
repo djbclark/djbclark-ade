@@ -321,8 +321,8 @@ owned Tier 1/Tier 2 checkpoint is durable and other writes/jobs are finished, th
   launch (2026-11-14).
 - Add repeatable `--worktree /abs/path` when your cwd is a non-Git parent managing multiple child git
   worktrees (2026-11-29): `handoff` records `intended_worktrees` with their HEADs and claim status,
-  refuses fail-closed if another live owner claims a listed worktree, and `finish` re-checks each
-  worktree into `intended_worktrees_status`.
+  refuses fail-closed if an active (unexpired) claim is held by another owner (live or archived), and
+  `finish` re-checks each worktree into `intended_worktrees_status`.
 
 **Quota-floor guard (2026-11-23):** without `--provider` or `--route-kind`, `handoff` checks the
 predecessor pool's headroom against the router floors before cloning it. If the predecessor's pool is
@@ -347,7 +347,7 @@ rebound claims again. Distinguish three post-`finish` claim states before furthe
 such as child worktrees under a non-Git parent that had no prior registry entries) — safe to recover
 without operator intervention by verifying worktree paths, checkpoint SHAs, `ade_claims.py list`, and
 live peers, creating exclusive claims via `ade_claims.py new`, and confirming by registry readback
-(stopping only on a live owner conflict). `transcript_capture` is best-effort and never blocks
+(stopping on any active unexpired claim held by another owner, live or archived). `transcript_capture` is best-effort and never blocks
 retirement: if `transcript_capture.status == "error"`, retirement still succeeds and capture is
 recoverable separately post-archive via `transcript_capture.recovery`
 (`~/src/djbclark-ade/bin/ade-transcript-capture capture <PREDECESSOR_UUID>` or re-running `finish`).

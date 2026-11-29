@@ -1179,6 +1179,13 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing.get('route_kind', route_kind)
+                if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
+                    inherited_wts = [
+                        Path(w['path']) for w in existing['intended_worktrees']
+                        if isinstance(w, dict) and isinstance(w.get('path'), str) and w['path']
+                    ]
+                    if inherited_wts:
+                        explicit_worktrees = inherited_wts
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1393,7 +1400,8 @@ class Service:
                 'if claims_not_rebound is non-empty or an intended worktree shows conflict, STOP and resolve with the listed owner; '
                 'if predecessor_claims and rebound_claims are both empty for worktrees named in the checkpoint '
                 '(for example under a non-Git parent), verify paths, checkpoint SHAs, ade_claims.py list, and live peers, '
-                'register exclusive claims via ade_claims.py new, and verify by registry readback (stop only on a live owner conflict). '
+                'register exclusive claims via ade_claims.py new, and verify by registry readback '
+                '(stop on any active unexpired claim held by another owner, live or archived). '
                 'transcript_capture is best-effort and never blocks retirement; if transcript_capture.status is error, '
                 'retirement is still complete and capture is recoverable separately via transcript_capture.recovery. '
                 'If any required verification check fails (accept, HEAD/checkpoint drift, or archive), preserve both sessions and report it.'
@@ -2180,7 +2188,22 @@ class Service:
             except Exception as error:
                 info = {'status': 'error', 'error': bounded(f'{type(error).__name__}: {error}', 240)}
             if info.get('status') == 'error':
-                recovery_cmd = f'{shlex.quote(_resolve_sibling("ade-transcript-capture"))} capture {shlex.quote(predecessor)}'
+                cmd_parts = []
+                try:
+                    default_home = (Path.home() / '.paseo').resolve()
+                    actual_home = self.home.resolve()
+                except OSError:
+                    default_home = Path.home() / '.paseo'
+                    actual_home = self.home
+                if actual_home != default_home:
+                    cmd_parts.append(f'PASEO_HOME={shlex.quote(str(self.home))}')
+                cmd_parts.append(shlex.quote(_resolve_sibling('ade-transcript-capture')))
+                cmd_parts.append('capture')
+                cmd_parts.append(shlex.quote(predecessor))
+                raw_capture_dir = (self.env.get('ADE_TRANSCRIPT_CAPTURE_DIR') or '').strip()
+                if raw_capture_dir:
+                    cmd_parts.extend(('--store-dir', shlex.quote(str(Path(raw_capture_dir).expanduser()))))
+                recovery_cmd = ' '.join(cmd_parts)
                 info['recoverable'] = True
                 info['recovery'] = recovery_cmd
                 self.progress(
@@ -2635,6 +2658,7 @@ class Service:
     def rebind_claims(self, record, target):
         """cl-succ: the archived predecessor's active ade_claims claims become the successor's (same ids, history
         line). Never fails finish: the archive already happened; an error is recorded as `claims_rebind_error`."""
+        ade_claims = None
         try:
             import ade_claims  # beside this module; absent when the module is copied alone
             ids = ade_claims.rebind_successor(record['predecessor'], caller=self.actor(), record_path=target,
@@ -2643,9 +2667,14 @@ class Service:
             record['rebound_claims'] = sorted(set(ids) | set(earlier if isinstance(earlier, list) else []))
             record.pop('claims_rebind_error', None)
             self.reconcile_claims(record, ade_claims)
-            self.reconcile_intended_worktrees(record, ade_claims)
         except Exception as error:  # noqa: BLE001 - recorded, never raised
             record['claims_rebind_error'] = bounded(f'{type(error).__name__}: {error}', MESSAGE_LIMIT)
+        if ade_claims is not None:
+            try:
+                self.reconcile_intended_worktrees(record, ade_claims)
+                record.pop('intended_worktrees_error', None)
+            except Exception as error:  # noqa: BLE001 - recorded, never raised
+                record['intended_worktrees_error'] = bounded(f'{type(error).__name__}: {error}', MESSAGE_LIMIT)
         self.save(target, record)
 
     def reconcile_intended_worktrees(self, record, ade_claims):
@@ -2699,7 +2728,8 @@ class Service:
             self.progress(
                 'no ade_claims entries existed for predecessor under this non-Git parent cwd (unclaimed, not a conflict): '
                 'if your checkpoint names child worktrees, verify paths, checkpoint SHAs, ade_claims.py list, and live '
-                'peers, then register exclusive claims via ade_claims.py new and verify by readback (stop only on a live conflict)'
+                'peers, then register exclusive claims via ade_claims.py new and verify by readback '
+                '(stop on any active unexpired claim held by another owner, live or archived)'
             )
 
     def snapshot_claims(self, record, target):

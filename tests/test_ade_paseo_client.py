@@ -1172,6 +1172,54 @@ def test_get_agent_activity_ws_fallback_pagination_limit_and_guards(tmp_path: Pa
     with pytest.raises(pc.DaemonError, match="epoch changed"):
         ws_epoch.fetch_agent_activity(aid)
 
+    # 4. staleCursor / reset mid-pagination
+    ws_stale = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "b"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 10}},
+        {"agentId": aid, "epoch": "e1", "staleCursor": True, "entries": [], "hasOlder": False},
+    ])
+    with pytest.raises(pc.DaemonError, match="reset/staleCursor"):
+        ws_stale.fetch_agent_activity(aid)
+
+    # 5. agentId mismatch
+    ws_mismatch = _StubWs([
+        {"agentId": "other-agent", "epoch": "e1", "entries": [], "hasOlder": False},
+    ])
+    with pytest.raises(pc.DaemonError, match="agentId mismatch"):
+        ws_mismatch.fetch_agent_activity(aid)
+
+    # 6. Empty server-filtered page with valid advancing startCursor and hasOlder=True continues cleanly (F2)
+    ws_filtered_page = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "assistant_message", "text": "tail"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 50}},
+        {"agentId": aid, "epoch": "e1", "entries": [],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 20}},
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "head"}}],
+         "hasOlder": False, "startCursor": {"epoch": "e1", "seq": 1}},
+    ])
+    filtered_out = ws_filtered_page.fetch_agent_activity(aid)
+    assert filtered_out["updateCount"] == 2
+    assert filtered_out["content"].index("[User] head") < filtered_out["content"].index("tail")
+
+    # 7. MAX_TIMELINE_PAGES exhaustion fails closed
+    class _InfiniteWs(pc.WsClient):
+        def __init__(self):
+            super().__init__("ws://127.0.0.1:7263/ws")
+            self.seq = 100_000
+
+        def fetch_agent_timeline(self, agent_id, *, direction="tail", limit=200, cursor=None, timeout=None):
+            self.seq -= 1
+            return {
+                "agentId": agent_id,
+                "epoch": "e1",
+                "entries": [{"item": {"type": "user_message", "text": "x"}}],
+                "hasOlder": True,
+                "startCursor": {"epoch": "e1", "seq": self.seq},
+            }
+
+    with pytest.raises(pc.DaemonError, match="exceeded .* pages"):
+        _InfiniteWs().fetch_agent_activity(aid)
+
 
 def test_medium1_unix_socket_rejects_traversal_symlinks_and_non_sockets(tmp_path: Path) -> None:
     with pytest.raises(pc.DaemonError):

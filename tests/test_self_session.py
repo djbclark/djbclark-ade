@@ -4977,4 +4977,56 @@ def test_nongit_parent_without_worktree_flag_emits_unclaimed_recovery_guidance(s
     assert any('non-Git parent cwd (unclaimed, not a conflict)' in m for m in msgs)
 
 
+def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(setup, tmp_path, monkeypatch):
+    """F6 & F7:
+    - Replacing a creation-refused record without re-passing --worktree inherits intended_worktrees and re-audits;
+    - A reconcile_intended_worktrees exception records intended_worktrees_error without overwriting claims_rebind_error."""
+    import ade_claims
+
+    service, native, brief = setup
+    parent = tmp_path / 'parent-refused'
+    parent.mkdir()
+    wt = _init_repo_with_remote(parent / 'wt-a', 'https://github.com/djbclark/shizuku.git')
+    subprocess.run(
+        ['git', '-C', str(wt), '-c', 'user.name=Test', '-c', 'user.email=t@example.com',
+         'commit', '--allow-empty', '-q', '-m', 'init'],
+        check=True,
+    )
+    service.runner = lambda argv, **kw: subprocess.run(argv, **kw) if argv and argv[0] == 'git' else native(argv, **kw)
+    native.rows[PRED]['Cwd'] = str(parent)
+    service.env['PASEO_AGENT_CWD'] = str(parent)
+
+    # First attempt fails pre-create with INVALID_MODEL -> creation-refused keeping intended_worktrees
+    native.run_result = (1, '', json.dumps({'error': {'code': 'INVALID_MODEL', 'message': 'bad model'}}))
+    refused = service.handoff(brief, quiesced=True, worktrees=[wt])
+    assert refused['status'] == 'creation-refused'
+    assert [w['path'] for w in refused['intended_worktrees']] == [str(wt.resolve())]
+
+    # Another owner claims wt before retry; re-calling handoff WITHOUT --worktree inherits intended_worktrees and refuses!
+    ade_claims.create_claim(
+        ade_claims.make_claim(id='c-conflict-after-refusal', path=wt, branch='main', base_sha='d' * 40,
+                              owner_agent=OTHER, owner_record=OTHER),
+        pointer_for=wt,
+    )
+    native.run_result = None
+    with pytest.raises(ss.SessionError, match=r'actively claimed by another owner'):
+        service.handoff(brief, quiesced=True)
+
+    # Release conflicting claim -> re-calling handoff without --worktree inherits intended_worktrees and succeeds
+    ade_claims.set_state('c-conflict-after-refusal', 'released')
+    rec = service.handoff(brief, quiesced=True)
+    assert rec['status'] == 'awaiting-ack'
+    assert [w['path'] for w in rec['intended_worktrees']] == [str(wt.resolve())]
+
+    # F6: reconcile_intended_worktrees error must NOT set claims_rebind_error
+    record_path = Path(rec['record'])
+    accept(service, rec, record_path)
+    native.rows[PRED]['Status'] = 'idle'
+    monkeypatch.setattr(service, 'reconcile_intended_worktrees', lambda *_a, **_kw: (_ for _ in ()).throw(OSError('boom')))
+    out = service.finish(record_path, stable=0, timeout=10)
+    assert out['status'] == 'archived'
+    assert 'claims_rebind_error' not in out
+    assert 'OSError: boom' in out['intended_worktrees_error']
+
+
 

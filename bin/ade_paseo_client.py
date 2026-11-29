@@ -61,6 +61,7 @@ MAX_FETCH_PAGES = 100
 AGENT_PAGE_LIMIT = 200
 TIMELINE_PAGE_LIMIT = 200
 MAX_TIMELINE_PAGES = 200
+MAX_TIMELINE_CAPTURE_BYTES = 32_000_000
 MAX_TOOL_SUMMARY_CHARS = 200
 MAX_TOOL_INPUT_CHARS = 400
 
@@ -1361,8 +1362,8 @@ class WsClient:
         _validate_activity_args(agent_id, limit=limit)
         pages: List[List[Dict[str, Any]]] = []
         agent_snap: Optional[Dict[str, Any]] = None
-        tail_end_cursor: Optional[Dict[str, Any]] = None
         has_older = False
+        total_bytes = 0
 
         if limit is not None:
             payload = self.fetch_agent_timeline(agent_id, direction="tail", limit=limit, timeout=timeout)
@@ -1372,11 +1373,13 @@ class WsClient:
             entries = payload.get("entries")
             if not isinstance(entries, list):
                 raise DaemonError("fetch_agent_timeline_response missing entries list")
-            pages.append([e for e in entries if isinstance(e, dict)])
+            clean_entries = [e for e in entries if isinstance(e, dict)]
+            total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
+            if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
+                raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
+            pages.append(clean_entries)
             if isinstance(payload.get("agent"), dict):
                 agent_snap = payload["agent"]
-            if isinstance(payload.get("endCursor"), dict):
-                tail_end_cursor = payload["endCursor"]
             has_older = bool(payload.get("hasOlder"))
         else:
             cursor: Optional[Dict[str, Any]] = None
@@ -1405,8 +1408,6 @@ class WsClient:
                         first_epoch = page_epoch
                     if isinstance(payload.get("agent"), dict):
                         agent_snap = payload["agent"]
-                    if isinstance(payload.get("endCursor"), dict):
-                        tail_end_cursor = payload["endCursor"]
                 elif first_epoch is not None and page_epoch not in (None, first_epoch):
                     raise DaemonError("fetch_agent_timeline epoch changed during pagination")
                 entries = payload.get("entries")
@@ -1414,11 +1415,12 @@ class WsClient:
                     raise DaemonError("fetch_agent_timeline_response missing entries list")
                 clean_entries = [e for e in entries if isinstance(e, dict)]
                 if clean_entries:
+                    total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
+                    if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
+                        raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
                     pages.append(clean_entries)
                 if not payload.get("hasOlder"):
                     break
-                if not clean_entries:
-                    raise DaemonError("fetch_agent_timeline returned empty page while hasOlder is true")
                 start_cursor = payload.get("startCursor")
                 if (
                     not isinstance(start_cursor, dict)
@@ -1450,17 +1452,12 @@ class WsClient:
         else:
             header = f"Showing all {shown} {noun}"
         body = _curate_timeline_entries(all_entries)
-        update_count = shown
-        if isinstance(tail_end_cursor, dict):
-            raw_seq = tail_end_cursor.get("seq")
-            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
-                update_count = max(update_count, raw_seq)
         mode_id = None
         if isinstance(agent_snap, dict) and isinstance(agent_snap.get("currentModeId"), str):
             mode_id = agent_snap["currentModeId"]
         return {
             "agentId": agent_id,
-            "updateCount": update_count,
+            "updateCount": shown,
             "content": f"{header}\n\n{body}",
             "currentModeId": mode_id,
         }
