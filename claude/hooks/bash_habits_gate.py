@@ -1413,6 +1413,13 @@ def risky_send_reason(cmd: str) -> str | None:
     return None
 
 
+_WRAPPER_VAL_OPTS = frozenset({
+    "-u", "-C", "-n", "-S", "-f", "-t", "-k", "-s", "-i", "-o", "-e", "-p", "-q", "-g", "-U", "-c",
+    "--unset", "--chdir", "--kill-after", "--signal", "--max", "--user", "--group", "--adjustment",
+    "--command", "--timeout",
+})
+
+
 def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
     for words_ in parsed:
         names = [os.path.basename(w) for w, _ in words_]
@@ -1428,11 +1435,24 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
         wrapped = names[lead] in SEND_WRAPPERS or names[lead].endswith(")")      # `x) paseo send ...`: a case-arm pattern
         start = None
         kind = None
+        expect_opt_val = False
         for k, name in enumerate(names):
             if k > lead and not wrapped:
                 break
-            if k > lead and name in NOT_A_SENDER:
-                break  # wrapped inert command (`env printf ... ade-worker-run "$(date)"`): remaining tokens are data
+            if k > lead:
+                raw_tok = words_[k][0]
+                if expect_opt_val:
+                    expect_opt_val = False
+                    continue  # operand to a wrapper flag (e.g. `env -u git ...`, `env -C /tmp/paseo ...`)
+                if raw_tok in _WRAPPER_VAL_OPTS:
+                    expect_opt_val = True
+                    continue
+                if raw_tok.startswith("-") or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", raw_tok):
+                    continue
+                if name in SEND_WRAPPERS:
+                    continue
+                if name in NOT_A_SENDER:
+                    break  # wrapped inert command (`env printf ... ade-worker-run "$(date)"`): remaining tokens are data
             if name == "paseo":
                 rest = names[k + 1:]
                 while rest and rest[0].startswith("-"):        # a global option before the verb

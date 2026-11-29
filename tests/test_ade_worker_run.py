@@ -3674,3 +3674,14 @@ def test_brief_file_pre_exec_failure_drops_generated_report_stub(env, tmp_path, 
         fake_bin.chmod(0o755)
     assert r.returncode == 1 and "could not start" in r.stderr
     assert not stub_path.exists(), "generated stub must be deleted on pre-exec failure"
+
+
+def test_final_argv_limit_refuses_before_legacy_window_rename(env):
+    """An oversized positional brief (> MAX_FINAL_ARG_BYTES) fails BEFORE mutating/renaming a legacy window."""
+    env.data["workspaces"] = [{"workspaceId": "wks_leg", "name": LEGACY_WIN, "cwd": "/repo"}]
+    huge = "z" * (100 * 1024 + 10)
+    r = env.run("--lead", LEAD, "--slice", "huge-pos", "--window-middle", "Wave 7", "--cwd", "/repo",
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", huge)
+    assert r.returncode == 1 and "exceeds" in r.stderr
+    assert not [c for c in env.calls() if c["argv"][:2] == ["workspace", "rename"]]
+    assert not (env.tmp / "reports" / LEAD / "huge-pos-report.md").exists()
