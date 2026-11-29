@@ -396,6 +396,20 @@ order = 73
 notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46282834941 , Adversary R3 APPROVE (0 blocking/security findings)"
 
 [[pick]]
+id = "paseo-durable-agent-message-inbox"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "fix/durable-agent-message-inbox"
+expected_head = "35023a18ec18b3130f88b13fcbe79a541c5ff7f9"
+intent = "durable agent message inbox so peer messages survive restarts and active-turn handoffs"
+targets = ["desktop-build-6", "android-build-6"]
+status = "queued"
+upstream = "https://github.com/getpaseo/paseo/pull/11346"
+trial_required = false
+order = 74
+notes = "operator-approved 2026-11-29 (build6-queue-durable-inbox-25dbd7ae, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/8436 , upstream PR https://github.com/getpaseo/paseo/pull/11346 ; fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46287328791 , Adversary R3 + R4 APPROVE (0 blocking/security findings)"
+
+[[pick]]
 id = "paseo-bump-wrangler-sharp-0-35"
 component = "paseo"
 repo = "frdminc/paseo"
