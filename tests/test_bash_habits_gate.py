@@ -1674,6 +1674,8 @@ WORKER_RUN_DENY = [
     'ade-worker-run --lead L --slice s -- --provider codex/gpt-6.2-sol --no-wait "check `foo` now"',
     '/Users/djbclark/src/djbclark-ade/bin/ade-worker-run --lead L --slice s -- --no-wait "run $(date)"',
     'env -u FOO ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'env -i ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo -n ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'env -u git ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'env -C /tmp/paseo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
     'A=1 ade-worker-run --lead L --slice s -- --no-wait "brief with $(whoami)"',
@@ -1692,6 +1694,8 @@ def test_worker_run_backtick_or_dollar_paren_in_double_quotes_is_denied(command)
 @pytest.mark.parametrize("command", [
     'env -u git paseo send ab "`x`"',
     'env -C /tmp/paseo paseo send ab "`x`"',
+    'env -i paseo send ab "`x`"',
+    'sudo -n paseo send ab "$(date)"',
     'sudo -u cat paseo send ab "$(date)"',
 ])
 def test_wrapped_send_with_inert_option_operand_still_denied(command):

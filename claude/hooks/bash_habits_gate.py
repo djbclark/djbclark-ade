@@ -1413,11 +1413,24 @@ def risky_send_reason(cmd: str) -> str | None:
     return None
 
 
-_WRAPPER_VAL_OPTS = frozenset({
-    "-u", "-C", "-n", "-S", "-f", "-t", "-k", "-s", "-i", "-o", "-e", "-p", "-q", "-g", "-U", "-c",
-    "--unset", "--chdir", "--kill-after", "--signal", "--max", "--user", "--group", "--adjustment",
-    "--command", "--timeout",
-})
+_WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir"}),
+    "genv": frozenset({"-u", "-C", "-S", "--unset", "--chdir"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--prompt", "--other-user"}),
+    "doas": frozenset({"-u"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "gnice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "gtimeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "watch": frozenset({"-n", "--interval"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "gstdbuf": frozenset({"-i", "-o", "-e"}),
+    "deadline": frozenset({"--max"}),
+    "ssh": frozenset({"-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-W", "-c", "-b"}),
+    "flock": frozenset({"-w", "--timeout"}),
+    "xargs": frozenset({"-I", "-n", "-P", "-L", "-d", "-E"}),
+    "script": frozenset({"-t"}),
+}
 
 
 def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
@@ -1435,6 +1448,7 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
         wrapped = names[lead] in SEND_WRAPPERS or names[lead].endswith(")")      # `x) paseo send ...`: a case-arm pattern
         start = None
         kind = None
+        cur_wrapper = names[lead] if wrapped else ""
         expect_opt_val = False
         for k, name in enumerate(names):
             if k > lead and not wrapped:
@@ -1444,12 +1458,13 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                 if expect_opt_val:
                     expect_opt_val = False
                     continue  # operand to a wrapper flag (e.g. `env -u git ...`, `env -C /tmp/paseo ...`)
-                if raw_tok in _WRAPPER_VAL_OPTS:
+                if raw_tok in _WRAPPER_VAL_OPTS.get(cur_wrapper, frozenset()):
                     expect_opt_val = True
                     continue
                 if raw_tok.startswith("-") or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", raw_tok):
                     continue
                 if name in SEND_WRAPPERS:
+                    cur_wrapper = name
                     continue
                 if name in NOT_A_SENDER:
                     break  # wrapped inert command (`env printf ... ade-worker-run "$(date)"`): remaining tokens are data
