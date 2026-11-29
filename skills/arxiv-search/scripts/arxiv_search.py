@@ -78,11 +78,21 @@ def fetch(query: str, max_results: int, sort_by: str) -> str:
         return resp.read().decode("utf-8", errors="replace")
 
 
+class ArxivApiError(RuntimeError):
+    """Raised when arXiv returns an Atom error entry instead of paper results."""
+
+
 def parse(xml_text: str) -> list[dict]:
     root = ET.fromstring(xml_text)
     results = []
     for entry in root.findall("a:entry", ATOM_NS):
         abs_url = _text(entry, "a:id") or ""
+        if "/api/errors#" in abs_url or abs_url.rstrip("/").startswith(
+            ("http://arxiv.org/api/errors", "https://arxiv.org/api/errors")
+        ):
+            summary = _clean(_text(entry, "a:summary"))
+            title = _clean(_text(entry, "a:title"))
+            raise ArxivApiError(summary or title or abs_url)
         arxiv_id = abs_url.rsplit("/abs/", 1)[-1] if "/abs/" in abs_url else abs_url
         pdf_url = ""
         for link in entry.findall("a:link", ATOM_NS):
@@ -138,11 +148,16 @@ def main() -> int:
 
     if not args.query and not args.category:
         parser.error("provide query terms and/or --category")
+    if args.max < 1 or args.max > 2000:
+        parser.error("--max must be between 1 and 2000")
 
     try:
         query = build_query(args.query, args.category, args.date_from, args.date_to)
         xml_text = fetch(query, args.max, args.sort_by)
         results = parse(xml_text)
+    except ArxivApiError as e:
+        print(f"error: arXiv API error: {e}", file=sys.stderr)
+        return 6
     except urllib.error.HTTPError as e:
         print(f"error: arXiv API returned HTTP {e.code}", file=sys.stderr)
         return 4
