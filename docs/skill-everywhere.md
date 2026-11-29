@@ -49,7 +49,8 @@ churn can no longer break skill loading):
   (`skills/sudo-secretspec/`) (`SKILL_EVERYWHERE_SECRETSPEC` overrides it) — resolves after public,
   private, site and handqa, and before `chrome-use`. Both complete skill directories are symlinked
   directly so relative references (`../secretspec/SKILL.md`, `references/broker.md`,
-  `references/collect.md`) resolve cleanly while preserving the managed `sudo-secretspec` broker
+  `references/collect.md`) resolve cleanly (and Grok Bot `ade-*` rendered copies rewrite sibling
+  `../<name>/` links to `../ade-<name>/`) while preserving the managed `sudo-secretspec` broker
   policy without duplicating it in `djbclark-ade`. Because `sudo-secretspec` is ours, a foreign
   real dir colliding with a `sudo-secretspec` skill name stays an error (exit 1).
 - chrome-use skills (since 2026-11-17): `~/src/chrome-use/skill-data/<name>/`,

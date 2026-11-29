@@ -196,6 +196,36 @@ def test_secretspec_root_links_both_complete_dirs_resolves_before_chrome_and_tre
     assert not (links / "secretspec-only").is_symlink()
 
 
+def test_grokbot_copy_rewrites_sibling_skill_references_for_ade_prefix(catalog):
+    home, _, _, env = catalog
+    secretspec = Path(env["SKILL_EVERYWHERE_SECRETSPEC"])
+    env["SKILL_EVERYWHERE_ONLY"] = "grokbot"
+    out = home / "agent-data" / "workflows"
+    out.mkdir(parents=True)
+
+    ss_main = skill(secretspec, "secretspec")
+    (ss_main / "references").mkdir()
+    (ss_main / "references" / "broker.md").write_text("# broker\n")
+    ss_compat = skill(secretspec, "sudo-secretspec")
+    (ss_compat / "SKILL.md").write_text(
+        "---\nname: sudo-secretspec\ndescription: compat\n---\n\n"
+        "1. `../secretspec/SKILL.md`\n"
+        "2. `../secretspec/references/broker.md`\n"
+    )
+
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    compat_body = (out / "ade-sudo-secretspec" / "SKILL.md").read_text()
+    assert "../ade-secretspec/SKILL.md" in compat_body
+    assert "../ade-secretspec/references/broker.md" in compat_body
+    assert "../secretspec/" not in compat_body
+    assert (out / "ade-secretspec" / "SKILL.md").is_file()
+    assert (out / "ade-secretspec" / "references" / "broker.md").is_file()
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert checked.stdout.count("copied (") == 2
+
+
 def test_chrome_root_is_a_fourth_root_after_site(catalog):
     home, public, _, env = catalog
     chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
