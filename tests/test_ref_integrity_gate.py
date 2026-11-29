@@ -1202,3 +1202,25 @@ def test_herald_detection_rejects_symlinks_fifo_malformed_traversal_mismatched_i
         {"id": big_id, "title": "Herald summary", "labels": {"herald.role": "summarizer"}, "pad": "x" * (300 * 1024)},
     )
     assert blocked(e.run(LONG, session="big", env_extra={"PASEO_AGENT_ID": big_id}))
+
+    # 9. Malformed cwd containing a NUL byte in either the Paseo record or the hook event must NOT
+    # trigger an unhandled ValueError that disables the gate; normal Stop blocking and auditing run.
+    nul_rec_id = "44444444-4444-4444-8444-444444444444"
+    e.write_paseo_agent(
+        nul_rec_id,
+        {"id": nul_rec_id, "title": "Herald summary", "cwd": "/Users/test/repo\x00bad", "labels": {"herald.role": "summarizer"}},
+    )
+    before = len(e.decisions())
+    assert blocked(e.run(LONG, session="nul-rec", cwd="/Users/test/repo", env_extra={"PASEO_AGENT_ID": nul_rec_id}))
+    decs = e.decisions()
+    assert len(decs) == before + 1 and decs[-1]["session_id"] == "nul-rec" and decs[-1]["outcome"] == "blocked-no-ref"
+
+    nul_ev_id = "44444444-4444-4444-8444-444444444445"
+    e.write_paseo_agent(
+        nul_ev_id,
+        {"id": nul_ev_id, "title": "Herald summary", "cwd": "/Users/test/repo", "labels": {"herald.role": "summarizer"}},
+    )
+    before = len(e.decisions())
+    assert blocked(e.run(LONG, session="nul-ev", cwd="/Users/test/repo\x00bad", env_extra={"PASEO_AGENT_ID": nul_ev_id}))
+    decs = e.decisions()
+    assert len(decs) == before + 1 and decs[-1]["session_id"] == "nul-ev" and decs[-1]["outcome"] == "blocked-no-ref"

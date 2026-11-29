@@ -764,14 +764,21 @@ def _paseo_home() -> str:
     return os.path.expanduser(raw) if raw else os.path.expanduser("~/.paseo")
 
 
-def _norm_cwd(path: str) -> str:
-    expanded = os.path.expanduser(path.strip())
-    if not expanded:
-        return ""
+def _norm_cwd(path: str) -> str | None:
+    """Normalize a filesystem path to a canonical string, or None when invalid/unencodable."""
+    if not isinstance(path, str):
+        return None
+    stripped = path.strip()
+    if not stripped or "\0" in stripped:
+        return None
     try:
+        expanded = os.path.expanduser(stripped)
+        if not expanded or "\0" in expanded:
+            return None
+        os.fsencode(expanded)
         return os.path.realpath(expanded)
-    except OSError:
-        return os.path.normpath(expanded)
+    except (OSError, ValueError, UnicodeError):
+        return None
 
 
 def _open_dir_nofollow(parent_fd: int, name: str) -> int:
@@ -825,7 +832,11 @@ def _read_paseo_agent_record(agent_id: str, expected_cwd: str | None = None) -> 
     """
     if not SAFE_AGENT_ID.fullmatch(agent_id):
         return None
-    want_cwd = _norm_cwd(expected_cwd) if isinstance(expected_cwd, str) and expected_cwd.strip() else ""
+    want_cwd: str | None = None
+    if expected_cwd is not None:
+        want_cwd = _norm_cwd(expected_cwd)
+        if want_cwd is None:
+            return None  # invalid expected cwd fails closed rather than dropping the cwd check
     home_fd = -1
     agents_fd = -1
     try:
@@ -848,9 +859,10 @@ def _read_paseo_agent_record(agent_id: str, expected_cwd: str | None = None) -> 
                 rec = _load_paseo_agent_at(proj_fd, filename, agent_id)
                 if rec is None:
                     continue
-                if want_cwd:
+                if want_cwd is not None:
                     rec_cwd = rec.get("cwd")
-                    if not isinstance(rec_cwd, str) or _norm_cwd(rec_cwd) != want_cwd:
+                    got_cwd = _norm_cwd(rec_cwd) if isinstance(rec_cwd, str) else None
+                    if got_cwd is None or got_cwd != want_cwd:
                         continue
                 matches.append(rec)
             except OSError:
@@ -861,7 +873,7 @@ def _read_paseo_agent_record(agent_id: str, expected_cwd: str | None = None) -> 
         if len(matches) != 1:
             return None
         return matches[0]
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return None
     finally:
         if agents_fd >= 0:
@@ -889,7 +901,7 @@ def is_herald_helper(data: dict | None = None) -> bool:
     if launch_cwd:
         expected_cwd: str | None = launch_cwd
     elif isinstance(data, dict) and isinstance(data.get("cwd"), str) and data["cwd"].strip():
-        expected_cwd = data["cwd"].strip()
+        expected_cwd = data["cwd"]
     else:
         expected_cwd = None
     rec = _read_paseo_agent_record(agent_id, expected_cwd=expected_cwd)
