@@ -33,8 +33,9 @@ xmsg to-paseo --from-herdr <paseo-agent-id> 'message…'
   with `source-agent-id="<bound-id>"` instead of an anonymous `kind="user-message"` (and
   defaults to `steer` rather than `interrupt`).
 - **Pi reload/restart note:** If a Pi agent runs `/reload`, `/new`, or restarts, its old
-  `herdr-pi` binding becomes read-only; re-running `xmsg herdr-bind` (or archiving the old
-  chat) establishes the fresh binding for the new session.
+  `herdr-pi` binding becomes read-only (while still appearing non-closed in Paseo); archive the
+  old chat (`paseo archive <old-id>`) and re-run `xmsg herdr-bind` (or pass `--fresh`) to
+  establish the fresh binding for the new session.
 
 ## Fallback path without `herdr-harness` (local Claude Code scratchpad)
 

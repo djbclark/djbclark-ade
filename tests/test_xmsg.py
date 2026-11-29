@@ -191,26 +191,25 @@ def test_herdr_bind_creates_and_reuses_herdr_pi_binding(tmp_path: Path, monkeypa
     monkeypatch.setenv("ADE_HERDR_BIN", str(herdr_bin))
     mod = _load_xmsg_module()
 
+    # Verify contract against the REAL ade_paseo_client classes (prevents mock drift).
+    real_pc = mod._load_paseo_client_module()
+    assert hasattr(real_pc.PaseoClient, "_ws")
+    assert hasattr(real_pc.WsClient, "fetch_agents")
+    assert hasattr(real_pc.WsClient, "rpc")
+
     rpc_calls: list[dict] = []
     existing_rows: list[dict] = []
 
     class FakeWs:
+        def fetch_agents(self, include_archived=False, labels=None):
+            return list(existing_rows)
         def rpc(self, msg, timeout=None):
             rpc_calls.append(msg)
             return {"agent": {"id": "11111111-2222-3333-4444-555555555555"}}, []
         def close(self):
             pass
 
-    class FakeClient:
-        def fetch_agents(self, include_archived=False, labels=None):
-            return list(existing_rows)
-        def _ws(self):
-            return FakeWs()
-
-    class FakeModule:
-        PaseoClient = FakeClient
-
-    monkeypatch.setattr(mod, "_load_paseo_client_module", lambda: FakeModule)
+    monkeypatch.setattr(real_pc.PaseoClient, "_ws", lambda self: FakeWs())
 
     # First bind creates a new herdr-pi binding with herdrBind + labels.
     info = mod.bind_herdr_agent(tab="aiuse-src")
@@ -224,23 +223,42 @@ def test_herdr_bind_creates_and_reuses_herdr_pi_binding(tmp_path: Path, monkeypa
     assert cfg["providerOptions"] == {"herdrBind": {"terminalId": "term_aiuse_1", "paneId": "w3H:p2B"}}
     assert rpc_calls[0]["labels"]["ade.herdr-terminal"] == "term_aiuse_1"
 
-    # Closed bindings are ignored; a live binding is reused idempotently.
-    existing_rows.append({
-        "id": "old-closed-id",
-        "provider": "herdr-pi",
-        "status": "closed",
-        "labels": {"ade.herdr-terminal": "term_aiuse_1"},
-    })
-    existing_rows.append({
-        "id": "11111111-2222-3333-4444-555555555555",
-        "provider": "herdr-pi",
-        "status": "idle",
-        "labels": {"ade.herdr-terminal": "term_aiuse_1"},
-    })
+    # Closed, error, and mismatched-provider bindings are ignored; a live matching binding is reused.
+    existing_rows.extend([
+        {
+            "id": "old-closed-id",
+            "provider": "herdr-pi",
+            "status": "closed",
+            "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+        },
+        {
+            "id": "old-error-id",
+            "provider": "herdr-pi",
+            "status": "error",
+            "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+        },
+        {
+            "id": "wrong-provider-id",
+            "provider": "herdr-generic",
+            "status": "idle",
+            "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+        },
+        {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "provider": "herdr-pi/native-default",
+            "status": "idle",
+            "labels": {"ade.herdr-terminal": "term_aiuse_1"},
+        },
+    ])
     reused = mod.bind_herdr_agent(tab="aiuse-src")
     assert reused["agentId"] == "11111111-2222-3333-4444-555555555555"
     assert reused["reused"] is True
     assert len(rpc_calls) == 1  # no duplicate create_agent_request
+
+    # --fresh skips reuse and calls create_agent_request again.
+    fresh = mod.bind_herdr_agent(tab="aiuse-src", fresh=True)
+    assert fresh["reused"] is False
+    assert len(rpc_calls) == 2
 
 
 def test_herdr_bind_uses_herdr_generic_for_claude_and_refuses_plain_shells(tmp_path: Path, monkeypatch) -> None:
@@ -257,26 +275,20 @@ def test_herdr_bind_uses_herdr_generic_for_claude_and_refuses_plain_shells(tmp_p
     )
     monkeypatch.setenv("ADE_HERDR_BIN", str(herdr_bin))
     mod = _load_xmsg_module()
+    real_pc = mod._load_paseo_client_module()
 
     rpc_calls: list[dict] = []
 
     class FakeWs:
+        def fetch_agents(self, include_archived=False, labels=None):
+            return []
         def rpc(self, msg, timeout=None):
             rpc_calls.append(msg)
             return {"agent": {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}, []
         def close(self):
             pass
 
-    class FakeClient:
-        def fetch_agents(self, include_archived=False, labels=None):
-            return []
-        def _ws(self):
-            return FakeWs()
-
-    class FakeModule:
-        PaseoClient = FakeClient
-
-    monkeypatch.setattr(mod, "_load_paseo_client_module", lambda: FakeModule)
+    monkeypatch.setattr(real_pc.PaseoClient, "_ws", lambda self: FakeWs())
 
     info = mod.bind_herdr_agent(tab="claude-tab")
     assert info["provider"] == "herdr-generic"
@@ -287,6 +299,15 @@ def test_herdr_bind_uses_herdr_generic_for_claude_and_refuses_plain_shells(tmp_p
         assert False, "plain shell pane must be refused"
     except RuntimeError as exc:
         assert "no detected agent" in str(exc)
+
+
+def test_herdr_bind_cli_rejects_empty_selector_values(monkeypatch) -> None:
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    r = _run("herdr-bind", "--tab", "")
+    assert r.returncode == 2 and "must not be empty" in r.stderr
+    r2 = _run("herdr-bind", "--pane", "   ")
+    assert r2.returncode == 2 and "must not be empty" in r2.stderr
 
 
 def test_to_paseo_from_herdr_stamps_paseo_agent_id_and_reply_ack(tmp_path: Path, monkeypatch) -> None:

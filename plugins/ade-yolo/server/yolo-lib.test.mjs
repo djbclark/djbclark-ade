@@ -185,7 +185,7 @@ test("attach-only: bare herdr-omp/herdr-pi with a bind passes; non-string termin
 });
 test("herdr-omp and herdr-pi create WITHOUT the bind option launches a process: not attach-only, still refuses",async()=>{
   for(const provider of ["herdr-omp","herdr-pi"]){
-    for(const providerOptions of [undefined,{},{herdrBind:null},{herdrBind:{}},{herdrBind:{terminalId:""}},{herdrBind:"t1"}])
+    for(const providerOptions of [undefined,{},{herdrBind:null},{herdrBind:{}},{herdrBind:{terminalId:""}},{herdrBind:{terminalId:"   "}},{herdrBind:"t1"}])
       assert.throws(()=>planYoloPatch({provider:`${provider}/native-default`,providerOptions},{},row(provider,[])),/no source-backed/);
     const hooks={}; registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}});
     await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:`${provider}/native-default`,cwd:"/repo"}}},{paseo:{providers:{snapshot:async()=>({entries:[row(provider,[])]})}}}),/no source-backed/);

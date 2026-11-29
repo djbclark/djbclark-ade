@@ -53,7 +53,7 @@ export function isAttachOnlyCreate(config) {
   if (!isAttachOnly(config?.provider)) return false;
   if (!ATTACH_OR_LAUNCH.has(providerId(config.provider))) return true;
   const bind = config.providerOptions?.[HERDR_BIND_OPTION];
-  return typeof bind?.terminalId === "string" && bind.terminalId !== "";
+  return typeof bind?.terminalId === "string" && bind.terminalId.trim() !== "";
 }
 export const ATTACH_ONLY_NOTE = "attach-only: mode decided by the pane's launch";
 export function shouldSkip(metadata) {

@@ -40,6 +40,7 @@ HERDR_PANE_LABEL = "ade.herdr-pane"
 HERDR_TAB_LABEL = "ade.herdr-tab"
 HERDR_SUBPROCESS_TIMEOUT_S = 15.0
 HERDR_RPC_TIMEOUT_S = 20.0
+REUSABLE_STATUSES = frozenset({"idle", "running", "initializing"})
 
 
 def _write_temp(path: Path, text: str) -> str:
@@ -191,6 +192,7 @@ def bind_herdr_agent(
     terminal: str | None = None,
     self_pane: bool = False,
     title: str | None = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Idempotently bind a live Herdr agent pane to a Paseo agent via `herdr-pi` or `herdr-generic`."""
     agent_info, tab_label = _resolve_herdr_agent(
@@ -205,43 +207,45 @@ def bind_herdr_agent(
     pc = _load_paseo_client_module()
     client = pc.PaseoClient()
 
-    # Reuse an existing live (unarchived, non-closed) binding for this exact terminal_id.
-    existing = client.fetch_agents(include_archived=False, labels={HERDR_TERMINAL_LABEL: terminal_id})
-    for row in existing:
-        if not isinstance(row, dict):
-            continue
-        row_id = str(row.get("id") or "").strip()
-        row_provider = str(row.get("provider") or "").strip()
-        row_status = str(row.get("status") or "").strip().lower()
-        row_labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
-        if (
-            row_id
-            and row_status != "closed"
-            and row_provider.startswith("herdr-")
-            and row_labels.get(HERDR_TERMINAL_LABEL) == terminal_id
-        ):
-            return {
-                "agentId": row_id,
-                "provider": row_provider,
-                "terminalId": terminal_id,
-                "paneId": pane_id,
-                "tab": tab_label,
-                "cwd": cwd,
-                "reused": True,
-            }
-
-    effective_title = (title or "").strip() or (
-        f"{tab_label} (Herdr {agent_kind})" if tab_label else f"Herdr {agent_kind} ({pane_id})"
-    )
-    labels: dict[str, str] = {
-        HERDR_TERMINAL_LABEL: terminal_id,
-        HERDR_PANE_LABEL: pane_id,
-    }
-    if tab_label:
-        labels[HERDR_TAB_LABEL] = tab_label
-
     ws = client._ws()
     try:
+        if not fresh:
+            # Reuse an existing live (unarchived, active-status, matching-provider) binding for this terminal_id.
+            existing = ws.fetch_agents(include_archived=False, labels={HERDR_TERMINAL_LABEL: terminal_id})
+            for row in existing:
+                if not isinstance(row, dict):
+                    continue
+                row_id = str(row.get("id") or "").strip()
+                row_provider_raw = str(row.get("provider") or "").strip()
+                row_provider = row_provider_raw.split("/", 1)[0]
+                row_status = str(row.get("status") or "").strip().lower()
+                row_labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
+                if (
+                    row_id
+                    and row_status in REUSABLE_STATUSES
+                    and row_provider == provider
+                    and row_labels.get(HERDR_TERMINAL_LABEL) == terminal_id
+                ):
+                    return {
+                        "agentId": row_id,
+                        "provider": row_provider_raw,
+                        "terminalId": terminal_id,
+                        "paneId": pane_id,
+                        "tab": tab_label,
+                        "cwd": cwd,
+                        "reused": True,
+                    }
+
+        effective_title = (title or "").strip() or (
+            f"{tab_label} (Herdr {agent_kind})" if tab_label else f"Herdr {agent_kind} ({pane_id})"
+        )
+        labels: dict[str, str] = {
+            HERDR_TERMINAL_LABEL: terminal_id,
+            HERDR_PANE_LABEL: pane_id,
+        }
+        if tab_label:
+            labels[HERDR_TAB_LABEL] = tab_label
+
         resp, _ = ws.rpc(
             {
                 "type": "create_agent_request",
@@ -279,7 +283,12 @@ def bind_herdr_agent(
 
 
 def cmd_herdr_bind(args: argparse.Namespace) -> int:
-    selectors = sum(bool(x) for x in (args.tab, args.pane, args.terminal, args.self_pane))
+    named = [("tab", args.tab), ("pane", args.pane), ("terminal", args.terminal)]
+    for flag, val in named:
+        if val is not None and not val.strip():
+            print(f"xmsg: --{flag} must not be empty", file=sys.stderr)
+            return EXIT_USAGE
+    selectors = sum(val is not None for _, val in named) + int(bool(args.self_pane))
     if selectors > 1:
         print("xmsg: specify at most one of --tab, --pane, --terminal, or --self", file=sys.stderr)
         return EXIT_USAGE
@@ -292,11 +301,12 @@ def cmd_herdr_bind(args: argparse.Namespace) -> int:
             return EXIT_USAGE
     try:
         info = bind_herdr_agent(
-            tab=args.tab,
-            pane=args.pane,
-            terminal=args.terminal,
+            tab=args.tab.strip() if args.tab is not None else None,
+            pane=args.pane.strip() if args.pane is not None else None,
+            terminal=args.terminal.strip() if args.terminal is not None else None,
             self_pane=use_self,
             title=args.title,
+            fresh=bool(args.fresh),
         )
     except Exception as exc:
         print(f"xmsg: herdr-bind failed: {exc}", file=sys.stderr)
@@ -376,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     hb.add_argument("--terminal", help="Herdr terminal_id (e.g. term_...)")
     hb.add_argument("--self", dest="self_pane", action="store_true", help="bind the caller's own HERDR_PANE_ID")
     hb.add_argument("--title", help="optional Paseo agent title when creating a new binding")
+    hb.add_argument("--fresh", action="store_true", help="skip reusing an existing binding and create a new one")
     hb.add_argument("--json", dest="as_json", action="store_true", help="output JSON metadata instead of just the agent ID")
     p = sub.add_parser("to-paseo", help="message a Paseo agent; the ack comes back from the peer")
     p.add_argument("--from-herdr", action="store_true", help="bind/reuse caller's Herdr pane via herdr-pi/herdr-generic and stamp PASEO_AGENT_ID")
