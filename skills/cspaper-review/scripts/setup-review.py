@@ -27,7 +27,7 @@ def verified(broker):
     return subprocess.run([
         broker, "run", "--reason", "verify CSPaper key enrollment", "--", sys.executable,
         "-I", "-c",
-        'import os, re, sys; sys.exit(not bool(re.fullmatch(r"[A-Za-z0-9_-]+", '
+        'import os, re, sys; sys.exit(not bool(re.fullmatch(r"csp_live_[A-Za-z0-9_-]+", '
         'os.environ.get("CSPAPER_API_KEY", ""))))',
     ], env=env).returncode == 0
 
@@ -55,7 +55,7 @@ def main():
         if result.returncode:
             return result.returncode
         if not verified(broker):
-            print("The broker did not return a usable CSPaper key.", file=sys.stderr)
+            print("The broker did not return a key with CSPaper's documented csp_live_ prefix.", file=sys.stderr)
             return 1
     print("CSPaper key is present. Sign in to arXiv separately in your browser.")
 
