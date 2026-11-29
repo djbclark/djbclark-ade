@@ -1934,18 +1934,19 @@ class Service:
                     record['native_error'] = native_error_record('agent archive', error)
                     if other and record['native_error'].get('code') == AGENT_RUNNING:
                         record['native_error']['code'] = ARCHIVE_RESOLVED_OTHER_AGENT  # not a wait: ends the guard's redirect
+                    is_running_refusal = (
+                        not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                    )
+                    if is_running_refusal and isinstance(record.get('transcript_capture'), dict):
+                        # Persist stale invalidation atomically in the SAME save as the refusal so a crash
+                        # between saves can never leave a stale capture looking current on restart.
+                        record['transcript_capture'] = {**record['transcript_capture'], 'stale': True}
                     self.save(target, record)  # one save: a kill between two would leave the waiting code
-                    if (not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING):
+                    if is_running_refusal:
                         # The predecessor started a turn after our last sample (peer messages wake it); Paseo
-                        # archived nothing. Mark any earlier pre-archive capture stale so the next idle attempt
-                        # captures the new work, then wait for stable idle again inside the same overall bound.
+                        # archived nothing. Wait for stable idle again inside the same overall bound; the
+                        # sleep keeps time moving even with --stable 0.
                         refused_running += 1
-                        if isinstance(record.get('transcript_capture'), dict):
-                            record['transcript_capture'] = {**record['transcript_capture'], 'stale': True}
-                            try:
-                                self.save(target, record)
-                            except OSError:
-                                pass
                         self.progress(f'predecessor {record["predecessor"]}: archive answered {AGENT_RUNNING}; waiting again')
                         now = self.clock()
                         if now >= deadline:
@@ -2000,9 +2001,14 @@ class Service:
         """Best-effort pre-archive (or post-archive recovery) Paseo transcript capture.
 
         Calls `ade_transcript_capture.capture_agent` via loopback MCP `get_agent_activity`
+        (with a bounded 2 s destination lock timeout so contention never blocks retirement)
         and stores the summary under `record['transcript_capture']`. Never fails `finish`."""
         existing = record.get('transcript_capture')
-        if (not refresh and isinstance(existing, dict) and not existing.get('stale')
+        recorded_refusal = (
+            isinstance(record.get('native_error'), dict)
+            and record['native_error'].get('code') == AGENT_RUNNING
+        )
+        if (not refresh and not recorded_refusal and isinstance(existing, dict) and not existing.get('stale')
                 and existing.get('status') in ('captured', 'unchanged', 'preserved_existing')):
             return existing
         if self.env.get('ADE_DISABLE_PRE_ARCHIVE_CAPTURE') == '1':
@@ -2014,20 +2020,9 @@ class Service:
             try:
                 if self.transcript_capturer is not None:
                     res = self.transcript_capturer(predecessor)
-                elif self.runner is not subprocess.run:
-                    info = {'status': 'skipped-stub-runner'}
-                    res = None
-                else:
-                    cap = _load_sibling('ade_transcript_capture')
-                    pc = _load_sibling('ade_paseo_client')
-                    client = pc.PaseoClient(paseo_home=self.home, env=self.env, timeout=10.0)
-                    res = cap.capture_agent(
-                        predecessor,
-                        client=client,
-                        store_dir=cap.default_capture_dir(self.env),
-                    )
-                if res is not None:
-                    if isinstance(res, dict):
+                    if not isinstance(res, dict):
+                        info = {'status': 'error', 'error': 'transcript capturer returned non-dict'}
+                    else:
                         info = {
                             'status': str(res.get('status') or 'captured'),
                             'path': res.get('path'),
@@ -2036,8 +2031,26 @@ class Service:
                             'content_sha256': res.get('content_sha256'),
                             'captured_at': res.get('captured_at'),
                         }
-                    else:
-                        info = {'status': 'error', 'error': 'transcript capturer returned non-dict'}
+                elif self.runner is not subprocess.run:
+                    info = {'status': 'skipped-stub-runner'}
+                else:
+                    cap = _load_sibling('ade_transcript_capture')
+                    pc = _load_sibling('ade_paseo_client')
+                    client = pc.PaseoClient(paseo_home=self.home, env=self.env, timeout=10.0)
+                    res = cap.capture_agent(
+                        predecessor,
+                        client=client,
+                        store_dir=cap.default_capture_dir(self.env),
+                        lock_timeout=2.0,
+                    )
+                    info = {
+                        'status': str(res.get('status') or 'captured'),
+                        'path': res.get('path'),
+                        'update_count': res.get('update_count'),
+                        'content_bytes': res.get('content_bytes'),
+                        'content_sha256': res.get('content_sha256'),
+                        'captured_at': res.get('captured_at'),
+                    }
             except Exception as error:
                 info = {'status': 'error', 'error': bounded(f'{type(error).__name__}: {error}', 240)}
         record['transcript_capture'] = info

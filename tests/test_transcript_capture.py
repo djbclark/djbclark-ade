@@ -166,6 +166,14 @@ def test_capture_live_archived_real_snapshot_metadata_and_coverage_guards(tmp_pa
     assert cap.load_capture(aid, store_dir=store)["content"] == full_text
     assert cap.load_capture(aid, store_dir=store)["limit"] is None
 
+    # R2 Finding 1: Limited feed with HIGHER raw updateCount AND LARGER bytes STILL MUST NOT overwrite full capture
+    bigger_limited = "Showing 10 of 120 activities\n\n" + ("huge recent reply " * 40)
+    assert len(bigger_limited) > len(full_text)
+    client.activities[aid] = {"agentId": aid, "updateCount": 120, "content": bigger_limited, "serverId": "srv_local"}
+    preserved_bigger = cap.capture_agent(aid, client=client, store_dir=store, limit=10)
+    assert preserved_bigger["status"] == "preserved_existing"
+    assert cap.load_capture(aid, store_dir=store)["content"] == full_text
+
     # Empty capture does not clobber richer capture
     client.activities[aid] = {"agentId": aid, "updateCount": 0, "content": ""}
     preserved_empty = cap.capture_agent(aid, client=client, store_dir=store)
@@ -345,8 +353,61 @@ def test_batch_capture_paginated_filters_and_mcp_cap_error(tmp_path):
 
 
 def test_tty_sanitizer_strips_ansi_and_control_chars():
-    raw = "hello \x1b[31mRED\x1b[0m\x07\x08\n\tworld\x1b]0;pwn\x07"
-    assert cap._sanitize_for_tty(raw) == "hello RED\n\tworld"
+    raw = "hello \x1b[31mRED\x1b[0m\x07\x08\x9b31mC1\n\tworld\x1b]0;pwn\x07"
+    assert cap._sanitize_for_tty(raw) == "hello RED31mC1\n\tworld"
+
+
+def test_out_rejects_writable_dir_and_bounded_lock_timeout_and_bg_filter(tmp_path):
+    aid = "agent-r3"
+    client = FakeClient(
+        agents=[
+            {"id": "fg-1", "background": False, "updatedAt": "2026-11-29T01:00:00Z"},
+            {"id": "bg-1", "background": True, "updatedAt": "2026-11-29T01:00:00Z"},
+        ],
+        activities={
+            aid: {"agentId": aid, "updateCount": 5, "content": "ok", "serverId": "srv_1"},
+            "fg-1": {"agentId": "fg-1", "updateCount": 2, "content": "fg"},
+            "bg-1": {"agentId": "bg-1", "updateCount": 2, "content": "bg"},
+        },
+    )
+
+    # R2 Finding 4: --out into a group-writable directory is rejected
+    writable = tmp_path / "group-writable"
+    writable.mkdir()
+    os.chmod(writable, 0o775)
+    with pytest.raises(cap.CaptureError, match="unsafe permissions"):
+        cap.capture_agent(aid, client=client, out_path=writable / "out.json")
+
+    # R2 Finding 3: batch --no-background excludes background agents even when include_archived=True
+    import datetime
+
+    bg_store = tmp_path / "bg-store"
+    res = cap.batch_capture(
+        client=client,
+        store_dir=bg_store,
+        include_archived=True,
+        include_background=False,
+        now_dt=datetime.datetime(2026, 11, 29, 2, 0, tzinfo=datetime.timezone.utc),
+    )
+    assert res["captured"] == 1
+    assert [r["agent_id"] for r in cap.list_captures(store_dir=bg_store)] == ["fg-1"]
+
+    # R2 Finding 2: bounded lock_timeout fails fast on lock contention instead of hanging
+    lock_store = tmp_path / "lock-store"
+    lock_store.mkdir(mode=0o700)
+    dfd = cap._open_dir(lock_store, create=False, require_private=True)
+    try:
+        with cap._destination_lock(dfd, f"{aid}.json"):
+            t0 = time.monotonic()
+            with pytest.raises(cap.CaptureError, match="destination lock busy"):
+                cap.capture_agent(aid, client=client, store_dir=lock_store, lock_timeout=0.05)
+            assert time.monotonic() - t0 < 2.0
+    finally:
+        os.close(dfd)
+
+    # Defensive: mismatched serverId rejected before writing
+    with pytest.raises(cap.CaptureError, match="mismatched serverId"):
+        cap.capture_agent(aid, client=client, store_dir=lock_store, server_id="srv_other")
 
 
 def _make_finish_fixture(tmp_path, pred_id, succ_id, events, *, archive_refusals=0):
@@ -541,3 +602,59 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
     out2 = svc.finish(target, stable=0, timeout=0)
     assert out2["transcript_capture"]["status"] == "captured"
     assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "post-archive recovery"
+
+
+def test_self_session_finish_restart_after_recorded_agent_running_refreshes_capture(tmp_path):
+    """R2 Finding 5: even if a process died after saving AGENT_RUNNING (with or without stale flag),
+    a fresh Service restart treats the prior capture as stale and refreshes it."""
+    events = []
+    capture_dir = tmp_path / "captures"
+    pred_id = "77777777-7777-4777-8777-777777777777"
+    succ_id = "88888888-8888-4888-8888-888888888888"
+    state_dir, paseo_home, _ckpt, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
+
+    # Simulate legacy/crashed record: prior capture succeeded, AGENT_RUNNING refusal persisted, no stale flag
+    record["transcript_capture"] = {
+        "status": "captured",
+        "path": str(capture_dir / f"{pred_id}.json"),
+        "update_count": 5,
+        "content_bytes": 10,
+        "content_sha256": "0" * 64,
+    }
+    record["native_error"] = {
+        "op": "agent archive",
+        "code": "AGENT_RUNNING",
+        "rc": 1,
+        "stderr_tail": "",
+        "message": "agent is running",
+    }
+
+    def fresh_capturer(agent_id):
+        events.append(("capture_refresh", agent_id))
+        return cap.capture_agent(
+            agent_id,
+            client=FakeClient(
+                activities={agent_id: {"agentId": agent_id, "updateCount": 25, "content": "post-restart capture"}}
+            ),
+            store_dir=capture_dir,
+        )
+
+    svc = ss.Service(
+        state_dir,
+        paseo_home,
+        env={"PASEO_AGENT_ID": succ_id, "ADE_TRANSCRIPT_CAPTURE_DIR": str(capture_dir)},
+        runner=fake_runner,
+        verifier=lambda _plan, _row: {"ok": True},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+        transcript_capturer=fresh_capturer,
+    )
+    target = state_dir / f"handoff-{pred_id}.json"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    svc.save(target, record)
+
+    out = svc.finish(target, stable=0, timeout=0)
+    assert out["status"] == "archived"
+    assert ("capture_refresh", pred_id) in events
+    assert out["transcript_capture"]["update_count"] == 25
+    assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "post-restart capture"

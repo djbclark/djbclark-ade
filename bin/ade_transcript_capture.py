@@ -25,6 +25,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
@@ -79,8 +80,10 @@ def _utc_now() -> str:
 def _open_dir(target_dir: Path, *, create: bool = True, require_private: bool = True) -> int:
     """Open `target_dir` safely with O_DIRECTORY|O_NOFOLLOW.
 
-    When `require_private=True` (default for the capture store), rejects any dir
-    not owned by the caller or having any group/other permission bits (`0o077`).
+    Always verifies the directory is owned by the caller and not group/world-writable
+    (`0o022`). When `require_private=True` (default capture store), also rejects
+    group/other read/exec bits (`0o077`). Intermediate ancestor symlinks are resolved
+    by the OS, so parent paths assume trusted ancestors.
     """
     if target_dir.is_symlink():
         raise CaptureError(f"capture directory must not be a symlink: {target_dir}")
@@ -100,13 +103,13 @@ def _open_dir(target_dir: Path, *, create: bool = True, require_private: bool = 
         st = os.fstat(dfd)
         if not stat.S_ISDIR(st.st_mode):
             raise CaptureError(f"capture directory is not a directory: {target_dir}")
-        if require_private:
-            if st.st_uid != os.getuid():
-                raise CaptureError(f"capture store is not owned by current user: {target_dir}")
-            if st.st_mode & 0o077:
-                raise CaptureError(
-                    f"capture store has unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {target_dir}"
-                )
+        if st.st_uid != os.getuid():
+            raise CaptureError(f"capture directory is not owned by current user: {target_dir}")
+        forbidden = 0o077 if require_private else 0o022
+        if st.st_mode & forbidden:
+            raise CaptureError(
+                f"capture directory has unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {target_dir}"
+            )
     except Exception:
         os.close(dfd)
         raise
@@ -114,8 +117,12 @@ def _open_dir(target_dir: Path, *, create: bool = True, require_private: bool = 
 
 
 @contextlib.contextmanager
-def _destination_lock(dfd: int, filename: str) -> Iterator[None]:
-    """Serialize read/compare/replace for `filename` via a private per-target flock."""
+def _destination_lock(dfd: int, filename: str, *, lock_timeout: Optional[float] = None) -> Iterator[None]:
+    """Serialize read/compare/replace for `filename` via a private per-target flock.
+
+    When `lock_timeout` is provided (seconds >= 0), acquires nonblocking in a bounded
+    loop and raises `CaptureError` if contention persists past the deadline.
+    """
     lock_name = f".{filename}.lock"
     flags = (
         os.O_RDWR
@@ -138,7 +145,19 @@ def _destination_lock(dfd: int, filename: str) -> Iterator[None]:
             raise CaptureError(
                 f"lock file has unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {lock_name}"
             )
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if lock_timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, float(lock_timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise CaptureError(f"destination lock busy for {filename}") from None
+                    time.sleep(min(0.02, deadline - now))
         try:
             yield
         finally:
@@ -278,7 +297,14 @@ def _is_coverage_downgrade(
     new_count: int,
     new_bytes: int,
 ) -> bool:
-    """Return True if replacing `existing` with the new capture would lose coverage."""
+    """Return True if replacing `existing` with the new capture would lose coverage.
+
+    Paseo reports raw `timeline.length` as `updateCount` even when `--limit` truncates
+    returned activities, and a single newer long message can exceed older byte size.
+    Therefore a capped capture (`new_limit is not None`) never replaces an unlimited
+    capture (`old_limit is None`), and a smaller explicit limit never replaces a larger
+    explicit limit, regardless of raw count or byte size, unless `--force` is passed.
+    """
     old_bytes = int(existing["content_bytes"])
     old_count = int(existing["update_count"])
     old_limit = existing.get("limit")
@@ -288,19 +314,12 @@ def _is_coverage_downgrade(
         return True
     if new_count < old_count:
         return True
-    # Paseo reports raw timeline.length as updateCount even when --limit truncates output.
-    if new_count == old_count:
-        if old_limit is None and new_limit is not None:
-            return True
-        if old_limit is not None and new_limit is not None and new_limit < old_limit:
-            return True
-        if old_limit == new_limit and new_bytes < old_bytes:
-            return True
-    else:
-        # Even if timeline grew slightly, a capped fetch must not silently replace an unlimited capture
-        # with strictly smaller byte coverage unless --force is passed.
-        if old_limit is None and new_limit is not None and new_bytes < old_bytes:
-            return True
+    if old_limit is None and new_limit is not None:
+        return True
+    if old_limit is not None and new_limit is not None and new_limit < old_limit:
+        return True
+    if new_count == old_count and old_limit == new_limit and new_bytes < old_bytes:
+        return True
     return False
 
 
@@ -371,9 +390,12 @@ def _summary_of(record: Mapping[str, Any], path: Path, status: str) -> Dict[str,
 
 
 def _sanitize_for_tty(text: str) -> str:
-    """Strip ANSI escape sequences and non-whitespace ASCII control characters for TTY display."""
+    """Strip ANSI escape sequences and C0/C1 control characters for TTY display."""
     cleaned = _ANSI_ESC_RE.sub("", text)
-    return "".join(ch for ch in cleaned if ch in ("\n", "\t") or (ord(ch) >= 0x20 and ord(ch) != 0x7F))
+    return "".join(
+        ch for ch in cleaned
+        if ch in ("\n", "\t") or (ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F))
+    )
 
 
 def capture_agent(
@@ -385,6 +407,7 @@ def capture_agent(
     limit: Optional[int] = None,
     server_id: Optional[str] = None,
     force: bool = False,
+    lock_timeout: Optional[float] = None,
     now_fn: Callable[[], str] = _utc_now,
 ) -> Dict[str, Any]:
     """Capture one Paseo agent's activity feed atomically and return its summary."""
@@ -398,16 +421,21 @@ def capture_agent(
     if not isinstance(activity, Mapping):
         raise CaptureError("get_agent_activity returned non-object response")
     resp_aid = activity.get("agentId")
-    if resp_aid is not None and resp_aid != aid:
-        raise CaptureError(f"get_agent_activity returned mismatched agentId ({resp_aid!r} != {aid!r})")
+    if not isinstance(resp_aid, str) or resp_aid != aid:
+        raise CaptureError(f"get_agent_activity returned missing or mismatched agentId ({resp_aid!r} != {aid!r})")
     content = activity.get("content")
     if not isinstance(content, str):
         raise CaptureError("get_agent_activity returned non-string content")
-    raw_count = activity.get("updateCount", 0)
+    if "updateCount" not in activity:
+        raise CaptureError("get_agent_activity omitted updateCount")
+    raw_count = activity["updateCount"]
     if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
         raise CaptureError("get_agent_activity returned invalid updateCount")
     mode_id = activity.get("currentModeId") if isinstance(activity.get("currentModeId"), str) else None
-    resp_server = activity.get("serverId") if isinstance(activity.get("serverId"), str) else sid
+    raw_resp_server = activity.get("serverId")
+    if sid is not None and isinstance(raw_resp_server, str) and raw_resp_server and raw_resp_server != sid:
+        raise CaptureError(f"get_agent_activity returned mismatched serverId ({raw_resp_server!r} != {sid!r})")
+    resp_server = raw_resp_server if isinstance(raw_resp_server, str) and raw_resp_server else sid
 
     inspect_row: Optional[Mapping[str, Any]] = None
     if sid is None:
@@ -447,7 +475,7 @@ def capture_agent(
         full_path = target_dir / target_name
 
     try:
-        with _destination_lock(dfd, target_name):
+        with _destination_lock(dfd, target_name, lock_timeout=lock_timeout):
             raw_existing = _read_regular_at(dfd, target_name)
             existing: Optional[Dict[str, Any]] = None
             if raw_existing is not None:
@@ -588,6 +616,14 @@ def batch_capture(
     for row in agents:
         if not isinstance(row, Mapping):
             continue
+        if not include_background:
+            is_bg = bool(
+                row.get("background")
+                or row.get("isBackground")
+                or row.get("workspaceBackground")
+            )
+            if is_bg:
+                continue
         aid = row.get("id") or row.get("agentId") or row.get("Id")
         if not isinstance(aid, str) or not aid:
             continue
@@ -708,8 +744,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.json:
                 print(json.dumps(rows, ensure_ascii=False, indent=2))
             else:
+                is_tty = sys.stdout.isatty()
                 for r in rows:
                     title = r.get("title") or ""
+                    if is_tty:
+                        title = _sanitize_for_tty(title)
                     print(
                         f"{r['agent_id']}  updates={r['update_count']}  "
                         f"bytes={r['content_bytes']}  {r['captured_at']}  {title}"
