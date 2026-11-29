@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Starter template for deterministic, operator-runnable Python scripts (skills/operator-script).
+
+Copy this file into your repository, rename it, and customize:
+  1. SCRIPT_NAME, DEFAULT_REASON, and your preflight checks (`preflight_checks`).
+  2. The deterministic work step (`execute`).
+  3. The post-flight measurement step (`measure`) — always measure real runtime properties
+     (expiry, file mode, live probe) rather than assuming exit 0 implies durability.
+
+Secret invariant: secrets move `vault -> process memory -> vault` via `sudo-secretspec get`
+(captured stdout, never echoed) and `sudo-secretspec set` (stdin only, never argv/file/log).
+
+Exit codes:
+  0  ok (preflight, execute, and post-flight measurement passed)
+  2  usage or invalid input argument/file
+  3  preflight failed (named cause + exact fix line printed)
+  4  operator cancelled, denied, or timed out
+  5  external operation or protocol exchange failed
+  6  storing credential or persisting state failed
+  7  post-flight verification / measurement failed
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, NoReturn, Sequence
+
+SCRIPT_NAME = "operator-script-template"
+DEFAULT_REASON = f"{SCRIPT_NAME}: operator-run workflow"
+DEFAULT_TIMEOUT_SEC = 45
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_PREFLIGHT = 3
+EXIT_CANCELLED = 4
+EXIT_OPERATION = 5
+EXIT_STORE = 6
+EXIT_VERIFY = 7
+
+_SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+class StepError(RuntimeError):
+    """Structured failure with a deterministic exit code and optional operator fix hint."""
+
+    def __init__(self, code: int, message: str, *, fix: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.fix = fix
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """One verified post-flight fact (non-secret) and optional operator warning."""
+
+    label: str
+    value: str
+    warning: str | None = None
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def die(code: int, msg: str, *, fix: str | None = None) -> NoReturn:
+    print(f"{SCRIPT_NAME}: {msg}", file=sys.stderr, flush=True)
+    if fix:
+        print(f"  fix: {fix}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def sha8(value: str) -> str:
+    """Return a short non-secret SHA-256 fingerprint prefix (8 lowercase hex chars)."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+
+
+def _validate_secret_name(name: str) -> str:
+    if not isinstance(name, str) or not _SECRET_NAME_RE.fullmatch(name):
+        raise StepError(EXIT_USAGE, f"invalid secret name: {name!r}")
+    return name
+
+
+def validate_agent_id(agent_id: str) -> str:
+    """Accept only canonical lowercase/standard UUID strings; reject options and whitespace."""
+    if not isinstance(agent_id, str) or agent_id != agent_id.strip() or agent_id.startswith("-"):
+        raise StepError(EXIT_USAGE, f"invalid Paseo agent id: {agent_id!r}")
+    try:
+        parsed = uuid.UUID(agent_id)
+    except ValueError as exc:
+        raise StepError(EXIT_USAGE, f"invalid Paseo agent id (not a UUID): {agent_id!r}") from exc
+    if str(parsed) != agent_id.lower():
+        raise StepError(EXIT_USAGE, f"non-canonical Paseo agent id: {agent_id!r}")
+    return str(parsed)
+
+
+def ss_cmd(override: str | None = None) -> str:
+    candidates = (
+        [override]
+        if override
+        else [
+            shutil.which("sudo-secretspec"),
+            "/usr/local/bin/sudo-secretspec",
+            "/opt/homebrew/bin/sudo-secretspec",
+            "/run/current-system/sw/bin/sudo-secretspec",
+        ]
+    )
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise StepError(
+        EXIT_PREFLIGHT,
+        "sudo-secretspec executable not found",
+        fix="install sudo-secretspec or pass --secretspec-bin PATH",
+    )
+
+
+def ss_get(
+    name: str,
+    reason: str,
+    *,
+    secretspec_bin: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> str:
+    """Read one declared secret into memory (stdin /dev/null, stderr discarded, never echoed)."""
+    _validate_secret_name(name)
+    exe = ss_cmd(secretspec_bin)
+    try:
+        res = subprocess.run(
+            [exe, "get", name, "--reason", reason],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"failed to read {name} via sudo-secretspec ({type(exc).__name__})",
+            fix=f"verify sudo-secretspec health and that {name} is declared/set",
+        ) from exc
+    if res.returncode != 0:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"sudo-secretspec get {name} exited {res.returncode}",
+            fix=f"declare and set {name} via sudo-secretspec add/set before re-running",
+        )
+    val = (res.stdout or "").strip()
+    if not val:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"{name} is declared but empty in sudo-secretspec",
+            fix=f"populate {name} via sudo-secretspec set {name} --reason ...",
+        )
+    return val
+
+
+def ss_set(
+    name: str,
+    value: str,
+    reason: str,
+    *,
+    secretspec_bin: str | None = None,
+    dry_run: bool = False,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> None:
+    """Store one secret via stdin only (never argv, never temp file, never echoed)."""
+    _validate_secret_name(name)
+    if not value:
+        raise StepError(EXIT_STORE, f"refusing to store empty value for {name}")
+    if dry_run:
+        say(f"  [dry-run] vault: would store {name} ({len(value)} chars, sha8 {sha8(value)})")
+        return
+    exe = ss_cmd(secretspec_bin)
+    try:
+        res = subprocess.run(
+            [exe, "set", name, "--reason", reason],
+            input=value.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StepError(
+            EXIT_STORE,
+            f"storing {name} via sudo-secretspec failed ({type(exc).__name__})",
+        ) from exc
+    if res.returncode != 0:
+        raise StepError(
+            EXIT_STORE,
+            f"sudo-secretspec set {name} exited {res.returncode}",
+            fix=f"ensure {name} is declared (`sudo-secretspec add {name} --optional ...`) and retry",
+        )
+    say(f"  vault: stored {name} ({len(value)} chars, sha8 {sha8(value)})")
+
+
+def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_run: bool = False) -> None:
+    """Atomically stage, fchmod(0600), fsync, and replace a private file."""
+    if dry_run:
+        say(f"  [dry-run] would write {target} ({len(content.encode('utf-8'))} bytes, mode {oct(mode)})")
+        return
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except OSError as exc:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise StepError(EXIT_STORE, f"atomic write to {target} failed: {exc}") from exc
+
+
+def notify_agent(
+    agent_id: str | None,
+    message: str,
+    *,
+    paseo_bin: str | None = None,
+    dry_run: bool = False,
+    timeout: int = 15,
+) -> bool:
+    """Send a boring non-secret summary (state, lengths, sha8 only) to the owning Paseo agent."""
+    if not agent_id:
+        return False
+    canonical_id = validate_agent_id(agent_id)
+    clean_msg = _CTRL_RE.sub(" ", message).strip()
+    if not clean_msg or clean_msg.startswith("-"):
+        clean_msg = f"{SCRIPT_NAME}: {clean_msg}"
+    if dry_run:
+        say(f"  [dry-run] notify {canonical_id}: {clean_msg}")
+        return True
+    exe = paseo_bin or shutil.which("paseo") or "/opt/homebrew/bin/paseo"
+    if not (exe and os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        say(f"  warning: paseo CLI not found ({exe}); skipped notification to {canonical_id}")
+        return False
+    try:
+        res = subprocess.run(
+            [exe, "send", "--json", "--no-wait", "--", canonical_id, clean_msg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        say(f"  warning: paseo send to {canonical_id} timed out or failed")
+        return False
+    # Paseo returns 0 (delivered) or 5 (accepted and queued for delivery).
+    if res.returncode not in (0, 5):
+        say(f"  warning: paseo send to {canonical_id} exited {res.returncode}")
+        return False
+    say(f"  notify: queued summary to {canonical_id}")
+    return True
+
+
+def run_preflight(checks: Sequence[tuple[str, Callable[[], None]]]) -> None:
+    """Run named preflight checks in order; fail closed with EXIT_PREFLIGHT on the first error."""
+    say("[1/3] Preflight")
+    if sys.version_info < (3, 9):
+        raise StepError(EXIT_PREFLIGHT, f"requires Python 3.9+, found {sys.version.split()[0]}")
+    for label, fn in checks:
+        fn()
+        say(f"  ok: {label}")
+
+
+def report_measurements(measurements: Sequence[Measurement]) -> None:
+    """Print every measured post-flight property and surface warnings loudly."""
+    say("[3/3] Post-flight measurement")
+    for item in measurements:
+        say(f"  measured {item.label}: {item.value}")
+        if item.warning:
+            say(f"  WARNING ({item.label}): {item.warning}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=SCRIPT_NAME,
+        description="Deterministic operator-runnable script template (skills/operator-script).",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview side effects without mutating state.")
+    parser.add_argument(
+        "--notify-agent",
+        default=None,
+        help="Optional Paseo agent UUID to notify with a non-secret summary on completion.",
+    )
+    parser.add_argument("--secretspec-bin", default=None, help="Override path to sudo-secretspec binary.")
+    parser.add_argument("--paseo-bin", default=None, help="Override path to paseo CLI binary.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.notify_agent is not None:
+            validate_agent_id(args.notify_agent)
+
+        # 1. Preflight — replace with your script's concrete prerequisite checks.
+        run_preflight(
+            [
+                ("python-version", lambda: None),
+            ]
+        )
+
+        # 2. Execute — replace with your idempotent workflow steps.
+        say("[2/3] Execute")
+        if args.dry_run:
+            say("  [dry-run] no-op template execution")
+        else:
+            say("  ok: template step complete")
+
+        # 3. Measure — never assume exit 0 proves durability; report observed facts.
+        measurements = [
+            Measurement(label="mode", value="dry-run" if args.dry_run else "live"),
+        ]
+        report_measurements(measurements)
+
+        summary = f"{SCRIPT_NAME}: ok ({', '.join(f'{m.label}={m.value}' for m in measurements)})"
+        notify_agent(args.notify_agent, summary, paseo_bin=args.paseo_bin, dry_run=args.dry_run)
+        say(f"VERDICT: {summary}")
+        return EXIT_OK
+    except StepError as exc:
+        die(exc.code, str(exc), fix=exc.fix)
+    except KeyboardInterrupt:
+        die(EXIT_CANCELLED, "cancelled by operator (SIGINT)")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
