@@ -216,6 +216,26 @@ def workspace_ident(value: str) -> str:
     return value
 
 
+def resolve_model_alias(provider, model):
+    """Concrete id for a configured `[model_tiers.model.*] alias` of `provider`, else None (fail closed).
+
+    Paseo/Claude resolve an alias such as `opus` at launch, so a readback shows `claude-opus-5-5`.
+    Only a tiers config that loaded from a file counts; the in-code DEFAULTS fallback and any error give None.
+    """
+    if not isinstance(provider, str) or not isinstance(model, str) or not model:
+        return None
+    try:
+        tiers = _load_sibling('model_tiers').load()
+        if getattr(tiers, 'source', None) != 'file' or getattr(tiers, 'error', None):
+            return None
+        hits = [mid for mid, meta in (tiers.data.get('model') or {}).items()
+                if isinstance(meta, dict) and isinstance(meta.get('alias'), str)
+                and meta['alias'].lower() == model.lower() and meta.get('vendor') == provider]
+    except Exception:  # noqa: BLE001 - unreadable config must fail closed
+        return None
+    return hits[0] if len(hits) == 1 else None
+
+
 def _paseo_yolo():
     """Lazy sibling import so standalone `compact` copies keep working without paseo_yolo."""
     import paseo_yolo
@@ -899,7 +919,10 @@ class Service:
         if not allow_failed and (row.get('stopReason') == 'error' or row.get('StopReason') == 'error'):
             raise SessionError('successor provider turn failed; preserve predecessor')
         if (row.get('Archived') is not False or row.get('Cwd') != record['cwd']
-                or row.get('Provider') != record['provider'] or row.get('Model') != record['model']
+                or row.get('Provider') != record['provider']
+                or not (row.get('Model') == record['model']
+                        or (isinstance(row.get('Model'), str)
+                            and row.get('Model') == resolve_model_alias(record['provider'], record['model'])))
                 or row.get('ParentAgentId') is not None or row.get('PendingPermissions') != []):
             raise SessionError('successor identity, placement, parent or permission readback mismatch')
         expected_thinking = record.get('thinking')
@@ -1392,6 +1415,9 @@ class Service:
                       'model': launch_source['Model'], 'thinking': thinking, 'mode_plan': plan, 'head': self.git_head(cwd),
                       'checkpoint': preserved, 'checkpoint_sha256': sha,
                       'status': 'creation-unknown', 'ack': None, 'record': str(path)}
+            resolved_model = resolve_model_alias(launch_source['Provider'], launch_source['Model'])
+            if resolved_model is not None and resolved_model != launch_source['Model']:
+                record['resolved_model'] = resolved_model
             if (explicit_provider is not None or auto_route is not None) and (
                     launch_source['Provider'] != source['Provider'] or launch_source['Model'] != source['Model']):
                 record['predecessor_provider'] = source['Provider']

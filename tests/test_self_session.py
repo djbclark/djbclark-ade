@@ -346,6 +346,58 @@ def test_bad_successor_readback_never_accepts_or_archives(setup, field, value):
     assert native.archived == 0
 
 
+def _alias_record(setup, readback, model='sonnet'):
+    service, native, record, path = start(setup)
+    record = {**record, 'model': model}
+    native.rows[SUCC]['Model'] = readback
+    return service, record
+
+
+def test_verify_successor_accepts_configured_alias_resolved_by_readback(setup):
+    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    assert service.verify_successor(record)['Model'] == 'claude-sonnet-5-5'
+
+
+def test_verify_successor_exact_model_match_still_passes(setup):
+    service, record = _alias_record(setup, 'sonnet')
+    assert service.verify_successor(record)['Model'] == 'sonnet'
+
+
+def test_verify_successor_alias_to_different_concrete_fails(setup):
+    service, record = _alias_record(setup, 'claude-opus-5-5')
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        service.verify_successor(record)
+
+
+def test_verify_successor_unknown_alias_fails(setup):
+    service, record = _alias_record(setup, 'claude-sonnet-5-5', model='nosuchalias')
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        service.verify_successor(record)
+
+
+def test_verify_successor_alias_for_another_provider_fails(setup):
+    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    record['provider'] = 'codex'
+    native = setup[1]
+    native.rows[SUCC]['Provider'] = 'codex'
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        service.verify_successor(record)
+
+
+def test_verify_successor_fails_closed_when_tiers_unreadable(setup, monkeypatch, tmp_path):
+    monkeypatch.setenv('MODEL_TIERS_TOML', str(tmp_path / 'missing.toml'))
+    sys.modules['model_tiers'].clear_cache() if 'model_tiers' in sys.modules else None
+    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        service.verify_successor(record)
+
+
+def test_handoff_records_resolved_model_for_alias(setup):
+    service, native, record, path = start(setup)
+    assert record['model'] == native.rows[PRED]['Model']
+    assert record.get('resolved_model') == ss.resolve_model_alias(record['provider'], record['model'])
+
+
 def test_checkpoint_head_and_ack_identity_must_agree(setup):
     service, native, record, path = start(setup)
     service.env['PASEO_AGENT_ID'] = OTHER
