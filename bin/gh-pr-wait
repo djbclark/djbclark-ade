@@ -764,6 +764,7 @@ def _sanitize_diag(raw: Any, limit: int = MAX_DIAG_LINE_CHARS) -> str:
 class WorkflowRunsSnapshot:
     active: list[tuple[int, str]]
     completed: list[tuple[int, str]]
+    truncated: bool = False
 
 
 def _parse_workflow_runs_payload(
@@ -773,7 +774,8 @@ def _parse_workflow_runs_payload(
     """Parse and strictly validate a GitHub Actions workflow runs JSON response.
 
     Validates `total_count`, every row's `id`, full Git OID `head_sha`, `status`, and
-    `conclusion` before filtering by `head_sha`. Never echoes untrusted workflow names.
+    `conclusion` (required non-empty on completed rows) before filtering by `head_sha`.
+    Never echoes untrusted workflow names.
     Returns (snapshot, total_count, returned_count, error_message).
     """
     try:
@@ -813,6 +815,8 @@ def _parse_workflow_runs_payload(
         conc_clean = (conc_raw or "").strip().lower()
         if conc_clean and not WORKFLOW_RUN_STATUS_RE.fullmatch(conc_clean):
             return None, None, None, "gh api actions/runs returned workflow run with invalid conclusion"
+        if status == WORKFLOW_RUN_COMPLETED_STATUS and not conc_clean:
+            return None, None, None, "gh api actions/runs returned completed workflow run with missing conclusion"
 
         if run_sha.strip().lower() != want_sha:
             continue
@@ -820,7 +824,70 @@ def _parse_workflow_runs_payload(
             active.append((run_id, status))
         else:
             completed.append((run_id, conc_clean.upper()))
-    return WorkflowRunsSnapshot(active=active, completed=completed), total_raw, len(runs), None
+    return (
+        WorkflowRunsSnapshot(active=active, completed=completed, truncated=(total_raw > len(runs))),
+        total_raw,
+        len(runs),
+        None,
+    )
+
+
+def _fetch_single_workflow_run(
+    pr_ref: PRRef,
+    run_id: int,
+    head_sha: str,
+    *,
+    timeout: float,
+) -> tuple[tuple[str, str] | None, str | None, bool]:
+    """Fetch one workflow run by numeric ID to resolve page-2 completions of previously seen active runs.
+
+    Returns ((status_lower, conclusion_upper), err_msg, is_rate_limited).
+    """
+    endpoint = f"repos/{pr_ref.owner}/{pr_ref.repo}/actions/runs/{run_id}"
+    rc, out, err = run_gh(
+        [
+            "api",
+            f"--hostname={pr_ref.host}",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "--",
+            endpoint,
+        ],
+        timeout=timeout,
+    )
+    if rc != 0:
+        detail_lines = (err or out).strip().splitlines()[:1]
+        detail = _sanitize_diag(detail_lines[0], MAX_DIAG_LINE_CHARS) if detail_lines else "unknown error"
+        return None, f"gh api actions/runs/{run_id} failed (exit {rc}): {detail}", is_rate_limit_error(err or out)
+    try:
+        run = json.loads(out)
+    except (ValueError, RecursionError) as exc:
+        return None, f"gh api actions/runs/{run_id} returned invalid JSON: {_sanitize_diag(str(exc), 120)}", False
+    if not isinstance(run, dict):
+        return None, f"gh api actions/runs/{run_id} returned non-object JSON", False
+    got_id = run.get("id")
+    if not isinstance(got_id, int) or isinstance(got_id, bool) or got_id != run_id:
+        return None, f"gh api actions/runs/{run_id} returned mismatched id", False
+    run_sha = run.get("head_sha")
+    if not isinstance(run_sha, str) or not HEAD_SHA_RE.fullmatch(run_sha.strip()):
+        return None, f"gh api actions/runs/{run_id} returned invalid head_sha", False
+    if run_sha.strip().lower() != head_sha.lower():
+        return None, f"gh api actions/runs/{run_id} head_sha mismatch", False
+    status_raw = run.get("status")
+    if not isinstance(status_raw, str):
+        return None, f"gh api actions/runs/{run_id} missing status", False
+    status = status_raw.strip().lower()
+    if not WORKFLOW_RUN_STATUS_RE.fullmatch(status):
+        return None, f"gh api actions/runs/{run_id} invalid status", False
+    conc_raw = run.get("conclusion")
+    if conc_raw is not None and not isinstance(conc_raw, str):
+        return None, f"gh api actions/runs/{run_id} invalid conclusion", False
+    conc_clean = (conc_raw or "").strip().lower()
+    if conc_clean and not WORKFLOW_RUN_STATUS_RE.fullmatch(conc_clean):
+        return None, f"gh api actions/runs/{run_id} invalid conclusion", False
+    if status == WORKFLOW_RUN_COMPLETED_STATUS and not conc_clean:
+        return None, f"gh api actions/runs/{run_id} completed with missing conclusion", False
+    return (status, conc_clean.upper()), None, False
 
 
 def fetch_active_workflow_runs(
@@ -1234,14 +1301,68 @@ def _evaluate_with_workflow_runs(
             False,
         )
 
-    # Reconcile against a fresh same-head rollup if any run completed after being seen active
-    # or finished with a non-passing conclusion between the PR read and the Actions read.
-    completed_sig = tuple(sorted(snap.completed))
-    completed_ids = {rid for rid, _ in snap.completed}
+    # Reconcile any previously observed active runs that disappeared from a truncated first page
+    # (e.g. finished on page 2) by querying them directly by numeric ID.
     seen_for_head = ev_state.seen_active_run_ids.get(head_lc, set())
+    completed_list = list(snap.completed)
+    completed_ids = {rid for rid, _ in completed_list}
+    missing_seen = sorted(seen_for_head - completed_ids)
+    if missing_seen:
+        still_active: list[tuple[int, str]] = []
+        for rid in missing_seen:
+            t_one = call_timeout(deadline_mono)
+            if t_one is None:
+                return (
+                    EvalDecision(done=False, reason="checks_workflow_runs_timeout", checks_summary=dec.checks_summary),
+                    pr_data,
+                    False,
+                )
+            single_res, single_err, single_rl = _fetch_single_workflow_run(pr_ref, rid, head, timeout=t_one)
+            if single_err is not None or single_res is None:
+                if log_fn:
+                    log_fn(f"warning: {single_err}; continuing wait (fail-closed)")
+                return (
+                    EvalDecision(done=False, reason="checks_workflow_runs_error", checks_summary=dec.checks_summary),
+                    pr_data,
+                    single_rl,
+                )
+            st_one, conc_one = single_res
+            if st_one != WORKFLOW_RUN_COMPLETED_STATUS:
+                still_active.append((rid, st_one))
+            else:
+                completed_list.append((rid, conc_one))
+                completed_ids.add(rid)
+        if still_active:
+            shown = ", ".join(f"run {rid}={st}" for rid, st in still_active[:MAX_WORKFLOW_RUN_LOG_ITEMS])
+            if log_fn:
+                log_fn(
+                    f"checks_pending_workflow_runs: previously active workflow run(s) still active "
+                    f"on head {head[:12] or 'unknown'} ({shown}); continuing wait"
+                )
+            return (
+                EvalDecision(
+                    done=False,
+                    reason="checks_pending_workflow_runs",
+                    checks_summary=dec.checks_summary,
+                    active_workflow_runs=len(still_active),
+                ),
+                pr_data,
+                False,
+            )
+
+    # Reconcile against a fresh same-head rollup if any run completed after being seen active,
+    # finished with a non-passing conclusion, or if the Actions list was truncated (>100 runs).
+    completed_sig = tuple(sorted(set(completed_list)))
     had_seen_active = bool(completed_ids & seen_for_head)
-    has_non_pass = any(conc not in CHECK_PASS_CONCLUSIONS for _, conc in snap.completed)
-    if (had_seen_active or has_non_pass) and ev_state.reconciled_completed_sig != (head_lc, completed_sig):
+    hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+    hard_fail_runs = [(rid, conc) for rid, conc in completed_sig if conc in hard_fail_conclusions]
+    has_non_pass = any(conc not in CHECK_PASS_CONCLUSIONS for _, conc in completed_sig)
+    needs_reconcile = (
+        had_seen_active or has_non_pass or snap.truncated
+    ) and (
+        bool(hard_fail_runs) or ev_state.reconciled_completed_sig != (head_lc, completed_sig)
+    )
+    if needs_reconcile:
         t_confirm = call_timeout(deadline_mono)
         if t_confirm is None:
             return (
@@ -1252,7 +1373,10 @@ def _evaluate_with_workflow_runs(
         confirm_pr, confirm_err, confirm_rl = fetch_pr_state(pr_ref, "checks", timeout=t_confirm)
         if confirm_err is not None or confirm_pr is None:
             if log_fn:
-                log_fn(f"warning: post-completion rollup reconcile {confirm_err}; continuing wait (fail-closed)")
+                log_fn(
+                    f"warning: post-completion rollup reconcile {_sanitize_diag(confirm_err, MAX_DIAG_LINE_CHARS)}; "
+                    "continuing wait (fail-closed)"
+                )
             return (
                 EvalDecision(
                     done=False,
@@ -1276,6 +1400,38 @@ def _evaluate_with_workflow_runs(
         confirm_dec = evaluate_pr(confirm_pr, ev_state, log_fn=log_fn)
         if not (confirm_dec.done and confirm_dec.ok and confirm_dec.reason == "checks_passed"):
             return confirm_dec, confirm_pr, False
+        # Guard against a lagging PR rollup: if Actions reports a hard-failing completed run on
+        # this head SHA while the confirming rollup still shows all checks green, do NOT exit
+        # checks_passed. Startup failures never create CheckRuns (fail immediately); other hard
+        # failures keep waiting fail-closed until the rollup reflects them or a rerun succeeds.
+        if hard_fail_runs:
+            if any(conc == "STARTUP_FAILURE" for _, conc in hard_fail_runs):
+                return (
+                    EvalDecision(
+                        done=True,
+                        ok=False,
+                        exit_code=EXIT_FAIL,
+                        reason="checks_failed",
+                        checks_summary=confirm_dec.checks_summary,
+                    ),
+                    confirm_pr,
+                    False,
+                )
+            shown_fail = ", ".join(f"run {rid}={conc.lower()}" for rid, conc in hard_fail_runs[:MAX_WORKFLOW_RUN_LOG_ITEMS])
+            if log_fn:
+                log_fn(
+                    f"checks_pending_rollup_sync: Actions reports completed failure on head "
+                    f"{head[:12] or 'unknown'} ({shown_fail}) not yet reflected in statusCheckRollup; continuing wait"
+                )
+            return (
+                EvalDecision(
+                    done=False,
+                    reason="checks_pending_rollup_sync",
+                    checks_summary=confirm_dec.checks_summary,
+                ),
+                confirm_pr,
+                False,
+            )
         ev_state.reconciled_completed_sig = (head_lc, completed_sig)
         if head_lc in ev_state.seen_active_run_ids:
             ev_state.seen_active_run_ids[head_lc].difference_update(completed_ids)
@@ -2132,7 +2288,12 @@ def _run_event_stream(
                 log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
             else:
                 ev_state.rate_backoff_s = 0.0
-                if dec.reason in ("checks_pending_workflow_runs", "checks_workflow_runs_error", "checks_head_changed"):
+                if dec.reason in (
+                    "checks_pending_workflow_runs",
+                    "checks_pending_rollup_sync",
+                    "checks_workflow_runs_error",
+                    "checks_head_changed",
+                ):
                     active_runs_safety_tighten = True
 
         # Phase 3: Event loop with bounded per-tick drain, coalescing, cooldown, rate backoff, and safety-net timer.
@@ -2230,7 +2391,12 @@ def _run_event_stream(
                         next_safety = max(next_safety, ev_state.last_read_mono + ev_state.rate_backoff_s)
                     else:
                         ev_state.rate_backoff_s = 0.0
-                        if dec.reason in ("checks_pending_workflow_runs", "checks_workflow_runs_error", "checks_head_changed"):
+                        if dec.reason in (
+                            "checks_pending_workflow_runs",
+                            "checks_pending_rollup_sync",
+                            "checks_workflow_runs_error",
+                            "checks_head_changed",
+                        ):
                             tight_gap = min(safety_interval, min_poll_interval())
                             next_safety = min(next_safety, time.monotonic() + tight_gap)
 

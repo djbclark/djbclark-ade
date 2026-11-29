@@ -204,6 +204,23 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         log({"op": "listen_exited", "rc": 8})
         raise SystemExit(8)
 
+    # REST GET repos/<owner>/<repo>/actions/runs/<id>
+    if argv[:1] == ["api"] and any("/actions/runs/" in a and "?" not in a for a in argv):
+        ep = next(a for a in argv if "/actions/runs/" in a and "?" not in a)
+        run_id = ep.rsplit("/actions/runs/", 1)[1]
+        call_no = next_count("workflow_run_single")
+        log({"op": "workflow_run_single", "call": call_no, "run_id": run_id, "endpoint": ep, "argv": argv})
+        by_id = cfg.get("workflow_run_by_id", {})
+        resp = by_id.get(run_id)
+        if resp is None:
+            print(f"HTTP 404 run {run_id}", file=sys.stderr)
+            raise SystemExit(1)
+        if isinstance(resp, dict) and resp.get("error"):
+            print(resp["error"], file=sys.stderr)
+            raise SystemExit(int(resp.get("rc", 1)))
+        print(json.dumps(resp))
+        raise SystemExit(0)
+
     # REST GET repos/<owner>/<repo>/actions/runs?...
     if argv[:1] == ["api"] and any("/actions/runs?" in a for a in argv):
         ep = next(a for a in argv if "/actions/runs?" in a)
@@ -1584,9 +1601,10 @@ def test_checks_workflow_runs_poll_fallback_and_status_semantics(tmp_path):
                 ],
             },
             {
-                "total_count": 2,
+                "total_count": 3,
                 "workflow_runs": [
-                    # Mismatched valid head_sha active run must be ignored; completed cancelled run reconciles cleanly.
+                    # Run 1 completed success; mismatched valid head_sha active run ignored; completed cancelled run reconciles cleanly.
+                    {"id": 1, "name": "Deploy", "status": "completed", "conclusion": "success", "head_sha": sha},
                     {"id": 3, "name": "other-sha", "status": "in_progress", "head_sha": other_sha},
                     {"id": 2, "name": "old", "status": "completed", "conclusion": "cancelled", "head_sha": sha},
                 ],
@@ -1607,3 +1625,92 @@ def test_checks_workflow_runs_poll_fallback_and_status_semantics(tmp_path):
     assert "run 1=waiting" in r.stderr
     wf_calls = [e for e in read_log(log_path) if e["op"] == "workflow_runs"]
     assert len(wf_calls) == 2
+
+
+def test_checks_lagging_rollup_waits_until_completed_failure_reflected(tmp_path):
+    """P1 #2 regression: if confirming pr_view still lags behind a completed Actions failure, keep waiting until reflected."""
+    sha = "aa11bb22cc33" + "6" * 28
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    failed_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "CheckRun", "name": "slow", "status": "COMPLETED", "conclusion": "FAILURE"},
+    ]
+    cfg = {
+        "created_sub_id": "sub_lag_rollup",
+        "create_http_status": 201,
+        "pr_views": [
+            # Tick 1 initial read: all-green stale rollup.
+            pr_state(head=sha, checks=passing_checks),
+            # Tick 1 confirming read: STILL stale all-green rollup -> must NOT exit checks_passed!
+            pr_state(head=sha, checks=passing_checks),
+            # Tick 2 read: rollup has caught up and shows FAILURE -> exits 1 checks_failed.
+            pr_state(head=sha, checks=failed_checks),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 303, "status": "completed", "conclusion": "failure", "head_sha": sha},
+                ],
+            },
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--safety-interval", "300", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 1, r.stderr
+    res = json.loads(r.stdout)
+    assert res["reason"] == "checks_failed"
+    assert "checks_pending_rollup_sync" in r.stderr
+
+
+def test_checks_overflow_page2_seen_active_run_and_missing_conclusion(tmp_path):
+    """P1 #1 + II.1 regression: missing conclusion fails closed; page-2 completed seen-active run is resolved by ID."""
+    sha = "bb22cc33dd44" + "7" * 28
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    failed_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "CheckRun", "name": "page2-job", "status": "COMPLETED", "conclusion": "FAILURE"},
+    ]
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(head=sha, checks=passing_checks),
+            pr_state(head=sha, checks=passing_checks),
+            pr_state(head=sha, checks=passing_checks),
+            # Confirming read after page-2 run 99 resolved by ID as failure -> checks_failed!
+            pr_state(head=sha, checks=failed_checks),
+        ],
+        "workflow_runs_seq": [
+            # Poll 1: completed row missing conclusion -> fail closed.
+            {"total_count": 1, "workflow_runs": [{"id": 10, "status": "completed", "conclusion": None, "head_sha": sha}]},
+            # Poll 2: run 99 is observed active.
+            {"total_count": 1, "workflow_runs": [{"id": 99, "status": "in_progress", "head_sha": sha}]},
+            # Poll 3: truncated page 1 (total_count=105) no longer contains run 99; all 5 active status filters empty.
+            {"total_count": 105, "workflow_runs": [{"id": 1, "status": "completed", "conclusion": "success", "head_sha": sha}]},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+        ],
+        "workflow_run_by_id": {
+            "99": {"id": 99, "status": "completed", "conclusion": "failure", "head_sha": sha},
+        },
+    }
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 1, r.stderr
+    assert "missing conclusion" in r.stderr
+    assert json.loads(r.stdout)["reason"] == "checks_failed"
+    entries = read_log(log_path)
+    assert any(e["op"] == "workflow_run_single" and e["run_id"] == "99" for e in entries)
