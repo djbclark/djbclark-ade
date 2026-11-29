@@ -13,9 +13,9 @@ SID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 HEADER_MAX = 64 * 1024
 
 
-def open_regular(path):
+def open_regular(path, *, dir_fd=None):
     """Binary stream of a regular, non-symlink file; OSError otherwise. Never blocks on a FIFO."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("not a regular file")
