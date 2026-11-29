@@ -23,7 +23,9 @@ post (docs/ref-labels.md Part B): `ref <BOT>` prints `Ref: <BOT>-<base36>` and l
     `post_len`, `stop_hook_active`, `reason`, and optional categorical `problem` / `minted_ref`.
     No assistant-supplied text (raw reply lines, malformed Ref text, or unissued/wrong-bot Ref
     substrings) is ever written to `decisions.log`. Exclusions (not logged): sub-agents
-    (`agent_id`), non-`Stop` events, unparseable stdin JSON, and `REF_GATE_OFF=1`.
+    (`agent_id`), Herald plugin helpers (`herald.role` Paseo label or exact `"Herald summary"`
+    title, operator directive 2026-11-28), non-`Stop` events, unparseable stdin JSON, and
+    `REF_GATE_OFF=1`.
   - On `SessionStart` (fires on startup, resume, clear, compact, fork) and `UserPromptSubmit`
     (once per compaction epoch, keyed by latest main-thread `compact_boundary` identity and
     persisted atomically with `0600` mode; bounded tail scans or transient read failures preserve
@@ -42,23 +44,29 @@ without a `Ref:` line are exempt (docs/ref-labels.md Part B item 1).
 
 Never loops: nothing is blocked when `stop_hook_active` is set, and a message (by hash) is blocked
 at most once per session (guarded by a single stable `.state.lock` file that is never unlinked).
-Sub-agents (`agent_id` in the payload) are skipped: their final message goes to the parent, not the
-operator. Local and fast: it reads issued.log and the transcript tail, no network. Fails open on
-any error, including an issued.log that exists but cannot be read (logged `allowed-unreadable-log`);
-an absent log or one without the id is "never issued" and blocks. REF_GATE_OFF=1 disables it. The
-log is read as `ref lookup` (bin/ref) reads it; the form check here is stricter (upper-case BOT,
-lower-case id) and the block reason never repeats untrusted text from the post, so a Ref line
-cannot smuggle an instruction into it. tests/test_ref_integrity_gate.py keeps the two in step.
+Sub-agents (`agent_id` in the payload) and Paseo Herald plugin helper sessions (`PASEO_AGENT_ID`
+whose Paseo agent record carries a non-empty `herald.role` label or exact `"Herald summary"` title)
+are skipped across `SessionStart`, `UserPromptSubmit`, and `Stop`: sub-agents report to their
+parent, and Herald helpers produce spoken summaries that must never include a `Ref:` line. Local
+and fast: it reads issued.log, the Paseo agent record, and the transcript tail, no network. Fails
+open on any error, including an issued.log that exists but cannot be read (logged
+`allowed-unreadable-log`); an absent log or one without the id is "never issued" and blocks.
+REF_GATE_OFF=1 disables it. The log is read as `ref lookup` (bin/ref) reads it; the form check here
+is stricter (upper-case BOT, lower-case id) and the block reason never repeats untrusted text from
+the post, so a Ref line cannot smuggle an instruction into it. tests/test_ref_integrity_gate.py
+keeps the two in step.
 
 Environment: REFS_DIR (issued.log directory), REF_GATE_STATE_DIR (once-per-message state, reminder
 epoch state and decisions.log, default ~/.local/state/ade/ref-gate), ADE_REF_BOT / REF_BOT (bot
-prefix override, default CLAUDE), REF_GATE_REF_BIN (override path to bin/ref).
+prefix override, default CLAUDE), REF_GATE_REF_BIN (override path to bin/ref), PASEO_AGENT_ID /
+PASEO_AGENT_CWD / PASEO_HOME (Paseo agent metadata lookup for Herald plugin exemption).
 """
 
 from __future__ import annotations
 
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -77,6 +85,11 @@ REF_LINE = re.compile(r"^Ref:")
 # Ref line can carry text from untrusted content or secrets, and the reason reads like a harness order).
 REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})$")
 SAFE_BOT = re.compile(r"[A-Z0-9_]{1,32}")
+SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+SAFE_SLUG = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
+HERALD_LABEL_KEY = "herald.role"
+HERALD_HELPER_TITLE = "Herald summary"
+MAX_AGENT_RECORD = 256 * 1024
 COMPACT_BOUNDARY = re.compile(rb'"subtype":\s*"compact_boundary"')
 DEFAULT_BOT = "CLAUDE"
 LOCK_WAIT = 1.0  # seconds to wait for a writer holding the log before reading anyway
@@ -745,8 +758,98 @@ def _audit_block_reason(ref_kind: str, bot: str, minted: str | None) -> str:
     return f"blocked: {cat} (fallback: ref {bot})"
 
 
-def handle_session_start(data: dict) -> int:
+def _paseo_home() -> str:
+    raw = (os.environ.get("PASEO_HOME") or "").strip()
+    return os.path.expanduser(raw) if raw else os.path.expanduser("~/.paseo")
+
+
+def _load_paseo_agent_file(path: str, agent_id: str) -> dict | None:
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_AGENT_RECORD:
+            return None
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            fd = -1
+            raw = fh.read(MAX_AGENT_RECORD + 1)
+        if len(raw) > MAX_AGENT_RECORD:
+            return None
+        rec = json.loads(raw)
+        if isinstance(rec, dict) and rec.get("id") == agent_id:
+            return rec
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None
+
+
+def _read_paseo_agent_record(agent_id: str, cwd: str | None = None) -> dict | None:
+    """Read Paseo's local agent record `$PASEO_HOME/agents/*/<agent_id>.json` without blocking or following symlinks."""
+    if not SAFE_AGENT_ID.fullmatch(agent_id):
+        return None
+    agents_root = os.path.join(_paseo_home(), "agents")
+    direct: str | None = None
+    if isinstance(cwd, str) and cwd.strip():
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", cwd.strip().strip("/")).strip("-")
+        if slug and SAFE_SLUG.fullmatch(slug):
+            direct = os.path.join(agents_root, slug, agent_id + ".json")
+            rec = _load_paseo_agent_file(direct, agent_id)
+            if rec is not None:
+                return rec
+    pattern = os.path.join(glob.escape(agents_root), "*", glob.escape(agent_id) + ".json")
+    try:
+        paths = sorted(glob.glob(pattern))
+    except OSError:
+        return None
+    for path in paths:
+        if path == direct:
+            continue
+        rec = _load_paseo_agent_file(path, agent_id)
+        if rec is not None:
+            return rec
+    return None
+
+
+def is_herald_helper(data: dict | None = None) -> bool:
+    """True when the current Paseo session is a Herald plugin helper (exempt from Ref lines).
+
+    Matches Paseo's local agent record for `PASEO_AGENT_ID` on either:
+      1. Structured Paseo label `herald.role` (non-empty string, e.g. `herald.role=summarizer`), or
+      2. Exact Herald helper title `"Herald summary"` (fallback for pre-label Herald builds).
+
+    Returns False on missing/unreadable records so ordinary operator-facing agents stay enforced.
+    """
+    agent_id = (os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not agent_id:
+        return False
+    cwd = data.get("cwd") if isinstance(data, dict) and isinstance(data.get("cwd"), str) else None
+    if not cwd:
+        cwd = os.environ.get("PASEO_AGENT_CWD")
+    rec = _read_paseo_agent_record(agent_id, cwd=cwd)
+    if not rec:
+        return False
+    labels = rec.get("labels")
+    if isinstance(labels, dict):
+        role = labels.get(HERALD_LABEL_KEY)
+        if isinstance(role, str) and role.strip():
+            return True
+    title = rec.get("title")
+    if isinstance(title, str) and title.strip() == HERALD_HELPER_TITLE:
+        return True
+    return False
+
+
+def _is_exempt_session(data: dict) -> bool:
     if data.get("agent_id"):
+        return True  # a sub-agent's final message goes to its parent, not the operator
+    return is_herald_helper(data)
+
+
+def handle_session_start(data: dict) -> int:
+    if _is_exempt_session(data):
         return 0
     bot = infer_bot()
     print(json.dumps({
@@ -759,7 +862,7 @@ def handle_session_start(data: dict) -> int:
 
 
 def handle_user_prompt_submit(data: dict) -> int:
-    if data.get("agent_id"):
+    if _is_exempt_session(data):
         return 0
     session = str(data.get("session_id") or "unknown")
     transcript = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
@@ -776,8 +879,8 @@ def handle_user_prompt_submit(data: dict) -> int:
 
 
 def handle_stop(data: dict) -> int:
-    if data.get("agent_id"):
-        return 0  # a sub-agent's final message goes to its parent, not the operator
+    if _is_exempt_session(data):
+        return 0
     session = str(data.get("session_id") or "unknown")
     transcript = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
     stop_active = bool(data.get("stop_hook_active"))

@@ -21,11 +21,19 @@ class Env:
     def __init__(self, tmp_path):
         self.refs = tmp_path / "refs"
         self.state = tmp_path / "state"
+        self.paseo_home = tmp_path / "paseo"
         self.tmp = tmp_path
         self.env = dict(os.environ, REFS_DIR=str(self.refs), REF_GATE_STATE_DIR=str(self.state),
-                        PASEO_AGENT_ID="gate-test")
-        for k in ("REF_GATE_OFF", "ADE_REF_BOT", "REF_BOT", "REF_GATE_REF_BIN"):
+                        PASEO_HOME=str(self.paseo_home), PASEO_AGENT_ID="gate-test")
+        for k in ("REF_GATE_OFF", "ADE_REF_BOT", "REF_BOT", "REF_GATE_REF_BIN", "PASEO_AGENT_CWD"):
             self.env.pop(k, None)
+
+    def write_paseo_agent(self, agent_id, record, slug="Users-test-repo"):
+        d = self.paseo_home / "agents" / slug
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{agent_id}.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
 
     def issue(self, bot="CLAUDE"):
         r = subprocess.run([sys.executable, str(REF), bot], env=self.env, capture_output=True,
@@ -990,3 +998,96 @@ def test_hook_is_registered_for_stop_session_start_and_user_prompt_submit_in_set
     for label, section in (("SessionStart", session_start), ("Stop", stop), ("UserPromptSubmit", user_prompt)):
         assert "hooks/ref_integrity_gate.py" in section, label
         assert '"timeout": 10' in section, label
+
+
+def test_herald_helper_exempt_by_label_across_all_hook_events(tmp_path):
+    """Operator directive (2026-11-28): Herald summarizer helpers (herald.role label) receive no
+    SessionStart/UserPromptSubmit Ref reminders and are never blocked or logged on Stop."""
+    e = Env(tmp_path)
+    hid = "ae1ae677-90a3-456a-90db-ae20c7892146"
+    e.write_paseo_agent(
+        hid,
+        {
+            "id": hid,
+            "title": "Herald summary",
+            "cwd": "/Users/test/repo",
+            "labels": {"herald.role": "summarizer", "paseo.parent-agent-id": "parent-1"},
+        },
+        slug="Users-test-repo",
+    )
+    speech_json = json.dumps({"speech": LONG})
+    env_extra = {"PASEO_AGENT_ID": hid, "PASEO_AGENT_CWD": "/Users/test/repo"}
+    assert e.run(hook_event_name="SessionStart", session="h1", cwd="/Users/test/repo", env_extra=env_extra) is None
+    assert e.run(hook_event_name="UserPromptSubmit", session="h1", cwd="/Users/test/repo", env_extra=env_extra) is None
+    assert e.run(speech_json, session="h1", cwd="/Users/test/repo", env_extra=env_extra) is None
+    # No reminder state, no blocked state, no decisions.log pollution, no minted Ref.
+    assert e.decisions() == []
+    assert not (e.state / "h1.reminded").exists()
+    assert not (e.state / "h1.blocked").exists()
+    assert not (e.refs / "issued.log").exists()
+
+
+def test_herald_helper_exempt_by_exact_title_fallback_and_glob_lookup(tmp_path):
+    """Pre-label Herald helpers with exact title 'Herald summary' are exempt even when cwd slug differs."""
+    e = Env(tmp_path)
+    hid = "6ea3f76b-4710-4805-8207-844eef563278"
+    e.write_paseo_agent(
+        hid,
+        {"id": hid, "title": "Herald summary", "labels": {}},
+        slug="other-encoded-dir",
+    )
+    env_extra = {"PASEO_AGENT_ID": hid}
+    assert e.run(hook_event_name="SessionStart", session="h2", cwd="/Users/other/dir", env_extra=env_extra) is None
+    assert e.run(hook_event_name="UserPromptSubmit", session="h2", cwd="/Users/other/dir", env_extra=env_extra) is None
+    assert e.run(LONG, session="h2", cwd="/Users/other/dir", env_extra=env_extra) is None
+    assert e.decisions() == []
+
+
+def test_non_herald_agent_mentioning_herald_in_title_stays_enforced(tmp_path):
+    """Ordinary leads/workers whose title mentions 'herald' must NOT be exempted."""
+    e = Env(tmp_path)
+    wid = "42971469-6426-4649-a339-ce29a3cb2c32"
+    e.write_paseo_agent(
+        wid,
+        {
+            "id": wid,
+            "title": "worker feat-herald-kokoro-voice",
+            "labels": {"ade.box": "WORKER", "herald.role": "   "},
+        },
+    )
+    env_extra = {"PASEO_AGENT_ID": wid}
+    start_out = e.run(hook_event_name="SessionStart", session="w1", env_extra=env_extra)
+    assert start_out is not None and "Ref:" in start_out["hookSpecificOutput"]["additionalContext"]
+    stop_out = e.run(LONG, session="w1", env_extra=env_extra)
+    assert blocked(stop_out)
+
+
+def test_herald_detection_rejects_symlink_traversal_mismatched_id_and_oversized_record(tmp_path):
+    """Hardening: symlinked records, traversal/glob ids, wrong inner id, and oversized files fail closed."""
+    e = Env(tmp_path)
+
+    # 1. Symlinked agent record must not be followed (O_NOFOLLOW).
+    real = tmp_path / "real-herald.json"
+    sym_id = "11111111-1111-4111-8111-111111111111"
+    real.write_text(json.dumps({"id": sym_id, "title": "Herald summary", "labels": {"herald.role": "summarizer"}}))
+    sym_dir = e.paseo_home / "agents" / "Users-test-repo"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    (sym_dir / f"{sym_id}.json").symlink_to(real)
+    assert blocked(e.run(LONG, session="sym", env_extra={"PASEO_AGENT_ID": sym_id}))
+
+    # 2. Inner id mismatch must fail closed.
+    bad_id = "22222222-2222-4222-8222-222222222222"
+    e.write_paseo_agent(bad_id, {"id": "different-id", "title": "Herald summary", "labels": {"herald.role": "summarizer"}})
+    assert blocked(e.run(LONG, session="mismatch", env_extra={"PASEO_AGENT_ID": bad_id}))
+
+    # 3. Path traversal / glob metacharacters in PASEO_AGENT_ID must fail closed.
+    for tricky in ("../real-herald", "*", "a/b"):
+        assert blocked(e.run(LONG, session=f"tricky-{hash(tricky)}", env_extra={"PASEO_AGENT_ID": tricky}))
+
+    # 4. Oversized record (> 256 KiB) must fail closed.
+    big_id = "33333333-3333-4333-8333-333333333333"
+    e.write_paseo_agent(
+        big_id,
+        {"id": big_id, "title": "Herald summary", "labels": {"herald.role": "summarizer"}, "pad": "x" * (300 * 1024)},
+    )
+    assert blocked(e.run(LONG, session="big", env_extra={"PASEO_AGENT_ID": big_id}))
