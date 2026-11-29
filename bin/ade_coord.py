@@ -18,6 +18,28 @@ class CoordinationError(ValueError):
     pass
 
 ROOT = Path(__file__).resolve().parents[1]
+BUNDLE_ENV = "ADE_COORD_BUNDLE_ROOT"
+DEFAULT_BUNDLE = Path(".local/share/djbclark-ade/coord/current")
+
+def _loadable(root):
+    return (root / "lib/ade-coord/cli.js").is_file() and (root / "lib/ade-coord/node_modules").is_dir()
+
+def runtime_root():
+    """Root whose lib/ade-coord and bin/ade_coord_consumer.py run the coordination CLI.
+
+    Order: $ADE_COORD_BUNDLE_ROOT (explicit; must be loadable, else fail closed); this checkout when its
+    lib/ade-coord has node_modules; the installed bundle ~/.local/share/djbclark-ade/coord/current when
+    loadable; else this checkout (calls then fail closed with UNKNOWN_COORDINATION_OUTCOME)."""
+    explicit = os.environ.get(BUNDLE_ENV)
+    if explicit:
+        root = Path(explicit)
+        if not root.is_absolute() or not _loadable(root):
+            raise CoordinationError("COORD_BUNDLE_UNUSABLE")
+        return root
+    if _loadable(ROOT):
+        return ROOT
+    bundle = Path.home() / DEFAULT_BUNDLE
+    return bundle if _loadable(bundle) else ROOT
 
 def _sibling(name):
     import importlib.util
@@ -92,7 +114,8 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
     offline={"report buffer","outbox status","operation intent","operation inspect","operation reconcile"}
     def invoke(action,body,network):
         payload=json.dumps({**body,"generation":cfg["generation"]},allow_nan=False).encode()
-        argv=[os.environ.get("ADE_COORD_NODE","node"),str(ROOT/"lib/ade-coord/cli.js"),*action.split(),"--state-dir",cfg["state_dir"]]
+        rt=runtime_root()
+        argv=[os.environ.get("ADE_COORD_NODE","node"),str(rt/"lib/ade-coord/cli.js"),*action.split(),"--state-dir",cfg["state_dir"]]
         safe={key:value for key,value in os.environ.items() if key in {"PATH","HOME","XDG_CONFIG_HOME","LANG","LC_ALL","LC_CTYPE","TMPDIR","TMP","TEMP"}}
         if cfg.get("broker_url") or os.environ.get("ADE_NATS_URL"):
             safe["ADE_NATS_URL"]=cfg.get("broker_url") or os.environ["ADE_NATS_URL"]
@@ -103,7 +126,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         if network:
             boundary=cfg.get("credential_boundary") or shutil.which("sudo-secretspec")
             if not boundary or not Path(boundary).is_absolute():raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
-            argv=[boundary,"run","--reason","ADE coordination consumer","--",sys.executable,"-I",str(ROOT/"bin/ade_coord_consumer.py"),*argv]
+            argv=[boundary,"run","--reason","ADE coordination consumer","--",sys.executable,"-I",str(rt/"bin/ade_coord_consumer.py"),*argv]
         started=time.monotonic()
         try:
             result=subprocess.run(argv,input=payload,env=safe,capture_output=True,timeout=30,check=False)
