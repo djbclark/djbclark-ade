@@ -230,7 +230,7 @@ def resolve_model_alias(provider, model):
             return None
         hits = [mid for mid, meta in (tiers.data.get('model') or {}).items()
                 if isinstance(meta, dict) and isinstance(meta.get('alias'), str)
-                and meta['alias'].lower() == model.lower() and meta.get('vendor') == provider]
+                and meta['alias'] == model and meta.get('vendor') == provider]
     except Exception:  # noqa: BLE001 - unreadable config must fail closed
         return None
     return hits[0] if len(hits) == 1 else None

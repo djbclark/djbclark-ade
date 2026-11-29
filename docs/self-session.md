@@ -240,7 +240,14 @@ repository; the key must be present) and a nonempty `next_action`. A cwd that be
 stopped being a repository since handoff fails accept and finish (2026-11-13). The receipt binds it
 to the successor's actual `PASEO_AGENT_ID`. The helper verifies the checkpoint
 bytes, repository HEAD and live successor identity/provider/model/cwd, no parent,
-no pending permissions, and effective native mode/catalog readback. It does not
+no pending permissions, and effective native mode/catalog readback. The model check
+accepts an exact match or, since 2026-11-29, a record model that is a configured
+`[model_tiers.model.*] alias` of the same vendor (exact, unique, file-loaded config only;
+anything else fails closed) whose concrete id equals the readback: Paseo resolves an
+alias such as `opus` to `claude-opus-5-5` at launch. The gate re-resolves from the
+current config at verify time; the record's informational `resolved_model` (written at
+handoff when the launch model is an alias) is never read by it. If Claude moves an alias
+before `config/ade.toml` follows, finish blocks until the config catches up. It does not
 claim to prove semantic comprehension: the trusted successor explicitly attests
 that it read and accepts the briefing and scope.
 
