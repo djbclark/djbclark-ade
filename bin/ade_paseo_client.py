@@ -59,6 +59,11 @@ MAX_CONFIG_BYTES = 2_000_000
 MAX_CACHE_BYTES = 16_000_000
 MAX_FETCH_PAGES = 100
 AGENT_PAGE_LIMIT = 200
+TIMELINE_PAGE_LIMIT = 200
+MAX_TIMELINE_PAGES = 200
+MAX_TIMELINE_CAPTURE_BYTES = 32_000_000
+MAX_TOOL_SUMMARY_CHARS = 200
+MAX_TOOL_INPUT_CHARS = 400
 
 ENV_DAEMON_URL = "ADE_PASEO_URL"
 ENV_TRANSPORT = "ADE_PASEO_TRANSPORT"
@@ -445,6 +450,112 @@ def _is_not_found_text(text: str) -> bool:
     return "not found" in low or "no agent" in low or "unknown agent" in low
 
 
+def _validate_activity_args(
+    agent_id: str,
+    limit: Optional[int] = None,
+    server_id: Optional[str] = None,
+) -> None:
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        raise ValueError("agent_id must be a non-empty string")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError("limit must be a positive integer")
+    if server_id is not None and (not isinstance(server_id, str) or not server_id.strip()):
+        raise ValueError("server_id must be a non-empty string")
+
+
+def _format_tool_summary(summary: Any) -> Optional[str]:
+    if not isinstance(summary, str):
+        return None
+    normalized = " ".join(summary.split())
+    if not normalized:
+        return None
+    if len(normalized) <= MAX_TOOL_SUMMARY_CHARS:
+        return normalized
+    return normalized[: MAX_TOOL_SUMMARY_CHARS - 3] + "..."
+
+
+def _format_tool_input_json(inp: Any) -> Optional[str]:
+    if inp is None:
+        return None
+    try:
+        encoded = json.dumps(inp, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+    if not encoded:
+        return None
+    if len(encoded) <= MAX_TOOL_INPUT_CHARS:
+        return encoded
+    return encoded[:MAX_TOOL_INPUT_CHARS] + "..."
+
+
+def _format_tool_call_entry(item: Mapping[str, Any]) -> str:
+    name = str(item.get("name") or "tool")
+    detail = item.get("detail")
+    summary: Optional[str] = None
+    if isinstance(detail, Mapping):
+        if detail.get("type") == "unknown" and "input" in detail:
+            summary = _format_tool_input_json(detail.get("input"))
+        if summary is None:
+            for key in ("command", "filePath", "path", "pattern", "query", "url", "summary", "description"):
+                val = detail.get(key)
+                if isinstance(val, str) and val.strip():
+                    summary = _format_tool_summary(val)
+                    if summary:
+                        break
+        if summary is None and "input" in detail:
+            summary = _format_tool_input_json(detail.get("input"))
+    if summary is None:
+        summary = _format_tool_summary(item.get("error"))
+    return f"[{name}] {summary}" if summary else f"[{name}]"
+
+
+def _curate_timeline_entries(entries: Sequence[Mapping[str, Any]]) -> str:
+    """Convert projected Paseo timeline entries into the concise activity text format."""
+    lines: List[str] = []
+    for entry in entries:
+        item = entry.get("item") if isinstance(entry.get("item"), Mapping) else entry
+        if not isinstance(item, Mapping):
+            continue
+        itype = item.get("type")
+        if itype == "user_message":
+            text = str(item.get("text") or "").strip()
+            lines.append(f"[User] {text}")
+        elif itype == "assistant_message":
+            text = str(item.get("text") or "").strip()
+            if text:
+                lines.append(text)
+        elif itype == "reasoning":
+            text = str(item.get("text") or "").strip()
+            if text:
+                lines.append(f"[Thought] {text}")
+        elif itype == "tool_call":
+            am = item.get("agentMessage")
+            if isinstance(am, Mapping):
+                kind = str(am.get("kind") or "Agent message")
+                summary = _format_tool_summary(
+                    am.get("summary") or am.get("targetAgentTitle") or am.get("targetAgentId")
+                )
+                lines.append(f"[{kind}] {summary}" if summary else f"[{kind}]")
+                body = str(am.get("text") or "").strip()
+                if body:
+                    lines.append(body)
+            else:
+                lines.append(_format_tool_call_entry(item))
+        elif itype == "todo":
+            lines.append("[Tasks]")
+            raw_items = item.get("items")
+            if isinstance(raw_items, list):
+                for todo in raw_items:
+                    if isinstance(todo, Mapping):
+                        box = "[x]" if todo.get("completed") else "[ ]"
+                        lines.append(f"- {box} {todo.get('text', '')}")
+        elif itype == "error":
+            lines.append(f"[Error] {item.get('message', '')}")
+        elif itype == "compaction":
+            lines.append("[Compacted]")
+    return "\n".join(lines) if lines else "No activity to display."
+
+
 class McpClient:
     """Stateless JSON-RPC 2.0 client over Paseo's loopback Agent MCP route (`/mcp/agents`)."""
 
@@ -598,16 +709,11 @@ class McpClient:
         limit: Optional[int] = None,
         server_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not isinstance(agent_id, str) or not agent_id.strip():
-            raise ValueError("agent_id must be a non-empty string")
+        _validate_activity_args(agent_id, limit=limit, server_id=server_id)
         args: Dict[str, Any] = {"agentId": agent_id}
         if limit is not None:
-            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-                raise ValueError("limit must be a positive integer")
             args["limit"] = limit
         if server_id is not None:
-            if not isinstance(server_id, str) or not server_id.strip():
-                raise ValueError("server_id must be a non-empty string")
             args["serverId"] = server_id
         payload = self.call_tool("get_agent_activity", args)
         if not isinstance(payload.get("content"), str):
@@ -956,6 +1062,8 @@ class WsClient:
                 "owned_subscriptions": True,
                 "all_providers": True,
                 "explicit_event_subscriptions": True,
+                "timeline_notifications": True,
+                "plugin_timeline_items": True,
             },
         }
         if self._auth:
@@ -1220,20 +1328,141 @@ class WsClient:
         agent_id: str,
         *,
         direction: str = "tail",
-        limit: int = 200,
+        limit: Optional[int] = 200,
+        cursor: Optional[Mapping[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
+        req: Dict[str, Any] = {
+            "type": "fetch_agent_timeline_request",
+            "agentId": agent_id,
+            "direction": direction,
+        }
+        if limit is not None:
+            req["limit"] = limit
+        if cursor is not None:
+            req["cursor"] = dict(cursor)
         payload, _ = self.rpc(
-            {
-                "type": "fetch_agent_timeline_request",
-                "agentId": agent_id,
-                "direction": direction,
-                "limit": limit,
-            },
+            req,
             expected_type="fetch_agent_timeline_response",
             timeout=timeout,
         )
         return payload
+
+    def fetch_agent_activity(
+        self,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Return curated agent activity feed over `/ws` (`fetch_agent_timeline_request`).
+
+        Works on both live and archived local agents (Paseo loads archived history via
+        `ensureAgentLoaded(..., { purpose: "history" })`) and accepts `localCredential` auth
+        when `/mcp/agents` rejects it with HTTP 401.
+        """
+        _validate_activity_args(agent_id, limit=limit)
+        pages: List[List[Dict[str, Any]]] = []
+        agent_snap: Optional[Dict[str, Any]] = None
+        has_older = False
+        total_bytes = 0
+
+        if limit is not None:
+            payload = self.fetch_agent_timeline(agent_id, direction="tail", limit=limit, timeout=timeout)
+            resp_aid = payload.get("agentId")
+            if resp_aid is not None and resp_aid != agent_id:
+                raise DaemonError(f"fetch_agent_timeline_response agentId mismatch ({resp_aid!r} != {agent_id!r})")
+            entries = payload.get("entries")
+            if not isinstance(entries, list):
+                raise DaemonError("fetch_agent_timeline_response missing entries list")
+            clean_entries = [e for e in entries if isinstance(e, dict)]
+            total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
+            if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
+                raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
+            pages.append(clean_entries)
+            if isinstance(payload.get("agent"), dict):
+                agent_snap = payload["agent"]
+            has_older = bool(payload.get("hasOlder"))
+        else:
+            cursor: Optional[Dict[str, Any]] = None
+            first_epoch: Optional[str] = None
+            prev_start_seq: Optional[int] = None
+            seen_cursors: set = set()
+            for page_idx in range(MAX_TIMELINE_PAGES):
+                direction = "tail" if page_idx == 0 else "before"
+                payload = self.fetch_agent_timeline(
+                    agent_id,
+                    direction=direction,
+                    limit=TIMELINE_PAGE_LIMIT,
+                    cursor=cursor,
+                    timeout=timeout,
+                )
+                resp_aid = payload.get("agentId")
+                if resp_aid is not None and resp_aid != agent_id:
+                    raise DaemonError(
+                        f"fetch_agent_timeline_response agentId mismatch ({resp_aid!r} != {agent_id!r})"
+                    )
+                if page_idx > 0 and (payload.get("staleCursor") is True or payload.get("reset") is True):
+                    raise DaemonError("fetch_agent_timeline reset/staleCursor during pagination")
+                page_epoch = payload.get("epoch")
+                if page_idx == 0:
+                    if isinstance(page_epoch, str) and page_epoch:
+                        first_epoch = page_epoch
+                    if isinstance(payload.get("agent"), dict):
+                        agent_snap = payload["agent"]
+                elif first_epoch is not None and page_epoch not in (None, first_epoch):
+                    raise DaemonError("fetch_agent_timeline epoch changed during pagination")
+                entries = payload.get("entries")
+                if not isinstance(entries, list):
+                    raise DaemonError("fetch_agent_timeline_response missing entries list")
+                clean_entries = [e for e in entries if isinstance(e, dict)]
+                if clean_entries:
+                    total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
+                    if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
+                        raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
+                    pages.append(clean_entries)
+                if not payload.get("hasOlder"):
+                    break
+                start_cursor = payload.get("startCursor")
+                if (
+                    not isinstance(start_cursor, dict)
+                    or not isinstance(start_cursor.get("epoch"), str)
+                    or not start_cursor["epoch"]
+                    or isinstance(start_cursor.get("seq"), bool)
+                    or not isinstance(start_cursor.get("seq"), int)
+                ):
+                    raise DaemonError("fetch_agent_timeline missing valid startCursor while hasOlder is true")
+                if first_epoch is not None and start_cursor["epoch"] != first_epoch:
+                    raise DaemonError("fetch_agent_timeline startCursor epoch mismatch during pagination")
+                seq = start_cursor["seq"]
+                if prev_start_seq is not None and seq >= prev_start_seq:
+                    raise DaemonError("fetch_agent_timeline pagination cursor did not advance backward")
+                ckey = (start_cursor["epoch"], seq)
+                if ckey in seen_cursors:
+                    raise DaemonError("fetch_agent_timeline pagination cursor loop")
+                seen_cursors.add(ckey)
+                prev_start_seq = seq
+                cursor = {"epoch": start_cursor["epoch"], "seq": seq}
+            else:
+                raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_PAGES} pages")
+
+        all_entries = [entry for page in reversed(pages) for entry in page]
+        shown = len(all_entries)
+        noun = "activity" if shown == 1 else "activities"
+        if limit is not None and has_older:
+            header = f"Showing {shown} recent {noun} (limited to {limit})"
+        else:
+            header = f"Showing all {shown} {noun}"
+        body = _curate_timeline_entries(all_entries)
+        mode_id = None
+        if isinstance(agent_snap, dict) and isinstance(agent_snap.get("currentModeId"), str):
+            mode_id = agent_snap["currentModeId"]
+        return {
+            "agentId": agent_id,
+            "updateCount": shown,
+            "content": f"{header}\n\n{body}",
+            "currentModeId": mode_id,
+        }
 
     def list_usage_reports(
         self,
@@ -1657,8 +1886,15 @@ class PaseoClient:
         limit: Optional[int] = None,
         server_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Return curated agent activity feed via MCP `get_agent_activity` (works on live and archived agents)."""
-        return self.mcp.get_agent_activity(agent_id, limit=limit, server_id=server_id)
+        """Return curated agent activity feed via MCP `get_agent_activity`, falling back to WS
+        `fetch_agent_timeline_request` on MCP 401 + localCredential for local agents."""
+        _validate_activity_args(agent_id, limit=limit, server_id=server_id)
+        if server_id is not None:
+            return self.mcp.get_agent_activity(agent_id, limit=limit, server_id=server_id)
+        return self._mcp_or_ws(
+            lambda: self.mcp.get_agent_activity(agent_id, limit=limit),
+            lambda ws: ws.fetch_agent_activity(agent_id, limit=limit, timeout=self.timeout),
+        )
 
     def list_pending_permissions(self, *, cli_rows: bool = False) -> List[Dict[str, Any]]:
         """List all pending permissions via 1-RTT MCP (falling back to WS agents on MCP 401 + localCredential)."""

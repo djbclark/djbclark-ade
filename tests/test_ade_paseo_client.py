@@ -93,7 +93,9 @@ class FakeUnixPaseoDaemon:
         models: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         schedules: Optional[List[Dict[str, Any]]] = None,
         usage_reports: Optional[List[Dict[str, Any]]] = None,
+        timelines: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         page_size: int = 200,
+        timeline_page_size: int = 200,
         sse_mcp: bool = True,
         fragment_ws: bool = False,
         send_ping_before_reply: bool = False,
@@ -117,7 +119,9 @@ class FakeUnixPaseoDaemon:
         self.models: Dict[str, List[Dict[str, Any]]] = dict(models or {})
         self.schedules: List[Dict[str, Any]] = list(schedules or [])
         self.usage_reports: List[Dict[str, Any]] = list(usage_reports or [])
+        self.timelines: Dict[str, List[Dict[str, Any]]] = {k: list(v) for k, v in (timelines or {}).items()}
         self.page_size = page_size
+        self.timeline_page_size = timeline_page_size
         self.sse_mcp = sse_mcp
         self.fragment_ws = fragment_ws
         self.send_ping_before_reply = send_ping_before_reply
@@ -532,6 +536,60 @@ class FakeUnixPaseoDaemon:
                             "message": {
                                 "type": "agent_archived",
                                 "payload": {"requestId": rid, "agentId": aid, "archivedAt": a["archivedAt"]},
+                            },
+                        },
+                    )
+            elif mtype == "fetch_agent_timeline_request":
+                aid = str(inner.get("agentId") or "")
+                a = self._find_agent(aid)
+                if a is None:
+                    self._ws_send_json(
+                        conn,
+                        {
+                            "type": "session",
+                            "message": {
+                                "type": "rpc_error",
+                                "payload": {"requestId": rid, "code": "NOT_FOUND", "error": "Agent not found"},
+                            },
+                        },
+                    )
+                else:
+                    rows = list(self.timelines.get(aid) or [])
+                    direction = str(inner.get("direction") or "tail")
+                    req_limit = inner.get("limit")
+                    eff_limit = self.timeline_page_size if not req_limit else min(int(req_limit), self.timeline_page_size)
+                    cursor = inner.get("cursor") if isinstance(inner.get("cursor"), dict) else None
+                    if direction == "before" and cursor is not None:
+                        cseq = int(cursor.get("seq") or 0)
+                        eligible = [r for r in rows if int(r.get("seqStart") or 0) < cseq]
+                    else:
+                        eligible = rows
+                    selected = eligible[-eff_limit:] if eff_limit > 0 and len(eligible) > eff_limit else eligible
+                    has_older = len(selected) < len(eligible)
+                    start_seq = int(selected[0].get("seqStart") or 1) if selected else None
+                    end_seq = int(selected[-1].get("seqEnd") or selected[-1].get("seqStart") or len(rows)) if selected else None
+                    self._ws_send_json(
+                        conn,
+                        {
+                            "type": "session",
+                            "message": {
+                                "type": "fetch_agent_timeline_response",
+                                "payload": {
+                                    "requestId": rid,
+                                    "agentId": aid,
+                                    "agent": a,
+                                    "direction": direction,
+                                    "projection": "projected",
+                                    "epoch": "ep-1",
+                                    "reset": False,
+                                    "staleCursor": False,
+                                    "hasOlder": has_older,
+                                    "hasNewer": direction == "before",
+                                    "startCursor": {"epoch": "ep-1", "seq": start_seq} if start_seq is not None else None,
+                                    "endCursor": {"epoch": "ep-1", "seq": end_seq} if end_seq is not None else None,
+                                    "entries": selected,
+                                    "error": None,
+                                },
                             },
                         },
                     )
@@ -1001,9 +1059,166 @@ def test_high2_local_credential_routes_all_ops_over_ws_when_mcp_enforces_passwor
         assert daemon.updated_labels == [(a1, {"ade.interactive": "1"})]
         client.archive_agent(a2)
         assert daemon.archived_ids == [a2]
-        # Zero MCP calls succeeded (rejected 401 before dispatch); all 6 ops completed over authenticated WS.
+        act = client.get_agent_activity(a2)
+        assert act["agentId"] == a2
+        assert "No activity to display." in act["content"]
+        # Zero MCP calls succeeded (rejected 401 before dispatch); all 7 ops completed over authenticated WS.
         assert daemon.mcp_calls == []
         assert daemon.hellos and daemon.hellos[0]["capabilities"]["owned_subscriptions"] is True
+
+
+def test_get_agent_activity_ws_fallback_pagination_limit_and_guards(tmp_path: Path) -> None:
+    aid = "33333333-3333-4333-8333-333333333333"
+    archived_agent = _sample_agent(aid, title="Archived Lead", status="idle", archived_at="2026-11-29T10:00:00Z")
+    archived_agent["currentModeId"] = "full-access"
+    timeline_rows = [
+        {"seqStart": 1, "seqEnd": 1, "item": {"type": "user_message", "text": "first prompt"}},
+        {"seqStart": 2, "seqEnd": 2, "item": {"type": "reasoning", "text": "checking repo"}},
+        {"seqStart": 3, "seqEnd": 3, "item": {"type": "tool_call", "name": "Bash", "detail": {"command": "git status"}}},
+        {"seqStart": 4, "seqEnd": 4, "item": {"type": "assistant_message", "text": "all clean"}},
+        {"seqStart": 5, "seqEnd": 5, "item": {"type": "todo", "items": [{"text": "ship fix", "completed": True}]}},
+        {"seqStart": 6, "seqEnd": 6, "item": {"type": "error", "message": "transient err"}},
+        {"seqStart": 7, "seqEnd": 7, "item": {"type": "compaction"}},
+    ]
+    paseo_home = tmp_path / ".paseo"
+    paseo_home.mkdir()
+    (paseo_home / "local-credential").write_text("local-only-token\n")
+    sock = tmp_path / "paseo.sock"
+    with FakeUnixPaseoDaemon(
+        sock,
+        agents=[archived_agent],
+        timelines={aid: timeline_rows},
+        timeline_page_size=2,
+        require_password="mcp-only-password",
+        require_local_cred="local-only-token",
+    ) as daemon:
+        client = pc.PaseoClient(url=daemon.url, paseo_home=paseo_home, env={}, timeout=5.0)
+        full = client.get_agent_activity(aid)
+        assert full["agentId"] == aid
+        assert full["updateCount"] == 7
+        assert full["currentModeId"] == "full-access"
+        assert full["content"].startswith("Showing all 7 activities\n\n")
+        # Chronological order preserved across 4 paginated WS calls (2+2+2+1)
+        body = full["content"]
+        assert body.index("[User] first prompt") < body.index("[Thought] checking repo")
+        assert body.index("[Thought] checking repo") < body.index("[Bash] git status")
+        assert body.index("[Bash] git status") < body.index("all clean")
+        assert "- [x] ship fix" in body
+        assert "[Error] transient err" in body
+        assert "[Compacted]" in body
+        assert daemon.mcp_calls == []
+        tl_reqs = [r for r in daemon.ws_requests if r.get("type") == "fetch_agent_timeline_request"]
+        assert len(tl_reqs) == 4
+        assert tl_reqs[0]["direction"] == "tail"
+        assert all(r["direction"] == "before" for r in tl_reqs[1:])
+
+        # Explicit limit fetches bounded tail only
+        limited = client.get_agent_activity(aid, limit=2)
+        assert limited["content"].startswith("Showing 2 recent activities (limited to 2)\n\n")
+        assert "[Error] transient err" in limited["content"]
+        assert "[Compacted]" in limited["content"]
+        assert "[User] first prompt" not in limited["content"]
+
+        # Remote server_id MUST stay on MCP (never silently query local WS for another server)
+        with pytest.raises(pc._McpUnauthorizedError):
+            client.get_agent_activity(aid, server_id="srv_remote")
+
+    # Without local-credential, HTTP 401 still fails closed
+    empty_home = tmp_path / ".paseo-empty"
+    empty_home.mkdir()
+    with FakeUnixPaseoDaemon(
+        sock,
+        agents=[archived_agent],
+        timelines={aid: timeline_rows},
+        require_password="mcp-only-password",
+    ) as daemon:
+        client_no_cred = pc.PaseoClient(url=daemon.url, paseo_home=empty_home, env={}, timeout=5.0)
+        with pytest.raises(pc._McpUnauthorizedError):
+            client_no_cred.get_agent_activity(aid)
+
+    # Fail-closed pagination guards in WsClient.fetch_agent_activity
+    class _StubWs(pc.WsClient):
+        def __init__(self, responses):
+            super().__init__("ws://127.0.0.1:7263/ws")
+            self._responses = list(responses)
+
+        def fetch_agent_timeline(self, agent_id, *, direction="tail", limit=200, cursor=None, timeout=None):
+            return self._responses.pop(0)
+
+    # 1. Missing startCursor with hasOlder=True
+    ws_missing_cursor = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "a"}}], "hasOlder": True}
+    ])
+    with pytest.raises(pc.DaemonError, match="startCursor"):
+        ws_missing_cursor.fetch_agent_activity(aid)
+
+    # 2. Non-decreasing cursor (cursor loop)
+    ws_loop = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "b"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 10}, "endCursor": {"epoch": "e1", "seq": 10}},
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "a"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 10}, "endCursor": {"epoch": "e1", "seq": 10}},
+    ])
+    with pytest.raises(pc.DaemonError, match="did not advance backward"):
+        ws_loop.fetch_agent_activity(aid)
+
+    # 3. Epoch change mid-pagination
+    ws_epoch = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "b"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 10}, "endCursor": {"epoch": "e1", "seq": 10}},
+        {"agentId": aid, "epoch": "e2", "entries": [{"item": {"type": "user_message", "text": "a"}}],
+         "hasOlder": False, "startCursor": {"epoch": "e2", "seq": 1}, "endCursor": {"epoch": "e2", "seq": 1}},
+    ])
+    with pytest.raises(pc.DaemonError, match="epoch changed"):
+        ws_epoch.fetch_agent_activity(aid)
+
+    # 4. staleCursor / reset mid-pagination
+    ws_stale = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "b"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 10}},
+        {"agentId": aid, "epoch": "e1", "staleCursor": True, "entries": [], "hasOlder": False},
+    ])
+    with pytest.raises(pc.DaemonError, match="reset/staleCursor"):
+        ws_stale.fetch_agent_activity(aid)
+
+    # 5. agentId mismatch
+    ws_mismatch = _StubWs([
+        {"agentId": "other-agent", "epoch": "e1", "entries": [], "hasOlder": False},
+    ])
+    with pytest.raises(pc.DaemonError, match="agentId mismatch"):
+        ws_mismatch.fetch_agent_activity(aid)
+
+    # 6. Empty server-filtered page with valid advancing startCursor and hasOlder=True continues cleanly (F2)
+    ws_filtered_page = _StubWs([
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "assistant_message", "text": "tail"}}],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 50}},
+        {"agentId": aid, "epoch": "e1", "entries": [],
+         "hasOlder": True, "startCursor": {"epoch": "e1", "seq": 20}},
+        {"agentId": aid, "epoch": "e1", "entries": [{"item": {"type": "user_message", "text": "head"}}],
+         "hasOlder": False, "startCursor": {"epoch": "e1", "seq": 1}},
+    ])
+    filtered_out = ws_filtered_page.fetch_agent_activity(aid)
+    assert filtered_out["updateCount"] == 2
+    assert filtered_out["content"].index("[User] head") < filtered_out["content"].index("tail")
+
+    # 7. MAX_TIMELINE_PAGES exhaustion fails closed
+    class _InfiniteWs(pc.WsClient):
+        def __init__(self):
+            super().__init__("ws://127.0.0.1:7263/ws")
+            self.seq = 100_000
+
+        def fetch_agent_timeline(self, agent_id, *, direction="tail", limit=200, cursor=None, timeout=None):
+            self.seq -= 1
+            return {
+                "agentId": agent_id,
+                "epoch": "e1",
+                "entries": [{"item": {"type": "user_message", "text": "x"}}],
+                "hasOlder": True,
+                "startCursor": {"epoch": "e1", "seq": self.seq},
+            }
+
+    with pytest.raises(pc.DaemonError, match="exceeded .* pages"):
+        _InfiniteWs().fetch_agent_activity(aid)
 
 
 def test_medium1_unix_socket_rejects_traversal_symlinks_and_non_sockets(tmp_path: Path) -> None:

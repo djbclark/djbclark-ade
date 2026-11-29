@@ -650,6 +650,7 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
             store_dir=capture_dir,
         )
 
+    progress_lines = []
     svc = ss.Service(
         state_dir,
         paseo_home,
@@ -658,6 +659,7 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
         verifier=lambda _plan, _row: {"ok": True},
         clock=lambda: 0.0,
         sleep=lambda _: None,
+        progress=progress_lines.append,
         transcript_capturer=flaky_capturer,
     )
     target = state_dir / f"handoff-{pred_id}.json"
@@ -668,10 +670,77 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
     assert out["status"] == "archived"
     assert out["transcript_capture"]["status"] == "error"
     assert "DaemonError" in out["transcript_capture"]["error"]
+    assert out["transcript_capture"]["recoverable"] is True
+    recovery = out["transcript_capture"]["recovery"]
+    assert "ade-transcript-capture" in recovery
+    import shlex
+    rec_tokens = shlex.split(recovery)
+    assert rec_tokens[0] == f"PASEO_HOME={paseo_home}"
+    # Verify the emitted recovery command actually parses with ade-transcript-capture's real argparse CLI
+    parsed = cap._build_parser().parse_args(rec_tokens[2:])
+    assert parsed.cmd == "capture"
+    assert parsed.store_dir == capture_dir
+    assert parsed.agent_id == pred_id
+    assert any("retirement is NOT blocked" in line and pred_id in line for line in progress_lines)
 
     out2 = svc.finish(target, stable=0, timeout=0)
     assert out2["transcript_capture"]["status"] == "captured"
+    assert "recoverable" not in out2["transcript_capture"]
     assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "post-archive recovery"
+
+
+def test_capture_agent_recovers_archived_via_ws_when_mcp_returns_401(tmp_path):
+    """Regression for D1.9a daemon.auth.password HTTP 401 and F1 updateCount parity:
+    capture_agent succeeds via /ws localCredential fallback, reports projected row count (not raw maxSeq),
+    and a subsequent fresher MCP capture with higher merged-row count is captured rather than preserved_existing."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_ade_paseo_client import FakeUnixPaseoDaemon, _sample_agent  # noqa: E402
+
+    aid = "66b06430-a1ff-4021-b631-9ccf95079ba8"
+    archived = _sample_agent(aid, title="ShizukuPlus lead", status="idle", archived_at="2026-11-29T10:55:00Z")
+    archived["currentModeId"] = "full-access"
+    # Merged rows with seqEnd >> len(rows) (simulates streamed delta chunks: maxSeq=240 across 3 projected rows)
+    rows = [
+        {"seqStart": 1, "seqEnd": 1, "item": {"type": "user_message", "text": "merge tendcf"}},
+        {"seqStart": 2, "seqEnd": 180, "item": {"type": "assistant_message", "text": "working..."}},
+        {"seqStart": 181, "seqEnd": 240, "item": {"type": "assistant_message", "text": "merged and verified"}},
+    ]
+    paseo_home = tmp_path / ".paseo"
+    paseo_home.mkdir()
+    (paseo_home / "local-credential").write_text("bigmac-local-cred\n")
+    store = tmp_path / "captures"
+    with FakeUnixPaseoDaemon(
+        tmp_path / "paseo.sock",
+        agents=[archived],
+        timelines={aid: rows},
+        require_password="daemon-password-only-for-mcp",
+        require_local_cred="bigmac-local-cred",
+    ) as daemon:
+        client = pc.PaseoClient(url=daemon.url, paseo_home=paseo_home, env={}, timeout=5.0)
+        res = cap.capture_agent(aid, client=client, store_dir=store)
+        assert res["status"] == "captured"
+        assert res["update_count"] == 3  # projected rows, NOT raw maxSeq 240
+        loaded = cap.load_capture(aid, store_dir=store)
+        assert loaded["current_mode_id"] == "full-access"
+        assert "[User] merge tendcf" in loaded["content"]
+        assert "merged and verified" in loaded["content"]
+        assert daemon.mcp_calls == []
+
+    # Subsequent fresher MCP capture (4 merged rows > 3) MUST update cleanly, NOT return preserved_existing
+    mcp_client = FakeClient(
+        activities={
+            aid: {
+                "agentId": aid,
+                "updateCount": 4,
+                "content": "Showing all 4 activities\n\n[User] merge tendcf\nworking...\nmerged and verified\nfollow-up",
+                "currentModeId": "full-access",
+            }
+        }
+    )
+    res_mcp = cap.capture_agent(aid, client=mcp_client, store_dir=store)
+    assert res_mcp["status"] == "captured"
+    assert res_mcp["update_count"] == 4
+    assert "follow-up" in cap.load_capture(aid, store_dir=store)["content"]
 
 
 def test_self_session_finish_restart_after_recorded_agent_running_refreshes_capture(tmp_path):
