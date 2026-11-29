@@ -223,3 +223,60 @@ test("attach-only allowlist is narrow: other modeless providers, lookalike ids a
   assert.equal(applyYoloToCreateRequest({config:{provider:"pi"}},row("pi",[])).metadata["ade-yolo.applied"],"1");
   assert.throws(()=>applyYoloToCreateRequest({config:{provider:"pi"}},{...row("pi",[]),status:"loading"}),/not enabled\/ready/);
 });
+
+test("post-boot hydration: nativeEvidence retries loading -> ready for both create and open",async()=>{
+  const hooks={};
+  let sleeps=0;
+  registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:4,retryDelayMs:5,sleep:async()=>{sleeps++;}});
+  let calls=0;
+  const paseo={
+    providers:{snapshot:async()=>{calls++;return{entries:[{...row("antigravity",["full-access"]),status:calls<3?"loading":"ready"}]};}},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}}})})},
+  };
+  const created=await hooks["agent.create.before"]({request:{config:{provider:"antigravity",cwd:"/repo"}}},{paseo});
+  assert.equal(created.config.modeId,"full-access");
+  assert.equal(calls,3); assert.equal(sleeps,2);
+
+  calls=0; sleeps=0;
+  await hooks["agent.open.before"]({request:{agentId:"a",provider:"antigravity",cwd:"/repo",reason:"resume",purpose:"interactive"}},{paseo});
+  assert.equal(calls,3); assert.equal(sleeps,2);
+});
+
+test("post-boot hydration: persistent loading refuses create, allows verified stamped resume for known/Pi providers, and still refuses drift/disabled/errored/Cursor",async()=>{
+  const hooks={};
+  registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:2,retryDelayMs:0});
+  const loadingRow=(p)=>({provider:p,enabled:true,status:"loading",modes:[]});
+  const paseoFor=(p,agent,catalog=loadingRow(p))=>({
+    providers:{snapshot:async()=>({entries:[catalog]})},
+    agents:{ref:()=>({refresh:async()=>({agent})})},
+  });
+  const logs=[]; const logger={warn:m=>logs.push(m)};
+
+  // Create still fails closed while loading (both antigravity and pi).
+  await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"antigravity",cwd:"/repo"}}},{paseo:paseoFor("antigravity",null)}),/not enabled\/ready/);
+  await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"pi",cwd:"/repo"}}},{paseo:paseoFor("pi",null)}),/not enabled\/ready/);
+
+  // Stamped antigravity with verified saved full-access mode and stamped Pi allow resume with warning while loading.
+  const openReq=(p)=>({agentId:"a",provider:p,cwd:"/repo",reason:"resume",purpose:"interactive"});
+  await hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}}),logger});
+  await hooks["agent.open.before"]({request:openReq("pi")},{paseo:paseoFor("pi",{id:"a",provider:"pi",metadata:{"ade-yolo.applied":"1"}}),logger});
+  assert.equal(logs.length,2);
+  assert.match(logs[0],/catalog still loading post-boot.*matches source-backed unattended mode/);
+  assert.match(logs[1],/catalog still loading post-boot.*unattended by construction/);
+
+  // Stamped antigravity with missing or drifted saved mode STILL refuses while loading.
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",metadata:{"ade-yolo.applied":"1"}})}),/missing/);
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"auto",metadata:{"ade-yolo.applied":"1"}})}),/drift/);
+
+  // Disabled, errored, or unavailable catalogs STILL refuse even when saved mode matches.
+  for (const badCat of [
+    {...loadingRow("antigravity"),enabled:false},
+    {...loadingRow("antigravity"),error:"boom"},
+    {...loadingRow("antigravity"),status:"unavailable"},
+  ]) {
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}},badCat)}),/not enabled\/ready/);
+  }
+
+  // Cursor and unknown providers STILL refuse while loading.
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("cursor")},{paseo:paseoFor("cursor",{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+});

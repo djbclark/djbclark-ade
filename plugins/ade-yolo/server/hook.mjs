@@ -1,15 +1,33 @@
 import { applyYoloToCreateRequest, assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
-  isExempt, isLegacyAgent, providerId } from "./yolo-lib.mjs";
+  isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId } from "./yolo-lib.mjs";
 
-async function nativeEvidence(paseo, config) {
+const DEFAULT_HYDRATION_ATTEMPTS = 10;
+const DEFAULT_HYDRATION_DELAY_MS = 200;
+const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function nativeEvidence(paseo, config, retry = {}) {
   if (!paseo?.providers?.snapshot) throw new Error("ade-yolo: native catalog API unavailable; update host");
-  const snapshot = await paseo.providers.snapshot({ cwd: config.cwd });
-  const entries = snapshot?.entries;
-  const matches = Array.isArray(entries) ? entries.filter(e => e.provider === providerId(config.provider)) : [];
-  if (snapshot?.error || matches.length !== 1) throw new Error("ade-yolo: exact provider catalog unavailable/ambiguous");
-  const catalog = matches[0];
+  const provider = providerId(config.provider);
+  const maxAttempts = Number.isInteger(retry.maxHydrationAttempts) && retry.maxHydrationAttempts >= 1
+    ? retry.maxHydrationAttempts
+    : DEFAULT_HYDRATION_ATTEMPTS;
+  const delayMs = Number.isFinite(retry.retryDelayMs) && retry.retryDelayMs >= 0
+    ? retry.retryDelayMs
+    : DEFAULT_HYDRATION_DELAY_MS;
+  const sleep = typeof retry.sleep === "function" ? retry.sleep : defaultSleep;
+
+  let catalog;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const snapshot = await paseo.providers.snapshot({ cwd: config.cwd });
+    const entries = snapshot?.entries;
+    const matches = Array.isArray(entries) ? entries.filter(e => e.provider === provider) : [];
+    if (snapshot?.error || matches.length !== 1) throw new Error("ade-yolo: exact provider catalog unavailable/ambiguous");
+    catalog = matches[0];
+    if (!isTransientCatalogHydrating(catalog, provider) || attempt === maxAttempts) break;
+    if (delayMs > 0) await sleep(delayMs);
+  }
   let controls;
-  if (providerId(config.provider) === "cursor") {
+  if (provider === "cursor" && catalog.status === "ready") {
     if (!paseo.providers.listControls) throw new Error("ade-yolo: native controls API unavailable");
     controls = await paseo.providers.listControls(config);
   }
@@ -19,12 +37,12 @@ async function nativeEvidence(paseo, config) {
 const logWith = logger => msg => (logger?.warn ?? logger?.info ?? console.warn).call(logger ?? console, msg);
 
 /** create.before is awaited by native Paseo; exceptions refuse the create. */
-export function registerAdeYoloHooks(server) {
+export function registerAdeYoloHooks(server, options = {}) {
   const offCreate = server.addHook("agent.create.before", async ({ request }, { paseo, logger }) => {
     if (isExempt(request.config, request.metadata)) return;
     if (isAttachOnlyCreate(request.config)) // no catalog lookup: Paseo launches nothing
       return applyYoloToCreateRequest(request, undefined, undefined, logWith(logger));
-    const { catalog, controls } = await nativeEvidence(paseo, request.config);
+    const { catalog, controls } = await nativeEvidence(paseo, request.config, options);
     return applyYoloToCreateRequest(request, catalog, controls);
   });
   const offOpen = server.addHook("agent.open.before", async ({ request }, { paseo, logger }) => {
@@ -50,7 +68,7 @@ export function registerAdeYoloHooks(server) {
     }
     const config = { provider: request.provider, cwd: request.cwd,
       modeId: snapshot?.currentModeId, providerOptions: snapshot?.options };
-    const { catalog, controls } = await nativeEvidence(paseo, config);
+    const { catalog, controls } = await nativeEvidence(paseo, config, options);
     assertResumeConfig(snapshot, request, catalog, controls, log);
   });
   return () => { offCreate(); offOpen(); };
