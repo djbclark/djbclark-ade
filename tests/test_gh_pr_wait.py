@@ -1714,3 +1714,106 @@ def test_checks_overflow_page2_seen_active_run_and_missing_conclusion(tmp_path):
     assert json.loads(r.stdout)["reason"] == "checks_failed"
     entries = read_log(log_path)
     assert any(e["op"] == "workflow_run_single" and e["run_id"] == "99" for e in entries)
+
+
+def test_checks_unresolved_failure_moved_to_page2_still_tracked_by_id(tmp_path):
+    """P1 #1 regression: a hard failure pushed off page 1 on the next tick is still looked up by ID and cannot turn green."""
+    sha = "cc33dd44ee55" + "8" * 28
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    failed_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "CheckRun", "name": "slow", "status": "COMPLETED", "conclusion": "FAILURE"},
+    ]
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            # Poll 1 initial + confirming: rollup still lags while run 404 is FAILURE on page 1.
+            pr_state(head=sha, checks=passing_checks),
+            pr_state(head=sha, checks=passing_checks),
+            # Poll 2 initial: still lagging while run 404 rolled to page 2 -> lookup by ID finds FAILURE -> confirming read shows FAILURE.
+            pr_state(head=sha, checks=passing_checks),
+            pr_state(head=sha, checks=failed_checks),
+        ],
+        "workflow_runs_seq": [
+            {"total_count": 1, "workflow_runs": [{"id": 404, "status": "completed", "conclusion": "failure", "head_sha": sha}]},
+            # Poll 2: page 1 truncated (total_count=105), only shows new successful run 500; 5 active filters empty.
+            {"total_count": 105, "workflow_runs": [{"id": 500, "status": "completed", "conclusion": "success", "head_sha": sha}]},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+        ],
+        "workflow_run_by_id": {
+            "404": {"id": 404, "status": "completed", "conclusion": "failure", "head_sha": sha},
+        },
+    }
+    env, log_path = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "10s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r.returncode == 1, r.stderr
+    assert json.loads(r.stdout)["reason"] == "checks_failed"
+    entries = read_log(log_path)
+    assert any(e["op"] == "workflow_run_single" and e["run_id"] == "404" for e in entries)
+
+
+def test_checks_startup_failure_fails_immediately_even_with_active_or_queued_check(tmp_path):
+    """P2 #2 regression: observed STARTUP_FAILURE fails immediately even alongside an active run or queued check."""
+    sha = "dd44ee55ff66" + "9" * 28
+    passing_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    ]
+    queued_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "CheckRun", "name": "other", "status": "QUEUED", "conclusion": None},
+    ]
+
+    # Case A: STARTUP_FAILURE alongside an active workflow run -> immediate checks_failed without waiting.
+    cfg_a = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=sha, checks=passing_checks)],
+        "workflow_runs_seq": [
+            {
+                "total_count": 2,
+                "workflow_runs": [
+                    {"id": 601, "status": "completed", "conclusion": "startup_failure", "head_sha": sha},
+                    {"id": 602, "status": "in_progress", "head_sha": sha},
+                ],
+            },
+        ],
+    }
+    env_a, _ = make_env(tmp_path / "a", cfg_a, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    ra = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "5s", "--no-deadline", "--json"],
+        env_a,
+    )
+    assert ra.returncode == 1, ra.stderr
+    assert json.loads(ra.stdout)["reason"] == "checks_failed"
+
+    # Case B: STARTUP_FAILURE when confirming same-head PR read has an unrelated queued check -> immediate checks_failed.
+    cfg_b = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(head=sha, checks=passing_checks),
+            pr_state(head=sha, checks=queued_checks),
+        ],
+        "workflow_runs_seq": [
+            {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 603, "status": "completed", "conclusion": "startup_failure", "head_sha": sha},
+                ],
+            },
+        ],
+    }
+    env_b, _ = make_env(tmp_path / "b", cfg_b, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    rb = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "5s", "--no-deadline", "--json"],
+        env_b,
+    )
+    assert rb.returncode == 1, rb.stderr
+    assert json.loads(rb.stdout)["reason"] == "checks_failed"

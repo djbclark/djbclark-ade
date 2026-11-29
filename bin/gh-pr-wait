@@ -1100,6 +1100,7 @@ class EvalState:
     noted_empty_head: str | None = None
     noted_active_runs_sig: str | None = None
     seen_active_run_ids: dict[str, set[int]] = field(default_factory=dict)
+    seen_unresolved_fail_ids: dict[str, set[int]] = field(default_factory=dict)
     reconciled_completed_sig: tuple[str, tuple[tuple[int, str], ...]] | None = None
     rate_backoff_s: float = 0.0
     last_read_mono: float = 0.0
@@ -1274,6 +1275,20 @@ def _evaluate_with_workflow_runs(
             rl,
         )
     if snap.active:
+        # P2 guard: if a completed STARTUP_FAILURE is already observed on this same open head alongside
+        # an active workflow, fail immediately (startup failures never create CheckRuns).
+        if any(conc == "STARTUP_FAILURE" for _, conc in snap.completed):
+            return (
+                EvalDecision(
+                    done=True,
+                    ok=False,
+                    exit_code=EXIT_FAIL,
+                    reason="checks_failed",
+                    checks_summary=dec.checks_summary,
+                ),
+                pr_data,
+                False,
+            )
         seen_for_head = ev_state.seen_active_run_ids.setdefault(head_lc, set())
         for rid, _ in snap.active:
             seen_for_head.add(rid)
@@ -1301,12 +1316,13 @@ def _evaluate_with_workflow_runs(
             False,
         )
 
-    # Reconcile any previously observed active runs that disappeared from a truncated first page
-    # (e.g. finished on page 2) by querying them directly by numeric ID.
+    # Reconcile any previously observed active OR unresolved hard-failing runs that disappeared from
+    # a truncated first page (e.g. pushed to page 2) by querying them directly by numeric ID.
     seen_for_head = ev_state.seen_active_run_ids.get(head_lc, set())
+    seen_fail_for_head = ev_state.seen_unresolved_fail_ids.get(head_lc, set())
     completed_list = list(snap.completed)
     completed_ids = {rid for rid, _ in completed_list}
-    missing_seen = sorted(seen_for_head - completed_ids)
+    missing_seen = sorted((seen_for_head | seen_fail_for_head) - completed_ids)
     if missing_seen:
         still_active: list[tuple[int, str]] = []
         for rid in missing_seen:
@@ -1332,6 +1348,18 @@ def _evaluate_with_workflow_runs(
             else:
                 completed_list.append((rid, conc_one))
                 completed_ids.add(rid)
+        if any(conc == "STARTUP_FAILURE" for _, conc in completed_list):
+            return (
+                EvalDecision(
+                    done=True,
+                    ok=False,
+                    exit_code=EXIT_FAIL,
+                    reason="checks_failed",
+                    checks_summary=dec.checks_summary,
+                ),
+                pr_data,
+                False,
+            )
         if still_active:
             shown = ", ".join(f"run {rid}={st}" for rid, st in still_active[:MAX_WORKFLOW_RUN_LOG_ITEMS])
             if log_fn:
@@ -1356,6 +1384,7 @@ def _evaluate_with_workflow_runs(
     had_seen_active = bool(completed_ids & seen_for_head)
     hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
     hard_fail_runs = [(rid, conc) for rid, conc in completed_sig if conc in hard_fail_conclusions]
+    has_startup_failure = any(conc == "STARTUP_FAILURE" for _, conc in hard_fail_runs)
     has_non_pass = any(conc not in CHECK_PASS_CONCLUSIONS for _, conc in completed_sig)
     needs_reconcile = (
         had_seen_active or has_non_pass or snap.truncated
@@ -1398,14 +1427,29 @@ def _evaluate_with_workflow_runs(
                 False,
             )
         confirm_dec = evaluate_pr(confirm_pr, ev_state, log_fn=log_fn)
+        # Observed STARTUP_FAILURE on a confirmed open same-head PR fails immediately even if an
+        # unrelated check is queued/pending in statusCheckRollup.
+        if has_startup_failure and not confirm_dec.done and pr_state_name(confirm_pr) == "OPEN":
+            return (
+                EvalDecision(
+                    done=True,
+                    ok=False,
+                    exit_code=EXIT_FAIL,
+                    reason="checks_failed",
+                    checks_summary=confirm_dec.checks_summary,
+                ),
+                confirm_pr,
+                False,
+            )
         if not (confirm_dec.done and confirm_dec.ok and confirm_dec.reason == "checks_passed"):
             return confirm_dec, confirm_pr, False
         # Guard against a lagging PR rollup: if Actions reports a hard-failing completed run on
         # this head SHA while the confirming rollup still shows all checks green, do NOT exit
         # checks_passed. Startup failures never create CheckRuns (fail immediately); other hard
-        # failures keep waiting fail-closed until the rollup reflects them or a rerun succeeds.
+        # failures keep waiting fail-closed and track their IDs across ticks in case they roll
+        # onto page 2 before the rollup catches up or a rerun succeeds.
         if hard_fail_runs:
-            if any(conc == "STARTUP_FAILURE" for _, conc in hard_fail_runs):
+            if has_startup_failure:
                 return (
                     EvalDecision(
                         done=True,
@@ -1417,6 +1461,9 @@ def _evaluate_with_workflow_runs(
                     confirm_pr,
                     False,
                 )
+            fail_set = ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set())
+            for rid, _ in hard_fail_runs:
+                fail_set.add(rid)
             shown_fail = ", ".join(f"run {rid}={conc.lower()}" for rid, conc in hard_fail_runs[:MAX_WORKFLOW_RUN_LOG_ITEMS])
             if log_fn:
                 log_fn(
@@ -1435,6 +1482,8 @@ def _evaluate_with_workflow_runs(
         ev_state.reconciled_completed_sig = (head_lc, completed_sig)
         if head_lc in ev_state.seen_active_run_ids:
             ev_state.seen_active_run_ids[head_lc].difference_update(completed_ids)
+        if head_lc in ev_state.seen_unresolved_fail_ids:
+            ev_state.seen_unresolved_fail_ids[head_lc].difference_update(completed_ids)
         ev_state.noted_active_runs_sig = None
         return confirm_dec, confirm_pr, False
 
