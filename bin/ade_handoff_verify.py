@@ -3,20 +3,24 @@
 
 Checks a Tier 2 handoff document (`HANDOFF_*.md`) without calling any LLM:
 1. Strict YAML frontmatter parsing (missing, unterminated, empty, duplicate keys,
-   unbalanced quotes, placeholder values, and valid `head_sha`).
-2. Required Tier 2 sections present with real non-placeholder content (shared
-   CommonMark fence handling excludes empty fence blocks; transcript-backed
-   heuristic flags `none`/`empty` in substantive sections when a substantial
-   transcript dump is present).
-3. Local Markdown links (supporting balanced parentheses and `<...>` destinations),
-   local-authority `file://` URLs, optional backticked paths, `#Lstart-Lend` /
-   `:start-end` line ranges (including malformed range syntax and huge numbers),
-   and `[[HANDOFF_...]]` wikilinks all resolve cleanly without following symlinks
-   or blocking on FIFOs (`O_NONBLOCK | O_NOFOLLOW`).
-4. Speaker-attributed verification for `- [ruling] "..."` operator rulings (matching
-   only `[User]` turns in Paseo captures or `role == "user"` messages in JSONL,
-   with word-boundary matching; flags missing transcript or unattributed dumps)
-   and verbatim verification for quoted blockquotes (`> "..."` / `> Quote: ...`).
+   unbalanced scalar quotes, placeholder values, and valid `head_sha`).
+2. Required Tier 2 sections present with real non-placeholder content (CommonMark
+   0–3-space fence classifier starting at the body, rejecting backticks in backtick
+   info strings and excluding fence delimiters; optional transcript-backed heuristic
+   flagging `none`/`empty` in substantive sections).
+3. Local Markdown links (supporting balanced parentheses, `<...>` destinations with
+   optional titles, and backslash unescaping), case-insensitive local `file://`
+   URIs, optional backticked paths, `#Lstart-Lend` / `:start-end` line ranges
+   (catching malformed syntax and huge integers), and strict single-stem
+   `[[HANDOFF_...]]` wikilinks (no path traversal) without following leaf symlinks
+   or blocking on FIFOs (`O_NONBLOCK | O_NOFOLLOW`), under bounded aggregate byte
+   budgets that debit failed reads too.
+4. Structured speaker-attributed verification for `- [ruling] "..."` operator quotes
+   (including multi-line wrapped list items), matching per individual `user`/`human`/
+   `operator` turn with word boundaries against explicitly supplied `--transcript`
+   JSONL or structured-turns JSON dumps (never trusting frontmatter self-selection
+   or flattened display labels as speaker proof), plus mixed-speaker verbatim
+   verification for quoted blockquotes (`> "..."` / `> Quote: ...`).
 
 Exit codes:
   0 — all checks passed
@@ -41,6 +45,7 @@ MAX_HANDOFF_BYTES = 4 * 1024 * 1024
 MAX_TARGET_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_TARGET_BYTES = 32 * 1024 * 1024
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_TRANSCRIPT_BYTES = 32 * 1024 * 1024
 MAX_LINE_DIGITS = 9
 MIN_QUOTE_CHARS = 12
 MIN_RULING_QUOTE_CHARS = 4
@@ -87,14 +92,15 @@ _FALSE_EMPTY_BODY_RE = re.compile(
     r"^(?:none|n/?a|nothing|empty|no\s+(?:changes|data|evidence|work|updates|activity|notes)\.?|-)$",
     re.IGNORECASE,
 )
-_FILE_URL_RE = re.compile(r"\bfile://[^\s<>)\"']+")
+_FILE_URL_RE = re.compile(r"\bfile://[^\s<>)\"']+", re.IGNORECASE)
 _WIKILINK_RE = re.compile(r"\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]")
+_WIKI_STEM_RE = re.compile(r"^HANDOFF_[A-Za-z0-9._-]+$")
 _BACKTICK_PATH_RE = re.compile(r"`([^`\n]+)`")
-_RULING_LINE_RE = re.compile(r"^\s*-\s*\[ruling\]\s*(.*)$", re.IGNORECASE)
+_RULING_LINE_RE = re.compile(r"^(\s*)-\s*\[ruling\]\s*(.*)$", re.IGNORECASE)
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _DOUBLE_QUOTE_RE = re.compile(r'["“]([^"”\n]{12,})["”]')
 _EXPLICIT_QUOTE_BLOCK_RE = re.compile(r"^\s*>\s*(?:quote|verbatim)\s*:\s*(.+)$", re.IGNORECASE)
 _HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
-# CommonMark fenced code blocks allow at most 3 leading spaces.
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _ANCHOR_LINE_STRICT_RE = re.compile(r"^#L(\d+)(?:-L?(\d+))?$")
 _ANCHOR_LINE_LIKE_RE = re.compile(r"^#L(?:\d|$|[^A-Za-z_])")
@@ -105,7 +111,7 @@ _PATH_EXT_RE = re.compile(
     r"\.(?:py|md|toml|yaml|yml|json|sh|js|mjs|ts|tsx|go|rs|swift|c|h|txt|ini|cfg)$",
     re.IGNORECASE,
 )
-_PASEO_SPEAKER_RE = re.compile(r"^\[(User|Assistant|System|Tool|Reasoning|Thinking)(?:\s[^\]]*)?\]\s*(.*)$")
+_MD_UNESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!~ ])")
 
 
 @dataclass(frozen=True)
@@ -121,8 +127,15 @@ class VerifyInputError(RuntimeError):
     """Raised when input files cannot be read safely."""
 
 
-def _read_regular_file(path: Path, *, max_bytes: int, label: str) -> bytes:
-    """Open with O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC so FIFOs and symlinks fail fast."""
+def _read_regular_file(
+    path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+    budget: Optional[Dict[str, int]] = None,
+    budget_limit: Optional[int] = None,
+) -> bytes:
+    """Open with O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC and debit every byte read (including failed reads)."""
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NONBLOCK", 0)
@@ -137,17 +150,26 @@ def _read_regular_file(path: Path, *, max_bytes: int, label: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise VerifyInputError(f"{label} is not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise VerifyInputError(f"{label} exceeds {max_bytes} bytes: {path}")
+        eff_max = max_bytes
+        if budget is not None and budget_limit is not None:
+            rem = budget_limit - budget["used"]
+            if rem <= 0:
+                raise VerifyInputError(f"aggregate {label} byte budget exhausted ({budget_limit} bytes)")
+            eff_max = min(eff_max, rem)
+        if st.st_size > eff_max:
+            raise VerifyInputError(f"{label} exceeds {eff_max} bytes: {path}")
         chunks: List[bytes] = []
         total = 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
-            total += len(chunk)
-            if total > max_bytes:
-                raise VerifyInputError(f"{label} exceeds {max_bytes} bytes: {path}")
+            n = len(chunk)
+            total += n
+            if budget is not None:
+                budget["used"] += n
+            if total > eff_max:
+                raise VerifyInputError(f"{label} exceeds {eff_max} bytes: {path}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -184,41 +206,16 @@ def _matches_with_word_boundaries(needle: str, haystack: str) -> bool:
         start = idx + 1
 
 
-def _extract_paseo_speaker_turns(text: str) -> Tuple[List[str], bool]:
-    """Extract `[User]` turn bodies from Paseo `get_agent_activity` text.
-
-    Returns `(user_turns, has_speaker_labels)`.
-    """
-    user_chunks: List[str] = []
-    cur_speaker: Optional[str] = None
-    cur_lines: List[str] = []
-    saw_label = False
-
-    def flush() -> None:
-        if cur_speaker == "User" and cur_lines:
-            user_chunks.append("\n".join(cur_lines))
-
-    for line in text.splitlines():
-        m = _PASEO_SPEAKER_RE.match(line)
-        if m:
-            flush()
-            saw_label = True
-            cur_speaker = m.group(1)
-            cur_lines = [m.group(2)] if m.group(2) else []
-        elif cur_speaker is not None:
-            cur_lines.append(line)
-    flush()
-    return user_chunks, saw_label
-
-
 def _extract_message_text(rec: Dict[str, Any]) -> str:
-    """Extract only message body strings (not arbitrary metadata keys) from a JSONL record."""
-    parts: List[str] = []
+    """Extract the single primary message body field from a structured record."""
     for key in ("content", "text", "message", "body"):
-        val = rec.get(key)
+        if key not in rec:
+            continue
+        val = rec[key]
         if isinstance(val, str):
-            parts.append(val)
-        elif isinstance(val, list):
+            return val
+        if isinstance(val, list):
+            parts: List[str] = []
             for item in val:
                 if isinstance(item, str):
                     parts.append(item)
@@ -227,67 +224,100 @@ def _extract_message_text(rec: Dict[str, Any]) -> str:
                         sv = item.get(subkey)
                         if isinstance(sv, str):
                             parts.append(sv)
-        elif isinstance(val, dict):
+                            break
+            return "\n".join(parts)
+        if isinstance(val, dict):
             for subkey in ("text", "content"):
                 sv = val.get(subkey)
                 if isinstance(sv, str):
-                    parts.append(sv)
-    return "\n".join(parts)
+                    return sv
+        return ""
+    return ""
 
 
-def _load_transcript_source(path: Path) -> Tuple[str, List[str], bool, int]:
-    """Return `(full_text, operator_turns, has_speaker_attribution, update_count_hint)`."""
-    raw = _read_regular_file(path, max_bytes=MAX_TRANSCRIPT_BYTES, label="transcript")
+def _parse_structured_records(records: Sequence[Any]) -> Tuple[List[str], List[str], bool, int]:
+    """Parse structured `{role, content|text|message|body}` records into `(all_turns, user_turns, has_roles, count)`."""
+    all_parts: List[str] = []
+    user_parts: List[str] = []
+    has_roles = False
+    count = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        count += 1
+        msg_text = _extract_message_text(rec)
+        if msg_text:
+            all_parts.append(msg_text)
+        role = rec.get("role")
+        if isinstance(role, str) and role.strip():
+            has_roles = True
+            if role.strip().lower() in {"user", "human", "operator"} and msg_text:
+                user_parts.append(msg_text)
+    return all_parts, user_parts, has_roles, count
+
+
+def _load_transcript_source(
+    path: Path,
+    *,
+    budget: Dict[str, int],
+) -> Tuple[str, List[str], bool, int]:
+    """Return `(full_text, operator_turns, has_structured_attribution, update_count_hint)`.
+
+    Dispatch order is explicit extension first:
+    1. `.jsonl`: parsed line-by-line as structured JSONL records (even when only 1 line exists).
+    2. `.json`: parsed as a JSON object; structured `turns`/`messages` arrays provide verified
+       operator attribution, while flattened `content`-only captures provide display text only
+       (`has_structured_attribution = False` because untrusted assistant text can mimic `[User]`).
+    3. Other text/markdown files: display text only (`has_structured_attribution = False`).
+    """
+    raw = _read_regular_file(
+        path,
+        max_bytes=MAX_TRANSCRIPT_BYTES,
+        label="transcript",
+        budget=budget,
+        budget_limit=MAX_TOTAL_TRANSCRIPT_BYTES,
+    )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise VerifyInputError(f"transcript is not valid UTF-8: {path}") from exc
 
-    stripped = text.lstrip()
-    if path.suffix.lower() == ".json" or (stripped.startswith("{") and stripped.rstrip().endswith("}")):
-        try:
-            obj = json.loads(text)
-        except (ValueError, RecursionError) as exc:
-            if path.suffix.lower() == ".json":
-                raise VerifyInputError(f"transcript JSON is malformed or too deeply nested: {path}") from exc
-            obj = None
-        if isinstance(obj, dict) and isinstance(obj.get("content"), str):
-            uc = obj.get("update_count")
-            count = uc if isinstance(uc, int) and not isinstance(uc, bool) and uc >= 0 else 0
-            body = obj["content"]
-            user_turns, has_labels = _extract_paseo_speaker_turns(body)
-            return body, user_turns, has_labels, count
-        if path.suffix.lower() == ".json":
-            raise VerifyInputError(f"JSON transcript must be an object with string 'content': {path}")
-
-    if path.suffix.lower() == ".jsonl":
-        all_parts: List[str] = []
-        user_parts: List[str] = []
-        has_roles = False
-        count = 0
+    suffix = path.suffix.lower()
+    if suffix == ".jsonl":
+        parsed_recs: List[Any] = []
         for line in text.splitlines():
             line_s = line.strip()
             if not line_s:
                 continue
             try:
-                rec = json.loads(line_s)
+                parsed_recs.append(json.loads(line_s))
             except (ValueError, RecursionError) as exc:
                 raise VerifyInputError(f"JSONL transcript contains malformed/deep record: {path}") from exc
-            if not isinstance(rec, dict):
-                continue
-            count += 1
-            msg_text = _extract_message_text(rec)
-            if msg_text:
-                all_parts.append(msg_text)
-            role = rec.get("role")
-            if isinstance(role, str) and role.strip():
-                has_roles = True
-                if role.strip().lower() in {"user", "human", "operator"} and msg_text:
-                    user_parts.append(msg_text)
+        all_parts, user_parts, has_roles, count = _parse_structured_records(parsed_recs)
         return "\n".join(all_parts), user_parts, has_roles, count
 
-    user_turns, has_labels = _extract_paseo_speaker_turns(text)
-    return text, user_turns, has_labels, 0
+    if suffix == ".json":
+        try:
+            obj = json.loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise VerifyInputError(f"transcript JSON is malformed or too deeply nested: {path}") from exc
+        if not isinstance(obj, dict):
+            raise VerifyInputError(f"JSON transcript must be an object: {path}")
+        uc = obj.get("update_count")
+        count = uc if isinstance(uc, int) and not isinstance(uc, bool) and uc >= 0 else 0
+        # Structured turns/messages preserve real speaker identity boundary
+        structured_list = obj.get("turns") if isinstance(obj.get("turns"), list) else obj.get("messages")
+        if isinstance(structured_list, list):
+            all_parts, user_parts, has_roles, rec_count = _parse_structured_records(structured_list)
+            full_text = "\n".join(all_parts) if all_parts else (obj["content"] if isinstance(obj.get("content"), str) else "")
+            return full_text, user_parts, has_roles, max(count, rec_count)
+        if isinstance(obj.get("content"), str):
+            # Flattened display capture: full text is searchable for blockquotes,
+            # but lacks trustworthy speaker boundaries for operator [ruling] attribution.
+            return obj["content"], [], False, count
+        raise VerifyInputError(f"JSON transcript must contain 'turns'/'messages' or string 'content': {path}")
+
+    return text, [], False, 0
 
 
 def _parse_frontmatter(
@@ -379,30 +409,27 @@ def _parse_bounded_int(digits: str) -> Optional[int]:
     return int(digits)
 
 
+def _unescape_md_dest(dest: str) -> str:
+    return _MD_UNESCAPE_RE.sub(r"\1", dest)
+
+
 def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Optional[int], Optional[str]]:
     """Split a pointer target into `(path_str, start_line, end_line, error_reason)`."""
     target = raw_target.strip()
-    if target.startswith("<") and target.endswith(">") and len(target) > 2:
+    was_angle = target.startswith("<") and target.endswith(">") and len(target) > 2
+    if was_angle:
         target = target[1:-1].strip()
-    # Optional markdown title: `path "title"` (only if not angle-bracketed)
-    if not raw_target.strip().startswith("<") and " " in target and not target.startswith("file://"):
-        parts = target.split(None, 1)
-        if len(parts) == 2 and parts[1].startswith(('"', "'")):
-            target = parts[0]
+    target = _unescape_md_dest(target)
 
-    start: Optional[int] = None
-    end: Optional[int] = None
-
-    if target.startswith("file://"):
+    if target.lower().startswith("file://"):
         parsed = urlparse(target)
-        if parsed.netloc not in ("", "localhost"):
+        if parsed.netloc.lower() not in ("", "localhost"):
             return target, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
         path_part = unquote(parsed.path)
         frag = f"#{parsed.fragment}" if parsed.fragment else ""
         if frag:
-            if _ANCHOR_LINE_STRICT_RE.fullmatch(frag):
-                m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
-                assert m is not None
+            m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
+            if m:
                 start = _parse_bounded_int(m.group(1))
                 end = _parse_bounded_int(m.group(2)) if m.group(2) else start
                 if start is None or end is None:
@@ -410,7 +437,6 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
                 return path_part, start, end, None
             if _ANCHOR_LINE_LIKE_RE.match(frag):
                 return path_part, None, None, f"malformed line reference fragment: {frag}"
-        # Also support colon range on file:// path (e.g. file:///path/to/a.py:10-20)
         return _split_colon_range(path_part)
 
     if "#" in target:
@@ -452,14 +478,13 @@ def _is_placeholder_pointer(raw_target: str) -> bool:
         return True
     if _PLACEHOLDER_TOKEN_RE.fullmatch(t) or _PLACEHOLDER_ANGLE_RE.fullmatch(t):
         return True
-    # Valid Markdown angle destination `<notes.md>` or `<docs/a b.md>` is NOT a placeholder
     if t.startswith("<") and t.endswith(">") and len(t) > 2:
         inner = t[1:-1].strip()
         if not inner:
             return True
         if _PLACEHOLDER_TOKEN_RE.fullmatch(inner) or _PLACEHOLDER_PATH_RE.search(inner):
             return True
-        if "/" not in inner and "." not in inner and not inner.startswith("file://"):
+        if "/" not in inner and "." not in inner and not inner.lower().startswith("file://"):
             return True
         return False
     if _PLACEHOLDER_PATH_RE.search(t):
@@ -469,50 +494,94 @@ def _is_placeholder_pointer(raw_target: str) -> bool:
     return False
 
 
+def _skip_optional_title(line: str, pos: int) -> int:
+    """Skip optional whitespace + quoted Markdown link title (`"..."` or `'...'`), returning new index."""
+    n = len(line)
+    k = pos
+    while k < n and line[k] in (" ", "\t"):
+        k += 1
+    if k < n and line[k] in ('"', "'"):
+        q = line[k]
+        k += 1
+        while k < n:
+            if line[k] == "\\":
+                k += 2
+                continue
+            if line[k] == q:
+                k += 1
+                while k < n and line[k] in (" ", "\t"):
+                    k += 1
+                return k
+            k += 1
+        return -1
+    return k
+
+
 def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
-    """Parse `[label](destination)` with balanced parentheses and `<...>` destinations."""
+    """Linear-time parser for `[label](destination [title])` with balanced parens and `<...>`."""
     out: List[Tuple[int, int, str, str]] = []
     i = 0
     n = len(line)
+    # Fast guard: if no `](` exists in the line, return immediately in O(n)
     while i < n:
-        if line[i] == "[" and (i == 0 or line[i - 1] not in ("!", "\\")):
-            close_b = line.find("]", i + 1)
-            if close_b != -1 and close_b + 1 < n and line[close_b + 1] == "(":
-                label = line[i + 1 : close_b]
-                j = close_b + 2
-                if j < n and line[j] == "<":
-                    close_a = line.find(">", j + 1)
-                    if close_a != -1:
-                        k = close_a + 1
-                        while k < n and line[k] == " ":
-                            k += 1
-                        if k < n and line[k] == ")":
-                            dest = line[j : close_a + 1]
-                            out.append((i, k + 1, label, dest))
-                            i = k + 1
-                            continue
-                depth = 0
-                k = j
-                found_end = -1
-                while k < n:
-                    ch = line[k]
-                    if ch == "\\":
-                        k += 2
-                        continue
-                    if ch == "(":
-                        depth += 1
-                    elif ch == ")":
-                        if depth == 0:
-                            found_end = k
-                            break
-                        depth -= 1
-                    k += 1
-                if found_end != -1:
-                    dest = line[j:found_end].strip()
-                    out.append((i, found_end + 1, label, dest))
-                    i = found_end + 1
+        pos = line.find("[", i)
+        if pos == -1:
+            break
+        if pos > 0 and line[pos - 1] in ("!", "\\"):
+            i = pos + 1
+            continue
+        close_b = line.find("]", pos + 1)
+        if close_b == -1:
+            break  # no more `]` on the rest of this line -> linear bound!
+        if close_b + 1 >= n or line[close_b + 1] != "(":
+            i = pos + 1
+            continue
+        label = line[pos + 1 : close_b]
+        j = close_b + 2
+        while j < n and line[j] in (" ", "\t"):
+            j += 1
+        if j < n and line[j] == "<":
+            close_a = line.find(">", j + 1)
+            if close_a != -1:
+                after = _skip_optional_title(line, close_a + 1)
+                if after != -1 and after < n and line[after] == ")":
+                    dest = line[j : close_a + 1]
+                    out.append((pos, after + 1, label, dest))
+                    i = after + 1
                     continue
-        i += 1
+        # Parse unbracketed destination up to whitespace (optional title) or balanced `)`
+        depth = 0
+        k = j
+        dest_end = -1
+        close_paren = -1
+        while k < n:
+            ch = line[k]
+            if ch == "\\":
+                k += 2
+                continue
+            if ch in (" ", "\t") and depth == 0:
+                dest_end = k
+                after = _skip_optional_title(line, k)
+                if after != -1 and after < n and line[after] == ")":
+                    close_paren = after
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    dest_end = k
+                    close_paren = k
+                    break
+                depth -= 1
+            k += 1
+        if close_paren != -1 and dest_end != -1:
+            dest = line[j:dest_end].strip()
+            out.append((pos, close_paren + 1, label, dest))
+            i = close_paren + 1
+        else:
+            if k >= n:
+                break  # no closing `)` anywhere in remainder -> avoids quadratic rescan!
+            i = close_b + 2
     return out
 
 
@@ -522,12 +591,13 @@ def _resolve_local_path(
     handoff_dir: Path,
     repo_root: Optional[Path],
 ) -> Tuple[Optional[Path], Optional[str]]:
-    """Resolve `path_str` and validate final component is a regular file or dir (not symlink/special).
+    """Resolve `path_str` and validate final component is a regular file or dir (not leaf symlink/special).
 
     Precedence:
     - Absolute / `~/...`: checked directly.
     - Explicit `./...` or `../...`: document-relative (`handoff_dir`) first, then `repo_root`.
     - Bare relative (`src/app.py`): `repo_root` first when given, then `handoff_dir`.
+    Intermediate ancestor symlinks rely on OS resolution and assume trusted ancestors.
     """
     if not path_str:
         return None, "empty path"
@@ -558,43 +628,50 @@ def _resolve_local_path(
     return None, None
 
 
-def _classify_lines(lines: Sequence[str]) -> List[Tuple[int, str, str]]:
-    """Classify each 1-based line as `'prose'`, `'fence_delim'`, or `'code'` using CommonMark fences."""
+def _classify_body_lines(lines: Sequence[str], *, start_lineno: int) -> List[Tuple[int, str, str]]:
+    """Classify body lines as `'prose'`, `'fence_delim'`, or `'code'` per CommonMark rules.
+
+    - Starts cleanly at the body (`start_lineno`), never influenced by frontmatter.
+    - Allows 0–3 leading spaces before fence openers.
+    - Per CommonMark, a backtick fence opener is rejected if its info string contains a backtick.
+    """
     out: List[Tuple[int, str, str]] = []
     in_fence = False
     fence_char = ""
     fence_len = 0
-    for idx, line in enumerate(lines, start=1):
+    for offset, line in enumerate(lines):
+        lineno = start_lineno + offset
         m = _FENCE_OPEN_RE.match(line)
         if m:
             tok = m.group(1)
+            rest = line[m.end() :]
             if not in_fence:
+                if tok[0] == "`" and "`" in rest:
+                    out.append((lineno, line, "prose"))
+                    continue
                 in_fence = True
                 fence_char = tok[0]
                 fence_len = len(tok)
-                out.append((idx, line, "fence_delim"))
+                out.append((lineno, line, "fence_delim"))
                 continue
-            rest = line[m.end() :].strip()
-            if tok[0] == fence_char and len(tok) >= fence_len and rest == "":
+            if tok[0] == fence_char and len(tok) >= fence_len and rest.strip() == "":
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-                out.append((idx, line, "fence_delim"))
+                out.append((lineno, line, "fence_delim"))
                 continue
-        out.append((idx, line, "code" if in_fence else "prose"))
+        out.append((lineno, line, "code" if in_fence else "prose"))
     return out
 
 
 def _extract_ruling_quote(rest: str) -> Optional[str]:
     """Extract the quoted span from `- [ruling] ...`, handling internal quotes before `(name, date)`."""
-    s = rest.strip()
+    s = re.sub(r"\s+", " ", rest).strip()
     if not s:
         return None
-    # Strip optional trailing attribution `(djbclark, 2026-11-28)`
     s_no_attr = re.sub(r"\s*\([^()\n]{4,60}\)\.?\s*$", "", s).strip()
     if len(s_no_attr) >= 2 and s_no_attr[0] in ('"', "\u201c") and s_no_attr[-1] in ('"', "\u201d"):
         return s_no_attr[1:-1]
-    # Fallback: span between first opening quote and last closing quote
     first_q = min((i for i in (s_no_attr.find('"'), s_no_attr.find("\u201c")) if i >= 0), default=-1)
     last_q = max(s_no_attr.rfind('"'), s_no_attr.rfind("\u201d"))
     if first_q >= 0 and last_q > first_q:
@@ -610,6 +687,7 @@ def verify_handoff(
     transcript_paths: Sequence[Path] = (),
     require_frontmatter: bool = True,
     require_sections: bool = True,
+    check_false_empty: bool = True,
     strict_paths: bool = False,
     allow_unverified_rulings: bool = False,
 ) -> Dict[str, Any]:
@@ -644,9 +722,9 @@ def verify_handoff(
                     Finding("INVALID_HEAD_SHA", "error", ln, f"frontmatter head_sha is not a git SHA: {sha!r}", sha)
                 )
 
-    # Auto-pick transcript from frontmatter if not explicitly passed
-    effective_transcripts: List[Path] = [Path(p).expanduser() for p in transcript_paths]
-    if not effective_transcripts and "transcript_capture" in fm:
+    # Validate frontmatter `transcript_capture` as a pointer only — NEVER trust a handoff's own
+    # frontmatter to select the transcript evidence that verifies its own quotes (P1 #1).
+    if "transcript_capture" in fm:
         ln, raw_tc = fm["transcript_capture"]
         if _is_placeholder_value(raw_tc):
             findings.append(
@@ -660,34 +738,32 @@ def verify_handoff(
                 findings.append(
                     Finding("DEAD_POINTER", "error", ln, f"frontmatter transcript_capture does not exist: {raw_tc}", raw_tc)
                 )
-            else:
-                effective_transcripts.append(resolved_tc)
 
-    # Load transcripts with speaker attribution tracking
+    # Load ONLY explicitly passed `--transcript` files under an aggregate byte budget
+    effective_transcripts: List[Path] = [Path(p).expanduser() for p in transcript_paths]
+    transcript_budget = {"used": 0}
     full_norm_parts: List[str] = []
-    operator_norm_parts: List[str] = []
+    operator_turns_norm: List[str] = []
     has_speaker_attribution = False
     total_transcript_chars = 0
     total_transcript_updates = 0
     for tp in effective_transcripts:
-        t_full, t_user_turns, t_has_attr, t_updates = _load_transcript_source(tp)
+        t_full, t_user_turns, t_has_attr, t_updates = _load_transcript_source(tp, budget=transcript_budget)
         total_transcript_chars += len(t_full)
         total_transcript_updates += t_updates
         full_norm_parts.append(_normalize_quote_text(t_full))
         if t_has_attr:
             has_speaker_attribution = True
-            operator_norm_parts.extend(_normalize_quote_text(u) for u in t_user_turns if u.strip())
+            operator_turns_norm.extend(_normalize_quote_text(u) for u in t_user_turns if u.strip())
 
     full_corpus = "\n".join(full_norm_parts)
-    operator_corpus = "\n".join(operator_norm_parts)
     has_substantial_transcript = bool(effective_transcripts) and (
         total_transcript_updates >= SUBSTANTIAL_TRANSCRIPT_UPDATES
         or total_transcript_chars >= SUBSTANTIAL_TRANSCRIPT_CHARS
     )
 
-    # 2. Shared CommonMark fence classification across body lines
-    classified_all = _classify_lines(lines)
-    body_classified = [row for row in classified_all if row[0] > body_start]
+    # 2. Shared CommonMark fence classification starting cleanly at body
+    body_classified = _classify_body_lines(lines[body_start:], start_lineno=body_start + 1)
 
     sections: Dict[str, Tuple[int, List[Tuple[int, str, str]]]] = {}
     current_sec: Optional[str] = None
@@ -701,7 +777,7 @@ def verify_handoff(
         if current_sec is not None:
             sections[current_sec][1].append((lineno, line, kind))
 
-    # Section completeness & heuristic false-empty check (excluding fence delimiters!)
+    # Section completeness & heuristic false-empty check
     if require_sections:
         for req_sec in REQUIRED_SECTIONS:
             if req_sec not in sections:
@@ -720,19 +796,18 @@ def verify_handoff(
                     Finding("EMPTY_SECTION", "error", sec_ln, f"section ## {req_sec} is empty or placeholder-only")
                 )
 
-    if has_substantial_transcript:
+    if check_false_empty and has_substantial_transcript:
         for sec_name, (sec_ln, sec_rows) in sections.items():
             if sec_name not in SUBSTANTIVE_NON_EMPTY_WITH_TRANSCRIPT:
                 continue
             prose_only = [ln.strip().lstrip("-*+ ").strip() for _, ln, kind in sec_rows if kind == "prose" and ln.strip()]
-            code_only = [ln.strip() for _, ln, kind in sec_rows if kind == "code" and ln.strip()]
-            if prose_only and not code_only and all(_FALSE_EMPTY_BODY_RE.fullmatch(x) for x in prose_only):
+            if prose_only and all(_FALSE_EMPTY_BODY_RE.fullmatch(x) for x in prose_only):
                 findings.append(
                     Finding(
                         "FALSE_EMPTY_SECTION",
                         "error",
                         sec_ln,
-                        f"section ## {sec_name} claims empty/none despite substantial transcript "
+                        f"section ## {sec_name} prose claims empty/none despite substantial transcript "
                         f"({total_transcript_updates} updates, {total_transcript_chars} chars)",
                         prose_only[0][:120],
                     )
@@ -744,31 +819,37 @@ def verify_handoff(
     checked_quotes = 0
     own_stem = handoff_path.stem
     line_count_cache: Dict[Path, Optional[int]] = {}
-    read_budget = {"used": 0}
+    target_budget = {"used": 0}
 
     def count_lines_cached(path: Path) -> Optional[int]:
         if path in line_count_cache:
             return line_count_cache[path]
-        remaining = MAX_TOTAL_TARGET_BYTES - read_budget["used"]
-        if remaining <= 0:
-            line_count_cache[path] = None
-            return None
         try:
-            data = _read_regular_file(path, max_bytes=min(MAX_TARGET_BYTES, remaining), label="pointer target")
+            data = _read_regular_file(
+                path,
+                max_bytes=MAX_TARGET_BYTES,
+                label="pointer target",
+                budget=target_budget,
+                budget_limit=MAX_TOTAL_TARGET_BYTES,
+            )
         except VerifyInputError:
             line_count_cache[path] = None
             return None
-        read_budget["used"] += len(data)
         cnt = 0 if not data else len(data.splitlines())
         line_count_cache[path] = cnt
         return cnt
 
-    for lineno, line, kind in body_classified:
+    idx = 0
+    total_body = len(body_classified)
+    while idx < total_body:
+        lineno, line, kind = body_classified[idx]
         if kind != "prose":
+            idx += 1
             continue
         hm = _HEADING_RE.match(line)
         if hm:
             in_decisions = hm.group(1).strip().lower() == "decisions"
+            idx += 1
             continue
 
         # 3a. Markdown links `[label](target)`
@@ -782,9 +863,10 @@ def verify_handoff(
                 )
                 continue
             unwrapped = raw_target[1:-1].strip() if raw_target.startswith("<") and raw_target.endswith(">") else raw_target
-            if unwrapped.startswith("#") or unwrapped.startswith("mailto:") or unwrapped.startswith("conversation://"):
+            unwrapped_l = unwrapped.lower()
+            if unwrapped_l.startswith("#") or unwrapped_l.startswith("mailto:") or unwrapped_l.startswith("conversation://"):
                 continue
-            if _REMOTE_SCHEME_RE.match(unwrapped) and not unwrapped.startswith("file://"):
+            if _REMOTE_SCHEME_RE.match(unwrapped) and not unwrapped_l.startswith("file://"):
                 continue
             checked_pointers += 1
             _check_pointer_target(
@@ -797,9 +879,12 @@ def verify_handoff(
                 count_lines_fn=count_lines_cached,
             )
 
-        # 3b. Bare `file://` URLs not already inside a markdown link
+        # 3b. Bare `file://` URLs not already inside a markdown link (linear cursor over sorted spans)
+        span_cursor = 0
         for m in _FILE_URL_RE.finditer(line):
-            if any(s <= m.start() and m.end() <= e for s, e in seen_spans):
+            while span_cursor < len(seen_spans) and seen_spans[span_cursor][1] <= m.start():
+                span_cursor += 1
+            if span_cursor < len(seen_spans) and seen_spans[span_cursor][0] <= m.start() and m.end() <= seen_spans[span_cursor][1]:
                 continue
             raw_target = m.group(0).rstrip(".,;:")
             if _is_placeholder_pointer(raw_target):
@@ -818,7 +903,7 @@ def verify_handoff(
                 count_lines_fn=count_lines_cached,
             )
 
-        # 3c. Wikilinks `[[HANDOFF_...]]` (reject symlinks via lstat)
+        # 3c. Strict single-stem wikilinks `[[HANDOFF_...]]` (no path traversal or symlinks)
         for m in _WIKILINK_RE.finditer(line):
             stem = m.group(1).strip()
             if _is_placeholder_value(stem):
@@ -828,6 +913,17 @@ def verify_handoff(
                 continue
             if stem.startswith("HANDOFF_"):
                 checked_pointers += 1
+                if not _WIKI_STEM_RE.fullmatch(stem) or ".." in stem:
+                    findings.append(
+                        Finding(
+                            "UNSAFE_POINTER",
+                            "error",
+                            lineno,
+                            f"handoff wikilink [[{stem}]] must be a single filename stem with no path separators",
+                            m.group(0),
+                        )
+                    )
+                    continue
                 if stem != own_stem:
                     wiki_target = h_dir / f"{stem}.md"
                     try:
@@ -881,10 +977,21 @@ def verify_handoff(
                     count_lines_fn=count_lines_cached,
                 )
 
-        # 4. Operator ruling & transcript quote verification
+        # 4. Operator `[ruling]` (multi-line wrapped list item) & blockquote verification
         rm = _RULING_LINE_RE.match(line)
         if rm and (in_decisions or "[ruling]" in line.lower()):
-            raw_ruling_q = _extract_ruling_quote(rm.group(1))
+            item_parts = [rm.group(2)]
+            j = idx + 1
+            while j < total_body:
+                _nln, nline, nkind = body_classified[j]
+                if nkind != "prose":
+                    break
+                if not nline.strip() or _HEADING_RE.match(nline) or _LIST_ITEM_RE.match(nline) or nline.lstrip().startswith(">"):
+                    break
+                item_parts.append(nline.strip())
+                j += 1
+            full_item_rest = " ".join(p for p in item_parts if p)
+            raw_ruling_q = _extract_ruling_quote(full_item_rest)
             if raw_ruling_q is None or len(_normalize_quote_text(raw_ruling_q)) < MIN_RULING_QUOTE_CHARS:
                 findings.append(
                     Finding(
@@ -892,7 +999,7 @@ def verify_handoff(
                         "error",
                         lineno,
                         "[ruling] entry must contain a quoted operator excerpt (>= 4 chars)",
-                        line.strip()[:120],
+                        full_item_rest[:120],
                     )
                 )
             else:
@@ -915,21 +1022,24 @@ def verify_handoff(
                             "UNVERIFIED_ATTRIBUTION",
                             "error",
                             lineno,
-                            "supplied transcript lacks speaker attribution ([User]/role=user) to verify operator [ruling]",
+                            "supplied transcript lacks structured speaker fields (JSONL role=user or JSON turns) to verify operator [ruling]",
                             norm_q[:120],
                         )
                     )
-                elif not _matches_with_word_boundaries(norm_q, operator_corpus):
+                elif not any(_matches_with_word_boundaries(norm_q, turn) for turn in operator_turns_norm):
                     findings.append(
                         Finding(
                             "UNVERIFIED_QUOTE",
                             "error",
                             lineno,
-                            "[ruling] quote does not appear verbatim in operator/user turns of transcript dump(s)",
+                            "[ruling] quote does not appear verbatim in any single operator/user turn of transcript dump(s)",
                             norm_q[:120],
                         )
                     )
-        elif effective_transcripts and line.lstrip().startswith(">"):
+            idx = j
+            continue
+
+        if effective_transcripts and line.lstrip().startswith(">"):
             block_quotes: List[str] = []
             em = _EXPLICIT_QUOTE_BLOCK_RE.match(line)
             if em:
@@ -953,6 +1063,7 @@ def verify_handoff(
                             norm_q[:120],
                         )
                     )
+        idx += 1
 
     return {
         "ok": len(findings) == 0,
@@ -1056,10 +1167,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         action="append",
         default=[],
-        help="Captured transcript file (ade-transcript-capture JSON, JSONL, or text); repeatable",
+        help="Explicit transcript file (structured JSONL, structured-turns JSON, or display dump); repeatable",
     )
     p.add_argument("--no-require-frontmatter", action="store_true", help="Do not require Tier 2 YAML frontmatter")
     p.add_argument("--no-require-sections", action="store_true", help="Do not enforce standard Tier 2 ## section names")
+    p.add_argument(
+        "--no-false-empty-check",
+        action="store_true",
+        help="Disable transcript-size heuristic flagging none/empty prose in substantive sections",
+    )
     p.add_argument(
         "--allow-unverified-rulings",
         action="store_true",
@@ -1081,6 +1197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             transcript_paths=args.transcript,
             require_frontmatter=not args.no_require_frontmatter,
             require_sections=not args.no_require_sections,
+            check_false_empty=not args.no_false_empty_check,
             strict_paths=args.strict_paths,
             allow_unverified_rulings=args.allow_unverified_rulings,
         )
