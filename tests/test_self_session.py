@@ -1792,12 +1792,17 @@ def test_successor_keeps_predecessor_title_and_chain_labels_through_accept_and_f
         'labels': {'ade.chain': PRED, 'ade.predecessor': PRED, 'ade.role': 'tendcf-lead'},
         'checks': {'create': 'requested'}}
     accepted = accept(service, record, path)
-    assert accepted['identity']['checks']['accept'] == 'ok' and native.updates == []
+    handing = 'HANDING OFF Lead tendcf (cfengine)'
+    assert accepted['identity']['checks']['accept'] == 'ok'
+    assert native.updates == [[PRED, '--name=' + handing, '--label', f'ade.handed_off_to={SUCC}']]
     native.rows[PRED]['Status'] = 'idle'
     finished = service.finish(path)
     assert finished['status'] == 'archived' and finished['identity']['checks']['finish'] == 'ok'
     retired = f'RETIRED Lead tendcf (cfengine) (-> {SUCC})'
-    assert native.updates == [[PRED, '--name=' + retired, '--label', 'ade.retired=1', '--label', f'ade.retired_to={SUCC}']]
+    assert native.updates == [
+        [PRED, '--name=' + handing, '--label', f'ade.handed_off_to={SUCC}'],
+        [PRED, '--name=' + retired, '--label', 'ade.retired=1', '--label', f'ade.retired_to={SUCC}'],
+    ]
     assert native.rows[SUCC]['Name'] == 'Lead tendcf (cfengine)'
     assert native.rows[PRED]['Name'] == retired and native.rows[PRED]['Archived'] is True
     assert finished['identity']['checks']['retire_rename'] == 'ok'
@@ -2974,17 +2979,23 @@ def named_chain(setup, name='fork-release-alerts'):
 
 def test_finish_renames_the_archived_predecessor_so_the_live_lead_is_the_only_one_with_the_name(setup):
     service, native, record, path = named_chain(setup)
+    assert native.rows[PRED]['Name'] == 'HANDING OFF fork-release-alerts'
+    assert PRED in native.labels.get(f'ade.handed_off_to={SUCC}', set())
+    assert PRED not in native.labels.get('ade.retired=1', set())
     finished = settle(service, native, record, path)
     retired = f'RETIRED fork-release-alerts (-> {SUCC})'
     assert native.rows[PRED]['Name'] == retired and native.rows[SUCC]['Name'] == 'fork-release-alerts'
     assert native.rows[PRED]['Archived'] is True  # the rename must never revive it
-    verbs = [tuple(a[4:6]) + ((a[6],) if len(a) > 6 else ()) for a, _ in native.calls if a[:1] == ['paseo']]
-    assert verbs.index(('agent', 'archive', PRED)) < verbs.index(('agent', 'update', PRED))  # after the archive, never before
+    paseo_calls = [a for a, _ in native.calls if a[:1] == ['paseo']]
+    archive_idx = next(i for i, a in enumerate(paseo_calls) if a[4:7] == ['agent', 'archive', PRED])
+    retire_update_idx = next(i for i, a in enumerate(paseo_calls)
+                             if a[4:7] == ['agent', 'update', PRED] and 'ade.retired=1' in a)
+    assert archive_idx < retire_update_idx  # retirement rename/labels occur strictly after archive
     assert finished['identity']['checks']['retire_rename'] == 'ok'
     assert finished['identity']['retire_rename'] == {'reason': 'renamed', 'name': retired}
     assert json.loads(path.read_text()) == finished
     again = service.finish(path)  # a re-run does not rename twice
-    assert again['identity']['checks']['retire_rename'] == 'ok' and len(native.updates) == 1
+    assert again['identity']['checks']['retire_rename'] == 'ok' and len(native.updates) == 2
 
 
 def test_a_long_name_is_cut_never_the_successor_suffix(setup):
@@ -3013,13 +3024,14 @@ def test_a_predecessor_already_told_apart_is_not_renamed(setup):
 def test_an_already_retired_predecessor_name_is_kept(setup):
     service, native, record, path = named_chain(setup)
     accept(service, record, path)
+    updates_before_finish = len(native.updates)
     native.rows[PRED]['Status'] = 'idle'
     native.rows[PRED]['Name'] = 'RETIRED by hand'  # an earlier run, or the operator, already marked it
     finished = service.finish(path)
     assert finished['identity']['checks']['retire_rename'] == 'ok'
     assert finished['identity']['retire_rename']['reason'] == 'already-retired'
     assert native.rows[PRED]['Name'] == 'RETIRED by hand'
-    assert not any(any(a.startswith('--name=') for a in u) for u in native.updates)
+    assert not any(any(a.startswith('--name=') for a in u) for u in native.updates[updates_before_finish:])
     assert PRED in native.labels.get('ade.retired=1', set())
 
 
@@ -3034,7 +3046,7 @@ def test_a_refused_rename_is_recorded_not_fatal_and_a_rerun_retries_it(setup):
     detail = finished['identity']['retire_rename']
     assert detail['reason'] == 'native-error' and detail['native_error']['code'] == 'AGENT_NOT_FOUND'
     assert detail['native_error']['op'] == 'agent update'
-    assert native.rows[PRED]['Name'] == 'fork-release-alerts'
+    assert native.rows[PRED]['Name'] == 'HANDING OFF fork-release-alerts'
     native.update_result = None
     again = service.finish(path)  # the archived record: only the retryable steps run
     assert native.archived == 1
@@ -3079,6 +3091,25 @@ def test_a_revived_retired_name_is_never_inherited_as_the_next_title(setup):
     native.rows[PRED]['Name'] = f'RETIRED fork-release-alerts (-> {SUCC})'
     record = service.handoff(checkpoint, quiesced=True)
     assert record['identity']['title'] == 'Lead (self-handoff successor)' and record['identity']['title_source'] == 'derived'
+
+
+def test_a_handing_off_name_is_never_inherited_as_the_next_title(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'HANDING OFF fork-release-alerts'
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['identity']['title'] == 'Lead (self-handoff successor)' and record['identity']['title_source'] == 'derived'
+    assert native.updates == []  # titles differ, so no pre-archive rename fires
+
+
+def test_handoff_pre_archive_rename_truncates_utf16_and_never_embeds_live_id(setup):
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'NATS soak readiness on vps-hub'
+    record = service.handoff(checkpoint, quiesced=True)
+    assert native.rows[PRED]['Name'] == 'HANDING OFF NATS soak readiness on vps-hub'
+    assert SUCC[:7] not in native.rows[PRED]['Name']  # paseo#9668: no live successor id in live title
+    assert record['pre_archive_rename'] == {'state': 'ok', 'name': 'HANDING OFF NATS soak readiness on vps-hub', 'successor': SUCC}
+    long_title = ss.handing_off_title('\U0001F600' * 120)
+    assert long_title.startswith('HANDING OFF ') and ss.utf16_len(long_title) <= 200
 
 
 WORKER_RUN = str(Path(ss.__file__).with_name('ade-worker-run').resolve())

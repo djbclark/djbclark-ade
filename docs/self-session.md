@@ -448,16 +448,32 @@ adding `--transition-below`) and reloads the job on macOS via
 `net_resume_plist_error`), never failing `finish`. `ade-supervisor-scan` also
 follows a replaced lead through the send guard.
 
-### C0b. The retired predecessor is renamed; the lead window is advised (2026-11-22)
+### C0b. Pre-archive disambiguation, retired rename, and lead window advice (2026-11-22; updated 2026-11-29)
 The successor inherits the predecessor's name (C-id), so a chain's agents all read the same in the sidebar: on 2026-11-22
 `fork-release-alerts` named three Paseo agents (`4c3521b9...` -> `4fd28378...` -> `96711956...`; handoff records
 `identity.title_source = predecessor-name`), the operator could not find the live lead, and a retired one that he typed into
-(Paseo un-archives on a message) looked exactly like it. Two steps of `finish` now fix that. Both run after the archive is confirmed
-(and again on a re-run of an archived record), and neither ever fails `finish`.
+(Paseo un-archives on a message) looked exactly like it. On 2026-11-29, a blocked `finish` left live predecessor `df1acffc`
+and live successor `9ec332b5` side by side with identical titles, allowing an operator approval to wake the predecessor tab.
+Three steps now prevent that:
 
-1. **Rename the predecessor.** When the archived predecessor's name is the successor's own title, `finish` runs
+0. **Pre-archive disambiguation and woken-predecessor guard (2026-11-29).** Immediately after `handoff` spawns the successor
+   (`status = awaiting-ack`), when the live predecessor's title matches the successor's title, `mark_predecessor_handing_off`
+   renames the live predecessor to `HANDING OFF <old name>` (never embedding the live successor's id, preserving paseo#9668
+   safety) and stamps structured label `ade.handed_off_to=<successor>` (never `ade.retired=1`). It is a no-op when names
+   already differ or the predecessor is unnamed/archived, records outcome in `record.pre_archive_rename`, and never fails
+   `handoff`. A later handoff never inherits a `HANDING OFF ...` title. In addition, the Claude Code `UserPromptSubmit` hook
+   `claude/hooks/handed_off_predecessor_guard.py` (wired in `agents/claude/settings.json.tmpl`) checks
+   `$ADE_SELF_SESSION_STATE/handoff-$PASEO_AGENT_ID.json` in O(1) and emits a `[handed-off-predecessor-guard]` system reminder
+   whenever an active handoff (`awaiting-ack`, `ack-pending-turn`, `acknowledged`, or `archived`) exists for the current agent,
+   warning a woken predecessor not to run edits, commits, deploys, or host writes without coordinating with its successor or
+   receiving explicit operator override.
+
+Two steps of `finish` run after the archive is confirmed (and again on a re-run of an archived record), and neither ever fails `finish`:
+
+1. **Rename the predecessor.** When the archived predecessor's name is the successor's own title (or carries our pre-archive
+   `HANDING OFF ` banner), `finish` runs
    `paseo agent update PRED --name=...` with `RETIRED <old name> (-> <successor full id>)` (the old name is cut, never the suffix, to
-   Paseo's 200 UTF-16 units), then reads `agent inspect` back. The successor keeps the plain name (no generation counter in the
+   Paseo's 200 UTF-16 units) and stamps `ade.retired=1`, `ade.retired_to=<successor>`, then reads `agent inspect` back. The successor keeps the plain name (no generation counter in the
    lead's own title). Why after the archive: Paseo's `agent update` on an archived agent rewrites only the stored title
    (`writeStoredMetadata` spreads the stored record and keeps `archivedAt`; read at getpaseo/paseo a3aa8afaa, 2026-11-22), so it
    does not un-archive, whereas a rename before the archive would call a still-live agent `RETIRED` through the archive retries.

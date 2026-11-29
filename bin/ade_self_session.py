@@ -298,6 +298,11 @@ TITLE_LIMIT = 200  # Paseo's MAX_EXPLICIT_AGENT_TITLE_CHARS
 RETIRED_PREFIX = 'RETIRED '
 RETIRED_LABEL = 'ade.retired'
 RETIRED_TO_LABEL = 'ade.retired_to'
+# Pre-archive disambiguation (2026-11-29): while a handoff is in flight or finish is blocked/waiting, rename the live
+# predecessor tab `HANDING OFF <old> (-> <succ7>)` and stamp `ade.handed_off_to=<successor>` (never `ade.retired=1`)
+# so two live tabs never share the exact same title in Paseo's sidebar.
+HANDING_OFF_PREFIX = 'HANDING OFF '
+HANDED_OFF_TO_LABEL = 'ade.handed_off_to'
 LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # the current window name `ade-worker-run rename-lead` gives a lead
 # Matches `bin/ade_ws_names.py` (`REPO_RE` and `NAME_LIMIT`) so advised `rename-lead` flags are always accepted.
 WS_REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -409,6 +414,8 @@ def advise_window_middle(record, repo=None, row=None):
         return None
     if text.startswith(RETIRED_PREFIX) or text == 'RETIRED':
         return None
+    if text.startswith(HANDING_OFF_PREFIX) or text == 'HANDING OFF':
+        return None
     if text.casefold() == 'lead (self-handoff successor)':
         return None
     if LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
@@ -489,6 +496,14 @@ def retired_title(old, successor):
     while head and utf16_len(RETIRED_PREFIX + head + suffix) > TITLE_LIMIT:
         head = head[:-1].rstrip()
     return RETIRED_PREFIX + (head or 'agent') + suffix
+
+
+def handing_off_title(old):
+    """`HANDING OFF <old>`, cut to Paseo's 200 UTF-16 units. Never includes a live successor id (paseo#9668)."""
+    head = title_ident(old)
+    while head and utf16_len(HANDING_OFF_PREFIX + head) > TITLE_LIMIT:
+        head = head[:-1].rstrip()
+    return HANDING_OFF_PREFIX + (head or 'agent')
 
 
 # The only labels the successor identity may carry, each with its validator (a record file is not trusted:
@@ -1511,6 +1526,7 @@ class Service:
                 self.save(path, record)
                 return record
             self.save(path, record)
+            self.mark_predecessor_handing_off(record, path)
             return record
 
     def token_agents_absent(self, token):
@@ -1631,6 +1647,7 @@ class Service:
             or BOOTSTRAP_TITLE.match(name.strip())
             or is_retired_source
             or name.startswith(RETIRED_PREFIX)
+            or name.startswith(HANDING_OFF_PREFIX)
         ) else usable_title(name)
         derived = f'Lead {labels["ade.role"]}' if 'ade.role' in labels else 'Lead (self-handoff successor)'
         title, title_source = next((t, s) for t, s in (
@@ -2450,10 +2467,48 @@ class Service:
             self.record_repo_lead(record, target, repo=clean_repo, source='link', agent_row=succ_row)
             return record
 
+    def mark_predecessor_handing_off(self, record, target):
+        """Pre-archive disambiguation (2026-11-29): right after `handoff()` spawns a successor whose
+        display title matches the live predecessor's title, rename the live predecessor tab to
+        `HANDING OFF <old>` (no successor id in the live title, preserving paseo#9668 safety) and
+        stamp `ade.handed_off_to=<successor>` (never `ade.retired=1`) so two live tabs never share
+        an identical name while `finish` waits or if `finish` blocks. No-op when names already differ
+        or the predecessor is unnamed/archived. Best-effort: never fails `handoff()`.
+        """
+        identity = record.get('identity')
+        if not isinstance(identity, dict) or not isinstance(record.get('successor'), str):
+            return
+        try:
+            title, _ = checked_identity(identity)
+        except SessionError:
+            return
+        predecessor, successor = record['predecessor'], record['successor']
+        op = 'agent inspect'
+        try:
+            row = self.inspect(predecessor)
+            if row.get('Archived') is True:
+                return
+            name = usable_title(row.get('Name'))
+            if name is None or name != title:
+                return
+            new = handing_off_title(title)
+            op = 'agent update'
+            self.native('agent', 'update', predecessor, '--name=' + new,
+                        '--label', f'{HANDED_OFF_TO_LABEL}={successor}')
+            record['pre_archive_rename'] = {'state': 'ok', 'name': new, 'successor': successor}
+            self.progress(f'predecessor {predecessor} marked {new!r} while handing off to {successor}')
+        except SessionError as error:
+            record['pre_archive_rename'] = {
+                'state': 'failed',
+                'reason': 'native-error',
+                'native_error': native_error_record(op, error),
+            }
+        self.save(target, record)
+
     def retire_predecessor_name(self, record, target):
         """Record structured retirement labels (`ade.retired=1`, `ade.retired_to=<successor>`) on the archived
         predecessor, and rename its display title `RETIRED <old name> (-> <successor id>)` when it clashes with the
-        successor's own title.
+        successor's own title (or carries our pre-archive `HANDING OFF ` banner).
 
         Operator ruling 2026-11-25: retirement metadata is carried by durable state (`handoff-<pred>.json` `status ==
         'archived'` + `record['retired']`) and structured agent labels (`ade.retired=1`, `ade.retired_to=<successor>`),
@@ -2480,6 +2535,7 @@ class Service:
                 predecessor, successor = record['predecessor'], record['successor']
                 row = self.inspect(predecessor)
                 name = usable_title(row.get('Name'))
+                is_handing_off_banner = name is not None and name.startswith(HANDING_OFF_PREFIX)
                 label_args = ['--label', f'{RETIRED_LABEL}=1', '--label', f'{RETIRED_TO_LABEL}={successor}']
                 if row.get('Archived') is not True:
                     state, detail = 'skipped', {'reason': 'predecessor-not-archived'}
@@ -2495,7 +2551,7 @@ class Service:
                             state, detail = 'ok', {'reason': 'already-retired', 'name': name}
                     else:
                         state, detail = 'ok', {'reason': 'already-retired', 'name': name}
-                elif name != title:
+                elif name != title and not is_handing_off_banner:
                     if not self.has_complete_retired_labels(predecessor, successor, row):
                         op = 'agent update'
                         self.native('agent', 'update', predecessor, *label_args)
@@ -2508,7 +2564,7 @@ class Service:
                     else:
                         state, detail = 'skipped', {'reason': 'names-differ'}  # already told apart: human name kept; structured labels present
                 else:
-                    new = retired_title(name, successor)
+                    new = retired_title(title, successor)
                     op = 'agent update'
                     self.native('agent', 'update', predecessor, '--name=' + new, *label_args)
                     op = 'agent inspect'
