@@ -310,8 +310,9 @@ def test_fifo_nonblocking_deep_json_and_failed_read_budget_and_linear_scanner(tm
     with pytest.raises(hv.VerifyInputError):
         hv.verify_handoff(handoff, repo_root=repo, transcript_paths=[deep_json])
 
-    # Strict O(n) markdown scanner on ALL pathological lines + recovery after malformed candidate
-    for evil_line in ("[a](" * 50000, "[a](" * 50000 + ")", "[" * 50000 + "]x"):
+    # Strict O(n) markdown scanner on ALL pathological lines (including nested balanced rejected candidates!)
+    nested_rejected = "[a](" * 5000 + "dest bad-title" + ")" * 5000
+    for evil_line in ("[a](" * 50000, "[a](" * 50000 + ")", "[" * 50000 + "]x", nested_rejected):
         t1 = time.monotonic()
         _ = hv._iter_markdown_links(evil_line)
         assert time.monotonic() - t1 < 1.0
@@ -320,14 +321,31 @@ def test_fifo_nonblocking_deep_json_and_failed_read_budget_and_linear_scanner(tm
     recovered = hv._iter_markdown_links("See [broken](unclosed and then [ok](src/app.py#L1-L2)")
     assert any(dest == "src/app.py#L1-L2" for _, _, _, dest in recovered)
 
-    # R3 Finding 4: escaped hash in filename is preserved before fragment splitting
-    (repo / "src" / "foo#1.md").write_text("# Hash file\nline 2\n", encoding="utf-8")
+    # R4 Finding 2: parens inside quoted titles AND unmatched `(` inside `<angle>` dests are STILL checked!
+    h_ctx = handoffs / "title_and_angle_parens.md"
+    h_ctx.write_text(
+        handoff.read_text()
+        + '\nSee [dead-title](src/missing1.py "see note (v1)") and [dead-angle](<src/missing(2.py>).\n',
+        encoding="utf-8",
+    )
+    rep_ctx = hv.verify_handoff(h_ctx, repo_root=repo)
+    assert [f["code"] for f in rep_ctx["findings"]].count("DEAD_POINTER") == 2
+
+    # R3 Finding 4 + R4 Finding 4: escaped hash in BOTH relative path AND file:// URI, plus `\\#` real fragment
+    hash_file = repo / "src" / "foo#1.md"
+    hash_file.write_text("# Hash file\nline 2\n", encoding="utf-8")
+    hash_uri = hash_file.as_uri().replace("#", "\\#")
     h_hash = handoffs / "hash_link.md"
     h_hash.write_text(
-        handoff.read_text() + "\nSee [hash](src/foo\\#1.md#L1-L2).\n",
+        handoff.read_text()
+        + f"\nSee [hash](src/foo\\#1.md#L1-L2) and [uri-hash]({hash_uri}#L1-L2).\n",
         encoding="utf-8",
     )
     assert hv.verify_handoff(h_hash, repo_root=repo)["ok"] is True
+
+    # Escaped backslash before `#L1-L999` (`\\#L1-L999`) is a REAL fragment delimiter (not escaped hash)
+    p_str, s_ln, e_ln, err = hv._strip_target_and_range("src/app.py\\\\#L1-L2")
+    assert err is None and s_ln == 1 and e_ln == 2 and p_str == "src/app.py\\"
 
 
 def test_native_paseo_logs_json_wrapped_ruling_continuation_pointer_and_streaming_budget(tmp_path, monkeypatch):

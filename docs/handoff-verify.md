@@ -57,14 +57,18 @@ and transcript fidelity deterministically before a handoff is committed or passe
 ## CLI
 
 ```bash
-# Export genuine structured turns for the session being handed off (works live or archived)
-paseo logs <agent-id> --json > /tmp/paseo-transcript.json
-chmod 600 /tmp/paseo-transcript.json
-
-~/src/djbclark-ade/bin/ade-handoff-verify HANDOFF_file.md \
-  --repo-root /path/to/repo \
-  --transcript /tmp/paseo-transcript.json \
-  --json
+# Export genuine structured turns into a unique private 0700 temp dir (0600 file),
+# verify only on export success, and remove the temp dir on every exit:
+(
+  umask 077
+  d=$(mktemp -d "${TMPDIR:-/tmp}/ade-handoff-log.XXXXXX")
+  trap 'rm -rf "$d"' EXIT
+  paseo logs <agent-id> --json > "$d/log.json" &&
+    ~/src/djbclark-ade/bin/ade-handoff-verify HANDOFF_file.md \
+      --repo-root /path/to/repo \
+      --transcript "$d/log.json" \
+      --json
+)
 ```
 
 Flags: `--repo-root`, `--handoff-dir`, `--transcript` (repeatable),

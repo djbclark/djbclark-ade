@@ -46,7 +46,6 @@ MAX_TARGET_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_TARGET_BYTES = 32 * 1024 * 1024
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_TRANSCRIPT_BYTES = 32 * 1024 * 1024
-MAX_LINK_DEST_CHARS = 2048
 MAX_LINE_DIGITS = 9
 MIN_QUOTE_CHARS = 12
 MIN_RULING_QUOTE_CHARS = 4
@@ -452,25 +451,45 @@ def _unescape_md_dest(dest: str) -> str:
     return _MD_UNESCAPE_RE.sub(r"\1", dest)
 
 
+def _split_unescaped_hash(text: str) -> Tuple[str, Optional[str]]:
+    """Split `text` at the first truly unescaped `#`, respecting `\\\\` vs `\\#`."""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "#":
+            return text[:i], text[i + 1 :]
+        i += 1
+    return text, None
+
+
 def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Optional[int], Optional[str]]:
     """Split a pointer target into `(path_str, start_line, end_line, error_reason)`.
 
-    Splits unescaped `#` fragments BEFORE unescaping Markdown backslash escapes so
-    a literal escaped hash (`foo\\#1.md`) stays part of the filename.
+    Splits on the first truly unescaped `#` BEFORE unescaping Markdown backslash escapes
+    for BOTH `file://` URIs and ordinary paths so `\\#` stays literal while `\\\\#`
+    splits at the fragment delimiter.
     """
     target = raw_target.strip()
     was_angle = target.startswith("<") and target.endswith(">") and len(target) > 2
     if was_angle:
         target = target[1:-1].strip()
 
-    if target.lower().startswith("file://"):
-        unesc = _unescape_md_dest(target)
-        parsed = urlparse(unesc)
+    raw_base, frag_body = _split_unescaped_hash(target)
+    unesc_base = _unescape_md_dest(raw_base)
+
+    if unesc_base.lower().startswith("file://"):
+        parsed = urlparse(unesc_base)
         if parsed.netloc.lower() not in ("", "localhost"):
-            return unesc, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
-        path_part = unquote(parsed.path)
-        frag = f"#{parsed.fragment}" if parsed.fragment else ""
-        if frag:
+            return unesc_base, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
+        # Keep any unescaped `#` from `raw_base` (which came from `\#`) as part of the path!
+        raw_path_uri = parsed.path + (f"#{parsed.fragment}" if parsed.fragment else "")
+        path_part = unquote(raw_path_uri)
+        if frag_body is not None:
+            frag = f"#{frag_body}"
             m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
             if m:
                 start = _parse_bounded_int(m.group(1))
@@ -480,14 +499,11 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
                 return path_part, start, end, None
             if _ANCHOR_LINE_LIKE_RE.match(frag):
                 return path_part, None, None, f"malformed line reference fragment: {frag}"
+            return path_part, None, None, None
         return _split_colon_range(path_part)
 
-    # Split on the first unescaped `#` BEFORE unescaping `\#` -> `#`
-    m_hash = re.search(r"(?<!\\)#", target)
-    if m_hash:
-        raw_path = target[: m_hash.start()]
-        frag_body = target[m_hash.start() + 1 :]
-        path_part = unquote(_unescape_md_dest(raw_path))
+    if frag_body is not None:
+        path_part = unquote(unesc_base)
         frag = f"#{frag_body}"
         m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
         if m:
@@ -500,7 +516,7 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
             return path_part, None, None, f"malformed line reference fragment: {frag}"
         return path_part, None, None, None
 
-    return _split_colon_range(unquote(_unescape_md_dest(target)))
+    return _split_colon_range(unquote(unesc_base))
 
 
 def _split_colon_range(path_part: str) -> Tuple[str, Optional[int], Optional[int], Optional[str]]:
@@ -564,48 +580,50 @@ def _skip_optional_title(line: str, pos: int) -> int:
 
 
 def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
-    """Strict O(n) parser for `[label](destination [title])` with balanced parens and `<...>`.
+    """Index-only, context-aware O(n) parser for `[label](destination [title])`.
 
-    Uses a single O(n) parenthesis-matching stack pass so every `](` resolves its
-    exact balanced closing `)` in O(1) time (never quadratic on `"[a](" * N + ")"`
-    or `"[" * N + "]x"`), supports arbitrarily long destinations, and recovers valid
-    links after malformed/unclosed candidates on the same line.
+    - Respects `<angle>` destinations (so unmatched `(` inside `<...>` does not break parsing)
+      and quoted titles `"..."` / `'...'` (so `)` inside titles does not truncate links).
+    - Uses index arithmetic only (no intermediate slicing of rejected candidates) and
+      enforces an aggregate step bound proportional to `len(line)` so nested balanced
+      rejected candidates remain strictly linear.
     """
     n = len(line)
-    # Single O(n) pass: match every unescaped `(` to its balanced `)` (skipping quoted titles
-    # is unnecessary for matching parens when we ignore escaped parens; handle quoted titles inside slice).
-    match_paren: Dict[int, int] = {}
-    stack: List[int] = []
-    i = 0
-    while i < n:
-        ch = line[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == "(":
-            stack.append(i)
-        elif ch == ")":
-            if stack:
-                match_paren[stack.pop()] = i
-        i += 1
-
     out: List[Tuple[int, int, str, str]] = []
     min_open_search = 0
+    work_budget = max(16384, 8 * n)
+    last_close_paren = line.rfind(")")
+    if last_close_paren == -1:
+        return out
+
     for m in re.finditer(r"\]\(", line):
+        if work_budget <= 0:
+            break
         close_b = m.start()
-        open_p = close_b + 1
         if close_b < min_open_search:
             continue
-        if close_b > 0 and line[close_b - 1] == "\\":
+        if close_b + 2 > last_close_paren + 1:
+            break
+        # Check whether `]` is escaped (count preceding backslashes)
+        bs = 0
+        t = close_b - 1
+        while t >= 0 and line[t] == "\\":
+            bs += 1
+            t -= 1
+        if bs % 2 == 1:
             continue
-        close_p = match_paren.get(open_p)
-        if close_p is None:
-            continue
+
         # Find nearest unescaped `[` in [min_open_search, close_b)
         pos = -1
         for k in range(close_b - 1, min_open_search - 1, -1):
+            work_budget -= 1
             if line[k] == "[":
-                if k > 0 and line[k - 1] == "\\":
+                bs2 = 0
+                t2 = k - 1
+                while t2 >= 0 and line[t2] == "\\":
+                    bs2 += 1
+                    t2 -= 1
+                if bs2 % 2 == 1:
                     continue
                 if k > 0 and line[k - 1] == "!":
                     pos = -1
@@ -616,41 +634,76 @@ def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
                 break
         if pos == -1:
             continue
-        label = line[pos + 1 : close_b]
-        inner = line[open_p + 1 : close_p].strip()
-        if not inner:
-            dest = ""
-        elif inner.startswith("<"):
-            close_a = inner.find(">", 1)
-            if close_a != -1:
-                after = _skip_optional_title(inner, close_a + 1)
-                if after == len(inner):
-                    dest = inner[: close_a + 1]
-                else:
-                    continue
-            else:
-                continue
-        else:
-            # Split destination from optional quoted title (`dest "title"` or `dest 'title'`)
-            dest = inner
-            k = 0
-            ilen = len(inner)
-            while k < ilen:
-                if inner[k] == "\\":
+
+        j = close_b + 2
+        while j < n and line[j] in (" ", "\t"):
+            j += 1
+            work_budget -= 1
+        if j >= n:
+            break
+
+        dest_start = j
+        dest_end = -1
+        close_p = -1
+
+        if line[j] == "<":
+            # Angle destination: scan to unescaped `>`, ignoring any `(` or `)` inside `<...>`
+            k = j + 1
+            found_gt = -1
+            while k < n and work_budget > 0:
+                work_budget -= 1
+                ch = line[k]
+                if ch == "\\":
                     k += 2
                     continue
-                if inner[k] in (" ", "\t"):
-                    after = _skip_optional_title(inner, k)
-                    if after == ilen:
-                        dest = inner[:k]
-                    else:
-                        dest = ""
+                if ch == "\n" or ch == "<":
+                    break
+                if ch == ">":
+                    found_gt = k
                     break
                 k += 1
-            if not dest and inner:
-                continue
-        out.append((pos, close_p + 1, label, dest))
-        min_open_search = close_p + 1
+            if found_gt != -1:
+                after = _skip_optional_title(line, found_gt + 1)
+                if after != -1:
+                    work_budget -= max(0, after - found_gt)
+                    if after < n and line[after] == ")":
+                        dest_start = j
+                        dest_end = found_gt + 1
+                        close_p = after
+        else:
+            # Unbracketed CommonMark destination: no unescaped whitespace; balanced `(` / `)`.
+            depth = 0
+            k = j
+            while k < n and work_budget > 0:
+                work_budget -= 1
+                ch = line[k]
+                if ch == "\\":
+                    k += 2
+                    continue
+                if ch in (" ", "\t"):
+                    if depth != 0:
+                        break  # CommonMark forbids spaces in unbracketed destinations
+                    after = _skip_optional_title(line, k)
+                    if after != -1:
+                        work_budget -= max(0, after - k)
+                        if after < n and line[after] == ")":
+                            dest_end = k
+                            close_p = after
+                    break
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        dest_end = k
+                        close_p = k
+                        break
+                    depth -= 1
+                k += 1
+
+        if close_p != -1 and dest_end != -1:
+            out.append((pos, close_p + 1, line[pos + 1 : close_b], line[dest_start:dest_end]))
+            min_open_search = close_p + 1
+
     return out
 
 
