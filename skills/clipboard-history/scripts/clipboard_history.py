@@ -5,7 +5,7 @@ Design guarantees:
 - Strictly read-only access to CopyClip (`copyclip.sqlite`) and OctoClip (`clips.db` + `.clipbundle`).
 - Never reads OctoClip's `secrets/` directory (enforced by ID validation and resolved path containment).
 - `list` and `find` emit metadata ONLY (timestamps, source app, byte size, `looks_secret` boolean)
-  and NEVER print clipboard text into transcripts. `find` skips `looks_secret` entries by default
+  and NEVER print clipboard text into transcripts. `find` unconditionally skips `looks_secret` entries
   so search cannot be used as a character-by-character match oracle.
 - `get` fetches one explicitly selected entry and refuses known secret shapes, password-manager
   entries, and concealed pasteboard items (exit 3, empty stdout; heuristic guard, not a guarantee).
@@ -552,7 +552,7 @@ def _cmd_find(args: argparse.Namespace) -> int:
     matched: List[Dict[str, Any]] = []
     skipped_secret_count = 0
     for meta, text in rows:
-        if meta["looks_secret"] and not args.include_secret:
+        if meta["looks_secret"]:
             skipped_secret_count += 1
             continue
         if not text:
@@ -675,11 +675,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--app", default=None, help="Filter by source app substring")
     p_find.add_argument("--limit", type=int, default=10)
     p_find.add_argument("--scan-limit", type=int, default=200)
-    p_find.add_argument(
-        "--include-secret",
-        action="store_true",
-        help="Also match against entries flagged looks_secret (skipped by default to prevent match-oracle leaks)",
-    )
 
     p_get = sub.add_parser("get", help="Print ONE non-secret entry to stdout (refuses known secret shapes)")
     p_get.add_argument("--source", choices=("copyclip", "octoclip"), required=True)

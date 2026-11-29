@@ -196,21 +196,16 @@ def test_list_and_find_emit_metadata_only_and_find_skips_secrets_by_default(isol
     assert found3["count"] == 1
     assert found3["items"][0]["id"] == "1"
 
-    # F4: find MUST NOT act as a match oracle over secret entries by default
+    # F4 + Codex Security P2: find MUST NEVER content-search secret entries (no override flag)
     rc4 = mod.main(["find", "--source", "copyclip", "--regex", r"^ghp_123"])
     assert rc4 == 0
     found4 = json.loads(capsys.readouterr().out)
     assert found4["count"] == 0
     assert found4["skipped_secret_count"] == 1
 
-    # Explicit --include-secret opts in while still emitting metadata only
-    rc5 = mod.main(["find", "--source", "copyclip", "--regex", r"^ghp_123", "--include-secret"])
-    assert rc5 == 0
-    out5 = capsys.readouterr().out
-    assert "ghp_1234567890" not in out5
-    found5 = json.loads(out5)
-    assert found5["count"] == 1
-    assert found5["items"][0]["id"] == "2"
+    with pytest.raises(SystemExit) as excinfo:
+        mod.main(["find", "--source", "copyclip", "--regex", r"^ghp_123", "--include-secret"])
+    assert excinfo.value.code == 2
 
 
 def test_get_returns_nonsecret_refuses_secrets_and_enforces_max_bytes(isolated_stores, capsys):

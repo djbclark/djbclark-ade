@@ -14,7 +14,7 @@ Use this skill **only when the user explicitly asks to retrieve an older clipboa
 
 ## Mandatory Secret-Handling & Transcript Rules
 
-1. **Never dump clipboard history into chat or transcripts.** Start with metadata-only `list` or `find`, which report only `{source, id, timestamp_utc, source_app, kind, byte_size, looks_secret}` and **never print entry text**. `find` skips `looks_secret` entries by default (reporting `skipped_secret_count`) so search cannot act as a character-by-character match oracle.
+1. **Never dump clipboard history into chat or transcripts.** Start with metadata-only `list` or `find`, which report only `{source, id, timestamp_utc, source_app, kind, byte_size, looks_secret}` and **never print entry text**. `find` unconditionally skips `looks_secret` entries (reporting `skipped_secret_count`) so search can never act as a character-by-character match oracle; locate sensitive entries via metadata-only `list` (`--app`, `--since-minutes`) and recover them out-of-band with `restore`.
 2. **Retrieve only the single intended entry.** Every `get` or `restore` call requires an explicit `--source` and single `--id`.
 3. **Never print credentials or secret-looking values into transcripts.**
    - `get` **refuses known secret shapes, password-manager entries, and concealed pasteboard items (exit 3, empty stdout)**. This is a heuristic guard, not a guarantee — prefer `restore` whenever sensitivity is uncertain.
