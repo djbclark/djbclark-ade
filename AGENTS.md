@@ -131,7 +131,10 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    `2.`, … . End each post with a fresh script-issued base-36 `Ref: <BOT>-<id>` from
    `ref <BOT>` (one `<BOT>` arg only, never a Paseo UUID) or `ref-append <BOT> FILE`; never invent or reuse an id (the Claude Code
    Stop hook `claude/hooks/ref_integrity_gate.py` checks it; `ref lookup ID` reads one). Follow
-   the document's short-progress/emoji exceptions (operator, 2026-11-17).
+   the document's short-progress/emoji exceptions (operator, 2026-11-17) and the Herald plugin
+   summarizer exemption (`herald.role=summarizer`, or exact `"Herald summary"` with
+   `paseo.parent-agent-id`, operator, 2026-11-28 — never append a `Ref:` line from Herald's
+   summarizer helper).
    **Full Paseo agent/tab references (operator rulings 2026-11-23, 2026-11-25, 2026-11-26):** whenever referencing a
    Paseo agent or tab in replies or reports, always give **both the 7-char tab-tooltip prefix and full agent ID**
    as `<7-char> (<full-UUID>)` (e.g. `86df0a5 (86df0a5f-33ea-4365-999c-74ab63cc173a)`), plus **workspace ID,

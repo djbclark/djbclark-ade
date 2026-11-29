@@ -39,7 +39,14 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    `Ref: <BOT>-<id>`, including one-line answers, questions, decisions and
    acknowledgements that end a turn. Exceptions: a tapback/emoji-only post; a
    short progress note under 200 chars with no question/decision when a later
-   post in the same turn carries a Ref.
+   post in the same turn carries a Ref; and **Herald plugin summarizer helpers**
+   (operator directive 2026-11-28: Paseo agents whose verified local record
+   under `$PASEO_HOME/agents` carries `herald.role=summarizer`, or — when
+   `herald.role` is absent on pre-label Herald builds — exact title
+   `"Herald summary"` with a non-empty `paseo.parent-agent-id` label), so the
+   Ref rule and Claude's hook do not remind or force Herald's helper to append
+   its own `Ref:` line (filtering any parent-message `Ref:` text before speech
+   is handled separately in the Herald plugin).
 2. Get a fresh Ref per post by running `ref <BOT>` (one positional `<BOT>`
    argument only, e.g. `~/src/djbclark-ade/bin/ref ANTIGRAVITY`, or
    `ref-append <BOT> FILE`) and paste the output verbatim. Never pass a second
@@ -82,10 +89,16 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    auto-compaction cannot drop the rule. The hook never loops: it allows the
    stop when Claude Code reports `stop_hook_active`, blocks a given message
    once per session (recording its digest in `<session>.blocked` under a single
-   permanent `.state.lock`), skips sub-agents (`agent_id`), makes no network
-   call, fails open on an error (an `issued.log` that exists but cannot be read
-   is allowed and logged; an absent one, or one without the id, is "never
-   issued" and blocks) and is switched off with `REF_GATE_OFF=1`. Every
+   permanent `.state.lock`), skips sub-agents (`agent_id`) and Paseo Herald
+   plugin summarizer helpers (`PASEO_AGENT_ID` whose unique `$PASEO_HOME/agents`
+   record — opened via `dir_fd` + `O_NOFOLLOW` without traversing symlinks below
+   `$PASEO_HOME` and matched to trusted launch cwd `PASEO_AGENT_CWD` or event
+   `cwd` when present — carries `herald.role=summarizer`, or exact title
+   `"Herald summary"` with `paseo.parent-agent-id` when `herald.role` is absent,
+   across `SessionStart`, `UserPromptSubmit`, and `Stop`), makes no
+   network call, fails open on an error (an `issued.log` that exists but cannot
+   be read is allowed and logged; an absent one, or one without the id, is
+   "never issued" and blocks) and is switched off with `REF_GATE_OFF=1`. Every
    in-scope top-level `Stop` decision (`allowed-empty`, `allowed-short`,
    `allowed-valid`, `allowed-unreadable-log`, `allowed-stop-hook-active`,
    `allowed-already-blocked`, `blocked-no-ref`, and `blocked`) writes a
@@ -93,8 +106,8 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    `post_len`, `stop_hook_active`, `session_id`, categorical `reason`/`problem`,
    and `minted_ref` only when a Ref was minted; no assistant-supplied reply or
    Ref text is ever persisted) to `~/.local/state/ade/ref-gate/decisions.log`
-   (`0700` dir / `0600` files); sub-agents (`agent_id`), non-`Stop` events,
-   unparseable stdin JSON, and `REF_GATE_OFF=1` are excluded. Other TUIs
+   (`0700` dir / `0600` files); sub-agents (`agent_id`), Herald plugin helpers,
+   non-`Stop` events, unparseable stdin JSON, and `REF_GATE_OFF=1` are excluded. Other TUIs
    (Codex, Pi, Cursor, Hermes) have no such hook yet and rely on this page.
    Never end a post with any other `Ref:` line (a URL, `#861`): the hook blocks
    it as not of the form.
