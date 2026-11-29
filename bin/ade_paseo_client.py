@@ -591,6 +591,29 @@ class McpClient:
             raise DaemonError("get_agent_status returned no snapshot")
         return snap
 
+    def get_agent_activity(
+        self,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        server_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError("agent_id must be a non-empty string")
+        args: Dict[str, Any] = {"agentId": agent_id}
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+            args["limit"] = limit
+        if server_id is not None:
+            if not isinstance(server_id, str) or not server_id.strip():
+                raise ValueError("server_id must be a non-empty string")
+            args["serverId"] = server_id
+        payload = self.call_tool("get_agent_activity", args)
+        if not isinstance(payload.get("content"), str):
+            raise DaemonError("get_agent_activity returned no string content")
+        return payload
+
     def list_agents(
         self,
         *,
@@ -1626,6 +1649,16 @@ class PaseoClient:
             lambda ws: ws.fetch_agent(agent_id, timeout=self.timeout),
         )
         return snapshot_to_inspect_dict(snap) if cli_shape else snap
+
+    def get_agent_activity(
+        self,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        server_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return curated agent activity feed via MCP `get_agent_activity` (works on live and archived agents)."""
+        return self.mcp.get_agent_activity(agent_id, limit=limit, server_id=server_id)
 
     def list_pending_permissions(self, *, cli_rows: bool = False) -> List[Dict[str, Any]]:
         """List all pending permissions via 1-RTT MCP (falling back to WS agents on MCP 401 + localCredential)."""
