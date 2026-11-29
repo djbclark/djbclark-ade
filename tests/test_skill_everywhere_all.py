@@ -19,6 +19,8 @@ def catalog(tmp_path):
     private.mkdir()
     site = tmp_path / "site root"  # empty: a real OPS_ROOT must not leak the operator's site skills in
     site.mkdir()
+    handqa = tmp_path / "handqa skills"
+    handqa.mkdir()
     chrome = tmp_path / "chrome skills"
     chrome.mkdir()
     bindir = tmp_path / "bin"
@@ -29,6 +31,7 @@ def catalog(tmp_path):
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
                BASH_ENV="/dev/null", SKILL_EVERYWHERE_ADE=str(public),
                SKILL_EVERYWHERE_PRIVATE=str(private), SKILL_EVERYWHERE_SITE=str(site),
+               SKILL_EVERYWHERE_HANDQA=str(handqa),
                SKILL_EVERYWHERE_CHROME=str(chrome),
                SKILL_EVERYWHERE_ONLY="codex",
                SKILL_EVERYWHERE_BIN_DIR=str(bindir))
@@ -102,6 +105,42 @@ def test_site_root_is_a_third_root_after_public_and_private(catalog, tmp_path):
     assert named.returncode == 0 and "linked" in named.stdout
     missing = run(catalog, "--check", "nowhere")
     assert missing.returncode == 1 and str(site / "nowhere") in missing.stderr
+
+
+def test_handqa_root_resolves_between_site_and_chrome_and_treats_foreign_dir_as_error(catalog):
+    home, _, _, env = catalog
+    site = Path(env["SKILL_EVERYWHERE_SITE"])
+    handqa = Path(env["SKILL_EVERYWHERE_HANDQA"])
+    chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
+    site_win = skill(site, "shared-site")
+    skill(handqa, "shared-site")
+    handqa_win = skill(handqa, "handqa")
+    skill(chrome, "handqa")
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stderr + applied.stdout
+    links = home / ".agents" / "skills"
+    assert (links / "shared-site").readlink() == site_win
+    assert (links / "handqa").readlink() == handqa_win
+
+    # handqa is ours (not third-party): a foreign real dir colliding with a handqa skill stays an error.
+    (links / "handqa").unlink()
+    foreign = links / "handqa"
+    foreign.mkdir()
+    (foreign / "SKILL.md").write_text("foreign handqa")
+    assert run(catalog, "--all").returncode == 1
+    assert run(catalog, "--check", "--all").returncode == 1
+    assert (foreign / "SKILL.md").read_text() == "foreign handqa"
+    shutil.rmtree(foreign)
+
+    # Removing a gone handqa-only skill unlinks the handqa symlink cleanly.
+    only = skill(handqa, "handqa-only")
+    assert run(catalog, "handqa-only").returncode == 0
+    assert (links / "handqa-only").readlink() == only
+    (only / "SKILL.md").unlink()
+    only.rmdir()
+    removed = run(catalog, "--remove", "handqa-only")
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not (links / "handqa-only").is_symlink()
 
 
 def test_chrome_root_is_a_fourth_root_after_site(catalog):
@@ -298,6 +337,7 @@ def _default_root_env(home: Path, tmp_path: Path) -> dict:
     env = dict(os.environ, HOME=str(home), BASH_ENV="/dev/null",
                SKILL_EVERYWHERE_PRIVATE=str(tmp_path / "none-private"),
                SKILL_EVERYWHERE_SITE=str(tmp_path / "none-site"),
+               SKILL_EVERYWHERE_HANDQA=str(tmp_path / "none-handqa"),
                SKILL_EVERYWHERE_CHROME=str(tmp_path / "none-chrome"),
                SKILL_EVERYWHERE_ONLY="nonesuch")
     env.pop("SKILL_EVERYWHERE_ADE", None)

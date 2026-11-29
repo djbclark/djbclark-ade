@@ -512,7 +512,8 @@ def test_skills_real_script_against_fixture_home(tmp_path):
     (home / ".claude" / "skills" / "demo").symlink_to(ade / "demo")
     (home / ".claude" / "skills" / "paseo").mkdir()  # Paseo-managed skill present on Claude
     env = {"SKILL_EVERYWHERE_ADE": str(ade), "SKILL_EVERYWHERE_PRIVATE": str(tmp_path / "p"),
-           "SKILL_EVERYWHERE_SITE": str(tmp_path / "s"), "SKILL_EVERYWHERE_CHROME": str(tmp_path / "c")}
+           "SKILL_EVERYWHERE_SITE": str(tmp_path / "s"), "SKILL_EVERYWHERE_HANDQA": str(tmp_path / "h"),
+           "SKILL_EVERYWHERE_CHROME": str(tmp_path / "c")}
     (home / "agent-data" / "workflows").mkdir(parents=True)
 
     def run(argv, e):

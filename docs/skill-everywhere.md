@@ -38,10 +38,15 @@ churn can no longer break skill loading):
   `${OPS_ROOT}/site-{private,public-djbclark}/skills` roots). Fallback is per skills directory,
   not per individual skill name. A name present in more than one active root resolves public,
   then private, then site.
+- handqa skills (since 2026-11-29): `~/src/handqa/skills/<name>/`, our
+  `frdminc/handqa` repo's router skill(s) kept alongside its README §8 single source of truth
+  (`SKILL_EVERYWHERE_HANDQA` overrides it) — resolves after public, private and site, and
+  before `chrome-use`. Because `handqa` is ours, a foreign real dir colliding with a `handqa`
+  skill name stays an error (exit 1).
 - chrome-use skills (since 2026-11-17): `~/src/chrome-use/skill-data/<name>/`,
   the third-party `leeguooooo/chrome-use` repo's skills (e.g. `real-chrome`, `core`),
-  `SKILL_EVERYWHERE_CHROME` overrides it — resolves after public, private and site, so a
-  same-named ADE skill wins over a chrome-use one.
+  `SKILL_EVERYWHERE_CHROME` overrides it — resolves after public, private, site and handqa, so a
+  same-named ADE or handqa skill wins over a chrome-use one.
 
 **Site-root transition reconciliation & per-entry provenance ledger (2026-11-24).** Link runs
 record each individual site/private symlink (`link\t<dest>\t<target>`) and Grok Bot copy
