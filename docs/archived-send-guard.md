@@ -116,6 +116,14 @@ command (`ADE_ALLOW_REPLACED_SEND=<id> paseo send ...`), never its own environme
 (the backstop takes no `ADE_ALLOW_REPLACED_SEND`). The override is per id, not per send: exported in a long-lived shell or set in
 `os.environ`, it covers every later send to that id from that process tree, so set it for the one command.
 
+**Enrolled coordination roles come first (2026-11-29).** `guard` asks `ade_coord.message_owner(TARGET)` before any of the
+above: a target that names an enrolled role (or its alias) is passed or redirected to the role's recorded owner when that owner
+reads `Archived: false`, and refused when it is archived. The role must be `active` or `draining`: a drained owner still holds
+authority until its native archive (docs/nats-coordination.md), and the lead's "archive now" must reach it (the 2026-11-29 QA soak
+drained the bigmac owner and the guard then refused every send to it). Any other state, a read error or a generation mismatch
+refuses with `enrolled authority unavailable; no local fallback`, never a legacy pass. `current_role` stays active-only for
+lead succession and `ade-revive`.
+
 CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exits 4 for `refuse`, 3 for `redirect` (send to the printed `target`, never to the one you asked for: `guard X && paseo send X` stops), 0 for `pass`.
 
 ## Who calls it

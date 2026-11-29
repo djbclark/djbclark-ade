@@ -78,7 +78,7 @@ class RuntimeRootTests(unittest.TestCase):
     def test_guard_still_refuses_when_lookup_fails(self):
         def boom(identifier):
             raise coord.CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
-        with patch.object(coord, "current_role", boom):
+        with patch.object(coord, "message_owner", boom):
             d = guard.guard("t-1", paseo="/nonexistent/paseo", env={})
         self.assertEqual(d.action, guard.REFUSE)
         self.assertIn("enrolled authority unavailable", d.reason)
