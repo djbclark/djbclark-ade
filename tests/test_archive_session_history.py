@@ -275,10 +275,18 @@ def test_claude_archived_session_refresh_and_read_only_search(tmp_path, monkeypa
         assert history.refresh(db, [reader])["claude"] == {"seen": 0, "updated": 0, "skipped": 1}
     assert db.execute("SELECT * FROM session_sources").fetchall() == before
     (paseo / "agent.json").unlink()
+    other_id = "44444444-4444-4444-8444-444444444444"
+    other = {"id": other_id, "provider": "claude", "cwd": "/other", "title": "Other agent",
+             "updatedAt": "2026-11-28", "runtimeInfo": {"sessionId": sid}}
+    (paseo / "other.json").write_text(json.dumps(other))
     log.write_text("".join(json.dumps(r) + "\n" for r in reversed(records)))
     assert history.refresh(db, [reader])["claude"]["updated"] == 1
     row = history.search(db, [url], ["claude"], 10, literal=True)[0]
     assert (row["paseo_agent_id"], row["title"]) == (agent_id, "Archived task")
+    (paseo / "other.json").write_text(json.dumps(dict(other, updatedAt="2026-11-30")))
+    assert history.refresh(db, [reader])["claude"]["updated"] == 1
+    row = history.search(db, [url], ["claude"], 10, literal=True)[0]
+    assert (row["paseo_agent_id"], row["title"]) == (other_id, "Other agent")
     db.close()
 
 
@@ -352,17 +360,27 @@ def test_claude_cli_refuses_untrusted_index_ancestor(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS extended ACL regression")
-def test_claude_cli_refuses_granting_acl_on_private_index(tmp_path, monkeypatch):
+def test_claude_cli_iterates_deny_only_and_mixed_index_acls(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_INDEX_DIR", str(tmp_path))
     monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path / "absent"))
     monkeypatch.setenv("PASEO_AGENTS_DIR", str(tmp_path / "absent"))
-    assert history.main(["--agent", "claude", "--update-only"]) == 0
+    cmd = [sys.executable, "-I", "-B", str(SCRIPT), "--agent", "claude", "--update-only"]
+    assert subprocess.run(cmd, timeout=5).returncode == 0
     path = history.database_path()
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read", path], check=True)
+    sidecar = path.with_name(path.name + "-journal")
     try:
+        for index, acl in enumerate(("everyone deny execute", "everyone deny delete")):
+            subprocess.run(["/bin/chmod", "+a#", str(index), acl, path], check=True)
         assert path.stat().st_mode & 0o777 == 0o600
+        assert subprocess.run(cmd, timeout=5).returncode == 0
+        sidecar.touch(mode=0o600)
+        for index, acl in enumerate(("everyone deny execute", "everyone deny delete",
+                                     "everyone allow read")):
+            subprocess.run(["/bin/chmod", "+a#", str(index), acl, sidecar], check=True)
         before = path.read_bytes()
-        assert history.main(["--agent", "claude", "--update-only"]) == 2
+        assert subprocess.run(cmd, timeout=5).returncode == 2
         assert path.read_bytes() == before
     finally:
-        subprocess.run(["/bin/chmod", "-N", path], check=True)
+        for file in (path, sidecar):
+            if file.exists():
+                subprocess.run(["/bin/chmod", "-N", file], check=True)

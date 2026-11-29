@@ -48,21 +48,23 @@ def darwin_acl_grants_access(fd: int) -> bool:
     libc.acl_get_entry.argtypes = [pointer, c.c_int, c.POINTER(pointer)]
     libc.acl_get_tag_type.argtypes = [pointer, c.POINTER(c.c_int)]
     libc.acl_free.argtypes = [pointer]
-    # Darwin sys/acl.h: ACL_TYPE_EXTENDED, ACL_FIRST_ENTRY, ACL_NEXT_ENTRY,
-    # and ACL_EXTENDED_DENY. A deny entry cannot grant access.
-    acl = libc.acl_get_fd_np(fd, 0x100)
+    # Darwin sys/acl.h. A deny entry cannot grant access.
+    acl_type_extended = 0x100
+    acl_first_entry, acl_next_entry = 0, -1
+    acl_extended_deny = 2
+    acl = libc.acl_get_fd_np(fd, acl_type_extended)
     if not acl:
         if c.get_errno() == errno.ENOENT:
             return False
         raise PermissionError("could not inspect macOS index ACL")
     try:
         entry = pointer()
-        selector = 0
+        selector = acl_first_entry
         while libc.acl_get_entry(acl, selector, c.byref(entry)) == 0:
             tag = c.c_int()
-            if libc.acl_get_tag_type(entry, c.byref(tag)) != 0 or tag.value != 2:
+            if libc.acl_get_tag_type(entry, c.byref(tag)) != 0 or tag.value != acl_extended_deny:
                 return True
-            selector = 1
+            selector = acl_next_entry
         if c.get_errno() != errno.EINVAL:  # no more entries
             raise PermissionError("could not iterate macOS index ACL")
         return False
@@ -210,7 +212,8 @@ def load_reader(name: str):
 
 def refresh(db: sqlite3.Connection, readers) -> dict:
     """Upsert successfully parsed sources; never prune an absent agent/source."""
-    db.execute("CREATE TABLE IF NOT EXISTS session_sources(key TEXT PRIMARY KEY, paseo_id TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS session_sources("
+               "key TEXT PRIMARY KEY, paseo_id TEXT, paseo_updated TEXT)")
     db.commit()
     stats = {}
     for reader in readers:
@@ -263,11 +266,14 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             if not messages:
                 skipped += 1
                 continue
-            paseo_id = entry.get("paseo_id")
-            if reader.AGENT == "claude" and not paseo_id and old:
-                source = db.execute("SELECT paseo_id FROM session_sources WHERE key=?", (entry["key"],)).fetchone()
-                if source and source[0]:
-                    paseo_id, cwd, title = source[0], old[1], old[2]
+            paseo_id, paseo_updated = entry.get("paseo_id", ""), entry.get("paseo_updated", "")
+            if reader.AGENT == "claude" and old:
+                source = db.execute("SELECT paseo_id,paseo_updated FROM session_sources WHERE key=?",
+                                    (entry["key"],)).fetchone()
+                # A partial metadata scan can miss the strongest prior match.
+                if source and (paseo_updated, paseo_id) < (source[1], source[0]):
+                    paseo_id, paseo_updated = source
+                    cwd, title = old[1:]
             with db:
                 db.execute("DELETE FROM msgs WHERE key=?", (entry["key"],))
                 db.executemany("INSERT INTO msgs(key,role,text) VALUES(?,?,?)",
@@ -276,8 +282,8 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                            (entry["key"], reader.AGENT, entry["sid"], entry["fp"],
                             cwd or "", title or "", entry["mtime"]))
                 if reader.AGENT == "claude":
-                    db.execute("INSERT OR REPLACE INTO session_sources VALUES(?,?)",
-                               (entry["key"], paseo_id))
+                    db.execute("INSERT OR REPLACE INTO session_sources VALUES(?,?,?)",
+                               (entry["key"], paseo_id, paseo_updated))
             updated += 1
         with db:
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",

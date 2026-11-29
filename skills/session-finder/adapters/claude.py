@@ -161,5 +161,5 @@ def sessions():
                                   snapshot.st_mtime_ns, agent])
         yield {"key": f"claude:{path}", "sid": sid,
                "fp": hashlib.sha256(fingerprint.encode("ascii")).hexdigest(),
-               "mtime": snapshot.st_mtime, "paseo_id": agent[1],
+               "mtime": snapshot.st_mtime, "paseo_id": agent[1], "paseo_updated": agent[0],
                "load": lambda p=path, f=fh, a=agent, s=snapshot: _read(p, f, a, s)}
