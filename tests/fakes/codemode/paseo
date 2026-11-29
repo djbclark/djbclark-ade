@@ -64,10 +64,19 @@ if sub == "create":
             json.dump(row, fh)
         time.sleep(600)
     reply = os.environ.get("FAKE_PASEO_CREATE_REPLY")  # the daemon made it, but this is what the reply says
-    if reply is not None:
+    fault = os.environ.get("FAKE_PASEO_CREATE_FAULT")
+    if reply is not None or fault:
         with open(created, "w") as fh:
             json.dump(row, fh)
-        print(reply)
+        if fault == "invalid-utf8":
+            # With replacement decoding this would be valid JSON with a usable id.
+            sys.stdout.buffer.write(b'{"id":"term-fake-0001","name":"\xff"}\n')
+        elif fault == "exit":
+            print(json.dumps(row))
+            sys.stderr.buffer.write(b"fake paseo: create failed after creation: \xff\n")
+            sys.exit(7)
+        else:
+            print(reply)
         sys.exit(0)
     print(json.dumps(row))
     sys.exit(0)
@@ -94,6 +103,9 @@ if sub == "ls":
 
 assert rest[0] == TERM_ID, rest
 if sub == "capture":
+    if os.environ.get("FAKE_PASEO_INVALID_CAPTURE"):
+        sys.stdout.buffer.write(b'{"lines":["\xff"]}\n')
+        sys.exit(0)
     with open(screen, "rb") as fh:
         text = fh.read().decode("utf-8", "replace")
     # A real capture is the rendered screen: a cleared screen no longer shows what came before.

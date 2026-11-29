@@ -140,10 +140,10 @@ Data, driver and fixture:
 - Paseo mode needs a daemon on the same machine (the launcher and its pid file are local).
 - `paseo terminal create --cwd DIR` opens a workspace for `DIR`: a directory with none gets a new one, which stays
   after the terminal is killed (`paseo workspace archive <id>` removes it).
-- If `paseo terminal create` is cut off, or exits 0 without a usable id in its output, the daemon may still have made
-  the terminal: teardown lists the terminals and kills the one whose name is exactly the generated
-  `codemode-worker <session id>`. `cleanup_error` stays ("may exist") when none or several match (the daemon can still
-  make it later), when listing or killing fails, and always with `--name`, which need not be unique.
+- The daemon may create a terminal even if `paseo terminal create` is cut off, exits nonzero, or returns invalid UTF-8
+  or no usable id. For a generated name, teardown lists the terminals and kills the single exact match for
+  `codemode-worker <session id>`. `cleanup_error` says the terminal may exist when there is no unique match or when
+  listing or killing fails. With `--name`, teardown reports the possible leftover without listing or killing terminals.
 - Teardown signals claude's process group. A descendant that moved to its own group (a background task, some
   servers) can survive.
 - A caller killed with SIGKILL cannot clean up: find the terminal by its name in `paseo terminal ls --all --json`.

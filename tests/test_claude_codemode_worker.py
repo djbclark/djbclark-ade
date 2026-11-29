@@ -439,7 +439,41 @@ def test_paseo_create_failure(rig):
     proc, result = rig.run(mode="paseo", FAKE_PASEO_FAIL="create")
     assert (proc.returncode, result["status"], result["terminal_id"]) == (1, "error", None)
     assert "create refused" in result["error"]
-    assert [c[1] for c in rig.paseo_calls()] == ["create"]
+    assert "may exist" in result["cleanup_error"]
+    assert [c[1] for c in rig.paseo_calls()] == ["create", "ls"]
+
+
+@pytest.mark.parametrize("fault,phrase,reason", [
+    ("invalid-utf8", "invalid UTF-8", "returned no usable id"),
+    ("exit", "exited 7: fake paseo: create failed after creation", "exited nonzero"),
+])
+@pytest.mark.parametrize("extra,knobs,tried", [
+    ((), {}, ["ls", "kill"]),
+    ((), {"FAKE_PASEO_LS": "decoys-only"}, ["ls"]),
+    (("--name", "my worker"), {}, []),
+])
+def test_create_fault_is_unconfirmed(rig, fault, phrase, reason, extra, knobs, tried):
+    proc, result = rig.run(*extra, mode="paseo", FAKE_PASEO_CREATE_FAULT=fault, **knobs)
+    assert (proc.returncode, result["status"], result["terminal_id"]) == (1, "error", None), proc.stderr
+    calls = rig.paseo_calls()
+    assert [c[1] for c in calls] == ["create", *tried]
+    assert phrase in result["error"]
+    if "kill" in tried:
+        assert calls[1:] == [["terminal", "ls", "--all", "--json"], ["terminal", "kill", "term-fake-0001", "--json"]]
+        assert "cleanup_error" not in result
+    else:
+        name = extra[-1] if extra else f"codemode-worker {result['session_id']}"
+        assert result["cleanup_error"] == f"a terminal named {name!r} may exist: `terminal create` {reason}"
+
+
+def test_invalid_utf8_in_capture_reports_an_error_and_kills_the_known_id(rig):
+    proc, result = rig.run(mode="paseo", FAKE_PASEO_INVALID_CAPTURE="1")
+    assert (proc.returncode, result["status"], result["terminal_id"]) == (1, "error", "term-fake-0001")
+    assert "paseo terminal capture" in result["error"] and "invalid UTF-8" in result["error"]
+    assert "cleanup_error" not in result
+    calls = rig.paseo_calls()
+    assert [c[1] for c in calls] == ["create", "capture", "capture", "kill"]
+    assert calls[-1] == ["terminal", "kill", "term-fake-0001", "--json"]
 
 
 def test_paseo_kill_failure_is_reported(rig):
