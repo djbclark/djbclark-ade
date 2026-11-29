@@ -93,7 +93,7 @@ _FALSE_EMPTY_BODY_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_URL_RE = re.compile(r"\bfile://[^\s<>)\"']+", re.IGNORECASE)
-_WIKILINK_RE = re.compile(r"\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]")
+_WIKILINK_RE = re.compile(r"\[\[([^\[\]\n|]+)(?:\|[^\[\]\n]*)?\]\]")
 _WIKI_STEM_RE = re.compile(r"^HANDOFF_[A-Za-z0-9._-]+$")
 _BACKTICK_PATH_RE = re.compile(r"`([^`\n]+)`")
 _RULING_LINE_RE = re.compile(r"^(\s*)-\s*\[ruling\]\s*(.*)$", re.IGNORECASE)
@@ -482,12 +482,12 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
     unesc_base = _unescape_md_dest(raw_base)
 
     if unesc_base.lower().startswith("file://"):
-        parsed = urlparse(unesc_base)
+        # Any `#` remaining in `unesc_base` came from `\#` (real fragment was already split off);
+        # percent-encode it before urlparse so interior AND trailing literal `#` are preserved.
+        parsed = urlparse(unesc_base.replace("#", "%23"))
         if parsed.netloc.lower() not in ("", "localhost"):
             return unesc_base, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
-        # Keep any unescaped `#` from `raw_base` (which came from `\#`) as part of the path!
-        raw_path_uri = parsed.path + (f"#{parsed.fragment}" if parsed.fragment else "")
-        path_part = unquote(raw_path_uri)
+        path_part = unquote(parsed.path)
         if frag_body is not None:
             frag = f"#{frag_body}"
             m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
@@ -556,73 +556,82 @@ def _is_placeholder_pointer(raw_target: str) -> bool:
     return False
 
 
-def _skip_optional_title(line: str, pos: int) -> int:
-    """Skip optional whitespace + quoted Markdown link title (`"..."` or `'...'`), returning new index."""
+def _skip_optional_title(line: str, pos: int, budget: List[int]) -> int:
+    """Skip optional whitespace + quoted Markdown link title (`"..."` or `'...'`), debiting `budget[0]`."""
     n = len(line)
     k = pos
     while k < n and line[k] in (" ", "\t"):
         k += 1
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return -1
     if k < n and line[k] in ('"', "'"):
         q = line[k]
         k += 1
-        while k < n:
+        budget[0] -= 1
+        while k < n and budget[0] > 0:
+            budget[0] -= 1
             if line[k] == "\\":
                 k += 2
                 continue
             if line[k] == q:
                 k += 1
-                while k < n and line[k] in (" ", "\t"):
+                while k < n and line[k] in (" ", "\t") and budget[0] > 0:
                     k += 1
-                return k
+                    budget[0] -= 1
+                return k if budget[0] > 0 else -1
             k += 1
         return -1
     return k
 
 
-def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
+def _iter_markdown_links(line: str, *, work_budget: Optional[int] = None) -> Tuple[List[Tuple[int, int, str, str]], bool]:
     """Index-only, context-aware O(n) parser for `[label](destination [title])`.
 
-    - Respects `<angle>` destinations (so unmatched `(` inside `<...>` does not break parsing)
-      and quoted titles `"..."` / `'...'` (so `)` inside titles does not truncate links).
-    - Uses index arithmetic only (no intermediate slicing of rejected candidates) and
-      enforces an aggregate step bound proportional to `len(line)` so nested balanced
-      rejected candidates remain strictly linear.
+    Returns `(links, truncated)`. When `work_budget` is exhausted, sets `truncated=True`
+    so callers fail closed instead of silently skipping the remainder of the line.
     """
     n = len(line)
     out: List[Tuple[int, int, str, str]] = []
     min_open_search = 0
-    work_budget = max(16384, 8 * n)
+    budget = [max(16384, 8 * n) if work_budget is None else int(work_budget)]
     last_close_paren = line.rfind(")")
     if last_close_paren == -1:
-        return out
+        return out, False
 
     for m in re.finditer(r"\]\(", line):
-        if work_budget <= 0:
-            break
+        if budget[0] <= 0:
+            return out, True
         close_b = m.start()
         if close_b < min_open_search:
             continue
         if close_b + 2 > last_close_paren + 1:
             break
-        # Check whether `]` is escaped (count preceding backslashes)
         bs = 0
         t = close_b - 1
-        while t >= 0 and line[t] == "\\":
+        while t >= 0 and line[t] == "\\" and budget[0] > 0:
             bs += 1
             t -= 1
+            budget[0] -= 1
+        if budget[0] <= 0:
+            return out, True
         if bs % 2 == 1:
             continue
 
-        # Find nearest unescaped `[` in [min_open_search, close_b)
         pos = -1
         for k in range(close_b - 1, min_open_search - 1, -1):
-            work_budget -= 1
+            budget[0] -= 1
+            if budget[0] <= 0:
+                return out, True
             if line[k] == "[":
                 bs2 = 0
                 t2 = k - 1
-                while t2 >= 0 and line[t2] == "\\":
+                while t2 >= 0 and line[t2] == "\\" and budget[0] > 0:
                     bs2 += 1
                     t2 -= 1
+                    budget[0] -= 1
+                if budget[0] <= 0:
+                    return out, True
                 if bs2 % 2 == 1:
                     continue
                 if k > 0 and line[k - 1] == "!":
@@ -636,9 +645,11 @@ def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
             continue
 
         j = close_b + 2
-        while j < n and line[j] in (" ", "\t"):
+        while j < n and line[j] in (" ", "\t") and budget[0] > 0:
             j += 1
-            work_budget -= 1
+            budget[0] -= 1
+        if budget[0] <= 0:
+            return out, True
         if j >= n:
             break
 
@@ -647,11 +658,10 @@ def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
         close_p = -1
 
         if line[j] == "<":
-            # Angle destination: scan to unescaped `>`, ignoring any `(` or `)` inside `<...>`
             k = j + 1
             found_gt = -1
-            while k < n and work_budget > 0:
-                work_budget -= 1
+            while k < n and budget[0] > 0:
+                budget[0] -= 1
                 ch = line[k]
                 if ch == "\\":
                     k += 2
@@ -662,33 +672,34 @@ def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
                     found_gt = k
                     break
                 k += 1
+            if budget[0] <= 0:
+                return out, True
             if found_gt != -1:
-                after = _skip_optional_title(line, found_gt + 1)
-                if after != -1:
-                    work_budget -= max(0, after - found_gt)
-                    if after < n and line[after] == ")":
-                        dest_start = j
-                        dest_end = found_gt + 1
-                        close_p = after
+                after = _skip_optional_title(line, found_gt + 1, budget)
+                if budget[0] <= 0:
+                    return out, True
+                if after != -1 and after < n and line[after] == ")":
+                    dest_start = j
+                    dest_end = found_gt + 1
+                    close_p = after
         else:
-            # Unbracketed CommonMark destination: no unescaped whitespace; balanced `(` / `)`.
             depth = 0
             k = j
-            while k < n and work_budget > 0:
-                work_budget -= 1
+            while k < n and budget[0] > 0:
+                budget[0] -= 1
                 ch = line[k]
                 if ch == "\\":
                     k += 2
                     continue
                 if ch in (" ", "\t"):
                     if depth != 0:
-                        break  # CommonMark forbids spaces in unbracketed destinations
-                    after = _skip_optional_title(line, k)
-                    if after != -1:
-                        work_budget -= max(0, after - k)
-                        if after < n and line[after] == ")":
-                            dest_end = k
-                            close_p = after
+                        break
+                    after = _skip_optional_title(line, k, budget)
+                    if budget[0] <= 0:
+                        return out, True
+                    if after != -1 and after < n and line[after] == ")":
+                        dest_end = k
+                        close_p = after
                     break
                 if ch == "(":
                     depth += 1
@@ -699,12 +710,14 @@ def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
                         break
                     depth -= 1
                 k += 1
+            if budget[0] <= 0:
+                return out, True
 
         if close_p != -1 and dest_end != -1:
             out.append((pos, close_p + 1, line[pos + 1 : close_b], line[dest_start:dest_end]))
             min_open_search = close_p + 1
 
-    return out
+    return out, budget[0] <= 0
 
 
 def _resolve_local_path(
@@ -976,7 +989,18 @@ def verify_handoff(
 
         # 3a. Markdown links `[label](target)`
         seen_spans: List[Tuple[int, int]] = []
-        for s_idx, e_idx, _label, raw_target in _iter_markdown_links(line):
+        parsed_links, scan_truncated = _iter_markdown_links(line)
+        if scan_truncated:
+            findings.append(
+                Finding(
+                    "SCAN_BUDGET_EXCEEDED",
+                    "error",
+                    lineno,
+                    "line exceeded Markdown link-scanner work budget; trailing pointers may be unverified",
+                    line[:120],
+                )
+            )
+        for s_idx, e_idx, _label, raw_target in parsed_links:
             seen_spans.append((s_idx, e_idx))
             snippet = line[s_idx:e_idx][:120]
             if _is_placeholder_pointer(raw_target):

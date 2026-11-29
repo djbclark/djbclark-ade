@@ -58,12 +58,12 @@ and transcript fidelity deterministically before a handoff is committed or passe
 
 ```bash
 # Export genuine structured turns into a unique private 0700 temp dir (0600 file),
-# verify only on export success, and remove the temp dir on every exit:
+# fail immediately if mktemp fails, verify only on export success, and clean up on exit:
 (
-  umask 077
-  d=$(mktemp -d "${TMPDIR:-/tmp}/ade-handoff-log.XXXXXX")
-  trap 'rm -rf "$d"' EXIT
-  paseo logs <agent-id> --json > "$d/log.json" &&
+  umask 077 &&
+    d=$(mktemp -d "${TMPDIR:-/tmp}/ade-handoff-log.XXXXXX") &&
+    trap 'rm -rf "$d"' EXIT &&
+    paseo logs <agent-id> --json > "$d/log.json" &&
     ~/src/djbclark-ade/bin/ade-handoff-verify HANDOFF_file.md \
       --repo-root /path/to/repo \
       --transcript "$d/log.json" \

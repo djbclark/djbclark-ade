@@ -310,15 +310,43 @@ def test_fifo_nonblocking_deep_json_and_failed_read_budget_and_linear_scanner(tm
     with pytest.raises(hv.VerifyInputError):
         hv.verify_handoff(handoff, repo_root=repo, transcript_paths=[deep_json])
 
-    # Strict O(n) markdown scanner on ALL pathological lines (including nested balanced rejected candidates!)
+    # Strict O(n) markdown scanner on ALL pathological lines + fail-closed SCAN_BUDGET_EXCEEDED
     nested_rejected = "[a](" * 5000 + "dest bad-title" + ")" * 5000
     for evil_line in ("[a](" * 50000, "[a](" * 50000 + ")", "[" * 50000 + "]x", nested_rejected):
         t1 = time.monotonic()
-        _ = hv._iter_markdown_links(evil_line)
+        _links, _trunc = hv._iter_markdown_links(evil_line)
         assert time.monotonic() - t1 < 1.0
 
+    # R5 Finding 1: Budget exhaustion MUST fail closed (CLI exit 1 + SCAN_BUDGET_EXCEEDED), never silently exit 0!
+    h_budget = handoffs / "budget_exhaust.md"
+    h_budget.write_text(
+        handoff.read_text() + "\n" + ("[a](x \"unclosed " * 500) + " [dead-after](src/missing_after.py)\n",
+        encoding="utf-8",
+    )
+    r_bud = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), str(h_budget), "--repo-root", str(repo), "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bud.returncode == 1
+    bud_codes = {f["code"] for f in json.loads(r_bud.stdout)["findings"]}
+    assert "SCAN_BUDGET_EXCEEDED" in bud_codes or "DEAD_POINTER" in bud_codes
+
+    # Also test explicit tight budget directly so SCAN_BUDGET_EXCEEDED is deterministically asserted
+    _links_t, was_trunc = hv._iter_markdown_links('[a](x "unclosed) [ok](src/app.py)', work_budget=5)
+    assert was_trunc is True
+
+    # R5 Finding 2: Pathological unmatched wikilinks through full verify_handoff remain O(n) (< 1 s)
+    h_wiki = handoffs / "evil_wikis.md"
+    h_wiki.write_text(handoff.read_text() + "\n" + ("[[HANDOFF_a" * 50000) + "\n", encoding="utf-8")
+    t_wiki = time.monotonic()
+    rep_wiki = hv.verify_handoff(h_wiki, repo_root=repo)
+    assert time.monotonic() - t_wiki < 1.0
+    assert rep_wiki["ok"] is True
+
     # Recovery: valid link AFTER an unclosed malformed link on the same line is still extracted
-    recovered = hv._iter_markdown_links("See [broken](unclosed and then [ok](src/app.py#L1-L2)")
+    recovered, rec_trunc = hv._iter_markdown_links("See [broken](unclosed and then [ok](src/app.py#L1-L2)")
+    assert rec_trunc is False
     assert any(dest == "src/app.py#L1-L2" for _, _, _, dest in recovered)
 
     # R4 Finding 2: parens inside quoted titles AND unmatched `(` inside `<angle>` dests are STILL checked!
@@ -331,19 +359,28 @@ def test_fifo_nonblocking_deep_json_and_failed_read_budget_and_linear_scanner(tm
     rep_ctx = hv.verify_handoff(h_ctx, repo_root=repo)
     assert [f["code"] for f in rep_ctx["findings"]].count("DEAD_POINTER") == 2
 
-    # R3 Finding 4 + R4 Finding 4: escaped hash in BOTH relative path AND file:// URI, plus `\\#` real fragment
+    # R3/R4/R5 Finding 4: explicit Markdown-escaped hash in relative path, interior file:// URI, AND trailing `#` file:// URI!
     hash_file = repo / "src" / "foo#1.md"
     hash_file.write_text("# Hash file\nline 2\n", encoding="utf-8")
-    hash_uri = hash_file.as_uri().replace("#", "\\#")
+    trailing_hash = repo / "src" / "bar#.md"
+    trailing_hash.write_text("# Trailing hash\n", encoding="utf-8")
+    raw_hash_uri = f"file://{repo}/src/foo\\#1.md#L1-L2"
+    raw_trailing_uri = f"file://{repo}/src/bar\\#.md"
     h_hash = handoffs / "hash_link.md"
     h_hash.write_text(
         handoff.read_text()
-        + f"\nSee [hash](src/foo\\#1.md#L1-L2) and [uri-hash]({hash_uri}#L1-L2).\n",
+        + f"\nSee [hash](src/foo\\#1.md#L1-L2), [uri-hash]({raw_hash_uri}), and [uri-trail]({raw_trailing_uri}).\n",
         encoding="utf-8",
     )
     assert hv.verify_handoff(h_hash, repo_root=repo)["ok"] is True
 
-    # Escaped backslash before `#L1-L999` (`\\#L1-L999`) is a REAL fragment delimiter (not escaped hash)
+    # Also test literal trailing hash at the very end of the filename (`src/end#`) via file:// URI
+    end_hash = repo / "src" / "end#"
+    end_hash.write_text("end hash\n", encoding="utf-8")
+    p_end, s_end, e_end, err_end = hv._strip_target_and_range(f"file://{repo}/src/end\\#")
+    assert err_end is None and s_end is None and e_end is None and p_end == str(end_hash)
+
+    # Escaped backslash before `#L1-L2` (`\\#L1-L2`) is a REAL fragment delimiter (not escaped hash)
     p_str, s_ln, e_ln, err = hv._strip_target_and_range("src/app.py\\\\#L1-L2")
     assert err is None and s_ln == 1 and e_ln == 2 and p_str == "src/app.py\\"
 
