@@ -65,21 +65,30 @@ jobs:
                   if cl.returncode != 0:
                       errors.append((repo, f"clone rc={cl.returncode}"))
                       print(f"ERROR_CLONE {repo} ({branch}) rc={cl.returncode}")
+                      diag = "\n".join((cl.stderr or "").splitlines()[-20:])
+                      if diag:
+                          print(diag)
                       continue
                   sha = subprocess.check_output(["git", "-C", tmp, "rev-parse", "HEAD"], text=True).strip()
                   sc = subprocess.run(
-                      [gitleaks, "git", "--no-banner", "--redact", "--log-opts=HEAD", tmp],
+                      [gitleaks, "git", "--no-banner", "--redact", "--exit-code", "2", "--log-opts=HEAD", tmp],
                       capture_output=True, text=True, timeout=120,
                   )
                   scanned += 1
                   if sc.returncode == 0:
                       print(f"OK {repo}@{sha[:12]} ({branch})")
-                  elif sc.returncode == 1:
+                  elif sc.returncode == 2:
                       leaks.append((repo, sha))
                       print(f"LEAK_DETECTED {repo}@{sha[:12]} ({branch})")
+                      combined = ((sc.stdout or "") + "\n" + (sc.stderr or "")).strip()
+                      if combined:
+                          print("\n".join(combined.splitlines()[-60:]))
                   else:
                       errors.append((repo, f"gitleaks rc={sc.returncode}"))
                       print(f"SCANNER_ERROR {repo}@{sha[:12]} ({branch}) rc={sc.returncode}")
+                      combined = ((sc.stdout or "") + "\n" + (sc.stderr or "")).strip()
+                      if combined:
+                          print("\n".join(combined.splitlines()[-40:]))
               except Exception as exc:
                   errors.append((repo, f"{type(exc).__name__}"))
                   print(f"ERROR {repo}: {type(exc).__name__}")
