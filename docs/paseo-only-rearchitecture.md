@@ -367,16 +367,28 @@ ops-promotion pilot passes.
       To support redundant `VPS -> bigmac` Paseo wakes (e.g. `paseo --host bigmac send` from `dann.dclark.us`
       keeper alongside the Mac-side `fleet-watch` `checks.d/` mailbox watcher), D1.9's Mac-loopback-only
       constraint is amended as follows:
-      - `bigmac`'s Paseo daemon may bind to the Tailscale interface (never `0.0.0.0` / LAN / public) with a
-        daemon password set (stored via `sudo-secretspec`, never committed or printed in argv/logs).
-      - The Tailscale ACL admits `dann.dclark.us` specifically to `bigmac`'s Paseo port (`7263`) and refuses
-        unlisted tailnet peers (including `vps-primary`, so D1.9's dead-man isolation for `vps-primary` holds).
-      - Keeper pairing procedure on `dann.dclark.us`: register `bigmac` over its Tailscale MagicDNS/IP endpoint
-        (`wss://<bigmac-tailnet-host>:7263`) using the daemon password from the VPS secrets store, verify with
-        `paseo --host bigmac ls --json` (read-only), and confirm an unauthenticated request or a request from
-        a non-ACL tailnet host is refused before enabling unattended `paseo --host bigmac send` wakes.
-      - Operational deployment of the `bigmac` Tailscale bind, daemon password, and Tailscale ACL change lives
-        in `site-djbclark` / Tailscale policy (not this doc PR).
+      - `bigmac`'s Paseo daemon stays loopback-bound behind `tailscale serve` (or binds strictly to `bigmac`'s
+        Tailscale interface fronted by a Tailscale-issued HTTPS/WSS certificate for `bigmac`'s MagicDNS
+        hostname — never `0.0.0.0`, LAN, public internet, plain `ws://`, or raw-IP with disabled TLS
+        verification), with a daemon password set (stored via `sudo-secretspec`, never committed or passed on
+        argv/logs). The concrete `tailscale serve` / TLS termination configuration and ACL rule live in
+        `site-djbclark` / Tailscale policy.
+      - The Tailscale ACL admits `dann.dclark.us` specifically to `bigmac`'s Paseo endpoint (`7263` / `tailscale
+        serve` port) and denies unlisted tailnet peers (including `vps-primary`, so D1.9's dead-man isolation
+        for `vps-primary` holds).
+      - Keeper pairing & independent verification gate before enabling unattended `paseo --host bigmac send`
+        wakes: register `bigmac` on `dann.dclark.us` using its Tailscale MagicDNS hostname (`wss://<bigmac-magicdns>:<port>`)
+        with strict TLS certificate + hostname verification and the daemon password from the VPS secrets store,
+        and pass **all three** independent checks:
+        1. From `dann.dclark.us` **with** the daemon password: `paseo --host bigmac ls --json` succeeds with
+           valid TLS certificate verification.
+        2. From `dann.dclark.us` **without** the daemon password (or with an invalid password): the Paseo RPC is
+           refused (proves daemon password enforcement).
+        3. From an excluded tailnet peer — explicitly including `vps-primary` via a transport/connection-only
+           probe that holds no Mac credential and makes no Paseo RPC: connection is denied at the Tailscale ACL
+           layer (proves ACL isolation and preserves D1.9's zero-credential guarantee on `vps-primary`).
+      - Operational deployment of the `bigmac` `tailscale serve` / TLS termination, daemon password, and
+        Tailscale ACL change lives in `site-djbclark` / Tailscale policy (not this doc PR).
 2. **Minimum plugins and adopted plugins** *[D2: see the slim-down status table at the top, 2026-11-07.]*  (section G): G2, G3, G1, G4; `usage-auto-resume` coverage for omp,
    opencode, cline and grok (G5); the Telegram plugin's 0.14 test (F1). **Gate**, on the isolated daemon,
    asserting that the live daemon's state under `~/.local/state/ade/<serverId>/` is unchanged (or absent
