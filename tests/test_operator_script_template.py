@@ -247,3 +247,95 @@ def test_cli_dry_run_and_live_notify_exit_codes(tmp_path: Path):
         capture_output=True, text=True, check=False,
     )
     assert r_bad.returncode == 2
+
+
+def test_ss_assert_declared_uses_exact_set_membership_and_fails_closed(tmp_path: Path, monkeypatch):
+    mod = _load_template()
+    sample_toml = (
+        '[project]\n'
+        'name = "demo"\n'
+        'MY_NAME = "project-key-must-not-match"\n'
+        '\n'
+        '[profiles.default]\n'
+        'MY_NAME_SUFFIX = { description = "near match", required = false }\n'
+        'EXACT_TARGET = { description = "real target", required = false } # comment with """\n'
+        '"QUOTED_TARGET" = { description = "quoted key", required = false }\n'
+        'DOTTED_TARGET.description = "dotted key"\n'
+        '\n'
+        '[[other]]\n'
+        'ARRAY_TABLE_KEY = { description = "must not leak into default" }\n'
+        '\n'
+        '[profiles.default.SUBTABLE_TARGET]\n'
+        'description = """\n'
+        'SPOOFED_IN_MULTILINE = "not a declaration"\n'
+        '"""\n'
+        'required = false\n'
+        '\n'
+        '[profiles.dev.prod]\n'
+        'NESTED_DEV_PROD_KEY = { description = "nested under dev, not literal dev.prod" }\n'
+        '\n'
+        '[profiles."dev.prod"]\n'
+        'LITERAL_DOTTED_PROFILE_KEY = { description = "literal dotted profile" }\n'
+        '\n'
+        '[profiles.staging]\n'
+        'STAGING_ONLY = { description = "wrong profile", required = false }\n'
+    )
+    decl_dir = tmp_path / "decl"
+    decl_dir.mkdir()
+    ss_decl_exe, decl_argv, _ = _make_fake_secretspec(decl_dir, stdout_val=sample_toml, exit_code=0)
+
+    # Exact matches in [profiles.default] succeed (inline, quoted, dotted, and subtable syntax).
+    for ok_name in ("EXACT_TARGET", "QUOTED_TARGET", "DOTTED_TARGET", "SUBTABLE_TARGET"):
+        mod.ss_assert_declared(ok_name, "preflight check", secretspec_bin=str(ss_decl_exe))
+    assert json.loads(decl_argv.read_text(encoding="utf-8")) == ["export-declarations", "--reason", "preflight check"]
+
+    # Substring near-match, project-level key, array-table key, and multiline spoof MUST fail EXIT_PREFLIGHT.
+    for bad_name in ("MY_NAME", "ARRAY_TABLE_KEY", "SPOOFED_IN_MULTILINE"):
+        with pytest.raises(mod.StepError) as exc_sub:
+            mod.ss_assert_declared(bad_name, "preflight check", secretspec_bin=str(ss_decl_exe))
+        assert exc_sub.value.code == mod.EXIT_PREFLIGHT
+        assert f"sudo-secretspec add {bad_name}" in exc_sub.value.fix
+
+    # Wrong profile and dotted-profile vs nested-table scoping MUST be exact.
+    with pytest.raises(mod.StepError) as exc_prof:
+        mod.ss_assert_declared("STAGING_ONLY", "preflight check", secretspec_bin=str(ss_decl_exe))
+    assert exc_prof.value.code == mod.EXIT_PREFLIGHT
+    mod.ss_assert_declared("STAGING_ONLY", "preflight check", profile="staging", secretspec_bin=str(ss_decl_exe))
+    mod.ss_assert_declared("LITERAL_DOTTED_PROFILE_KEY", "preflight check", profile="dev.prod", secretspec_bin=str(ss_decl_exe))
+    with pytest.raises(mod.StepError) as exc_nested:
+        mod.ss_assert_declared("NESTED_DEV_PROD_KEY", "preflight check", profile="dev.prod", secretspec_bin=str(ss_decl_exe))
+    assert exc_nested.value.code == mod.EXIT_PREFLIGHT
+
+    # Missing TOML parser (e.g. bare Python 3.9/3.10 without tomli) MUST fail closed with EXIT_PREFLIGHT.
+    monkeypatch.setattr(mod, "tomllib", None)
+    with pytest.raises(mod.StepError) as exc_noparser:
+        mod.ss_assert_declared("EXACT_TARGET", "no parser", secretspec_bin=str(ss_decl_exe))
+    assert exc_noparser.value.code == mod.EXIT_PREFLIGHT
+    monkeypatch.undo()
+
+    # Non-zero exit, bad UTF-8, and malformed TOML (including missing assignment value) fail closed with detached EXIT_PREFLIGHT.
+    fail_dir = tmp_path / "decl-fail"
+    fail_dir.mkdir()
+    ss_fail_exe, _, _ = _make_fake_secretspec(fail_dir, stdout_val="", exit_code=1)
+    with pytest.raises(mod.StepError) as exc_rc:
+        mod.ss_assert_declared("EXACT_TARGET", "fail", secretspec_bin=str(ss_fail_exe))
+    assert exc_rc.value.code == mod.EXIT_PREFLIGHT
+
+    for idx, bad_toml in enumerate(("[profiles.default\nbroken", "[profiles.default]\nWRONG_TARGET =\n")):
+        bad_toml_dir = tmp_path / f"decl-bad-toml-{idx}"
+        bad_toml_dir.mkdir()
+        ss_bad_toml, _, _ = _make_fake_secretspec(bad_toml_dir, stdout_val=bad_toml, exit_code=0)
+        with pytest.raises(mod.StepError) as exc_toml:
+            mod.ss_assert_declared("WRONG_TARGET", "bad toml", secretspec_bin=str(ss_bad_toml))
+        assert exc_toml.value.code == mod.EXIT_PREFLIGHT
+        assert exc_toml.value.__cause__ is None
+        assert exc_toml.value.__context__ is None
+
+    bad_utf8_exe = tmp_path / "decl-bad-utf8"
+    bad_utf8_exe.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n", encoding="utf-8")
+    bad_utf8_exe.chmod(0o700)
+    with pytest.raises(mod.StepError) as exc_utf8:
+        mod.ss_assert_declared("EXACT_TARGET", "bad utf8", secretspec_bin=str(bad_utf8_exe))
+    assert exc_utf8.value.code == mod.EXIT_PREFLIGHT
+    assert exc_utf8.value.__cause__ is None
+    assert exc_utf8.value.__context__ is None

@@ -34,6 +34,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NoReturn, Sequence
 
+try:
+    import tomllib  # Python 3.11+ stdlib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 optional backport
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+
 SCRIPT_NAME = "operator-script-template"
 DEFAULT_REASON = f"{SCRIPT_NAME}: operator-run workflow"
 DEFAULT_TIMEOUT_SEC = 45
@@ -191,6 +199,104 @@ def ss_get(
             fix=f"populate {name} via sudo-secretspec set {name} --reason ...",
         )
     return val
+
+
+def _parse_declared_names(toml_text: str, profile: str) -> frozenset[str]:
+    """Extract exact declared secret names for `profile` using a real TOML parser (fail-closed)."""
+    if tomllib is None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            "cannot parse sudo-secretspec declarations without a real TOML parser (Python 3.11+ tomllib or tomli)",
+            fix="run under Python 3.11+ or install tomli (`uv run --with tomli ...`)",
+        )
+    doc = tomllib.loads(toml_text)
+    profiles = doc.get("profiles")
+    if not isinstance(profiles, dict):
+        return frozenset()
+    prof_table = profiles.get(profile)
+    if not isinstance(prof_table, dict):
+        return frozenset()
+    return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _SECRET_NAME_RE.fullmatch(k))
+
+
+def ss_declared_names(
+    reason: str,
+    *,
+    profile: str = "default",
+    secretspec_bin: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> frozenset[str]:
+    """Return the exact set of declared secret names for `profile` via `export-declarations` (names only).
+
+    Match a declaration, never an error-message phrase: friendly prose changes across CLI
+    versions, whereas `export-declarations` is structured data.
+    """
+    if not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", profile):
+        raise StepError(EXIT_USAGE, "invalid sudo-secretspec profile name")
+    exe = ss_cmd(secretspec_bin)
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
+    try:
+        res = subprocess.run(
+            [exe, "export-declarations", "--reason", reason],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"failed to read vault declarations via sudo-secretspec ({err_kind or 'unknown'})",
+            fix="verify sudo-secretspec health and broker connectivity",
+        )
+    if res.returncode != 0:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"sudo-secretspec export-declarations exited {res.returncode}",
+            fix="verify sudo-secretspec health and declarations store",
+        )
+    parse_err: str | None = None
+    names: frozenset[str] = frozenset()
+    try:
+        text = (res.stdout or b"").decode("utf-8")
+        names = _parse_declared_names(text, profile)
+    except (UnicodeDecodeError, ValueError) as exc:
+        parse_err = type(exc).__name__
+    if parse_err is not None:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"sudo-secretspec export-declarations returned unreadable TOML ({parse_err})",
+            fix="verify sudo-secretspec declarations manifest syntax",
+        )
+    return names
+
+
+def ss_assert_declared(
+    name: str,
+    reason: str,
+    *,
+    profile: str = "default",
+    secretspec_bin: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+) -> None:
+    """Fail preflight (EXIT_PREFLIGHT) if `name` is not an exact declared entry in `profile`.
+
+    Call this for every write target BEFORE spending any one-shot human interaction (e.g. an
+    OAuth consent code). Exact set membership avoids both error-phrase drift and substring
+    false positives (`MY_NAME` vs `MY_NAME_SUFFIX`).
+    """
+    _validate_secret_name(name)
+    declared = ss_declared_names(reason, profile=profile, secretspec_bin=secretspec_bin, timeout=timeout)
+    if name not in declared:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"{name} is not declared in sudo-secretspec profile {profile!r}",
+            fix=f'sudo-secretspec add {name} --optional --description "..." --reason "..."',
+        )
 
 
 def ss_set(

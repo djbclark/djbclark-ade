@@ -36,6 +36,13 @@ the secret boundary, measures the real outcome, and notifies the owning agent di
    vault declarations, expected identifier shape via length + `sha8` fingerprint). On
    failure, exit `3` with the exact mismatch and the exact command that fixes it — never
    a vague "it didn't work".
+   - **Match a declaration, never a phrase.** A friendly error message is prose and will
+     change (for example `"is not resolved"` vs `"is not defined in profile"`); a
+     declaration list is data. Any preflight that asserts on error text or uses a
+     substring check (`MY_NAME` satisfied by `MY_NAME_SUFFIX`) is a latent silent pass.
+     Verify every write target against `sudo-secretspec export-declarations` using exact
+     set membership (`ss_assert_declared`) **before** spending any one-shot human
+     interaction (such as an OAuth authorization code).
 3. **Secrets move `vault -> memory -> vault` only.**
    - Read secrets only via `sudo-secretspec get NAME --reason "..."` (`stdin=DEVNULL`,
      `stdout=PIPE` as raw bytes, `stderr=DEVNULL` — never echo, log, or attach raw
@@ -51,7 +58,8 @@ the secret boundary, measures the real outcome, and notifies the owning agent di
 4. **Honest, deterministic exit codes.** Map every failure class consistently:
    - `0` — succeeded and post-flight measurement passed
    - `2` — CLI usage or invalid input file/argument
-   - `3` — preflight failed (missing tool, undeclared/mismatched vault item, bad state)
+   - `3` — preflight failed (missing tool, mismatched vault item, bad state, or an
+     undeclared write target caught before spending a human interaction)
    - `4` — operator cancelled, denied consent, or timed out waiting for interaction
    - `5` — external operation or protocol exchange failed
    - `6` — storing credential or persisting state failed
