@@ -4626,10 +4626,10 @@ def test_finish_non_lead_chain_does_not_clobber_existing_repo_lead(tmp_path):
     assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == other_succ
 
 
-def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path):
-    """Contention regression: manual `write_repo_lead` (used by `ade-lead-of set`) and guarded
-    `advance_repo_lead` share the same per-repo flock, so a manual `set` while an advance waits
-    for the lock cannot be clobbered by a stale read."""
+def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path, monkeypatch):
+    """Contention regression: BOTH public `write_repo_lead` (manual `ade-lead-of set`) and public
+    `advance_repo_lead` acquire the same per-repo flock; a manual `write_repo_lead` started while
+    `advance_repo_lead` holds the lock blocks until advance releases, then applies cleanly."""
     import threading
     import ade_lead_of as lead_of
 
@@ -4641,23 +4641,49 @@ def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path
     lead_c = '33333333-3333-4333-8333-333333333333'
     lead_of.write_repo_lead('paseo', lead_a, source='manual', state_dir=state, home=home)
 
-    # Hold the per-repo lock while starting a guarded advance (A -> B), write C before releasing,
-    # and prove the waiting advance observes C (not stale A) and skips instead of clobbering C.
-    result = {}
-    ready = threading.Event()
-    with lead_of._repo_lead_lock('paseo', state_dir=state):
-        def run_advance():
-            ready.set()
-            result['out'] = lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, source='finish', state_dir=state, home=home)
+    in_advance_read = threading.Event()
+    release_advance = threading.Event()
+    manual_finished = threading.Event()
+    order: list[str] = []
+    real_read = lead_of.read_repo_lead
 
-        t = threading.Thread(target=run_advance)
-        t.start()
-        ready.wait(timeout=5)
-        lead_of._write_repo_lead_unlocked('paseo', lead_c, source='manual', state_dir=state, home=home)
-    t.join(timeout=5)
-    assert not t.is_alive()
-    updated, rec = result['out']
-    assert updated is False and rec['lead'] == lead_c
+    def paused_read(*args, **kwargs):
+        rec = real_read(*args, **kwargs)
+        if not in_advance_read.is_set():
+            in_advance_read.set()
+            assert release_advance.wait(timeout=5)
+        return rec
+
+    monkeypatch.setattr(lead_of, 'read_repo_lead', paused_read)
+    adv_out: dict = {}
+
+    def run_advance():
+        adv_out['res'] = lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, source='finish', state_dir=state, home=home)
+        order.append('advance')
+
+    def run_manual():
+        lead_of.write_repo_lead('paseo', lead_c, source='manual', state_dir=state, home=home)
+        order.append('manual')
+        manual_finished.set()
+
+    t_adv = threading.Thread(target=run_advance)
+    t_adv.start()
+    assert in_advance_read.wait(timeout=5)
+
+    # Start public `write_repo_lead` while `advance_repo_lead` is paused inside the lock after reading A.
+    # Because `write_repo_lead` takes the SAME flock, it must block and NOT complete before `advance` finishes.
+    t_man = threading.Thread(target=run_manual)
+    t_man.start()
+    assert not manual_finished.wait(timeout=0.15), "public write_repo_lead bypassed the per-repo flock!"
+
+    release_advance.set()
+    t_adv.join(timeout=5)
+    t_man.join(timeout=5)
+    assert not t_adv.is_alive() and not t_man.is_alive()
+    assert order == ['advance', 'manual']
+    assert adv_out['res'][0] is True and adv_out['res'][1]['lead'] == lead_b
+    # Final value is C (manual set serialized cleanly after advance, never clobbered by stale read).
+    monkeypatch.setattr(lead_of, 'read_repo_lead', real_read)
     assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == lead_c
 
     # Symlinked repo-leads directory is refused without chmodding target.
@@ -4668,6 +4694,14 @@ def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path
     with pytest.raises(OSError):
         lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, repo_leads_dir=sym_dir, home=home)
     assert (real_dir.stat().st_mode & 0o777) == 0o755
+
+    # Group/world-writable store directory is rejected fail-closed without mutating its mode.
+    writable_dir = tmp_path / 'group-writable-store'
+    writable_dir.mkdir()
+    os.chmod(writable_dir, 0o775)
+    with pytest.raises(OSError):
+        lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, repo_leads_dir=writable_dir, home=home)
+    assert (writable_dir.stat().st_mode & 0o777) == 0o775
 
 
 def test_link_cli_subcommand_and_no_title_fallback_repo_write(tmp_path):

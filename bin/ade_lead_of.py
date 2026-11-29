@@ -178,8 +178,8 @@ def _repo_lead_lock(
     lock_fd = -1
     try:
         dir_st = os.fstat(dir_fd)
-        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid():
-            raise OSError(f"repo-leads directory invalid or not owned by caller: {parent}")
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid() or (dir_st.st_mode & 0o022):
+            raise OSError(f"repo-leads directory invalid, writable by others, or not owned by caller: {parent}")
         lock_name = f".{clean_repo}.lock"
         lock_fd = os.open(
             lock_name,
@@ -188,8 +188,8 @@ def _repo_lead_lock(
             dir_fd=dir_fd,
         )
         lock_st = os.fstat(lock_fd)
-        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != os.geteuid():
-            raise OSError(f"lock path is not a regular file owned by caller: {parent / lock_name}")
+        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != os.geteuid() or (lock_st.st_mode & 0o022):
+            raise OSError(f"lock path invalid, writable by others, or not owned by caller: {parent / lock_name}")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         yield
     finally:
