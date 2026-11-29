@@ -4552,6 +4552,158 @@ def test_finish_records_repo_lead_from_cwd_and_frontmatter(tmp_path):
     assert stored is not None and stored['lead'] == SUCC and stored['source'] == 'finish'
 
 
+def test_finish_non_lead_chain_does_not_clobber_existing_repo_lead(tmp_path):
+    """Two chains sharing one repo: a secondary/non-lead chain's `finish` must NOT overwrite
+    `repo-leads/<repo>.json` when it already points to another lead, while the real lead chain
+    advances it cleanly (reported by c997bc0a, 2026-11-28)."""
+    import ade_lead_of as lead_of
+
+    repo_dir = tmp_path / 'paseo'
+    repo_dir.mkdir()
+    state = tmp_path / 'state'
+    home = tmp_path / 'paseo-home'
+    home.mkdir()
+
+    # Pre-existing authoritative repo lead from Chain A (an unrelated lead UUID).
+    chain_a_pred = 'cccccccc-1111-4111-8111-111111111111'
+    chain_a_lead = 'dddddddd-2222-4222-8222-222222222222'
+    lead_of.write_repo_lead('paseo', chain_a_lead, source='finish', predecessor=chain_a_pred, state_dir=state, home=home)
+
+    # Independent Chain B (PRED -> SUCC) running in ~/src/paseo.
+    env = {'PASEO_AGENT_ID': PRED, 'PASEO_AGENT_CWD': str(repo_dir), 'PASEO_WORKSPACE_ID': WS, 'PASEO_HOME': str(home)}
+    native = Native(repo_dir)
+    service = ss.Service(
+        state, home, env=env, runner=native,
+        planner=lambda p, c, **k: {'status': 'ready', 'provider': 'claude', 'mode_id': 'bypassPermissions', 'provider_options': {}},
+        verifier=lambda plan, row: {'ok': row['Mode'] == plan['mode_id'], 'reason': 'readback'},
+        clock=native.clock, sleep=native.clock.sleep,
+    )
+    cp = tmp_path / 'chain-b-brief.md'
+    cp.write_text('---\nrepo: paseo\n---\nFollow-up work in paseo.\n')
+    record = service.handoff(cp, quiesced=True)
+    rec_path = Path(record['record'])
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    ack_file = tmp_path / 'ack-b.json'
+    ack_file.write_text(json.dumps({
+        'token': record['token'],
+        'checkpoint_sha256': record['checkpoint_sha256'],
+        'head': record['head'],
+        'next_action': 'continue follow-up',
+    }))
+    service.accept(rec_path, ack_file)
+    native.rows[PRED]['Status'] = 'idle'
+    finished = service.finish(rec_path, stable=0, timeout=0, poll=0.5)
+    assert finished['status'] == 'archived'
+    assert finished['repo_lead'] == {'status': 'skipped-not-repo-lead', 'repo': 'paseo', 'lead': chain_a_lead}
+
+    # Authoritative repo-leads/paseo.json is untouched.
+    stored = lead_of.read_repo_lead('paseo', state_dir=state, home=home)
+    assert stored is not None and stored['lead'] == chain_a_lead
+
+    # Idempotent re-run of Chain B's finish still does not clobber chain_a_lead.
+    rerun = service.finish(rec_path, stable=0, timeout=0, poll=0.5)
+    assert rerun['repo_lead'] == {'status': 'skipped-not-repo-lead', 'repo': 'paseo', 'lead': chain_a_lead}
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == chain_a_lead
+
+    # Chain A advancing (chain_a_lead -> succ2) DOES update repo-leads/paseo.json.
+    succ2 = 'eeeeeeee-3333-4333-8333-333333333333'
+    updated, written = lead_of.advance_repo_lead('paseo', succ2, predecessor=chain_a_lead, source='finish', state_dir=state, home=home)
+    assert updated is True and written['lead'] == succ2
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == succ2
+
+    # Idempotent re-run of Chain A's finish (existing lead == succ2) stays updated=True.
+    updated_again, _ = lead_of.advance_repo_lead('paseo', succ2, predecessor=chain_a_lead, source='finish', state_dir=state, home=home)
+    assert updated_again is True
+
+    # Forced explicit override (as used by `ade-self-session link --operator-attested --repo paseo`) overwrites;
+    # non-forced advance with unrelated predecessor does not.
+    other_succ = 'ffffffff-4444-4444-8444-444444444444'
+    upd_no, existing_rec = lead_of.advance_repo_lead('paseo', other_succ, predecessor=PRED, source='link', force=False, state_dir=state, home=home)
+    assert upd_no is False and existing_rec['lead'] == succ2
+    upd_yes, forced_rec = lead_of.advance_repo_lead('paseo', other_succ, predecessor=PRED, source='link', force=True, state_dir=state, home=home)
+    assert upd_yes is True and forced_rec['lead'] == other_succ
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == other_succ
+
+
+def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path, monkeypatch):
+    """Contention regression: BOTH public `write_repo_lead` (manual `ade-lead-of set`) and public
+    `advance_repo_lead` acquire the same per-repo flock; a manual `write_repo_lead` started while
+    `advance_repo_lead` holds the lock blocks until advance releases, then applies cleanly."""
+    import threading
+    import ade_lead_of as lead_of
+
+    state = tmp_path / 'state'
+    home = tmp_path / 'paseo-home'
+    home.mkdir()
+    lead_a = '11111111-1111-4111-8111-111111111111'
+    lead_b = '22222222-2222-4222-8222-222222222222'
+    lead_c = '33333333-3333-4333-8333-333333333333'
+    lead_of.write_repo_lead('paseo', lead_a, source='manual', state_dir=state, home=home)
+
+    in_advance_read = threading.Event()
+    release_advance = threading.Event()
+    manual_finished = threading.Event()
+    order: list[str] = []
+    real_read = lead_of.read_repo_lead
+
+    def paused_read(*args, **kwargs):
+        rec = real_read(*args, **kwargs)
+        if not in_advance_read.is_set():
+            in_advance_read.set()
+            assert release_advance.wait(timeout=5)
+        return rec
+
+    monkeypatch.setattr(lead_of, 'read_repo_lead', paused_read)
+    adv_out: dict = {}
+
+    def run_advance():
+        adv_out['res'] = lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, source='finish', state_dir=state, home=home)
+        order.append('advance')
+
+    def run_manual():
+        lead_of.write_repo_lead('paseo', lead_c, source='manual', state_dir=state, home=home)
+        order.append('manual')
+        manual_finished.set()
+
+    t_adv = threading.Thread(target=run_advance)
+    t_adv.start()
+    assert in_advance_read.wait(timeout=5)
+
+    # Start public `write_repo_lead` while `advance_repo_lead` is paused inside the lock after reading A.
+    # Because `write_repo_lead` takes the SAME flock, it must block and NOT complete before `advance` finishes.
+    t_man = threading.Thread(target=run_manual)
+    t_man.start()
+    assert not manual_finished.wait(timeout=0.15), "public write_repo_lead bypassed the per-repo flock!"
+
+    release_advance.set()
+    t_adv.join(timeout=5)
+    t_man.join(timeout=5)
+    assert not t_adv.is_alive() and not t_man.is_alive()
+    assert order == ['advance', 'manual']
+    assert adv_out['res'][0] is True and adv_out['res'][1]['lead'] == lead_b
+    # Final value is C (manual set serialized cleanly after advance, never clobbered by stale read).
+    monkeypatch.setattr(lead_of, 'read_repo_lead', real_read)
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == lead_c
+
+    # Symlinked repo-leads directory is refused without chmodding target.
+    real_dir = tmp_path / 'external-dir'
+    real_dir.mkdir(mode=0o755)
+    sym_dir = tmp_path / 'sym-repo-leads'
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, repo_leads_dir=sym_dir, home=home)
+    assert (real_dir.stat().st_mode & 0o777) == 0o755
+
+    # Group/world-writable store directory is rejected fail-closed without mutating its mode.
+    writable_dir = tmp_path / 'group-writable-store'
+    writable_dir.mkdir()
+    os.chmod(writable_dir, 0o775)
+    with pytest.raises(OSError):
+        lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, repo_leads_dir=writable_dir, home=home)
+    assert (writable_dir.stat().st_mode & 0o777) == 0o775
+
+
 def test_link_cli_subcommand_and_no_title_fallback_repo_write(tmp_path):
     """INFO-1 + LOW-1: CLI `bin/ade-self-session link` works end to end without PASEO_AGENT_ID,
     and `record_repo_lead` does NOT persist an authoritative repo record from a display title alone."""

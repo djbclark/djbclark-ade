@@ -472,10 +472,15 @@ The successor inherits the predecessor's name (C-id), so a chain's agents all re
    record (`status: "archived"`, `ack.agent_id: NEW_UUID`, `mode: "operator-link"`, `operator_attested: true`) that
    `ade_lead_succession`, `ade_send_guard`, and `ade_claims` accept. Re-running with the same predecessor and successor is
    idempotent; an existing record with a different successor or status is refused. After writing the record, `link` repoints
-   `supervisor/lead`, any legacy `--lead <predecessor>` `com.djbclark.ade-net-resume.plist`, and the repo-keyed lead record.
-2. **Repo-keyed lead lookup (`bin/ade-lead-of`, Carried #106):** Both `finish` and `link` atomically update
-   `${ADE_REPO_LEADS_DIR:-<state-dir>/repo-leads}/<repo>.json` (mode `0600`, scoped to `PASEO_HOME`, outcome recorded in
-   `record['repo_lead']`, never failing `finish`). Look up, set, or list repo leads with:
+   `supervisor/lead`, any legacy `--lead <predecessor>` `com.djbclark.ade-net-resume.plist`, and updates the repo-keyed lead
+   record (guarded unless the operator explicitly passed `--repo REPO` on `link`).
+2. **Repo-keyed lead lookup (`bin/ade-lead-of`, Carried #106):** Both `finish` and `link` serialize on a per-repo lock to
+   atomically advance `${ADE_REPO_LEADS_DIR:-<state-dir>/repo-leads}/<repo>.json` (mode `0600`, scoped to `PASEO_HOME`,
+   outcome recorded in `record['repo_lead']`, never failing `finish`). Unless `link --operator-attested --repo REPO` is passed
+   explicitly, `record_repo_lead` writes only when no valid record exists for `PASEO_HOME` or when the existing record's `lead`
+   matches `predecessor` (or already matches `successor`); when another chain owns `<repo>.json`, it leaves the file untouched
+   and saves `record['repo_lead'] = {"status": "skipped-not-repo-lead", "repo": "<repo>", "lead": "<current-lead>"}`. Manual
+   `bin/ade-lead-of set` shares the same per-repo lock and writes unconditionally. Look up, set, or list repo leads with:
    ```bash
    ~/src/djbclark-ade/bin/ade-lead-of REPO [--json] [--allow-unverified]
    ~/src/djbclark-ade/bin/ade-lead-of set REPO AGENT_ID [--cwd DIR] [--offline] [--json]

@@ -23,7 +23,9 @@ Exit codes for `bin/ade-lead-of`:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -156,8 +158,48 @@ def read_repo_lead(
     return rec
 
 
-def write_repo_lead(
-    repo: str,
+@contextmanager
+def _repo_lead_lock(
+    clean_repo: str,
+    *,
+    repo_leads_dir: Path | None = None,
+    state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+):
+    """Acquire an exclusive per-repo flock without following symlinks on the store dir or lock file."""
+    path = repo_record_path(clean_repo, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
+    parent = path.parent
+    if not parent.exists() and not parent.is_symlink():
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dir_fd = os.open(
+        str(parent),
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+    )
+    lock_fd = -1
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid() or (dir_st.st_mode & 0o022):
+            raise OSError(f"repo-leads directory invalid, writable by others, or not owned by caller: {parent}")
+        lock_name = f".{clean_repo}.lock"
+        lock_fd = os.open(
+            lock_name,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        lock_st = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != os.geteuid() or (lock_st.st_mode & 0o022):
+            raise OSError(f"lock path invalid, writable by others, or not owned by caller: {parent / lock_name}")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        os.close(dir_fd)
+
+
+def _write_repo_lead_unlocked(
+    clean: str,
     lead: str,
     *,
     source: str = "manual",
@@ -168,12 +210,6 @@ def write_repo_lead(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Atomically write `<repo_leads_dir>/<repo>.json` (0700 dir, 0600 file)."""
-    clean = validate_repo(repo)
-    if not isinstance(lead, str) or not UUID_RE.fullmatch(lead):
-        raise ValueError(f"lead must be a full lowercase UUID (got {lead!r})")
-    if predecessor is not None and (not isinstance(predecessor, str) or not UUID_RE.fullmatch(predecessor)):
-        raise ValueError(f"predecessor must be a full lowercase UUID (got {predecessor!r})")
     resolved_home = str((home if home is not None else succ.default_home(_env(env))).resolve())
     record: dict[str, Any] = {
         "schema_version": 1,
@@ -189,6 +225,92 @@ def write_repo_lead(
     path = repo_record_path(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
     _write_atomic(path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return record
+
+
+def write_repo_lead(
+    repo: str,
+    lead: str,
+    *,
+    source: str = "manual",
+    predecessor: str | None = None,
+    cwd: str | None = None,
+    repo_leads_dir: Path | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Atomically write `<repo_leads_dir>/<repo>.json` (0700 dir, 0600 file) under the per-repo lock."""
+    clean = validate_repo(repo)
+    if not isinstance(lead, str) or not UUID_RE.fullmatch(lead):
+        raise ValueError(f"lead must be a full lowercase UUID (got {lead!r})")
+    if predecessor is not None and (not isinstance(predecessor, str) or not UUID_RE.fullmatch(predecessor)):
+        raise ValueError(f"predecessor must be a full lowercase UUID (got {predecessor!r})")
+    with _repo_lead_lock(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env):
+        return _write_repo_lead_unlocked(
+            clean,
+            lead,
+            source=source,
+            predecessor=predecessor,
+            cwd=cwd,
+            repo_leads_dir=repo_leads_dir,
+            state_dir=state_dir,
+            home=home,
+            env=env,
+        )
+
+
+def advance_repo_lead(
+    repo: str,
+    lead: str,
+    *,
+    predecessor: str | None = None,
+    source: str = "finish",
+    cwd: str | None = None,
+    force: bool = False,
+    repo_leads_dir: Path | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Atomically advance `<repo_leads_dir>/<repo>.json` under the shared per-repo flock.
+
+    When `force` is False (the default for `ade-self-session finish` and auto-inferred `link`),
+    writes only if no valid record exists for this `PASEO_HOME`, or if the existing record's
+    `lead` is `predecessor` (normal chain advance) or already `lead` (idempotent re-run).
+    Otherwise returns `(False, existing_record)` without overwriting another chain's repo lead.
+    """
+    clean = validate_repo(repo)
+    if not isinstance(lead, str) or not UUID_RE.fullmatch(lead):
+        raise ValueError(f"lead must be a full lowercase UUID (got {lead!r})")
+    if predecessor is not None and (not isinstance(predecessor, str) or not UUID_RE.fullmatch(predecessor)):
+        raise ValueError(f"predecessor must be a full lowercase UUID (got {predecessor!r})")
+    with _repo_lead_lock(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env):
+        if not force:
+            existing = read_repo_lead(
+                clean,
+                repo_leads_dir=repo_leads_dir,
+                state_dir=state_dir,
+                home=home,
+                env=env,
+            )
+            if existing is not None:
+                allowed = {lead}
+                if predecessor is not None:
+                    allowed.add(predecessor)
+                if existing.get("lead") not in allowed:
+                    return False, existing
+        written = _write_repo_lead_unlocked(
+            clean,
+            lead,
+            source=source,
+            predecessor=predecessor,
+            cwd=cwd,
+            repo_leads_dir=repo_leads_dir,
+            state_dir=state_dir,
+            home=home,
+            env=env,
+        )
+        return True, written
 
 
 def list_repo_leads(

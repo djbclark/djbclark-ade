@@ -1987,9 +1987,12 @@ class Service:
     def record_repo_lead(self, record, target, *, repo=None, source='finish', agent_row=None):
         """Record the successor as the current lead of its repo (`bin/ade_lead_of.py`, Carried #106).
 
-        Writes `${ADE_REPO_LEADS_DIR:-<state>/repo-leads}/<repo>.json` atomically. Never fails `finish` or
-        `link` once the handoff record is written; outcomes are saved under `record['repo_lead']`
-        (`recorded`, `skipped-no-repo`, `error`) and retried on re-run."""
+        Writes `${ADE_REPO_LEADS_DIR:-<state>/repo-leads}/<repo>.json` atomically under a per-repo
+        lock, only when no valid record exists or the existing record's `lead` matches
+        `record['predecessor']` (or already matches `successor`), unless `source == 'link'` with an
+        explicit operator `--repo`. Never fails `finish` or `link` once the handoff record is
+        written; outcomes are saved under `record['repo_lead']` (`recorded`,
+        `skipped-not-repo-lead`, `skipped-no-repo`, `error`) and retried on re-run."""
         info = {'status': 'skipped-no-repo'}
         try:
             lead_of = _load_sibling('ade_lead_of')
@@ -2010,21 +2013,32 @@ class Service:
                         allow_title_fallback=False,
                     )
             if repo_name:
-                lead_of.write_repo_lead(
+                updated, rec_or_existing = lead_of.advance_repo_lead(
                     repo_name,
                     successor,
                     source=source,
                     predecessor=record.get('predecessor'),
                     cwd=record.get('cwd'),
+                    force=(source == 'link' and repo is not None),
                     state_dir=self.state,
                     home=self.home,
                     env=self.env,
                 )
-                info = {'status': 'recorded', 'repo': repo_name, 'lead': successor}
                 prev = record.get('repo_lead')
-                if not (isinstance(prev, dict) and prev.get('status') == 'recorded'
-                        and prev.get('repo') == repo_name and prev.get('lead') == successor):
-                    self.progress(f'repo lead record updated: {repo_name} -> {successor[:7]} ({successor})')
+                if updated:
+                    info = {'status': 'recorded', 'repo': repo_name, 'lead': successor}
+                    if not (isinstance(prev, dict) and prev.get('status') == 'recorded'
+                            and prev.get('repo') == repo_name and prev.get('lead') == successor):
+                        self.progress(f'repo lead record updated: {repo_name} -> {successor[:7]} ({successor})')
+                else:
+                    current_lead = rec_or_existing['lead']
+                    info = {'status': 'skipped-not-repo-lead', 'repo': repo_name, 'lead': current_lead}
+                    if not (isinstance(prev, dict) and prev.get('status') == 'skipped-not-repo-lead'
+                            and prev.get('repo') == repo_name and prev.get('lead') == current_lead):
+                        self.progress(
+                            f'repo lead record unchanged: {repo_name} is owned by '
+                            f'{current_lead[:7]} ({current_lead}), not predecessor'
+                        )
         except Exception as exc:  # noqa: BLE001 - recorded, never raised
             info = {'status': 'error', 'reason': bounded(f'{type(exc).__name__}: {exc}', MESSAGE_LIMIT)}
         record['repo_lead'] = info
