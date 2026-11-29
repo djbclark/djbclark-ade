@@ -246,6 +246,23 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     `bin/load-watch watcher set --paseo <id>` so load-watch incidents and `bin/ade-request-archive` finish requests
     always have a live receiver.
 
+15. **Archive finished, idle Paseo workspaces and agents yourself (operator, 2026-11-28).**
+    Do not ask the operator to close finished WORKER boxes or completed agents by hand (*"You can always archive
+    things yourself when appropriate."*). Run lifecycle archiving only from a top-level lead session, and before
+    archiving satisfy the `skills/tidy` §G completion and safety preconditions (do not rely on `paseo ls` /
+    `paseo agent inspect` alone, which cannot prove a closed or idle worker's current-round report was delivered and
+    handled): verify the current-round report (`DONE`), `.done`, and handling proof (`.done.ack` / `--handled`),
+    plus a live recheck for no running agent, pending permission/question card, open terminal, active worktree claim,
+    or unowned/other-lead agent inside (archiving a workspace archives every agent inside it, sub-agents such as
+    closed Herald summaries included). Check the workspace kind: a `local_checkout`/`directory` workspace keeps its
+    files (`removedDirectory: false`, and `ade-tidy` archives only `isolation=local` windows), whereas a managed
+    `worktree` workspace removes its directory once its last reference goes — before archiving a managed worktree,
+    verify both that its commit/branch is merged or pushed **and** that no local-only work remains in the worktree
+    (staged/unstaged edits, untracked deliverables, or relevant ignored artifacts; preserve them first). Never
+    archive a running agent or paid work (`~/CLAUDE.md` item 9), LEAD, a predecessor's or shared lead workspace
+    mid-self-handoff, or a standing watcher (`skills/loose` Rule 4). Detail:
+    `site-private-djbclark/memory/feedback_archive_finished_yourself.md`.
+
 ## Machine context
 
 - **Paseo is the only harness (2026-10-31).** `paseo ls -a -g --json` / `paseo run` /
