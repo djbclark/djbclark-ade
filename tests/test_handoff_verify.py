@@ -509,3 +509,219 @@ def test_cli_exit_codes(tmp_path):
         text=True,
     )
     assert r2.returncode == 2
+
+
+# --- Wake-log and activity-dump index mode tests (2026-11-29) ---
+
+WAKE_MARKER_8HEX = (
+    r"<!-- wakecheck:grammar ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z [A-Z][A-Z0-9-]* [0-9a-f]{8}: -->"
+)
+WAKE_MARKER_BOTH = (
+    r"<!-- wakecheck:grammar ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z [A-Z][A-Z0-9-]* "
+    r"(?:[0-9a-f]{8}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}): -->"
+)
+SAMPLE_DUMP = (
+    "updateCount=144\n\n"
+    "[User] Keep verification tools deterministic.\n"
+    "[Thought] Missing optional integrations are intentional.\n"
+    "[Shell] Uses a detached temporary worktree cut from origin/main so it never runs git pull\n"
+)
+
+
+def test_wake_good_entry_and_both_id_forms(tmp_path):
+    wake = tmp_path / "wake.md"
+    wake.write_text(
+        f"# Wake log\n{WAKE_MARKER_8HEX}\n\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is True
+    assert rep["warnings"] == []
+    assert rep["checks"]["entries_parsed"] == 1
+
+    wake_both = tmp_path / "wake-both.md"
+    wake_both.write_text(
+        f"{WAKE_MARKER_BOTH}\n2026-11-28T22:22:15Z SEAT-UP 11111111-1111-4111-8111-111111111111: full uuid\n",
+        encoding="utf-8",
+    )
+    rep_both = hv.verify_wake_and_index([wake_both], [], [])
+    assert rep_both["ok"] is True
+    assert rep_both["warnings"] == []
+    assert rep_both["checks"]["entries_parsed"] == 1
+
+
+def test_wake_full_uuid_rejected_by_8hex_grammar_and_warns_ambiguous(tmp_path):
+    wake = tmp_path / "wake-strict.md"
+    wake.write_text(
+        f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z SEAT-UP 11111111-1111-4111-8111-111111111111: full uuid\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is False
+    assert {f["code"] for f in rep["findings"]} == {"WAKE_NO_ENTRIES"}
+    assert {w["code"] for w in rep["warnings"]} == {"WAKE_AMBIGUOUS_LINE"}
+
+
+def test_wake_bare_date_continuation_produces_zero_warnings(tmp_path):
+    wake = tmp_path / "wake-cont.md"
+    wake.write_text(
+        f"{WAKE_MARKER_8HEX}\n"
+        "2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n"
+        '2026-11-28)"), and deadbeef is what `git ls-remote` reports.\n'
+        "2026-11-26 and 2026-11-28 messages had already been claimed.\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is True
+    assert rep["warnings"] == []
+    assert any("naive" in n for n in rep["notes"])
+
+
+def test_wake_marker_edge_cases_and_fenced_example(tmp_path):
+    # Marker inside fenced code block is ignored -> warns missing marker, uses default.
+    fenced = tmp_path / "wake-fenced.md"
+    fenced.write_text(
+        "```markdown\n"
+        f"{WAKE_MARKER_8HEX}\n"
+        "```\n"
+        "2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([fenced], [], [])
+    assert rep["ok"] is True
+    assert {w["code"] for w in rep["warnings"]} == {"WAKE_GRAMMAR_MISSING"}
+
+    # Duplicate grammar markers fail closed.
+    dup = tmp_path / "wake-dup.md"
+    dup.write_text(f"{WAKE_MARKER_8HEX}\n{WAKE_MARKER_BOTH}\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: x\n", encoding="utf-8")
+    rep_dup = hv.verify_wake_and_index([dup], [], [])
+    assert rep_dup["ok"] is False
+    assert {f["code"] for f in rep_dup["findings"]} == {"WAKE_GRAMMAR_DUPLICATE"}
+
+    # Invalid regex fails closed.
+    bad_re = tmp_path / "wake-badre.md"
+    bad_re.write_text("<!-- wakecheck:grammar [unclosed -->\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: x\n", encoding="utf-8")
+    rep_bad = hv.verify_wake_and_index([bad_re], [], [])
+    assert rep_bad["ok"] is False
+    assert {f["code"] for f in rep_bad["findings"]} == {"WAKE_GRAMMAR_INVALID"}
+
+    # Overlong grammar (>512 chars) fails closed.
+    long_re = tmp_path / "wake-long.md"
+    long_re.write_text(f"<!-- wakecheck:grammar {'a' * 600} -->\n", encoding="utf-8")
+    rep_long = hv.verify_wake_and_index([long_re], [], [])
+    assert rep_long["ok"] is False
+    assert {f["code"] for f in rep_long["findings"]} == {"WAKE_GRAMMAR_INVALID"}
+
+
+def test_wake_kinds_enforced(tmp_path):
+    wake = tmp_path / "wake-kinds.md"
+    wake.write_text(f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z WEIRD-KIND a1b2c3d4: x\n", encoding="utf-8")
+    rep_bad = hv.verify_wake_and_index([wake], [], [], kinds=["SEAT-UP", "DECIDED"])
+    assert rep_bad["ok"] is False
+    assert {f["code"] for f in rep_bad["findings"]} == {"WAKE_UNKNOWN_KIND"}
+
+    rep_ok = hv.verify_wake_and_index([wake], [], [], kinds=["SEAT-UP", "WEIRD-KIND"])
+    assert rep_ok["ok"] is True
+
+
+def test_index_pointers_quotes_and_raw_byte_digest(tmp_path):
+    import hashlib
+
+    dump = tmp_path / "dump.txt"
+    dump.write_bytes(SAMPLE_DUMP.encode("utf-8"))
+    digest = hashlib.sha256(SAMPLE_DUMP.encode("utf-8")).hexdigest()
+
+    # Valid pointer + wrapped/case-folded quote + unattributed prose quote + matching raw-byte sha256.
+    good = tmp_path / "good-index.md"
+    good.write_text(
+        'Prose may mention "a completely unattributed phrase not in dump" freely.\n'
+        'Says it "uses a detached temporary worktree" (activity 9/144)\n'
+        '"never runs git pull" appears in the shell line (activity 12/144)\n'
+        f"dump sha256 {digest}\n"
+        f"unrelated commit sha256 {'f' * 64}\n",
+        encoding="utf-8",
+    )
+    rep_good = hv.verify_wake_and_index([], [good], [dump])
+    assert rep_good["ok"] is True
+    assert rep_good["warnings"] == []
+    assert rep_good["checks"]["pointers_checked"] == 2
+    assert rep_good["checks"]["quotes_checked"] == 2
+    assert rep_good["checks"]["digests_checked"] == 1
+
+    # Literal N/M placeholder fails.
+    ph = tmp_path / "ph.md"
+    ph.write_text('Says "uses a detached temporary worktree" (activity N/M)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [ph], [dump])["findings"]} == {"INDEX_PLACEHOLDER_POINTER"}
+
+    # Out-of-range pointer and updateCount mismatch fail.
+    oob = tmp_path / "oob.md"
+    oob.write_text('Entry (activity 145/144) and (activity 9/140)\n', encoding="utf-8")
+    codes_oob = {f["code"] for f in hv.verify_wake_and_index([], [oob], [dump])["findings"]}
+    assert codes_oob == {"INDEX_POINTER_OUT_OF_RANGE", "INDEX_POINTER_COUNT_MISMATCH"}
+
+    # Absent attributed quote fails.
+    bad_q = tmp_path / "bad-q.md"
+    bad_q.write_text('The seat was "fabricated provider claim here" (activity 3/144)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [bad_q], [dump])["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+    # Bad dump digest fails.
+    bad_d = tmp_path / "bad-d.md"
+    bad_d.write_text(f"dump sha256 {'0' * 64}\n(activity 1/144)\n", encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [bad_d], [dump])["findings"]} == {"INDEX_DIGEST_MISMATCH"}
+
+    # Quote spanning across two separate dump files must NOT falsely match.
+    d1 = tmp_path / "d1.txt"
+    d2 = tmp_path / "d2.txt"
+    d1.write_text("updateCount=2\nalpha beta gamma\n", encoding="utf-8")
+    d2.write_text("updateCount=2\ndelta epsilon zeta\n", encoding="utf-8")
+    cross = tmp_path / "cross.md"
+    cross.write_text('Cross "beta gamma delta epsilon" (activity 1/2)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [cross], [d1, d2])["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+
+def test_wake_cli_modes_json_and_symlink_refusal(tmp_path):
+    wake = tmp_path / "wake.md"
+    wake.write_text(f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n", encoding="utf-8")
+
+    r0 = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--kinds", "SEAT-UP", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert r0.returncode == 0
+    payload = json.loads(r0.stdout)
+    assert payload["mode"] == "wake" and payload["ok"] is True
+
+    # Symlink refused with exit 2 (O_NOFOLLOW).
+    sym = tmp_path / "wake-sym.md"
+    sym.symlink_to(wake)
+    r_sym = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(sym)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_sym.returncode == 2
+
+    # Mixing positional HANDOFF with --wake refused with exit 2.
+    r_mix = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), str(wake), "--wake", str(wake)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_mix.returncode == 2
+
+    # Mixing --wake with Tier-2 flag refused with exit 2.
+    r_mix2 = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_mix2.returncode == 2
+
+    # Empty --kinds refused with exit 2.
+    r_kinds = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--kinds", " , "],
+        capture_output=True,
+        text=True,
+    )
+    assert r_kinds.returncode == 2
