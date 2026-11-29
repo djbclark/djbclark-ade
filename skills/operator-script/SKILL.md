@@ -38,11 +38,16 @@ the secret boundary, measures the real outcome, and notifies the owning agent di
    a vague "it didn't work".
 3. **Secrets move `vault -> memory -> vault` only.**
    - Read secrets only via `sudo-secretspec get NAME --reason "..."` (`stdin=DEVNULL`,
-     `stdout=PIPE`, `stderr=DEVNULL` or scrubbed error code only — never echo or log
-     the value).
+     `stdout=PIPE` as raw bytes, `stderr=DEVNULL` — never echo, log, or attach raw
+     broker exceptions as `__cause__`/`__context__`). Strip at most one trailing
+     broker framing newline so payload characters are preserved.
    - Write secrets only via `sudo-secretspec set NAME --reason "..."` on **stdin**
      (never on argv, never in a temp file, never in a log, never pasted into chat).
-   - Never pass secrets to `paseo send`, state files, or exception tracebacks.
+     Because `sudo-secretspec`'s piped `set` trims leading/trailing whitespace, reject
+     values with leading/trailing whitespace or embedded NULs rather than silently
+     storing an altered credential.
+   - Treat `--reason`, binary paths/`PATH`, and notification messages as trusted
+     non-secret inputs; never interpolate secrets into them, state files, or tracebacks.
 4. **Honest, deterministic exit codes.** Map every failure class consistently:
    - `0` — succeeded and post-flight measurement passed
    - `2` — CLI usage or invalid input file/argument

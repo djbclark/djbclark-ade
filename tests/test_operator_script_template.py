@@ -122,12 +122,81 @@ def test_ss_get_and_ss_set_enforce_stdin_only_and_never_leak_secret(tmp_path: Pa
     assert exc_set.value.code == mod.EXIT_STORE
 
 
-def test_atomic_write_private_sets_0600(tmp_path: Path):
+def test_ss_get_error_paths_detach_causes_and_preserve_whitespace(tmp_path: Path):
+    mod = _load_template()
+
+    # 1. Timeout with partial secret bytes on stdout must NOT attach TimeoutExpired as __cause__/__context__.
+    secret_marker = "TOP_SECRET_TIMEOUT_TOKEN_XYZ"
+    slow_exe = tmp_path / "slow-ss"
+    slow_exe.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        f"sys.stdout.write({secret_marker!r})\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    slow_exe.chmod(0o700)
+    with pytest.raises(mod.StepError) as exc_to:
+        mod.ss_get("TEST_TIMEOUT_SECRET", "timeout test", secretspec_bin=str(slow_exe), timeout=1)
+    assert exc_to.value.code == mod.EXIT_PREFLIGHT
+    assert exc_to.value.__cause__ is None
+    assert exc_to.value.__context__ is None
+    assert secret_marker not in str(exc_to.value)
+
+    # 2. Invalid UTF-8 bytes from broker must map to EXIT_PREFLIGHT with no chained UnicodeDecodeError.
+    bad_utf8 = tmp_path / "bad-utf8-ss"
+    bad_utf8.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(b'\\xff\\xfeSECRET\\n')\n",
+        encoding="utf-8",
+    )
+    bad_utf8.chmod(0o700)
+    with pytest.raises(mod.StepError) as exc_dec:
+        mod.ss_get("TEST_BAD_UTF8", "utf8 test", secretspec_bin=str(bad_utf8))
+    assert exc_dec.value.code == mod.EXIT_PREFLIGHT
+    assert exc_dec.value.__cause__ is None
+    assert exc_dec.value.__context__ is None
+    assert "SECRET" not in str(exc_dec.value)
+
+    # 3. Single framing newline stripped, payload whitespace preserved on read; outer whitespace rejected on set.
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws_exe, _, _ = _make_fake_secretspec(ws_dir, stdout_val="  padded token  \n", exit_code=0)
+    assert mod.ss_get("TEST_WS_SECRET", "ws read", secretspec_bin=str(ws_exe)) == "  padded token  "
+    for bad_val in (" leading", "trailing ", "has\x00nul"):
+        with pytest.raises(mod.StepError) as exc_ws:
+            mod.ss_set("TEST_WS_SECRET", bad_val, "ws write", secretspec_bin=str(ws_exe))
+        assert exc_ws.value.code == mod.EXIT_USAGE
+
+
+def test_atomic_write_private_sets_0600_maps_setup_errors_and_cleans_temp(tmp_path: Path):
     mod = _load_template()
     target = tmp_path / "priv" / "state.json"
     mod.atomic_write_private(target, '{"ok": true}\n')
     assert target.read_text(encoding="utf-8") == '{"ok": true}\n'
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    # Non-private mode rejected with EXIT_USAGE.
+    with pytest.raises(mod.StepError) as exc_mode:
+        mod.atomic_write_private(target, "{}", mode=0o644)
+    assert exc_mode.value.code == mod.EXIT_USAGE
+
+    # Setup failure (parent is a regular file, not a directory) maps to EXIT_STORE instead of uncaught OSError.
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file", encoding="utf-8")
+    with pytest.raises(mod.StepError) as exc_mkdir:
+        mod.atomic_write_private(blocker / "state.json", "{}")
+    assert exc_mkdir.value.code == mod.EXIT_STORE
+
+    # Non-OS failure (surrogate UnicodeEncodeError) maps to EXIT_STORE and cleans up temp file.
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    with pytest.raises(mod.StepError) as exc_enc:
+        mod.atomic_write_private(clean_dir / "state.json", "\ud800")
+    assert exc_enc.value.code == mod.EXIT_STORE
+    assert list(clean_dir.iterdir()) == []
 
 
 def test_cli_dry_run_and_live_notify_exit_codes(tmp_path: Path):

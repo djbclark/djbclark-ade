@@ -86,7 +86,7 @@ def sha8(value: str) -> str:
 
 def _validate_secret_name(name: str) -> str:
     if not isinstance(name, str) or not _SECRET_NAME_RE.fullmatch(name):
-        raise StepError(EXIT_USAGE, f"invalid secret name: {name!r}")
+        raise StepError(EXIT_USAGE, f"invalid secret name (expected [A-Z][A-Z0-9_]{{1,127}}, got len={len(name) if isinstance(name, str) else 'non-str'})")
     return name
 
 
@@ -104,6 +104,7 @@ def validate_agent_id(agent_id: str) -> str:
 
 
 def ss_cmd(override: str | None = None) -> str:
+    """Resolve the trusted sudo-secretspec binary (caller PATH / override is trusted input)."""
     candidates = (
         [override]
         if override
@@ -124,6 +125,15 @@ def ss_cmd(override: str | None = None) -> str:
     )
 
 
+def _strip_single_trailing_newline(raw: bytes) -> bytes:
+    """Strip at most one broker framing newline (CRLF or LF), preserving payload whitespace."""
+    if raw.endswith(b"\r\n"):
+        return raw[:-2]
+    if raw.endswith(b"\n"):
+        return raw[:-1]
+    return raw
+
+
 def ss_get(
     name: str,
     reason: str,
@@ -131,32 +141,51 @@ def ss_get(
     secretspec_bin: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
 ) -> str:
-    """Read one declared secret into memory (stdin /dev/null, stderr discarded, never echoed)."""
+    """Read one declared UTF-8 secret into memory (stdin /dev/null, stderr discarded, never echoed).
+
+    `reason` and `secretspec_bin` are trusted non-secret inputs. Raises detached categorical
+    StepError (no chained exception) so captured broker bytes never leak through __cause__/__context__.
+    """
     _validate_secret_name(name)
     exe = ss_cmd(secretspec_bin)
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
     try:
         res = subprocess.run(
             [exe, "get", name, "--reason", reason],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
             timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
         raise StepError(
             EXIT_PREFLIGHT,
-            f"failed to read {name} via sudo-secretspec ({type(exc).__name__})",
+            f"failed to read {name} via sudo-secretspec ({err_kind or 'unknown'})",
             fix=f"verify sudo-secretspec health and that {name} is declared/set",
-        ) from exc
+        )
     if res.returncode != 0:
         raise StepError(
             EXIT_PREFLIGHT,
             f"sudo-secretspec get {name} exited {res.returncode}",
             fix=f"declare and set {name} via sudo-secretspec add/set before re-running",
         )
-    val = (res.stdout or "").strip()
+    raw = _strip_single_trailing_newline(res.stdout or b"")
+    decode_failed = False
+    val = ""
+    try:
+        val = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        decode_failed = True
+    if decode_failed:
+        raise StepError(
+            EXIT_PREFLIGHT,
+            f"{name} returned non-UTF-8 bytes from sudo-secretspec",
+            fix=f"verify {name} is stored as valid UTF-8 text",
+        )
     if not val:
         raise StepError(
             EXIT_PREFLIGHT,
@@ -175,14 +204,25 @@ def ss_set(
     dry_run: bool = False,
     timeout: int = DEFAULT_TIMEOUT_SEC,
 ) -> None:
-    """Store one secret via stdin only (never argv, never temp file, never echoed)."""
+    """Store one UTF-8 secret via stdin only (never argv, never temp file, never echoed).
+
+    Rejects values with leading/trailing whitespace or embedded NULs because sudo-secretspec's
+    piped `set` trims outer whitespace and would otherwise store an altered credential.
+    """
     _validate_secret_name(name)
-    if not value:
+    if not isinstance(value, str) or not value:
         raise StepError(EXIT_STORE, f"refusing to store empty value for {name}")
+    if value != value.strip() or "\x00" in value:
+        raise StepError(
+            EXIT_USAGE,
+            f"refusing to store {name}: leading/trailing whitespace or NUL would not round-trip via piped sudo-secretspec set",
+        )
     if dry_run:
         say(f"  [dry-run] vault: would store {name} ({len(value)} chars, sha8 {sha8(value)})")
         return
     exe = ss_cmd(secretspec_bin)
+    err_kind: str | None = None
+    res: subprocess.CompletedProcess[bytes] | None = None
     try:
         res = subprocess.run(
             [exe, "set", name, "--reason", reason],
@@ -193,10 +233,12 @@ def ss_set(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        err_kind = type(exc).__name__
+    if err_kind is not None or res is None:
         raise StepError(
             EXIT_STORE,
-            f"storing {name} via sudo-secretspec failed ({type(exc).__name__})",
-        ) from exc
+            f"storing {name} via sudo-secretspec failed ({err_kind or 'unknown'})",
+        )
     if res.returncode != 0:
         raise StepError(
             EXIT_STORE,
@@ -207,28 +249,43 @@ def ss_set(
 
 
 def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_run: bool = False) -> None:
-    """Atomically stage, fchmod(0600), fsync, and replace a private file."""
+    """Atomically stage, fchmod(private mode), fsync, and replace a private file (trusted parent dir)."""
+    if not isinstance(mode, int) or mode <= 0 or (mode & ~0o700) != 0:
+        raise StepError(EXIT_USAGE, f"atomic_write_private requires an owner-only mode (<=0o700), got {oct(mode) if isinstance(mode, int) else mode!r}")
     if dry_run:
         say(f"  [dry-run] would write {target} ({len(content.encode('utf-8'))} bytes, mode {oct(mode)})")
         return
-    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    fd = -1
+    tmp_name: str | None = None
+    replaced = False
+    err_msg: str | None = None
     try:
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        encoded = content.encode("utf-8")
+        with os.fdopen(fd, "wb") as fh:
             fd = -1
-            fh.write(content)
+            fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, target)
-    except OSError as exc:
+        replaced = True
+    except (OSError, UnicodeEncodeError) as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+    finally:
         if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise StepError(EXIT_STORE, f"atomic write to {target} failed: {exc}") from exc
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    if err_msg is not None:
+        raise StepError(EXIT_STORE, f"atomic write to {target} failed ({err_msg})")
 
 
 def notify_agent(
