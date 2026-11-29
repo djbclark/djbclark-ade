@@ -1295,14 +1295,15 @@ class = "offered"
 chosen = true
 summary = "Local neural TTS CLI (Kokoro-82M ONNX) backing Herald's official djbclark-ade voice (am_echo, fast)"
 source = "https://pypi.org/project/kokoro-cli/"
-install = "uv tool install kokoro-cli && kokoro setup --model int8"
+install = "uv tool install kokoro-cli (then run manual asset fetch: kokoro setup --model int8)"
 install_argv = ["uv", "tool", "install", "kokoro-cli"]
 update = "uv tool upgrade kokoro-cli"
 update_argv = ["uv", "tool", "upgrade", "kokoro-cli"]
-probe = "kokoro doctor"
-probe_argv = ["kokoro", "doctor"]
+probe = "kokoro --version"
+probe_argv = ["kokoro", "--version"]
+presence = "kokoro"
 platforms = ["mac", "linux"]
-notes = "2026-11-28: operator set Kokoro `am_echo` at rate `1.5` (Fast) as the official voice of djbclark-ade. After `uv tool install kokoro-cli`, run `kokoro setup --model int8` once to fetch the ONNX model and voices; see docs/install-catalog.md section G."
+notes = "2026-11-28: operator set Kokoro `am_echo` at rate `1.5` (Fast) as the official voice of djbclark-ade. Automated scope is CLI installation and observe-only version probe (`kokoro --version` avoids `kokoro doctor`'s recordings-dir mkdir side effect and exit-0-on-missing-assets behavior). Required manual post-install step: run `kokoro setup --model int8` once to fetch the ONNX model and voices, then verify with `kokoro doctor`; see docs/install-catalog.md section G."
 
 [[install.component]]
 id = "paseo-plugin-herald"
@@ -1314,7 +1315,7 @@ install = "UNKNOWN"
 update = "UNKNOWN"
 probe = "UNKNOWN"
 platforms = ["mac", "linux"]
-notes = "2026-11-28: operator designated Kokoro `am_echo` at rate `1.5` (Fast) with technical-term speech normalization and spoken-form summarizer prompt as the official voice of djbclark-ade. Until https://github.com/gpambrozio/paseo-plugins/pull/126 merges, install from fork `frdminc/paseo-plugins-gpambrozio` branch `feat/herald-kokoro-tts` (`herald/`), then set `~/.paseo/plugin-settings/herald/speech.json` values `engine: \"kokoro\"`, `kokoroVoice: \"am_echo\"`, `rate: \"1.5\"` (keeping `summarizer.prompt: \"\"` in `~/.paseo/plugin-data/herald/config.json` to inherit the spoken-form default prompt). No paseo_plugin key, like the other offered plugin rows; see docs/install-catalog.md section G."
+notes = "2026-11-28: operator designated Kokoro `am_echo` at rate `1.5` (Fast) with technical-term speech normalization and spoken-form summarizer prompt as the official voice of djbclark-ade. Once https://github.com/gpambrozio/paseo-plugins/pull/126 merges and releases, install via registry (`paseo plugin add gpambrozio/herald`, or direct npm `paseo plugin install npm:@gpambrozio/paseo-herald`); until then, use owner-managed fork install `paseo plugin install git:frdminc/paseo-plugins-gpambrozio:herald --ref feat/herald-kokoro-tts`. Configure via Herald's Paseo Settings UI or `~/.paseo/plugin-settings/herald/speech.json` using Paseo's required `{\"version\": 1, \"values\": {\"engine\": \"kokoro\", \"kokoroVoice\": \"am_echo\", \"rate\": \"1.5\"}}` envelope (preserving other keys), and leave `{\"summarizer\": {\"prompt\": \"\"}}` blank in `~/.paseo/plugin-data/herald/config.json` to inherit the spoken-form default prompt. No paseo_plugin key, like the other offered plugin rows; see docs/install-catalog.md section G for trust and data-flow disclosures."
 
 [[install.component]]
 id = "paseo-plugin-skills"

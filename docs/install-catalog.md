@@ -604,11 +604,18 @@ Offered `paseo-plugin-*` rows re-landed from stranded #354 (session-guard, baton
 2. Any client paired with the Paseo daemon can trigger those writes, and **Send to chat** starts an agent with any prompt, provider, model and permission mode on a known project; a card's text can be authored by anyone who can open an issue or PR in the operator's repositories, so it is untrusted input to that agent (AGENTS.md Trust). Plugin server code runs unsandboxed as the daemon user (`docs/threat-model.md`).
 3. To show comment images it fetches `github.com` / `*.githubusercontent.com` URLs taken from comment bodies anyone can write, sending `gh auth token` only to github.com on each redirect hop (a hop may leave GitHub; the token does not).
 
-**`paseo-plugin-herald` + `kokoro-cli` (official voice of `djbclark-ade`, operator, 2026-11-28):** chosen and required on new machines (`djbclark-ade` LEAD setup checklist). Official voice configuration: **Kokoro `am_echo` at speed `1.5` (Fast)** with technical-term speech normalization and the spoken-form summarizer prompt. New-machine setup steps:
+**`paseo-plugin-herald` + `kokoro-cli` (official voice of `djbclark-ade`, operator, 2026-11-28):** chosen and required on new machines (`djbclark-ade` LEAD setup checklist). Official voice configuration: **Kokoro `am_echo` at speed `1.5` (Fast)** with technical-term speech normalization and the spoken-form summarizer prompt.
 
-1. Install `kokoro-cli` and download the `int8` model: `uv tool install kokoro-cli && kokoro setup --model int8` (verify with `kokoro doctor`).
-2. Install Herald: once [gpambrozio/paseo-plugins#126](https://github.com/gpambrozio/paseo-plugins/pull/126) merges and releases, use `paseo plugin install npm:@gpambrozio/paseo-herald`; until then, install from fork `frdminc/paseo-plugins-gpambrozio` branch `feat/herald-kokoro-tts` (`herald/` directory).
-3. Configure `~/.paseo/plugin-settings/herald/speech.json` with `engine: "kokoro"`, `kokoroVoice: "am_echo"`, and `rate: "1.5"`, and keep `summarizer.prompt: ""` in `~/.paseo/plugin-data/herald/config.json` so it inherits Herald's spoken-form default prompt.
+Trust and data-flow disclosure (review before installing):
+
+1. Plugin server code runs unsandboxed as the Paseo daemon user (`docs/threat-model.md`; see [Paseo plugin trust](https://github.com/getpaseo/paseo/blob/main/docs/plugins.md) and the [Herald registry entry](https://paseo.sh/plugins/gpambrozio/herald)).
+2. Although Kokoro synthesizes speech locally, Herald's summarizer spawns a helper with the configured model provider and sends excerpts of agent conversations, questions/choices, or permission commands using the operator's credentials (which may include sensitive workspace text or untrusted input).
+
+New-machine setup steps:
+
+1. Install the `kokoro-cli` package (`uv tool install kokoro-cli`, the automated catalog scope verified observe-only by `kokoro --version`), then run the required manual asset fetch `kokoro setup --model int8` once to download the ONNX model and voices (verify assets with `kokoro doctor`; note `kokoro doctor` creates its recordings directory and returns exit `0` even if assets are missing).
+2. Install Herald: once [gpambrozio/paseo-plugins#126](https://github.com/gpambrozio/paseo-plugins/pull/126) merges and releases, prefer the registry-reviewed route `paseo plugin add gpambrozio/herald` (or the direct npm route `paseo plugin install npm:@gpambrozio/paseo-herald`, which follows npm rather than registry pins); until then, use the interim owner-managed fork install `paseo plugin install git:frdminc/paseo-plugins-gpambrozio:herald --ref feat/herald-kokoro-tts` (keep it owner-managed while on a branch, as `paseo plugin update` can target the repo's default HEAD).
+3. Configure speech settings via Herald's Paseo Settings UI (Engine: `kokoro`, Voice: `am_echo`, Rate: `1.5` / Fast) — or if editing `~/.paseo/plugin-settings/herald/speech.json` directly, preserve any existing keys inside Paseo's required version-1 envelope: `{"version": 1, "values": {"engine": "kokoro", "kokoroVoice": "am_echo", "rate": "1.5"}}` (Paseo rejects flat JSON objects). In `~/.paseo/plugin-data/herald/config.json` (or the Herald UI), leave `{"summarizer": {"prompt": ""}}` blank so Herald inherits its spoken-form default prompt.
 
 ## H. Next units
 
