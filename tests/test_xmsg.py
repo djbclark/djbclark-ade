@@ -326,7 +326,7 @@ def test_to_paseo_from_herdr_stamps_paseo_agent_id_and_reply_ack(tmp_path: Path,
     paseo_path.write_text(script)
     paseo_path.chmod(0o755)
     monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("ADE_PASEO_BIN", str(paseo_path))
 
     mod = _load_xmsg_module()
     monkeypatch.setattr(

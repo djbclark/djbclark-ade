@@ -347,7 +347,8 @@ def to_paseo(
               "pass for a new one", file=sys.stderr)
         return EXIT_EXISTS
     body_text = text.rstrip("\n") + "\n\n" + reply_instructions(my_id, reply_file, reply_name)
-    argv = ["paseo", "send", "--json", "--no-wait", "--prompt", body_text, "--", agent_id]
+    paseo_bin = os.environ.get("ADE_PASEO_BIN") or "paseo"
+    argv = [paseo_bin, "send", "--json", "--no-wait", "--prompt", body_text, "--", agent_id]
     r = subprocess.run(argv, capture_output=True, text=True, env=send_env)
     try:
         body = json.loads(r.stdout)
