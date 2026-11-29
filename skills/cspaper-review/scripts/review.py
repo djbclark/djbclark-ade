@@ -75,6 +75,16 @@ def save_file(path, value, *, replace=False):
 
 def save_state(path, record, *, replace=False):
     save_file(path, json.dumps(record, indent=2) + "\n", replace=replace)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def receipt_path(pdf_digest, agent):
+    identity = sha256(f"{pdf_digest}:{agent}".encode("ascii")).hexdigest()
+    return Path.home() / ".local/state/cspaper-review" / f"{identity}.json"
 
 
 def submit(args):
@@ -86,8 +96,10 @@ def submit(args):
     if not pdf.startswith(b"%PDF-"):
         raise ValueError("input is missing the PDF header")
     digest = sha256(pdf).hexdigest()
+    state_path = receipt_path(digest, args.agent)
     if not args.confirm_upload:
-        print(f"PDF SHA-256 {digest}\nAgent {args.agent}\nDestination https://{HOST}{REVIEW_PATH}")
+        print(f"PDF SHA-256 {digest}\nAgent {args.agent}\nDestination https://{HOST}{REVIEW_PATH}"
+              f"\nJob receipt {state_path}")
         return
     if args.confirm_upload != digest:
         raise ValueError("PDF SHA-256 changed since preview")
@@ -95,7 +107,11 @@ def submit(args):
         raise ValueError("enroll a csp_live_ CSPaper key and use sudo-secretspec run")
 
     record = {"pdf_sha256": digest, "agent_id": args.agent, "status": "SUBMISSION_UNCONFIRMED"}
-    save_state(args.state, record)
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        save_state(state_path, record)
+    except FileExistsError:
+        raise ValueError(f"review already attempted for this PDF and template. Use receipt {state_path}") from None
     body, headers = form(pdf, args.agent)
     result = request("POST", REVIEW_PATH, body, headers)
     job = result.get("job_id")
@@ -103,7 +119,8 @@ def submit(args):
         raise ValueError("CSPaper did not return a valid job ID")
     print(f"Accepted review job {job}", flush=True)
     record.update(job_id=job, status=result.get("status", "PENDING"))
-    save_state(args.state, record, replace=True)
+    save_state(state_path, record, replace=True)
+    print(f"Job receipt {state_path}")
 
 
 def status(args):
@@ -133,7 +150,6 @@ def main():
     create = commands.add_parser("submit", help="preview or submit one PDF")
     create.add_argument("pdf", type=Path)
     create.add_argument("--agent", required=True, help="CSPaper review template ID")
-    create.add_argument("--state", type=Path, required=True, help="new job receipt path")
     create.add_argument("--confirm-upload", metavar="SHA256", help="confirm upload of the previewed PDF")
     create.set_defaults(action=submit)
     fetch = commands.add_parser("status", help="check one job and optionally save the finished review")
