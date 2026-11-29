@@ -980,6 +980,7 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
             fetch_bin=self.fetch_bin,
             browser_bin=self.browser_bin,
             python_bin=sys.executable,
+            mit_host="mit-test-host",
             socks_host="127.0.0.1",
             socks_port=self.socks_port,
             state_dir=str(self.state_dir),
@@ -1012,6 +1013,35 @@ sys.stdout.write("# Cambridge Markdown\\n\\nConverted from HTML.\\n")
         reply, backend = self._post(r, "/v2/scrape", {"url": "https://www.nature.com/articles/x.pdf"})
         self.assertEqual((reply.status, backend), (200, "primary"))
         self.assertFalse((self.log_dir / "fetch_argv.json").exists())
+
+    def test_empty_mit_host_never_spawns_fetch_lane(self):
+        url = {"url": "https://www.nature.com/articles/x.pdf"}
+        router = self._router(self._bridge(mode="pdf", mit_host=""), with_fallback=False)
+        reply, backend = self._post(router, "/v2/scrape", url)
+        self.assertEqual(backend, "primary")
+        self.assertEqual(reply.headers.get("X-Firecrawl-MIT-Bridge"), "skipped:mit-host-unset")
+        self.assertFalse((self.log_dir / "fetch_argv.json").exists())
+
+        # "all" mode still reaches the browser lane, which uses no SSH host.
+        router = self._router(self._bridge(mode="all", mit_host=""), with_fallback=False)
+        reply, backend = self._post(router, "/v2/scrape", url)
+        self.assertEqual(backend, "mit-browser")
+        self.assertFalse((self.log_dir / "fetch_argv.json").exists())
+        self.assertTrue((self.log_dir / "browser_argv.json").exists())
+
+    def test_build_mit_bridge_warns_on_empty_mit_host(self):
+        mb = fr._MIT_BRIDGE_MOD
+        env = {
+            "FIRECRAWL_ROUTER_MIT_BRIDGE": "pdf",
+            "FIRECRAWL_ROUTER_MIT_SNAPSHOT": str(self.snap),
+            "FIRECRAWL_ROUTER_MIT_STATE_DIR": str(self.state_dir),
+        }
+        log = io.StringIO()
+        self.assertIsNotNone(mb.build_mit_bridge(env, log=log))
+        self.assertIn("mit-host-unset", log.getvalue())
+        log = io.StringIO()
+        mb.build_mit_bridge({**env, "FIRECRAWL_ROUTER_MIT_HOST": "mit-test-host"}, log=log)
+        self.assertNotIn("mit-host-unset", log.getvalue())
 
     def test_non_enrolled_host_never_bridged(self):
         self.primary.reply = lambda b, p: (200, {"success": True, "data": {"markdown": "blocked", "metadata": {"statusCode": 429}}})
