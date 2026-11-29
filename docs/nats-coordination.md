@@ -260,6 +260,8 @@ Python derives this root from its real path; the plugin uses relative bin paths.
 `ADE_COORD_NODE` can choose a supported Node binary (otherwise PATH node).
 No local npm build is required; root owns separate bundle/distribution CI.
 
+Bundled shim modules (2026-11-29): the bundle also carries `claude/hooks/archived_send_gate.py`, `claude/hooks/adversary_marker_gate.py` and `libexec/git-hooks/`, which `bin/ade-paseo-guard` and `bin/ade-gh-guard` import or install from beside themselves; without them the paseo guard ran the real paseo unguarded for enrolled agents. CI imports them from the extracted bundle and `tests/test_coord_bundle_guard_modules.py` checks the tar list.
+
 Runtime root (2026-11-29): `ade_coord.runtime_root()` picks the root whose `lib/ade-coord/cli.js` and
 `bin/ade_coord_consumer.py` run, in order: `$ADE_COORD_BUNDLE_ROOT` (absolute, must hold `cli.js` and
 `node_modules`, else `COORD_BUNDLE_UNUSABLE`); the calling checkout when its `lib/ade-coord/node_modules` exists;
