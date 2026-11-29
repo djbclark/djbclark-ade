@@ -1000,16 +1000,16 @@ def test_hook_is_registered_for_stop_session_start_and_user_prompt_submit_in_set
         assert '"timeout": 10' in section, label
 
 
-def test_herald_helper_exempt_by_label_across_all_hook_events(tmp_path):
-    """Operator directive (2026-11-28): Herald summarizer helpers (herald.role label) receive no
-    SessionStart/UserPromptSubmit Ref reminders and are never blocked or logged on Stop."""
+def test_herald_helper_exempt_by_label_only_across_all_hook_events(tmp_path):
+    """Operator directive (2026-11-28): Herald summarizer helpers with exact herald.role=summarizer
+    are exempt even with a distinct title (proving the label branch itself), across all 3 events."""
     e = Env(tmp_path)
     hid = "ae1ae677-90a3-456a-90db-ae20c7892146"
     e.write_paseo_agent(
         hid,
         {
             "id": hid,
-            "title": "Herald summary",
+            "title": "Custom summarizer tab title",
             "cwd": "/Users/test/repo",
             "labels": {"herald.role": "summarizer", "paseo.parent-agent-id": "parent-1"},
         },
@@ -1027,13 +1027,18 @@ def test_herald_helper_exempt_by_label_across_all_hook_events(tmp_path):
     assert not (e.refs / "issued.log").exists()
 
 
-def test_herald_helper_exempt_by_exact_title_fallback_and_glob_lookup(tmp_path):
-    """Pre-label Herald helpers with exact title 'Herald summary' are exempt even when cwd slug differs."""
+def test_herald_helper_exempt_by_exact_title_fallback_with_parent_label(tmp_path):
+    """Pre-label Herald helpers (no herald.role) match exact 'Herald summary' only with a parent label."""
     e = Env(tmp_path)
     hid = "6ea3f76b-4710-4805-8207-844eef563278"
     e.write_paseo_agent(
         hid,
-        {"id": hid, "title": "Herald summary", "labels": {}},
+        {
+            "id": hid,
+            "title": "Herald summary",
+            "cwd": "/Users/other/dir",
+            "labels": {"paseo.parent-agent-id": "parent-2"},
+        },
         slug="other-encoded-dir",
     )
     env_extra = {"PASEO_AGENT_ID": hid}
@@ -1042,9 +1047,23 @@ def test_herald_helper_exempt_by_exact_title_fallback_and_glob_lookup(tmp_path):
     assert e.run(LONG, session="h2", cwd="/Users/other/dir", env_extra=env_extra) is None
     assert e.decisions() == []
 
+    # Without paseo.parent-agent-id, bare "Herald summary" title is NOT exempted.
+    orphan_id = "6ea3f76b-4710-4805-8207-844eef563279"
+    e.write_paseo_agent(orphan_id, {"id": orphan_id, "title": "Herald summary", "cwd": "/Users/other/dir", "labels": {}})
+    assert blocked(e.run(LONG, session="h2-orphan", cwd="/Users/other/dir", env_extra={"PASEO_AGENT_ID": orphan_id}))
 
-def test_non_herald_agent_mentioning_herald_in_title_stays_enforced(tmp_path):
-    """Ordinary leads/workers whose title mentions 'herald' must NOT be exempted."""
+    # Padded title is NOT exempted.
+    padded_id = "6ea3f76b-4710-4805-8207-844eef563280"
+    e.write_paseo_agent(
+        padded_id,
+        {"id": padded_id, "title": " Herald summary ", "cwd": "/Users/other/dir", "labels": {"paseo.parent-agent-id": "p"}},
+    )
+    assert blocked(e.run(LONG, session="h2-padded", cwd="/Users/other/dir", env_extra={"PASEO_AGENT_ID": padded_id}))
+
+
+def test_non_herald_agent_and_wrong_role_stay_enforced(tmp_path):
+    """Ordinary leads/workers mentioning 'herald', or a non-summarizer herald.role (even with 'Herald summary' title),
+    must NOT be exempted."""
     e = Env(tmp_path)
     wid = "42971469-6426-4649-a339-ce29a3cb2c32"
     e.write_paseo_agent(
@@ -1052,39 +1071,131 @@ def test_non_herald_agent_mentioning_herald_in_title_stays_enforced(tmp_path):
         {
             "id": wid,
             "title": "worker feat-herald-kokoro-voice",
+            "cwd": "/Users/test/repo",
             "labels": {"ade.box": "WORKER", "herald.role": "   "},
         },
     )
     env_extra = {"PASEO_AGENT_ID": wid}
-    start_out = e.run(hook_event_name="SessionStart", session="w1", env_extra=env_extra)
+    start_out = e.run(hook_event_name="SessionStart", session="w1", cwd="/Users/test/repo", env_extra=env_extra)
     assert start_out is not None and "Ref:" in start_out["hookSpecificOutput"]["additionalContext"]
-    stop_out = e.run(LONG, session="w1", env_extra=env_extra)
-    assert blocked(stop_out)
+    assert blocked(e.run(LONG, session="w1", cwd="/Users/test/repo", env_extra=env_extra))
+
+    # Wrong herald.role cannot be overridden by the exact fallback title.
+    wrong_role_id = "42971469-6426-4649-a339-ce29a3cb2c33"
+    e.write_paseo_agent(
+        wrong_role_id,
+        {
+            "id": wrong_role_id,
+            "title": "Herald summary",
+            "cwd": "/Users/test/repo",
+            "labels": {"herald.role": "announcer", "paseo.parent-agent-id": "parent-1"},
+        },
+    )
+    assert blocked(e.run(LONG, session="w2", cwd="/Users/test/repo", env_extra={"PASEO_AGENT_ID": wrong_role_id}))
 
 
-def test_herald_detection_rejects_symlink_traversal_mismatched_id_and_oversized_record(tmp_path):
-    """Hardening: symlinked records, traversal/glob ids, wrong inner id, and oversized files fail closed."""
+def test_herald_cwd_disambiguation_and_ambiguity_fail_closed(tmp_path):
+    """Duplicate records for the same agent_id fail closed when ambiguous; PASEO_AGENT_CWD takes
+    precedence over event cwd and disambiguates legitimately moved records."""
+    e = Env(tmp_path)
+    dup_id = "55555555-5555-4555-8555-555555555555"
+    e.write_paseo_agent(
+        dup_id,
+        {"id": dup_id, "title": "Herald summary", "cwd": "/Users/test/repo-a", "labels": {"herald.role": "summarizer"}},
+        slug="Users-test-repo-a",
+    )
+    e.write_paseo_agent(
+        dup_id,
+        {"id": dup_id, "title": "worker ordinary", "cwd": "/Users/test/repo-b", "labels": {"ade.box": "WORKER"}},
+        slug="Users-test-repo-b",
+    )
+    # No cwd -> 2 matching records -> ambiguous -> fails closed (blocked).
+    assert blocked(e.run(LONG, session="dup-none", env_extra={"PASEO_AGENT_ID": dup_id}))
+    # Trusted PASEO_AGENT_CWD selects repo-b (ordinary worker) even if event cwd claims repo-a -> blocked!
+    assert blocked(
+        e.run(
+            LONG,
+            session="dup-env-wins",
+            cwd="/Users/test/repo-a",
+            env_extra={"PASEO_AGENT_ID": dup_id, "PASEO_AGENT_CWD": "/Users/test/repo-b"},
+        )
+    )
+    # Trusted PASEO_AGENT_CWD selects repo-a (Herald helper) -> exempt!
+    assert (
+        e.run(
+            LONG,
+            session="dup-env-a",
+            cwd="/Users/test/repo-b",
+            env_extra={"PASEO_AGENT_ID": dup_id, "PASEO_AGENT_CWD": "/Users/test/repo-a"},
+        )
+        is None
+    )
+    # Event cwd used when PASEO_AGENT_CWD is unset -> mismatches block.
+    assert blocked(e.run(LONG, session="dup-wrong-cwd", cwd="/Users/test/repo-c", env_extra={"PASEO_AGENT_ID": dup_id}))
+
+
+def test_herald_detection_rejects_symlinks_fifo_malformed_traversal_mismatched_id_and_oversized(tmp_path):
+    """Hardening: symlinked leaf/project/agents dirs, FIFO, malformed JSON, traversal/glob ids,
+    wrong inner id, and oversized files all fail closed."""
     e = Env(tmp_path)
 
-    # 1. Symlinked agent record must not be followed (O_NOFOLLOW).
+    # 1. Symlinked leaf agent record must not be followed (O_NOFOLLOW).
     real = tmp_path / "real-herald.json"
     sym_id = "11111111-1111-4111-8111-111111111111"
-    real.write_text(json.dumps({"id": sym_id, "title": "Herald summary", "labels": {"herald.role": "summarizer"}}))
+    real.write_text(json.dumps({"id": sym_id, "title": "Herald summary", "cwd": "/Users/test/repo", "labels": {"herald.role": "summarizer"}}))
     sym_dir = e.paseo_home / "agents" / "Users-test-repo"
     sym_dir.mkdir(parents=True, exist_ok=True)
     (sym_dir / f"{sym_id}.json").symlink_to(real)
-    assert blocked(e.run(LONG, session="sym", env_extra={"PASEO_AGENT_ID": sym_id}))
+    assert blocked(e.run(LONG, session="sym-leaf", cwd="/Users/test/repo", env_extra={"PASEO_AGENT_ID": sym_id}))
 
-    # 2. Inner id mismatch must fail closed.
+    # 2. Symlinked project directory under agents/ must not be followed.
+    outside_proj = tmp_path / "outside-proj"
+    outside_proj.mkdir()
+    proj_sym_id = "11111111-1111-4111-8111-111111111112"
+    (outside_proj / f"{proj_sym_id}.json").write_text(
+        json.dumps({"id": proj_sym_id, "title": "Herald summary", "cwd": "/Users/test/ext", "labels": {"herald.role": "summarizer"}})
+    )
+    (e.paseo_home / "agents" / "Users-test-ext").symlink_to(outside_proj)
+    assert blocked(e.run(LONG, session="sym-proj", cwd="/Users/test/ext", env_extra={"PASEO_AGENT_ID": proj_sym_id}))
+
+    # 3. Symlinked agents/ directory under PASEO_HOME must not be followed.
+    sym_home = tmp_path / "paseo-sym-agents"
+    sym_home.mkdir()
+    (sym_home / "agents").symlink_to(e.paseo_home / "agents")
+    real_in_proj_id = "11111111-1111-4111-8111-111111111113"
+    e.write_paseo_agent(
+        real_in_proj_id,
+        {"id": real_in_proj_id, "title": "Herald summary", "cwd": "/Users/test/repo", "labels": {"herald.role": "summarizer"}},
+    )
+    assert blocked(
+        e.run(
+            LONG,
+            session="sym-agents-dir",
+            cwd="/Users/test/repo",
+            env_extra={"PASEO_HOME": str(sym_home), "PASEO_AGENT_ID": real_in_proj_id},
+        )
+    )
+
+    # 4. FIFO at record path must fail closed without blocking.
+    fifo_id = "11111111-1111-4111-8111-111111111114"
+    os.mkfifo(sym_dir / f"{fifo_id}.json")
+    assert blocked(e.run(LONG, session="fifo", env_extra={"PASEO_AGENT_ID": fifo_id}))
+
+    # 5. Malformed JSON fails closed.
+    bad_json_id = "11111111-1111-4111-8111-111111111115"
+    (sym_dir / f"{bad_json_id}.json").write_text("{not valid json")
+    assert blocked(e.run(LONG, session="bad-json", env_extra={"PASEO_AGENT_ID": bad_json_id}))
+
+    # 6. Inner id mismatch fails closed.
     bad_id = "22222222-2222-4222-8222-222222222222"
     e.write_paseo_agent(bad_id, {"id": "different-id", "title": "Herald summary", "labels": {"herald.role": "summarizer"}})
     assert blocked(e.run(LONG, session="mismatch", env_extra={"PASEO_AGENT_ID": bad_id}))
 
-    # 3. Path traversal / glob metacharacters in PASEO_AGENT_ID must fail closed.
+    # 7. Path traversal / glob metacharacters in PASEO_AGENT_ID fail closed.
     for tricky in ("../real-herald", "*", "a/b"):
         assert blocked(e.run(LONG, session=f"tricky-{hash(tricky)}", env_extra={"PASEO_AGENT_ID": tricky}))
 
-    # 4. Oversized record (> 256 KiB) must fail closed.
+    # 8. Oversized record (> 256 KiB) fails closed.
     big_id = "33333333-3333-4333-8333-333333333333"
     e.write_paseo_agent(
         big_id,

@@ -23,9 +23,9 @@ post (docs/ref-labels.md Part B): `ref <BOT>` prints `Ref: <BOT>-<base36>` and l
     `post_len`, `stop_hook_active`, `reason`, and optional categorical `problem` / `minted_ref`.
     No assistant-supplied text (raw reply lines, malformed Ref text, or unissued/wrong-bot Ref
     substrings) is ever written to `decisions.log`. Exclusions (not logged): sub-agents
-    (`agent_id`), Herald plugin helpers (`herald.role` Paseo label or exact `"Herald summary"`
-    title, operator directive 2026-11-28), non-`Stop` events, unparseable stdin JSON, and
-    `REF_GATE_OFF=1`.
+    (`agent_id`), Herald plugin helpers (`herald.role=summarizer` Paseo label, or exact
+    `"Herald summary"` title with `paseo.parent-agent-id` and no `herald.role`, operator
+    directive 2026-11-28), non-`Stop` events, unparseable stdin JSON, and `REF_GATE_OFF=1`.
   - On `SessionStart` (fires on startup, resume, clear, compact, fork) and `UserPromptSubmit`
     (once per compaction epoch, keyed by latest main-thread `compact_boundary` identity and
     persisted atomically with `0600` mode; bounded tail scans or transient read failures preserve
@@ -45,9 +45,10 @@ without a `Ref:` line are exempt (docs/ref-labels.md Part B item 1).
 Never loops: nothing is blocked when `stop_hook_active` is set, and a message (by hash) is blocked
 at most once per session (guarded by a single stable `.state.lock` file that is never unlinked).
 Sub-agents (`agent_id` in the payload) and Paseo Herald plugin helper sessions (`PASEO_AGENT_ID`
-whose Paseo agent record carries a non-empty `herald.role` label or exact `"Herald summary"` title)
-are skipped across `SessionStart`, `UserPromptSubmit`, and `Stop`: sub-agents report to their
-parent, and Herald helpers produce spoken summaries that must never include a `Ref:` line. Local
+whose Paseo agent record under `$PASEO_HOME/agents` carries `herald.role=summarizer`, or exact
+`"Herald summary"` title with `paseo.parent-agent-id` and no `herald.role` label) are skipped
+across `SessionStart`, `UserPromptSubmit`, and `Stop`: sub-agents report to their parent, and
+Herald helpers must not be reminded or forced by this hook to append a `Ref:` line. Local
 and fast: it reads issued.log, the Paseo agent record, and the transcript tail, no network. Fails
 open on any error, including an issued.log that exists but cannot be read (logged
 `allowed-unreadable-log`); an absent log or one without the id is "never issued" and blocks.
@@ -66,7 +67,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import glob
 import hashlib
 import json
 import os
@@ -86,8 +86,9 @@ REF_LINE = re.compile(r"^Ref:")
 REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})$")
 SAFE_BOT = re.compile(r"[A-Z0-9_]{1,32}")
 SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-SAFE_SLUG = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 HERALD_LABEL_KEY = "herald.role"
+HERALD_LABEL_VALUE = "summarizer"
+HERALD_PARENT_LABEL_KEY = "paseo.parent-agent-id"
 HERALD_HELPER_TITLE = "Herald summary"
 MAX_AGENT_RECORD = 256 * 1024
 COMPACT_BOUNDARY = re.compile(rb'"subtype":\s*"compact_boundary"')
@@ -763,22 +764,50 @@ def _paseo_home() -> str:
     return os.path.expanduser(raw) if raw else os.path.expanduser("~/.paseo")
 
 
-def _load_paseo_agent_file(path: str, agent_id: str) -> dict | None:
+def _norm_cwd(path: str) -> str:
+    expanded = os.path.expanduser(path.strip())
+    if not expanded:
+        return ""
+    try:
+        return os.path.realpath(expanded)
+    except OSError:
+        return os.path.normpath(expanded)
+
+
+def _open_dir_nofollow(parent_fd: int, name: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            os.close(fd)
+            return -1
+    except OSError:
+        os.close(fd)
+        return -1
+    return fd
+
+
+def _load_paseo_agent_at(dir_fd: int, filename: str, agent_id: str) -> dict | None:
+    """Read `<filename>` relative to a verified project dir_fd without following symlinks or blocking."""
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            filename,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_AGENT_RECORD:
             return None
-        with os.fdopen(fd, encoding="utf-8") as fh:
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read(MAX_AGENT_RECORD + 1)
-        if len(raw) > MAX_AGENT_RECORD:
+            raw_bytes = fh.read(MAX_AGENT_RECORD + 1)
+        if len(raw_bytes) > MAX_AGENT_RECORD:
             return None
-        rec = json.loads(raw)
+        rec = json.loads(raw_bytes.decode("utf-8"))
         if isinstance(rec, dict) and rec.get("id") == agent_id:
             return rec
-    except (OSError, ValueError, RecursionError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     finally:
         if fd >= 0:
@@ -786,60 +815,99 @@ def _load_paseo_agent_file(path: str, agent_id: str) -> dict | None:
     return None
 
 
-def _read_paseo_agent_record(agent_id: str, cwd: str | None = None) -> dict | None:
-    """Read Paseo's local agent record `$PASEO_HOME/agents/*/<agent_id>.json` without blocking or following symlinks."""
+def _read_paseo_agent_record(agent_id: str, expected_cwd: str | None = None) -> dict | None:
+    """Locate the unique Paseo agent record under `$PASEO_HOME/agents/*/<agent_id>.json`.
+
+    Opens `$PASEO_HOME` as the trust root and traverses `agents/<project>/<agent_id>.json`
+    strictly via `dir_fd` + `O_NOFOLLOW` so symlinked directories or leaf files below
+    `$PASEO_HOME` are never followed. When `expected_cwd` is given, only records whose `cwd`
+    matches it are accepted. Ambiguous (multiple matching) records fail closed (return None).
+    """
     if not SAFE_AGENT_ID.fullmatch(agent_id):
         return None
-    agents_root = os.path.join(_paseo_home(), "agents")
-    direct: str | None = None
-    if isinstance(cwd, str) and cwd.strip():
-        slug = re.sub(r"[^A-Za-z0-9]+", "-", cwd.strip().strip("/")).strip("-")
-        if slug and SAFE_SLUG.fullmatch(slug):
-            direct = os.path.join(agents_root, slug, agent_id + ".json")
-            rec = _load_paseo_agent_file(direct, agent_id)
-            if rec is not None:
-                return rec
-    pattern = os.path.join(glob.escape(agents_root), "*", glob.escape(agent_id) + ".json")
+    want_cwd = _norm_cwd(expected_cwd) if isinstance(expected_cwd, str) and expected_cwd.strip() else ""
+    home_fd = -1
+    agents_fd = -1
     try:
-        paths = sorted(glob.glob(pattern))
+        home_fd = os.open(_paseo_home(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        if not stat.S_ISDIR(os.fstat(home_fd).st_mode):
+            return None
+        agents_fd = _open_dir_nofollow(home_fd, "agents")
+        if agents_fd < 0:
+            return None
+        filename = agent_id + ".json"
+        matches: list[dict] = []
+        for entry in sorted(os.listdir(agents_fd)):
+            if entry in (".", "..") or "/" in entry or "\0" in entry:
+                continue
+            proj_fd = -1
+            try:
+                proj_fd = _open_dir_nofollow(agents_fd, entry)
+                if proj_fd < 0:
+                    continue
+                rec = _load_paseo_agent_at(proj_fd, filename, agent_id)
+                if rec is None:
+                    continue
+                if want_cwd:
+                    rec_cwd = rec.get("cwd")
+                    if not isinstance(rec_cwd, str) or _norm_cwd(rec_cwd) != want_cwd:
+                        continue
+                matches.append(rec)
+            except OSError:
+                continue
+            finally:
+                if proj_fd >= 0:
+                    os.close(proj_fd)
+        if len(matches) != 1:
+            return None
+        return matches[0]
     except OSError:
         return None
-    for path in paths:
-        if path == direct:
-            continue
-        rec = _load_paseo_agent_file(path, agent_id)
-        if rec is not None:
-            return rec
-    return None
+    finally:
+        if agents_fd >= 0:
+            os.close(agents_fd)
+        if home_fd >= 0:
+            os.close(home_fd)
 
 
 def is_herald_helper(data: dict | None = None) -> bool:
-    """True when the current Paseo session is a Herald plugin helper (exempt from Ref lines).
+    """True when the current Paseo session is a Herald plugin summarizer helper (exempt from Ref lines).
 
-    Matches Paseo's local agent record for `PASEO_AGENT_ID` on either:
-      1. Structured Paseo label `herald.role` (non-empty string, e.g. `herald.role=summarizer`), or
-      2. Exact Herald helper title `"Herald summary"` (fallback for pre-label Herald builds).
+    Matches Paseo's verified local agent record for `PASEO_AGENT_ID` (anchored at `$PASEO_HOME`,
+    disambiguated by trusted launch cwd `PASEO_AGENT_CWD`, falling back to event `cwd`) on either:
+      1. Exact structured Paseo label `herald.role == "summarizer"`, or
+      2. Pre-label fallback: `"herald.role"` is absent from `labels`, `title == "Herald summary"`
+         (exact match), and `labels["paseo.parent-agent-id"]` is a non-empty string.
 
-    Returns False on missing/unreadable records so ordinary operator-facing agents stay enforced.
+    Fails closed (returns False) on missing, unreadable, symlinked, mismatched-cwd, or ambiguous
+    records so ordinary operator-facing sessions remain enforced.
     """
     agent_id = (os.environ.get("PASEO_AGENT_ID") or "").strip()
     if not agent_id:
         return False
-    cwd = data.get("cwd") if isinstance(data, dict) and isinstance(data.get("cwd"), str) else None
-    if not cwd:
-        cwd = os.environ.get("PASEO_AGENT_CWD")
-    rec = _read_paseo_agent_record(agent_id, cwd=cwd)
+    launch_cwd = (os.environ.get("PASEO_AGENT_CWD") or "").strip()
+    if launch_cwd:
+        expected_cwd: str | None = launch_cwd
+    elif isinstance(data, dict) and isinstance(data.get("cwd"), str) and data["cwd"].strip():
+        expected_cwd = data["cwd"].strip()
+    else:
+        expected_cwd = None
+    rec = _read_paseo_agent_record(agent_id, expected_cwd=expected_cwd)
     if not rec:
         return False
     labels = rec.get("labels")
-    if isinstance(labels, dict):
-        role = labels.get(HERALD_LABEL_KEY)
-        if isinstance(role, str) and role.strip():
-            return True
+    if not isinstance(labels, dict):
+        return False
+    if HERALD_LABEL_KEY in labels:
+        return labels.get(HERALD_LABEL_KEY) == HERALD_LABEL_VALUE
     title = rec.get("title")
-    if isinstance(title, str) and title.strip() == HERALD_HELPER_TITLE:
-        return True
-    return False
+    parent_id = labels.get(HERALD_PARENT_LABEL_KEY)
+    return (
+        isinstance(title, str)
+        and title == HERALD_HELPER_TITLE
+        and isinstance(parent_id, str)
+        and bool(parent_id.strip())
+    )
 
 
 def _is_exempt_session(data: dict) -> bool:
