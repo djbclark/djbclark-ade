@@ -212,12 +212,17 @@ def load_reader(name: str):
 
 def refresh(db: sqlite3.Connection, readers) -> dict:
     """Upsert successfully parsed sources; never prune an absent agent/source."""
-    db.execute("CREATE TABLE IF NOT EXISTS session_sources("
-               "key TEXT PRIMARY KEY, paseo_id TEXT, paseo_updated TEXT)")
-    db.commit()
     stats = {}
     for reader in readers:
         seen = updated = skipped = 0
+        if reader.AGENT == "claude":
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS session_sources("
+                           "key TEXT PRIMARY KEY, paseo_id TEXT, paseo_updated TEXT)")
+                if "paseo_updated" not in {column[1] for column in
+                                           db.execute("PRAGMA table_info(session_sources)")}:
+                    db.execute("ALTER TABLE session_sources ADD COLUMN paseo_updated TEXT")
         if reader.AGENT == "crush":
             retained = []
             for key, cwd in db.execute("SELECT key,cwd FROM files WHERE agent='crush'"):
@@ -247,7 +252,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             except UnicodeError:
                 skipped += 1
                 continue
-            old = db.execute("SELECT fp,cwd,title FROM files WHERE key=?", (entry["key"],)).fetchone()
+            old = db.execute("SELECT fp FROM files WHERE key=?", (entry["key"],)).fetchone()
             if old and old[0] == entry["fp"]:
                 continue
             try:
@@ -266,15 +271,24 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             if not messages:
                 skipped += 1
                 continue
-            paseo_id, paseo_updated = entry.get("paseo_id", ""), entry.get("paseo_updated", "")
-            if reader.AGENT == "claude" and old:
-                source = db.execute("SELECT paseo_id,paseo_updated FROM session_sources WHERE key=?",
-                                    (entry["key"],)).fetchone()
-                # A partial metadata scan can miss the strongest prior match.
-                if source and (paseo_updated, paseo_id) < (source[1], source[0]):
-                    paseo_id, paseo_updated = source
-                    cwd, title = old[1:]
             with db:
+                if reader.AGENT == "claude":
+                    db.execute("BEGIN IMMEDIATE")
+                    old = db.execute(
+                        "SELECT f.fp,f.cwd,f.title,s.paseo_id,s.paseo_updated FROM files f "
+                        "LEFT JOIN session_sources s ON s.key=f.key WHERE f.key=?",
+                        (entry["key"],)).fetchone()
+                    if old and old[0] == entry["fp"]:
+                        continue
+                    paseo_id, paseo_updated = entry.get("paseo_id", ""), entry.get("paseo_updated", "")
+                    if old and old[3]:
+                        saved_id, saved_updated = old[3:]
+                        # The writer lock protects both the rank and its display
+                        # fields against a concurrent refresh while parsing.
+                        if ((saved_updated is None and paseo_id != saved_id)
+                                or (paseo_updated, paseo_id) < (saved_updated or "", saved_id)):
+                            paseo_id, paseo_updated = saved_id, saved_updated
+                            cwd, title = old[1:3]
                 db.execute("DELETE FROM msgs WHERE key=?", (entry["key"],))
                 db.executemany("INSERT INTO msgs(key,role,text) VALUES(?,?,?)",
                                [(entry["key"], role, text) for role, text in messages])

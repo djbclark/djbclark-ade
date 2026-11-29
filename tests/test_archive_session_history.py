@@ -349,6 +349,49 @@ def test_default_refresh_requires_explicit_opt_in_for_claude(database, monkeypat
     assert seen == ["omp", "opencode", "crush", "pi"]
 
 
+def test_claude_refresh_keeps_concurrent_stronger_match(database):
+    path, db = database
+    key = "claude:/retained/transcript.jsonl"
+
+    def refresh(connection, rank, load=None):
+        entry = dict(key=key, sid="one", fp=str(rank), mtime=rank,
+                     paseo_updated=f"2026-11-{rank:02d}", paseo_id=f"agent-{rank}",
+                     load=load or (lambda: (f"/cwd-{rank}", f"title-{rank}",
+                                             [("user", "search needle")])))
+        reader = SimpleNamespace(AGENT="claude", sessions=lambda: iter([entry]))
+        return history.refresh(connection, [reader])["claude"]
+
+    assert refresh(db, 10)["updated"] == 1
+
+    def load_while_other_refresh_commits():
+        with closing(sqlite3.connect(path, timeout=1)) as other:
+            assert refresh(other, 30)["updated"] == 1
+        return "/cwd-20", "title-20", [("user", "search needle")]
+
+    assert refresh(db, 20, load_while_other_refresh_commits)["updated"] == 1
+    row = history.search(db, ["needle"], ["claude"], 1)[0]
+    assert (row["paseo_agent_id"], row["cwd"], row["title"]) == (
+        "agent-30", "/cwd-30", "title-30")
+
+
+def test_claude_refresh_migrates_existing_source_ranks(database):
+    _, db = database
+    key = "claude:/retained/transcript.jsonl"
+    db.execute("CREATE TABLE session_sources(key TEXT PRIMARY KEY, paseo_id TEXT)")
+    db.execute("INSERT INTO session_sources VALUES(?,?)", (key, "retained-agent"))
+    db.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?)",
+               (key, "claude", "one", "old", "/retained", "retained title", 1))
+    db.execute("INSERT INTO msgs VALUES(?,?,?)", (key, "user", "previous message"))
+    db.commit()
+    entry = dict(key=key, sid="one", fp="changed", mtime=2,
+                 load=lambda: ("/detached", "different title", [("user", "new message")]))
+    reader = SimpleNamespace(AGENT="claude", sessions=lambda: iter([entry]))
+    assert history.refresh(db, [reader])["claude"]["updated"] == 1
+    row = history.search(db, ["new"], ["claude"], 1)[0]
+    assert (row["paseo_agent_id"], row["cwd"], row["title"]) == (
+        "retained-agent", "/retained", "retained title")
+
+
 def test_claude_cli_refuses_untrusted_index_ancestor(tmp_path, monkeypatch):
     ancestor = tmp_path / "shared"
     index = ancestor / "index"
