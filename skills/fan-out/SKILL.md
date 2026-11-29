@@ -153,11 +153,16 @@ ade-worker-run rename-lead --lead LEAD [--window-middle "Wave 7"] [--repo NAME] 
    own window (resolved from your own agent record, not `PASEO_WORKSPACE_ID`; you must be the caller), never refuses because a human renamed
    the window away from `LEAD …` (2026-11-25 ruling; `rename-lead` refreshes the display name, and a 2026-11-13 `MAIN …` name is still migrated),
    labels it `ade.placement=main` and `ade.box=LEAD`, and never archives it. `--placement other` puts the worker in the OTHER box (labels `ade.placement=other`, `ade.box=OTHER`).
-3. When the run ends, archive the agents, then `ade-worker-run archive-window --lead LEAD [--placement worker|other] [--window-middle …]
+3. When the run ends, archive the finished agents and box yourself without asking the operator to close them by hand
+   (operator ruling 2026-11-28: *"You can always archive things yourself when appropriate."*,
+   `site-private-djbclark/memory/feedback_archive_finished_yourself.md`): first verify via `paseo ls -g --json` /
+   `paseo agent inspect <id> --json` that no running agent, pending permission, or unread report remains (and for a
+   managed `worktree` workspace, verify its branch is merged or pushed first, since archiving deletes it; `local_checkout`
+   and `directory` workspaces keep their files), archive the finished agents, then run `ade-worker-run archive-window --lead LEAD [--placement worker|other] [--window-middle …]
    [--idle-handled]`: it runs `paseo workspace archive` only if every live agent labelled `ade.lead=<LEAD>` in that window is closed (or
    idle, with `--idle-handled` once its report is handled), no other live agent sits in the window, and structured ownership metadata shows the window is this
    lead's WORKER (or OTHER) box (even if a human renamed it); otherwise it lists the blockers and archives nothing (`--dry-run` to only
-   check). It archives only a window it can show is this lead's (window record, labelled agent, or legacy name with the lead id), never one found by name alone; no agent in another window (a LEAD- or OTHER-placed tab, a worker of the lead in a second WORKER window) blocks it. A LEAD window is never archived. Extra windows a chain left behind
+   check). It archives only a window it can show is this lead's (window record, labelled agent, or legacy name with the lead id), never one found by name alone; no agent in another window (a LEAD- or OTHER-placed tab, a worker of the lead in a second WORKER window) blocks it. A LEAD window is never archived (nor a running agent/paid work, a predecessor/shared workspace mid-self-handoff, or a standing watcher). Extra windows a chain left behind
    (a second WORKER window, a window with neither structured box nor scheme name) are listed by `bin/ade-tidy` (section H) and archived by `--apply` when empty or finished.
 
 By hand (what the helper does; a hand-made window has no ownership record, so `archive-window` will not archive it until a helper launch adopted it while empty): the same strip, `--new-workspace` on the first launch only, the window id taken from the

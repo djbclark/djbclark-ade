@@ -13,7 +13,11 @@ Goal: reconnect agents we lost contact with, make sure no worker waits on us, na
 put tabs in the fitting box, and close unneeded tabs and windows this lead or its predecessors made. Operator ruling,
 2026-11-14 (verbatim): "Close any unneeded tabs and any unneeded workspaces you or your predecessors have made. In the
 future, have at most LEAD, WORKER, and OTHER workspaces and put tabs in the appropriate box. The tabs can mention the
-worktree they are in." At most three windows per lead and repo. Legacy MAIN, WORKERS and USER names are migrated (section E).
+worktree they are in." Reinforced 2026-11-28 (verbatim): "You can always archive things yourself when appropriate." —
+leads archive finished, idle Paseo agents and workspaces themselves once verified clean (no running agent, pending
+permission, or unread report inside; for a managed `worktree` workspace, verify its branch is merged or pushed first;
+never running/paid work, a workspace mid-self-handoff, or a standing watcher) rather than leaving them for the operator
+to close by hand (`site-private-djbclark/memory/feedback_archive_finished_yourself.md`). At most three windows per lead and repo. Legacy MAIN, WORKERS and USER names are migrated (section E).
 The mechanics are `bin/ade-tidy` (observe-only by default). Run it from a **top-level lead session**:
 a sub-agent inherits the parent's agent id and its lifecycle actions would hit the parent (dispatch footer rule 15).
 

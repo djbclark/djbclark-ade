@@ -243,6 +243,17 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     `bin/load-watch watcher set --paseo <id>` so load-watch incidents and `bin/ade-request-archive` finish requests
     always have a live receiver.
 
+15. **Archive finished, idle Paseo workspaces and agents yourself (operator, 2026-11-28).**
+    Do not ask the operator to close finished WORKER boxes or completed agents by hand (*"You can always archive
+    things yourself when appropriate."*). Before archiving, verify via `paseo ls -g --json` and
+    `paseo agent inspect <id> --json` that no running agent, pending permission, or unread report is inside
+    (archiving a workspace archives every agent inside it, sub-agents such as closed Herald summaries included).
+    Check the workspace kind: a `local_checkout`/`directory` workspace keeps its files (`removedDirectory: false`),
+    whereas a managed `worktree` workspace removes its directory once its last reference goes — verify its branch is
+    merged or pushed first. Never archive a running agent or paid work (`~/CLAUDE.md` item 9), a predecessor's or
+    shared lead workspace mid-self-handoff, or a standing watcher (`skills/loose` Rule 4). Detail:
+    `site-private-djbclark/memory/feedback_archive_finished_yourself.md`.
+
 ## Machine context
 
 - **Paseo is the only harness (2026-10-31).** `paseo ls -a -g --json` / `paseo run` /
