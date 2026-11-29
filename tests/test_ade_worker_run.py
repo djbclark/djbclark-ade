@@ -130,10 +130,11 @@ class Env:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"id": agent_id, "workspaceId": workspace_id, "labels": labels or {}}))
 
-    def run(self, *args, cwd=None):
+    def run(self, *args, cwd=None, input=None):
         self.flush()
         # a non-repo default directory: the suite may itself run from a linked worktree, where an implicit cwd is checked
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, cwd=cwd or self.tmp)
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
+                              input=input, cwd=cwd or self.tmp)
 
     def calls(self):
         if not self.calls_path.exists():
@@ -3544,3 +3545,73 @@ def test_q126_round3_legacy_migration_foreign_occupants_chain_lead_veto_and_reso
     assert out_mig["workspaceId"] == "wks_userkind"
     assert out_mig["windowName"] == "WORKER repo (Wave 7)"
     assert rename_calls(no_path_env) == [["workspace", "rename", "wks_userkind", "WORKER repo (Wave 7)"]]
+
+
+def test_brief_file_loads_verbatim_with_backticks_and_appends_footer(env, tmp_path):
+    bf = tmp_path / "brief.md"
+    raw = "Review `paseo plugin install npm:@foo/bar` and $(echo literal) in /repo."
+    bf.write_text(raw, encoding="utf-8")
+    r = env.run("--lead", LEAD, "--slice", "bf1", "--cwd", "/repo", "--brief-file", str(bf),
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait")
+    assert r.returncode == 0, r.stderr
+    run_calls = [c["argv"] for c in env.calls() if c["argv"][:1] == ["run"]]
+    assert len(run_calls) == 1
+    prompt = run_calls[0][-1]
+    assert prompt.startswith(raw + "\n\n")
+    assert ftail(env, "bf1") in prompt
+
+
+def test_brief_file_reads_from_stdin(env):
+    raw = "Stdin brief with `backticks` and $(not-run)."
+    r = env.run("--lead", LEAD, "--slice", "bf-stdin", "--cwd", "/repo", "--brief-file", "-",
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", input=raw)
+    assert r.returncode == 0, r.stderr
+    run_calls = [c["argv"] for c in env.calls() if c["argv"][:1] == ["run"]]
+    assert len(run_calls) == 1 and run_calls[0][-1].startswith(raw + "\n\n")
+
+
+def test_brief_file_rejects_duplicate_positional_brief_trailing_flag_empty_dash_and_fifo(env, tmp_path):
+    bf = tmp_path / "good.md"
+    bf.write_text("Valid brief", encoding="utf-8")
+
+    # Duplicate positional brief + --brief-file refused before native calls.
+    r_dup = env.run("--lead", LEAD, "--slice", "bf2", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "POSITIONAL")
+    assert r_dup.returncode == 1 and "both --brief-file and a positional brief" in r_dup.stderr and not env.calls()
+
+    # Trailing value flag without value refused.
+    r_val = env.run("--lead", LEAD, "--slice", "bf3", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "--provider")
+    assert r_val.returncode == 1 and "needs a value" in r_val.stderr and not env.calls()
+
+    # Empty / whitespace-only brief refused.
+    empty = tmp_path / "empty.md"
+    empty.write_text("   \n\t\n", encoding="utf-8")
+    r_empty = env.run("--lead", LEAD, "--slice", "bf4", "--cwd", "/repo", "--brief-file", str(empty),
+                      "--", "--no-wait")
+    assert r_empty.returncode == 1 and "empty" in r_empty.stderr and not env.calls()
+
+    # Leading '-' refused (paseo run parses leading '-' as a flag).
+    dash = tmp_path / "dash.md"
+    dash.write_text("- bullet first line", encoding="utf-8")
+    r_dash = env.run("--lead", LEAD, "--slice", "bf5", "--cwd", "/repo", "--brief-file", str(dash),
+                     "--", "--no-wait")
+    assert r_dash.returncode == 1 and "start with '-'" in r_dash.stderr and not env.calls()
+
+    # FIFO refused without blocking.
+    fifo = tmp_path / "brief.fifo"
+    os.mkfifo(fifo)
+    r_fifo = env.run("--lead", LEAD, "--slice", "bf6", "--cwd", "/repo", "--brief-file", str(fifo),
+                     "--", "--no-wait")
+    assert r_fifo.returncode == 1 and "regular file" in r_fifo.stderr and not env.calls()
+
+    # Missing file and invalid UTF-8 refused.
+    r_miss = env.run("--lead", LEAD, "--slice", "bf7", "--cwd", "/repo", "--brief-file", str(tmp_path / "missing.md"),
+                     "--", "--no-wait")
+    assert r_miss.returncode == 1 and "could not be read" in r_miss.stderr and not env.calls()
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfeinvalid")
+    r_utf8 = env.run("--lead", LEAD, "--slice", "bf8", "--cwd", "/repo", "--brief-file", str(bad_utf8),
+                     "--", "--no-wait")
+    assert r_utf8.returncode == 1 and "UTF-8" in r_utf8.stderr and not env.calls()

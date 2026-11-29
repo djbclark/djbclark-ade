@@ -170,8 +170,7 @@ its own placement (its own LEAD window), and reuses the chain's WORKER and OTHER
 Always pass the provider-native unattended mode at launch (Codex `--mode full-access`): switching with `set_agent_mode full-access` mid-run did not stop repeated approval cards for graft MCP, commits, pushes, gh or bg tests on 2026-11-12; Pi exposes no selectable modes and omits the flag.
 
 Take `Choice.dispatch` from a **fresh** `route_agent.py plan --lead … --slice … --cwd …` **as-is** (an `ade-worker-run --lead … --slice … -- --provider …` line,
-rd-01, 2026-11-14; `route --kind K` still prints the bare `paseo run` template, which places nothing), then append
-only extra labels and the positional brief (`paseo run` has no `--prompt-file`). Write the footer into
+rd-01, 2026-11-14; `route --kind K` still prints the bare `paseo run` template, which places nothing), then pass the brief either via `--brief-file PATH` (or `--brief-file -` for stdin) **before** `--`, via Python `subprocess.run([...])`, or as a single-quoted final positional argument after `--` (`paseo run` itself has no `--prompt-file`, and **never** put backticks or `$(...)` inside a double-quoted shell brief — zsh/bash runs them before `ade-worker-run` starts, and `claude/hooks/bash_habits_gate.py` Rule 9 denies it). Write the footer into
 the brief yourself. For parallel same-pool waves, re-plan (or stagger) so combined floor estimates stay under remaining. Create a workspace only with native `paseo workspace create` or
 `paseo run --new-workspace …` when deliberate — ordinary dispatch never mints workspaces; the one routine mint is the
 lead's first launch of a run, which opens its WORKER box (above).

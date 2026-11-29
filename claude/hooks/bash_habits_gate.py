@@ -47,11 +47,13 @@
    `case` pattern `=*)` all fail; `echo =` passes, and so do `=(cmd)` (process substitution), `a=b`, `--x=y`, `\\===`,
    `[[ a == a ]]`, `(( 1 == 1 ))` and `$((1==1))`. Quoted words, heredoc bodies and comments do not count. The reason says
    to quote the word (`'==='`) or use `---`.
-9. `paseo send` / `paseo agent send` with a double-quoted argument that holds a backtick or `$(`
-   (deny, 2026-11-14). The shell runs that text before paseo sees the message: a worker's `"... the `foo` call ..."`
-   ran `foo`, and the message arrived with a hole in it. Single quotes, `--prompt-file FILE` and python argv do not. An
-   escaped `\\`` or `\\$(` and arithmetic `$((n*2))` are literal text and pass. A deliberate `"$(cat FILE)"` is denied too
-   (assign it first: `ID=$(cat f); paseo send "$ID" ...`).
+9. `paseo send` / `paseo agent send` and `ade-worker-run` with a double-quoted argument that holds a backtick or `$(`
+   (deny, 2026-11-14; extended to `ade-worker-run` 2026-11-28). The shell runs that text before paseo or
+   `ade-worker-run` sees the message/brief: a worker's `"... the `foo` call ..."` ran `foo`, and the text arrived
+   with a hole in it. Single quotes, `--prompt-file FILE` (for `paseo send`), `--brief-file FILE` (for
+   `ade-worker-run`), and python argv do not. An escaped `\\`` or `\\$(` and arithmetic `$((n*2))` are literal text
+   and pass. A deliberate `"$(cat FILE)"` is denied too (assign it first: `ID=$(cat f); paseo send "$ID" ...`, or
+   pass `--brief-file FILE` to `ade-worker-run`).
 
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
@@ -1395,16 +1397,16 @@ SEND_WRAPPERS = frozenset({
 
 
 def risky_send_reason(cmd: str) -> str | None:
-    """A denial reason when a `paseo [agent] send` command carries a double-quoted argument with a backtick or `$(` (the
-    shell would run it, not send it)."""
-    if "send" not in cmd:
+    """A denial reason when a `paseo [agent] send` or `ade-worker-run` command carries a double-quoted argument with a
+    backtick or `$(` (the shell would run it before the tool starts, not pass it as text)."""
+    if "send" not in cmd and "ade-worker-run" not in cmd:
         return None
     todo, seen = [_drop_heredocs(cmd)], 0
     while todo and seen < 200:                       # a worklist: a substitution body is a command line too
         seen += 1
         bodies: list[str] = []
         parsed = simple_commands(todo.pop(), bodies)
-        todo.extend(b for b in bodies if "send" in b)
+        todo.extend(b for b in bodies if "send" in b or "ade-worker-run" in b)
         reason = _send_in(parsed)
         if reason:
             return reason
@@ -1421,10 +1423,11 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
             names[lead] = names[lead][1:]               # `{paseo send ...;}` (no space): zsh reads `{paseo` as the command word
         if names[lead] in NOT_A_SENDER:                 # `echo paseo send "$(date)"` only prints text
             continue
-        # `paseo` is the command word, or comes after a wrapper (`env -u X`, `timeout 600`, `bg`): a `paseo` that is data
-        # for another command (`ls paseo send "$(date)"`) is not a send
+        # `paseo` or `ade-worker-run` is the command word, or comes after a wrapper (`env -u X`, `timeout 600`, `bg`):
+        # a token that is data for another command (`ls paseo send "$(date)"`) is not a send or worker launch
         wrapped = names[lead] in SEND_WRAPPERS or names[lead].endswith(")")      # `x) paseo send ...`: a case-arm pattern
         start = None
+        kind = None
         for k, name in enumerate(names):
             if k > lead and not wrapped:
                 break
@@ -1436,11 +1439,23 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                     rest = rest[1:]
                 if rest[:1] == ["send"]:
                     start = k
+                    kind = "send"
                     break
+            elif name == "ade-worker-run":
+                start = k
+                kind = "worker-run"
+                break
         if start is None:
             continue
         for w, bad in words_[start + 1:]:
             if bad:
+                if kind == "worker-run":
+                    return ("A double-quoted argument of this `ade-worker-run` holds a backtick or `$(`: the shell "
+                            "runs it BEFORE ade-worker-run starts, so the brief arrives corrupted and unintended "
+                            "commands may execute (2026-11-28: backticks inside a double-quoted brief ran in zsh). "
+                            "Write the brief with `cat > FILE <<'EOF'` and pass `--brief-file FILE` before `--`, "
+                            "or invoke `ade-worker-run` via python argv (`subprocess.run([...])`), or use single "
+                            "quotes (`'...'`).")
                 return ("A double-quoted argument of this `paseo send` holds a backtick or `$(`: the shell "
                         "runs it BEFORE paseo starts, so the message arrives with a hole in it and the command may "
                         "run (2026-11-14: a worker's quoted `identifier` ran as a command). Pass the text through "
