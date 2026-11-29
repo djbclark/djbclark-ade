@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 import unittest
 from pathlib import Path
 
@@ -46,6 +47,7 @@ def local_imports(path: str) -> set[str]:
 
 def closure() -> set[str]:
     seen: set[str] = set()
+    unresolved: set[str] = set()
     todo = list(GUARDS)
     while todo:
         current = todo.pop()
@@ -57,6 +59,11 @@ def closure() -> set[str]:
                 candidate = f"{d}/{name}.py"
                 if (ROOT / candidate).is_file():
                     todo.append(candidate)
+                    break
+            else:
+                if name not in sys.stdlib_module_names and name != "__future__":
+                    unresolved.add(f"{current}:{name}")
+    assert not unresolved, f"imports in neither the stdlib, bin/ nor claude/hooks (a new sys.path dir?): {sorted(unresolved)}"
     return seen
 
 

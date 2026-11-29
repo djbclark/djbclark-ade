@@ -4,7 +4,8 @@ on:
     branches: ['feat/nats-*', 'master']
     paths:
       - 'lib/ade-coord/**'
-      - 'bin/ade_coord*.py'
+      - 'bin/**'
+      - 'config/**'
       - 'bin/ade-coord*'
       - 'bin/ade-nats-cli'
       - 'bin/ade-nats-credential'
@@ -74,7 +75,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import hashlib, json, pathlib, subprocess, datetime
-          for required in ['bin/ade-coord', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
+          for required in ['bin/ade-coord', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'libexec/agent-bin/gh', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
               assert pathlib.Path(required).exists(), 'adapters must be integrated before distributing runtime'
           data = {'schema': 1, 'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -113,7 +114,7 @@ jobs:
           stub.mkdir()
           (stub / 'paseo').write_text('#!/bin/sh\nexit 0\n')
           (stub / 'paseo').chmod(0o755)
-          env = dict(os.environ, ADE_REAL_PASEO=str(stub / 'paseo'), PATH=str(stub) + os.pathsep + os.environ['PATH'])
+          env = dict(os.environ, ADE_REAL_PASEO=str(stub / 'paseo'))  # explicit path; PATH is left alone
           result = subprocess.run([sys.executable, str(root / 'bin/ade-paseo-guard'), 'send', '--host', 'x:1', 'agent-1', 'hi'],
                                   env=env, capture_output=True, text=True)
           assert 'unguarded' not in result.stderr and 'ModuleNotFoundError' not in result.stderr, result.stderr
