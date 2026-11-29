@@ -223,3 +223,104 @@ test("attach-only allowlist is narrow: other modeless providers, lookalike ids a
   assert.equal(applyYoloToCreateRequest({config:{provider:"pi"}},row("pi",[])).metadata["ade-yolo.applied"],"1");
   assert.throws(()=>applyYoloToCreateRequest({config:{provider:"pi"}},{...row("pi",[]),status:"loading"}),/not enabled\/ready/);
 });
+
+test("post-boot hydration: nativeEvidence retries loading -> ready for both create and open",async()=>{
+  const hooks={};
+  let sleeps=0;
+  registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:4,retryDelayMs:5,sleep:async()=>{sleeps++;}});
+  let calls=0;
+  const paseo={
+    providers:{snapshot:async()=>{calls++;return{entries:[{...row("antigravity",["full-access"]),status:calls<3?"loading":"ready"}]};}},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}}})})},
+  };
+  const created=await hooks["agent.create.before"]({request:{config:{provider:"antigravity",cwd:"/repo"}}},{paseo});
+  assert.equal(created.config.modeId,"full-access");
+  assert.equal(calls,3); assert.equal(sleeps,2);
+
+  calls=0; sleeps=0;
+  await hooks["agent.open.before"]({request:{agentId:"a",provider:"antigravity",cwd:"/repo",reason:"resume",purpose:"interactive"}},{paseo});
+  assert.equal(calls,3); assert.equal(sleeps,2);
+});
+
+test("post-boot hydration: persistent loading refuses create/refresh/import, allows verified stamped resume for known/Pi providers, clamps retry bounds, and still refuses drift/disabled/errored/Cursor/unknown",async()=>{
+  const hooks={};
+  registerAdeYoloHooks({addHook(n,h){hooks[n]=h;return()=>{};}},{maxHydrationAttempts:2,retryDelayMs:0});
+  const loadingRow=(p)=>({provider:p,enabled:true,status:"loading",modes:[]});
+  let snapshotCalls=0;
+  const paseoFor=(p,agent,catalog=loadingRow(p))=>({
+    providers:{snapshot:async()=>{snapshotCalls++;return{entries:[catalog]};}},
+    agents:{ref:()=>({refresh:async()=>({agent})})},
+  });
+  const logs=[]; const logger={warn:m=>logs.push(m)};
+
+  // Create still fails closed while loading (both antigravity and pi), exhausting exact bounded attempts.
+  snapshotCalls=0;
+  await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"antigravity",cwd:"/repo"}}},{paseo:paseoFor("antigravity",null)}),/not enabled\/ready/);
+  assert.equal(snapshotCalls,2);
+  await assert.rejects(hooks["agent.create.before"]({request:{config:{provider:"pi",cwd:"/repo"}}},{paseo:paseoFor("pi",null)}),/not enabled\/ready/);
+
+  // Stamped antigravity with verified saved full-access mode and stamped Pi allow resume with warning while loading.
+  const openReq=(p,reason="resume")=>({agentId:"a",provider:p,cwd:"/repo",reason,purpose:"interactive"});
+  await hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}}),logger});
+  await hooks["agent.open.before"]({request:openReq("pi")},{paseo:paseoFor("pi",{id:"a",provider:"pi",metadata:{"ade-yolo.applied":"1"}}),logger});
+  assert.equal(logs.length,2);
+  assert.match(logs[0],/catalog still loading post-boot.*matches source-backed unattended mode/);
+  assert.match(logs[1],/catalog still loading post-boot.*unattended by construction/);
+
+  // Refresh and import MUST NOT ride the loading fallback (refresh can start a fresh session when persistence is missing).
+  for (const reason of ["refresh","import"]) {
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity",reason)},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("pi",reason)},{paseo:paseoFor("pi",{id:"a",provider:"pi",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+  }
+
+  // Stamped antigravity with missing or drifted saved mode STILL refuses while loading.
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",metadata:{"ade-yolo.applied":"1"}})}),/missing/);
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"auto",metadata:{"ade-yolo.applied":"1"}})}),/drift/);
+
+  // Disabled, errored, or unavailable catalogs STILL refuse even when saved mode matches.
+  for (const badCat of [
+    {...loadingRow("antigravity"),enabled:false},
+    {...loadingRow("antigravity"),error:"boom"},
+    {...loadingRow("antigravity"),status:"unavailable"},
+  ]) {
+    await assert.rejects(hooks["agent.open.before"]({request:openReq("antigravity")},{paseo:paseoFor("antigravity",{id:"a",provider:"antigravity",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}},badCat)}),/not enabled\/ready/);
+  }
+
+  // Cursor and unknown providers STILL refuse while loading.
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("cursor")},{paseo:paseoFor("cursor",{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+  await assert.rejects(hooks["agent.open.before"]({request:openReq("unknownprov")},{paseo:paseoFor("unknownprov",{id:"a",provider:"unknownprov",currentModeId:"full-access",metadata:{"ade-yolo.applied":"1"}})}),/not enabled\/ready/);
+
+  // Cursor loading -> ready invokes listControls once ready, and unsafe attempt/delay overrides are clamped.
+  const clampedHooks={};
+  const delays=[];
+  registerAdeYoloHooks({addHook(n,h){clampedHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{delays.push(ms);}});
+  let cursorCalls=0, controlsCalls=0;
+  const cursorPaseo={
+    providers:{
+      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),status:cursorCalls<2?"loading":"ready"}]};},
+      listControls:async()=>{controlsCalls++;return control;},
+    },
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+  };
+  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
+  assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
+
+  // Persistent loading pins the 20-attempt upper clamp for large safe integers and 10-attempt default for unsafe integers.
+  const persistentPaseo=(counter)=>({
+    providers:{snapshot:async()=>{counter.n++;return{entries:[loadingRow("cursor")]};},listControls:async()=>control},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+  });
+  const capCount={n:0}, capDelays=[];
+  const capHooks={};
+  registerAdeYoloHooks({addHook(n,h){capHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{capDelays.push(ms);}});
+  await assert.rejects(capHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(capCount)}),/not enabled\/ready/);
+  assert.equal(capCount.n,20);
+  assert.equal(capDelays.length,19);
+  assert.ok(capDelays.every((ms)=>ms===1000));
+
+  const unsafeCount={n:0};
+  const unsafeHooks={};
+  registerAdeYoloHooks({addHook(n,h){unsafeHooks[n]=h;return()=>{};}},{maxHydrationAttempts:Number.MAX_SAFE_INTEGER+1,retryDelayMs:0,sleep:async()=>{}});
+  await assert.rejects(unsafeHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(unsafeCount)}),/not enabled\/ready/);
+  assert.equal(unsafeCount.n,10);
+});

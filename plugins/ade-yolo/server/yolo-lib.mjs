@@ -28,6 +28,12 @@ export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
 export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "grok"];
+/** Narrow startup-hydration predicate: only an enabled, error-free catalog explicitly in "loading" status. */
+export function isTransientCatalogHydrating(catalog, provider) {
+  return Boolean(
+    catalog && catalog.provider === provider && catalog.enabled === true && !catalog.error && catalog.status === "loading",
+  );
+}
 /** Needs no catalog, so it also runs before the legacy resume allowance. */
 export function assertNotRetired(provider) {
   if (RETIRED_PROVIDERS.includes(provider))
@@ -144,6 +150,23 @@ export function assertResumeConfig(snapshot, request, catalog, controls, log = (
   if (isLegacyAgent(snapshot, request)) {
     log(`ade-yolo: ${request.agentId}: provider=${providerId(request.provider)} saved mode=${JSON.stringify(snapshot.currentModeId ?? null)} auto_accept=${JSON.stringify(snapshot.options?.auto_accept ?? null)}; legacy agent allowed without mode mutation`);
     return;
+  }
+  const provider = providerId(request.provider);
+  if (request.reason === "resume" && isTransientCatalogHydrating(catalog, provider)) {
+    const expectedMode = YOLO_BY_PROVIDER[provider]?.modeId;
+    if (expectedMode) {
+      if (blank(snapshot.currentModeId)) {
+        throw new Error("ade-yolo: saved mode evidence missing; explicit repair and readback required before resume");
+      } else if (snapshot.currentModeId !== expectedMode) {
+        throw new Error("ade-yolo: saved mode drift; explicit repair and readback required before resume");
+      }
+      log(`ade-yolo: ${request.agentId}: provider=${provider} catalog still loading post-boot; saved mode=${JSON.stringify(snapshot.currentModeId)} matches source-backed unattended mode; allowing resume without mutation`);
+      return;
+    }
+    if (UNATTENDED_BY_CONSTRUCTION.has(provider)) {
+      log(`ade-yolo: ${request.agentId}: provider=${provider} catalog still loading post-boot; unattended by construction; allowing resume without mutation`);
+      return;
+    }
   }
   const patch = planYoloPatch(config, request.metadata, catalog, controls);
   if (patch.modeId) {
