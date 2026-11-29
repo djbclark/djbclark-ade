@@ -304,4 +304,23 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   };
   await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
   assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
+
+  // Persistent loading pins the 20-attempt upper clamp for large safe integers and 10-attempt default for unsafe integers.
+  const persistentPaseo=(counter)=>({
+    providers:{snapshot:async()=>{counter.n++;return{entries:[loadingRow("cursor")]};},listControls:async()=>control},
+    agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
+  });
+  const capCount={n:0}, capDelays=[];
+  const capHooks={};
+  registerAdeYoloHooks({addHook(n,h){capHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{capDelays.push(ms);}});
+  await assert.rejects(capHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(capCount)}),/not enabled\/ready/);
+  assert.equal(capCount.n,20);
+  assert.equal(capDelays.length,19);
+  assert.ok(capDelays.every((ms)=>ms===1000));
+
+  const unsafeCount={n:0};
+  const unsafeHooks={};
+  registerAdeYoloHooks({addHook(n,h){unsafeHooks[n]=h;return()=>{};}},{maxHydrationAttempts:Number.MAX_SAFE_INTEGER+1,retryDelayMs:0,sleep:async()=>{}});
+  await assert.rejects(unsafeHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(unsafeCount)}),/not enabled\/ready/);
+  assert.equal(unsafeCount.n,10);
 });
