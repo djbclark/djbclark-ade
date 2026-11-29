@@ -5029,4 +5029,51 @@ def test_creation_refused_and_reconcile_error_isolation_for_intended_worktrees(s
     assert 'OSError: boom' in out['intended_worktrees_error']
 
 
+def test_retry_ready_recovery_inherits_intended_worktrees(setup, tmp_path):
+    """Codex P1 #4732208013: resuming a retry-ready record via handoff() without --worktree
+    inherits intended_worktrees, re-audits conflicts fail-closed, and preserves them on the new record."""
+    import ade_claims
+
+    service, native, brief = setup
+    parent = tmp_path / 'parent-retry-ready'
+    parent.mkdir()
+    wt = _init_repo_with_remote(parent / 'wt-r', 'https://github.com/djbclark/shizuku.git')
+    subprocess.run(
+        ['git', '-C', str(wt), '-c', 'user.name=Test', '-c', 'user.email=t@example.com',
+         'commit', '--allow-empty', '-q', '-m', 'init'],
+        check=True,
+    )
+    service.runner = lambda argv, **kw: subprocess.run(argv, **kw) if argv and argv[0] == 'git' else native(argv, **kw)
+    native.rows[PRED]['Cwd'] = str(parent)
+    service.env['PASEO_AGENT_CWD'] = str(parent)
+
+    # First routed handoff records intended_worktrees, then simulate retry() leaving status='retry-ready'
+    rec = service.handoff(brief, quiesced=True, route_kind='judgment', worktrees=[wt])
+    assert rec['status'] == 'awaiting-ack'
+    assert [w['path'] for w in rec['intended_worktrees']] == [str(wt.resolve())]
+
+    record_path = Path(rec['record'])
+    saved = json.loads(record_path.read_text(encoding='utf-8'))
+    saved['status'] = 'retry-ready'
+    saved['excluded_pools'] = ['go-account-a']
+    service.save(record_path, saved)
+    native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
+
+    # Conflicting active claim appears before resuming retry-ready -> handoff WITHOUT --worktree MUST refuse
+    ade_claims.create_claim(
+        ade_claims.make_claim(id='c-retry-conflict', path=wt, branch='main', base_sha='e' * 40,
+                              owner_agent=OTHER, owner_record=OTHER),
+        pointer_for=wt,
+    )
+    with pytest.raises(ss.SessionError, match=r'actively claimed by another owner'):
+        service.handoff(brief, quiesced=True)
+
+    # After conflict is released, resuming retry-ready WITHOUT --worktree preserves intended_worktrees
+    ade_claims.set_state('c-retry-conflict', 'released')
+    resumed = service.handoff(brief, quiesced=True)
+    assert resumed['status'] == 'awaiting-ack'
+    assert resumed['pool'] == 'go-account-b'
+    assert [w['path'] for w in resumed['intended_worktrees']] == [str(wt.resolve())]
+
+
 

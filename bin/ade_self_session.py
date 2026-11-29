@@ -1180,10 +1180,10 @@ class Service:
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing.get('route_kind', route_kind)
                 if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
-                    inherited_wts = [
-                        Path(w['path']) for w in existing['intended_worktrees']
+                    inherited_wts = self._normalize_worktree_inputs([
+                        w['path'] for w in existing['intended_worktrees']
                         if isinstance(w, dict) and isinstance(w.get('path'), str) and w['path']
-                    ]
+                    ])
                     if inherited_wts:
                         explicit_worktrees = inherited_wts
                 existing = None
@@ -1197,6 +1197,13 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing['route_kind']
+                if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
+                    inherited_wts = self._normalize_worktree_inputs([
+                        w['path'] for w in existing['intended_worktrees']
+                        if isinstance(w, dict) and isinstance(w.get('path'), str) and w['path']
+                    ])
+                    if inherited_wts:
+                        explicit_worktrees = inherited_wts
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
