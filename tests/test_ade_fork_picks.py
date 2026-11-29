@@ -108,14 +108,19 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 31
+    assert len(by_id) == 32
     for b6_id, sha in (
-        ("paseo-antigravity-deferred-queue-deadlock", "c95c5b0a739f9603ba8b34d90300df7dd19ff314"),
-        ("paseo-durable-agent-message-inbox", "35023a18ec18b3130f88b13fcbe79a541c5ff7f9"),
+        ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"),
+        ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2"),
     ):
         assert by_id[b6_id]["targets"] == ["desktop-build-6", "android-build-6"]
         assert by_id[b6_id]["status"] == "queued"
         assert by_id[b6_id]["expected_head"] == sha
+    naq = by_id["paseo-non-agent-message-queue"]
+    assert naq["commit"] == "9933a302bf9a32ad96a960526c33d8840c247c01"
+    assert naq["targets"] == ["desktop-build-6", "android-build-6"]
+    assert naq["status"] == "queued"
+    assert naq["order"] < by_id["paseo-durable-agent-message-inbox"]["order"]
     assert by_id["paseo-batch-unistyles-web"]["pr"] == 10605
     assert by_id["paseo-batch-unistyles-web"]["status"] == "dropped"
     for pid, pr_num in (
