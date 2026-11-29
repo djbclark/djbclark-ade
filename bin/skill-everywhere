@@ -426,7 +426,7 @@ render_copy() {  # render_copy <src> <out>; refuses (rc 1, nothing copied) a sou
 >
 > ${SKILL_EVERYWHERE_GROKBOT_NOTE}}" \
   gawk 'n < 2 && /^---[[:space:]]*$/ { n++; print; if (n == 2) print "\n" ENVIRON["BANNER"]; next } { print }' \
-    "$2/SKILL.md" >"$2/SKILL.md.new" && mv "$2/SKILL.md.new" "$2/SKILL.md"
+    "$2/SKILL.md" >"$2/SKILL.md.new" && mv "$2/SKILL.md.new" "$2/SKILL.md" || return 1
   # Grok Bot installs every skill as ade-<name>; rewrite sibling ../<other>/ links so they still resolve.
   local src_parent sib sib_name md
   src_parent=$(dirname "$1")
@@ -446,7 +446,7 @@ render_copy() {  # render_copy <src> <out>; refuses (rc 1, nothing copied) a sou
                 $0 = substr($0, i + length(from))
               }
               print out $0
-            }' "$md" >"$md.new" && mv "$md.new" "$md"
+            }' "$md" >"$md.new" && mv "$md.new" "$md" || return 1
         fi
       done < <(find "$2" -type f -name '*.md' -print0)
     done
