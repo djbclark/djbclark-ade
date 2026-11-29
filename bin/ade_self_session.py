@@ -2198,11 +2198,11 @@ class Service:
                 if actual_home != default_home:
                     cmd_parts.append(f'PASEO_HOME={shlex.quote(str(self.home))}')
                 cmd_parts.append(shlex.quote(_resolve_sibling('ade-transcript-capture')))
-                cmd_parts.append('capture')
-                cmd_parts.append(shlex.quote(predecessor))
                 raw_capture_dir = (self.env.get('ADE_TRANSCRIPT_CAPTURE_DIR') or '').strip()
                 if raw_capture_dir:
                     cmd_parts.extend(('--store-dir', shlex.quote(str(Path(raw_capture_dir).expanduser()))))
+                cmd_parts.append('capture')
+                cmd_parts.append(shlex.quote(predecessor))
                 recovery_cmd = ' '.join(cmd_parts)
                 info['recoverable'] = True
                 info['recovery'] = recovery_cmd

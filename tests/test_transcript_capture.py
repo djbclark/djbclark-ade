@@ -671,10 +671,16 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
     assert out["transcript_capture"]["status"] == "error"
     assert "DaemonError" in out["transcript_capture"]["error"]
     assert out["transcript_capture"]["recoverable"] is True
-    assert "ade-transcript-capture" in out["transcript_capture"]["recovery"]
-    assert pred_id in out["transcript_capture"]["recovery"]
-    assert f"PASEO_HOME={paseo_home}" in out["transcript_capture"]["recovery"]
-    assert f"--store-dir {capture_dir}" in out["transcript_capture"]["recovery"]
+    recovery = out["transcript_capture"]["recovery"]
+    assert "ade-transcript-capture" in recovery
+    import shlex
+    rec_tokens = shlex.split(recovery)
+    assert rec_tokens[0] == f"PASEO_HOME={paseo_home}"
+    # Verify the emitted recovery command actually parses with ade-transcript-capture's real argparse CLI
+    parsed = cap._build_parser().parse_args(rec_tokens[2:])
+    assert parsed.cmd == "capture"
+    assert parsed.store_dir == capture_dir
+    assert parsed.agent_id == pred_id
     assert any("retirement is NOT blocked" in line and pred_id in line for line in progress_lines)
 
     out2 = svc.finish(target, stable=0, timeout=0)

@@ -1062,6 +1062,8 @@ class WsClient:
                 "owned_subscriptions": True,
                 "all_providers": True,
                 "explicit_event_subscriptions": True,
+                "timeline_notifications": True,
+                "plugin_timeline_items": True,
             },
         }
         if self._auth:
