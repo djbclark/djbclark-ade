@@ -90,8 +90,8 @@ DEFAULT_COOLDOWN_S = 60.0
 MAX_COOLDOWN_S = 3600.0
 ORPHAN_MIN_AGE_S = 600.0
 
-DEFAULT_FETCH_BIN = os.path.expanduser("~/src/xvm-debian-howto/scripts/mitnet-routing/fetch.py")
-DEFAULT_BROWSER_BIN = os.path.expanduser("~/src/xvm-debian-howto/scripts/mitnet-routing/browserfetch.py")
+DEFAULT_FETCH_BIN = os.path.expanduser("~/src/mitnet-journals-proxy/scripts/mitnet-routing/fetch.py")
+DEFAULT_BROWSER_BIN = os.path.expanduser("~/src/mitnet-journals-proxy/scripts/mitnet-routing/browserfetch.py")
 DEFAULT_STATE_DIR = os.path.expanduser("~/.local/state/firecrawl-mit-bridge")
 DEFAULT_SOCKS_HOST = "127.0.0.1"
 DEFAULT_SOCKS_PORT = 18830
