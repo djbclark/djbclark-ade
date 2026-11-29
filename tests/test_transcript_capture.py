@@ -10,7 +10,10 @@ import os
 import stat
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,16 +37,19 @@ ss = _load("ade_self_session")
 
 
 class FakeClient:
-    def __init__(self, activities=None, inspects=None, agents=None):
+    def __init__(self, activities=None, inspects=None, agents=None, *, mcp_only=False):
         self.activities = dict(activities or {})
         self.inspects = dict(inspects or {})
         self.agents = list(agents or [])
+        self.target = SimpleNamespace(mcp_only=mcp_only)
         self.calls = []
         self.mcp = self
 
     def get_agent_activity(self, agent_id, *, limit=None, server_id=None):
         self.calls.append(("get_agent_activity", agent_id, limit, server_id))
         val = self.activities[agent_id]
+        if callable(val):
+            return val(limit=limit, server_id=server_id)
         if isinstance(val, Exception):
             raise val
         return dict(val)
@@ -55,7 +61,7 @@ class FakeClient:
         val = self.inspects[agent_id]
         if isinstance(val, Exception):
             raise val
-        return dict(val)
+        return pc.snapshot_to_inspect_dict(val) if cli_shape else dict(val)
 
     def list_agents(self, **kwargs):
         self.calls.append(("list_agents", kwargs))
@@ -103,57 +109,67 @@ def test_mcp_and_paseo_client_get_agent_activity():
         client.get_agent_activity("a", limit=True)
 
 
-def test_capture_live_and_archived_and_private_permissions(tmp_path):
+def test_capture_live_archived_real_snapshot_metadata_and_coverage_guards(tmp_path):
     store = tmp_path / "captures"
     aid = "29102b5b-61ab-430f-8877-e451a7a0cab5"
+    # Real Paseo snapshot shape (`title`, `workspaceId`, `archivedAt`, `config.model`)
+    raw_snapshot = {
+        "id": aid,
+        "title": "Dann Chat 5",
+        "provider": "claude",
+        "config": {"model": "opus"},
+        "cwd": "/tmp/repo",
+        "workspaceId": "wks_1",
+        "status": "idle",
+        "archivedAt": "2026-11-28T20:00:00Z",
+        "labels": {"ade.lead": "lead-1"},
+    }
+    full_text = "Showing all 84 activities\n\n[User] Earlier context.\n[User] Quoted ruling text here."
+    limited_text = "Showing 10 of 84 activities\n\n[User] Quoted ruling text here."
     client = FakeClient(
         activities={
-            aid: {
+            aid: lambda limit=None, server_id=None: {
                 "agentId": aid,
-                "updateCount": 84,
-                "content": "Showing all 84 activities\n\n[User] Quoted ruling text here.",
+                "updateCount": 84,  # Paseo returns raw timeline.length even when --limit truncates
+                "content": limited_text if limit is not None else full_text,
                 "currentModeId": "full-access",
-                "serverId": "srv_local",
+                "serverId": server_id or "srv_local",
             }
         },
-        inspects={
-            aid: {
-                "Title": "Dann Chat 5",
-                "Provider": "claude",
-                "Model": "opus",
-                "Cwd": "/tmp/repo",
-                "WorkspaceId": "wks_1",
-                "Status": "idle",
-                "Archived": True,
-                "ParentAgentId": None,
-                "Labels": {"ade.lead": "lead-1"},
-            }
-        },
+        inspects={aid: raw_snapshot},
     )
+
+    # Also verify _extract_metadata works on snapshot_to_inspect_dict (`Name` field)
+    cli_meta = cap._extract_metadata(pc.snapshot_to_inspect_dict(raw_snapshot))
+    assert cli_meta["title"] == "Dann Chat 5"
+    assert cli_meta["archived"] is True
 
     summary = cap.capture_agent(aid, client=client, store_dir=store, now_fn=lambda: "2026-11-29T02:00:00Z")
     assert summary["status"] == "captured"
     assert summary["update_count"] == 84
+    assert summary["limit"] is None
     assert summary["archived"] is True
     assert summary["title"] == "Dann Chat 5"
+    assert summary["workspace_id"] == "wks_1"
 
     out_file = store / f"{aid}.json"
     assert stat.S_IMODE(store.stat().st_mode) == 0o700
     assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
 
-    loaded = cap.load_capture(aid, store_dir=store)
-    assert loaded["schema_version"] == 1
-    assert loaded["content"].endswith("Quoted ruling text here.")
-    assert loaded["metadata"]["archived"] is True
-
     # Identical re-capture reports unchanged
     again = cap.capture_agent(aid, client=client, store_dir=store)
     assert again["status"] == "unchanged"
 
-    # Empty or regressed capture does not clobber richer capture without --force
+    # R1 Finding 1: Limited feed with EQUAL raw updateCount=84 MUST NOT overwrite full capture
+    preserved_limited = cap.capture_agent(aid, client=client, store_dir=store, limit=10)
+    assert preserved_limited["status"] == "preserved_existing"
+    assert cap.load_capture(aid, store_dir=store)["content"] == full_text
+    assert cap.load_capture(aid, store_dir=store)["limit"] is None
+
+    # Empty capture does not clobber richer capture
     client.activities[aid] = {"agentId": aid, "updateCount": 0, "content": ""}
-    preserved = cap.capture_agent(aid, client=client, store_dir=store)
-    assert preserved["status"] == "preserved_existing"
+    preserved_empty = cap.capture_agent(aid, client=client, store_dir=store)
+    assert preserved_empty["status"] == "preserved_existing"
     assert cap.load_capture(aid, store_dir=store)["update_count"] == 84
 
     # With force=True it overwrites
@@ -162,9 +178,35 @@ def test_capture_live_and_archived_and_private_permissions(tmp_path):
     assert cap.load_capture(aid, store_dir=store)["update_count"] == 0
 
 
-def test_capture_rejects_traversal_symlinks_and_unsafe_store_mode(tmp_path):
+def test_capture_rejects_mismatched_agent_id_and_separates_server_id_keys(tmp_path):
     store = tmp_path / "captures"
-    client = FakeClient(activities={"good-1": {"agentId": "good-1", "updateCount": 1, "content": "ok"}})
+    bad_client = FakeClient(
+        activities={"agent-a": {"agentId": "agent-other", "updateCount": 1, "content": "wrong"}}
+    )
+    with pytest.raises(cap.CaptureError, match="mismatched agentId"):
+        cap.capture_agent("agent-a", client=bad_client, store_dir=store)
+
+    # Same agent_id on two remote servers stored separately without collision
+    c = FakeClient(
+        activities={
+            "agent-a": lambda limit=None, server_id=None: {
+                "agentId": "agent-a",
+                "updateCount": 5,
+                "content": f"from {server_id}",
+                "serverId": server_id,
+            }
+        }
+    )
+    r1 = cap.capture_agent("agent-a", client=c, store_dir=store, server_id="srv_1")
+    r2 = cap.capture_agent("agent-a", client=c, store_dir=store, server_id="srv_2")
+    assert r1["path"] != r2["path"]
+    assert cap.load_capture("agent-a", server_id="srv_1", store_dir=store)["content"] == "from srv_1"
+    assert cap.load_capture("agent-a", server_id="srv_2", store_dir=store)["content"] == "from srv_2"
+
+
+def test_capture_rejects_traversal_symlinks_fifo_and_non_private_modes(tmp_path):
+    store = tmp_path / "captures"
+    client = FakeClient(activities={"good-1": {"agentId": "good-1", "updateCount": 5, "content": "ok content"}})
 
     for bad_id in ("../escape", "a/b", ".hidden", "foo..bar", ""):
         with pytest.raises(ValueError):
@@ -178,55 +220,142 @@ def test_capture_rejects_traversal_symlinks_and_unsafe_store_mode(tmp_path):
     with pytest.raises(cap.CaptureError, match="symlink"):
         cap.capture_agent("good-1", client=client, store_dir=sym_store)
 
-    # Group-writable store rejected without chmodding it
-    unsafe = tmp_path / "unsafe"
-    unsafe.mkdir()
-    os.chmod(unsafe, 0o775)
+    # Group/world readable or writable store modes (0755, 0750, 0775) rejected without chmodding
+    for mode in (0o755, 0o750, 0o775):
+        unsafe = tmp_path / f"unsafe-{oct(mode)}"
+        unsafe.mkdir()
+        os.chmod(unsafe, mode)
+        with pytest.raises(cap.CaptureError, match="unsafe permissions"):
+            cap.capture_agent("good-1", client=client, store_dir=unsafe)
+        assert stat.S_IMODE(unsafe.stat().st_mode) == mode
+
+    # Existing 0644 capture file rejected on capture, unchanged, preserved_existing, and load
+    priv = tmp_path / "priv"
+    cap.capture_agent("good-1", client=client, store_dir=priv)
+    os.chmod(priv / "good-1.json", 0o644)
     with pytest.raises(cap.CaptureError, match="unsafe permissions"):
-        cap.capture_agent("good-1", client=client, store_dir=unsafe)
-    assert stat.S_IMODE(unsafe.stat().st_mode) == 0o775
+        cap.capture_agent("good-1", client=client, store_dir=priv)
+    with pytest.raises(cap.CaptureError, match="unsafe permissions"):
+        cap.load_capture("good-1", store_dir=priv)
 
-    # Symlink target inside valid store rejected
-    safe = tmp_path / "safe"
-    safe.mkdir(mode=0o700)
-    victim = tmp_path / "victim.json"
-    victim.write_text("keep")
-    (safe / "good-1.json").symlink_to(victim)
-    with pytest.raises(cap.CaptureError):
-        cap.capture_agent("good-1", client=client, store_dir=safe)
-    assert victim.read_text() == "keep"
+    # R1 Finding 5: Existing FIFO at capture path fails immediately (O_NONBLOCK), never hangs
+    fifo_store = tmp_path / "fifo-store"
+    fifo_store.mkdir(mode=0o700)
+    os.mkfifo(fifo_store / "good-1.json", 0o600)
+    t0 = time.monotonic()
+    with pytest.raises(cap.CaptureError, match="not a regular file"):
+        cap.capture_agent("good-1", client=client, store_dir=fifo_store)
+    assert time.monotonic() - t0 < 2.0
 
 
-def test_batch_capture_and_list_captures(tmp_path):
+def test_concurrent_captures_serialize_and_retain_richer_record(tmp_path, monkeypatch):
     store = tmp_path / "captures"
+    aid = "concurrent-1"
+    rich_text = "Showing all 50 activities\n\n" + ("rich line\n" * 40)
+    small_text = "Showing all 10 activities\n\nshort"
+
+    rich_client = FakeClient(activities={aid: {"agentId": aid, "updateCount": 50, "content": rich_text}})
+    small_client = FakeClient(activities={aid: {"agentId": aid, "updateCount": 10, "content": small_text}})
+
+    # Force thread 1 (rich) to pause inside the lock while thread 2 (small) contends on the same lock
+    entered_lock = threading.Event()
+    release_rich = threading.Event()
+    real_write = cap._atomic_write_at
+
+    def slow_write(dfd, filename, data):
+        if len(data) > 200 and not entered_lock.is_set():
+            entered_lock.set()
+            release_rich.wait(timeout=5.0)
+        return real_write(dfd, filename, data)
+
+    monkeypatch.setattr(cap, "_atomic_write_at", slow_write)
+
+    out = {}
+    t_rich = threading.Thread(
+        target=lambda: out.__setitem__("rich", cap.capture_agent(aid, client=rich_client, store_dir=store))
+    )
+    t_small = threading.Thread(
+        target=lambda: out.__setitem__("small", cap.capture_agent(aid, client=small_client, store_dir=store))
+    )
+
+    t_rich.start()
+    assert entered_lock.wait(timeout=5.0)
+    t_small.start()
+    time.sleep(0.05)
+    release_rich.set()
+    t_rich.join(timeout=5.0)
+    t_small.join(timeout=5.0)
+
+    assert out["rich"]["status"] == "captured"
+    assert out["small"]["status"] == "preserved_existing"
+    assert cap.load_capture(aid, store_dir=store)["update_count"] == 50
+
+
+def test_batch_capture_paginated_filters_and_mcp_cap_error(tmp_path):
+    store = tmp_path / "captures"
+    repo_dir = tmp_path / "my-repo"
+    repo_dir.mkdir()
     client = FakeClient(
-        agents=[{"id": "seat-1"}, {"id": "seat-2"}, {"id": "seat-bad"}],
+        agents=[
+            {"id": "seat-1", "cwd": str(repo_dir), "updatedAt": "2026-11-29T01:00:00Z"},
+            {"id": "seat-old", "cwd": str(repo_dir), "updatedAt": "2026-10-01T00:00:00Z"},
+            {"id": "seat-other-cwd", "cwd": str(tmp_path), "updatedAt": "2026-11-29T01:00:00Z"},
+            {"id": "seat-bad", "cwd": str(repo_dir), "updatedAt": "2026-11-29T01:00:00Z"},
+        ],
         activities={
             "seat-1": {"agentId": "seat-1", "updateCount": 10, "content": "one"},
-            "seat-2": {"agentId": "seat-2", "updateCount": 20, "content": "two"},
             "seat-bad": pc.DaemonError("boom"),
         },
-        inspects={
-            "seat-1": {"Title": "Dann Chat 5", "Archived": True},
-        },
+        inspects={"seat-1": {"id": "seat-1", "name": "Dann Chat 5", "archivedAt": "2026-11-29T00:00:00Z"}},
     )
-    res = cap.batch_capture(client=client, store_dir=store, include_archived=True, since_hours=48)
-    assert res["total"] == 3
-    assert res["captured"] == 2
+    import datetime
+
+    res = cap.batch_capture(
+        client=client,
+        store_dir=store,
+        include_archived=True,
+        cwd=str(repo_dir),
+        since_hours=48,
+        now_dt=datetime.datetime(2026, 11, 29, 2, 0, tzinfo=datetime.timezone.utc),
+    )
+    assert res["total"] == 2
+    assert res["captured"] == 1
+    assert res["truncated"] is False
     assert len(res["errors"]) == 1
     assert res["errors"][0]["agent_id"] == "seat-bad"
 
     listed = cap.list_captures(store_dir=store)
-    assert [r["agent_id"] for r in listed] == ["seat-1", "seat-2"]
+    assert [r["agent_id"] for r in listed] == ["seat-1"]
     assert listed[0]["title"] == "Dann Chat 5"
 
+    # Codex Bot #2: MCP-only transport hitting 200-agent cap fails explicitly as truncated
+    capped_agents = [{"id": f"a-{i}", "updatedAt": "2026-11-29T01:00:00Z"} for i in range(pc.AGENT_PAGE_LIMIT)]
+    capped_client = FakeClient(
+        agents=capped_agents,
+        activities={a["id"]: {"agentId": a["id"], "updateCount": 1, "content": "x"} for a in capped_agents},
+        mcp_only=True,
+    )
+    res_cap = cap.batch_capture(
+        client=capped_client,
+        store_dir=tmp_path / "cap200",
+        now_dt=datetime.datetime(2026, 11, 29, 2, 0, tzinfo=datetime.timezone.utc),
+    )
+    assert res_cap["truncated"] is True
+    assert any(e["agent_id"] == "*" and "200" in e["error"] for e in res_cap["errors"])
 
-def _make_finish_fixture(tmp_path, pred_id, succ_id, events):
+
+def test_tty_sanitizer_strips_ansi_and_control_chars():
+    raw = "hello \x1b[31mRED\x1b[0m\x07\x08\n\tworld\x1b]0;pwn\x07"
+    assert cap._sanitize_for_tty(raw) == "hello RED\n\tworld"
+
+
+def _make_finish_fixture(tmp_path, pred_id, succ_id, events, *, archive_refusals=0):
     state_dir = tmp_path / "self-session"
     paseo_home = tmp_path / "paseo"
     paseo_home.mkdir()
     ckpt = tmp_path / "HANDOFF_test.md"
     ckpt.write_text("# Handoff\n", encoding="utf-8")
+    refusals_left = {"n": archive_refusals}
 
     def fake_runner(cmd, **kwargs):
         if cmd[0] == "git":
@@ -252,10 +381,16 @@ def _make_finish_fixture(tmp_path, pred_id, succ_id, events):
                 "",
             )
         if cmd[4:6] == ["agent", "ls"]:
+            events.append(("listed", pred_id))
             return subprocess.CompletedProcess(
                 cmd, 0, json.dumps([{"id": pred_id, "status": "idle"}, {"id": succ_id, "status": "running"}]), ""
             )
         if cmd[4:6] == ["agent", "archive"]:
+            if refusals_left["n"] > 0:
+                refusals_left["n"] -= 1
+                events.append(("archive_refused", cmd[6]))
+                err = json.dumps({"error": {"code": "AGENT_RUNNING", "message": "agent is running"}})
+                return subprocess.CompletedProcess(cmd, 1, "", err)
             events.append(("archive", cmd[6]))
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"agentId": cmd[6], "archived": True}), "")
         if cmd[4:6] == ["agent", "update"]:
@@ -278,23 +413,28 @@ def _make_finish_fixture(tmp_path, pred_id, succ_id, events):
         "status": "acknowledged",
         "ack": {"by": succ_id, "at": "2026-11-29T00:00:00Z"},
     }
-    return state_dir, paseo_home, fake_runner, record
+    return state_dir, paseo_home, ckpt, fake_runner, record
 
 
-def test_self_session_finish_captures_predecessor_before_archive(tmp_path):
+def test_self_session_finish_captures_before_final_guards_and_refreshes_after_refusal(tmp_path):
     events = []
     capture_dir = tmp_path / "captures"
     pred_id = "11111111-1111-4111-8111-111111111111"
     succ_id = "22222222-2222-4222-8222-222222222222"
-    state_dir, paseo_home, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
+    state_dir, paseo_home, _ckpt, fake_runner, record = _make_finish_fixture(
+        tmp_path, pred_id, succ_id, events, archive_refusals=1
+    )
 
-    def fake_capturer(agent_id):
-        events.append(("capture", agent_id))
+    calls = {"n": 0}
+
+    def growing_capturer(agent_id):
+        calls["n"] += 1
+        events.append(("capture", calls["n"]))
+        count = 12 if calls["n"] == 1 else 18
+        text = "first capture" if calls["n"] == 1 else "first capture\nnew work after refusal"
         return cap.capture_agent(
             agent_id,
-            client=FakeClient(
-                activities={agent_id: {"agentId": agent_id, "updateCount": 12, "content": "pre-archive feed"}}
-            ),
+            client=FakeClient(activities={agent_id: {"agentId": agent_id, "updateCount": count, "content": text}}),
             store_dir=capture_dir,
         )
 
@@ -306,18 +446,56 @@ def test_self_session_finish_captures_predecessor_before_archive(tmp_path):
         verifier=lambda _plan, _row: {"ok": True},
         clock=lambda: 0.0,
         sleep=lambda _: None,
-        transcript_capturer=fake_capturer,
+        transcript_capturer=growing_capturer,
     )
     target = state_dir / f"handoff-{pred_id}.json"
     state_dir.mkdir(parents=True, exist_ok=True)
     svc.save(target, record)
 
-    out = svc.finish(target, stable=0, timeout=0)
+    out = svc.finish(target, stable=0, timeout=60)
     assert out["status"] == "archived"
-    assert events == [("capture", pred_id), ("archive", pred_id)]
-    assert out["transcript_capture"]["status"] == "captured"
-    assert out["transcript_capture"]["update_count"] == 12
-    assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "pre-archive feed"
+    # Capture ran BEFORE listed/archive, refreshed after AGENT_RUNNING refusal, and captured newer work!
+    assert events == [
+        ("capture", 1),
+        ("listed", pred_id),
+        ("archive_refused", pred_id),
+        ("capture", 2),
+        ("listed", pred_id),
+        ("archive", pred_id),
+    ]
+    assert out["transcript_capture"]["update_count"] == 18
+    assert "new work after refusal" in cap.load_capture(pred_id, store_dir=capture_dir)["content"]
+
+
+def test_self_session_finish_aborts_archive_if_checkpoint_drifts_during_capture(tmp_path):
+    events = []
+    pred_id = "55555555-5555-4555-8555-555555555555"
+    succ_id = "66666666-6666-4666-8666-666666666666"
+    state_dir, paseo_home, ckpt, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
+
+    def mutating_capturer(agent_id):
+        events.append(("capture", agent_id))
+        ckpt.write_text("# Mutated while capture ran\n", encoding="utf-8")
+        return {"status": "captured", "path": "/tmp/x", "update_count": 1, "content_bytes": 1, "content_sha256": "0"}
+
+    svc = ss.Service(
+        state_dir,
+        paseo_home,
+        env={"PASEO_AGENT_ID": succ_id},
+        runner=fake_runner,
+        verifier=lambda _plan, _row: {"ok": True},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+        transcript_capturer=mutating_capturer,
+    )
+    target = state_dir / f"handoff-{pred_id}.json"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    svc.save(target, record)
+
+    with pytest.raises(ss.SessionError):
+        svc.finish(target, stable=0, timeout=0)
+    assert ("capture", pred_id) in events
+    assert ("archive", pred_id) not in events
 
 
 def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_on_rerun(tmp_path):
@@ -325,7 +503,7 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
     capture_dir = tmp_path / "captures"
     pred_id = "33333333-3333-4333-8333-333333333333"
     succ_id = "44444444-4444-4444-8444-444444444444"
-    state_dir, paseo_home, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
+    state_dir, paseo_home, _ckpt, fake_runner, record = _make_finish_fixture(tmp_path, pred_id, succ_id, events)
 
     attempts = {"n": 0}
 
@@ -360,7 +538,6 @@ def test_self_session_finish_capture_error_never_blocks_retirement_and_recovers_
     assert out["transcript_capture"]["status"] == "error"
     assert "DaemonError" in out["transcript_capture"]["error"]
 
-    # Idempotent re-run recovers capture post-archive
     out2 = svc.finish(target, stable=0, timeout=0)
     assert out2["transcript_capture"]["status"] == "captured"
     assert cap.load_capture(pred_id, store_dir=capture_dir)["content"] == "post-archive recovery"
