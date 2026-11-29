@@ -126,9 +126,7 @@ def ss_cmd(override: str | None = None) -> str:
 
 
 def _strip_single_trailing_newline(raw: bytes) -> bytes:
-    """Strip at most one broker framing newline (CRLF or LF), preserving payload whitespace."""
-    if raw.endswith(b"\r\n"):
-        return raw[:-2]
+    """Strip at most one broker framing LF, preserving payload CR and whitespace."""
     if raw.endswith(b"\n"):
         return raw[:-1]
     return raw
@@ -252,8 +250,16 @@ def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_r
     """Atomically stage, fchmod(private mode), fsync, and replace a private file (trusted parent dir)."""
     if not isinstance(mode, int) or mode <= 0 or (mode & ~0o700) != 0:
         raise StepError(EXIT_USAGE, f"atomic_write_private requires an owner-only mode (<=0o700), got {oct(mode) if isinstance(mode, int) else mode!r}")
+    enc_err: str | None = None
+    encoded = b""
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        enc_err = f"{type(exc).__name__}: {exc}"
+    if enc_err is not None:
+        raise StepError(EXIT_STORE, f"atomic write to {target} failed ({enc_err})")
     if dry_run:
-        say(f"  [dry-run] would write {target} ({len(content.encode('utf-8'))} bytes, mode {oct(mode)})")
+        say(f"  [dry-run] would write {target} ({len(encoded)} bytes, mode {oct(mode)})")
         return
     fd = -1
     tmp_name: str | None = None
@@ -263,7 +269,6 @@ def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_r
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
         os.fchmod(fd, mode)
-        encoded = content.encode("utf-8")
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(encoded)
@@ -271,7 +276,7 @@ def atomic_write_private(target: Path, content: str, *, mode: int = 0o600, dry_r
             os.fsync(fh.fileno())
         os.replace(tmp_name, target)
         replaced = True
-    except (OSError, UnicodeEncodeError) as exc:
+    except OSError as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
     finally:
         if fd >= 0:

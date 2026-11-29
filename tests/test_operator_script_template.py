@@ -160,11 +160,20 @@ def test_ss_get_error_paths_detach_causes_and_preserve_whitespace(tmp_path: Path
     assert exc_dec.value.__context__ is None
     assert "SECRET" not in str(exc_dec.value)
 
-    # 3. Single framing newline stripped, payload whitespace preserved on read; outer whitespace rejected on set.
+    # 3. Single framing LF stripped, payload whitespace and trailing CR preserved on read; outer whitespace rejected on set.
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir()
     ws_exe, _, _ = _make_fake_secretspec(ws_dir, stdout_val="  padded token  \n", exit_code=0)
     assert mod.ss_get("TEST_WS_SECRET", "ws read", secretspec_bin=str(ws_exe)) == "  padded token  "
+    cr_exe = tmp_path / "cr-ss"
+    cr_exe.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(b'token\\r\\n')\n",
+        encoding="utf-8",
+    )
+    cr_exe.chmod(0o700)
+    assert mod.ss_get("TEST_CR_SECRET", "cr read", secretspec_bin=str(cr_exe)) == "token\r"
     for bad_val in (" leading", "trailing ", "has\x00nul"):
         with pytest.raises(mod.StepError) as exc_ws:
             mod.ss_set("TEST_WS_SECRET", bad_val, "ws write", secretspec_bin=str(ws_exe))
@@ -190,13 +199,24 @@ def test_atomic_write_private_sets_0600_maps_setup_errors_and_cleans_temp(tmp_pa
         mod.atomic_write_private(blocker / "state.json", "{}")
     assert exc_mkdir.value.code == mod.EXIT_STORE
 
-    # Non-OS failure (surrogate UnicodeEncodeError) maps to EXIT_STORE and cleans up temp file.
+    # Invalid UTF-8 (lone surrogate) maps to EXIT_STORE in both dry-run and live paths without leaving temp files.
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
+    with pytest.raises(mod.StepError) as exc_dry_enc:
+        mod.atomic_write_private(clean_dir / "state.json", "\ud800", dry_run=True)
+    assert exc_dry_enc.value.code == mod.EXIT_STORE
     with pytest.raises(mod.StepError) as exc_enc:
         mod.atomic_write_private(clean_dir / "state.json", "\ud800")
     assert exc_enc.value.code == mod.EXIT_STORE
     assert list(clean_dir.iterdir()) == []
+
+    # Replace failure (target is a directory) maps to EXIT_STORE and cleans up the staged temp file.
+    dir_target = clean_dir / "existing-dir"
+    dir_target.mkdir()
+    with pytest.raises(mod.StepError) as exc_rep:
+        mod.atomic_write_private(dir_target, "{}")
+    assert exc_rep.value.code == mod.EXIT_STORE
+    assert list(clean_dir.iterdir()) == [dir_target]
 
 
 def test_cli_dry_run_and_live_notify_exit_codes(tmp_path: Path):
