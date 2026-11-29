@@ -108,7 +108,14 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 29
+    assert len(by_id) == 31
+    for b6_id, sha in (
+        ("paseo-antigravity-deferred-queue-deadlock", "c95c5b0a739f9603ba8b34d90300df7dd19ff314"),
+        ("paseo-durable-agent-message-inbox", "35023a18ec18b3130f88b13fcbe79a541c5ff7f9"),
+    ):
+        assert by_id[b6_id]["targets"] == ["desktop-build-6", "android-build-6"]
+        assert by_id[b6_id]["status"] == "queued"
+        assert by_id[b6_id]["expected_head"] == sha
     assert by_id["paseo-batch-unistyles-web"]["pr"] == 10605
     assert by_id["paseo-batch-unistyles-web"]["status"] == "dropped"
     for pid, pr_num in (

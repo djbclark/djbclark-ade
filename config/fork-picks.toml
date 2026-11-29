@@ -382,6 +382,34 @@ order = 72
 notes = "upstream PR https://github.com/getpaseo/paseo/pull/10768 (head 73967f6fb33e476ed602f05f1f067bb767b4ed80 -> Build 4 cherry-pick 0b243cc19ab37dedb65865fdca51ec5b93692ca3); coordinated with afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62) | desktop-build-4 landed 2026-11-27 (v0.17.5, djbclark fork 4, local/main-desktop-v0175-fork4-20261126 @ 6bde761055a4a75ef34ef1887a8cf11cb88b18cc, Fork Desktop Build run https://github.com/frdminc/paseo/actions/runs/45887540606, rev 19 SMOKE PASS live on bigmac, operator UI QA signed off 2026-11-28) | android-build-4 landed 2026-11-26 (release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.5-r1, run https://github.com/frdminc/paseo/actions/runs/45891827325, tag fork-android-v0.17.5-r1 @ 28d6c26ebd25b9a29d3e26b4220d9ccada1d0388, asset paseo-fork-v0.17.5-r1-arm64-v8a.apk sha256 b332aee5c5f9e60c94aa813f36e3061677831fd60b5a3f2be7a0aedf2961a699)"
 
 [[pick]]
+id = "paseo-antigravity-deferred-queue-deadlock"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "fix/antigravity-deferred-queue-deadlock"
+expected_head = "c95c5b0a739f9603ba8b34d90300df7dd19ff314"
+intent = "fix Antigravity deferred queue deadlock when queued turns wait on passive delivery"
+targets = ["desktop-build-6", "android-build-6"]
+status = "queued"
+upstream = "https://github.com/getpaseo/paseo/pull/11339"
+trial_required = false
+order = 73
+notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46282834941 , Adversary R3 APPROVE (0 blocking/security findings)"
+
+[[pick]]
+id = "paseo-durable-agent-message-inbox"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "fix/durable-agent-message-inbox"
+expected_head = "35023a18ec18b3130f88b13fcbe79a541c5ff7f9"
+intent = "durable agent message inbox so peer messages survive restarts and active-turn handoffs"
+targets = ["desktop-build-6", "android-build-6"]
+status = "queued"
+upstream = "https://github.com/getpaseo/paseo/pull/11346"
+trial_required = false
+order = 74
+notes = "operator-approved 2026-11-29 (build6-queue-durable-inbox-25dbd7ae, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/8436 , upstream PR https://github.com/getpaseo/paseo/pull/11346 ; fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46287328791 , Adversary R3 + R4 APPROVE (0 blocking/security findings)"
+
+[[pick]]
 id = "paseo-bump-wrangler-sharp-0-35"
 component = "paseo"
 repo = "frdminc/paseo"
