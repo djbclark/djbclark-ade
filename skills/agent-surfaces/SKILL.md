@@ -30,24 +30,35 @@ holds the session.
 
 ## Route by harness
 
-- **To a Paseo agent**: `paseo send --json --no-wait <id> --prompt '…'`. Ask
+- **To a Paseo agent (from a Paseo agent)**: `paseo send --json --no-wait <id> --prompt '…'`. Ask
   for `ack <your id>`; the queue is acceptance, not proof.
-- **To a herdr terminal agent** (Claude Code in a pane): message it, never type
+- **To a Paseo agent (from a herdr terminal agent)**: use `xmsg to-paseo --from-herdr <id> '…'`
+  (binds/reuses your own pane via `herdr-pi`/`herdr-generic` and stamps `PASEO_AGENT_ID` so the
+  target receives a verified `kind="agent-message"` and can reply directly via `paseo send`), or
+  if `herdr-harness` is unavailable for a Claude Code session, `xmsg to-paseo --reply-file <path>
+  --reply-name <SendMessage name> <id> '…'`. Never run bare `paseo send` without `PASEO_AGENT_ID`
+  or a reply route — it arrives as an anonymous `user-message` with no return address.
+- **To a herdr terminal agent** (Pi, Claude Code, Codex in a pane): message it, never type
   into its pane (the herdr skill's ADE rules say the same).
-  1. A local Claude session: `SendMessage` by the name `ListAgents` shows.
-  2. Any sender: an atomic reply file the *receiver* names in its own message
-     (`xmsg to-claude <path-it-named> '…'`; never an invented
+  1. **Preferred (`herdr-harness` / `paseo4herdr` bridge)**: resolve or bind the live pane
+     idempotently with `ID=$(xmsg herdr-bind --tab <label>)` (or `--pane` / `--terminal`), then
+     message it natively with `paseo send --json --no-wait "$ID" --prompt '…'`. No new process
+     is started and Pi receives prompts over its companion Unix socket.
+  2. Fallback for a local Claude session without `herdr-harness`: `SendMessage` by the name
+     `ListAgents` shows.
+  3. Fallback from any sender without `herdr-harness`: an atomic reply file the *receiver* names
+     in its own message (`xmsg to-claude <path-it-named> '…'`; never an invented
      `agent-reports/<id>/inbox/` path, which nobody reads: docs/cross-harness-messaging.md).
-  Ask for the reply on both routes (SendMessage and a reply file); an ack file is
+  Ask for the reply on both routes when using the file fallback (SendMessage and a reply file); an ack file is
   written only by the receiver. **Never `herdr agent prompt`, `send-keys` or
   `pane run` into an agent pane as a message**: the receiver sees operator
   keystrokes, and `pane run` has no blocked-dialog check, so its text would
   answer a permission card. Typing into a pane is for a pane the operator
   names, and answering a card stays the operator's call. If the session is not
-  reachable by either route, say so rather than typing.
-- **Which to drive**: drive the session on its own harness. Do not ask Paseo to
-  message a herdr session or herdr to message a Paseo agent; neither has the
-  other's id.
+  reachable by any route above, say so rather than typing.
+- **Which to drive**: drive the session on its own harness (or through its `herdr-pi` / `herdr-generic`
+  Paseo binding via `xmsg herdr-bind`). Do not ask Paseo to message an unbound herdr session by raw
+  pane ID or ask herdr to message a Paseo agent.
 
 ## The skills
 

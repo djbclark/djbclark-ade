@@ -1,12 +1,45 @@
 # Cross-harness messaging — reach an agent on another harness
 
-The verified two-way path between a Paseo agent (Pi included) and a local
-Claude Code session in herdr (or any non-Paseo terminal). There is no common
-message bus across Paseo, herdr, Hermes, Grok Bot and cloud agents today
-(Carried 112); this page is the pair of channels that do work, so neither side
-reaches for a broken one.
+The verified two-way paths between a Paseo agent (Pi included) and a local
+agent running in herdr (Pi, Claude Code, Codex, or any non-Paseo terminal).
+There is no common message bus across Paseo, herdr, Hermes, Grok Bot and cloud
+agents today (Carried 112); this page documents the channels that work, so
+neither side reaches for a broken one.
 
-Two rules make this work:
+## Preferred two-way path for Herdr agents (`herdr-harness` / `paseo4herdr`, 2026-11-29)
+
+When Paseo's `herdr-harness` (`paseo4herdr`) plugin is enabled (`herdr-pi` for Pi
+agents with the `paseo4herdr-pi-input.ts` companion; `herdr-generic` for other
+detected agents), any live Herdr agent tab can be bound **idempotently** to a
+real Paseo agent ID (no new process is started, and Pi prompts go over the
+companion's private `/tmp/pi-input-<pid>/sock` rather than terminal keystrokes):
+
+```sh
+# From Paseo (or any shell): bind or reuse the Paseo agent ID for a Herdr tab/pane
+AIUSE_ID=$(xmsg herdr-bind --tab aiuse-src)
+paseo send --json --no-wait "$AIUSE_ID" --prompt "hello… Please reply: ack $PASEO_AGENT_ID"
+
+# From inside a Herdr tab (Pi, Claude, Codex): bind/reuse own pane, stamp PASEO_AGENT_ID,
+# and deliver a verified kind="agent-message" with a direct Paseo reply ID
+xmsg to-paseo --from-herdr <paseo-agent-id> 'message…'
+```
+
+- `xmsg herdr-bind` accepts `--tab <label>`, `--pane <pane_id>`, `--terminal <terminal_id>`,
+  or `--self` (default when `HERDR_ENV=1` and `HERDR_PANE_ID` are set). It refuses plain
+  shell panes (never enables `allowShell`) and reuses an existing live binding labeled
+  `ade.herdr-terminal=<terminal_id>` instead of creating duplicates.
+- Because `xmsg to-paseo --from-herdr` stamps `PASEO_AGENT_ID=<bound-id>` on the `paseo send`
+  subprocess, the message arrives at the Paseo target as a verified `kind="agent-message"`
+  with `source-agent-id="<bound-id>"` instead of an anonymous `kind="user-message"` (and
+  defaults to `steer` rather than `interrupt`).
+- **Pi reload/restart note:** If a Pi agent runs `/reload`, `/new`, or restarts, its old
+  `herdr-pi` binding becomes read-only (while still appearing non-closed in Paseo); archive the
+  old chat (`paseo archive <old-id>`) and re-run `xmsg herdr-bind` (or pass `--fresh`) to
+  establish the fresh binding for the new session.
+
+## Fallback path without `herdr-harness` (local Claude Code scratchpad)
+
+Two rules make the file-based fallback work:
 
 1. **The reply path is always explicit in the message, never guessed.** A local
    Claude Code session names the exact file it is watching (its scratchpad);
@@ -86,8 +119,7 @@ operator names; answering an approval card stays the operator's call.
 
 ## Do not use
 
-- `paseo send` from a Paseo agent to a local Claude session: there is no such
-  target id.
-- `claude -p --session-id <id>` to reach a live session: it errors "already in
-  use".
+- `paseo send` from a Paseo agent to an unbound local session (no such target id until bound via `xmsg herdr-bind` with `herdr-harness`).
+- Bare `paseo send` from inside a Herdr tab with `PASEO_AGENT_ID` unset (arrives as an anonymous `user-message` with no reply address; use `xmsg to-paseo --from-herdr` or `xmsg to-paseo --reply-file … --reply-name …`).
+- `claude -p --session-id <id>` to reach a live session: it errors "already in use".
 - The deleted `ln` session-finder relay shim: gone 2026-11-14.
