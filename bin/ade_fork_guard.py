@@ -41,6 +41,15 @@ def _wait_pgrp_gone(pgid: int, deadline: float) -> bool:
         time.sleep(min(_REAP_POLL_SEC, rem))
 
 
+def _close_proc_streams(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def terminate_process_group(
     proc: subprocess.Popen[str],
     *,
@@ -58,11 +67,13 @@ def terminate_process_group(
     term_deadline = time.monotonic() + grace_sec
     out = ""
     err = ""
+    communicated = False
     try:
         rem = max(0.0, term_deadline - time.monotonic())
         out_r, err_r = proc.communicate(timeout=rem)
         out = out_r or ""
         err = err_r or ""
+        communicated = True
         if _wait_pgrp_gone(pgid, term_deadline):
             return out, err
     except subprocess.TimeoutExpired:
@@ -78,20 +89,19 @@ def terminate_process_group(
             pass
 
     kill_deadline = time.monotonic() + grace_sec
-    if proc.poll() is None:
+    if not communicated:
         try:
             rem = max(0.0, kill_deadline - time.monotonic())
             out_r, err_r = proc.communicate(timeout=rem)
             out = out_r or out
             err = err_r or err
+            communicated = True
         except subprocess.TimeoutExpired:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-    _wait_pgrp_gone(pgid, kill_deadline)
+            _close_proc_streams(proc)
+
+    if not _wait_pgrp_gone(pgid, kill_deadline):
+        note = f"warning: process group {pgid} still present after SIGKILL"
+        err = f"{err}\n{note}".strip() if err else note
     return out, err
 
 
