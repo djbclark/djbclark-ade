@@ -347,7 +347,8 @@ ops-promotion pilot passes.
       and the pilot agents running as that dedicated user (the NixOS service's user changes, or a second
       instance runs as it); that user cannot read the host's deploy keys or other services' secrets.
    9. The dead-man check on vps-primary **holds no Mac credential and never calls the Mac daemon**; the Mac
-      daemon stays bound to `127.0.0.1`. Each run, the Mac's B9 watchdog writes a heartbeat to vps-primary
+      daemon stays bound to `127.0.0.1` for the vps-primary dead-man scope *(amended 2026-11-28, operator ruling:
+      see **D1.9a** below for the Tailscale exposure admitting `dann.dclark.us`)*. Each run, the Mac's B9 watchdog writes a heartbeat to vps-primary
       that carries its own result (`/api/health` and the timed real RPC), so a wedged daemon on an awake Mac
       still pages from vps-primary. A sleep/wake hook (IOKit power notification through `sleepwatcher` or an
       equivalent launchd agent) writes `sleeping since T` before sleep and clears it on wake. The Mac writes
@@ -362,6 +363,20 @@ ops-promotion pilot passes.
       secrets mechanism. Expected: sleep (no page), daemon killed while awake (page), network cut while awake
       (page), wake hook failed and then a network cut while awake (page); from vps-primary an authenticated
       Paseo call to the Mac is impossible, and the key cannot run anything else.
+   9a. **Amendment (operator ruling 2026-11-28) — `bigmac` Paseo daemon exposure on Tailscale for `dann.dclark.us`:**
+      To support redundant `VPS -> bigmac` Paseo wakes (e.g. `paseo --host bigmac send` from `dann.dclark.us`
+      keeper alongside the Mac-side `fleet-watch` `checks.d/` mailbox watcher), D1.9's Mac-loopback-only
+      constraint is amended as follows:
+      - `bigmac`'s Paseo daemon may bind to the Tailscale interface (never `0.0.0.0` / LAN / public) with a
+        daemon password set (stored via `sudo-secretspec`, never committed or printed in argv/logs).
+      - The Tailscale ACL admits `dann.dclark.us` specifically to `bigmac`'s Paseo port (`7263`) and refuses
+        unlisted tailnet peers (including `vps-primary`, so D1.9's dead-man isolation for `vps-primary` holds).
+      - Keeper pairing procedure on `dann.dclark.us`: register `bigmac` over its Tailscale MagicDNS/IP endpoint
+        (`wss://<bigmac-tailnet-host>:7263`) using the daemon password from the VPS secrets store, verify with
+        `paseo --host bigmac ls --json` (read-only), and confirm an unauthenticated request or a request from
+        a non-ACL tailnet host is refused before enabling unattended `paseo --host bigmac send` wakes.
+      - Operational deployment of the `bigmac` Tailscale bind, daemon password, and Tailscale ACL change lives
+        in `site-djbclark` / Tailscale policy (not this doc PR).
 2. **Minimum plugins and adopted plugins** *[D2: see the slim-down status table at the top, 2026-11-07.]*  (section G): G2, G3, G1, G4; `usage-auto-resume` coverage for omp,
    opencode, cline and grok (G5); the Telegram plugin's 0.14 test (F1). **Gate**, on the isolated daemon,
    asserting that the live daemon's state under `~/.local/state/ade/<serverId>/` is unchanged (or absent
