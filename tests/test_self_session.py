@@ -4616,6 +4616,59 @@ def test_finish_non_lead_chain_does_not_clobber_existing_repo_lead(tmp_path):
     updated_again, _ = lead_of.advance_repo_lead('paseo', succ2, predecessor=chain_a_lead, source='finish', state_dir=state, home=home)
     assert updated_again is True
 
+    # Forced explicit override (as used by `ade-self-session link --operator-attested --repo paseo`) overwrites;
+    # non-forced advance with unrelated predecessor does not.
+    other_succ = 'ffffffff-4444-4444-8444-444444444444'
+    upd_no, existing_rec = lead_of.advance_repo_lead('paseo', other_succ, predecessor=PRED, source='link', force=False, state_dir=state, home=home)
+    assert upd_no is False and existing_rec['lead'] == succ2
+    upd_yes, forced_rec = lead_of.advance_repo_lead('paseo', other_succ, predecessor=PRED, source='link', force=True, state_dir=state, home=home)
+    assert upd_yes is True and forced_rec['lead'] == other_succ
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == other_succ
+
+
+def test_write_repo_lead_and_advance_repo_lead_serialize_on_shared_lock(tmp_path):
+    """Contention regression: manual `write_repo_lead` (used by `ade-lead-of set`) and guarded
+    `advance_repo_lead` share the same per-repo flock, so a manual `set` while an advance waits
+    for the lock cannot be clobbered by a stale read."""
+    import threading
+    import ade_lead_of as lead_of
+
+    state = tmp_path / 'state'
+    home = tmp_path / 'paseo-home'
+    home.mkdir()
+    lead_a = '11111111-1111-4111-8111-111111111111'
+    lead_b = '22222222-2222-4222-8222-222222222222'
+    lead_c = '33333333-3333-4333-8333-333333333333'
+    lead_of.write_repo_lead('paseo', lead_a, source='manual', state_dir=state, home=home)
+
+    # Hold the per-repo lock while starting a guarded advance (A -> B), write C before releasing,
+    # and prove the waiting advance observes C (not stale A) and skips instead of clobbering C.
+    result = {}
+    ready = threading.Event()
+    with lead_of._repo_lead_lock('paseo', state_dir=state):
+        def run_advance():
+            ready.set()
+            result['out'] = lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, source='finish', state_dir=state, home=home)
+
+        t = threading.Thread(target=run_advance)
+        t.start()
+        ready.wait(timeout=5)
+        lead_of._write_repo_lead_unlocked('paseo', lead_c, source='manual', state_dir=state, home=home)
+    t.join(timeout=5)
+    assert not t.is_alive()
+    updated, rec = result['out']
+    assert updated is False and rec['lead'] == lead_c
+    assert lead_of.read_repo_lead('paseo', state_dir=state, home=home)['lead'] == lead_c
+
+    # Symlinked repo-leads directory is refused without chmodding target.
+    real_dir = tmp_path / 'external-dir'
+    real_dir.mkdir(mode=0o755)
+    sym_dir = tmp_path / 'sym-repo-leads'
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        lead_of.advance_repo_lead('paseo', lead_b, predecessor=lead_a, repo_leads_dir=sym_dir, home=home)
+    assert (real_dir.stat().st_mode & 0o777) == 0o755
+
 
 def test_link_cli_subcommand_and_no_title_fallback_repo_write(tmp_path):
     """INFO-1 + LOW-1: CLI `bin/ade-self-session link` works end to end without PASEO_AGENT_ID,
