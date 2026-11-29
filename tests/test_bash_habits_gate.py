@@ -1668,3 +1668,56 @@ def test_gh_sub60s_poll_loop_warns(command, needle):
 def test_gh_poll_loop_allowed_cases_do_not_warn(command):
     out = run(command)
     assert out is None or "Sub-60 s polling loop" not in out.get("additionalContext", ""), (command, out)
+
+
+WORKER_RUN_DENY = [
+    'ade-worker-run --lead L --slice s -- --provider codex/gpt-6.2-sol --no-wait "check `foo` now"',
+    '/Users/djbclark/src/djbclark-ade/bin/ade-worker-run --lead L --slice s -- --no-wait "run $(date)"',
+    'env -u FOO ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'env -i ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo -n ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo -D /tmp/echo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'sudo --chdir /tmp/echo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'ssh -S /tmp/ssh-ctl/echo host ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'env -u git ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'env -C /tmp/paseo ade-worker-run --lead L --slice s -- --no-wait "`cmd`"',
+    'A=1 ade-worker-run --lead L --slice s -- --no-wait "brief with $(whoami)"',
+    'timeout 60 ade-worker-run --lead L --slice s -- --no-wait "see `paseo plugin install`"',
+    'out=$(ade-worker-run --lead L --slice s -- --no-wait "check `foo`")',
+]
+
+
+@pytest.mark.parametrize("command", WORKER_RUN_DENY)
+def test_worker_run_backtick_or_dollar_paren_in_double_quotes_is_denied(command):
+    assert denied(command), command
+    reason = run(command)["permissionDecisionReason"]
+    assert "BEFORE ade-worker-run starts" in reason and "--brief-file" in reason
+
+
+@pytest.mark.parametrize("command", [
+    'env -u git paseo send ab "`x`"',
+    'env -C /tmp/paseo paseo send ab "`x`"',
+    'env -i paseo send ab "`x`"',
+    'sudo -n paseo send ab "$(date)"',
+    'sudo -u cat paseo send ab "$(date)"',
+    'sudo -D /tmp/echo paseo send ab "$(date)"',
+    'sudo --chdir /tmp/echo paseo send ab "$(date)"',
+    'ssh -S /tmp/ssh-ctl/echo host paseo send ab "$(date)"',
+])
+def test_wrapped_send_with_inert_option_operand_still_denied(command):
+    assert denied(command), command
+    assert "BEFORE paseo starts" in run(command)["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", [
+    "ade-worker-run --lead L --slice s -- --no-wait 'check `foo` and $(bar)'",
+    'ade-worker-run --lead L --slice s --brief-file /tmp/b.md -- --no-wait',
+    'ade-worker-run --lead L --slice s -- --no-wait "plain brief with $VAR and $((2+2))"',
+    'ade-worker-run --lead L --slice s -- --no-wait "escaped \\`foo\\` and \\$(bar)"',
+    'echo ade-worker-run --lead L -- --no-wait "`foo`"',
+    "env printf '%s\\n' ade-worker-run \"$(date)\"",
+    'env paseo run --provider codex/gpt-6.2-sol --no-wait ade-worker-run "$(date)"',
+    "cat <<'EOF'\nade-worker-run --lead L -- --no-wait \"`foo`\"\nEOF",
+])
+def test_worker_run_safe_forms_pass(command):
+    assert not denied(command), command

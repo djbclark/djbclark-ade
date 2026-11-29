@@ -130,10 +130,11 @@ class Env:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"id": agent_id, "workspaceId": workspace_id, "labels": labels or {}}))
 
-    def run(self, *args, cwd=None):
+    def run(self, *args, cwd=None, input=None):
         self.flush()
         # a non-repo default directory: the suite may itself run from a linked worktree, where an implicit cwd is checked
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, cwd=cwd or self.tmp)
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
+                              input=input, cwd=cwd or self.tmp)
 
     def calls(self):
         if not self.calls_path.exists():
@@ -3544,3 +3545,143 @@ def test_q126_round3_legacy_migration_foreign_occupants_chain_lead_veto_and_reso
     assert out_mig["workspaceId"] == "wks_userkind"
     assert out_mig["windowName"] == "WORKER repo (Wave 7)"
     assert rename_calls(no_path_env) == [["workspace", "rename", "wks_userkind", "WORKER repo (Wave 7)"]]
+
+
+def test_brief_file_loads_verbatim_with_backticks_and_appends_footer(env, tmp_path):
+    bf = tmp_path / "brief.md"
+    raw = "Review `paseo plugin install npm:@foo/bar` and $(echo literal) in /repo."
+    bf.write_text(raw, encoding="utf-8")
+    r = env.run("--lead", LEAD, "--slice", "bf1", "--cwd", "/repo", "--brief-file", str(bf),
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait")
+    assert r.returncode == 0, r.stderr
+    run_calls = [c["argv"] for c in env.calls() if c["argv"][:1] == ["run"]]
+    assert len(run_calls) == 1
+    prompt = run_calls[0][-1]
+    assert prompt.startswith(raw + "\n\n")
+    assert ftail(env, "bf1") in prompt
+
+
+def test_brief_file_reads_from_stdin(env):
+    raw = "Stdin brief with `backticks` and $(not-run)."
+    r = env.run("--lead", LEAD, "--slice", "bf-stdin", "--cwd", "/repo", "--brief-file", "-",
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", input=raw)
+    assert r.returncode == 0, r.stderr
+    run_calls = [c["argv"] for c in env.calls() if c["argv"][:1] == ["run"]]
+    assert len(run_calls) == 1 and run_calls[0][-1].startswith(raw + "\n\n")
+
+
+def test_brief_file_rejects_duplicate_positional_brief_trailing_flag_empty_dash_and_fifo(env, tmp_path):
+    bf = tmp_path / "good.md"
+    bf.write_text("Valid brief", encoding="utf-8")
+
+    # Duplicate positional brief + --brief-file refused before native calls.
+    r_dup = env.run("--lead", LEAD, "--slice", "bf2", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "POSITIONAL")
+    assert r_dup.returncode == 1 and "both --brief-file and a positional brief" in r_dup.stderr and not env.calls()
+
+    # Trailing value flag without value refused.
+    r_val = env.run("--lead", LEAD, "--slice", "bf3", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "--provider")
+    assert r_val.returncode == 1 and "needs a value" in r_val.stderr and not env.calls()
+
+    # Empty / whitespace-only brief refused.
+    empty = tmp_path / "empty.md"
+    empty.write_text("   \n\t\n", encoding="utf-8")
+    r_empty = env.run("--lead", LEAD, "--slice", "bf4", "--cwd", "/repo", "--brief-file", str(empty),
+                      "--", "--no-wait")
+    assert r_empty.returncode == 1 and "empty" in r_empty.stderr and not env.calls()
+
+    # Leading '-' refused (paseo run parses leading '-' as a flag).
+    dash = tmp_path / "dash.md"
+    dash.write_text("- bullet first line", encoding="utf-8")
+    r_dash = env.run("--lead", LEAD, "--slice", "bf5", "--cwd", "/repo", "--brief-file", str(dash),
+                     "--", "--no-wait")
+    assert r_dash.returncode == 1 and "start with '-'" in r_dash.stderr and not env.calls()
+
+    # FIFO refused without blocking.
+    fifo = tmp_path / "brief.fifo"
+    os.mkfifo(fifo)
+    r_fifo = env.run("--lead", LEAD, "--slice", "bf6", "--cwd", "/repo", "--brief-file", str(fifo),
+                     "--", "--no-wait")
+    assert r_fifo.returncode == 1 and "regular file" in r_fifo.stderr and not env.calls()
+
+    # Missing file and invalid UTF-8 refused.
+    r_miss = env.run("--lead", LEAD, "--slice", "bf7", "--cwd", "/repo", "--brief-file", str(tmp_path / "missing.md"),
+                     "--", "--no-wait")
+    assert r_miss.returncode == 1 and "could not be read" in r_miss.stderr and not env.calls()
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfeinvalid")
+    r_utf8 = env.run("--lead", LEAD, "--slice", "bf8", "--cwd", "/repo", "--brief-file", str(bad_utf8),
+                     "--", "--no-wait")
+    assert r_utf8.returncode == 1 and "UTF-8" in r_utf8.stderr and not env.calls()
+
+    # Mixed-order positional brief followed by a boolean flag is caught before launch.
+    r_mix = env.run("--lead", LEAD, "--slice", "bf9", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--no-wait", "OLD BRIEF", "--json")
+    assert r_mix.returncode == 1 and "both --brief-file and a positional brief" in r_mix.stderr and not env.calls()
+
+    # Repeated --brief-file (file+file and file+stdin) refused.
+    bf2 = tmp_path / "good2.md"
+    bf2.write_text("Second brief", encoding="utf-8")
+    r_rep1 = env.run("--lead", LEAD, "--slice", "bf10", "--cwd", "/repo", "--brief-file", str(bf),
+                     "--brief-file", str(bf2), "--", "--no-wait")
+    assert r_rep1.returncode == 1 and "at most once" in r_rep1.stderr and not env.calls()
+    r_rep2 = env.run("--lead", LEAD, "--slice", "bf11", "--cwd", "/repo", "--brief-file", str(bf),
+                     "--brief-file", "-", "--", "--no-wait")
+    assert r_rep2.returncode == 1 and "at most once" in r_rep2.stderr and not env.calls()
+
+    # NUL byte and over-64 KiB boundary refused for both file and stdin.
+    nul_f = tmp_path / "nul.md"
+    nul_f.write_bytes(b"hello\x00world")
+    r_nul = env.run("--lead", LEAD, "--slice", "bf12", "--cwd", "/repo", "--brief-file", str(nul_f),
+                    "--", "--no-wait")
+    assert r_nul.returncode == 1 and "NUL" in r_nul.stderr and not env.calls()
+
+    big_f = tmp_path / "big.md"
+    big_f.write_text("x" * (64 * 1024 + 1), encoding="utf-8")
+    r_big_f = env.run("--lead", LEAD, "--slice", "bf13", "--cwd", "/repo", "--brief-file", str(big_f),
+                      "--", "--no-wait")
+    assert r_big_f.returncode == 1 and "exceeds" in r_big_f.stderr and not env.calls()
+    r_big_stdin = env.run("--lead", LEAD, "--slice", "bf14", "--cwd", "/repo", "--brief-file", "-",
+                          "--", "--no-wait", input="y" * (64 * 1024 + 1))
+    assert r_big_stdin.returncode == 1 and "exceeds" in r_big_stdin.stderr and not env.calls()
+
+
+def test_brief_file_pre_exec_failure_drops_generated_report_stub(env, tmp_path, monkeypatch):
+    """If paseo cannot be exec'd (e.g. missing binary / E2BIG / EACCES), the reserved stub is cleaned up."""
+    bf = tmp_path / "stub.md"
+    bf.write_text("Valid brief text for pre-exec cleanup test.", encoding="utf-8")
+    fake_bin = tmp_path / "flaky-paseo"
+    counter = tmp_path / "ws_count"
+    stub_path = tmp_path / "reports" / LEAD / "bf-preexec-report.md"
+    fake_bin.write_text(
+        f"#!/bin/sh\n"
+        f"if [ \"$1\" = \"ls\" ]; then echo '[]'; exit 0; fi\n"
+        f"if [ \"$1\" = \"workspace\" ]; then\n"
+        f"  echo '[]'\n"
+        f"  if [ -f '{counter}' ]; then chmod 000 '{fake_bin}'; else touch '{counter}'; fi\n"
+        f"  exit 0\n"
+        f"fi\n"
+        f"exit 99\n"
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", str(fake_bin))
+    try:
+        r = env.run("--lead", LEAD, "--slice", "bf-preexec", "--cwd", "/repo", "--brief-file", str(bf),
+                    "--", "--provider", "codex/gpt-6.2-sol", "--no-wait")
+    finally:
+        fake_bin.chmod(0o755)
+    assert r.returncode == 1 and "could not start" in r.stderr
+    assert not stub_path.exists(), "generated stub must be deleted on pre-exec failure"
+
+
+def test_final_argv_limit_refuses_before_legacy_window_rename(env):
+    """An oversized positional brief (> MAX_FINAL_ARG_BYTES) fails BEFORE mutating/renaming a legacy window."""
+    env.data["workspaces"] = [{"workspaceId": "wks_leg", "name": LEGACY_WIN, "cwd": "/repo"}]
+    huge = "z" * (100 * 1024 + 10)
+    r = env.run("--lead", LEAD, "--slice", "huge-pos", "--window-middle", "Wave 7", "--cwd", "/repo",
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", huge)
+    assert r.returncode == 1 and "exceeds" in r.stderr
+    assert not [c for c in env.calls() if c["argv"][:2] == ["workspace", "rename"]]
+    assert not (env.tmp / "reports" / LEAD / "huge-pos-report.md").exists()

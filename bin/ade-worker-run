@@ -2,7 +2,7 @@
 """Launch a lead's worker into its WORKER box (or LEAD or OTHER box), and archive a box safely.
 
   ade-worker-run --lead ID --slice NAME [--window-middle WORK] [--repo NAME] [--cwd DIR] [--worktree DIR] [--no-footer]
-                 [--placement worker|lead|other | --interactive | --other] -- <paseo run args...>
+                 [--brief-file PATH|-] [--placement worker|lead|other | --interactive | --other] -- <paseo run args...>
   ade-worker-run archive-window --lead ID [--window-middle WORK] [--repo NAME] [--placement worker|other] [--idle-handled] [--dry-run]
   ade-worker-run rename-main --lead ID [--window-middle WORK] [--repo NAME]      (alias: rename-lead)
   (launch and archive-window take --on-behalf-of-lead: needed when $PASEO_AGENT_ID is set and is not --lead)
@@ -100,6 +100,8 @@ WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
 CREATED_RE = re.compile(r"^Created workspace (wks_[A-Za-z0-9]+) - ", re.M)
 NAME_LIMIT = wsn.NAME_LIMIT
 CLI_TIMEOUT = 60
+MAX_BRIEF_BYTES = 64 * 1024  # raw --brief-file cap: safely below Linux 128 KiB per-arg MAX_ARG_STRLEN and macOS ARG_MAX after footer/cwd lines
+MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before reserving a report stub or execing paseo
 # Flags the helper owns; a caller passing one would break the placement or the labels.
 OWNED_FLAGS = ("--workspace", "--new-workspace", "--cwd", "--dir", "-C", "--host", "--home", "-o", "--format", "-q", "--quiet")
 DETACH_FLAGS = ("--no-wait", "-d", "--background", "--detach")
@@ -110,6 +112,10 @@ PLACEMENT_TO_BOX = {"lead": "LEAD", "main": "LEAD", "worker": "WORKER", "workers
 
 class Refused(Exception):
     pass
+
+
+class PreExecRefused(Refused):
+    """Raised when paseo could not even be exec'd (no child started, so any reserved stub can be cleaned up)."""
 
 
 def child_env() -> dict[str, str]:
@@ -124,7 +130,9 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
             rc = subprocess.run([paseo_bin, *args], env=child_env(), stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=err, timeout=timeout).returncode
         except FileNotFoundError:
-            raise Refused(f"{paseo_bin} is not on PATH")
+            raise PreExecRefused(f"{paseo_bin} is not on PATH")
+        except OSError as exc:
+            raise PreExecRefused(f"could not start {paseo_bin}: {exc}")
         except subprocess.TimeoutExpired:
             raise Refused(f"paseo {' '.join(args[:2])} timed out after {timeout}s")
         out.seek(0)
@@ -806,7 +814,8 @@ def passthrough_check(args: list[str]) -> None:
     for i, a in enumerate(args):
         flag = a.split("=", 1)[0]
         if flag == "--prompt-file":
-            raise Refused("paseo run has no --prompt-file: read the brief file and pass its text as one final positional argument")
+            raise Refused("paseo run has no --prompt-file: pass --brief-file PATH before `--` (to ade-worker-run) "
+                          "or read the brief file and pass its text as one final positional argument")
         if re.fullmatch(r"-[A-Za-z][^\s]+", flag):  # a bundled short option (-oyaml, -qd) would hide an owned one
             raise Refused(f"{flag}: pass short options separately (-d, -m x), never bundled")
         if flag in OWNED_FLAGS:
@@ -1213,11 +1222,76 @@ def cleanup_failed_workspace(err: str, before: set[str]) -> None:
         sys.stderr.write(f"ade-worker-run: cleanup of {wks} failed: {exc}; inspect manually\n")
 
 
+def load_brief_file(path_arg: str) -> str:
+    """Read a worker brief verbatim from PATH (or '-' for stdin) with size, file-type, and UTF-8 checks."""
+    if path_arg == "-":
+        try:
+            raw = sys.stdin.buffer.read(MAX_BRIEF_BYTES + 1)
+        except OSError as exc:
+            raise Refused(f"--brief-file -: could not read stdin: {exc}")
+    else:
+        checked = os.path.expanduser(check_path_text("--brief-file", path_arg))
+        fd = -1
+        try:
+            fd = os.open(checked, os.O_RDONLY | os.O_NONBLOCK)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise Refused(f"--brief-file {checked!r} must be a regular file")
+            if info.st_size > MAX_BRIEF_BYTES:
+                raise Refused(f"--brief-file {checked!r} exceeds {MAX_BRIEF_BYTES} bytes")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_BRIEF_BYTES + 1)
+        except OSError as exc:
+            raise Refused(f"--brief-file {checked!r} could not be read: {exc}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    if len(raw) > MAX_BRIEF_BYTES:
+        raise Refused(f"--brief-file {path_arg!r} exceeds {MAX_BRIEF_BYTES} bytes")
+    if b"\0" in raw:
+        raise Refused(f"--brief-file {path_arg!r} contains NUL bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refused(f"--brief-file {path_arg!r} is not valid UTF-8: {exc}")
+    if not text.strip():
+        raise Refused(f"--brief-file {path_arg!r} is empty")
+    if text.startswith("-"):
+        raise Refused(f"--brief-file {path_arg!r} must not start with '-' (paseo run parses a leading '-' as a flag)")
+    return text
+
+
+def validate_flags_only_for_brief_file(rest: list[str]) -> None:
+    """When --brief-file is used, verify that `--` carries flags and their values only (no positional brief anywhere)."""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--" or not tok.startswith("-"):
+            raise Refused("cannot pass both --brief-file and a positional brief after `--`")
+        flag, sep, _ = tok.partition("=")
+        if flag in VALUE_FLAGS and not sep:
+            if i + 1 >= len(rest):
+                raise Refused(f"{flag} needs a value before --brief-file appends the brief")
+            i += 2
+            continue
+        i += 1
+
+
 def launch(opts, rest: list[str]) -> int:
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
     check_caller(lead, opts.on_behalf_of_lead)
     passthrough_check(rest)
+    brief_files = opts.brief_file or []
+    if len(brief_files) > 1:
+        raise Refused("pass --brief-file at most once")
+    if brief_files:
+        validate_flags_only_for_brief_file(rest)
+        brief_text = load_brief_file(brief_files[0])
+        rest = [*rest, brief_text]
+        if brief_index(rest) != len(rest) - 1:
+            raise Refused("cannot place --brief-file after the given `--` flags: end `--` with flags only")
     try:
         rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
     except mcpod.McpError as e:
@@ -1325,6 +1399,14 @@ def launch(opts, rest: list[str]) -> int:
                               "primary checkout), and the brief does not name this worktree. Pass --cwd <the worker's own worktree> "
                               "and name it in the brief by absolute path, or run from the primary checkout "
                               "(docs/workspace-layout.md item 5). Never hand a worker the worktree you are working in")
+        if moved and requested:  # the worker itself is told too: compute before rename_to / argv limit checks
+            # the explicit form tells the worker to run every command from `cwd`: only right when that is a linked worktree, never a
+            # --cwd inside the shared primary checkout (it would send the worker into the checkout the same line forbids editing)
+            rest = add_cwd_line(rest, eff_cwd, cwd, bool(opts.cwd) and wsn.linked_worktree(cwd))
+        # Guard single-argument byte length BEFORE any window rename/registration or report-stub reservation.
+        for a in rest:
+            if len(a.encode("utf-8")) > MAX_FINAL_ARG_BYTES:
+                raise Refused(f"final launch argument exceeds {MAX_FINAL_ARG_BYTES} bytes (OS argv limit); shorten the brief")
         if rename_to:  # retroactive migration of a legacy name; the window id does not change
             if any(r["name"] == rename_to for r in list_windows() if r.get("workspaceId") != win.get("workspaceId")):
                 raise Refused(f"cannot rename legacy window {win['name']!r} to {rename_to!r}: another window already has that "
@@ -1345,10 +1427,6 @@ def launch(opts, rest: list[str]) -> int:
         if moved and requested:
             sys.stderr.write(f"ade-worker-run: the worker starts in {eff_cwd} (the window's primary checkout), not {cwd}; "
                              "the brief carries the worktree\n")
-        if moved and requested:  # the worker itself is told too: the stderr note above reaches only the launcher
-            # the explicit form tells the worker to run every command from `cwd`: only right when that is a linked worktree, never a
-            # --cwd inside the shared primary checkout (it would send the worker into the checkout the same line forbids editing)
-            rest = add_cwd_line(rest, eff_cwd, cwd, bool(opts.cwd) and wsn.linked_worktree(cwd))
         place = ["--workspace", row_wks(win), "--cwd", eff_cwd] if win else ["--new-workspace", "local", "--cwd", eff_cwd]
         linked = win is None and not moved and wsn.linked_worktree(eff_cwd)
         if linked:
@@ -1364,12 +1442,20 @@ def launch(opts, rest: list[str]) -> int:
             args += ["--label", "ade.placement=other"]
         if "--json" not in rest:
             args.append("--json")
+        final_argv = [*args, *rest]
+        for a in final_argv:
+            if len(a.encode("utf-8")) > MAX_FINAL_ARG_BYTES:
+                raise Refused(f"final launch argument exceeds {MAX_FINAL_ARG_BYTES} bytes (OS argv limit); shorten the brief")
         before = {row_wks(r) for r in list_windows()} if win is None else set()
         if report_info:  # as late as possible: a launch refused above leaves nothing behind
             if report_generated:
                 reserved = reserve_report(report_info)
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
-        rc, out, err = paseo([*args, *rest], timeout=300)
+        try:
+            rc, out, err = paseo(final_argv, timeout=300)
+        except PreExecRefused:
+            drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
+            raise
         if err:
             sys.stderr.write(err)
         if rc != 0:
@@ -1606,6 +1692,9 @@ def main(argv: list[str]) -> int:
         p.add_argument("--mcp", action="append", default=[], metavar="NAME",
                        help="give this worker the on-demand MCP server NAME (config/mcp-on-demand.toml; repeatable): the launch "
                        "uses the Paseo provider profile <provider>-mcp-NAME, docs/mcp-on-demand.md 11.2")
+        p.add_argument("--brief-file", action="append", default=[], metavar="PATH",
+                       help="read the worker brief verbatim from PATH (or '-' for stdin) and append it as the positional "
+                       "prompt after `--`, avoiding shell double-quote/backtick expansion (at most once)")
         opts = p.parse_args(argv)
         if opts.mcp:  # an unknown name or a bad registry is a usage error (exit 2) before anything is launched
             try:
