@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+_SCRIPT = Path(__file__).resolve().with_name("ade_transcript_capture.py")
+os.execv(sys.executable, [sys.executable, str(_SCRIPT), *sys.argv[1:]])

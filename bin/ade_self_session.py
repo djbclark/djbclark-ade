@@ -516,11 +516,13 @@ def write_atomic(path: Path, data: bytes, mode=None) -> None:
 class Service:
     def __init__(self, state: Path, home: Path, *, env=None, runner=None,
                  planner=None, verifier=None, clock=None, sleep=None, progress=None, evidence_reader=None,
-                 quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None):
+                 quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None,
+                 transcript_capturer=None):
         self.state = state.resolve()
         self.home = home.resolve()
         self._own_env = env is None
         self.identity_resolver = identity_resolver
+        self.transcript_capturer = transcript_capturer
         self._paseo_env = None
         self._recovered_actor = None
         self.env = dict(os.environ if env is None else env)
@@ -1854,6 +1856,7 @@ class Service:
             if self.actor() != record.get('successor') or not record.get('ack'):
                 raise SessionError('recorded successor acknowledgement required before retirement')
             if record['status'] == 'archived':
+                self.capture_predecessor_transcript(record, target)  # idempotent: captures post-archive if missed earlier
                 self.rebind_claims(record, target)  # idempotent: a re-run after a failed rebind retries it
                 self.repoint_supervisor_lead(record, target)  # idempotent: a re-run after a failed write retries it
                 self.repoint_net_resume_plist(record, target)  # idempotent: a re-run after a failed write/reload retries it
@@ -1906,6 +1909,11 @@ class Service:
                     raise timed_out(error.last.get('Status')) from None
                 if predecessor.get('Archived') is True:
                     break
+                # Capture predecessor transcript BEFORE the final retirement/listing guards so those
+                # checks stay fresh right before `agent archive`. Always refresh on every still-live
+                # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
+                # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
+                self.capture_predecessor_transcript(record, target, refresh=True)
                 guarded(self.check_retirement, record, target)  # time passed since the check above
                 if not guarded(self.listed, record['predecessor']):
                     # paseo#9668: `agent archive ID` resolves client-side from this listing and, when ID is
@@ -1928,10 +1936,17 @@ class Service:
                     record['native_error'] = native_error_record('agent archive', error)
                     if other and record['native_error'].get('code') == AGENT_RUNNING:
                         record['native_error']['code'] = ARCHIVE_RESOLVED_OTHER_AGENT  # not a wait: ends the guard's redirect
+                    is_running_refusal = (
+                        not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                    )
+                    if is_running_refusal and isinstance(record.get('transcript_capture'), dict):
+                        # Persist stale invalidation atomically in the SAME save as the refusal so a crash
+                        # between saves can never leave a stale capture looking current on restart.
+                        record['transcript_capture'] = {**record['transcript_capture'], 'stale': True}
                     self.save(target, record)  # one save: a kill between two would leave the waiting code
-                    if (not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING):
+                    if is_running_refusal:
                         # The predecessor started a turn after our last sample (peer messages wake it); Paseo
-                        # archived nothing. Wait for stable idle again, inside the same overall bound; the
+                        # archived nothing. Wait for stable idle again inside the same overall bound; the
                         # sleep keeps time moving even with --stable 0.
                         refused_running += 1
                         self.progress(f'predecessor {record["predecessor"]}: archive answered {AGENT_RUNNING}; waiting again')
@@ -1983,6 +1998,69 @@ class Service:
             self.retire_predecessor_name(record, target)
             self.advise_lead_window(record, target)
             return record
+
+    def capture_predecessor_transcript(self, record, target, *, refresh=False):
+        """Best-effort pre-archive (or post-archive recovery) Paseo transcript capture.
+
+        Calls `ade_transcript_capture.capture_agent` via loopback MCP `get_agent_activity`
+        (with a bounded 2 s destination lock timeout so contention never blocks retirement)
+        and stores the summary under `record['transcript_capture']`. Never fails `finish`."""
+        existing = record.get('transcript_capture')
+        recorded_refusal = (
+            isinstance(record.get('native_error'), dict)
+            and record['native_error'].get('code') == AGENT_RUNNING
+        )
+        if (not refresh and not recorded_refusal and isinstance(existing, dict) and not existing.get('stale')
+                and existing.get('status') in ('captured', 'unchanged', 'preserved_existing')):
+            return existing
+        if self.env.get('ADE_DISABLE_PRE_ARCHIVE_CAPTURE') == '1':
+            info = {'status': 'disabled'}
+        elif not isinstance(record.get('predecessor'), str) or not record.get('predecessor'):
+            info = {'status': 'skipped-no-predecessor'}
+        else:
+            predecessor = record['predecessor']
+            try:
+                if self.transcript_capturer is not None:
+                    res = self.transcript_capturer(predecessor)
+                    if not isinstance(res, dict):
+                        info = {'status': 'error', 'error': 'transcript capturer returned non-dict'}
+                    else:
+                        info = {
+                            'status': str(res.get('status') or 'captured'),
+                            'path': res.get('path'),
+                            'update_count': res.get('update_count'),
+                            'content_bytes': res.get('content_bytes'),
+                            'content_sha256': res.get('content_sha256'),
+                            'captured_at': res.get('captured_at'),
+                        }
+                elif self.runner is not subprocess.run:
+                    info = {'status': 'skipped-stub-runner'}
+                else:
+                    cap = _load_sibling('ade_transcript_capture')
+                    pc = _load_sibling('ade_paseo_client')
+                    client = pc.PaseoClient(paseo_home=self.home, env=self.env, timeout=10.0)
+                    res = cap.capture_agent(
+                        predecessor,
+                        client=client,
+                        store_dir=cap.default_capture_dir(self.env),
+                        lock_timeout=2.0,
+                    )
+                    info = {
+                        'status': str(res.get('status') or 'captured'),
+                        'path': res.get('path'),
+                        'update_count': res.get('update_count'),
+                        'content_bytes': res.get('content_bytes'),
+                        'content_sha256': res.get('content_sha256'),
+                        'captured_at': res.get('captured_at'),
+                    }
+            except Exception as error:
+                info = {'status': 'error', 'error': bounded(f'{type(error).__name__}: {error}', 240)}
+        record['transcript_capture'] = info
+        try:
+            self.save(target, record)
+        except OSError:
+            pass
+        return info
 
     def record_repo_lead(self, record, target, *, repo=None, source='finish', agent_row=None):
         """Record the successor as the current lead of its repo (`bin/ade_lead_of.py`, Carried #106).
