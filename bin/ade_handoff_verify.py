@@ -46,6 +46,7 @@ MAX_TARGET_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_TARGET_BYTES = 32 * 1024 * 1024
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+MAX_LINK_DEST_CHARS = 2048
 MAX_LINE_DIGITS = 9
 MIN_QUOTE_CHARS = 12
 MIN_RULING_QUOTE_CHARS = 4
@@ -161,7 +162,8 @@ def _read_regular_file(
         chunks: List[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, 65536)
+            read_sz = min(65536, eff_max - total + 1)
+            chunk = os.read(fd, read_sz)
             if not chunk:
                 break
             n = len(chunk)
@@ -256,6 +258,36 @@ def _parse_structured_records(records: Sequence[Any]) -> Tuple[List[str], List[s
     return all_parts, user_parts, has_roles, count
 
 
+def _parse_paseo_logs_items(items: Sequence[Any]) -> Tuple[List[str], List[str], bool, int]:
+    """Parse native `paseo logs <agent-id> --json` `items` array.
+
+    Only `type == "user_message"` string `text` entries enter `user_turns` so
+    assistant messages and tool call payloads can never establish operator rulings.
+    """
+    all_parts: List[str] = []
+    user_parts: List[str] = []
+    saw_typed_msg = False
+    count = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        count += 1
+        itype = item.get("type")
+        if not isinstance(itype, str):
+            continue
+        text = item.get("text")
+        if itype == "user_message":
+            saw_typed_msg = True
+            if isinstance(text, str) and text:
+                all_parts.append(text)
+                user_parts.append(text)
+        elif itype == "assistant_message":
+            saw_typed_msg = True
+            if isinstance(text, str) and text:
+                all_parts.append(text)
+    return all_parts, user_parts, saw_typed_msg, count
+
+
 def _load_transcript_source(
     path: Path,
     *,
@@ -265,9 +297,10 @@ def _load_transcript_source(
 
     Dispatch order is explicit extension first:
     1. `.jsonl`: parsed line-by-line as structured JSONL records (even when only 1 line exists).
-    2. `.json`: parsed as a JSON object; structured `turns`/`messages` arrays provide verified
-       operator attribution, while flattened `content`-only captures provide display text only
-       (`has_structured_attribution = False` because untrusted assistant text can mimic `[User]`).
+    2. `.json`: parsed as a JSON object; supports:
+       - native `paseo logs <agent-id> --json` (`{agentId, items: [{type: "user_message"|"assistant_message", text}]}`),
+       - structured `turns`/`messages` arrays (`[{role: "user", content|text|message|body}]`),
+       - flattened `content`-only captures (display text only; `has_structured_attribution = False`).
     3. Other text/markdown files: display text only (`has_structured_attribution = False`).
     """
     raw = _read_regular_file(
@@ -305,6 +338,10 @@ def _load_transcript_source(
             raise VerifyInputError(f"JSON transcript must be an object: {path}")
         uc = obj.get("update_count")
         count = uc if isinstance(uc, int) and not isinstance(uc, bool) and uc >= 0 else 0
+        # Native `paseo logs <agent-id> --json` envelope (`{agentId, items: [...]}`)
+        if isinstance(obj.get("items"), list):
+            all_parts, user_parts, saw_typed, item_count = _parse_paseo_logs_items(obj["items"])
+            return "\n".join(all_parts), user_parts, saw_typed, max(count, item_count)
         # Structured turns/messages preserve real speaker identity boundary
         structured_list = obj.get("turns") if isinstance(obj.get("turns"), list) else obj.get("messages")
         if isinstance(structured_list, list):
@@ -315,7 +352,9 @@ def _load_transcript_source(
             # Flattened display capture: full text is searchable for blockquotes,
             # but lacks trustworthy speaker boundaries for operator [ruling] attribution.
             return obj["content"], [], False, count
-        raise VerifyInputError(f"JSON transcript must contain 'turns'/'messages' or string 'content': {path}")
+        raise VerifyInputError(
+            f"JSON transcript must contain 'items' (paseo logs --json), 'turns'/'messages', or string 'content': {path}"
+        )
 
     return text, [], False, 0
 
@@ -414,17 +453,21 @@ def _unescape_md_dest(dest: str) -> str:
 
 
 def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Optional[int], Optional[str]]:
-    """Split a pointer target into `(path_str, start_line, end_line, error_reason)`."""
+    """Split a pointer target into `(path_str, start_line, end_line, error_reason)`.
+
+    Splits unescaped `#` fragments BEFORE unescaping Markdown backslash escapes so
+    a literal escaped hash (`foo\\#1.md`) stays part of the filename.
+    """
     target = raw_target.strip()
     was_angle = target.startswith("<") and target.endswith(">") and len(target) > 2
     if was_angle:
         target = target[1:-1].strip()
-    target = _unescape_md_dest(target)
 
     if target.lower().startswith("file://"):
-        parsed = urlparse(target)
+        unesc = _unescape_md_dest(target)
+        parsed = urlparse(unesc)
         if parsed.netloc.lower() not in ("", "localhost"):
-            return target, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
+            return unesc, None, None, f"nonlocal file URI authority: {parsed.netloc!r}"
         path_part = unquote(parsed.path)
         frag = f"#{parsed.fragment}" if parsed.fragment else ""
         if frag:
@@ -439,9 +482,12 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
                 return path_part, None, None, f"malformed line reference fragment: {frag}"
         return _split_colon_range(path_part)
 
-    if "#" in target:
-        raw_path, frag_body = target.split("#", 1)
-        path_part = unquote(raw_path)
+    # Split on the first unescaped `#` BEFORE unescaping `\#` -> `#`
+    m_hash = re.search(r"(?<!\\)#", target)
+    if m_hash:
+        raw_path = target[: m_hash.start()]
+        frag_body = target[m_hash.start() + 1 :]
+        path_part = unquote(_unescape_md_dest(raw_path))
         frag = f"#{frag_body}"
         m = _ANCHOR_LINE_STRICT_RE.fullmatch(frag)
         if m:
@@ -454,7 +500,7 @@ def _strip_target_and_range(raw_target: str) -> Tuple[str, Optional[int], Option
             return path_part, None, None, f"malformed line reference fragment: {frag}"
         return path_part, None, None, None
 
-    return _split_colon_range(unquote(target))
+    return _split_colon_range(unquote(_unescape_md_dest(target)))
 
 
 def _split_colon_range(path_part: str) -> Tuple[str, Optional[int], Optional[int], Optional[str]]:
@@ -518,70 +564,93 @@ def _skip_optional_title(line: str, pos: int) -> int:
 
 
 def _iter_markdown_links(line: str) -> List[Tuple[int, int, str, str]]:
-    """Linear-time parser for `[label](destination [title])` with balanced parens and `<...>`."""
-    out: List[Tuple[int, int, str, str]] = []
-    i = 0
+    """Strict O(n) parser for `[label](destination [title])` with balanced parens and `<...>`.
+
+    Uses a single O(n) parenthesis-matching stack pass so every `](` resolves its
+    exact balanced closing `)` in O(1) time (never quadratic on `"[a](" * N + ")"`
+    or `"[" * N + "]x"`), supports arbitrarily long destinations, and recovers valid
+    links after malformed/unclosed candidates on the same line.
+    """
     n = len(line)
-    # Fast guard: if no `](` exists in the line, return immediately in O(n)
+    # Single O(n) pass: match every unescaped `(` to its balanced `)` (skipping quoted titles
+    # is unnecessary for matching parens when we ignore escaped parens; handle quoted titles inside slice).
+    match_paren: Dict[int, int] = {}
+    stack: List[int] = []
+    i = 0
     while i < n:
-        pos = line.find("[", i)
-        if pos == -1:
-            break
-        if pos > 0 and line[pos - 1] in ("!", "\\"):
-            i = pos + 1
+        ch = line[i]
+        if ch == "\\":
+            i += 2
             continue
-        close_b = line.find("]", pos + 1)
-        if close_b == -1:
-            break  # no more `]` on the rest of this line -> linear bound!
-        if close_b + 1 >= n or line[close_b + 1] != "(":
-            i = pos + 1
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")":
+            if stack:
+                match_paren[stack.pop()] = i
+        i += 1
+
+    out: List[Tuple[int, int, str, str]] = []
+    min_open_search = 0
+    for m in re.finditer(r"\]\(", line):
+        close_b = m.start()
+        open_p = close_b + 1
+        if close_b < min_open_search:
+            continue
+        if close_b > 0 and line[close_b - 1] == "\\":
+            continue
+        close_p = match_paren.get(open_p)
+        if close_p is None:
+            continue
+        # Find nearest unescaped `[` in [min_open_search, close_b)
+        pos = -1
+        for k in range(close_b - 1, min_open_search - 1, -1):
+            if line[k] == "[":
+                if k > 0 and line[k - 1] == "\\":
+                    continue
+                if k > 0 and line[k - 1] == "!":
+                    pos = -1
+                    break
+                pos = k
+                break
+            if line[k] == "]":
+                break
+        if pos == -1:
             continue
         label = line[pos + 1 : close_b]
-        j = close_b + 2
-        while j < n and line[j] in (" ", "\t"):
-            j += 1
-        if j < n and line[j] == "<":
-            close_a = line.find(">", j + 1)
+        inner = line[open_p + 1 : close_p].strip()
+        if not inner:
+            dest = ""
+        elif inner.startswith("<"):
+            close_a = inner.find(">", 1)
             if close_a != -1:
-                after = _skip_optional_title(line, close_a + 1)
-                if after != -1 and after < n and line[after] == ")":
-                    dest = line[j : close_a + 1]
-                    out.append((pos, after + 1, label, dest))
-                    i = after + 1
+                after = _skip_optional_title(inner, close_a + 1)
+                if after == len(inner):
+                    dest = inner[: close_a + 1]
+                else:
                     continue
-        # Parse unbracketed destination up to whitespace (optional title) or balanced `)`
-        depth = 0
-        k = j
-        dest_end = -1
-        close_paren = -1
-        while k < n:
-            ch = line[k]
-            if ch == "\\":
-                k += 2
+            else:
                 continue
-            if ch in (" ", "\t") and depth == 0:
-                dest_end = k
-                after = _skip_optional_title(line, k)
-                if after != -1 and after < n and line[after] == ")":
-                    close_paren = after
-                break
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                if depth == 0:
-                    dest_end = k
-                    close_paren = k
-                    break
-                depth -= 1
-            k += 1
-        if close_paren != -1 and dest_end != -1:
-            dest = line[j:dest_end].strip()
-            out.append((pos, close_paren + 1, label, dest))
-            i = close_paren + 1
         else:
-            if k >= n:
-                break  # no closing `)` anywhere in remainder -> avoids quadratic rescan!
-            i = close_b + 2
+            # Split destination from optional quoted title (`dest "title"` or `dest 'title'`)
+            dest = inner
+            k = 0
+            ilen = len(inner)
+            while k < ilen:
+                if inner[k] == "\\":
+                    k += 2
+                    continue
+                if inner[k] in (" ", "\t"):
+                    after = _skip_optional_title(inner, k)
+                    if after == ilen:
+                        dest = inner[:k]
+                    else:
+                        dest = ""
+                    break
+                k += 1
+            if not dest and inner:
+                continue
+        out.append((pos, close_p + 1, label, dest))
+        min_open_search = close_p + 1
     return out
 
 
@@ -1036,7 +1105,8 @@ def verify_handoff(
                             norm_q[:120],
                         )
                     )
-            idx = j
+            # Advance by 1 line (NEVER skip continuation lines) so pointers on wrapped ruling lines are checked!
+            idx += 1
             continue
 
         if effective_transcripts and line.lstrip().startswith(">"):

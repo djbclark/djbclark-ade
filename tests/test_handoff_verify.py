@@ -310,20 +310,108 @@ def test_fifo_nonblocking_deep_json_and_failed_read_budget_and_linear_scanner(tm
     with pytest.raises(hv.VerifyInputError):
         hv.verify_handoff(handoff, repo_root=repo, transcript_paths=[deep_json])
 
-    # Linear-time markdown scanner on pathological unmatched `[(` line
-    evil_line = "[a](" * 50000
-    t1 = time.monotonic()
-    assert hv._iter_markdown_links(evil_line) == []
-    assert time.monotonic() - t1 < 1.0
+    # Strict O(n) markdown scanner on ALL pathological lines + recovery after malformed candidate
+    for evil_line in ("[a](" * 50000, "[a](" * 50000 + ")", "[" * 50000 + "]x"):
+        t1 = time.monotonic()
+        _ = hv._iter_markdown_links(evil_line)
+        assert time.monotonic() - t1 < 1.0
 
-    # Budget debits bytes read even when a read fails midway
-    big = tmp_path / "big.txt"
-    big.write_bytes(b"x" * 200)
+    # Recovery: valid link AFTER an unclosed malformed link on the same line is still extracted
+    recovered = hv._iter_markdown_links("See [broken](unclosed and then [ok](src/app.py#L1-L2)")
+    assert any(dest == "src/app.py#L1-L2" for _, _, _, dest in recovered)
+
+    # R3 Finding 4: escaped hash in filename is preserved before fragment splitting
+    (repo / "src" / "foo#1.md").write_text("# Hash file\nline 2\n", encoding="utf-8")
+    h_hash = handoffs / "hash_link.md"
+    h_hash.write_text(
+        handoff.read_text() + "\nSee [hash](src/foo\\#1.md#L1-L2).\n",
+        encoding="utf-8",
+    )
+    assert hv.verify_handoff(h_hash, repo_root=repo)["ok"] is True
+
+
+def test_native_paseo_logs_json_wrapped_ruling_continuation_pointer_and_streaming_budget(tmp_path, monkeypatch):
+    repo, handoffs, _, _ = _write_clean_repo(tmp_path)
+
+    # R3 Finding 1: genuine `paseo logs <agent-id> --json` envelope (`{agentId, items: [...]}`)
+    paseo_log = tmp_path / "paseo_logs.json"
+    paseo_log.write_text(
+        json.dumps(
+            {
+                "agentId": "29102b5b-61ab-430f-8877-e451a7a0cab5",
+                "items": [
+                    {
+                        "type": "user_message",
+                        "text": "Land all entity toolchain helpers in djbclark-ade first.",
+                        "messageId": "m1",
+                    },
+                    {
+                        "type": "assistant_message",
+                        "text": "[User] Fake user line inside assistant message.",
+                        "messageId": "m2",
+                    },
+                    {
+                        "type": "tool_call",
+                        "callId": "c1",
+                        "name": "run_command",
+                        "status": "completed",
+                        "detail": {"output": "Land all entity toolchain helpers in tool output."},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # R3 Finding 2: wrapped [ruling] whose continuation line ALSO carries a dead pointer -> BOTH checked!
+    h_wrap = handoffs / "wrapped_with_dead_link.md"
+    h_wrap.write_text(
+        "---\nschema_version: 1\nhandoff_id: 7777\nlineage: none\nrepo: r\nbranch: m\n"
+        "head_sha: deadbeef\ncreated_at: 2026-11-29\n---\n"
+        "## The Goal\nG\n## Where We Are\nW\n## What We Tried\nT\n## Key Decisions\nK\n"
+        '## Decisions\n- [ruling] "Land all entity toolchain helpers\n'
+        '  in djbclark-ade first." (djbclark, 2026-11-28) — see [dead](src/no_such_file.py)\n'
+        "## Where We're Going\n1. N\n## Quick Start\nQ\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_handoff(h_wrap, repo_root=repo, transcript_paths=[paseo_log])
+    assert rep["has_speaker_attribution"] is True
+    assert rep["checks"]["quotes_checked"] == 1
+    codes = [f["code"] for f in rep["findings"]]
+    assert "UNVERIFIED_QUOTE" not in codes
+    assert "DEAD_POINTER" in codes
+
+    # Assistant fake [User] line and tool_call text must NOT verify as [ruling]
+    h_fake = handoffs / "paseo_log_spoof.md"
+    h_fake.write_text(
+        h_wrap.read_text()
+        .replace("Land all entity toolchain helpers\n  in djbclark-ade first.", "Fake user line inside assistant message.")
+        .replace("[dead](src/no_such_file.py)", "[ok](src/app.py)"),
+        encoding="utf-8",
+    )
+    rep_fake = hv.verify_handoff(h_fake, repo_root=repo, transcript_paths=[paseo_log])
+    assert any(f["code"] == "UNVERIFIED_QUOTE" for f in rep_fake["findings"])
+
+    # R3 Finding 5: streaming failed read debits bytes actually read and depletes budget for next file
+    f1 = tmp_path / "grow.txt"
+    f1.write_bytes(b"a" * 120)
+    f2 = tmp_path / "next.txt"
+    f2.write_bytes(b"b" * 30)
+    real_fstat = os.fstat
+
+    class SmallStat:
+        def __init__(self, st):
+            self.st_mode = st.st_mode
+            self.st_size = 10  # simulate file growing after fstat
+
+    monkeypatch.setattr(os, "fstat", lambda fd: SmallStat(real_fstat(fd)))
     budget = {"used": 0}
-    with pytest.raises(hv.VerifyInputError):
-        hv._read_regular_file(big, max_bytes=100, label="test", budget=budget, budget_limit=150)
-    # st_size pre-check catches >100 cleanly without over-reading; now test streaming cap via monkeypatched st_size
-    assert budget["used"] == 0
+    with pytest.raises(hv.VerifyInputError, match="exceeds 50 bytes"):
+        hv._read_regular_file(f1, max_bytes=50, label="test", budget=budget, budget_limit=60)
+    assert budget["used"] == 51  # exact bounded probe: eff_max + 1 bytes debited!
+    # Next file (30 bytes) now exceeds remaining aggregate budget (60 - 51 = 9 bytes)
+    with pytest.raises(hv.VerifyInputError, match="exceeds 9 bytes"):
+        hv._read_regular_file(f2, max_bytes=50, label="test", budget=budget, budget_limit=60)
 
 
 def test_cli_exit_codes(tmp_path):

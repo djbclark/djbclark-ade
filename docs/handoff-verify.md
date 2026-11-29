@@ -36,13 +36,20 @@ and transcript fidelity deterministically before a handoff is committed or passe
    trusted directories). Malformed `#L...` / `:...` ranges and oversized line numbers
    are reported as findings.
 4. **Quotes and speaker attribution:**
-   - **Operator `[ruling]` lines** (including multi-line wrapped Markdown list items):
-     checked unconditionally; require an explicit `--transcript` dump with structured
-     speaker fields (JSONL with `role=user|human|operator` or JSON with `turns`/`messages`
-     arrays) and match per individual operator turn with word boundaries. Flattened
-     display-only captures emit `UNVERIFIED_ATTRIBUTION` because assistant text can mimic
-     `[User]` headers. Omitting `--transcript` fails with
+   - **Operator `[ruling]` lines** (including multi-line wrapped Markdown list items,
+     while still running pointer checks on every continuation line): checked
+     unconditionally; require an explicit `--transcript` dump with structured speaker
+     fields and match per individual operator turn with word boundaries. Supported
+     structured inputs:
+     - Native `paseo logs <agent-id> --json` (`{agentId, items: [{type: "user_message"|"assistant_message", text}]}`; only `user_message` establishes operator attribution, never `assistant_message` or `tool_call`).
+     - Structured JSONL (`.jsonl` with `role=user|human|operator` and message body field).
+     - Structured JSON with `turns`/`messages` arrays.
+     Flattened display-only captures emit `UNVERIFIED_ATTRIBUTION` because assistant
+     text can mimic `[User]` headers. Omitting `--transcript` fails with
      `UNVERIFIED_RULING_NO_TRANSCRIPT` unless `--allow-unverified-rulings` is passed.
+     **Caller trust requirement:** callers must select `<agent-id>` and export the
+     transcript independently of the handoff being checked, and keep exported JSON files
+     private outside public repositories.
    - **Quoted blockquotes (`> "..."` / `> Quote: ...`):** checked verbatim (whitespace-
      and curly-quote-normalized, with word boundaries) against the mixed-speaker corpus
      when `--transcript` is supplied.
@@ -50,9 +57,13 @@ and transcript fidelity deterministically before a handoff is committed or passe
 ## CLI
 
 ```bash
+# Export genuine structured turns for the session being handed off (works live or archived)
+paseo logs <agent-id> --json > /tmp/paseo-transcript.json
+chmod 600 /tmp/paseo-transcript.json
+
 ~/src/djbclark-ade/bin/ade-handoff-verify HANDOFF_file.md \
   --repo-root /path/to/repo \
-  --transcript /path/to/structured-transcript.jsonl \
+  --transcript /tmp/paseo-transcript.json \
   --json
 ```
 
