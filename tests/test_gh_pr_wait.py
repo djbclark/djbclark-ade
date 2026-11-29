@@ -1760,6 +1760,82 @@ def test_checks_unresolved_failure_moved_to_page2_still_tracked_by_id(tmp_path):
     entries = read_log(log_path)
     assert any(e["op"] == "workflow_run_single" and e["run_id"] == "404" for e in entries)
 
+    # Also prove run 405 is recorded even when tick 1 returns early for (a) an active run or (b) a queued confirm check.
+    sha_b = "ee55ff660011" + "a" * 28
+    queued_checks = [
+        {"__typename": "CheckRun", "name": "fast", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "CheckRun", "name": "other", "status": "QUEUED", "conclusion": None},
+    ]
+    cfg_active_then_overflow = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(head=sha_b, checks=passing_checks),
+            pr_state(head=sha_b, checks=passing_checks),
+            pr_state(head=sha_b, checks=failed_checks),
+        ],
+        "workflow_runs_seq": [
+            # Tick 1: run 405 is FAILURE alongside active run 406 -> returns checks_pending_workflow_runs early.
+            {
+                "total_count": 2,
+                "workflow_runs": [
+                    {"id": 405, "status": "completed", "conclusion": "failure", "head_sha": sha_b},
+                    {"id": 406, "status": "in_progress", "head_sha": sha_b},
+                ],
+            },
+            # Tick 2: run 406 finished success on page 1, run 405 rolled to page 2 (total_count=105); 5 active filters empty.
+            {"total_count": 105, "workflow_runs": [{"id": 406, "status": "completed", "conclusion": "success", "head_sha": sha_b}]},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+        ],
+        "workflow_run_by_id": {
+            "405": {"id": 405, "status": "completed", "conclusion": "failure", "head_sha": sha_b},
+        },
+    }
+    env_b, log_b = make_env(tmp_path / "active_overflow", cfg_active_then_overflow, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    rb = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "10s", "--no-deadline", "--json"],
+        env_b,
+    )
+    assert rb.returncode == 1, rb.stderr
+    assert json.loads(rb.stdout)["reason"] == "checks_failed"
+    assert any(e["op"] == "workflow_run_single" and e["run_id"] == "405" for e in read_log(log_b))
+
+    sha_c = "ff6600112233" + "b" * 28
+    cfg_queued_confirm_then_overflow = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(head=sha_c, checks=passing_checks),
+            # Tick 1 confirming read has unrelated queued check -> returns checks_pending early.
+            pr_state(head=sha_c, checks=queued_checks),
+            # Tick 2 read is green while run 407 rolled to page 2 -> lookup by ID finds FAILURE -> confirm sees FAILURE.
+            pr_state(head=sha_c, checks=passing_checks),
+            pr_state(head=sha_c, checks=failed_checks),
+        ],
+        "workflow_runs_seq": [
+            {"total_count": 1, "workflow_runs": [{"id": 407, "status": "completed", "conclusion": "failure", "head_sha": sha_c}]},
+            {"total_count": 105, "workflow_runs": [{"id": 501, "status": "completed", "conclusion": "success", "head_sha": sha_c}]},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+            {"total_count": 0, "workflow_runs": []},
+        ],
+        "workflow_run_by_id": {
+            "407": {"id": 407, "status": "completed", "conclusion": "failure", "head_sha": sha_c},
+        },
+    }
+    env_c, log_c = make_env(tmp_path / "queued_overflow", cfg_queued_confirm_then_overflow, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    rc = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--fallback-interval", "0.05", "--timeout", "10s", "--no-deadline", "--json"],
+        env_c,
+    )
+    assert rc.returncode == 1, rc.stderr
+    assert json.loads(rc.stdout)["reason"] == "checks_failed"
+    assert any(e["op"] == "workflow_run_single" and e["run_id"] == "407" for e in read_log(log_c))
+
 
 def test_checks_startup_failure_fails_immediately_even_with_active_or_queued_check(tmp_path):
     """P2 #2 regression: observed STARTUP_FAILURE fails immediately even alongside an active run or queued check."""

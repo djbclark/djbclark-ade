@@ -943,7 +943,7 @@ def fetch_active_workflow_runs(
             if f_err is not None or f_snap is None:
                 return None, f_err, f_rl
             if f_snap.active:
-                return f_snap, None, False
+                return WorkflowRunsSnapshot(active=f_snap.active, completed=snap.completed, truncated=True), None, False
             if f_total is not None and f_ret is not None and f_total > f_ret:
                 return None, f"gh api actions/runs status={st_filter} truncated ({f_ret}/{f_total})", False
 
@@ -1274,6 +1274,13 @@ def _evaluate_with_workflow_runs(
             pr_data,
             rl,
         )
+    hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+    # Record any observed hard-failure IDs immediately BEFORE any early wait return (active runs or
+    # queued confirming checks), so a failure pushed onto page 2 on a later tick is never forgotten.
+    snap_hard_fails = [rid for rid, conc in snap.completed if conc in hard_fail_conclusions]
+    if snap_hard_fails:
+        ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set()).update(snap_hard_fails)
+
     if snap.active:
         # P2 guard: if a completed STARTUP_FAILURE is already observed on this same open head alongside
         # an active workflow, fail immediately (startup failures never create CheckRuns).
@@ -1382,8 +1389,9 @@ def _evaluate_with_workflow_runs(
     # finished with a non-passing conclusion, or if the Actions list was truncated (>100 runs).
     completed_sig = tuple(sorted(set(completed_list)))
     had_seen_active = bool(completed_ids & seen_for_head)
-    hard_fail_conclusions = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
     hard_fail_runs = [(rid, conc) for rid, conc in completed_sig if conc in hard_fail_conclusions]
+    if hard_fail_runs:
+        ev_state.seen_unresolved_fail_ids.setdefault(head_lc, set()).update(rid for rid, _ in hard_fail_runs)
     has_startup_failure = any(conc == "STARTUP_FAILURE" for _, conc in hard_fail_runs)
     has_non_pass = any(conc not in CHECK_PASS_CONCLUSIONS for _, conc in completed_sig)
     needs_reconcile = (
