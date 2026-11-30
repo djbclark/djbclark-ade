@@ -420,10 +420,11 @@ def _clean_goal_text(value: str, *, preserve_newlines: bool = False) -> str:
 
 
 def goal_ident(value: str) -> str:
-    """Validate and normalize an explicit `--goal` text without summarizing or rewriting its words."""
+    """Validate and normalize an explicit `--goal` text, preserving line breaks to match literal `|` blocks."""
     if not isinstance(value, str):
         raise SessionError('goal must be a non-empty string')
-    cleaned = _clean_goal_text(value)
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+    cleaned = _clean_goal_text(normalized, preserve_newlines=True)
     if not cleaned:
         raise SessionError('goal must be a non-empty string')
     if _GOAL_PLACEHOLDER_RE.fullmatch(cleaned):

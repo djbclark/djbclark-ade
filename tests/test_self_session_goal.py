@@ -120,7 +120,12 @@ def test_handoff_explicit_goal_asserts_equality_with_frontmatter_and_guards_repl
         service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
     assert native.created == 0
 
-    # Matching --goal and frontmatter goal passes and records both sources.
+    # Matching --goal and frontmatter goal passes and records both sources (including multiline literal `|-`).
+    multi_goal = "First objective\nSecond objective"
+    checkpoint.write_text("---\ngoal: |-\n  First objective\n  Second objective\n---\nBody.\n", encoding="utf-8")
+    assert ss.goal_ident(multi_goal) == multi_goal
+    assert ss.checkpoint_frontmatter_goal(str(checkpoint)) == multi_goal
+
     checkpoint.write_text(f'---\ngoal: "{OPERATOR_GOAL}"\n---\nBody.\n', encoding="utf-8")
     record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
     assert record["goal"] == OPERATOR_GOAL
