@@ -439,3 +439,21 @@ bin/claude-cost-whatif [--days N] [--project SUBSTR] [--root DIR] [--thresholds 
 - `--json`: Output structured JSON for automation.
 
 Exit codes: `0` success, `2` bad arguments/usage, `3` no transcripts in range. Tests: `tests/test_claude_cost_whatif.py`.
+
+## 9. Instruction file hygiene: `bin/instruction-lint` (2026-11-04; ref scanner #1086, 2026-11-29)
+
+`bin/instruction-lint` is the read-only linter for always-loaded instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `.cursor/rules/*.mdc` under `--root`, or explicit `FILE` arguments). It strips the machine-generated `<!-- graft:start -->`..`<!-- graft:end -->` block while keeping line numbers true, deduplicates symlinked paths (e.g. `CLAUDE.md -> AGENTS.md`) by realpath, and never writes any file or `.git/index`.
+
+```bash
+bin/instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... \
+                     [--since GIT_REF] [--json] [--strict] [FILE...]
+```
+
+- Core checks: `tree` (error: 2+ directory-tree lines), `duplicate` (error: 80+ char paragraph/fence repeated across distinct real files), `retired-term` (warn: D7 retired tool names), and `heading-skill` (warn: heading slug duplicating a skill in `--skills-dir`, default `<root>/skills`).
+- `--check-refs` (#1086, opt-in): scans every backticked path/script token outside fenced code blocks against `--root` and classifies each into `resolved`, `retired` (`<!-- retired: ... -->` or explicit historical wording), `placeholder` (`<...>`, `{...}`, `*`, `$VAR`, `proposed`/`planned`, or `<!-- optional: ... -->`), `sibling-repo` (parent-relative, known sibling prefix, possessive sibling context, or resolved in an explicit `--sibling-root`), `external` (OS/tool dotfile paths, URLs, slash commands), or `unresolved` (emitted as `warn [unresolved-ref]`). Covers explicit backticked paths only; prose imperatives naming no tool or path (e.g. "run that check") are out of scope for check 1.
+- `--sibling-root DIR` (repeatable): explicit opt-in sibling checkout root for classifying cross-repo references as `sibling-repo`; off by default so missing paths under `--root` fail closed rather than masking regressions via ambient host checkouts.
+- `--since GIT_REF`: filters findings (and `--json` `refs.items`) to lines/blocks added or modified since `GIT_REF` in `--root`. Validates `GIT_REF` up front even when no target files exist and uses read-only `git cat-file` plus Python `difflib` (`--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`) so `.git/index` is never modified and `diff.external`/`textconv` are never run.
+- `--json`: emits one deterministic JSON object (`tool`, `root`, `files`, `skipped`, `findings`, `summary`, plus `refs` when `--check-refs` is enabled).
+- `--strict`: exits `1` on any warning (including `unresolved-ref`) as well as errors.
+
+Exit codes: `0` no errors (warnings still printed), `1` errors (or any warning with `--strict`), `2` bad usage, unreadable root/file, invalid `--since` git ref or out-of-repo target, or internal error (class name only). Tests: `tests/test_instruction_lint.py`.

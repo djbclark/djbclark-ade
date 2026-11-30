@@ -238,3 +238,179 @@ def test_real_repo_has_no_errors():
     d = json.loads(out)
     assert rc == 0 and d["summary"]["error"] == 0, out
     assert "AGENTS.md" in d["files"] and "CLAUDE.md" not in d["files"]
+
+
+# --- #1086: calibrated unresolvable-reference scanner (--check-refs, --since) -----------------
+
+def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "ops" / "site-private-djbclark" / "bin").mkdir(parents=True)
+    (home / "ops" / "site-private-djbclark" / "bin" / "bgrun").write_text("#!/bin/sh\n")
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "repo"
+    write(repo, "bin/real-tool", "#!/bin/sh\n")
+    write(repo, "claude/hooks/real_gate.py", "# hook\n")
+    write(repo, "docs/guide.md", "# Guide\n")
+    write(repo, ".github/workflows/ci.yml", "name: ci\n")
+    # Put a file with the same name in a fake sibling checkout to prove implicit host fallback is OFF.
+    write(home, "src/djbclark-ade/bin/missing-script", "#!/bin/sh\n")
+    write(
+        repo,
+        "AGENTS.md",
+        "\n".join([
+            "# Instructions",
+            "Run `bin/real-tool`, `./bin/real-tool`, `.github/workflows/ci.yml`, `docs/guide.md:10-20`, `docs/`, and `claude/hooks/real_gate.py`.",
+            "Old path `bin/old-relay.py` <!-- retired: 2026-11-14 -->.",
+            "Historical `bin/deleted-tool` was deleted on 2026-11-14.",
+            "Template `docs/<slug>.md` and proposed `config/future.toml`.",
+            "Sibling `memory/feedback_foo.md` and `../other-repo/bin/x`.",
+            "External `~/.codex/config.toml`, `/var/db/sudo-ask/grant`, `djbclark/djbclark-ade`, `claude/sonnet-5-5`, `codex/gpt-6-astra`, and `/goal`.",
+            "Broken local `bin/missing-script`, `./bin/typo`, `.github/workflows/typo.yml`, `claude/hooks/typo_gate.py`, `bin/foo-deleted.sh`, and `~/ops/site-private-djbclark/bin/bg`.",
+            "```bash",
+            "bin/inside-fence-ignored",
+            "```",
+            "",
+        ]),
+    )
+
+    rc, d = lint(repo, "--check-refs")
+    assert rc == 0
+    counts = d["refs"]["counts"]
+    items = d["refs"]["items"]
+    assert counts["resolved"] == 6  # bin/real-tool, ./bin/real-tool, .github/workflows/ci.yml, docs/guide.md, docs/, claude/hooks/real_gate.py
+    assert counts["retired"] == 2  # old-relay.py, deleted-tool
+    assert counts["placeholder"] == 2  # docs/<slug>.md, config/future.toml
+    assert counts["sibling-repo"] == 2  # memory/feedback_foo.md, ../other-repo/bin/x
+    assert counts["external"] == 2  # ~/.codex/config.toml, /var/db/sudo-ask/grant
+    assert counts["unresolved"] == 6  # bin/missing-script, ./bin/typo, .github/workflows/typo.yml, claude/hooks/typo_gate.py, bin/foo-deleted.sh, ~/ops/.../bin/bg
+    assert any(i["ref"] == "../other-repo/bin/x" and i["category"] == "sibling-repo" for i in items)
+    assert not any(i["ref"] in ("claude/sonnet-5-5", "codex/gpt-6-astra") for i in items)
+
+    unres = checks(d, "unresolved-ref")
+    assert len(unres) == 6
+    assert all(f["severity"] == "warn" for f in unres)
+    for expected in (
+        "bin/missing-script",
+        "./bin/typo",
+        ".github/workflows/typo.yml",
+        "claude/hooks/typo_gate.py",
+        "bin/foo-deleted.sh",
+        "~/ops/site-private-djbclark/bin/bg",
+    ):
+        assert any(expected in f["detail"] for f in unres), expected
+
+    # Opt-in --sibling-root resolves `bin/missing-script` as sibling-repo when explicitly passed.
+    rc_sib, d_sib = lint(repo, "--check-refs", "--sibling-root", home / "src" / "djbclark-ade")
+    assert rc_sib == 0 and d_sib["refs"]["counts"]["unresolved"] == 5
+
+    # Multi-argument inline command spans scan every path token (no 4-token cutoff).
+    write(repo, "AGENTS.md", "Run `python3 bin/real-tool bin/real-tool bin/real-tool bin/late-typo-1 bin/late-typo-2`.\n")
+    rc_multi, d_multi = lint(repo, "--check-refs", "--strict")
+    assert rc_multi == 1
+    multi_details = [f["detail"] for f in checks(d_multi, "unresolved-ref")]
+    assert any("bin/late-typo-1" in d_txt for d_txt in multi_details)
+    assert any("bin/late-typo-2" in d_txt for d_txt in multi_details)
+
+    # --strict turns unresolved-ref warnings into exit 1.
+    rc_strict, _ = lint(repo, "--check-refs", "--strict")
+    assert rc_strict == 1
+
+    # Without --check-refs, existing schema has no `refs` key and zero unresolved-ref findings.
+    rc_plain, d_plain = lint(repo)
+    assert rc_plain == 0 and "refs" not in d_plain and checks(d_plain, "unresolved-ref") == []
+
+
+def test_since_baseline_filters_findings_and_fails_closed_on_bad_ref(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "gitrepo"
+    repo.mkdir()
+    def git(*a):
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *a],
+            cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    write(repo, "bin/ok-tool", "#!/bin/sh\n")
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\n" % LONG)
+    git("add", "AGENTS.md", "bin/ok-tool")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+
+    # Configure a bogus diff.external AND make AGENTS.md stat-dirty + chmod-only; read-only git cat-file
+    # must never invoke diff.external, never write `.git/index`, and treat mode-only changes as unchanged.
+    git("config", "diff.external", "/usr/bin/false")
+    index_path = repo / ".git" / "index"
+    idx_before = (index_path.stat().st_ino, index_path.stat().st_mtime_ns, index_path.stat().st_size)
+    os.chmod(repo / "AGENTS.md", 0o755)
+    os.utime(repo / "AGENTS.md", None)
+
+    # No content changes since base -> clean run is empty even with --strict, and `.git/index` is untouched.
+    rc0, d0 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc0 == 0 and d0["findings"] == []
+    idx_after = (index_path.stat().st_ino, index_path.stat().st_mtime_ns, index_path.stat().st_size)
+    assert idx_after == idx_before
+
+    # Adding a new broken ref on line 6 (separated by a blank line so LONG stays its own paragraph) is caught
+    # while line 1 legacy ref stays filtered out.
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\n\nNew broken `bin/new-typo`.\n" % LONG)
+    rc1, d1 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc1 == 1
+    unres = checks(d1, "unresolved-ref")
+    assert len(unres) == 1 and unres[0]["line"] == 6 and "bin/new-typo" in unres[0]["detail"]
+
+    # Untracked file with a broken ref AND a cross-file duplicate of unchanged AGENTS.md are BOTH caught under --since!
+    write(repo, "GEMINI.md", "Untracked broken `bin/untracked-typo`.\n\n%s\n" % LONG)
+    rc2, d2 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc2 == 1
+    assert any("bin/untracked-typo" in f["detail"] for f in checks(d2, "unresolved-ref"))
+    assert len(checks(d2, "duplicate")) == 1
+
+    # Invalid --since ref fails closed with exit 2.
+    rc_bad, _, err_bad = run("--root", repo, "--check-refs", "--since", "nonexistent-ref-xyz")
+    assert rc_bad == 2 and "invalid --since git ref" in err_bad
+
+    # Invalid --since ref and non-git root BOTH fail closed with exit 2 even when zero instruction files exist.
+    empty_git = tmp_path / "empty_git"
+    empty_git.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=empty_git, check=True)
+    rc_empty_bad, _, err_empty_bad = run("--root", empty_git, "--check-refs", "--since", "nonexistent-ref-xyz")
+    assert rc_empty_bad == 2 and "invalid --since git ref" in err_empty_bad
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    rc_nongit, _, err_nongit = run("--root", non_git, "--check-refs", "--since", "HEAD")
+    assert rc_nongit == 2 and "not a git repository" in err_nongit
+
+    # Form-feed control character (`\x0c`) on line 1 must not shift line numbers and hide line 3 under `--since`.
+    ff_repo = tmp_path / "ff_repo"
+    ff_repo.mkdir()
+    def git_ff(*a):
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *a],
+            cwd=ff_repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    git_ff("init", "-q")
+    write(ff_repo, "bin/ok-tool", "#!/bin/sh\n")
+    write(ff_repo, "AGENTS.md", "Header\x0cpart\nValid `bin/ok-tool`.\n")
+    git_ff("add", "AGENTS.md", "bin/ok-tool")
+    git_ff("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
+    ff_base = git_ff("rev-parse", "HEAD")
+    write(ff_repo, "AGENTS.md", "Header\x0cpart\nValid `bin/ok-tool`.\nNew broken `bin/ff-typo`.\n")
+    rc_ff, d_ff = lint(ff_repo, "--check-refs", "--strict", "--since", ff_base)
+    assert rc_ff == 1
+    ff_unres = checks(d_ff, "unresolved-ref")
+    assert len(ff_unres) == 1 and ff_unres[0]["line"] == 3 and "bin/ff-typo" in ff_unres[0]["detail"]
+
+
+def test_real_repo_check_refs_has_zero_unresolved(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    rc, out, err = run("--root", REPO, "--check-refs", "--json")
+    assert rc == 0, err
+    d = json.loads(out)
+    assert d["refs"]["counts"]["unresolved"] == 0, [f for f in d["findings"] if f["check"] == "unresolved-ref"]
+    assert d["refs"]["counts"]["resolved"] >= 50
+
