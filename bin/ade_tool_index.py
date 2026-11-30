@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import stat
@@ -19,12 +20,21 @@ from typing import Any, Sequence
 SCHEMA_VERSION = 1
 MAX_HEAD_BYTES = 8192
 MAX_CACHE_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_DEPTH = 6
 DEFAULT_CACHE_REL = Path(".cache/tool-index/tools.json")
 CACHE_ENV = "ADE_TOOL_INDEX_CACHE"
 
 EXIT_OK = 0
 EXIT_NO_MATCH = 1
 EXIT_ERROR = 2
+
+_SKIP_WALK_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "target", "dist", "build",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "tests", "test", "fixtures", "vendor", "third_party", "Pods",
+})
+_TOOL_DIR_NAMES = frozenset({"bin", "tools", "helpers"})
+_NESTED_SUBTREE_NAMES = frozenset({"tools", "helpers", "agents"})
 
 _CHECKER_RE = re.compile(r"\b(?:verify|verifier|check|checker|lint|linter|guard|gate|audit|scan|scanner|validate)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
@@ -47,6 +57,60 @@ _STOPWORDS = frozenset({
     "using", "via", "when", "with", "without", "ade", "bin", "cli", "py", "sh",
     "file", "files", "path", "paths", "read", "write", "mode", "json", "exit",
 })
+
+_QUERY_STOPWORDS = frozenset({
+    "a", "actually", "all", "already", "also", "an", "and", "any", "appear", "appears",
+    "are", "as", "at", "be", "being", "but", "by", "can", "could", "did", "do", "does",
+    "every", "for", "from", "get", "has", "have", "how", "if", "in", "into", "is", "it",
+    "its", "just", "make", "me", "my", "no", "not", "of", "on", "one", "only", "or",
+    "other", "out", "real", "run", "says", "should", "so", "some", "sure", "than",
+    "that", "the", "their", "them", "there", "these", "they", "this", "to", "up",
+    "use", "used", "using", "want", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "without", "would", "you", "your",
+})
+
+_STEM_ALIASES = {
+    "verifier": "verif", "verifiers": "verif", "verify": "verif", "verifies": "verif", "verified": "verif", "verifying": "verif",
+    "validator": "valid", "validators": "valid", "validate": "valid", "validates": "valid", "validated": "valid", "validation": "valid",
+    "checker": "check", "checkers": "check", "checks": "check", "checked": "check", "checking": "check",
+    "linter": "lint", "linters": "lint", "lints": "lint", "linting": "lint",
+    "scanner": "scan", "scanners": "scan", "scans": "scan", "scanning": "scan", "scanned": "scan",
+    "summary": "summar", "summaries": "summar", "summarize": "summar", "summarizes": "summar", "summarized": "summar",
+    "quote": "quot", "quotes": "quot", "quoted": "quot", "quoting": "quot",
+    "cite": "cit", "cites": "cit", "cited": "cit", "citing": "cit", "citation": "cit", "citations": "cit",
+    "transcript": "transcript", "transcripts": "transcript",
+    "duplicate": "duplic", "duplicates": "duplic", "duplication": "duplic", "dedup": "duplic",
+    "collision": "collis", "collisions": "collis",
+    "archive": "archiv", "archived": "archiv", "archiving": "archiv", "unarchive": "archiv",
+    "handoff": "handoff", "handoffs": "handoff",
+    "pointer": "point", "pointers": "point",
+    "ledger": "ledg", "ledgers": "ledg",
+    "rule": "rul", "rules": "rul", "ruling": "rul", "rulings": "rul",
+    "invent": "invent", "invented": "invent", "invents": "invent",
+}
+
+
+def _stem(tok: str) -> str:
+    """Lightweight deterministic English stemmer for keyword search (stdlib-only, no NLP deps)."""
+    if tok in _STEM_ALIASES:
+        return _STEM_ALIASES[tok]
+    if len(tok) > 5 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 5 and tok.endswith("ied"):
+        return tok[:-3] + "y"
+    if len(tok) > 6 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 5 and tok.endswith("ers"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith(("ses", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("es"):
+        return tok[:-1]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
 
 _SKIP_COMMENT_PREFIXES = (
     "#!",
@@ -243,7 +307,7 @@ def _first_non_empty_line(text: str) -> str:
 def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, Any]:
     if b"\x00" in raw:
         return {
-            "kind": "binary",
+            "kind": "binary" if executable else "file",
             "executable": executable,
             "shebang": "",
             "description": "",
@@ -286,7 +350,51 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
     }
 
 
-def _default_roots(home: Path) -> tuple[list[Path], list[Path]]:
+def _discover_repo_tool_dirs(
+    repo: Path,
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> list[Path]:
+    """Walk `repo` safely (followlinks=False, bounded to `max_depth`) to find nested bin/, tools/, helpers/, and agents/ tool dirs."""
+    found: list[Path] = []
+    repo_str = os.fspath(repo)
+
+    def _on_walk_err(exc: OSError) -> None:
+        if unreadable_out is not None:
+            unreadable_out.append({"path": str(exc.filename or repo_str), "error": str(exc.strerror or exc)})
+
+    try:
+        for dirpath, dirnames, _ in os.walk(repo_str, topdown=True, onerror=_on_walk_err, followlinks=False):
+            rel = os.path.relpath(dirpath, repo_str)
+            parts = () if rel == "." else tuple(Path(rel).parts)
+            depth = len(parts)
+            if depth > 0:
+                name = parts[-1]
+                # Collect any bin/, tools/, helpers/ directory, or any directory inside tools/, helpers/, or agents/.
+                if name in _TOOL_DIR_NAMES or any(p in _NESTED_SUBTREE_NAMES for p in parts):
+                    found.append(Path(dirpath))
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_WALK_DIRS
+                and not d.startswith(".")
+                and not d.endswith(("-wt", "-worktrees"))
+                and not os.path.islink(os.path.join(dirpath, d))
+            )
+    except OSError as exc:
+        _on_walk_err(exc)
+    return found
+
+
+def _default_roots(
+    home: Path,
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> tuple[list[Path], list[Path]]:
     tool_dirs: list[Path] = []
     for parent_name in ("src", "ops"):
         parent = home / parent_name
@@ -297,14 +405,11 @@ def _default_roots(home: Path) -> tuple[list[Path], list[Path]]:
         except OSError:
             continue
         for child in children:
-            if child.name.startswith(".") or child.name.endswith("-wt"):
+            if child.name.startswith(".") or child.name.endswith(("-wt", "-worktrees")):
                 continue
             if not child.is_dir():
                 continue
-            for sub in ("bin", "tools"):
-                cand = child / sub
-                if cand.is_dir():
-                    tool_dirs.append(cand)
+            tool_dirs.extend(_discover_repo_tool_dirs(child, max_depth=max_depth, unreadable_out=unreadable_out))
 
     skill_dirs: list[Path] = []
     for rel in (
@@ -319,17 +424,19 @@ def _default_roots(home: Path) -> tuple[list[Path], list[Path]]:
     return tool_dirs, skill_dirs
 
 
-def _repo_roots(repos: Sequence[Path]) -> tuple[list[Path], list[Path]]:
+def _repo_roots(
+    repos: Sequence[Path],
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> tuple[list[Path], list[Path]]:
     tool_dirs: list[Path] = []
     skill_dirs: list[Path] = []
     for repo in repos:
         r = repo.expanduser()
         if not r.is_dir():
             raise ToolIndexError(f"--repo directory does not exist: {r}")
-        for sub in ("bin", "tools"):
-            cand = r / sub
-            if cand.is_dir():
-                tool_dirs.append(cand)
+        tool_dirs.extend(_discover_repo_tool_dirs(r, max_depth=max_depth, unreadable_out=unreadable_out))
         sk = r / "skills"
         if sk.is_dir():
             skill_dirs.append(sk)
@@ -341,34 +448,52 @@ def _snake_module_name(name: str) -> str:
     return base.replace("-", "_") + ".py"
 
 
+def _path_within_any(real_path: str, allowed_roots: Sequence[str]) -> bool:
+    for root in allowed_roots:
+        if real_path == root or real_path.startswith(root + os.sep):
+            return True
+    return False
+
+
 def build_index(
     *,
     repos: Sequence[Path] = (),
     tool_dirs: Sequence[Path] = (),
     skill_dirs: Sequence[Path] = (),
     home: Path | None = None,
+    max_depth: int = DEFAULT_MAX_DEPTH,
 ) -> dict[str, Any]:
     """Scan explicit roots read-only, dedup by realpath, collapse wrappers+modules, return deterministic index."""
+    if max_depth < 1:
+        raise ToolIndexError("--max-depth must be >= 1")
     eff_home = (home or Path.home()).expanduser()
     resolved_tool_dirs: list[Path] = []
     resolved_skill_dirs: list[Path] = []
+    allowed_tool_roots: list[str] = []
+    unreadable: list[dict[str, str]] = []
 
     if repos:
-        rt, rs = _repo_roots(repos)
+        rt, rs = _repo_roots(repos, max_depth=max_depth, unreadable_out=unreadable)
         resolved_tool_dirs.extend(rt)
         resolved_skill_dirs.extend(rs)
+        allowed_tool_roots.extend(os.path.realpath(r.expanduser()) for r in repos)
     for d in tool_dirs:
         p = d.expanduser()
         if not p.is_dir():
             raise ToolIndexError(f"--root directory does not exist: {p}")
         resolved_tool_dirs.append(p)
+        allowed_tool_roots.append(os.path.realpath(p))
     for d in skill_dirs:
         p = d.expanduser()
         if not p.is_dir():
             raise ToolIndexError(f"--skills-dir directory does not exist: {p}")
         resolved_skill_dirs.append(p)
     if not repos and not tool_dirs and not skill_dirs:
-        resolved_tool_dirs, resolved_skill_dirs = _default_roots(eff_home)
+        resolved_tool_dirs, resolved_skill_dirs = _default_roots(eff_home, max_depth=max_depth, unreadable_out=unreadable)
+        for parent_name in ("src", "ops"):
+            cand = eff_home / parent_name
+            if cand.is_dir():
+                allowed_tool_roots.append(os.path.realpath(cand))
 
     if not resolved_tool_dirs and not resolved_skill_dirs:
         raise ToolIndexError("no readable tool or skill roots found")
@@ -391,7 +516,6 @@ def build_index(
             uniq_skill_dirs.append(d)
 
     by_realpath: dict[str, dict[str, Any]] = {}
-    unreadable: list[dict[str, str]] = []
 
     for tdir in uniq_tool_dirs:
         try:
@@ -409,9 +533,24 @@ def build_index(
                     continue
             except OSError:
                 continue
+            if entry.is_symlink():
+                try:
+                    rp_check = os.path.realpath(entry)
+                except OSError as exc:
+                    unreadable.append({"path": str(entry), "error": str(exc)})
+                    continue
+                if allowed_tool_roots and not _path_within_any(rp_check, allowed_tool_roots):
+                    unreadable.append({"path": str(entry), "error": "symlink target escapes root"})
+                    continue
             raw, executable, err = _read_head_bytes(entry)
             if err is not None or raw is None:
                 unreadable.append({"path": str(entry), "error": err or "unreadable"})
+                continue
+            if (
+                not executable
+                and entry.suffix == ".py"
+                and (entry.name.startswith("test_") or entry.stem.endswith("_test"))
+            ):
                 continue
             try:
                 meta = _parse_tool_metadata(entry, raw, executable)
@@ -662,15 +801,27 @@ def search_index(
     limit: int = 5,
     kind: str = "all",
 ) -> list[dict[str, Any]]:
-    """Rank tools in `index` by deterministic token & substring relevance against `query`."""
+    """Rank tools in `index` by deterministic keyword, stem, and IDF-weighted overlap (not semantic search)."""
     q_clean = query.strip().lower()
     if not q_clean:
         raise ToolIndexError("query must not be empty")
-    q_tokens = _tokenize(q_clean)
-    if not q_tokens:
-        q_tokens = [q_clean]
+    raw_q_tokens = _tokenize(q_clean)
+    filtered_q_tokens = [t for t in raw_q_tokens if t not in _QUERY_STOPWORDS]
+    q_tokens = filtered_q_tokens or raw_q_tokens or [q_clean]
 
-    scored: list[tuple[float, str, str, dict[str, Any]]] = []
+    # Build deduplicated (raw_token, stem) query terms.
+    q_terms: list[tuple[str, str]] = []
+    seen_stems: set[str] = set()
+    for qt in q_tokens:
+        st = _stem(qt)
+        if st not in seen_stems:
+            seen_stems.add(st)
+            q_terms.append((qt, st))
+
+    # Pre-tokenize candidate corpus to compute IDF over stemmed terms so rare domain terms
+    # (e.g. "quote", "transcript", "ledger") outrank generic filler words in long skill descriptions.
+    candidates: list[tuple[dict[str, Any], str, str, set[str], set[str], set[str], set[str], set[str], set[str], set[str], set[str]]] = []
+    df: dict[str, int] = {}
     for item in index.get("tools", []):
         if not isinstance(item, dict):
             continue
@@ -687,8 +838,36 @@ def search_index(
         usage_tokens = set(_tokenize(usage))
         path_tokens = set(_tokenize(path_s))
 
+        name_stems = {_stem(t) for t in name_tokens}
+        desc_stems = {_stem(t) for t in desc_tokens}
+        usage_stems = {_stem(t) for t in usage_tokens}
+        path_stems = {_stem(t) for t in path_tokens}
+
+        doc_stems = name_stems | desc_stems | usage_stems | path_stems
+        for st in doc_stems:
+            df[st] = df.get(st, 0) + 1
+        candidates.append((
+            item, name_low, path_s,
+            name_tokens, desc_tokens, usage_tokens, path_tokens,
+            name_stems, desc_stems, usage_stems, path_stems,
+        ))
+
+    total_docs = max(1, len(candidates))
+
+    def idf(st: str) -> float:
+        return math.log(1.0 + (total_docs + 1.0) / (df.get(st, 0) + 1.0))
+
+    total_q_idf = sum(idf(st) for _, st in q_terms) or 1.0
+
+    scored: list[tuple[float, str, str, dict[str, Any]]] = []
+    for (
+        item, name_low, path_s,
+        name_tokens, desc_tokens, usage_tokens, path_tokens,
+        name_stems, desc_stems, usage_stems, path_stems,
+    ) in candidates:
         score = 0.0
         matched: list[str] = []
+        matched_idf = 0.0
         if name_low == q_clean:
             score += 100.0
         elif name_low.startswith(q_clean):
@@ -696,29 +875,39 @@ def search_index(
         elif q_clean in name_low:
             score += 25.0
 
-        for qt in q_tokens:
+        # Mild length normalization so verbose multi-sentence skill descriptions do not drown out crisp script docstrings.
+        desc_norm = 1.0 / (1.0 + 0.015 * max(0, len(desc_stems) - 18))
+
+        for qt, qst in q_terms:
+            w = idf(qst)
             hit = False
-            if qt in name_tokens or any(nt.startswith(qt) for nt in name_tokens):
-                score += 15.0
+            if qt in name_tokens or qst in name_stems or any(nt.startswith(qt) for nt in name_tokens if len(qt) >= 3):
+                score += 6.0 * w
                 hit = True
-            if qt in desc_tokens or any(dt.startswith(qt) for dt in desc_tokens if len(qt) >= 3):
-                score += 6.0
+            if qt in desc_tokens or qst in desc_stems or any(dt.startswith(qt) for dt in desc_tokens if len(qt) >= 4):
+                score += 3.5 * w * desc_norm
                 hit = True
-            if qt in usage_tokens:
-                score += 4.0
+            if qt in usage_tokens or qst in usage_stems:
+                score += 2.0 * w
                 hit = True
-            if qt in path_tokens:
-                score += 2.0
+            if qt in path_tokens or qst in path_stems:
+                score += 1.2 * w
                 hit = True
             if hit:
                 matched.append(qt)
+                matched_idf += w
 
         if score <= 0.0:
             continue
         if matched:
-            score += 10.0 * (len(matched) / len(q_tokens))
-        if item.get("executable") or item.get("kind") == "skill":
-            score += 3.0
+            # Reward matching multiple distinct high-IDF concepts from the query.
+            score += 12.0 * (matched_idf / total_q_idf)
+            if len(matched) >= 2:
+                score += 3.0 * (len(matched) - 1)
+        if item.get("executable"):
+            score += 2.0
+        elif item.get("kind") == "skill":
+            score += 0.5
 
         row = {
             **item,
@@ -822,9 +1011,10 @@ def main_index(argv: Sequence[str] | None = None) -> int:
         prog="tool-index",
         description="Deterministically index executables and skills across repos/ops by purpose (read-only).",
     )
-    p.add_argument("--repo", type=Path, action="append", default=[], help="Index a single repository (bin/, tools/, skills/); repeatable")
+    p.add_argument("--repo", type=Path, action="append", default=[], help="Index a single repository (nested bin/, tools/, helpers/, agents/, skills/); repeatable")
     p.add_argument("--root", type=Path, action="append", default=[], help="Explicit tool directory to scan; repeatable")
     p.add_argument("--skills-dir", type=Path, action="append", default=[], help="Explicit skills directory to scan; repeatable")
+    p.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH, help=f"Maximum nested directory walk depth per repo (default: {DEFAULT_MAX_DEPTH})")
     p.add_argument("--cache", type=Path, default=None, help="Cache JSON path (default: ~/.cache/tool-index/tools.json)")
     p.add_argument("--write", action="store_true", help="Atomically write index JSON to --cache")
     p.add_argument("--tsv", action="store_true", help="Emit tab-separated view on stdout")
@@ -838,9 +1028,12 @@ def main_index(argv: Sequence[str] | None = None) -> int:
     if args.limit < 1:
         print("tool-index: --limit must be >= 1", file=sys.stderr)
         return EXIT_ERROR
+    if args.max_depth < 1:
+        print("tool-index: --max-depth must be >= 1", file=sys.stderr)
+        return EXIT_ERROR
 
     try:
-        index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir)
+        index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir, max_depth=args.max_depth)
         if args.write:
             write_cache(index, args.cache or default_cache_path())
         if args.census:
@@ -894,7 +1087,11 @@ def main_index(argv: Sequence[str] | None = None) -> int:
 def main_find(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="tool-find",
-        description="Search indexed tools and skills by purpose (read-only, stdlib-only).",
+        description=(
+            "Deterministic keyword and stem search over indexed tool/skill names, descriptions, "
+            "usage lines, and paths (read-only, stdlib-only — NOT semantic/embedding search; "
+            "if a long prose query misses, retry with 2–4 concrete domain nouns/verbs)."
+        ),
     )
     p.add_argument("query", nargs="+", help="Purpose keywords or tool name to search for")
     p.add_argument("--limit", type=int, default=5, help="Maximum results to return (default: 5)")
@@ -907,6 +1104,7 @@ def main_find(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--repo", type=Path, action="append", default=[], help="Search within specific repo(s) directly")
     p.add_argument("--root", type=Path, action="append", default=[], help="Explicit tool directory to scan")
     p.add_argument("--skills-dir", type=Path, action="append", default=[], help="Explicit skills directory to scan")
+    p.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH, help=f"Maximum nested directory walk depth per repo (default: {DEFAULT_MAX_DEPTH})")
     p.add_argument("--cache", type=Path, default=None, help="Cache JSON path (default: ~/.cache/tool-index/tools.json)")
     p.add_argument("--refresh", action="store_true", help="Ignore existing cache and scan fresh")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON on stdout")
@@ -919,13 +1117,16 @@ def main_find(argv: Sequence[str] | None = None) -> int:
     if args.limit < 1:
         print("tool-find: --limit must be >= 1", file=sys.stderr)
         return EXIT_ERROR
+    if args.max_depth < 1:
+        print("tool-find: --max-depth must be >= 1", file=sys.stderr)
+        return EXIT_ERROR
 
     try:
-        use_direct = bool(args.repo or args.root or args.skills_dir or args.refresh)
+        use_direct = bool(args.repo or args.root or args.skills_dir or args.refresh or args.max_depth != DEFAULT_MAX_DEPTH)
         index = None if use_direct else load_cache(args.cache or default_cache_path())
         source = "cache"
         if index is None:
-            index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir)
+            index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir, max_depth=args.max_depth)
             source = "live"
         matches = search_index(index, query_str, limit=args.limit, kind=args.kind)
     except (ToolIndexError, OSError, ValueError) as exc:
