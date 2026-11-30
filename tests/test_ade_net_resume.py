@@ -1268,6 +1268,15 @@ def test_preventive_billing_aliases_and_duplicate_rejection(tmp_path):
         assert scanner.account_for({"Provider": "pi", "Model": "opencode-go-dclark/model"})["account"] == "dclark"
         assert scanner.account_for({"Provider": "pi", "Model": "opencode-go-stranger/model"}) is None
         assert scanner.account_for({"Provider": "pi", "Model": "opencode-go/model"}) is None
+    # Single-row fail-closed guard (PR #1104 B1): unnamed or unmapped multi-account Pi transports
+    # must never attribute another account's single aiuse row.
+    scanner._aiuse = [dict(account([window()], provider="opencode-go"), account="djbclark")]
+    assert scanner.account_for({"Provider": "pi", "Model": "opencode-go-djbclark/deepseek-v4.1-flash"})["account"] == "djbclark"
+    assert scanner.account_for({"Provider": "pi", "Model": "opencode-go-stranger/deepseek-v4.1-flash"}) is None
+    assert scanner.account_for({"Provider": "pi", "Model": "opencode-go/deepseek-v4.1-flash"}) is None
+    scanner._aiuse = [dict(account([window()], provider="clinepass"), account="primary")]
+    assert scanner.account_for({"Provider": "pi", "Model": "clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017"}) is None
+    assert scanner.account_for({"Provider": "pi", "Model": "clinepass/cline-pass/deepseek-v4.1-flash"}) is None
 
 
 @pytest.mark.parametrize("bad", [{"fresh": False}, {"stale": True}, {"error": "collector error"},

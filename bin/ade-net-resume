@@ -445,10 +445,18 @@ class Scanner:
         if not isinstance(model, str):
             return None
         transport = model.split("/", 1)[0] if provider == "pi" else None
+        transport_low = transport.strip().lower() if isinstance(transport, str) else ""
         names = {"opencode-go-djbclark": "djbclark", "opencode-go-dclark": "dclark",
                  "opencode-go-t-e": "t-e"}
-        if transport in names:
-            return "opencode-go", None, names[transport]
+        if transport_low in names:
+            return "opencode-go", None, names[transport_low]
+        if (
+            transport_low == "clinepass" or transport_low.startswith("clinepass-")
+            or transport_low == "opencode-go" or transport_low.startswith("opencode-go-")
+        ):
+            # Fail closed: multi-account Pi transports outside `names` stay unmeasured so
+            # a single aiuse row for another account can never be attributed to them.
+            return None
         mapped = map_agent_to_provider(provider, model)
         if provider == "antigravity":
             lower = model.lower()

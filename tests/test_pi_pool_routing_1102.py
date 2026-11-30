@@ -24,6 +24,18 @@ from test_self_session import (  # noqa: E402
 )
 
 
+@pytest.fixture
+def shipped_policy(tmp_path):
+    """Exercise current policy even after another test module reloads the legacy fixture."""
+    previous = r.POLICY
+    shipped, _ = r.load_effective_policy(root=ROOT, home=tmp_path, environ={})
+    r.apply_policy(shipped)
+    try:
+        yield
+    finally:
+        r.apply_policy(previous)
+
+
 def _reading(left: float) -> dict:
     return {"remaining": left, "age_s": 0, "windows": {"weekly": left}}
 
@@ -119,6 +131,37 @@ def test_bug2_explicit_pi_provider_handoff_from_claude_uses_first_real_turn(self
         )
 
 
+def test_bug2_bare_pi_model_from_non_pi_predecessor_is_refused(self_session_setup):
+    """Kills M4a: bare (non-namespaced) `--provider pi/<model>` from a non-Pi predecessor stays refused."""
+    service, native, checkpoint = self_session_setup
+    service.planner = None
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": ""},
+    ]
+    native.rows[PRED]["Provider"] = "claude"
+    native.rows[PRED]["Model"] = "claude-opus-5-5"
+    with pytest.raises(ss.SessionError, match="supported unattended successor mode unavailable"):
+        service.handoff(
+            checkpoint,
+            quiesced=True,
+            requested_provider="pi/deepseek-flash",
+        )
+
+
+def test_bug1_check_pool_headroom_treats_generic_pi_service_as_unmeasured(self_session_setup, monkeypatch):
+    """Kills M5: even if dispatch_service_name returns generic 'pi', headroom guard stays non-scarce."""
+    service, _native, checkpoint = self_session_setup
+    service.quota_checker = None
+    fake_quota = {"pi": {"remaining": 0.0, "billing_kind": "payg_api", "absent_from_available": True}}
+    monkeypatch.setattr(r, "load_snapshot", lambda **_: (fake_quota, 5.0))
+    monkeypatch.setattr(r, "dispatch_service_name", lambda *_: "pi")
+    res = service.check_pool_headroom("pi", "custom/model", str(checkpoint.parent))
+    assert res is not None
+    assert res["remaining"] is None
+    assert res["scarce"] is False
+
+
 def test_bug2_explicit_pi_ade_auto_from_claude_uses_first_real_turn(self_session_setup):
     service, native, checkpoint = self_session_setup
     native.providers = [
@@ -140,7 +183,7 @@ def test_bug2_explicit_pi_ade_auto_from_claude_uses_first_real_turn(self_session
 
 # --- Bug 3 & per-role policy: `go` and `clinepass` scoped strictly to `techno-euphora-lead` ---
 
-def test_bug3_per_role_acceptance_and_open_weights_constraint(monkeypatch, tmp_path):
+def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, monkeypatch, tmp_path):
     monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
     monkeypatch.setattr(r, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
@@ -236,6 +279,20 @@ def test_malformed_role_policy_and_accepted_for_roles_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="allowed_pools"):
         r.load_pi_role_policies(bad_policy)
     assert r.role_allowed_pools("techno-euphora-lead", bad_policy) == set()
+
+    # N1: open_weights_only = true rejects closed-weights pools and fails closed to set().
+    closed_in_open = tmp_path / "closed_in_open.toml"
+    closed_in_open.write_text('[roles.techno-euphora-lead]\nallowed_pools = ["go", "claude"]\nopen_weights_only = true\n')
+    with pytest.raises(ValueError, match="non-open-weights"):
+        r.load_pi_role_policies(closed_in_open)
+    assert r.role_allowed_pools("techno-euphora-lead", closed_in_open) == set()
+
+    # N2: role granted in accepted_for_roles without a matching [roles.<role>] table fails closed (set()).
+    missing_role_row = tmp_path / "missing_role_row.toml"
+    missing_role_row.write_text('[pools.go]\naccepted = false\naccepted_for_roles = ["techno-euphora-lead"]\n')
+    assert r.role_allowed_pools("techno-euphora-lead", missing_role_row) == set()
+    # Unrelated role with no grant and no policy row remains unconstrained (None).
+    assert r.role_allowed_pools("unconfigured-role", missing_role_row) is None
 
 
 def test_role_ident_names_spaces_and_docs_pi_defaults_documents_mapping():

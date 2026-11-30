@@ -24,10 +24,17 @@ def reading(left):
 
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch, tmp_path):
+    previous = router.POLICY
+    shipped, _ = router.load_effective_policy(root=REPO, home=tmp_path, environ={})
+    router.apply_policy(shipped)
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
     monkeypatch.setattr(router, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setattr(router, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
     monkeypatch.setattr(router, "kind_rows", lambda *_: [])
+    try:
+        yield
+    finally:
+        router.apply_policy(previous)
 
 
 def write_acceptance(tmp_path, text: str) -> Path:

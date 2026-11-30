@@ -925,6 +925,10 @@ def load_pi_acceptance(path: Path | None = None) -> dict[str, dict[str, Any]]:
     return out
 
 
+# Pools that serve open-weights models only (enforced when `[roles.<name>].open_weights_only = true`).
+OPEN_WEIGHTS_POOLS: frozenset[str] = frozenset({"go", "clinepass", "zai", "deepseek", "sipb"})
+
+
 def load_pi_role_policies(path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Return `{role: {allowed_pools: list[str], open_weights_only: bool, note: str}}` from `[roles]` in pi-pool-acceptance.toml."""
     target = path or pi_acceptance_path()
@@ -950,6 +954,12 @@ def load_pi_role_policies(path: Path | None = None) -> dict[str, dict[str, Any]]
         open_only = row.get("open_weights_only", False)
         if not isinstance(open_only, bool):
             raise ValueError(f"pi-pool-acceptance.toml: roles.{name}.open_weights_only must be a bool")  # noqa: TRY004
+        if open_only:
+            non_open = [p for p in allowed if p not in OPEN_WEIGHTS_POOLS]
+            if non_open:
+                raise ValueError(
+                    f"pi-pool-acceptance.toml: roles.{name}.allowed_pools contains non-open-weights pool(s) {non_open!r} with open_weights_only=true"
+                )
         note = row.get("note", "")
         if note is not None and not isinstance(note, str):
             raise ValueError(f"pi-pool-acceptance.toml: roles.{name}.note must be a string")
@@ -958,15 +968,23 @@ def load_pi_role_policies(path: Path | None = None) -> dict[str, dict[str, Any]]
 
 
 def role_allowed_pools(role: str | None, path: Path | None = None) -> set[str] | None:
-    """Return allowed pool names for `role`, None when `role` has no policy, or empty set on unreadable/malformed config (fail closed)."""
+    """Return allowed pool names for `role`, None when `role` has no policy, or empty set on unreadable/malformed config (fail closed).
+
+    If `role` is named in any pool's `accepted_for_roles` grant without a matching `[roles.<role>]`
+    policy row, fail closed (`set()`) so a typo or deleted role table never silently lifts the role's
+    substrate constraint.
+    """
     if not role or not isinstance(role, str) or not role.strip():
         return None
     try:
         policies = load_pi_role_policies(path)
+        acceptance = load_pi_acceptance(path)
     except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return set()
     row = policies.get(role)
     if row is None:
+        if any(role in (meta.get("accepted_for_roles") or ()) for meta in acceptance.values()):
+            return set()
         return None
     return set(row["allowed_pools"])
 

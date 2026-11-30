@@ -279,7 +279,7 @@ def test_a_malformed_repo_scope_fails_the_load(table, message):
     assert message in str(err.value)
 
 
-def test_policy_output_states_the_scope():
+def test_policy_output_states_the_scope(shipped_policy):
     assert r.policy_public()["routing"]["repo_scoped"] == {
         "clinepass": {"repos": ["techno-euphora"], "min_headroom": 40.0},
         "go": {"repos": ["techno-euphora"], "min_headroom": 40.0},
