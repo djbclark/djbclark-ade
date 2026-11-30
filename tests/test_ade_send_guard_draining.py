@@ -43,7 +43,64 @@ class MessageOwnerTests(unittest.TestCase):
                 coord.current_role(OWNER)
 
 
+    def lookup_record(self, rec):
+        with patch.object(coord, "config", return_value=CFG), \
+                patch.object(coord, "role_for", return_value="r"), \
+                patch.object(coord, "call", return_value=rec):
+            return coord.message_owner(OWNER)
+
+    def test_generation_mismatch_while_draining_refuses(self):
+        rec = record("draining")
+        rec["record"]["generation"] = "other"
+        with self.assertRaises(coord.CoordinationError):
+            self.lookup_record(rec)
+
+    def test_record_without_state_refuses(self):
+        rec = record("draining")
+        del rec["record"]["state"]
+        with self.assertRaises(KeyError):
+            self.lookup_record(rec)
+
+    def test_missing_owner_id_fails_closed_for_both_lookups(self):
+        for bad in (None, "", "  ", 7):
+            rec = record("active")
+            rec["record"]["owner"]["agent"] = bad
+            with self.subTest(owner=bad):
+                with self.assertRaises(coord.CoordinationError):
+                    self.lookup_record(rec)
+                with patch.object(coord, "config", return_value=CFG), \
+                        patch.object(coord, "role_for", return_value="r"), \
+                        patch.object(coord, "call", return_value=rec), \
+                        self.assertRaises(coord.CoordinationError):
+                    coord.current_role(OWNER)
+
+
 class GuardDrainingTests(unittest.TestCase):
+    def real_lookup(self, rec, target):
+        """guard() through the real message_owner; only the broker read and the role mapping are mocked."""
+        with patch.object(coord, "config", return_value=CFG), \
+                patch.object(coord, "role_for", return_value="r"), \
+                patch.object(coord, "call", return_value=rec), \
+                patch.object(guard, "paseo_inspect", return_value=lambda _id: {"Archived": False}):
+            return guard.guard(target, paseo="/nonexistent/paseo", env={})
+
+    def test_alias_target_redirects_to_draining_owner(self):
+        d = self.real_lookup(record("draining"), "alias-of-r")
+        self.assertEqual((d.action, d.target), (guard.REDIRECT, OWNER))
+
+    def test_generation_mismatch_refuses_at_guard_level(self):
+        rec = record("draining")
+        rec["record"]["generation"] = "other"
+        d = self.real_lookup(rec, OWNER)
+        self.assertEqual(d.action, guard.REFUSE)
+        self.assertIn("enrolled authority unavailable", d.reason)
+
+    def test_null_owner_refuses_never_legacy_pass(self):
+        rec = record("draining")
+        rec["record"]["owner"]["agent"] = None
+        d = self.real_lookup(rec, OWNER)
+        self.assertEqual(d.action, guard.REFUSE)
+
     def test_guard_passes_a_live_draining_owner(self):
         with patch.object(coord, "message_owner", return_value=OWNER), \
                 patch.object(guard, "paseo_inspect", return_value=lambda _id: {"Archived": False}):

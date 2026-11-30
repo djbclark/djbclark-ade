@@ -247,16 +247,25 @@ def current_role(identifier):
     role = role_for(identifier, cfg=cfg)
     if role is None:
         return None
-    return snapshot(role, cfg=cfg)["record"]["owner"]["agent"]
+    return _owner_agent(snapshot(role, cfg=cfg))
+
+def _owner_agent(current):
+    """The record's owner agent id; an enrolled role with no usable owner id fails closed (None would read as "not
+    enrolled" and let a caller fall back to the legacy path)."""
+    agent = current["record"]["owner"]["agent"]
+    if not isinstance(agent, str) or not agent.strip():
+        raise CoordinationError("ROLE_OWNER_MISSING")
+    return agent
 
 MESSAGE_STATES = ("active", "draining")
 
 def message_owner(identifier):
     """The owner a message addressed to `identifier` must reach (the send guard's lookup). Like `current_role`, but a
-    draining role's owner still holds authority: reconciliation and the native archive that follows an explicit drain run
-    under it (docs/nats-coordination.md), so the lead must be able to tell a drained owner to archive (2026-11-29: the
-    QA-soak drain left the bigmac owner unreachable). Any other state still raises ROLE_NOT_ACTIVE; `current_role` keeps
-    its active-only contract for lead succession and ade-revive."""
+    draining role still has a recorded owner (owner, epoch and bindings survive the drain until its native archive,
+    docs/nats-coordination.md), and the lead must be able to tell a drained owner to archive (2026-11-29: the QA-soak
+    drain left the bigmac owner unreachable). Any other state still raises ROLE_NOT_ACTIVE; `current_role` keeps its
+    active-only contract for lead succession and ade-revive. Reaching a draining owner is best-effort; trade-offs in
+    docs/archived-send-guard.md."""
     cfg = config()
     role = role_for(identifier, cfg=cfg)
     if role is None:
@@ -264,7 +273,7 @@ def message_owner(identifier):
     current = snapshot(role, cfg=cfg, active=False)
     if current["record"]["state"] not in MESSAGE_STATES:
         raise CoordinationError("ROLE_NOT_ACTIVE")
-    return current["record"]["owner"]["agent"]
+    return _owner_agent(current)
 
 def authorize_claim(claim, actor=None):
     cfg = config()

@@ -118,11 +118,22 @@ command (`ADE_ALLOW_REPLACED_SEND=<id> paseo send ...`), never its own environme
 
 **Enrolled coordination roles come first (2026-11-29).** `guard` asks `ade_coord.message_owner(TARGET)` before any of the
 above: a target that names an enrolled role (or its alias) is passed or redirected to the role's recorded owner when that owner
-reads `Archived: false`, and refused when it is archived. The role must be `active` or `draining`: a drained owner still holds
-authority until its native archive (docs/nats-coordination.md), and the lead's "archive now" must reach it (the 2026-11-29 QA soak
-drained the bigmac owner and the guard then refused every send to it). Any other state, a read error or a generation mismatch
-refuses with `enrolled authority unavailable; no local fallback`, never a legacy pass. `current_role` stays active-only for
-lead succession and `ade-revive`.
+reads `Archived: false`, and refused when it is archived. The role must be `active` or `draining`: a drained role keeps its
+recorded owner, epoch and bindings until the owner's native archive (docs/nats-coordination.md), and the lead's "archive now"
+must reach it (the 2026-11-29 QA soak drained the bigmac owner and the guard then refused every send to it). Any other state, a
+record without a usable owner id, a read error or a generation mismatch refuses with `enrolled authority unavailable; no local
+fallback`, never a legacy pass. `current_role` stays active-only for lead succession and `ade-revive`.
+
+Trade-offs of reaching a draining owner (adversary review, 2026-11-29; all fail closed or best-effort, none reaches a stale
+or replaced agent): (a) any sender's message (completion notices, deadline wakes, peer sends) can now start a turn on a
+draining owner, so a controlled `ade-coord handoff transfer` can find the predecessor busy and refuse with
+`PREDECESSOR_NOT_READY_FOR_EXPLICIT_RETIREMENT` until it is idle again (liveness, not safety); a send that lands between that
+idle check and the native archive interrupts the turn it starts. (b) The guard's `Archived: false` read and the send are not
+atomic, so a message right after the drain's native archive can un-archive the predecessor; the ade-coord provider-open fence
+(`plugins/ade-coord/server/hook.mjs`, admission marker) keeps it from opening a provider and the handoff re-checks `Archived`
+and blocks, so this relies on that plugin being installed. (c) Delivery to a draining owner is best-effort: if its provider is
+not open the fence refuses the open and the message is never processed; the role inbox or report path is the durable one, and
+the named ack of AGENTS.md order 10 tells the sender to re-send.
 
 CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exits 4 for `refuse`, 3 for `redirect` (send to the printed `target`, never to the one you asked for: `guard X && paseo send X` stops), 0 for `pass`.
 
