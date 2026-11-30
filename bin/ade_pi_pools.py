@@ -42,15 +42,9 @@ def routing_pi_services() -> list[str]:
                   if s.acp_agent == "pi" and not s.retired and not router.is_never_routed(s.name))
 
 
-def unaccepted_auto_services(path: Path | None = None) -> set[str]:
-    """Pi routing services that must not win ade/auto (missing row or accepted=false)."""
-    rows = load_acceptance(path)
-    out: set[str] = set()
-    for name in routing_pi_services():
-        row = rows.get(name)
-        if row is None or row.get("accepted") is not True:
-            out.add(name)
-    return out
+def unaccepted_auto_services(path: Path | None = None, *, role: str | None = None) -> set[str]:
+    """Pi routing services that must not win ade/auto (missing row or accepted=false, unless granted via accepted_for_roles)."""
+    return router.pi_unaccepted_services(path or acceptance_path(), role=role)
 
 
 def status_rows(path: Path | None = None) -> list[dict[str, Any]]:
@@ -63,9 +57,11 @@ def status_rows(path: Path | None = None) -> list[dict[str, Any]]:
         row = rows.get(name)
         in_routing = name in pi
         accepted = bool(row and row.get("accepted") is True)
+        roles = list((row or {}).get("accepted_for_roles") or [])
         out.append({
             "pool": name,
             "accepted": accepted,
+            "accepted_for_roles": roles,
             "in_routing_pi": in_routing,
             "note": (row or {}).get("note", ""),
             "blocks_auto": in_routing and not accepted,
@@ -104,9 +100,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"# {acceptance_path()}")
                 for r in rows:
                     flag = "accepted" if r["accepted"] else "UNACCEPTED"
+                    roles_txt = f" (roles: {', '.join(r['accepted_for_roles'])})" if r.get("accepted_for_roles") else ""
                     route = "routing-pi" if r["in_routing_pi"] else "checklist"
                     note = f" — {r['note']}" if r["note"] else ""
-                    print(f"{r['pool']}: {flag} [{route}]{note}")
+                    print(f"{r['pool']}: {flag}{roles_txt} [{route}]{note}")
             return 0
         code, rows, blocking = check_auto()
         if a.json:

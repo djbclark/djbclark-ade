@@ -602,6 +602,11 @@ def build_rename_lead_command(record, row=None):
 
 def role_ident(value):
     if not isinstance(value, str) or ROLE_RE.fullmatch(value) is None:
+        if isinstance(value, str) and any(c.isspace() for c in value):
+            raise SessionError(
+                f'invalid role label {value!r}: spaces are not allowed '
+                '(use letters, digits, _ . -; at most 64)'
+            )
         raise SessionError('a role label (letters, digits, _ . -; at most 64) is required')
     return value
 
@@ -1007,7 +1012,7 @@ class Service:
         write_atomic(target, data)
         return str(target), digest(data)
 
-    def mode_plan(self, source, requested=None, *, target_provider=None):
+    def mode_plan(self, source, requested=None, *, target_provider=None, explicit_pi_model=None):
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
         # Cross-provider succession evaluates the target provider's own `provider ls` row (never
         # the predecessor's AvailableModes), deferring exact ID readback to `verify_successor`
@@ -1023,23 +1028,35 @@ class Service:
                 or row.get('enabled') not in (True, 'Enabled') or row.get('error')):
             raise SessionError(f'provider unavailable: {provider}')
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
-        # Same-provider Pi -> Pi handoff (#1066, operator ruling 2026-11-29): Pi exposes no selectable modes
-        # on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder) and carries the majority of
-        # token spend. Allow ordinary (non-restrictive) same-provider modeless Pi handoffs while still refusing
-        # explicit restrictive modes (modeless Pi cannot enforce them) and failing closed if Pi ever adds modes.
-        if same_provider and provider == 'pi' and requested is None:
-            src_modes = source.get('AvailableModes')
+        # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
+        # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
+        # Allow ordinary (non-restrictive) same-provider modeless Pi handoffs (`modeless-pi`) and explicit
+        # namespaced cross-provider Pi handoffs (`first-real-turn`, verified by `verify_turn`), while still
+        # refusing explicit restrictive modes, un-namespaced Pi models, and silent non-Pi -> Pi quota reroutes.
+        if provider == 'pi' and requested is None:
             row_modes = row.get('modes')
             row_modeless = (
                 row_modes == []
                 or (isinstance(row_modes, str) and not _paseo_yolo().has_label_modes(row_modes))
             )
-            if src_modes == [] and row_modeless:
+            if same_provider:
+                src_modes = source.get('AvailableModes')
+                if src_modes == [] and row_modeless:
+                    return {
+                        'status': 'ready',
+                        'provider': 'pi',
+                        'mode_id': None,
+                        'mechanism': 'modeless-pi',
+                        'evidence': 'source-modeless',
+                        'provider_options': {},
+                    }
+            elif (row_modeless and isinstance(explicit_pi_model, str)
+                    and '/' in explicit_pi_model and not explicit_pi_model.startswith('/')):
                 return {
                     'status': 'ready',
                     'provider': 'pi',
                     'mode_id': None,
-                    'mechanism': 'modeless-pi',
+                    'mechanism': 'first-real-turn',
                     'evidence': 'source-modeless',
                     'provider_options': {},
                 }
@@ -1126,6 +1143,11 @@ class Service:
             if not isinstance(quota, dict) or not quota:
                 return None
             pool = route_agent.dispatch_service_name(provider, model)
+            if (provider == 'pi' and pool in ('', '?', 'pi')
+                    and not (isinstance(model, str) and model.lower().startswith('openai/'))):
+                # Pi is a multi-vendor transport; an unresolvable Pi model must read as unmeasured
+                # (scarce=False), never the generic OpenAI-API `pi` row at 0.0% (#1102).
+                return {'pool': pool or 'pi:unmeasured', 'remaining': None, 'floor': DEFAULT_QUOTA_FLOOR, 'scarce': False, 'window': None}
             svc = route_agent.BY_NAME.get(pool)
             role_kind = 'judgment'
             if svc is not None and 'judgment' not in (svc.good_at or {}) and 'code' in (svc.good_at or {}):
@@ -1168,22 +1190,39 @@ class Service:
                 else:
                     os.environ[key] = old
 
-    def auto_route_scarce(self, source, source_pool, requested_mode, cwd):
+    def auto_route_scarce(self, source, source_pool, requested_mode, cwd, *, role=None):
         """Find an eligible alternative pool verified through `mode_plan` via `route_agent.py plan --json`.
 
-        Tries `judgment` first, then `code`, always excluding `source_pool` and any candidate whose provider/model
-        lacks a verified concrete identifier or eligible mode plan (including another modeless Pi pool when
-        `source` itself is a modeless Pi session, #1066). Returns a candidate dict or None.
+        Tries `judgment` first, then `code` (and `bulk` when a per-role substrate constraint is active),
+        always excluding `source_pool` (plus any service sharing `source_pool`), honouring `[roles.<role>]`
+        allowed-pool constraints from `config/pi-pool-acceptance.toml` (#1102), and rejecting any candidate
+        whose provider/model lacks a verified concrete identifier or eligible mode plan.
         """
         route_script = _resolve_sibling('route_agent.py')
         base_excluded = set()
         if isinstance(source_pool, str) and re.fullmatch(r'[a-zA-Z0-9_.-]+', source_pool):
             base_excluded.add(source_pool)
-        for kind in ('judgment', 'code'):
+        role_allowed = None
+        try:
+            import route_agent
+            if isinstance(source_pool, str) and source_pool:
+                for svc in route_agent.SERVICES:
+                    if svc.shares_pool == source_pool:
+                        base_excluded.add(svc.name)
+            if role:
+                role_allowed = route_agent.role_allowed_pools(role)
+        except Exception:  # noqa: BLE001 - standalone copy or import failure
+            role_allowed = set() if role else None
+        if role_allowed is not None and not role_allowed:
+            return None
+        kinds_to_try = ('judgment', 'code', 'bulk') if role_allowed is not None else ('judgment', 'code')
+        for kind in kinds_to_try:
             excluded = set(base_excluded)
             for _ in range(MAX_AUTO_ROUTE_ATTEMPTS):
                 argv = [sys.executable, route_script, 'plan', '--kinds', kind, '--json',
                         '--lead', self.actor(), '--slice', 'self-handoff', '--cwd', cwd]
+                if role:
+                    argv.extend(('--role', role))
                 for pool in sorted(excluded):
                     argv.extend(('--exclude', pool))
                 try:
@@ -1205,6 +1244,9 @@ class Service:
                 if (not isinstance(svc_name, str) or not svc_name or svc_name in excluded
                         or not re.fullmatch(r'[a-zA-Z0-9_.-]+', svc_name)):
                     break
+                if role_allowed is not None and svc_name not in role_allowed:
+                    excluded.add(svc_name)
+                    continue
                 if not isinstance(agent, str) or not isinstance(raw_model, str) or not raw_model.strip():
                     excluded.add(svc_name)
                     continue
@@ -1399,6 +1441,12 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing.get('route_kind', route_kind)
+                if explicit_role is None and isinstance(existing.get('identity'), dict):
+                    prior_labels = existing['identity'].get('labels')
+                    cand_role = prior_labels.get('ade.role') if isinstance(prior_labels, dict) else None
+                    if isinstance(cand_role, str) and cand_role.strip():
+                        with contextlib.suppress(SessionError):
+                            explicit_role = role_ident(cand_role)
                 if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
                     inherited_wts = self._normalize_worktree_inputs([
                         w['path'] for w in existing['intended_worktrees']
@@ -1420,6 +1468,12 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing['route_kind']
+                if explicit_role is None and isinstance(existing.get('identity'), dict):
+                    prior_labels = existing['identity'].get('labels')
+                    cand_role = prior_labels.get('ade.role') if isinstance(prior_labels, dict) else None
+                    if isinstance(cand_role, str) and cand_role.strip():
+                        with contextlib.suppress(SessionError):
+                            explicit_role = role_ident(cand_role)
                 if (explicit_title is None and isinstance(existing.get('identity'), dict)
                         and existing['identity'].get('title_source') != 'derived'):
                     cand_title = usable_title(existing['identity'].get('title'))
@@ -1502,7 +1556,17 @@ class Service:
                 # answered WORKSPACE_NOT_FOUND and the helper hid it. Decided: a successor is a new
                 # lead in its own placement, so a vanished workspace is replaced, not a reason to refuse.
                 placement = 'existing' if self.workspace_exists(workspace) else 'new-local'
-            route = self.route_successor(route_kind, excluded, cwd) if route_kind else None
+            src_labels = source.get('Labels') if isinstance(source.get('Labels'), dict) else {}
+            raw_role = explicit_role or src_labels.get('ade.role')
+            effective_role = None
+            if isinstance(raw_role, str) and raw_role.strip():
+                with contextlib.suppress(SessionError):
+                    effective_role = role_ident(raw_role)
+            route = (
+                (self.route_successor(route_kind, excluded, cwd, role=effective_role)
+                 if effective_role else self.route_successor(route_kind, excluded, cwd))
+                if route_kind else None
+            )
             launch_source = source
             auto_route = None
             quota_reroute = None
@@ -1515,7 +1579,10 @@ class Service:
             elif explicit_provider is not None:
                 target_provider, target_model = explicit_provider
                 launch_source = {**source, 'Provider': target_provider, 'Model': target_model}
-                plan = self.mode_plan(source, requested_mode, target_provider=target_provider)
+                plan = self.mode_plan(
+                    source, requested_mode, target_provider=target_provider,
+                    explicit_pi_model=target_model if target_provider == 'pi' else None,
+                )
                 target_quota = self.check_pool_headroom(target_provider, target_model, cwd)
                 if isinstance(target_quota, dict) and target_quota.get('scarce'):
                     self.progress(
@@ -1535,12 +1602,15 @@ class Service:
                         )
                         plan = self.mode_plan(source, requested_mode)
                     else:
-                        auto_route = self.auto_route_scarce(source, source_quota['pool'], requested_mode, cwd)
+                        auto_route = self.auto_route_scarce(
+                            source, source_quota['pool'], requested_mode, cwd, role=effective_role,
+                        )
                         if auto_route is None:
+                            role_note = f' (role {effective_role} pool policy enforced)' if effective_role else ''
                             raise SessionError(
                                 f'predecessor pool {source_quota["pool"]} is under the router quota floor '
                                 f'({source_quota["remaining"]:.0f}% remaining < {source_quota["floor"]:.0f}% floor) '
-                                'and no eligible unattended alternative pool is available; '
+                                f'and no eligible unattended alternative pool is available{role_note}; '
                                 'pass --provider PROVIDER/MODEL or --allow-scarce-pool to override'
                             )
                         launch_source = {**source, 'Provider': auto_route['provider'], 'Model': auto_route['model']}
@@ -1606,6 +1676,8 @@ class Service:
             if route:
                 record.update(requires_first_turn=True, route_kind=route_kind, pool=route['service'],
                               route=route, attempts=retry_history, excluded_pools=excluded)
+            elif isinstance(plan, dict) and plan.get('mechanism') == 'first-real-turn':
+                record['requires_first_turn'] = True
             if refused_before is not None:
                 record['refused_before'] = refused_before
             if audited_worktrees:
@@ -2049,12 +2121,14 @@ class Service:
                 'operator_appointed': True, 'attempts': old.get('attempts', []),
                 'excluded_pools': old.get('excluded_pools', [])}
 
-    def route_successor(self, kind, excluded, cwd):
+    def route_successor(self, kind, excluded, cwd, *, role=None):
         """Fresh explicit router plan; never execute its shell dispatch string."""
         if kind not in ('code', 'judgment', 'research', 'bulk', 'mechanical'):
             raise SessionError('unsupported handoff route kind')
         argv = [sys.executable, str(Path(__file__).with_name('route_agent.py')), 'plan',
                 '--kinds', kind, '--json', '--lead', self.actor(), '--slice', 'self-handoff', '--cwd', cwd]
+        if role:
+            argv.extend(('--role', role))
         for pool in excluded:
             if not isinstance(pool, str) or not re.fullmatch(r'[a-zA-Z0-9_.-]+', pool):
                 raise SessionError('invalid excluded pool')

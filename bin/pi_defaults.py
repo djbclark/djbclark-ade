@@ -18,14 +18,15 @@ import route_agent as router
 
 def choose(kind: str, models: list[str], *, native_tools: bool = False,
            excluded: set[str] | None = None, quota: dict | None = None,
-           age: float | None = None, repo: str | None = None, scope_repo: str | None = None) -> dict:
+           age: float | None = None, repo: str | None = None, scope_repo: str | None = None,
+           role: str | None = None) -> dict:
     """Return a qualified physical Pi route, or a visible no-route result."""
     if kind not in router.KINDS:
         raise ValueError("unknown task kind")
     if quota is None:
         quota, age = router.load_snapshot(bypass_memo=True)
     available = set(models)
-    unaccepted = ade_pi_pools.unaccepted_auto_services()
+    unaccepted = ade_pi_pools.unaccepted_auto_services(role=role)
     skip = set(excluded or ()) | router.operator_disabled() | unaccepted
     for svc in router.discover(quota):
         spec = shlex.split(svc.models.get(kind, ""))
@@ -33,7 +34,7 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
                 or router.pi_excluded(spec[0])
                 or (native_tools and spec[0].startswith("cursor/"))):
             skip.add(svc.name)
-    picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo)
+    picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
     if picked is None:
         reason = "No qualified Pi route with fresh quota and the required tools/model"
         if unaccepted:
@@ -112,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", help="repository name for the existing router's quota floors (default: the repo of --cwd)")
     p.add_argument("--cwd", help="directory the slice works in: its repository scopes never_route / [routing.repo_scoped] pools "
                    "(default: the caller's cwd; a name is never read)")
+    p.add_argument("--role", default=None,
+                   help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--block-service", metavar="SERVICE")
     mode.add_argument("--clear-block", metavar="SERVICE")
@@ -148,7 +151,8 @@ def main(argv: list[str] | None = None) -> int:
                 if models is None:
                     raise ValueError("Pi model catalog unavailable")
             result = choose(a.kind, models, native_tools=a.native_tools,
-                            excluded=set(a.exclude_service), repo=router.override_repo_of(a), scope_repo=router.scope_repo_of(a))
+                            excluded=set(a.exclude_service), repo=router.override_repo_of(a),
+                            scope_repo=router.scope_repo_of(a), role=a.role)
         print(json.dumps(result, allow_nan=False))
         return 0 if result.get("service") is not None else 1
     except (OSError, ValueError, TypeError):

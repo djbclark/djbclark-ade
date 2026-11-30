@@ -76,16 +76,15 @@ billing blocks remain separate from
 Codex and Claude subscriptions. SIPB is parked. Disabled/reserved pools and
 archived TUIs are never automatic fallbacks. Hermes's chain is unchanged.
 
-B4. **Per-pool operator acceptance (2026-11-09).** Automatic routing (`ade/auto`,
-`bin/pi-default`) refuses any Pi `[[service]]` whose row in
-`config/pi-pool-acceptance.toml` is missing or has `accepted = false`. Manual
-model pins are unchanged. The operator flips `accepted = true` per pool only
+B4. **Per-pool and per-role operator acceptance (2026-11-09; per-role grants 2026-11-30, #1102).** Automatic routing (`ade/auto`,
+`bin/pi-default`, `bin/route_agent.py route`/`plan`) refuses any Pi `[[service]]` whose row in
+`config/pi-pool-acceptance.toml` is missing or has `accepted = false`, **unless** the caller passes `--role ROLE` (or `ade-self-session` reads `ade.role`) and `ROLE` is listed in that pool's `accepted_for_roles` array. Note: `pi-extensions/dynamic-defaults/index.mjs` (`ade/auto`) currently invokes `bin/pi-default` without `--role`, so `ade/auto` stays fail-closed (no per-role grants) until `--role` wiring is added; `bin/route_agent.py --role`, `bin/pi-default --role`, and `bin/ade-self-session` (`--role` / `ade.role`) honor per-role grants and constraints today. Manual
+model pins are unchanged. The operator flips `accepted = true` (or grants a specific role in `accepted_for_roles`) per pool only
 after continuation, quota freshness, identity and failure-handling acceptance
-for that pool. `bin/ade-pi-pools check` exits 0 when every routing Pi service is
+for that pool. `config/pi-pool-acceptance.toml` also supports `[roles.<role>]` with `allowed_pools = [...]` and `open_weights_only = true` (enforced against `route_agent.OPEN_WEIGHTS_POOLS`; a role named in `accepted_for_roles` without a `[roles.<role>]` row fails closed): when `--role <role>` is supplied (or `ade.role` matches during `ade-self-session` quota-scarce rerouting), automatic routing is restricted strictly to `allowed_pools` (for example, `techno-euphora-lead` is scoped to `["go", "clinepass"]` and never auto-reroutes to closed weights without an explicit operator `--provider` / `--allow-scarce-pool` override). `bin/ade-pi-pools check` exits 0 when every routing Pi service is globally
 accepted, and exits 2 with the blocking names otherwise; `ls` lists checklist
-rows (Grok, Antigravity, SIPB, Go, …) that stay out of auto until both accepted
-here and added to the routing shortlist. Cursor and Z.ai are accepted as of the
-2026-11-08 live path (D3–D5); other pools remain false by default. **`bin/route_agent.py route`, `plan` and `adjust` apply the same gate since 2026-11-22**: an unaccepted Pi service is no candidate there either, and an unreadable acceptance file leaves every Pi service unaccepted (before, only `pi-default` read the file, so `plan` could name `clinepass`; [model-routing.md](model-routing.md) B8b).
+rows and any per-role grants (`(roles: ...)`). Cursor and Z.ai are globally accepted as of the
+2026-11-08 live path (D3–D5); `go` and `clinepass` stay `accepted = false` globally (`accepted_for_roles = ["techno-euphora-lead"]` only). **`bin/route_agent.py route`, `plan` and `adjust` apply the same gate since 2026-11-22**: an unaccepted Pi service is no candidate there either, and an unreadable acceptance file leaves every Pi service unaccepted (fail closed; [model-routing.md](model-routing.md) B8b).
 
 B4a. **Doctor advisory (2026-11-10).** `ade-install doctor` / `just install-doctor`
 observes the same acceptance file: it `warn`s naming every still-UNACCEPTED
@@ -156,3 +155,21 @@ remained unchanged, with no Pi-native tool calls recorded in that continuation.
 This establishes one native reload/resume path. Cursor owns its inner tool loop,
 so this observation is not an independent audit of those tools or an acceptance
 result for other providers. No additional pool or automatic route was enabled.
+
+## E. Former TUIs reached through Pi (provider mapping, 2026-11-30)
+
+Under the 2026-11-08 Pi-only third-party TUI ruling, everything except `claude`, `codex`, `antigravity` (Paseo's native `antigravity` provider), and `hermes` is reached through `pi`. Run `pi --list-models` for the live catalog.
+
+> **Read-only invocation trap (`--no-extensions`):** Several providers (`clinepass`, `clinepass-t-e`, `ade/auto`, `xai-oauth`, `cursor`, `opencode-go-*`) are registered by **Pi extensions**. Passing `--no-extensions` removes those providers and makes Pi answer `Unknown provider "clinepass"`, which looks like a missing credential. For read-only/headless one-shot calls use `--print --no-tools --no-session --no-mcp --no-skills` — **never** `--no-extensions` when targeting an extension-registered provider.
+
+| Former TUI / vendor | Under Pi as (`provider/model`) | Extensions required? | Billing | Notes |
+| --- | --- | --- | --- | --- |
+| `grok` (xAI) | `xai-oauth/grok-4.7` (also `grok-4.5`, `grok-4.6`) | Yes (`xai-oauth` extension) | Subscription (`xai-oauth` OAuth bridge) | Replaces broken standalone `~/.local/bin/grok`; `pi-pool-acceptance.toml` `accepted = false` (manual only). |
+| OpenCode Go | `opencode-go/deepseek-v4.1-flash`, `opencode-go-djbclark/...`, `opencode-go-dclark/...`, `opencode-go-t-e/...` | Yes (account-scoped extensions) | Subscription (Go Plus monthly pool per account) | `-djbclark` / `-dclark` / `-t-e` target the respective OpenCode Go accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.go] accepted_for_roles`), off for all other roles unless explicitly requested. |
+| Cursor | `cursor/composer-2.5` (and `cursor/auto`, etc.) | Yes (`cursor` CLI bridge extension) | Subscription (Cursor `third_party` / `auto` pools) | Globally accepted for `ade/auto`; Cursor owns its inner tool loop (`--native-tools` excludes it). |
+| Cline / ClinePass | `clinepass/cline-pass/deepseek-v4.1-flash`, `clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017`, `.../glm-5.3` | **Yes** (`--no-extensions` removes `clinepass`!) | Subscription (ClinePass bundle) | `clinepass` vs `clinepass-t-e` target the primary vs `techno-euphora` accounts; auto-routable only for `ade.role=techno-euphora-lead` (`[pools.clinepass] accepted_for_roles`), off for all other roles unless explicitly requested. |
+| Z.ai | `zai/glm-5.3-flash` (also `glm-5.2`, `glm-5-turbo`) | Built-in / standard Pi | Subscription (Z.ai Coding Plan) | Globally accepted for `ade/auto` (`mechanical`, `bulk`, `research`; no `code` since 2026-11-21). |
+| Gemini / Antigravity | Native Paseo `antigravity` provider (NOT Pi `antigravity/*`); `google/gemini-*` under Pi | Built-in | Native `antigravity`: Google AI Pro/Ultra subscription; Pi `google/*`: **metered API** | Operator ruling 2026-11-21: keep `antigravity` on Paseo's native `antigravity` provider (off Pi; `PI_EXCLUDED_NAMESPACES`). Standalone `agy` CLI retired 2026-11-06. |
+| DeepSeek | `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro` | Built-in | **Metered API** | Prefer `opencode-go-*` or `clinepass-*` subscriptions for DeepSeek Flash rather than direct metered `deepseek/*`. |
+| Venice / rfab | `venice/*`, `rfab` (`bin/ade-mcp-rfab` / Pi) | Extension / MCP | **Metered / operator-gated** | Operator-gated (`[dispatch].operator_gated`, `accepted = false`): manual only when explicitly asked. |
+| `omp` / `opencode` / `crush` | Retired 2026-11-08 (no live TUI) | N/A | N/A | Never a fallback; route through Pi or native vendor clients (`claude`, `codex`, `antigravity`, `hermes`). |

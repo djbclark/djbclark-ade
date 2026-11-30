@@ -106,7 +106,7 @@ default_profile = { bulk = 60, mechanical = 60 }
 # pools, Flash and Claude/GPT; its Argon window is the curated `antigravity-argon` row). grok-bot is the Cursor-billed Chief of
 # Staff's pool, never a slice target. Names the dispatch gate holds for approval ([dispatch].operator_gated) are
 # never discovered either.
-never_route = ["hermes", "clinepass", "antigravity", "alibaba", "devin", "copilot", "pi", "crush", "kiro",
+never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "crush", "kiro",
                "cline", "agy", "qwen", "goose", "zcode", "muse", "aider", "venicecode", "venice", "rfab", "grok", "grok-bot"]
 # Discovery names the provider or TUI; aiuse names the account behind it. An alias folds a provider or fork name onto
 # the curated service that already covers it, so it never becomes a second entry (Paseo's `opencode` provider is the
@@ -124,6 +124,13 @@ aliases = { claude-agent-teams = "claude", openclaude = "claude", opencode = "op
 # opencode-go carries the same ruling (techno-euphora and Hermes only; bulk/mechanical, never code) but is `retired`
 # (2026-11-08), so it is not routed at all and has no entry here; add `[routing.repo_scoped.opencode-go]` the day it returns.
 [routing.repo_scoped.clinepass]
+repos = ["techno-euphora"]
+min_headroom = 40.0
+
+# Pi OpenCode-Go path (operator 2026-11-30, #1102): same techno-euphora repo scope + 40% floor,
+# plus per-role Pi acceptance (`config/pi-pool-acceptance.toml` `[pools.go] accepted_for_roles = ["techno-euphora-lead"]`).
+# Legacy `opencode-go` (`agent = "opencode"`) remains retired; `go` (`agent = "pi"`) shares its quota pool.
+[routing.repo_scoped.go]
 repos = ["techno-euphora"]
 min_headroom = 40.0
 
@@ -537,6 +544,22 @@ note = "Hermes-usable API pool; watch the burn alert; never a slice target outsi
 access = "api"
 agent = "pi"
 models = { bulk = "clinepass/cline-pass/deepseek-v4.1-flash", mechanical = "clinepass/cline-pass/deepseek-v4.1-flash", code = "clinepass/cline-pass/glm-5.3", research = "clinepass/cline-pass/glm-5.3" }
+
+# Pi OpenCode Go pool (operator 2026-11-30, #1102): shares `opencode-go` quota while legacy `opencode-go`
+# (`agent = "opencode"`) stays retired. Gated by `[routing].never_route`, `[routing.repo_scoped.go]`
+# (`techno-euphora`, 40% floor), and `config/pi-pool-acceptance.toml` (`[pools.go] accepted = false`,
+# `accepted_for_roles = ["techno-euphora-lead"]`), so non-Dann agents never auto-route to it.
+[[service]]
+name = "go"
+cli = "pi (OpenCode Go subscription pool; techno-euphora-lead role only)"
+ready_probe = "pi"
+agent = "pi"
+shares_pool = "opencode-go"
+good_at = { bulk = 38, code = 38, mechanical = 38, research = 36 }
+billing = "subscription"
+measured_only = true
+note = "OpenCode Go via Pi (shares opencode-go quota; techno-euphora-lead open-weights substrate only)"
+models = { bulk = "opencode-go/deepseek-v4.1-flash", mechanical = "opencode-go/deepseek-v4.1-flash", code = "opencode-go/deepseek-v4.1-flash", research = "opencode-go/deepseek-v4.1-flash" }
 
 # Operator-gated Pi catalog rows (2026-11-25). Profiles are for reference.
 [[service]]
