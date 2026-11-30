@@ -156,7 +156,7 @@ def test_handoff_inherits_goal_across_creation_refused_retry(self_session_setup)
     checkpoint.write_text("Plain checkpoint without frontmatter.\n", encoding="utf-8")
 
     # First attempt refused by Paseo before agent creation -> status creation-refused with goal recorded.
-    native.run_result = (1, "", json.dumps({"error": {"code": "PROVIDER_UNAVAILABLE", "message": "busy"}}))
+    native.run_result = (1, "", json.dumps({"error": {"code": "INVALID_THINKING_OPTION", "message": "bad thinking"}}))
     native.labelled = []
     refused = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
     assert refused["status"] == "creation-refused"
