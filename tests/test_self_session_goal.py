@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,10 +13,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import ade_self_session as ss  # noqa: E402
 from test_self_session import (  # noqa: E402
-    FakeNative,
     PRED,
-    SUCC,
-    WS,
     accept,
     run_args,
     setup as self_session_setup,  # noqa: F401
