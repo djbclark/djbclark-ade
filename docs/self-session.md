@@ -235,13 +235,28 @@ bin/ade-self-session accept --record /absolute/state/handoff-PREDECESSOR_UUID.js
 ```
 
 The acknowledgement must contain exactly matching `token`,
-`checkpoint_sha256`, `head` (the recorded sha, or JSON `null` when the cwd is not a git
+`checkpoint_sha256`, `head` (the recorded sha, a proven fast-forward descendant sha observed at accept time, or JSON `null` when the cwd is not a git
 repository; the key must be present) and a nonempty `next_action`. Note (issue #1105):
 `ack.next_action` is the **successor's** own planned next action, **not** the predecessor's
 motive for handing off; the predecessor's motive is recorded separately as the top-level
 `reason` string on records written by `handoff` (`--reason TEXT`, present as `""` when omitted,
 and preserved across `retry` and `creation-refused` replacement; older or `link --operator-attested`
-records may omit the key, so readers must use `.get('reason', '')`). A cwd that became or
+records may omit the key, so readers must use `.get('reason', '')`). Since 2026-11-30
+(`ADE-DEAD-HANDOFF-RECORD`), `accept` validates repository HEAD via `head_drift` (the same
+`git merge-base --is-ancestor` fast-forward rule `finish` uses): commits landing on a shared
+branch between `handoff` and `accept` no longer break acknowledgement; `record['head']` stays
+immutable while `accepted_head` and `head_advanced` record the fast-forwarded HEAD and commits,
+and rewinds, rebases, git errors, or a cwd that became or stopped being a repository still fail
+closed. Likewise, when an unacknowledged (`ack: null`) `awaiting-ack` successor is archived or
+vanishes before `accept`, `reconcile` marks the record `status: "successor-archived"` (recording
+`abandoned_successor` and restoring any `HANDING OFF ...` title banner), and a subsequent `handoff`
+cleanly replaces the `successor-archived` record (preserving history under `abandoned_attempts` and
+inheriting role/title/worktrees/goal/reason) so the predecessor can launch a fresh successor without
+manual state surgery (keeping `handoff` on an unreconciled `awaiting-ack` record strictly idempotent
+with zero Paseo probes). **Retire last:**
+neither the successor nor the predecessor may be archived before `accept` (and any required role
+registration) succeed; if `accept` fails, stay live and report so the predecessor can reconcile.
+A cwd that became or
 stopped being a repository since handoff fails accept and finish (2026-11-13). The receipt binds it
 to the successor's actual `PASEO_AGENT_ID`. The helper verifies the checkpoint
 bytes, repository HEAD and live successor identity/provider/model/cwd, no parent,
