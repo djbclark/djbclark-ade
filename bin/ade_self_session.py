@@ -495,7 +495,12 @@ def checkpoint_frontmatter_goal(checkpoint_path):
     cleaned = _clean_goal_text(val)
     if not cleaned or (not quoted and cleaned.lower() in _FRONTMATTER_NULLS):
         return None
-    return cleaned[:GOAL_LIMIT]
+    if len(cleaned) > GOAL_LIMIT:
+        raise SessionError(
+            f'checkpoint frontmatter goal exceeds {GOAL_LIMIT} characters ({len(cleaned)}); '
+            'refusing rather than truncating verbatim operator wording'
+        )
+    return cleaned
 
 
 def advise_window_middle(record, repo=None, row=None):
@@ -1573,10 +1578,19 @@ class Service:
                 record['refused_before'] = refused_before
             if audited_worktrees:
                 record['intended_worktrees'] = audited_worktrees
-            carried_goal = explicit_goal if explicit_goal is not None else checkpoint_frontmatter_goal(preserved)
+            fm_goal = checkpoint_frontmatter_goal(preserved)
+            if explicit_goal is not None and fm_goal is not None and explicit_goal != fm_goal:
+                raise SessionError(
+                    'explicit --goal does not match checkpoint frontmatter goal; '
+                    'keep one authoritative verbatim goal source'
+                )
+            carried_goal = explicit_goal if explicit_goal is not None else fm_goal
             if carried_goal is not None:
                 record['goal'] = carried_goal
-                record['goal_source'] = 'requested' if explicit_goal is not None else 'checkpoint'
+                record['goal_source'] = (
+                    'requested+checkpoint' if (explicit_goal is not None and fm_goal is not None)
+                    else ('requested' if explicit_goal is not None else 'checkpoint')
+                )
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
@@ -1595,8 +1609,9 @@ class Service:
             )
             goal_note = (
                 f' Active operator /goal carried verbatim in transaction record["goal"]: {json.dumps(carried_goal, ensure_ascii=False)}. '
-                'Before starting project work, assert that your session /goal (and any project goal ledger) reads active with this exact '
-                'verbatim text (re-activate via /goal if absent; fail loudly rather than going quietly idle or rewriting it).'
+                'Before starting project work, assert that your session /goal (and any project goal ledger) reads state == "active" '
+                'with this exact verbatim text (treat state == "handed-off" or inactive as a failure, re-activate via /goal if absent, '
+                'and fail loudly rather than going quietly idle or rewriting it).'
                 if carried_goal is not None else ''
             )
             prompt = (

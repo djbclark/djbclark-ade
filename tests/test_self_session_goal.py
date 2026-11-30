@@ -97,13 +97,20 @@ def test_handoff_carries_frontmatter_goal_into_record_prompt_and_finish(self_ses
     assert finished["goal_source"] == "checkpoint"
 
 
-def test_handoff_explicit_goal_overrides_frontmatter_and_guards_replay(self_session_setup):
+def test_handoff_explicit_goal_asserts_equality_with_frontmatter_and_guards_replay(self_session_setup):
     service, native, checkpoint = self_session_setup
     checkpoint.write_text('---\ngoal: "older wording"\n---\nBody.\n', encoding="utf-8")
 
+    # Conflicting --goal vs checkpoint frontmatter goal is refused (one authoritative source, no silent override).
+    with pytest.raises(ss.SessionError, match="does not match checkpoint frontmatter goal"):
+        service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
+    assert native.created == 0
+
+    # Matching --goal and frontmatter goal passes and records both sources.
+    checkpoint.write_text(f'---\ngoal: "{OPERATOR_GOAL}"\n---\nBody.\n', encoding="utf-8")
     record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
     assert record["goal"] == OPERATOR_GOAL
-    assert record["goal_source"] == "requested"
+    assert record["goal_source"] == "requested+checkpoint"
 
     # Idempotent replay with same --goal succeeds and does not launch a second successor.
     same = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
@@ -114,11 +121,15 @@ def test_handoff_explicit_goal_overrides_frontmatter_and_guards_replay(self_sess
     with pytest.raises(ss.SessionError, match="different requested goal"):
         service.handoff(checkpoint, quiesced=True, requested_goal="something else")
 
-    # Empty or oversized --goal is refused before launching.
+    # Empty or oversized --goal (and oversized frontmatter goal) is refused rather than truncated.
     with pytest.raises(ss.SessionError, match="non-empty"):
         ss.goal_ident("   \x1b[31m\x1b[0m  ")
     with pytest.raises(ss.SessionError, match="at most"):
         ss.goal_ident("x" * (ss.GOAL_LIMIT + 1))
+    big_cp = checkpoint.parent / "big_goal.md"
+    big_cp.write_text(f"---\ngoal: {'y' * (ss.GOAL_LIMIT + 5)}\n---\n", encoding="utf-8")
+    with pytest.raises(ss.SessionError, match="refusing rather than truncating"):
+        ss.checkpoint_frontmatter_goal(str(big_cp))
 
 
 def test_handoff_inherits_goal_across_creation_refused_retry(self_session_setup):
