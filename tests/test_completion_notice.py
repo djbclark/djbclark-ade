@@ -560,3 +560,191 @@ def test_seven_digits_is_the_floor(monkeypatch):
     monkeypatch.setattr(mod, "_rev_parse", _fake_rev_parse({"5a2228d": FULL}))
     assert mod.full_run_list_sha("gh run list -c 5a2228d") == f"gh run list -c {FULL}"
 
+
+# --- #1094: --lead-ack must never un-archive an archived worker -----------------------------------------
+
+@pytest.mark.parametrize("status", ["closed", "idle"])
+def test_lead_ack_refuses_already_archived_worker_exit_4(tmp_path, status):
+    done_file = tmp_path / "arch.done"
+    done_file.write_text("DONE\n")
+    send_log = tmp_path / "send.log"
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        f"    print(json.dumps({{'Id': sys.argv[3], 'Status': {status!r}, 'Archived': True}}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1] == 'send':\n"
+        f"    Path({str(send_log)!r}).write_text('UNARCHIVED\\n')\n"
+        "    print(json.dumps({'status': 'queued'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    r = run_cli(
+        "--lead-ack",
+        "--worker",
+        SENDER,
+        "--msg-id",
+        TEST_MSG_ID,
+        "--done",
+        str(done_file),
+        "--paseo",
+        str(fake_paseo),
+    )
+    assert r.returncode == 4, r.stderr
+    assert not send_log.exists(), "lead-ack sent to Paseo and would have un-archived the worker"
+    assert not Path(f"{done_file}.ack").exists()
+    out = json.loads(r.stdout)
+    assert out["status"] == "refused"
+    assert out["archived"] is True
+    assert out["routes"] == []
+    assert "ack, then archive" in out["error"]
+    assert "--disk-only" in out["error"]
+    assert "ack, then archive" in r.stderr
+
+
+def test_lead_ack_disk_only_writes_ack_without_calling_paseo(tmp_path):
+    done_file = tmp_path / "diskonly.done"
+    done_file.write_text("DONE\n")
+    paseo_log = tmp_path / "paseo.log"
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(paseo_log)!r}).write_text(' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    r = run_cli(
+        "--lead-ack",
+        "--disk-only",
+        "--worker",
+        SENDER,
+        "--msg-id",
+        TEST_MSG_ID,
+        "--done",
+        str(done_file),
+        "--paseo",
+        str(fake_paseo),
+    )
+    assert r.returncode == 0, r.stderr
+    assert not paseo_log.exists(), "--disk-only must not invoke Paseo"
+    out = json.loads(r.stdout)
+    assert out["status"] == "acked"
+    assert out["routes"] == ["disk"]
+    assert mod.check_ack(done_file, msg_id=TEST_MSG_ID)["ack"] == SENDER
+
+
+def test_guard_target_disables_owner_self_unarchive_for_completion_notice(monkeypatch, tmp_path):
+    """Even when PASEO_AGENT_ID owns the archived worker, guard_target must refuse (not resume)."""
+    sys.path.insert(0, str(ROOT / "bin"))
+    import ade_send_guard
+
+    lead_id = REQUESTER
+    worker_id = SENDER
+    monkeypatch.setenv("PASEO_AGENT_ID", lead_id)
+    monkeypatch.setenv("ADE_PASEO_TRANSPORT", "cli")
+    monkeypatch.setattr(mod, "guard_target", REAL_GUARD_TARGET)
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    aid = sys.argv[3]\n"
+        f"    if aid == {worker_id!r}:\n"
+        f"        print(json.dumps({{'Id': aid, 'Archived': True, 'Status': 'closed', 'ParentAgentId': {lead_id!r}}}))\n"
+        "        sys.exit(0)\n"
+        f"    if aid == {lead_id!r}:\n"
+        "        print(json.dumps({'Id': aid, 'Archived': False, 'Status': 'idle'}))\n"
+        "        sys.exit(0)\n"
+        "if sys.argv[1] == 'ls':\n"
+        "    print('[]')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    # Sanity: raw ade_send_guard.guard WITH PASEO_AGENT_ID would allow owner resume,
+    # whereas completion-notice's guard_target must REFUSE it.
+    target, blocked = mod.guard_target(worker_id, str(fake_paseo))
+    assert blocked is not None, "guard_target allowed owner self-unarchive on archived worker"
+    assert "archived" in blocked.lower()
+
+    # Defense-in-depth: even if guard() returns Decision(PASS, ..., resumed='owner'), guard_target refuses.
+    monkeypatch.setattr(
+        ade_send_guard,
+        "guard",
+        lambda requester, paseo="paseo", **kw: ade_send_guard.Decision(
+            ade_send_guard.PASS, requester, "owner resume", resumed="owner", proof=f"parent:{lead_id}"
+        ),
+    )
+    _, blocked2 = mod.guard_target(worker_id, str(fake_paseo))
+    assert blocked2 is not None and "self-unarchive" in blocked2
+
+
+def test_lead_ack_live_busy_worker_timeout_preserves_disk_fallback(tmp_path):
+    done_file = tmp_path / "busy.done"
+    done_file.write_text("DONE\n")
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    print(json.dumps({'Id': sys.argv[3], 'Status': 'running', 'Archived': False}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(worker=SENDER, msg_id=TEST_MSG_ID, done=done_file, timeout=0.0, paseo=str(fake_paseo))
+    assert rc == 0
+    assert result["status"] == "acked"
+    assert result["routes"] == ["disk"]
+    assert "did not transition to idle" in result["warning"]
+
+
+def test_lead_ack_worker_archived_mid_wait_skips_prompt_ack(tmp_path):
+    done_file = tmp_path / "midwait.done"
+    done_file.write_text("DONE\n")
+    counter = tmp_path / "count.txt"
+    counter.write_text("0")
+    send_log = tmp_path / "send.log"
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(counter)!r})\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    n = int(cpath.read_text()) + 1\n"
+        "    cpath.write_text(str(n))\n"
+        "    if n == 1:\n"
+        "        print(json.dumps({'Id': sys.argv[3], 'Status': 'running', 'Archived': False}))\n"
+        "    else:\n"
+        "        print(json.dumps({'Id': sys.argv[3], 'Status': 'closed', 'Archived': True}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1] == 'send':\n"
+        f"    Path({str(send_log)!r}).write_text('UNARCHIVED\\n')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(worker=SENDER, msg_id=TEST_MSG_ID, done=done_file, timeout=5.0, paseo=str(fake_paseo))
+    assert rc == 0
+    assert not send_log.exists(), "must not send prompt ack when worker archived mid-wait"
+    assert result["routes"] == ["disk"]
+    assert result.get("archived") is True
+    assert "archived during wait" in result["warning"]
+
+

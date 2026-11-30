@@ -1,0 +1,2 @@
+### Fixed
+- `bin/completion-notice --lead-ack` now inspects `Archived` (after enrolled durable coordination intake) before waiting/sending and refuses with exit `4` (naming the correct order `ack, then archive` and `--disk-only`) when the worker is already archived, adds `--disk-only` to write `<done>.ack` without touching Paseo, disables `owner_proof` self-unarchive inside `guard_target()`, and documents the refusal and `--disk-only` recovery path in `docs/orchestration-practices.md`, `skills/fan-out/SKILL.md`, and `docs/archived-send-guard.md` (#1097).
