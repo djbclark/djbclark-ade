@@ -1458,3 +1458,51 @@ def test_symlinked_ledger_lock_surfaces_error_and_preserves_existing_ledger(cata
     assert ledger.read_text(encoding="utf-8") == prior_ledger
     assert not outside_lock.exists()
 
+
+def test_pi_collision_step_detects_identical_and_divergent_duplicates_and_ignores_same_realpath(catalog):
+    """`--check --all` flags skills present in both ~/.pi/agent/skills and ~/.agents/skills."""
+    home, public, _private, env = catalog
+    bindir = Path(env["SKILL_EVERYWHERE_BIN_DIR"])
+    pi_bin = bindir / "pi"
+    pi_bin.write_text("#!/bin/sh\nexit 0\n")
+    pi_bin.chmod(0o755)
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,pi"
+    src_alpha = skill(public, "alpha")
+
+    # Link cleanly first so baseline `--check --all` passes with 0 collisions.
+    assert run(catalog, "--all").returncode == 0
+    r_clean = run(catalog, "--check", "--all")
+    assert r_clean.returncode == 0, r_clean.stdout + r_clean.stderr
+    assert "pi skill collision" not in r_clean.stderr
+
+    pi_skills = home / ".pi" / "agent" / "skills"
+    agents_skills = home / ".agents" / "skills"
+    pi_skills.mkdir(parents=True)
+
+    # 1. Symlink to the exact same canonical SKILL.md is NOT a collision.
+    (pi_skills / "alpha").symlink_to(src_alpha)
+    r_same = run(catalog, "--check", "--all")
+    assert r_same.returncode == 0, r_same.stdout + r_same.stderr
+    assert "pi skill collision" not in r_same.stderr
+    (pi_skills / "alpha").unlink()
+
+    # 2. Identical duplicate copy in both dirs warns and exits 1 without deleting anything.
+    (pi_skills / "chrome-use").mkdir()
+    (agents_skills / "chrome-use").mkdir()
+    (pi_skills / "chrome-use" / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n")
+    (agents_skills / "chrome-use" / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n")
+    r_ident = run(catalog, "--check", "--all")
+    assert r_ident.returncode == 1
+    assert "warning: pi skill collision: chrome-use" in r_ident.stderr
+    assert "(identical; Pi loads both)" in r_ident.stderr
+    assert (pi_skills / "chrome-use" / "SKILL.md").exists()
+
+    # 3. Divergent copy warns with "differs" and exits 1, still leaving both copies intact.
+    (pi_skills / "chrome-use" / "SKILL.md").write_text("---\nname: chrome-use\n---\nnewer\n")
+    r_diff = run(catalog, "--check", "--all")
+    assert r_diff.returncode == 1
+    assert "warning: pi skill collision: chrome-use" in r_diff.stderr
+    assert "differs" in r_diff.stderr
+    assert (pi_skills / "chrome-use" / "SKILL.md").exists()
+    assert (agents_skills / "chrome-use" / "SKILL.md").exists()
+

@@ -168,7 +168,7 @@ isolated tests to override client binary availability checks without mutating
 |---|---|
 | Claude Code (`claude`) | `~/.claude/skills` |
 | Codex (`codex`) | `~/.agents/skills` |
-| Pi (`pi`) | `~/.agents/skills` (same shared dir as Codex; do not also link `~/.pi/agent/skills`) |
+| Pi (`pi`) | `~/.agents/skills` (same shared dir as Codex; do not also link `~/.pi/agent/skills`; `skill-everywhere --check --all` warns and exits 1 if any skill name exists with distinct `SKILL.md` realpaths in both `~/.pi/agent/skills` and `~/.agents/skills`, and `libexec/ade-updates.d/60-other-agent-clis` removes the redundant identical `~/.pi/agent/skills/chrome-use` copy left by `chrome-use upgrade`) |
 | Hermes (`hermes`) | `~/.local/share/skill-everywhere/skills`, which Hermes put in its own `skills.external_dirs`; `paseo` there is a link to the Paseo-managed `~/.agents/skills/paseo` (section 1) |
 | Antigravity / Gemini CLI (`gemini`; present when `~/.gemini` is a directory or `gemini` / `antigravity` is installed) | `~/.gemini/skills` (added as a first-class link target 2026-11-24 so Antigravity under Paseo/macOS gets shared skills on `--all` even without a `gemini` CLI binary on `PATH`; `SKILL_EVERYWHERE_BIN_DIR` still governs binary checks in tests; Paseo syncs its own Antigravity skills to `~/.gemini/config/skills/`, so `paseo_step` skips `gemini`) |
 | Cursor (`cursor-agent`) | already read `~/.claude/skills`; no extra link |

@@ -684,6 +684,80 @@ def test_dropin_60_other_agent_clis_skips_hermes_and_checks_macroscope_state(tmp
     assert (seen_calls[0][1] or {}).get("MACROSCOPE_REQUIRE_CHECKSUM") == "1"
 
 
+def test_dropin_60_dedups_identical_chrome_use_pi_skill_and_preserves_divergent(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake_home = tmp_path / "home"
+    pi_skill = fake_home / ".pi" / "agent" / "skills" / "chrome-use"
+    shared_skill = fake_home / ".agents" / "skills" / "chrome-use"
+    pi_skill.mkdir(parents=True)
+    shared_skill.mkdir(parents=True)
+    (pi_skill / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+    (shared_skill / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("CHROME_USE_REPO", str(tmp_path / "no-chrome-use"))
+    monkeypatch.setenv("VENICECODE_SRC", str(tmp_path / "no-venice"))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+
+    # Dry-run reports WOULD_DEDUP and leaves directory intact.
+    monkeypatch.setenv("ADE_DRY_RUN", "1")
+    mod_dry = _load_script_module("dropin_60_dry", DROPIN_DIR / "60-other-agent-clis")
+    assert mod_dry.dedup_chrome_use_pi_skill() == 0
+    assert "WOULD_DEDUP pi-skill:chrome-use" in capsys.readouterr().out
+    assert pi_skill.exists()
+
+    # Differing bytes are NEVER deleted.
+    (pi_skill / "SKILL.md").write_text("---\nname: chrome-use\n---\nnewer local\n", encoding="utf-8")
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    mod_live = _load_script_module("dropin_60_live", DROPIN_DIR / "60-other-agent-clis")
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "SKIPPED pi-skill:chrome-use" in capsys.readouterr().out
+    assert pi_skill.exists()
+
+    # Extra file in pi_skill is NEVER deleted.
+    (pi_skill / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+    (pi_skill / "extra.txt").write_text("keep me\n", encoding="utf-8")
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "SKIPPED pi-skill:chrome-use" in capsys.readouterr().out
+    assert pi_skill.exists()
+    (pi_skill / "extra.txt").unlink()
+
+    # Identical copy is removed cleanly.
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "DEDUPED pi-skill:chrome-use" in capsys.readouterr().out
+    assert not pi_skill.exists()
+    assert shared_skill.exists()
+
+    # Symlinked pi_skill is refused without following.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+    pi_skill.symlink_to(outside)
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "SKIPPED pi-skill:chrome-use" in capsys.readouterr().out
+    assert pi_skill.is_symlink() and outside.exists()
+    pi_skill.unlink()
+
+    # B2 Case A: ancestor symlink aliasing pi root to shared root NEVER deletes the sole copy.
+    alias_base = tmp_path / "alias_case"
+    shared_parent = alias_base / "shared"
+    (shared_parent / "skills" / "chrome-use").mkdir(parents=True)
+    (shared_parent / "skills" / "chrome-use" / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+    pi_alias = alias_base / "pialias"
+    pi_alias.symlink_to(shared_parent)
+    monkeypatch.setenv("PI_SKILLS_DIR", str(pi_alias / "skills"))
+    monkeypatch.setenv("AGENTS_SKILLS_DIR", str(shared_parent / "skills"))
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "alias or overlap" in capsys.readouterr().out
+    assert (shared_parent / "skills" / "chrome-use" / "SKILL.md").is_file()
+
+    # B2 Case B: identical PI_SKILLS_DIR and AGENTS_SKILLS_DIR NEVER deletes the sole copy.
+    monkeypatch.setenv("PI_SKILLS_DIR", str(shared_parent / "skills"))
+    monkeypatch.setenv("AGENTS_SKILLS_DIR", str(shared_parent / "skills"))
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "alias or overlap" in capsys.readouterr().out
+    assert (shared_parent / "skills" / "chrome-use" / "SKILL.md").is_file()
+
+
 def test_plist_renders_cleanly_with_ade_sched() -> None:
     for backend in ("launchd", "systemd", "cron"):
         proc = subprocess.run(
