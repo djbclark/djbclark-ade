@@ -304,6 +304,14 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
     rc_sib, d_sib = lint(repo, "--check-refs", "--sibling-root", home / "src" / "djbclark-ade")
     assert rc_sib == 0 and d_sib["refs"]["counts"]["unresolved"] == 5
 
+    # Multi-argument inline command spans scan every path token (no 4-token cutoff).
+    write(repo, "AGENTS.md", "Run `python3 bin/real-tool bin/real-tool bin/real-tool bin/late-typo-1 bin/late-typo-2`.\n")
+    rc_multi, d_multi = lint(repo, "--check-refs", "--strict")
+    assert rc_multi == 1
+    multi_details = [f["detail"] for f in checks(d_multi, "unresolved-ref")]
+    assert any("bin/late-typo-1" in d_txt for d_txt in multi_details)
+    assert any("bin/late-typo-2" in d_txt for d_txt in multi_details)
+
     # --strict turns unresolved-ref warnings into exit 1.
     rc_strict, _ = lint(repo, "--check-refs", "--strict")
     assert rc_strict == 1
@@ -365,6 +373,37 @@ def test_since_baseline_filters_findings_and_fails_closed_on_bad_ref(tmp_path, m
     # Invalid --since ref fails closed with exit 2.
     rc_bad, _, err_bad = run("--root", repo, "--check-refs", "--since", "nonexistent-ref-xyz")
     assert rc_bad == 2 and "invalid --since git ref" in err_bad
+
+    # Invalid --since ref and non-git root BOTH fail closed with exit 2 even when zero instruction files exist.
+    empty_git = tmp_path / "empty_git"
+    empty_git.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=empty_git, check=True)
+    rc_empty_bad, _, err_empty_bad = run("--root", empty_git, "--check-refs", "--since", "nonexistent-ref-xyz")
+    assert rc_empty_bad == 2 and "invalid --since git ref" in err_empty_bad
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    rc_nongit, _, err_nongit = run("--root", non_git, "--check-refs", "--since", "HEAD")
+    assert rc_nongit == 2 and "not a git repository" in err_nongit
+
+    # Form-feed control character (`\x0c`) on line 1 must not shift line numbers and hide line 3 under `--since`.
+    ff_repo = tmp_path / "ff_repo"
+    ff_repo.mkdir()
+    def git_ff(*a):
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *a],
+            cwd=ff_repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    git_ff("init", "-q")
+    write(ff_repo, "bin/ok-tool", "#!/bin/sh\n")
+    write(ff_repo, "AGENTS.md", "Header\x0cpart\nValid `bin/ok-tool`.\n")
+    git_ff("add", "AGENTS.md", "bin/ok-tool")
+    git_ff("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
+    ff_base = git_ff("rev-parse", "HEAD")
+    write(ff_repo, "AGENTS.md", "Header\x0cpart\nValid `bin/ok-tool`.\nNew broken `bin/ff-typo`.\n")
+    rc_ff, d_ff = lint(ff_repo, "--check-refs", "--strict", "--since", ff_base)
+    assert rc_ff == 1
+    ff_unres = checks(d_ff, "unresolved-ref")
+    assert len(ff_unres) == 1 and ff_unres[0]["line"] == 3 and "bin/ff-typo" in ff_unres[0]["detail"]
 
 
 def test_real_repo_check_refs_has_zero_unresolved(tmp_path, monkeypatch):

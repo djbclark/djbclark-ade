@@ -192,8 +192,6 @@ def _extract_path_candidate(raw_code, root):
             if len(segs) >= 3 and first_low in ("pi", "claude", "codex", "antigravity", "xai-oauth") and not first_is_root_dir:
                 continue
         cands.append(clean)
-        if idx >= 3:
-            break
     return cands
 
 
@@ -290,12 +288,11 @@ def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, s
     return "unresolved", f"`{ref}` does not exist under root"
 
 
-def git_changed_lines(root, since_ref, abs_path):
-    """Return set of 1-based added/modified line numbers in `abs_path` since `since_ref`, or None for new/untracked files (all lines).
+def resolve_git_baseline(root, since_ref):
+    """Validate that `root` is inside a git repository and `since_ref` resolves to a commit SHA.
 
-    Strictly read-only and fail-closed: uses `git rev-parse` + `git cat-file` (never touches
-    `.git/index`, never invokes `diff.external` or `textconv`) and Python `difflib.SequenceMatcher`
-    against the worktree file text. Raises ValueError (exit 2) on invalid refs or out-of-repo targets.
+    Strictly read-only (`--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`). Raises ValueError (exit 2)
+    on non-git directories or invalid/unresolvable refs, even when no target files exist.
     """
     git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     top = subprocess.run(
@@ -305,12 +302,6 @@ def git_changed_lines(root, since_ref, abs_path):
     if top.returncode != 0 or not top.stdout.strip():
         raise ValueError("invalid --since git ref (not a git repository): %s" % since_ref)
     repo_root = os.path.realpath(top.stdout.strip())
-    real_target = os.path.realpath(abs_path)
-    if not (real_target == repo_root or real_target.startswith(repo_root + os.sep)):
-        raise ValueError("--since target lies outside git repository: %s" % abs_path)
-    rel_target = os.path.relpath(real_target, repo_root)
-    git_rel = rel_target.replace(os.sep, "/")
-
     r = subprocess.run(
         ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "--verify", "--quiet", since_ref + "^{commit}"],
         capture_output=True, text=True, check=False, env=git_env, timeout=60,
@@ -318,6 +309,23 @@ def git_changed_lines(root, since_ref, abs_path):
     commit_sha = r.stdout.strip()
     if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit_sha):
         raise ValueError("invalid --since git ref: %s" % since_ref)
+    return repo_root, commit_sha
+
+
+def git_changed_lines(root, since_ref, abs_path, *, baseline=None):
+    """Return set of 1-based added/modified line numbers in `abs_path` since `since_ref`, or None for new/untracked files (all lines).
+
+    Strictly read-only and fail-closed: uses `git rev-parse` + `git cat-file` (never touches
+    `.git/index`, never invokes `diff.external` or `textconv`) and Python `difflib.SequenceMatcher`
+    against the worktree file text. Raises ValueError (exit 2) on invalid refs or out-of-repo targets.
+    """
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    repo_root, commit_sha = baseline if baseline is not None else resolve_git_baseline(root, since_ref)
+    real_target = os.path.realpath(abs_path)
+    if not (real_target == repo_root or real_target.startswith(repo_root + os.sep)):
+        raise ValueError("--since target lies outside git repository: %s" % abs_path)
+    rel_target = os.path.relpath(real_target, repo_root)
+    git_rel = rel_target.replace(os.sep, "/")
 
     obj_spec = f"{commit_sha}:{git_rel}"
     exists = subprocess.run(
@@ -339,8 +347,9 @@ def git_changed_lines(root, since_ref, abs_path):
     if new_text is None:
         raise ValueError("cannot read target file for --since: %s" % abs_path)
 
-    old_lines = old_text.splitlines()
-    new_lines = new_text.splitlines()
+    # Split with the exact same line rule as `run()` so control chars (`\x0c`, U+2028) never drift line numbers.
+    old_lines = old_text.replace("\r\n", "\n").split("\n")
+    new_lines = new_text.replace("\r\n", "\n").split("\n")
     if old_lines == new_lines:
         return set()
 
@@ -637,8 +646,9 @@ def run(argv):
     if args.since is not None:
         changed_by_file = {}
         try:
+            baseline = resolve_git_baseline(root, args.since)
             for shown, abs_path in targets:
-                changed_by_file[shown] = git_changed_lines(root, args.since, abs_path)
+                changed_by_file[shown] = git_changed_lines(root, args.since, abs_path, baseline=baseline)
         except ValueError as e:
             print("%s: %s" % (TOOL, e), file=sys.stderr)
             return 2
