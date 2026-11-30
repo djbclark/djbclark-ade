@@ -407,10 +407,9 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
     (`log_override`, `log_resume`)."""
     env = os.environ if env is None else env
-    current_role = _coord().current_role
-    CoordinationError = _coord().CoordinationError
+    message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     try:
-        enrolled = current_role(target)
+        enrolled = message_owner(target)
         if enrolled is not None:
             record = paseo_inspect(paseo, env=env)(enrolled)
             if record.get("Archived") is not False:
