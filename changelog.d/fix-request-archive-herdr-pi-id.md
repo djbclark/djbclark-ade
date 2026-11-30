@@ -1,0 +1,2 @@
+### Fixed
+- `bin/ade-request-archive` (`bin/ade_request_archive.py`) now resolves a single live Paseo binding fail-closed via `herdr agent list --json` and `paseo ls -g --label ade.herdr-terminal=<terminal_id> --json` when `PASEO_AGENT_ID` is unset inside a bound Herdr agent pane (`HERDR_PANE_ID`), refusing plain shells or ambiguous bindings without guessing, while keeping `sweep --all` working from plain Herdr operator shells (#1092).

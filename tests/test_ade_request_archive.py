@@ -1138,3 +1138,87 @@ def test_low3_fresh_acknowledged_handoffs_followed_in_request_watcher_and_sweep(
     assert by_w[EXPLICIT_ID]["reason"] == "standing-watcher"
 
 
+def test_bound_herdr_pi_caller_resolution_and_fail_closed_guards(tmp_path: Path) -> None:
+    """When PASEO_AGENT_ID is unset inside a bound Herdr pane, resolve a single live binding fail-closed."""
+    pane_id = "w3H:p2B"
+    term_id = "term_6616edac13be512"
+
+    def make_runner(herdr_agents: list[dict[str, Any]], ls_rows: list[dict[str, Any]], *, herdr_rc: int = 0):
+        base = FakePaseo(
+            agents={
+                SELF_ID: _agent(SELF_ID, status="running", archived=False),
+                LEAD_NEW: _agent(LEAD_NEW, status="running", archived=False),
+            },
+            listed=[SELF_ID, LEAD_NEW],
+        )
+
+        def runner(argv: list[str], **kwargs):
+            prog = Path(argv[0]).name
+            if prog == "herdr" and argv[1:4] == ["agent", "list", "--json"]:
+                if herdr_rc != 0:
+                    return subprocess.CompletedProcess(argv, herdr_rc, "", "herdr unavailable\n")
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"agents": herdr_agents}}), ""
+                )
+            if prog == "paseo" and "--label" in argv:
+                assert "-a" not in argv
+                assert f"ade.herdr-terminal={term_id}" in argv
+                return subprocess.CompletedProcess(argv, 0, json.dumps(ls_rows), "")
+            return base(argv, **kwargs)
+
+        return runner, base
+
+    # 1. Exact single live herdr-pi binding succeeds (even if an inactive closed/error binding shares the terminal)
+    #    and stamps PASEO_AGENT_ID on paseo send.
+    runner_ok, base_ok = make_runner(
+        [{"pane_id": pane_id, "terminal_id": term_id, "agent": "pi"}],
+        [
+            {"id": OTHER_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "closed", "labels": {"ade.herdr-terminal": term_id}},
+            {"id": EXPLICIT_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "error", "labels": {"ade.herdr-terminal": term_id}},
+            {"id": SELF_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "running", "labels": {"ade.herdr-terminal": term_id}},
+        ],
+    )
+    svc_ok = _make_service(tmp_path, runner_ok, env={"HERDR_PANE_ID": pane_id})
+    out = svc_ok.request_archive(explicit_to=LEAD_NEW, reason="loose finish")
+    assert out["record"]["agent_id"] == SELF_ID
+    send_idx = next(i for i, c in enumerate(base_ok.calls) if c[1] == "send")
+    assert base_ok.call_envs[send_idx]["PASEO_AGENT_ID"] == SELF_ID
+
+    # 2. Plain shell / missing pane refuses fail-closed.
+    runner_none, _ = make_runner([], [])
+    svc_none = _make_service(tmp_path, runner_none, env={"HERDR_PANE_ID": pane_id})
+    with pytest.raises(ara.ArchiveRequestRefused, match="no live Herdr agent"):
+        svc_none.request_archive(explicit_to=LEAD_NEW)
+
+    # 3. Zero live Paseo bindings refuses fail-closed.
+    runner_unbound, _ = make_runner([{"pane_id": pane_id, "terminal_id": term_id, "agent": "pi"}], [])
+    svc_unbound = _make_service(tmp_path, runner_unbound, env={"HERDR_PANE_ID": pane_id})
+    with pytest.raises(ara.ArchiveRequestRefused, match="no active Paseo herdr-pi binding"):
+        svc_unbound.request_archive(explicit_to=LEAD_NEW)
+
+    # 4. Multiple live bindings refuse (never guess).
+    runner_ambig, _ = make_runner(
+        [{"pane_id": pane_id, "terminal_id": term_id, "agent": "pi"}],
+        [
+            {"id": SELF_ID, "provider": "herdr-pi/m", "status": "idle", "labels": {"ade.herdr-terminal": term_id}},
+            {"id": OTHER_ID, "provider": "herdr-pi/m", "status": "idle", "labels": {"ade.herdr-terminal": term_id}},
+        ],
+    )
+    svc_ambig = _make_service(tmp_path, runner_ambig, env={"HERDR_PANE_ID": pane_id})
+    with pytest.raises(ara.ArchiveRequestRefused, match="ambiguous Paseo binding"):
+        svc_ambig.request_archive(explicit_to=LEAD_NEW)
+
+    # 5. Wrong provider is rejected.
+    runner_wrong_prov, _ = make_runner(
+        [{"pane_id": pane_id, "terminal_id": term_id, "agent": "pi"}],
+        [{"id": SELF_ID, "provider": "herdr-generic/m", "status": "idle", "labels": {"ade.herdr-terminal": term_id}}],
+    )
+    svc_wp = _make_service(tmp_path, runner_wrong_prov, env={"HERDR_PANE_ID": pane_id})
+    with pytest.raises(ara.ArchiveRequestRefused, match="no active Paseo herdr-pi binding"):
+        svc_wp.request_archive(explicit_to=LEAD_NEW)
+
+    # 6. Plain Herdr operator shell (HERDR_PANE_ID set, no Herdr agent) can still run `sweep --all`.
+    out_all = svc_none.sweep(apply=False, all_requests=True)
+    assert out_all["errors"] == 0
+
+
