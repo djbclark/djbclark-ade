@@ -228,6 +228,15 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     assert c_judg_fb.model == "clinepass/cline-pass/glm-5.3"
     only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-argon": _reading(0)}
     assert r.route("judgment", quota=only_open_quota, scope_repo="techno-euphora") is None
+    # Non-vacuous check (PR #1107 LOW-1, kills M1): even if go/clinepass are globally accepted AND every
+    # judgment_tier anchor is excluded, a non-role judgment caller still cannot reach go/clinepass.
+    open_acc = tmp_path / "open-acc.toml"
+    open_acc.write_text('[pools.go]\naccepted = true\n[pools.clinepass]\naccepted = true\n', encoding="utf-8")
+    monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(open_acc))
+    judg_anchors = {s.name for s in r.SERVICES if s.judgment_tier}
+    assert r.route("bulk", quota=quota, scope_repo="techno-euphora") is not None  # control: acceptance is open
+    assert r.route("judgment", quota=quota, exclude=judg_anchors, scope_repo="techno-euphora") is None
+    monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
     # frontier still strictly requires judgment_tier (never bypassed by role_allowed).
     assert r.route("frontier", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead") is None
 

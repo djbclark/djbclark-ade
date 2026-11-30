@@ -79,5 +79,5 @@ fork = "https://github.com/djbclark/hermes-agent"
 channel = "main"
 strategy = "merge"
 compatibility_group = "hermes-runtime"
-catalog_ids = ["hermes"]
+catalog_ids = []
 required_features = ["acp-goal-parity"]
