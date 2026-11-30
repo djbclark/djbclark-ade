@@ -858,6 +858,25 @@ class Service:
     def save(self, path, record):
         write_atomic(path, (json.dumps(record, sort_keys=True, indent=2) + '\n').encode())
 
+    def _instruction_digest(self, cwd):
+        """Best-effort deterministic SHA-256 digest of active instruction files for `cwd` (issue #1106)."""
+        try:
+            bin_dir = str(Path(__file__).resolve().parent)
+            if bin_dir not in sys.path:
+                sys.path.insert(0, bin_dir)
+            from instruction_digest import compute_instruction_digest
+            home_env = self.env.get('HOME') if isinstance(self.env, dict) else None
+            res = compute_instruction_digest(cwd, home=home_env or None, include_home=True)
+            return {
+                'schema_version': res['schema_version'],
+                'combined_sha256': res['combined_sha256'],
+                'file_count': res['file_count'],
+                'files': res['files'],
+                'skipped': list(res.get('skipped') or []),
+            }
+        except Exception:  # noqa: BLE001 - best-effort provenance, never blocks handoff
+            return None
+
     def git_head(self, cwd):
         """Exact HEAD of the work tree containing cwd, or None when cwd is in no git repository.
 
@@ -1729,6 +1748,9 @@ class Service:
             if carried_goal is not None:
                 record['goal'] = carried_goal
                 record['goal_source'] = carried_goal_source
+            inst_digest = self._instruction_digest(cwd)
+            if inst_digest is not None:
+                record['instruction_digest'] = inst_digest
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees).
-Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, or stale directory trees in AGENTS.md, CLAUDE.md, and GEMINI.md rules files.
+"""instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees, SHA-256 ruleset digest).
+Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, stale directory trees, or compute a SHA-256 digest of active AGENTS.md, CLAUDE.md, and GEMINI.md instruction files.
 
-    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--json] [--strict] [FILE...]
+    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--digest] [--no-home] [--json] [--strict] [FILE...]
 
 Keeps the always-loaded instruction files (the text every session pays for before its first
 prompt) short and non-stale. It NEVER writes anything (uses read-only `git cat-file` plus
@@ -10,9 +10,15 @@ Python `difflib` with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` so `.git/
 never modified, and every file is opened read-only).
 
 Files: with no FILE, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.cursor/rules/*.mdc` under
---root (default `.`) that exist; a missing default is silently absent. With FILE arguments,
-exactly those files after `~` expansion (a missing or unreadable one is exit 2). Home
-instruction files outside this repo are in scope: `instruction-lint --root ~` (or
+--root (default `.`) that exist; a missing default is silently absent. In `--digest` mode
+(#1106), both the global home scope (`~`, unless `--no-home`) and `--root` are hashed, with
+per-scope realpath deduplication; symlinks escaping their scope root are allowed only when
+targeting an instruction-file name (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or `*.mdc`) and
+otherwise skipped fail-closed.
+With FILE arguments, exactly those files after `~` expansion are checked/hashed (in `--digest`
+mode FILE arguments replace both the home and root defaults, so `--no-home` is ignored; a
+missing, directory, or unreadable FILE is exit 2). Home instruction files outside this repo
+are in scope: `instruction-lint --root ~` (or
 `instruction-lint ~/AGENTS.md ~/.cursor/rules/home-agents.mdc`) covers `~/AGENTS.md` and
 `home-agents.mdc`; `context-budget-check --instruction-lint` already runs the same lint over
 each `dirs` entry in `config/ade.toml [context_budget]` (this repo and `~`). Files are deduplicated
@@ -57,7 +63,11 @@ finding, with control characters scrubbed and no arbitrary document prose echoed
 names only the extracted path token); --json emits
 {"tool","root","files","skipped","findings":[{check,severity,path,line,detail,key}],
 "summary":{"error","warn"}} (plus `"refs":{"counts":{...},"items":[...]}` when `--check-refs`
-is enabled). There is no timestamp, so two runs over the same tree are byte-identical.
+is enabled). With `--digest`, plain text prints the combined digest plus scrubbed per-file
+hashes and skipped entries, and `--json` emits
+{"tool","mode":"digest","schema_version","root","combined_sha256","file_count",
+"files":[{scope,label,path,sha256,bytes}],"skipped"}. There is no timestamp, so two runs over
+the same tree are byte-identical.
 `key` is the first 12 hex of sha1("check|path|normalised text"), stable under line-number drift
 (a repeated identical text in one file gets "#2", "#3"... in its hash input).
 
@@ -625,6 +635,10 @@ def run(argv):
                          "`sibling-repo` (repeatable; off by default so missing paths under --root fail closed)")
     ap.add_argument("--since", default=None, metavar="GIT_REF",
                     help="report findings only on lines/blocks added or modified since GIT_REF in --root")
+    ap.add_argument("--digest", action="store_true",
+                    help="compute and print a deterministic SHA-256 digest over active instruction files (#1106)")
+    ap.add_argument("--no-home", action="store_true",
+                    help="with --digest, hash only --root instruction files (exclude global ~ instruction files)")
     ap.add_argument("--json", action="store_true",
                     help="emit one JSON object (tool, root, files, skipped, findings, summary)")
     ap.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
@@ -634,6 +648,46 @@ def run(argv):
     if not os.path.isdir(root):
         print("%s: root is not a directory: %s" % (TOOL, root), file=sys.stderr)
         return 2
+    if args.no_home and not args.digest:
+        ap.error("--no-home is only valid with --digest")
+    if args.digest:
+        bad_combo = [
+            flag for flag, active in (
+                ("--since", args.since is not None),
+                ("--strict", args.strict),
+                ("--check-refs", args.check_refs),
+                ("--skills-dir", bool(args.skills_dir)),
+                ("--sibling-root", bool(args.sibling_root)),
+            ) if active
+        ]
+        if bad_combo:
+            ap.error("--digest cannot be combined with %s" % ", ".join(bad_combo))
+        bin_dir = os.path.dirname(os.path.abspath(__file__))
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        from instruction_digest import compute_instruction_digest
+        try:
+            res = compute_instruction_digest(
+                root,
+                include_home=not args.no_home,
+                extra_files=args.files or None,
+            )
+        except ValueError as e:
+            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            return 2
+        if args.json:
+            payload = {"tool": TOOL, "mode": "digest", **res}
+            print(json.dumps(payload, indent=2))
+        else:
+            print("%s digest: sha256:%s (%d file(s), root: %s)"
+                  % (TOOL, res["combined_sha256"], res["file_count"], _scrub_ref(res["root"])))
+            for entry in res["files"]:
+                print("  %s  [%s] %s  (%s)"
+                      % (entry["sha256"][:12], entry["scope"],
+                         _scrub_ref(entry["label"]), _scrub_ref(entry["path"])))
+            for s in res["skipped"]:
+                print("  skipped: %s" % _scrub_ref(s))
+        return 0
     try:
         targets, skipped = collect(args, root)
     except ValueError as e:
