@@ -1,0 +1,2 @@
+### Added
+- Added deterministic wake-log and activity-dump index verification mode (`--wake`, `--index`, `--dump`, `--kinds`, `--min-quote`) to `bin/ade-handoff-verify` (`bin/ade_handoff_verify.py`), enforcing per-file `<!-- wakecheck:grammar ... -->` declarations, bare-date-safe ambiguity precision, `activity <n>/<m>` vs `updateCount` pointer checks, attributed-only dump quote checks, and raw-byte SHA-256 dump digests under bounded `O_NOFOLLOW | O_NONBLOCK` I/O, and added `ade-handoff-verify` to `bin/ade-update` `BIN_LINKS` (#1087).

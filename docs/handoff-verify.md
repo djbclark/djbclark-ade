@@ -76,3 +76,56 @@ Flags: `--repo-root`, `--handoff-dir`, `--transcript` (repeatable),
 `--allow-unverified-rulings`, `--strict-paths`, `--json`.
 
 Exit codes: `0` pass, `1` deterministic verification findings, `2` input/usage error.
+
+## Wake-log and activity-dump index mode (2026-11-29)
+
+`ade-handoff-verify` (also linked onto `~/.local/bin/ade-handoff-verify` by `bin/ade-update`)
+also verifies append-only continuation/wake logs and Paseo activity-dump indexes deterministically
+via `--wake` and `--index` (mutually exclusive with positional Tier 2 `HANDOFF` mode):
+
+```bash
+ade-handoff-verify \
+  --wake docs/wake-log.md \
+  --index docs/dump-index.md \
+  --dump /path/to/activity-dump.txt \
+  --kinds SEAT-UP,DECIDED \
+  --json
+```
+
+Checks (all read-only, using the same `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` bounded file I/O and
+CommonMark fence classifier as Tier 2 mode):
+
+1. **Declared per-file grammar (`--wake`):** reads a single standalone
+   `<!-- wakecheck:grammar REGEX -->` marker line outside fenced code blocks (`0–3` leading spaces,
+   `1..512` chars; inline prose mentions and 4-space indented code blocks are ignored; trusted
+   repo-authored config, never untrusted external input). Missing marker warns
+   (`WAKE_GRAMMAR_MISSING`) and falls back to the default timestamp/kind/id grammar; duplicate,
+   uncompilable, or overflowing markers fail (`WAKE_GRAMMAR_DUPLICATE`, `WAKE_GRAMMAR_INVALID`);
+   zero matched entries fail (`WAKE_NO_ENTRIES`). **Precision rule:** only a line beginning with a
+   full ISO timestamp (`YYYY-MM-DDTHH:MM:SS[Z]`) rejected by the declared grammar emits
+   `WAKE_AMBIGUOUS_LINE` — wrapped continuations starting with a bare date never warn, so a clean
+   run has zero warnings.
+2. **Allowed KIND tokens (`--kinds A,B`, applies to `--wake`):** rejects entries whose second
+   whitespace-delimited token (trailing `:` stripped) is outside the allowlist (`WAKE_UNKNOWN_KIND`).
+3. **Activity pointers (`--index` + `--dump`):** checks every case-insensitive `activity <n>/<m>`
+   or `activity N/M` pointer outside fences (ignoring ordinary prose like `activity 3 times`),
+   rejecting literal `N/M` placeholders (`INDEX_PLACEHOLDER_POINTER`), out-of-range `n < 1` or
+   `n > m` (`INDEX_POINTER_OUT_OF_RANGE`), and denominators disagreeing with the supplied dumps'
+   top-level JSON `updateCount`/`update_count` or header `updateCount` (`INDEX_POINTER_COUNT_MISMATCH`).
+   When `--dump` is supplied and pointers are checked but no dump provides a readable count, emits
+   `INDEX_POINTER_COUNT_UNVERIFIED` (warning, never silent); with mixed dumps where only some yield
+   a count, pointers are checked against the extracted counts.
+4. **Attributed quotes only (`--index` + `--dump`, `--min-quote N`, default `12`):** verifies
+   complete single-line double-quoted strings (bounded only by the file size cap, no arbitrary
+   400-char ceiling) on lines carrying an `activity <n>/<m>` pointer or a Markdown `key: "value"`
+   field (value opening with `"` immediately after `key: `, including list `- key: "..."`,
+   blockquote `> Quote: "..."`, and mixed-case keys) against each dump individually (whitespace,
+   newline, smart-quote, JSON-escape, and case normalized; presence is checked anywhere within a
+   single dump, never matching across different dump files). Ordinary prose lines (such as
+   `Note: the phrase "..." is prose`) are not checked.
+5. **Dump digests (`--index` + `--dump`):** verifies any 64-hex SHA-256 on a non-fenced line
+   mentioning `dump` against the exact raw-byte SHA-256 of each supplied `--dump` file
+   (`INDEX_DIGEST_MISMATCH`). Note: `--dump` is only used when `--index` is supplied.
+
+Exit codes match Tier 2 mode: `0` pass (warnings do not fail), `1` one or more errors, `2` invalid
+CLI flags, mixed modes, symlink/special-file refusal, or over-budget/unreadable input.

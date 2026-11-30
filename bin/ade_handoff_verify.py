@@ -21,6 +21,11 @@ Checks a Tier 2 handoff document (`HANDOFF_*.md`) without calling any LLM:
    JSONL or structured-turns JSON dumps (never trusting frontmatter self-selection
    or flattened display labels as speaker proof), plus mixed-speaker verbatim
    verification for quoted blockquotes (`> "..."` / `> Quote: ...`).
+5. Wake-log and activity-dump index mode (`--wake`/`--index`/`--dump`/`--kinds`/
+   `--min-quote`, mutually exclusive with Tier 2 mode): declared per-file
+   `<!-- wakecheck:grammar REGEX -->` verification with bare-date-safe ambiguity
+   precision, allowed KIND tokens, `activity <n>/<m>` vs `updateCount` pointers,
+   attributed-only dump quotes, and raw-byte SHA-256 dump digests.
 
 Exit codes:
   0 — all checks passed
@@ -31,6 +36,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -47,6 +53,7 @@ MAX_TOTAL_TARGET_BYTES = 32 * 1024 * 1024
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_TRANSCRIPT_BYTES = 32 * 1024 * 1024
 MAX_LINE_DIGITS = 9
+MAX_WAKE_GRAMMAR_CHARS = 512
 MIN_QUOTE_CHARS = 12
 MIN_RULING_QUOTE_CHARS = 4
 SUBSTANTIAL_TRANSCRIPT_CHARS = 500
@@ -112,6 +119,28 @@ _PATH_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 _MD_UNESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!~ ])")
+
+# Wake-log and dump-index verification patterns (2026-11-29).
+_WAKE_DEFAULT_GRAMMAR = (
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\s+"
+    r"(?:[0-9a-f]{8}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):"
+)
+# Marker must be standalone on its line (0-3 leading spaces), so inline prose examples
+# and 4-space indented code blocks do not trigger false duplicate markers.
+_WAKE_GRAMMAR_MARKER_RE = re.compile(r"^ {0,3}<!--\s*wakecheck:grammar\s+(.+?)\s*-->\s*$")
+# Case-insensitive pointer match for `<n>/<m>` and `N/M` placeholders without firing on
+# ordinary prose like "activity 3 times".
+_WAKE_POINTER_RE = re.compile(r"\bactivity\s+(N/M|\d+/\d+)\b", re.IGNORECASE)
+# Only a full ISO timestamp can be confused with a wake entry; bare dates in wrapped
+# continuations are never warned on (clean run must be empty).
+_WAKE_DATE_LEAD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
+_WAKE_NAIVE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_WAKE_UPDATE_COUNT_RE = re.compile(r'updateCount["\s:=]+(\d+)')
+_WAKE_SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
+_WAKE_QUOTED_RE = re.compile(r'"([^"\n]+)"')
+# Matches `key: "value"` fields (including list/blockquote prefixes and mixed case) without
+# firing on ordinary prose like `Note: the phrase "example" is prose`.
+_WAKE_FIELD_LINE_RE = re.compile(r'^ {0,3}(?:[-*+]\s+|>\s*)?[A-Za-z_][A-Za-z0-9_-]{2,}:\s+"')
 
 
 @dataclass(frozen=True)
@@ -1301,12 +1330,507 @@ def _check_pointer_target(
             )
 
 
+def _wake_normalise(text: str) -> str:
+    """Collapse whitespace, smart quotes, and literal backslash-n/t sequences for substring comparison."""
+    text = (
+        text.replace("\\n", " ")
+        .replace("\\t", " ")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _iter_json_strings(obj: Any) -> List[str]:
+    """Iteratively extract decoded string values from a parsed JSON object (no recursion depth risk)."""
+    out: List[str] = []
+    stack: List[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return out
+
+
+def _parse_dump_for_wake(body: str) -> Tuple[List[str], Optional[int]]:
+    """Return normalized searchable corpora for a single dump and its top-level/header updateCount."""
+    corpora: List[str] = [_wake_normalise(body)]
+    count: Optional[int] = None
+    stripped = body.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(body)
+        except (ValueError, RecursionError):
+            parsed = None
+        if parsed is not None:
+            if isinstance(parsed, dict):
+                for key in ("updateCount", "update_count"):
+                    val = parsed.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        count = val
+                        break
+            decoded = _iter_json_strings(parsed)
+            for s in decoded:
+                if s.strip():
+                    corpora.append(_wake_normalise(s))
+            return corpora, count
+    # Plain-text dump: read updateCount from the header (first 20 non-empty lines) only,
+    # never from arbitrary message body text.
+    seen_non_empty = 0
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        seen_non_empty += 1
+        m = _WAKE_UPDATE_COUNT_RE.search(line)
+        if m and len(m.group(1)) <= MAX_LINE_DIGITS:
+            count = int(m.group(1))
+            break
+        if seen_non_empty >= 20:
+            break
+    return corpora, count
+
+
+def _wake_entry_dict(path: Path, finding: Finding) -> Dict[str, Any]:
+    item = asdict(finding)
+    item["path"] = str(path)
+    return item
+
+
+def _check_wake_file(
+    path: Path,
+    *,
+    kinds: Optional[Sequence[str]],
+    budget: Dict[str, int],
+    findings: List[Dict[str, Any]],
+    warnings: List[Dict[str, Any]],
+    notes: List[str],
+) -> int:
+    raw = _read_regular_file(
+        path,
+        max_bytes=MAX_HANDOFF_BYTES,
+        label="wake file",
+        budget=budget,
+        budget_limit=MAX_TOTAL_TARGET_BYTES,
+    )
+    text = raw.decode("utf-8", errors="replace")
+    classified = _classify_body_lines(text.splitlines(), start_lineno=1)
+
+    markers: List[Tuple[int, str]] = []
+    for lineno, line, kind in classified:
+        if kind != "prose":
+            continue
+        m = _WAKE_GRAMMAR_MARKER_RE.match(line)
+        if m:
+            markers.append((lineno, m.group(1).strip()))
+
+    grammar: Optional[re.Pattern[str]] = None
+    used_default = False
+    if not markers:
+        used_default = True
+        warnings.append(
+            _wake_entry_dict(
+                path,
+                Finding(
+                    "WAKE_GRAMMAR_MISSING",
+                    "warning",
+                    1,
+                    f"{path}: no <!-- wakecheck:grammar ... --> marker, using default grammar; "
+                    "declare this file's own grammar in its header",
+                ),
+            )
+        )
+        grammar = re.compile(_WAKE_DEFAULT_GRAMMAR)
+    elif len(markers) > 1:
+        findings.append(
+            _wake_entry_dict(
+                path,
+                Finding(
+                    "WAKE_GRAMMAR_DUPLICATE",
+                    "error",
+                    markers[1][0],
+                    f"{path}: multiple <!-- wakecheck:grammar ... --> markers declared (lines "
+                    f"{', '.join(str(ln) for ln, _ in markers)})",
+                ),
+            )
+        )
+        return 0
+    else:
+        marker_line, source = markers[0]
+        if not source or len(source) > MAX_WAKE_GRAMMAR_CHARS:
+            findings.append(
+                _wake_entry_dict(
+                    path,
+                    Finding(
+                        "WAKE_GRAMMAR_INVALID",
+                        "error",
+                        marker_line,
+                        f"{path}: declared grammar must be 1..{MAX_WAKE_GRAMMAR_CHARS} characters",
+                    ),
+                )
+            )
+            return 0
+        try:
+            grammar = re.compile(source)
+        except (re.error, OverflowError, RecursionError, ValueError) as exc:
+            findings.append(
+                _wake_entry_dict(
+                    path,
+                    Finding(
+                        "WAKE_GRAMMAR_INVALID",
+                        "error",
+                        marker_line,
+                        f"{path}: declared grammar does not compile: {exc}",
+                    ),
+                )
+            )
+            return 0
+
+    kind_set = set(kinds) if kinds else None
+    entries = 0
+    naive = 0
+    for lineno, line, line_kind in classified:
+        if line_kind != "prose" or not line.strip():
+            continue
+        if _WAKE_NAIVE_DATE_RE.match(line):
+            naive += 1
+        if grammar.match(line):
+            entries += 1
+            if kind_set is not None:
+                parts = line.split(None, 2)
+                token = parts[1].rstrip(":") if len(parts) >= 2 else ""
+                if token not in kind_set:
+                    findings.append(
+                        _wake_entry_dict(
+                            path,
+                            Finding(
+                                "WAKE_UNKNOWN_KIND",
+                                "error",
+                                lineno,
+                                f"{path}:{lineno}: kind {token!r} is not in --kinds",
+                                line[:80],
+                            ),
+                        )
+                    )
+        elif _WAKE_DATE_LEAD_RE.match(line):
+            warnings.append(
+                _wake_entry_dict(
+                    path,
+                    Finding(
+                        "WAKE_AMBIGUOUS_LINE",
+                        "warning",
+                        lineno,
+                        f"{path}:{lineno}: line starts with a full timestamp but is not an entry "
+                        f"({line[:60]!r}); indent it if it is a wrapped continuation",
+                        line[:80],
+                    ),
+                )
+            )
+
+    if entries == 0:
+        findings.append(
+            _wake_entry_dict(
+                path,
+                Finding("WAKE_NO_ENTRIES", "error", 1, f"{path}: no entry line matched the grammar"),
+            )
+        )
+    grammar_label = "the default grammar" if used_default else "its declared grammar"
+    notes.append(f"{path}: {entries} entries parse under {grammar_label}")
+    if naive != entries:
+        notes.append(
+            f"{path}: a naive ^YYYY-MM-DD counter would report {naive} entries, not {entries}; "
+            "a parser must key on the declared grammar"
+        )
+    return entries
+
+
+def _check_index_file(
+    path: Path,
+    *,
+    dump_norms: Sequence[str],
+    dump_count: int,
+    dump_digests: set[str],
+    update_counts: set[int],
+    min_quote: int,
+    budget: Dict[str, int],
+    findings: List[Dict[str, Any]],
+    warnings: List[Dict[str, Any]],
+    notes: List[str],
+) -> Tuple[int, int, int]:
+    raw = _read_regular_file(
+        path,
+        max_bytes=MAX_HANDOFF_BYTES,
+        label="index file",
+        budget=budget,
+        budget_limit=MAX_TOTAL_TARGET_BYTES,
+    )
+    text = raw.decode("utf-8", errors="replace")
+    classified = _classify_body_lines(text.splitlines(), start_lineno=1)
+
+    pointers_checked = 0
+    quotes_checked = 0
+    digests_checked = 0
+
+    for lineno, line, line_kind in classified:
+        if line_kind != "prose":
+            continue
+        line_pointers = _WAKE_POINTER_RE.findall(line)
+        for raw_ptr in line_pointers:
+            pointers_checked += 1
+            tok = raw_ptr.strip("`*.,;")
+            if not re.fullmatch(r"\d+/\d+", tok):
+                findings.append(
+                    _wake_entry_dict(
+                        path,
+                        Finding(
+                            "INDEX_PLACEHOLDER_POINTER",
+                            "error",
+                            lineno,
+                            f"{path}:{lineno}: pointer {tok!r} is not <n>/<m> — a placeholder copied "
+                            "from a format example cannot be followed",
+                            line[:80],
+                        ),
+                    )
+                )
+                continue
+            n_str, m_str = tok.split("/", 1)
+            if len(n_str) > MAX_LINE_DIGITS or len(m_str) > MAX_LINE_DIGITS:
+                findings.append(
+                    _wake_entry_dict(
+                        path,
+                        Finding(
+                            "INDEX_POINTER_OUT_OF_RANGE",
+                            "error",
+                            lineno,
+                            f"{path}:{lineno}: pointer {tok} exceeds digit limit",
+                            line[:80],
+                        ),
+                    )
+                )
+                continue
+            n, m = int(n_str), int(m_str)
+            if n < 1 or n > m:
+                findings.append(
+                    _wake_entry_dict(
+                        path,
+                        Finding(
+                            "INDEX_POINTER_OUT_OF_RANGE",
+                            "error",
+                            lineno,
+                            f"{path}:{lineno}: pointer {tok} is out of range (1..{m})",
+                            line[:80],
+                        ),
+                    )
+                )
+            if update_counts and m not in update_counts:
+                counts_s = ", ".join(str(c) for c in sorted(update_counts))
+                findings.append(
+                    _wake_entry_dict(
+                        path,
+                        Finding(
+                            "INDEX_POINTER_COUNT_MISMATCH",
+                            "error",
+                            lineno,
+                            f"{path}:{lineno}: pointer {tok} disagrees with the dump's updateCount ({counts_s})",
+                            line[:80],
+                        ),
+                    )
+                )
+
+        # Only attributed quotes (line carries an `activity <n>/<m>` pointer or `key: "value"` field)
+        # are checked; unattributed prose phrases are never checked.
+        if line_pointers or _WAKE_FIELD_LINE_RE.match(line):
+            for quote in _WAKE_QUOTED_RE.findall(line):
+                if len(quote.strip()) < min_quote:
+                    continue
+                quotes_checked += 1
+                if dump_norms:
+                    nq = _wake_normalise(quote)
+                    if not any(nq in dt for dt in dump_norms):
+                        findings.append(
+                            _wake_entry_dict(
+                                path,
+                                Finding(
+                                    "INDEX_QUOTE_MISSING",
+                                    "error",
+                                    lineno,
+                                    f"{path}:{lineno}: attributed quote not in any dump: {quote[:70]!r}",
+                                    quote[:80],
+                                ),
+                            )
+                        )
+
+        if "dump" in line.lower():
+            for digest in _WAKE_SHA256_RE.findall(line):
+                digests_checked += 1
+                if not dump_digests:
+                    warnings.append(
+                        _wake_entry_dict(
+                            path,
+                            Finding(
+                                "INDEX_DIGEST_UNVERIFIED_NO_DUMP",
+                                "warning",
+                                lineno,
+                                f"{path}:{lineno}: dump sha256 {digest[:16]}... offered with no --dump to verify",
+                                digest[:16],
+                            ),
+                        )
+                    )
+                elif digest.lower() not in dump_digests:
+                    findings.append(
+                        _wake_entry_dict(
+                            path,
+                            Finding(
+                                "INDEX_DIGEST_MISMATCH",
+                                "error",
+                                lineno,
+                                f"{path}:{lineno}: sha256 {digest[:16]}... matches no dump",
+                                digest[:16],
+                            ),
+                        )
+                    )
+
+    if pointers_checked == 0:
+        warnings.append(
+            _wake_entry_dict(
+                path,
+                Finding("INDEX_NO_POINTERS", "warning", 1, f"{path}: no `activity <n>/<m>` pointers found"),
+            )
+        )
+    elif dump_count > 0 and not update_counts:
+        warnings.append(
+            _wake_entry_dict(
+                path,
+                Finding(
+                    "INDEX_POINTER_COUNT_UNVERIFIED",
+                    "warning",
+                    1,
+                    f"{path}: {pointers_checked} pointer(s) checked, but no supplied --dump provided a "
+                    "top-level/header updateCount to verify denominators",
+                ),
+            )
+        )
+    if quotes_checked > 0 and not dump_norms:
+        warnings.append(
+            _wake_entry_dict(
+                path,
+                Finding(
+                    "INDEX_QUOTES_UNVERIFIED_NO_DUMP",
+                    "warning",
+                    1,
+                    f"{path}: {quotes_checked} attributed quote(s), no --dump to check them against",
+                ),
+            )
+        )
+    if dump_count > 0:
+        notes.append(f"{path}: checked {quotes_checked} attributed quote(s) against {dump_count} dump(s)")
+    return pointers_checked, quotes_checked, digests_checked
+
+
+def verify_wake_and_index(
+    wake_paths: Sequence[Path],
+    index_paths: Sequence[Path],
+    dump_paths: Sequence[Path],
+    *,
+    kinds: Optional[Sequence[str]] = None,
+    min_quote: int = MIN_QUOTE_CHARS,
+) -> Dict[str, Any]:
+    """Deterministically verify declared-grammar wake logs and Paseo activity-dump indexes."""
+    if not wake_paths and not index_paths:
+        raise VerifyInputError("provide at least one --wake or --index file")
+    if min_quote < 1:
+        raise VerifyInputError("--min-quote must be >= 1")
+    if kinds is not None and not kinds:
+        raise VerifyInputError("--kinds must contain at least one non-empty token")
+
+    dump_budget = {"used": 0}
+    target_budget = {"used": 0}
+    dump_norms: List[str] = []
+    dump_digests: set[str] = set()
+    update_counts: set[int] = set()
+
+    for dpath in dump_paths:
+        raw = _read_regular_file(
+            dpath,
+            max_bytes=MAX_TRANSCRIPT_BYTES,
+            label="dump file",
+            budget=dump_budget,
+            budget_limit=MAX_TOTAL_TRANSCRIPT_BYTES,
+        )
+        dump_digests.add(hashlib.sha256(raw).hexdigest().lower())
+        body = raw.decode("utf-8", errors="replace")
+        corpora, dump_count = _parse_dump_for_wake(body)
+        dump_norms.extend(corpora)
+        if dump_count is not None:
+            update_counts.add(dump_count)
+
+    findings: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    entries_parsed = 0
+    pointers_checked = 0
+    quotes_checked = 0
+    digests_checked = 0
+
+    for wpath in wake_paths:
+        entries_parsed += _check_wake_file(
+            wpath,
+            kinds=kinds,
+            budget=target_budget,
+            findings=findings,
+            warnings=warnings,
+            notes=notes,
+        )
+
+    for ipath in index_paths:
+        p_cnt, q_cnt, d_cnt = _check_index_file(
+            ipath,
+            dump_norms=dump_norms,
+            dump_count=len(dump_paths),
+            dump_digests=dump_digests,
+            update_counts=update_counts,
+            min_quote=min_quote,
+            budget=target_budget,
+            findings=findings,
+            warnings=warnings,
+            notes=notes,
+        )
+        pointers_checked += p_cnt
+        quotes_checked += q_cnt
+        digests_checked += d_cnt
+
+    return {
+        "mode": "wake",
+        "ok": len(findings) == 0,
+        "wake_files": [str(p) for p in wake_paths],
+        "index_files": [str(p) for p in index_paths],
+        "dump_files": [str(p) for p in dump_paths],
+        "checks": {
+            "entries_parsed": entries_parsed,
+            "pointers_checked": pointers_checked,
+            "quotes_checked": quotes_checked,
+            "digests_checked": digests_checked,
+        },
+        "notes": notes,
+        "warnings": warnings,
+        "findings": findings,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ade-handoff-verify",
-        description="Deterministically verify Tier 2 handoff pointers, sections, and transcript quotes.",
+        description=(
+            "Deterministically verify Tier 2 handoff pointers, sections, and transcript quotes, "
+            "or verify declared-grammar wake logs and activity-dump indexes (--wake/--index)."
+        ),
     )
-    p.add_argument("handoff", type=Path, help="Path to the Tier 2 handoff markdown file")
+    p.add_argument("handoff", nargs="?", type=Path, default=None, help="Path to the Tier 2 handoff markdown file")
     p.add_argument("--repo-root", type=Path, default=None, help="Repository root for resolving relative links")
     p.add_argument("--handoff-dir", type=Path, default=None, help="Directory for resolving [[HANDOFF_...]] wikilinks")
     p.add_argument(
@@ -1329,6 +1853,38 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow [ruling] quotes to pass without a --transcript dump (not recommended for Step 5)",
     )
     p.add_argument("--strict-paths", action="store_true", help="Also verify backticked path-like tokens")
+    p.add_argument(
+        "--wake",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Wake/continuation log file to verify against its declared <!-- wakecheck:grammar ... --> marker; repeatable",
+    )
+    p.add_argument(
+        "--index",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Dump index file to verify activity <n>/<m> pointers, attributed quotes, and sha256 digests; repeatable",
+    )
+    p.add_argument(
+        "--dump",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Paseo activity/transcript dump file paired with --index; repeatable",
+    )
+    p.add_argument("--kinds", default=None, help="Comma-separated allowed KIND tokens for --wake entries")
+    p.add_argument(
+        "--min-quote",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"Minimum attributed quote length in --index mode (default: {MIN_QUOTE_CHARS})",
+    )
     p.add_argument("--json", action="store_true", help="Emit structured JSON report")
     return p
 
@@ -1336,6 +1892,65 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    wake_mode = bool(args.wake or args.index)
+    wake_only_used = bool(args.wake or args.index or args.dump or args.kinds is not None or args.min_quote is not None)
+    tier2_only_used = bool(
+        args.repo_root is not None
+        or args.handoff_dir is not None
+        or args.transcript
+        or args.no_require_frontmatter
+        or args.no_require_sections
+        or args.no_false_empty_check
+        or args.allow_unverified_rulings
+        or args.strict_paths
+    )
+    if args.handoff is not None and wake_only_used:
+        parser.error("cannot combine positional HANDOFF with --wake/--index/--dump/--kinds/--min-quote")
+    if wake_mode and tier2_only_used:
+        parser.error("cannot combine --wake/--index with Tier 2 handoff flags")
+    if args.handoff is None and not wake_mode:
+        parser.error("provide a HANDOFF file or at least one --wake / --index file")
+
+    if wake_mode:
+        kinds: Optional[List[str]] = None
+        if args.kinds is not None:
+            kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
+            if not kinds:
+                parser.error("--kinds must contain at least one non-empty token")
+        min_quote = MIN_QUOTE_CHARS if args.min_quote is None else args.min_quote
+        if min_quote < 1:
+            parser.error("--min-quote must be >= 1")
+        try:
+            report = verify_wake_and_index(
+                args.wake,
+                args.index,
+                args.dump,
+                kinds=kinds,
+                min_quote=min_quote,
+            )
+        except (VerifyInputError, OSError, ValueError) as exc:
+            print(f"ade-handoff-verify: {exc}", file=sys.stderr)
+            return 2
+
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            for note in report["notes"]:
+                print(f"note: {note}")
+            for w in report["warnings"]:
+                print(f"warn: L{w['line']} {w['code']}: {w['message']}")
+            for f in report["findings"]:
+                print(f"FAIL: L{f['line']} {f['code']}: {f['message']}")
+            chk = report["checks"]
+            status = "OK" if report["ok"] else f"FAIL ({len(report['findings'])} finding(s))"
+            print(
+                f"ade-handoff-verify: {status} — wake/index "
+                f"(entries={chk['entries_parsed']}, pointers={chk['pointers_checked']}, "
+                f"quotes={chk['quotes_checked']}, digests={chk['digests_checked']}, "
+                f"warnings={len(report['warnings'])})"
+            )
+        return 0 if report["ok"] else 1
+
     try:
         report = verify_handoff(
             args.handoff,

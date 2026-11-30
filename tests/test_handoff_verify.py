@@ -509,3 +509,355 @@ def test_cli_exit_codes(tmp_path):
         text=True,
     )
     assert r2.returncode == 2
+
+
+# --- Wake-log and activity-dump index mode tests (2026-11-29) ---
+
+WAKE_MARKER_8HEX = (
+    r"<!-- wakecheck:grammar ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z [A-Z][A-Z0-9-]* [0-9a-f]{8}: -->"
+)
+WAKE_MARKER_BOTH = (
+    r"<!-- wakecheck:grammar ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z [A-Z][A-Z0-9-]* "
+    r"(?:[0-9a-f]{8}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}): -->"
+)
+SAMPLE_DUMP = (
+    "updateCount=144\n\n"
+    "[User] Keep verification tools deterministic.\n"
+    "[Thought] Missing optional integrations are intentional.\n"
+    "[Shell] Uses a detached temporary worktree cut from origin/main so it never runs git pull\n"
+)
+
+
+def test_wake_good_entry_and_both_id_forms(tmp_path):
+    wake = tmp_path / "wake.md"
+    wake.write_text(
+        f"# Wake log\n{WAKE_MARKER_8HEX}\n\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is True
+    assert rep["warnings"] == []
+    assert rep["checks"]["entries_parsed"] == 1
+
+    wake_both = tmp_path / "wake-both.md"
+    wake_both.write_text(
+        f"{WAKE_MARKER_BOTH}\n2026-11-28T22:22:15Z SEAT-UP 11111111-1111-4111-8111-111111111111: full uuid\n",
+        encoding="utf-8",
+    )
+    rep_both = hv.verify_wake_and_index([wake_both], [], [])
+    assert rep_both["ok"] is True
+    assert rep_both["warnings"] == []
+    assert rep_both["checks"]["entries_parsed"] == 1
+
+
+def test_wake_full_uuid_rejected_by_8hex_grammar_and_warns_ambiguous(tmp_path):
+    wake = tmp_path / "wake-strict.md"
+    wake.write_text(
+        f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z SEAT-UP 11111111-1111-4111-8111-111111111111: full uuid\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is False
+    assert {f["code"] for f in rep["findings"]} == {"WAKE_NO_ENTRIES"}
+    assert {w["code"] for w in rep["warnings"]} == {"WAKE_AMBIGUOUS_LINE"}
+
+
+def test_wake_bare_date_continuation_produces_zero_warnings(tmp_path):
+    wake = tmp_path / "wake-cont.md"
+    wake.write_text(
+        f"{WAKE_MARKER_8HEX}\n"
+        "2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n"
+        '2026-11-28)"), and deadbeef is what `git ls-remote` reports.\n'
+        "2026-11-26 and 2026-11-28 messages had already been claimed.\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([wake], [], [])
+    assert rep["ok"] is True
+    assert rep["warnings"] == []
+    assert any("naive" in n for n in rep["notes"])
+
+
+def test_wake_marker_edge_cases_and_fenced_example(tmp_path):
+    # Marker inside fenced code block is ignored -> warns missing marker, uses default.
+    fenced = tmp_path / "wake-fenced.md"
+    fenced.write_text(
+        "```markdown\n"
+        f"{WAKE_MARKER_8HEX}\n"
+        "```\n"
+        "2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n",
+        encoding="utf-8",
+    )
+    rep = hv.verify_wake_and_index([fenced], [], [])
+    assert rep["ok"] is True
+    assert {w["code"] for w in rep["warnings"]} == {"WAKE_GRAMMAR_MISSING"}
+
+    # Duplicate grammar markers fail closed.
+    dup = tmp_path / "wake-dup.md"
+    dup.write_text(f"{WAKE_MARKER_8HEX}\n{WAKE_MARKER_BOTH}\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: x\n", encoding="utf-8")
+    rep_dup = hv.verify_wake_and_index([dup], [], [])
+    assert rep_dup["ok"] is False
+    assert {f["code"] for f in rep_dup["findings"]} == {"WAKE_GRAMMAR_DUPLICATE"}
+
+    # Invalid regex fails closed.
+    bad_re = tmp_path / "wake-badre.md"
+    bad_re.write_text("<!-- wakecheck:grammar [unclosed -->\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: x\n", encoding="utf-8")
+    rep_bad = hv.verify_wake_and_index([bad_re], [], [])
+    assert rep_bad["ok"] is False
+    assert {f["code"] for f in rep_bad["findings"]} == {"WAKE_GRAMMAR_INVALID"}
+
+    # Overlong grammar (>512 chars) fails closed.
+    long_re = tmp_path / "wake-long.md"
+    long_re.write_text(f"<!-- wakecheck:grammar {'a' * 600} -->\n", encoding="utf-8")
+    rep_long = hv.verify_wake_and_index([long_re], [], [])
+    assert rep_long["ok"] is False
+    assert {f["code"] for f in rep_long["findings"]} == {"WAKE_GRAMMAR_INVALID"}
+
+
+def test_wake_kinds_enforced(tmp_path):
+    wake = tmp_path / "wake-kinds.md"
+    wake.write_text(f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z WEIRD-KIND a1b2c3d4: x\n", encoding="utf-8")
+    rep_bad = hv.verify_wake_and_index([wake], [], [], kinds=["SEAT-UP", "DECIDED"])
+    assert rep_bad["ok"] is False
+    assert {f["code"] for f in rep_bad["findings"]} == {"WAKE_UNKNOWN_KIND"}
+
+    rep_ok = hv.verify_wake_and_index([wake], [], [], kinds=["SEAT-UP", "WEIRD-KIND"])
+    assert rep_ok["ok"] is True
+
+
+def test_index_pointers_quotes_and_raw_byte_digest(tmp_path):
+    import hashlib
+
+    dump = tmp_path / "dump.txt"
+    dump.write_bytes(SAMPLE_DUMP.encode("utf-8"))
+    digest = hashlib.sha256(SAMPLE_DUMP.encode("utf-8")).hexdigest()
+
+    # Valid pointer + wrapped/case-folded quote + unattributed prose quote + matching raw-byte sha256.
+    good = tmp_path / "good-index.md"
+    good.write_text(
+        'Prose may mention "a completely unattributed phrase not in dump" freely.\n'
+        'Says it "uses a detached temporary worktree" (activity 9/144)\n'
+        '"never runs git pull" appears in the shell line (activity 12/144)\n'
+        f"dump sha256 {digest}\n"
+        f"unrelated commit sha256 {'f' * 64}\n",
+        encoding="utf-8",
+    )
+    rep_good = hv.verify_wake_and_index([], [good], [dump])
+    assert rep_good["ok"] is True
+    assert rep_good["warnings"] == []
+    assert rep_good["checks"]["pointers_checked"] == 2
+    assert rep_good["checks"]["quotes_checked"] == 2
+    assert rep_good["checks"]["digests_checked"] == 1
+
+    # Literal N/M placeholder fails.
+    ph = tmp_path / "ph.md"
+    ph.write_text('Says "uses a detached temporary worktree" (activity N/M)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [ph], [dump])["findings"]} == {"INDEX_PLACEHOLDER_POINTER"}
+
+    # Out-of-range pointer and updateCount mismatch fail.
+    oob = tmp_path / "oob.md"
+    oob.write_text('Entry (activity 145/144) and (activity 9/140)\n', encoding="utf-8")
+    codes_oob = {f["code"] for f in hv.verify_wake_and_index([], [oob], [dump])["findings"]}
+    assert codes_oob == {"INDEX_POINTER_OUT_OF_RANGE", "INDEX_POINTER_COUNT_MISMATCH"}
+
+    # Absent attributed quote fails.
+    bad_q = tmp_path / "bad-q.md"
+    bad_q.write_text('The seat was "fabricated provider claim here" (activity 3/144)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [bad_q], [dump])["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+    # Bad dump digest fails.
+    bad_d = tmp_path / "bad-d.md"
+    bad_d.write_text(f"dump sha256 {'0' * 64}\n(activity 1/144)\n", encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [bad_d], [dump])["findings"]} == {"INDEX_DIGEST_MISMATCH"}
+
+    # Quote spanning across two separate dump files must NOT falsely match.
+    d1 = tmp_path / "d1.txt"
+    d2 = tmp_path / "d2.txt"
+    d1.write_text("updateCount=2\nalpha beta gamma\n", encoding="utf-8")
+    d2.write_text("updateCount=2\ndelta epsilon zeta\n", encoding="utf-8")
+    cross = tmp_path / "cross.md"
+    cross.write_text('Cross "beta gamma delta epsilon" (activity 1/2)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [cross], [d1, d2])["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+
+def test_wake_cli_modes_json_and_symlink_refusal(tmp_path):
+    wake = tmp_path / "wake.md"
+    wake.write_text(f"{WAKE_MARKER_8HEX}\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n", encoding="utf-8")
+
+    r0 = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--kinds", "SEAT-UP", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert r0.returncode == 0
+    payload = json.loads(r0.stdout)
+    assert payload["mode"] == "wake" and payload["ok"] is True
+
+    # Symlink refused with exit 2 (O_NOFOLLOW).
+    sym = tmp_path / "wake-sym.md"
+    sym.symlink_to(wake)
+    r_sym = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(sym)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_sym.returncode == 2
+
+    # Mixing positional HANDOFF with --wake refused with exit 2.
+    r_mix = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), str(wake), "--wake", str(wake)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_mix.returncode == 2
+
+    # Mixing --wake with Tier-2 flag refused with exit 2.
+    r_mix2 = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_mix2.returncode == 2
+
+    # Empty --kinds refused with exit 2.
+    r_kinds = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(wake), "--kinds", " , "],
+        capture_output=True,
+        text=True,
+    )
+    assert r_kinds.returncode == 2
+
+
+def test_wake_r2_adversary_regressions(tmp_path):
+    # F1: oversized repeat count raises OverflowError in re.compile -> WAKE_GRAMMAR_INVALID (no traceback).
+    overflow = tmp_path / "wake-overflow.md"
+    overflow.write_text("<!-- wakecheck:grammar a{4294967296} -->\n2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: x\n", encoding="utf-8")
+    r_ov = subprocess.run(
+        [sys.executable, str(BIN / "ade_handoff_verify.py"), "--wake", str(overflow), "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_ov.returncode == 1
+    assert "Traceback" not in r_ov.stderr
+    assert {f["code"] for f in json.loads(r_ov.stdout)["findings"]} == {"WAKE_GRAMMAR_INVALID"}
+
+    # N2: inline prose mention and 4-space indented example do NOT trigger WAKE_GRAMMAR_DUPLICATE.
+    doc_wake = tmp_path / "wake-doc.md"
+    doc_wake.write_text(
+        f"{WAKE_MARKER_8HEX}\n"
+        f"Header note: declare `{WAKE_MARKER_8HEX}` once.\n"
+        f"    {WAKE_MARKER_BOTH}\n"
+        "2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n",
+        encoding="utf-8",
+    )
+    rep_doc = hv.verify_wake_and_index([doc_wake], [], [])
+    assert rep_doc["ok"] is True
+    assert rep_doc["warnings"] == []
+
+    # F2: list-prefixed, blockquote-prefixed, and capitalised field lines ARE checked for attributed quotes.
+    dump = tmp_path / "dump-f2.txt"
+    dump.write_text(SAMPLE_DUMP, encoding="utf-8")
+    idx_f2 = tmp_path / "idx-f2.md"
+    idx_f2.write_text(
+        'Entry (activity 1/144)\n'
+        '- quote: "totally fabricated claim one"\n'
+        'Quote: "totally fabricated claim two"\n'
+        '> Verbatim: "totally fabricated claim three"\n',
+        encoding="utf-8",
+    )
+    rep_f2 = hv.verify_wake_and_index([], [idx_f2], [dump])
+    assert rep_f2["ok"] is False
+    assert rep_f2["checks"]["quotes_checked"] == 3
+    assert [f["code"] for f in rep_f2["findings"]] == ["INDEX_QUOTE_MISSING"] * 3
+
+    # F3: nested/body updateCount mentions in JSON or plain-text dumps do NOT override top-level/header updateCount.
+    json_dump = tmp_path / "dump-f3.json"
+    json_dump.write_text(
+        json.dumps(
+            {
+                "updateCount": 144,
+                "content": 'Sample log with nested "updateCount": 3 and It\u2019s a clean check.',
+            },
+            ensure_ascii=True,
+        ),
+        encoding="utf-8",
+    )
+    idx_f3 = tmp_path / "idx-f3.md"
+    idx_f3.write_text('Bad denominator (activity 2/3)\n', encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [idx_f3], [json_dump])["findings"]} == {
+        "INDEX_POINTER_COUNT_MISMATCH"
+    }
+
+    # N3: ensure_ascii JSON dump with curly apostrophe (\u2019) matches straight-apostrophe quote cleanly.
+    idx_n3 = tmp_path / "idx-n3.md"
+    idx_n3.write_text('Says "It\'s a clean check." (activity 2/144)\n', encoding="utf-8")
+    rep_n3 = hv.verify_wake_and_index([], [idx_n3], [json_dump])
+    assert rep_n3["ok"] is True and rep_n3["warnings"] == []
+
+    # N1: prose "activity 3 times" is NOT a false pointer; Activity 999/1 and activity n/m ARE caught.
+    idx_n1_ok = tmp_path / "idx-n1-ok.md"
+    idx_n1_ok.write_text("We saw activity 3 times during review (activity 2/144)\n", encoding="utf-8")
+    rep_n1_ok = hv.verify_wake_and_index([], [idx_n1_ok], [dump])
+    assert rep_n1_ok["ok"] is True and rep_n1_ok["checks"]["pointers_checked"] == 1
+
+    idx_n1_bad = tmp_path / "idx-n1-bad.md"
+    idx_n1_bad.write_text("See Activity 999/144 and activity n/m\n", encoding="utf-8")
+    assert {f["code"] for f in hv.verify_wake_and_index([], [idx_n1_bad], [dump])["findings"]} == {
+        "INDEX_POINTER_OUT_OF_RANGE",
+        "INDEX_PLACEHOLDER_POINTER",
+    }
+
+
+def test_wake_r3_codex_p2_and_r2_nits(tmp_path):
+    # Codex P2: attributed quotes >400 chars MUST be checked (no silent omission).
+    long_real = "verified long quote segment " * 17  # 476 chars
+    long_fake = "fabricated long quote claim " * 16  # 448 chars
+    assert len(long_real) > 400 and len(long_fake) > 400
+    dump = tmp_path / "dump-long.txt"
+    dump.write_text(f"updateCount=10\n{long_real}\n", encoding="utf-8")
+
+    idx_fake = tmp_path / "idx-long-fake.md"
+    idx_fake.write_text(f'Entry "{long_fake}" (activity 1/10)\n', encoding="utf-8")
+    rep_fake = hv.verify_wake_and_index([], [idx_fake], [dump], min_quote=405)
+    assert rep_fake["ok"] is False
+    assert rep_fake["checks"]["quotes_checked"] == 1
+    assert {f["code"] for f in rep_fake["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+    idx_real = tmp_path / "idx-long-real.md"
+    idx_real.write_text(f'Entry "{long_real}" (activity 1/10)\n', encoding="utf-8")
+    rep_real = hv.verify_wake_and_index([], [idx_real], [dump], min_quote=405)
+    assert rep_real["ok"] is True and rep_real["checks"]["quotes_checked"] == 1
+
+    # R2-1: dump with no top-level/header updateCount warns INDEX_POINTER_COUNT_UNVERIFIED.
+    no_cnt_dump = tmp_path / "dump-nocnt.json"
+    no_cnt_dump.write_text(json.dumps({"nested": {"updateCount": 10}, "text": "hello world"}), encoding="utf-8")
+    idx_nc = tmp_path / "idx-nocnt.md"
+    idx_nc.write_text('Entry "hello world" (activity 1/10)\n', encoding="utf-8")
+    rep_nc = hv.verify_wake_and_index([], [idx_nc], [no_cnt_dump], min_quote=5)
+    assert rep_nc["ok"] is True
+    assert {w["code"] for w in rep_nc["warnings"]} == {"INDEX_POINTER_COUNT_UNVERIFIED"}
+
+    # R2-2: ordinary prose `Note: the phrase "..."` is NOT treated as an attributed field quote.
+    idx_prose = tmp_path / "idx-prose.md"
+    idx_prose.write_text(
+        'Entry (activity 1/10)\n'
+        'Note: the phrase "totally unattributed prose phrase" is just prose.\n',
+        encoding="utf-8",
+    )
+    rep_prose = hv.verify_wake_and_index([], [idx_prose], [dump])
+    assert rep_prose["ok"] is True and rep_prose["checks"]["quotes_checked"] == 0 and rep_prose["warnings"] == []
+
+    # R2-3: note counts actual dump files (1), not extracted JSON string corpora.
+    json_multi = tmp_path / "dump-multi.json"
+    json_multi.write_text(json.dumps({"updateCount": 5, "a": "alpha text here", "b": "beta text here"}), encoding="utf-8")
+    idx_m = tmp_path / "idx-m.md"
+    idx_m.write_text('Says "alpha text here" (activity 1/5)\n', encoding="utf-8")
+    rep_m = hv.verify_wake_and_index([], [idx_m], [json_multi])
+    assert rep_m["ok"] is True
+    assert any("against 1 dump(s)" in n for n in rep_m["notes"]), rep_m["notes"]
+
+    # Default grammar note accurately says "the default grammar", not "its declared grammar".
+    no_marker = tmp_path / "wake-nomarker.md"
+    no_marker.write_text("2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n", encoding="utf-8")
+    rep_nm = hv.verify_wake_and_index([no_marker], [], [])
+    assert rep_nm["ok"] is True
+    assert any("under the default grammar" in n for n in rep_nm["notes"]), rep_nm["notes"]
