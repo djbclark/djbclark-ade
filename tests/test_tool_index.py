@@ -370,3 +370,82 @@ def test_blind_problem_worded_acceptance_queries_and_honest_help() -> None:
     assert r_help.returncode == 0
     assert "NOT semantic" in " ".join(r_help.stdout.split())
 
+
+def test_solves_convention_description_check_and_blind_queries(tmp_path: Path) -> None:
+    """Solves: extraction (script, wrapper+module, skill), stemmer plurals, --check-descriptions [--strict],
+    and Dann Chat 6's 4 blind queries against the real ADE repo."""
+    repo = tmp_path / "repo"
+    _write_exec(
+        repo / "bin" / "good-tool",
+        '#!/usr/bin/env python3\n"""Short title.\nSolves: repair stale lockfiles left by crashed workers.\n"""\n',
+    )
+    _write_exec(
+        repo / "bin" / "vague-lint",
+        '#!/usr/bin/env python3\n"""vague-lint: read-only lint tool."""\n',
+    )
+    _write_exec(
+        repo / "bin" / "blank-tool",
+        "#!/bin/sh\nexit 0\n",
+    )
+    _write_exec(
+        repo / "bin" / "wrapped-check",
+        '#!/usr/bin/env python3\nfrom wrapped_check import main\nmain()\n',
+    )
+    (repo / "bin" / "wrapped_check.py").write_text(
+        '"""Thin helper.\nSolves: verify release sizes and archive integrity.\n"""\n',
+        encoding="utf-8",
+    )
+    skill = repo / "skills" / "my-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill.write_text(
+        "---\nname: my-skill\ndescription: Brief summary.\nsolves: recover stalled sessions cleanly\n---\n# Skill\n",
+        encoding="utf-8",
+    )
+
+    idx = ti.build_index(repos=[repo])
+    by_name = {t["name"]: t for t in idx["tools"]}
+    assert "stale lockfiles" in by_name["good-tool"]["solves"]
+    assert "release sizes" in by_name["wrapped-check"]["solves"]
+    assert "stalled sessions" in by_name["my-skill"]["solves"]
+
+    # Plural stemming: `releases` -> `release`, `sizes` -> `size`, `boxes` -> `box`.
+    assert ti._stem("releases") == "release"
+    assert ti._stem("sizes") == "size"
+    assert ti._stem("boxes") == "box"
+    hits = ti.search_index(idx, "check release sizes", limit=3)
+    assert hits and hits[0]["name"] == "wrapped-check"
+
+    # --check-descriptions flags missing-description and low-problem-signal, while passing Solves: entries.
+    report = ti.check_descriptions(idx)
+    flagged_map = {r["name"]: r["reason"] for r in report["flagged"]}
+    assert flagged_map["blank-tool"] == "missing-description"
+    assert flagged_map["vague-lint"] == "low-problem-signal"
+    assert "good-tool" not in flagged_map
+    assert "wrapped-check" not in flagged_map
+    assert "my-skill" not in flagged_map
+
+    # CLI --check-descriptions exits 0 without --strict and 1 with --strict.
+    r_soft = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--check-descriptions", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_soft.returncode == 0
+    assert json.loads(r_soft.stdout)["summary"]["flagged"] == 2
+    r_strict = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--check-descriptions", "--strict"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_strict.returncode == 1
+
+    # Real ADE repo: all 4 of Dann Chat 6's blind queries now land in top 3!
+    real_idx = ti.build_index(repos=[REPO])
+    for query, expected in (
+        ("make sure every quote in a summary actually appears in the transcript it cites", "ade-handoff-verify"),
+        ("is this quote real or did the model invent it", "ade-handoff-verify"),
+        ("a rule says run the checker but names no path", "instruction-lint"),
+        ("verify handoff quotes", "ade-handoff-verify"),
+    ):
+        top = [h["name"] for h in ti.search_index(real_idx, query, limit=3)]
+        assert expected in top, f"query={query!r} expected {expected!r} in top 3, got {top}"
+
+

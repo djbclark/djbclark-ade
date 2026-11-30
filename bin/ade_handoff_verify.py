@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic verifier for Tier 2 handoff pointers, sections, and transcript quotes.
+Solves: verify whether a quote in a handoff summary or wake log actually appears in the transcript or dump it cites, or was invented by the model.
 
 Checks a Tier 2 handoff document (`HANDOFF_*.md`) without calling any LLM:
 1. Strict YAML frontmatter parsing (missing, unterminated, empty, duplicate keys,

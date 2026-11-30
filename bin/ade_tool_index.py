@@ -39,6 +39,8 @@ _NESTED_SUBTREE_NAMES = frozenset({"tools", "helpers", "agents"})
 _CHECKER_RE = re.compile(r"\b(?:verify|verifier|check|checker|lint|linter|guard|gate|audit|scan|scanner|validate)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _USAGE_RE = re.compile(r"^\s*(?:[#/*-]+\s*)?usage\s*:\s*(.*)$", re.IGNORECASE)
+_SOLVES_RE = re.compile(r"^\s*(?:[#/*-]+\s*)?solves\s*:\s*(.*)$", re.IGNORECASE)
+_META_FILLER_TOKENS = frozenset({"issue", "issues", "pr", "prs", "todo", "fixme", "note", "helper", "helpers", "wrapper", "utility", "utilities"})
 _FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _PY_EXEC_REF_RE = re.compile(
     r"""with_name\(\s*["']([^"'\n]+)["']\s*\)|from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_.]*)?\s+import\b|import\s+([A-Za-z_][A-Za-z0-9_]*)"""
@@ -104,7 +106,7 @@ def _stem(tok: str) -> str:
         return tok[:-3]
     if len(tok) > 4 and tok.endswith("ed"):
         return tok[:-2]
-    if len(tok) > 4 and tok.endswith(("ses", "xes", "zes")):
+    if len(tok) > 4 and tok.endswith(("sses", "zzes", "ches", "shes", "xes")):
         return tok[:-2]
     if len(tok) > 4 and tok.endswith("es"):
         return tok[:-1]
@@ -201,6 +203,20 @@ def _extract_usage(lines: Sequence[str]) -> str:
     return ""
 
 
+def _extract_solves(lines: Sequence[str]) -> str:
+    for idx, line in enumerate(lines[:100]):
+        m = _SOLVES_RE.match(line)
+        if m:
+            rest = m.group(1).strip()
+            if rest:
+                return rest[:240]
+            if idx + 1 < len(lines):
+                nxt = lines[idx + 1].lstrip("#/* \t").strip()
+                if nxt:
+                    return nxt[:240]
+    return ""
+
+
 def _extract_python_docstring(text: str) -> str:
     try:
         tree = ast.parse(text)
@@ -230,17 +246,20 @@ def _extract_python_docstring(text: str) -> str:
     return body[:end] if end != -1 else body
 
 
-def _extract_skill_frontmatter(text: str) -> tuple[str, str]:
+def _extract_skill_frontmatter(text: str) -> tuple[str, str, str]:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
-        return "", ""
+        return "", "", _extract_solves(lines)
     fm_lines: list[str] = []
-    for line in lines[1:]:
+    body_start = len(lines)
+    for idx, line in enumerate(lines[1:], start=1):
         if line.strip() == "---":
+            body_start = idx + 1
             break
         fm_lines.append(line)
     name = ""
     desc = ""
+    solves = ""
     i = 0
     while i < len(fm_lines):
         m = _FM_KEY_RE.match(fm_lines[i])
@@ -265,7 +284,11 @@ def _extract_skill_frontmatter(text: str) -> tuple[str, str]:
             name = val.strip()
         elif key == "description" and not desc:
             desc = val.strip()
-    return name, desc[:400]
+        elif key == "solves" and not solves:
+            solves = val.strip()
+    if not solves:
+        solves = _extract_solves(lines[body_start:])
+    return name, desc[:400], solves[:240]
 
 
 def _extract_comment_description(lines: Sequence[str]) -> str:
@@ -311,6 +334,7 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
             "executable": executable,
             "shebang": "",
             "description": "",
+            "solves": "",
             "usage": "",
             "wrapper_refs": [],
             "line_count_head": 0,
@@ -320,23 +344,29 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
     shebang = lines[0].strip() if lines and lines[0].startswith("#!") else ""
     is_python = path.suffix == ".py" or "python" in shebang.lower()
     usage = _extract_usage(lines)
+    solves = ""
     description = ""
     wrapper_refs: list[str] = []
 
     if is_python:
         doc = _extract_python_docstring(text)
         if doc:
+            doc_lines = doc.splitlines()
             description = _first_non_empty_line(doc)
+            solves = _extract_solves(doc_lines)
             if not usage:
-                usage = _extract_usage(doc.splitlines())
+                usage = _extract_usage(doc_lines)
         if not description:
             description = _extract_comment_description(lines)
+        if not solves:
+            solves = _extract_solves(lines)
         for m in _PY_EXEC_REF_RE.finditer(text):
             ref = m.group(1) or m.group(2) or m.group(3)
             if ref:
                 wrapper_refs.append(ref)
     else:
         description = _extract_comment_description(lines)
+        solves = _extract_solves(lines)
 
     kind = "script" if executable else ("module" if path.suffix in (".py", ".mjs", ".js", ".ts") else "file")
     return {
@@ -344,6 +374,7 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
         "executable": executable,
         "shebang": _sanitize_display(shebang)[:160],
         "description": _sanitize_display(description)[:300],
+        "solves": _sanitize_display(solves)[:240],
         "usage": _sanitize_display(usage)[:240],
         "wrapper_refs": wrapper_refs,
         "line_count_head": len(lines),
@@ -570,6 +601,7 @@ def build_index(
                 "kind": meta["kind"],
                 "executable": meta["executable"],
                 "description": meta["description"],
+                "solves": meta["solves"],
                 "usage": meta["usage"],
                 "wrapper_refs": meta["wrapper_refs"],
                 "line_count_head": meta["line_count_head"],
@@ -605,6 +637,8 @@ def build_index(
                     rec["module_path"] = mod["path"]
                 if not rec["description"] and mod["description"]:
                     rec["description"] = mod["description"]
+                if not rec["solves"] and mod["solves"]:
+                    rec["solves"] = mod["solves"]
                 if not rec["usage"] and mod["usage"]:
                     rec["usage"] = mod["usage"]
                 collapsed_modules.add(mod_name)
@@ -648,9 +682,10 @@ def build_index(
                 unreadable.append({"path": str(skill_md), "error": err or "binary SKILL.md"})
                 continue
             text = raw.decode("utf-8", errors="replace")
-            fm_name, fm_desc = _extract_skill_frontmatter(text)
+            fm_name, fm_desc, fm_solves = _extract_skill_frontmatter(text)
             sname = _sanitize_display(fm_name) or child.name
             fm_desc = _sanitize_display(fm_desc)[:400]
+            fm_solves = _sanitize_display(fm_solves)[:240]
             rp = os.path.realpath(skill_md)
             if rp in by_realpath:
                 existing = by_realpath[rp]
@@ -672,6 +707,7 @@ def build_index(
                     "kind": "skill",
                     "executable": False,
                     "description": fm_desc,
+                    "solves": fm_solves,
                     "usage": "",
                     "module_path": "",
                     "aliases": [],
@@ -686,6 +722,8 @@ def build_index(
             "path": rec["path"],
             "description": rec["description"],
         }
+        if rec.get("solves"):
+            entry_out["solves"] = rec["solves"]
         if rec["usage"]:
             entry_out["usage"] = rec["usage"]
         if rec["module_path"]:
@@ -820,7 +858,7 @@ def search_index(
 
     # Pre-tokenize candidate corpus to compute IDF over stemmed terms so rare domain terms
     # (e.g. "quote", "transcript", "ledger") outrank generic filler words in long skill descriptions.
-    candidates: list[tuple[dict[str, Any], str, str, set[str], set[str], set[str], set[str], set[str], set[str], set[str], set[str]]] = []
+    candidates: list[tuple[dict[str, Any], str, str, set[str], set[str], set[str], set[str], set[str], set[str], set[str], set[str], set[str], set[str]]] = []
     df: dict[str, int] = {}
     for item in index.get("tools", []):
         if not isinstance(item, dict):
@@ -830,26 +868,29 @@ def search_index(
         name = str(item.get("name") or "")
         name_low = name.lower()
         desc = str(item.get("description") or "")
+        solves = str(item.get("solves") or "")
         usage = str(item.get("usage") or "")
         path_s = str(item.get("path") or "")
 
         name_tokens = set(_tokenize(name))
         desc_tokens = set(_tokenize(desc))
+        solves_tokens = set(_tokenize(solves))
         usage_tokens = set(_tokenize(usage))
         path_tokens = set(_tokenize(path_s))
 
         name_stems = {_stem(t) for t in name_tokens}
         desc_stems = {_stem(t) for t in desc_tokens}
+        solves_stems = {_stem(t) for t in solves_tokens}
         usage_stems = {_stem(t) for t in usage_tokens}
         path_stems = {_stem(t) for t in path_tokens}
 
-        doc_stems = name_stems | desc_stems | usage_stems | path_stems
+        doc_stems = name_stems | desc_stems | solves_stems | usage_stems | path_stems
         for st in doc_stems:
             df[st] = df.get(st, 0) + 1
         candidates.append((
             item, name_low, path_s,
-            name_tokens, desc_tokens, usage_tokens, path_tokens,
-            name_stems, desc_stems, usage_stems, path_stems,
+            name_tokens, desc_tokens, solves_tokens, usage_tokens, path_tokens,
+            name_stems, desc_stems, solves_stems, usage_stems, path_stems,
         ))
 
     total_docs = max(1, len(candidates))
@@ -862,8 +903,8 @@ def search_index(
     scored: list[tuple[float, str, str, dict[str, Any]]] = []
     for (
         item, name_low, path_s,
-        name_tokens, desc_tokens, usage_tokens, path_tokens,
-        name_stems, desc_stems, usage_stems, path_stems,
+        name_tokens, desc_tokens, solves_tokens, usage_tokens, path_tokens,
+        name_stems, desc_stems, solves_stems, usage_stems, path_stems,
     ) in candidates:
         score = 0.0
         matched: list[str] = []
@@ -883,6 +924,9 @@ def search_index(
             hit = False
             if qt in name_tokens or qst in name_stems or any(nt.startswith(qt) for nt in name_tokens if len(qt) >= 3):
                 score += 6.0 * w
+                hit = True
+            if qt in solves_tokens or qst in solves_stems or any(st.startswith(qt) for st in solves_tokens if len(qt) >= 4):
+                score += 4.5 * w
                 hit = True
             if qt in desc_tokens or qst in desc_stems or any(dt.startswith(qt) for dt in desc_tokens if len(qt) >= 4):
                 score += 3.5 * w * desc_norm
@@ -985,6 +1029,79 @@ def duplication_census(
     }
 
 
+def check_descriptions(
+    index: dict[str, Any],
+    *,
+    min_problem_tokens: int = 3,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Audit indexed scripts/modules/skills for missing or low-problem-signal descriptions (read-only).
+
+    An entry passes when it declares a non-empty `Solves:` line OR its description contains at least
+    `min_problem_tokens` non-stopword, non-numeric, non-self-name domain tokens.
+    """
+    if min_problem_tokens < 1:
+        raise ToolIndexError("--min-problem-tokens must be >= 1")
+    checked = 0
+    with_solves = 0
+    missing_description = 0
+    low_problem_signal = 0
+    flagged: list[dict[str, Any]] = []
+
+    for item in index.get("tools", []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") not in ("script", "module", "skill"):
+            continue
+        checked += 1
+        desc = str(item.get("description") or "").strip()
+        solves = str(item.get("solves") or "").strip()
+        if solves:
+            with_solves += 1
+            continue
+        if not desc:
+            missing_description += 1
+            flagged.append({
+                "reason": "missing-description",
+                "name": item["name"],
+                "kind": item["kind"],
+                "path": item["path"],
+                "description": "",
+                "problem_tokens": [],
+            })
+            continue
+        name_stems = {_stem(t) for t in _tokenize(str(item.get("name") or ""))}
+        desc_toks = _tokenize(desc, drop_stopwords=True)
+        problem_toks = [
+            t for t in desc_toks
+            if t not in _META_FILLER_TOKENS and _stem(t) not in name_stems
+        ]
+        if len(problem_toks) < min_problem_tokens:
+            low_problem_signal += 1
+            flagged.append({
+                "reason": "low-problem-signal",
+                "name": item["name"],
+                "kind": item["kind"],
+                "path": item["path"],
+                "description": desc,
+                "problem_tokens": problem_toks,
+            })
+
+    flagged.sort(key=lambda r: (0 if r["reason"] == "missing-description" else 1, r["name"].lower(), r["path"]))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "min_problem_tokens": min_problem_tokens,
+        "summary": {
+            "checked": checked,
+            "with_solves": with_solves,
+            "flagged": len(flagged),
+            "missing_description": missing_description,
+            "low_problem_signal": low_problem_signal,
+        },
+        "flagged": flagged[: max(1, limit)],
+    }
+
+
 def _sanitize_display(text: Any) -> str:
     """Strip ANSI CSI/OSC sequences, Unicode bidi/format controls, and C0/C1 control chars."""
     s = str(text or "")
@@ -1020,9 +1137,12 @@ def main_index(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--tsv", action="store_true", help="Emit tab-separated view on stdout")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON on stdout")
     p.add_argument("--census", action="store_true", help="Run read-only duplication census over indexed tools")
+    p.add_argument("--check-descriptions", action="store_true", help="Audit tool/skill descriptions for missing or low-problem-signal summaries (`Solves:` convention)")
+    p.add_argument("--min-problem-tokens", type=int, default=3, help="Minimum non-name domain tokens when `Solves:` is absent (default: 3)")
+    p.add_argument("--strict", action="store_true", help="With --check-descriptions, exit 1 if any entry is flagged")
     p.add_argument("--all-tools", action="store_true", help="With --census, include all tools (not just checker-shaped ones)")
     p.add_argument("--min-score", type=float, default=0.25, help="Minimum Jaccard similarity for --census (default: 0.25)")
-    p.add_argument("--limit", type=int, default=30, help="Maximum candidate pairs for --census (default: 30)")
+    p.add_argument("--limit", type=int, default=30, help="Maximum candidate pairs for --census or flagged entries for --check-descriptions (default: 30)")
     args = p.parse_args(argv)
 
     if args.limit < 1:
@@ -1031,11 +1151,33 @@ def main_index(argv: Sequence[str] | None = None) -> int:
     if args.max_depth < 1:
         print("tool-index: --max-depth must be >= 1", file=sys.stderr)
         return EXIT_ERROR
+    if args.min_problem_tokens < 1:
+        print("tool-index: --min-problem-tokens must be >= 1", file=sys.stderr)
+        return EXIT_ERROR
 
     try:
         index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir, max_depth=args.max_depth)
         if args.write:
             write_cache(index, args.cache or default_cache_path())
+        if args.check_descriptions:
+            report = check_descriptions(
+                index,
+                min_problem_tokens=args.min_problem_tokens,
+                limit=args.limit,
+            )
+            if args.as_json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                s = report["summary"]
+                print(
+                    f"tool-index descriptions: checked={s['checked']}, with_solves={s['with_solves']}, "
+                    f"flagged={s['flagged']} (missing={s['missing_description']}, low_signal={s['low_problem_signal']})"
+                )
+                for row in report["flagged"]:
+                    desc_s = _sanitize_display(row.get("description")) or "(no description)"
+                    print(f"  [{row['reason']}] {_sanitize_display(row['name'])}  {_sanitize_display(row['path'])}")
+                    print(f"        {desc_s[:100]}")
+            return EXIT_NO_MATCH if (args.strict and report["summary"]["flagged"] > 0) else EXIT_OK
         if args.census:
             report = duplication_census(
                 index,
@@ -1157,6 +1299,8 @@ def main_find(argv: Sequence[str] | None = None) -> int:
                 path_s = _sanitize_display(m.get("path"))
                 print(f"[{kind_s:6s}] {name_s}  ({m['score']})  {path_s}")
                 print(f"         {desc}")
+                if m.get("solves"):
+                    print(f"         solves: {_sanitize_display(m['solves'])}")
                 if m.get("usage"):
                     print(f"         usage: {_sanitize_display(m['usage'])}")
     return EXIT_OK if matches else EXIT_NO_MATCH

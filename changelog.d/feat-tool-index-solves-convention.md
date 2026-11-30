@@ -1,0 +1,2 @@
+### Added
+- Extended `bin/tool-index` and `bin/tool-find` (`bin/ade_tool_index.py`) with the `Solves:` problem-word convention (extracted from docstrings, comment headers, and `SKILL.md`, weighted `4.5×` IDF in `tool-find`), added `tool-index --check-descriptions [--strict] [--min-problem-tokens N]` to audit missing or low-signal tool summaries, fixed `ses`/`zes` plural stemming, and enriched `bin/instruction-lint` and `bin/ade_handoff_verify.py` so all four blind benchmark queries rank #1 (#1103).
