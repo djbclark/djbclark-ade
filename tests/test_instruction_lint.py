@@ -250,19 +250,22 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
 
     repo = tmp_path / "repo"
     write(repo, "bin/real-tool", "#!/bin/sh\n")
+    write(repo, "claude/hooks/real_gate.py", "# hook\n")
     write(repo, "docs/guide.md", "# Guide\n")
+    # Put a file with the same name in a fake sibling checkout to prove implicit host fallback is OFF.
+    write(home, "src/djbclark-ade/bin/missing-script", "#!/bin/sh\n")
     write(
         repo,
         "AGENTS.md",
         "\n".join([
             "# Instructions",
-            "Run `bin/real-tool` and read `docs/guide.md:10-20` and `docs/`.",
+            "Run `bin/real-tool` and read `docs/guide.md:10-20` and `docs/` and `claude/hooks/real_gate.py`.",
             "Old path `bin/old-relay.py` <!-- retired: 2026-11-14 -->.",
             "Historical `bin/deleted-tool` was deleted on 2026-11-14.",
             "Template `docs/<slug>.md` and proposed `config/future.toml`.",
             "Sibling `memory/feedback_foo.md` and `../other-repo/bin/x`.",
             "External `~/.codex/config.toml` and `/var/db/sudo-ask/grant` and `djbclark/djbclark-ade` and `/goal`.",
-            "Broken local `bin/missing-script` and broken ops `~/ops/site-private-djbclark/bin/bg`.",
+            "Broken local `bin/missing-script`, `claude/hooks/typo_gate.py`, `bin/foo-deleted.sh`, and `~/ops/site-private-djbclark/bin/bg`.",
             "```bash",
             "bin/inside-fence-ignored",
             "```",
@@ -273,18 +276,22 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
     rc, d = lint(repo, "--check-refs")
     assert rc == 0
     counts = d["refs"]["counts"]
-    assert counts["resolved"] == 3  # bin/real-tool, docs/guide.md, docs/
+    assert counts["resolved"] == 4  # bin/real-tool, docs/guide.md, docs/, claude/hooks/real_gate.py
     assert counts["retired"] == 2  # old-relay.py, deleted-tool
     assert counts["placeholder"] == 2  # docs/<slug>.md, config/future.toml
     assert counts["sibling-repo"] == 2  # memory/feedback_foo.md, ../other-repo/bin/x
     assert counts["external"] == 2  # ~/.codex/config.toml, /var/db/sudo-ask/grant
-    assert counts["unresolved"] == 2  # bin/missing-script, ~/ops/site-private-djbclark/bin/bg
+    assert counts["unresolved"] == 4  # bin/missing-script, claude/hooks/typo_gate.py, bin/foo-deleted.sh, ~/ops/.../bin/bg
 
     unres = checks(d, "unresolved-ref")
-    assert len(unres) == 2
+    assert len(unres) == 4
     assert all(f["severity"] == "warn" for f in unres)
-    assert any("bin/missing-script" in f["detail"] for f in unres)
-    assert any("~/ops/site-private-djbclark/bin/bg" in f["detail"] for f in unres)
+    for expected in ("bin/missing-script", "claude/hooks/typo_gate.py", "bin/foo-deleted.sh", "~/ops/site-private-djbclark/bin/bg"):
+        assert any(expected in f["detail"] for f in unres), expected
+
+    # Opt-in --sibling-root resolves `bin/missing-script` as sibling-repo when explicitly passed.
+    rc_sib, d_sib = lint(repo, "--check-refs", "--sibling-root", home / "src" / "djbclark-ade")
+    assert rc_sib == 0 and d_sib["refs"]["counts"]["unresolved"] == 3
 
     # --strict turns unresolved-ref warnings into exit 1.
     rc_strict, _ = lint(repo, "--check-refs", "--strict")
@@ -310,28 +317,39 @@ def test_since_baseline_filters_findings_and_fails_closed_on_bad_ref(tmp_path, m
 
     git("init", "-q")
     write(repo, "bin/ok-tool", "#!/bin/sh\n")
-    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n")
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\n" % LONG)
     git("add", "AGENTS.md", "bin/ok-tool")
     git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
     base = git("rev-parse", "HEAD")
+
+    # Configure a bogus diff.external to prove `--no-ext-diff` ignores it (fail-closed, never executes it).
+    git("config", "diff.external", "/usr/bin/true")
 
     # No changes since base -> clean run is empty even with --strict.
     rc0, d0 = lint(repo, "--check-refs", "--strict", "--since", base)
     assert rc0 == 0 and d0["findings"] == []
 
-    # Adding a new broken ref on line 3 is caught while line 1 legacy ref stays filtered out.
-    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\nNew broken `bin/new-typo`.\n")
+    # Adding a new broken ref on line 5 is caught while line 1 legacy ref stays filtered out.
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\nNew broken `bin/new-typo`.\n" % LONG)
     rc1, d1 = lint(repo, "--check-refs", "--strict", "--since", base)
     assert rc1 == 1
     unres = checks(d1, "unresolved-ref")
-    assert len(unres) == 1 and unres[0]["line"] == 3 and "bin/new-typo" in unres[0]["detail"]
+    assert len(unres) == 1 and unres[0]["line"] == 5 and "bin/new-typo" in unres[0]["detail"]
+
+    # Untracked file with a broken ref AND a cross-file duplicate of unchanged AGENTS.md are BOTH caught under --since!
+    write(repo, "GEMINI.md", "Untracked broken `bin/untracked-typo`.\n\n%s\n" % LONG)
+    rc2, d2 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc2 == 1
+    assert any("bin/untracked-typo" in f["detail"] for f in checks(d2, "unresolved-ref"))
+    assert len(checks(d2, "duplicate")) == 1
 
     # Invalid --since ref fails closed with exit 2.
     rc_bad, _, err_bad = run("--root", repo, "--check-refs", "--since", "nonexistent-ref-xyz")
     assert rc_bad == 2 and "invalid --since git ref" in err_bad
 
 
-def test_real_repo_check_refs_has_zero_unresolved():
+def test_real_repo_check_refs_has_zero_unresolved(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     rc, out, err = run("--root", REPO, "--check-refs", "--json")
     assert rc == 0, err
     d = json.loads(out)
