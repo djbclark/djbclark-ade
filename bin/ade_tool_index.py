@@ -30,7 +30,10 @@ _CHECKER_RE = re.compile(r"\b(?:verify|verifier|check|checker|lint|linter|guard|
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _USAGE_RE = re.compile(r"^\s*(?:[#/*-]+\s*)?usage\s*:\s*(.*)$", re.IGNORECASE)
 _FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
-_PY_EXEC_REF_RE = re.compile(r"""with_name\(\s*["']([^"'\n]+)["']\s*\)|import\s+([A-Za-z_][A-Za-z0-9_]*)""")
+_PY_EXEC_REF_RE = re.compile(
+    r"""with_name\(\s*["']([^"'\n]+)["']\s*\)|from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_.]*)?\s+import\b|import\s+([A-Za-z_][A-Za-z0-9_]*)"""
+)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
@@ -136,7 +139,7 @@ def _extract_python_docstring(text: str) -> str:
         doc = ast.get_docstring(tree)
         if doc:
             return doc
-    except SyntaxError:
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         pass
     # Truncated 8 KiB head fallback: scan past shebang/comments/blank lines for leading triple-quoted literal.
     lines = text.splitlines()
@@ -261,7 +264,7 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
         if not description:
             description = _extract_comment_description(lines)
         for m in _PY_EXEC_REF_RE.finditer(text):
-            ref = m.group(1) or m.group(2)
+            ref = m.group(1) or m.group(2) or m.group(3)
             if ref:
                 wrapper_refs.append(ref)
     else:
@@ -406,7 +409,11 @@ def build_index(
             if err is not None or raw is None:
                 unreadable.append({"path": str(entry), "error": err or "unreadable"})
                 continue
-            meta = _parse_tool_metadata(entry, raw, executable)
+            try:
+                meta = _parse_tool_metadata(entry, raw, executable)
+            except Exception as exc:
+                unreadable.append({"path": str(entry), "error": f"parse error: {type(exc).__name__}"})
+                continue
             if meta["kind"] == "file":
                 # Ignore non-executable non-module data files (README.md, .json fixtures, etc.).
                 continue
@@ -576,7 +583,7 @@ def write_cache(index: dict[str, Any], cache_path: Path) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(index, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
-        os.chmod(tmp_name, 0o644)
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, str(target))
     except Exception:
         if os.path.exists(tmp_name):
@@ -611,6 +618,14 @@ def load_cache(cache_path: Path) -> dict[str, Any] | None:
         data = json.loads(b"".join(chunks).decode("utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("tools"), list):
             raise ToolIndexError(f"cache {target} has unexpected schema")
+        for row in data["tools"]:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("name"), str)
+                or not isinstance(row.get("kind"), str)
+                or not isinstance(row.get("path"), str)
+            ):
+                raise ToolIndexError(f"cache {target} contains a malformed tool row")
         return data
     except (ValueError, UnicodeDecodeError) as exc:
         raise ToolIndexError(f"cache {target} is invalid JSON: {exc}") from exc
@@ -776,11 +791,19 @@ def duplication_census(
     }
 
 
+def _sanitize_display(text: Any) -> str:
+    """Strip terminal control characters (ESC, C0/C1) for safe plain-text and TSV display."""
+    return _CTRL_RE.sub(" ", str(text or "")).strip()
+
+
 def _format_tsv(index: dict[str, Any]) -> str:
     lines = ["kind\texec\tname\tpath\tdescription"]
     for t in index["tools"]:
-        desc = str(t.get("description") or "").replace("\t", " ").replace("\n", " ")
-        lines.append(f"{t['kind']}\t{'1' if t.get('executable') else '0'}\t{t['name']}\t{t['path']}\t{desc}")
+        desc = _sanitize_display(t.get("description") or "").replace("\t", " ")
+        lines.append(
+            f"{_sanitize_display(t['kind'])}\t{'1' if t.get('executable') else '0'}\t"
+            f"{_sanitize_display(t['name'])}\t{_sanitize_display(t['path'])}\t{desc}"
+        )
     return "\n".join(lines)
 
 
@@ -802,6 +825,10 @@ def main_index(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=30, help="Maximum candidate pairs for --census (default: 30)")
     args = p.parse_args(argv)
 
+    if args.limit < 1:
+        print("tool-index: --limit must be >= 1", file=sys.stderr)
+        return EXIT_ERROR
+
     try:
         index = build_index(repos=args.repo, tool_dirs=args.root, skill_dirs=args.skills_dir)
         if args.write:
@@ -822,11 +849,17 @@ def main_index(argv: Sequence[str] | None = None) -> int:
                 )
                 for row in report["pairs"]:
                     print(
-                        f"  {row['score']:.2f}  {row['a']['name']} <-> {row['b']['name']}  "
-                        f"[{', '.join(row['shared_tokens'][:6])}]"
+                        f"  {row['score']:.2f}  {_sanitize_display(row['a']['name'])} <-> "
+                        f"{_sanitize_display(row['b']['name'])}  [{', '.join(row['shared_tokens'][:6])}]"
                     )
-                    print(f"        a: {row['a']['path']} — {row['a']['description'][:90]}")
-                    print(f"        b: {row['b']['path']} — {row['b']['description'][:90]}")
+                    print(
+                        f"        a: {_sanitize_display(row['a']['path'])} — "
+                        f"{_sanitize_display(row['a']['description'])[:90]}"
+                    )
+                    print(
+                        f"        b: {_sanitize_display(row['b']['path'])} — "
+                        f"{_sanitize_display(row['b']['description'])[:90]}"
+                    )
             return EXIT_OK
 
         if args.as_json:
@@ -907,9 +940,12 @@ def main_find(argv: Sequence[str] | None = None) -> int:
             print(f"tool-find: no matches for {query_str!r} (source={source})")
         else:
             for m in matches:
-                desc = m.get("description") or "(no description)"
-                print(f"[{m['kind']:6s}] {m['name']}  ({m['score']})  {m['path']}")
+                desc = _sanitize_display(m.get("description")) or "(no description)"
+                kind_s = _sanitize_display(m.get("kind"))
+                name_s = _sanitize_display(m.get("name"))
+                path_s = _sanitize_display(m.get("path"))
+                print(f"[{kind_s:6s}] {name_s}  ({m['score']})  {path_s}")
                 print(f"         {desc}")
                 if m.get("usage"):
-                    print(f"         usage: {m['usage']}")
+                    print(f"         usage: {_sanitize_display(m['usage'])}")
     return EXIT_OK if matches else EXIT_NO_MATCH

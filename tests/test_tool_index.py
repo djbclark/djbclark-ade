@@ -213,3 +213,63 @@ def test_self_repo_smoke_index_and_find() -> None:
     assert "ade-handoff-verify" in names and "ade_handoff_verify.py" not in names
     hits = ti.search_index(idx, "verify handoff pointers quotes", limit=5)
     assert hits and hits[0]["name"] == "ade-handoff-verify"
+
+
+def test_r2_adversary_regressions(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    # B1: `from custom_mod import run_cli` collapses custom_mod.py even when wrapper name differs from snake_case.
+    _write_exec(
+        repo / "bin" / "my-cli",
+        "#!/usr/bin/env python3\nfrom custom_mod import run_cli\nrun_cli()\n",
+    )
+    (repo / "bin" / "custom_mod.py").write_text('"""Custom module docstring."""\n', encoding="utf-8")
+
+    # B2: deeply nested unary expression (causes MemoryError/RecursionError in ast.parse) must NOT crash index or find.
+    (repo / "bin" / "deep.py").write_text("x = " + ("-" * 8000) + "1\n", encoding="utf-8")
+
+    # N1: terminal escape sequences in description are stripped from plain-text and TSV outputs.
+    _write_exec(
+        repo / "bin" / "esc-tool",
+        "#!/bin/sh\n# Safe \x1b[31mcolored\x1b[0m description here.\nexit 0\n",
+    )
+
+    r_idx = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_idx.returncode == 0, r_idx.stderr
+    idx = json.loads(r_idx.stdout)
+    names = {t["name"] for t in idx["tools"]}
+    assert "my-cli" in names and "custom_mod.py" not in names
+    my_cli = next(t for t in idx["tools"] if t["name"] == "my-cli")
+    assert my_cli["description"] == "Custom module docstring."
+
+    r_find = subprocess.run(
+        [sys.executable, str(TOOL_FIND), "--repo", str(repo), "colored"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_find.returncode == 0, r_find.stderr
+    assert "\x1b" not in r_find.stdout
+
+    r_tsv = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--tsv"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_tsv.returncode == 0 and "\x1b" not in r_tsv.stdout
+
+    # N3: malformed cache row exits 2 (not traceback exit 1).
+    bad_cache = tmp_path / "bad_cache.json"
+    bad_cache.write_text(json.dumps({"tools": [{"name": 123}]}), encoding="utf-8")
+    r_bad = subprocess.run(
+        [sys.executable, str(TOOL_FIND), "--cache", str(bad_cache), "anything"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode == 2
+    assert "Traceback" not in r_bad.stderr
+
+    # N4: --census --limit 0 exits 2.
+    r_lim = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--census", "--limit", "0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_lim.returncode == 2

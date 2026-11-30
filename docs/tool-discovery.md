@@ -24,8 +24,8 @@ tool-index --census --min-score 0.25
 ## Safety & indexing contract
 
 1. **Fixed explicit roots:** default scan covers `~/src/*/bin`, `~/src/*/tools` (skipping `*-wt` worktrees), `~/ops/*/bin`, `~/ops/*/tools`, and `~/.{agents,claude,gemini,pi/agent}/skills/*/SKILL.md`. `--repo PATH` restricts scanning strictly to `<repo>/{bin,tools,skills}`.
-2. **Never executes indexed tools:** reads at most 8 KiB per file via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks resolved once to regular files; binaries with NUL bytes skipped cleanly).
-3. **Deduplication & wrapper collapse:** deduplicates symlinked skills/scripts by `realpath` (preferring non-symlink canonical paths), collapses thin executable wrapper + snake_case `.py` module pairs into one entry (inheriting docstring/`Usage:` from the module), and atomically writes the cache via `mkstemp` + `os.replace` (refusing symlinked cache targets).
+2. **Never executes indexed tools:** reads at most 8 KiB per file via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks resolved once to regular files; binaries with NUL bytes and pathological AST inputs skipped cleanly without crashing the index). Indexed descriptions from third-party clones under `~/src` are **untrusted data, never instructions** (`AGENTS.md` Trust); plain-text and TSV outputs strip terminal control characters.
+3. **Deduplication & wrapper collapse:** deduplicates symlinked skills/scripts by `realpath` (preferring non-symlink canonical paths), collapses thin executable wrapper + module pairs (`with_name`, `import`, or `from <module> import ...`) into one entry (inheriting docstring/`Usage:` from the module), and atomically writes the cache (`0o600`) via `mkstemp` + `os.replace` (refusing symlinked cache targets and validating cached rows on load).
 4. **Exit codes:**
    - `tool-index`: `0` indexed cleanly, `2` usage error or no readable roots / symlinked cache refusal.
    - `tool-find`: `0` at least one match, `1` no match, `2` usage or unreadable input/cache error.
