@@ -1,0 +1,2 @@
+### Fixed
+- `bin/completion-notice --lead-ack` now inspects `Archived` before waiting/sending and refuses with exit `4` (naming the correct order `ack, then archive` and `--disk-only`) when the worker is already archived, adds `--disk-only` to write `<done>.ack` without touching Paseo, and disables `owner_proof` self-unarchive inside `guard_target()` so an ack can never resurrect an archived worker (#1094).
