@@ -1459,21 +1459,28 @@ def test_symlinked_ledger_lock_surfaces_error_and_preserves_existing_ledger(cata
     assert not outside_lock.exists()
 
 
-def test_pi_collision_step_detects_identical_and_divergent_duplicates_and_ignores_same_realpath(tmp_path):
+def test_pi_collision_step_detects_identical_and_divergent_duplicates_and_ignores_same_realpath(catalog):
     """`--check --all` flags skills present in both ~/.pi/agent/skills and ~/.agents/skills."""
-    catalog = make_catalog(tmp_path, public=("alpha",))
+    home, public, _private, env = catalog
+    bindir = Path(env["SKILL_EVERYWHERE_BIN_DIR"])
+    pi_bin = bindir / "pi"
+    pi_bin.write_text("#!/bin/sh\nexit 0\n")
+    pi_bin.chmod(0o755)
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,pi"
+    src_alpha = skill(public, "alpha")
+
     # Link cleanly first so baseline `--check --all` passes with 0 collisions.
     assert run(catalog, "--all").returncode == 0
     r_clean = run(catalog, "--check", "--all")
     assert r_clean.returncode == 0, r_clean.stdout + r_clean.stderr
     assert "pi skill collision" not in r_clean.stderr
 
-    pi_skills = catalog["home"] / ".pi" / "agent" / "skills"
-    agents_skills = catalog["home"] / ".agents" / "skills"
+    pi_skills = home / ".pi" / "agent" / "skills"
+    agents_skills = home / ".agents" / "skills"
     pi_skills.mkdir(parents=True)
 
     # 1. Symlink to the exact same canonical SKILL.md is NOT a collision.
-    (pi_skills / "alpha").symlink_to(catalog["ade"] / "alpha")
+    (pi_skills / "alpha").symlink_to(src_alpha)
     r_same = run(catalog, "--check", "--all")
     assert r_same.returncode == 0, r_same.stdout + r_same.stderr
     assert "pi skill collision" not in r_same.stderr

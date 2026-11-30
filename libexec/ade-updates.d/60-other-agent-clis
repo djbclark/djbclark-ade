@@ -156,6 +156,24 @@ def dedup_chrome_use_pi_skill() -> int:
         return 0
     if not shared_skill.exists():
         return 0
+    try:
+        pi_skill_r = pi_skill.resolve()
+        shared_skill_r = shared_skill.resolve()
+        pi_root_r = pi_root.resolve()
+        shared_root_r = shared_root.resolve()
+        same_or_overlap = (
+            (pi_skill.exists() and os.path.samefile(pi_skill, shared_skill))
+            or pi_skill_r == shared_skill_r
+            or pi_root_r == shared_root_r
+            or shared_root_r in pi_root_r.parents
+            or pi_root_r in shared_root_r.parents
+        )
+    except OSError as exc:
+        print(f"SKIPPED pi-skill:chrome-use (path identity check failed: {exc})")
+        return 0
+    if same_or_overlap:
+        print("SKIPPED pi-skill:chrome-use (pi and shared paths alias or overlap; refusing to delete)")
+        return 0
     ok, reason = _dir_matches_subset(pi_skill, shared_skill)
     if not ok:
         print(f"SKIPPED pi-skill:chrome-use ({reason}; reconcile manually)")

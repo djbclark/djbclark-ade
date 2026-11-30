@@ -735,6 +735,27 @@ def test_dropin_60_dedups_identical_chrome_use_pi_skill_and_preserves_divergent(
     assert mod_live.dedup_chrome_use_pi_skill() == 0
     assert "SKIPPED pi-skill:chrome-use" in capsys.readouterr().out
     assert pi_skill.is_symlink() and outside.exists()
+    pi_skill.unlink()
+
+    # B2 Case A: ancestor symlink aliasing pi root to shared root NEVER deletes the sole copy.
+    alias_base = tmp_path / "alias_case"
+    shared_parent = alias_base / "shared"
+    (shared_parent / "skills" / "chrome-use").mkdir(parents=True)
+    (shared_parent / "skills" / "chrome-use" / "SKILL.md").write_text("---\nname: chrome-use\n---\nsame\n", encoding="utf-8")
+    pi_alias = alias_base / "pialias"
+    pi_alias.symlink_to(shared_parent)
+    monkeypatch.setenv("PI_SKILLS_DIR", str(pi_alias / "skills"))
+    monkeypatch.setenv("AGENTS_SKILLS_DIR", str(shared_parent / "skills"))
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "alias or overlap" in capsys.readouterr().out
+    assert (shared_parent / "skills" / "chrome-use" / "SKILL.md").is_file()
+
+    # B2 Case B: identical PI_SKILLS_DIR and AGENTS_SKILLS_DIR NEVER deletes the sole copy.
+    monkeypatch.setenv("PI_SKILLS_DIR", str(shared_parent / "skills"))
+    monkeypatch.setenv("AGENTS_SKILLS_DIR", str(shared_parent / "skills"))
+    assert mod_live.dedup_chrome_use_pi_skill() == 0
+    assert "alias or overlap" in capsys.readouterr().out
+    assert (shared_parent / "skills" / "chrome-use" / "SKILL.md").is_file()
 
 
 def test_plist_renders_cleanly_with_ade_sched() -> None:
