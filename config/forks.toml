@@ -70,3 +70,14 @@ catalog_ids = []
 # In the owning tendcf repository; ADE neither copies nor edits it.
 patch_manifest = "overlay/overlay.json"
 required_features = ["strict-json", "embedded-nul-rejection", "json-backslash-roundtrip", "mustache-rendering", "cmdb-all-or-nothing"]
+
+[[component]]
+id = "hermes-agent"
+owner = "djbclark-ade"
+upstream = "https://github.com/NousResearch/hermes-agent"
+fork = "https://github.com/djbclark/hermes-agent"
+channel = "main"
+strategy = "merge"
+compatibility_group = "hermes-runtime"
+catalog_ids = []
+required_features = ["acp-goal-parity"]

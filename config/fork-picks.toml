@@ -433,3 +433,16 @@ target = "desktop-build-2"
 status = "dropped"
 order = 90
 notes = "PARKED, NOT FOR BUILD 2: status dropped so apply never selects it (the schema requires a target, desktop-build-2 here is a placeholder only); pending CI https://github.com/frdminc/paseo/actions/runs/45052130017 and the paseo lead afa869f0-0e51-4ab7-937e-ccdc72f2c3af ruling; when it is wanted, set status queued and a real target"
+
+[[pick]]
+id = "hermes-acp-goal-parity"
+component = "hermes-agent"
+repo = "djbclark/hermes-agent"
+branch = "feat/acp-goal-upstream"
+expected_head = "ad361acad54774611e8bed2b6b8acdb65d4e6ac2"
+intent = "route /goal and /subgoal commands and post-turn goal continuation in Hermes ACP adapter"
+target = "macos-build-1"
+status = "carried"
+trial_required = false
+order = 95
+notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on NousResearch/hermes-agent:main (0651cd79dc) pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied to live ~/.hermes/hermes-agent via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"

@@ -273,7 +273,7 @@ class Service:
         return self.agent or self.name
 
     def eligible(self, kind: str, quota: dict[str, Any] | None = None, *,
-                 any_headroom: bool = False) -> bool:
+                 any_headroom: bool = False, role_allowed: set[str] | frozenset[str] | None = None) -> bool:
         """Can this service take `kind`?  `plenty_kinds` also need a fresh reading of at least
         PLENTY_MIN in `quota[name]["remaining"]` (the tightest window) AND a reading for every
         window the pool lists (`plenty_remaining`: one unknown window means the gate cannot
@@ -294,7 +294,12 @@ class Service:
         if kind in ("bulk", "mechanical") and self.never_bulk:
             return False
         if kind in ("judgment", "frontier") and not self.judgment_tier:
-            return False
+            # Operator ruling 2026-11-30 (/steps 2/4): a role-constrained caller (e.g.
+            # techno-euphora-lead) may route `judgment` onto a pool explicitly allowed for
+            # that role (if profiled in good_at), without granting global `judgment_tier`
+            # or opening `frontier`.
+            if not (kind == "judgment" and role_allowed is not None and self.name in role_allowed):
+                return False
         if kind not in self.good_at:
             return False
         if kind in self.plenty_kinds and not any_headroom:
@@ -2804,12 +2809,13 @@ def model_note(svc: Service, kind: str) -> str:
 
 def quality_best(kind: str, services: list[Service],
                  exclude: frozenset[str] | set[str] = frozenset(),
-                 quota: dict[str, Any] | None = None, *, need_profile: bool = False) -> Service | None:
+                 quota: dict[str, Any] | None = None, *, need_profile: bool = False,
+                 role_allowed: set[str] | frozenset[str] | None = None) -> Service | None:
     """The best-ranked pool eligible for `kind` (headroom aside, bar the `plenty_kinds` gate,
     which reads `quota`) that anchors the quality band ([routing].quality_max_rank_gap).
     Reserves and excluded pools never anchor it."""
     pool = [s for s in services
-            if s.eligible(kind, quota) and s.name not in exclude and not s.reserve_floor
+            if s.eligible(kind, quota, role_allowed=role_allowed) and s.name not in exclude and not s.reserve_floor
             and not (need_profile and not s.models.get(kind))]
     return min(pool, key=lambda s: (s.rank_for(kind), s.name), default=None)
 
@@ -3301,8 +3307,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         raise ValueError(f"kind must be one of {KINDS}")
     quota = {} if quota is None else quota
     services = list(discover(quota))
+    role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
-    best = quality_best(kind, services, frozenset(exclude) | barred.keys(), quota, need_profile=need_profile)
+    best = quality_best(kind, services, frozenset(exclude) | barred.keys(), quota,
+                        need_profile=need_profile, role_allowed=role_allowed)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
     by_name = {s.name: s for s in services}
 
@@ -3311,7 +3319,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     barred_list: list[str] = []            # barred pools are named in Choice.barred and never re-open the unprofiled retry below
     profiled = False                       # some pool that can take `kind` has a model profile (headroom aside)
     for svc in services:
-        if not svc.eligible(kind, quota):
+        if not svc.eligible(kind, quota, role_allowed=role_allowed):
             continue
         if svc.name in barred:
             barred_list.append(barred[svc.name])   # never_route, repo scope or Pi acceptance: no candidate, does not make the kind "profiled"
