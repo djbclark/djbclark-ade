@@ -98,6 +98,13 @@ History:
   (3) standalone non-Paseo / non-Herdr mode directs local `/self-handoff` Steps 0-7, skips Step 9,
   and lets the operator run `/new` + `/baton`.
 
+- 2026-11-30 (Issue #1105): aligned the early-tier compaction wording ("do not manually trigger
+  /compact solely for this early warning") and added long-lived role awareness (`ADE_ROLE`,
+  `ADE_LONG_LIVED_ROLES` default `keeper`, else zero-subprocess local `ADE_SELF_SESSION_STATE`
+  `handoff-*.json` lookup on `successor == PASEO_AGENT_ID`): long-lived roles prefer harness
+  auto-compaction + durable external ledger state over re-rolling, send a role-aware Hermes
+  notice, and skip `handoff_due` recording and post-compaction overdue handoff reminders.
+
 Measure: input + cache_creation + cache_read tokens of the newest usage block,
 i.e. the real context size (cache_read alone reads 0 after a cache miss).
 The early tier counts GROWTH since the floor (the hard and boundary tiers count the total): the first usage block of the session, or of
@@ -137,6 +144,7 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -667,15 +675,96 @@ _COST_NOTE = (
 )
 
 
+LONG_LIVED_ROLES = frozenset({"keeper"})
+SELF_SESSION_STATE_ENV = "ADE_SELF_SESSION_STATE"
+DEFAULT_SELF_SESSION_STATE = Path.home() / ".local" / "state" / "djbclark-ade" / "self-session"
+
+
+def _long_lived_roles():
+    """Roles that own a long-lived host/queue and should prefer compaction + ledger over re-rolling."""
+    override = os.environ.get("ADE_LONG_LIVED_ROLES")
+    if override is not None:
+        return frozenset(r.strip().lower() for r in override.split(",") if r.strip())
+    return LONG_LIVED_ROLES
+
+
+def _is_long_lived_role(role):
+    return isinstance(role, str) and bool(role.strip()) and role.strip().lower() in _long_lived_roles()
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+
+
+def _role_from_self_session_records(agent_id):
+    """Pure local lookup: find `identity.labels['ade.role']` in handoff records naming `agent_id` as successor."""
+    if not agent_id or not _UUID_RE.fullmatch(agent_id):
+        return ""
+    state_override = os.environ.get(SELF_SESSION_STATE_ENV, "").strip()
+    state_dir = Path(state_override).expanduser() if state_override else DEFAULT_SELF_SESSION_STATE
+    try:
+        if not state_dir.is_dir():
+            return ""
+        candidates = []
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith("handoff-") and name.endswith(".json")):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                    continue
+                candidates.append((st.st_mtime, Path(entry.path)))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, path in candidates:
+            try:
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                if agent_id not in raw_text:
+                    continue
+                rec = json.loads(raw_text)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("successor") != agent_id:
+                continue
+            identity = rec.get("identity")
+            labels = identity.get("labels") if isinstance(identity, dict) else None
+            raw = labels.get("ade.role") if isinstance(labels, dict) else None
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip().lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _resolve_session_role(session_state):
+    """Resolve the current session's `ade.role` (env `ADE_ROLE`, else cached local handoff record lookup; zero subprocesses)."""
+    env_role = os.environ.get("ADE_ROLE", "").strip().lower()
+    if env_role:
+        return env_role
+    if isinstance(session_state, dict):
+        cached = session_state.get("ade_role")
+        if isinstance(cached, str) and cached:
+            return cached
+    role = _role_from_self_session_records(os.environ.get("PASEO_AGENT_ID", "").strip())
+    if isinstance(session_state, dict) and role:
+        session_state["ade_role"] = role
+    return role
+
+
 def _early_message(total, growth):
     return (
         f"Context check: {total:,} tokens in context (+{growth:,} since this "
         "session started or last compacted). From now on, send discrete, "
         "separable work through /fan-out (Agent sub-agents for small lookups) "
         "so its tokens stay out of this session, and don't read large files or "
-        "logs inline. Do not compact yet solely for this early warning. "
-        "Cached input is billed on every request; its price and allowance debit "
-        "depend on the provider and model. "
+        "logs inline. Do not manually trigger /compact solely for "
+        "this early warning (let normal harness auto-compaction handle routine "
+        "pressure). Cached input is billed on every request; its price and "
+        "allowance debit depend on the provider and model. "
         + _COST_NOTE
     )
 
@@ -746,7 +835,7 @@ def _successor_note(successor, in_paseo=None, mode=None):
 
 
 _SELF_HANDOFF = ("`~/src/djbclark-ade/bin/ade-self-session handoff`, an acknowledged self-handoff; "
-                 "add `--thinking LEVEL` to pin the successor's thinking level")
+                 "pass `--reason \"one-line motive\"` and add `--thinking LEVEL` to pin the successor's thinking level")
 
 _HERDR_HANDOFF = (
     "Herdr mode (no `PASEO_AGENT_ID`, `HERDR_ENV=1` + `HERDR_PANE_ID` set): "
@@ -765,10 +854,18 @@ _LOCAL_HANDOFF = (
 )
 
 
-def _boundary_message(total, successor=None, wall=None, in_paseo=None, mode=None):
+def _boundary_message(total, successor=None, wall=None, in_paseo=None, mode=None, role=None):
     wall = AUTO_COMPACT_WALL if wall is None else wall
     resolved = _resolve_mode(mode=mode, in_paseo=in_paseo)
     left = max(0, wall - total)
+    if _is_long_lived_role(role):
+        return (
+            f"Context is {total:,}: {left:,} tokens left before Claude Code compacts this session at "
+            f"{wall:,}. This session carries long-lived role '{role.strip().lower()}' (host/queue owner): "
+            "hand off only if the next work is genuinely separable; otherwise let the harness compact "
+            "and keep host/queue state in the ledger rather than re-rolling the seat."
+            + _successor_note(successor, mode=resolved)
+        )
     if resolved == "paseo":
         action = (
             f"run self-handoff Step 9 yourself ({_SELF_HANDOFF}) instead of /compact, "
@@ -818,10 +915,19 @@ def _midtask_note(total, in_context, wall=None):
     return lead + "right after it, with no further tool rounds" + alternative
 
 
-def _ask_message(total, growth, repeat, successor=None, wall=None, in_paseo=None, mode=None):
+def _ask_message(total, growth, repeat, successor=None, wall=None, in_paseo=None, mode=None, role=None):
     wall = AUTO_COMPACT_WALL if wall is None else wall
     resolved = _resolve_mode(mode=mode, in_paseo=in_paseo)
     lead = "Context is still growing" if repeat else "Context is large"
+    if _is_long_lived_role(role):
+        return (
+            f"{lead}: {total:,} tokens (+{growth:,} since the session started or last compacted). "
+            f"Claude Code compacts this session by itself at about {wall:,} tokens ({max(0, wall - total):,} from now). "
+            f"This session carries long-lived role '{role.strip().lower()}' (host/queue owner): "
+            "send separable work through /fan-out, keep host/queue state in the ledger, and let auto-compaction "
+            "take routine context pressure rather than re-rolling the seat unless the next work is genuinely separable."
+            + _successor_note(successor, mode=resolved)
+        )
     if resolved == "paseo":
         action = (
             "run self-handoff Step 9 yourself "
@@ -852,10 +958,18 @@ def _ask_message(total, growth, repeat, successor=None, wall=None, in_paseo=None
     )
 
 
-def _hard_repeat_message(total, growth, repeat_num, successor=None, wall=None, in_paseo=None, mode=None):
+def _hard_repeat_message(total, growth, repeat_num, successor=None, wall=None, in_paseo=None, mode=None, role=None):
     wall = AUTO_COMPACT_WALL if wall is None else wall
     resolved = _resolve_mode(mode=mode, in_paseo=in_paseo)
     left = max(0, wall - total)
+    if _is_long_lived_role(role):
+        return (
+            f"Long-lived role '{role.strip().lower()}' context reminder (#{repeat_num}): {total:,} / {wall:,} tokens "
+            f"({left:,} left; +{growth:,} since baseline). "
+            "Keep host/queue state in the ledger and let auto-compaction take routine pressure; "
+            "hand off only if the next work is genuinely separable."
+            + _successor_note(successor, mode=resolved)
+        )
     urgency = "URGENT — imminent auto-compaction" if left <= HANDOFF_RESERVE else "Hard handoff reminder"
     if resolved == "paseo":
         action = f"run `/self-handoff` Step 9 now ({_SELF_HANDOFF}) before auto-compaction hits. "
@@ -1160,6 +1274,8 @@ def _check_state(data, event, session_id, transcript_path):
     peak = max(seen) if seen else None
 
     mode = _session_mode()
+    role = _resolve_session_role(session_state)
+    long_lived = _is_long_lived_role(role)
     if total == COMPACTED:
         # Compacted, no request since: the next measured size is the new floor.
         saved_wall = session_state.get("wall")
@@ -1170,7 +1286,8 @@ def _check_state(data, event, session_id, transcript_path):
                 saved_wall = AUTO_COMPACT_WALL
         if peak is not None:
             prev_fired = min(prev_fired, _level(peak, peak, _tiers(saved_wall)))
-        newly_due = _record_compaction_handoff_due(session_state, prev_fired, peak, saved_wall)
+        newly_due = (False if long_lived else
+                     _record_compaction_handoff_due(session_state, prev_fired, peak, saved_wall))
         session_state.update(
             baseline=None, level=0, paged=False, last=None, peak=None,
             last_hard_nudge=None, hard_repeat_count=0,
@@ -1198,12 +1315,14 @@ def _check_state(data, event, session_id, transcript_path):
     if floor is not None:
         # An auto-compaction mid-turn: more tool rounds followed it, so no boundary is the
         # newest record now and the regrowth may hide it from the shrink test (round 2, F1).
-        _record_compaction_handoff_due(session_state, prev_fired, peak, wall)
+        if not long_lived:
+            _record_compaction_handoff_due(session_state, prev_fired, peak, wall)
         baseline = floor if floor != COMPACTED else total
         session_state.update(level=0, paged=False, last_hard_nudge=None, hard_repeat_count=0)
         peak = None
     elif peak is not None and total < peak * SHRINK_RATIO:
-        _record_compaction_handoff_due(session_state, prev_fired, peak, wall)
+        if not long_lived:
+            _record_compaction_handoff_due(session_state, prev_fired, peak, wall)
         baseline = total  # compacted between two prompts: new floor
         session_state.update(level=0, paged=False, last_hard_nudge=None, hard_repeat_count=0)
         peak = None
@@ -1244,7 +1363,7 @@ def _check_state(data, event, session_id, transcript_path):
             messages.append((_early_message(total, growth), "early"))
         else:
             messages.append((_ask_message(total, growth, repeat=fired >= 2,
-                                         successor=get_successor(), wall=wall, mode=mode), "ask"))
+                                         successor=get_successor(), wall=wall, mode=mode, role=role), "ask"))
             session_state["last_hard_nudge"] = now
             session_state["hard_repeat_count"] = 0
     elif level >= 2 and fired >= 2:
@@ -1256,7 +1375,7 @@ def _check_state(data, event, session_id, transcript_path):
             session_state["hard_repeat_count"] = repeat_count
             session_state["last_hard_nudge"] = now
             messages.append((_hard_repeat_message(total, growth, repeat_count,
-                                                 successor=get_successor(), wall=wall, mode=mode),
+                                                 successor=get_successor(), wall=wall, mode=mode, role=role),
                              "ask_repeat"))
     # Never lower the stored level on a dip: a compaction or a real shrink already reset it
     # above, and a smaller dip must not let the next climb past the tier reprint the message.
@@ -1266,13 +1385,14 @@ def _check_state(data, event, session_id, transcript_path):
     if (total >= tiers.boundary_total and _handoff_growth_ok(growth, tiers)
             and not session_state.get("boundary")):
         session_state["boundary"] = True
-        messages.append((_boundary_message(total, successor=get_successor(), wall=wall, mode=mode),
+        messages.append((_boundary_message(total, successor=get_successor(), wall=wall, mode=mode, role=role),
                          "boundary"))
 
     # Post-compaction handoff_due: if auto-compaction happened after reaching hard tier,
     # keep reminding the agent to run /self-handoff even while context is back below hard tier.
+    # Long-lived roles (e.g. keeper) prefer normal compaction + ledger state over re-rolling.
     handoff_due = session_state.get("handoff_due")
-    handoff_due = handoff_due if isinstance(handoff_due, dict) else None
+    handoff_due = handoff_due if isinstance(handoff_due, dict) and not long_lived else None
     if handoff_due is not None and level < 2:
         last_post = session_state.get("last_post_compact_nudge")
         if event != "PostToolUse" or not _rate_limited(last_post, now, HARD_REPEAT_SECONDS):
@@ -1291,8 +1411,8 @@ def _check_state(data, event, session_id, transcript_path):
             print(message, flush=True)
         for _, kind in messages:
             _log_nudge(session_id, event, level, total, growth, kind)
-            if kind == "ask":
-                # PR 108 embeds the mid-task note in every hard-tier message.
+            if kind == "ask" and not long_lived:
+                # PR 108 embeds the mid-task note in every standard hard-tier message.
                 _log_nudge(session_id, event, level, total, growth, "midtask")
 
     pinged_this_call = False
@@ -1301,7 +1421,14 @@ def _check_state(data, event, session_id, transcript_path):
             session_state["paged"] = True
             pinged_this_call = True
             repo = _repo_name(data)
-            if mode == "paseo":
+            if long_lived:
+                ping_msg = (
+                    f"{repo}: Claude Code context at ~{total // 1000}k/{wall // 1000}k "
+                    f"(+{growth // 1000}k since start or last compact, hard tier, "
+                    f"long-lived role '{role}'); guided to let auto-compaction handle "
+                    "routine pressure and keep durable state in its external ledger."
+                )
+            elif mode == "paseo":
                 ping_msg = (
                     f"{repo}: Claude Code context at ~{total // 1000}k/{wall // 1000}k "
                     f"(+{growth // 1000}k since start or last compact, hard handoff tier); "

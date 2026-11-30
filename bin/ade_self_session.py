@@ -434,6 +434,22 @@ def goal_ident(value: str) -> str:
     return cleaned
 
 
+def reason_ident(value: str) -> str:
+    """Validate a one-line handoff `--reason` motive (issue #1105)."""
+    if not isinstance(value, str):
+        raise SessionError('reason must be a non-empty single-line string')
+    if ('\n' in value or '\r' in value
+            or any(not ch.isprintable() or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+            or _GOAL_BIDI_RE.search(value) is not None):
+        raise SessionError('reason must be a single line without control, bidi, or non-printable characters')
+    cleaned = ' '.join(value.split())
+    if not cleaned:
+        raise SessionError('reason must be a non-empty single-line string')
+    if len(cleaned) > MESSAGE_LIMIT:
+        raise SessionError(f'reason must be at most {MESSAGE_LIMIT} characters')
+    return cleaned
+
+
 def checkpoint_frontmatter_goal(checkpoint_path):
     """Extract a standing `/goal` from top-of-file YAML frontmatter (`goal:`), else None.
 
@@ -1398,7 +1414,7 @@ class Service:
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
-                requested_goal=None):
+                requested_goal=None, requested_reason=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1413,6 +1429,7 @@ class Service:
         explicit_title = None if requested_title is None else title_ident(requested_title)
         explicit_role = None if requested_role is None else role_ident(requested_role)
         explicit_goal = None if requested_goal is None else goal_ident(requested_goal)
+        explicit_reason = None if requested_reason is None else reason_ident(requested_reason)
         explicit_worktrees = self._normalize_worktree_inputs(worktrees)
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
@@ -1457,6 +1474,9 @@ class Service:
                 if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
                     inherited_goal = existing['goal']
                     inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
+                if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
+                    with contextlib.suppress(SessionError):
+                        explicit_reason = reason_ident(existing['reason'])
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1491,6 +1511,9 @@ class Service:
                 if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
                     inherited_goal = existing['goal']
                     inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
+                if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
+                    with contextlib.suppress(SessionError):
+                        explicit_reason = reason_ident(existing['reason'])
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -1505,6 +1528,8 @@ class Service:
                     raise SessionError('existing transaction has a different requested thinking level; no create replayed')
                 if explicit_goal is not None and existing.get('goal') != explicit_goal:
                     raise SessionError('existing transaction has a different requested goal; no create replayed')
+                if explicit_reason is not None and existing.get('reason') != explicit_reason:
+                    raise SessionError('existing transaction has a different requested reason; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
                         (explicit_title is not None and prior.get('title') != explicit_title)
@@ -1659,6 +1684,7 @@ class Service:
                       'provider': launch_source['Provider'],
                       'model': launch_source['Model'], 'thinking': thinking, 'mode_plan': plan, 'head': self.git_head(cwd),
                       'checkpoint': preserved, 'checkpoint_sha256': sha,
+                      'reason': explicit_reason or '',
                       'status': 'creation-unknown', 'ack': None, 'record': str(path)}
             resolved_model = resolve_model_alias(launch_source['Provider'], launch_source['Model'])
             if resolved_model is not None and resolved_model != launch_source['Model']:
