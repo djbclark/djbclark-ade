@@ -112,7 +112,7 @@ def test_shipped_registry_is_valid():
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
     assert hermes_goal["status"] == "carried"
-    assert hermes_goal["expected_head"] == "ad361acad54774611e8bed2b6b8acdb65d4e6ac2"
+    assert hermes_goal["expected_head"] == "885ab7cb4f4295fabed45a7f208e77df59f13c22"
     for b6_id, sha in (
         ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"),
         ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2"),

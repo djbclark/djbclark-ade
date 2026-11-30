@@ -439,10 +439,10 @@ id = "hermes-acp-goal-parity"
 component = "hermes-agent"
 repo = "djbclark/hermes-agent"
 branch = "feat/acp-goal-upstream"
-expected_head = "ad361acad54774611e8bed2b6b8acdb65d4e6ac2"
+expected_head = "885ab7cb4f4295fabed45a7f208e77df59f13c22"
 intent = "route /goal and /subgoal commands and post-turn goal continuation in Hermes ACP adapter"
 target = "macos-build-1"
 status = "carried"
 trial_required = false
 order = 95
-notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on NousResearch/hermes-agent:main (0651cd79dc) pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied to live ~/.hermes/hermes-agent via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on djbclark/hermes-agent:main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied live to ~/.hermes/hermes-agent @ ff971b078b via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
