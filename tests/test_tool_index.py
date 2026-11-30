@@ -227,10 +227,10 @@ def test_r2_adversary_regressions(tmp_path: Path) -> None:
     # B2: deeply nested unary expression (causes MemoryError/RecursionError in ast.parse) must NOT crash index or find.
     (repo / "bin" / "deep.py").write_text("x = " + ("-" * 8000) + "1\n", encoding="utf-8")
 
-    # N1: terminal escape sequences in description are stripped from plain-text and TSV outputs.
+    # N1 + R2-B1: ANSI CSI/OSC escape sequences and Unicode bidi controls are stripped at index and display time.
     _write_exec(
         repo / "bin" / "esc-tool",
-        "#!/bin/sh\n# Safe \x1b[31mcolored\x1b[0m description here.\nexit 0\n",
+        "#!/bin/sh\n# Safe \x1b[31mcolored\x1b[0m \x1b]8;;https://example.invalid\x07link\x1b]8;;\x07 \u202edescription here.\nexit 0\n",
     )
 
     r_idx = subprocess.run(
@@ -243,6 +243,8 @@ def test_r2_adversary_regressions(tmp_path: Path) -> None:
     assert "my-cli" in names and "custom_mod.py" not in names
     my_cli = next(t for t in idx["tools"] if t["name"] == "my-cli")
     assert my_cli["description"] == "Custom module docstring."
+    esc_tool = next(t for t in idx["tools"] if t["name"] == "esc-tool")
+    assert esc_tool["description"] == "Safe colored link description here."
 
     r_find = subprocess.run(
         [sys.executable, str(TOOL_FIND), "--repo", str(repo), "colored"],
@@ -250,12 +252,14 @@ def test_r2_adversary_regressions(tmp_path: Path) -> None:
     )
     assert r_find.returncode == 0, r_find.stderr
     assert "\x1b" not in r_find.stdout
+    assert "[31m" not in r_find.stdout
+    assert "\u202e" not in r_find.stdout
 
     r_tsv = subprocess.run(
         [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--tsv"],
         capture_output=True, text=True, check=False,
     )
-    assert r_tsv.returncode == 0 and "\x1b" not in r_tsv.stdout
+    assert r_tsv.returncode == 0 and "\x1b" not in r_tsv.stdout and "[31m" not in r_tsv.stdout and "\u202e" not in r_tsv.stdout
 
     # N3: malformed cache row exits 2 (not traceback exit 1).
     bad_cache = tmp_path / "bad_cache.json"

@@ -33,7 +33,11 @@ _FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 _PY_EXEC_REF_RE = re.compile(
     r"""with_name\(\s*["']([^"'\n]+)["']\s*\)|from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_.]*)?\s+import\b|import\s+([A-Za-z_][A-Za-z0-9_]*)"""
 )
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_WS_RE = re.compile(r"\s+")
 
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
@@ -274,9 +278,9 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
     return {
         "kind": kind,
         "executable": executable,
-        "shebang": shebang[:160],
-        "description": description,
-        "usage": usage,
+        "shebang": _sanitize_display(shebang)[:160],
+        "description": _sanitize_display(description)[:300],
+        "usage": _sanitize_display(usage)[:240],
         "wrapper_refs": wrapper_refs,
         "line_count_head": len(lines),
     }
@@ -506,7 +510,8 @@ def build_index(
                 continue
             text = raw.decode("utf-8", errors="replace")
             fm_name, fm_desc = _extract_skill_frontmatter(text)
-            sname = fm_name or child.name
+            sname = _sanitize_display(fm_name) or child.name
+            fm_desc = _sanitize_display(fm_desc)[:400]
             rp = os.path.realpath(skill_md)
             if rp in by_realpath:
                 existing = by_realpath[rp]
@@ -792,8 +797,13 @@ def duplication_census(
 
 
 def _sanitize_display(text: Any) -> str:
-    """Strip terminal control characters (ESC, C0/C1) for safe plain-text and TSV display."""
-    return _CTRL_RE.sub(" ", str(text or "")).strip()
+    """Strip ANSI CSI/OSC sequences, Unicode bidi/format controls, and C0/C1 control chars."""
+    s = str(text or "")
+    s = _ANSI_OSC_RE.sub("", s)
+    s = _ANSI_CSI_RE.sub("", s)
+    s = _BIDI_RE.sub("", s)
+    s = _CTRL_RE.sub(" ", s)
+    return _WS_RE.sub(" ", s).strip()
 
 
 def _format_tsv(index: dict[str, Any]) -> str:
