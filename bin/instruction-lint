@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees).
-Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, or stale directory trees in AGENTS.md, CLAUDE.md, and GEMINI.md rules files.
+"""instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees, SHA-256 ruleset digest).
+Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, stale directory trees, or compute a SHA-256 digest of active AGENTS.md, CLAUDE.md, and GEMINI.md instruction files.
 
-    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--json] [--strict] [FILE...]
+    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--digest] [--no-home] [--json] [--strict] [FILE...]
 
 Keeps the always-loaded instruction files (the text every session pays for before its first
 prompt) short and non-stale. It NEVER writes anything (uses read-only `git cat-file` plus
@@ -625,6 +625,10 @@ def run(argv):
                          "`sibling-repo` (repeatable; off by default so missing paths under --root fail closed)")
     ap.add_argument("--since", default=None, metavar="GIT_REF",
                     help="report findings only on lines/blocks added or modified since GIT_REF in --root")
+    ap.add_argument("--digest", action="store_true",
+                    help="compute and print a deterministic SHA-256 digest over active instruction files (#1106)")
+    ap.add_argument("--no-home", action="store_true",
+                    help="with --digest, hash only --root instruction files (exclude global ~ instruction files)")
     ap.add_argument("--json", action="store_true",
                     help="emit one JSON object (tool, root, files, skipped, findings, summary)")
     ap.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
@@ -634,6 +638,32 @@ def run(argv):
     if not os.path.isdir(root):
         print("%s: root is not a directory: %s" % (TOOL, root), file=sys.stderr)
         return 2
+    if args.digest:
+        bin_dir = os.path.dirname(os.path.abspath(__file__))
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        from instruction_digest import compute_instruction_digest
+        try:
+            res = compute_instruction_digest(
+                root,
+                include_home=not args.no_home,
+                extra_files=args.files or None,
+            )
+        except ValueError as e:
+            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            return 2
+        if args.json:
+            payload = {"tool": TOOL, "mode": "digest", **res}
+            print(json.dumps(payload, indent=2))
+        else:
+            print("%s digest: sha256:%s (%d file(s), root: %s)"
+                  % (TOOL, res["combined_sha256"], res["file_count"], res["root"]))
+            for entry in res["files"]:
+                print("  %s  [%s] %s  (%s)"
+                      % (entry["sha256"][:12], entry["scope"], entry["label"], entry["path"]))
+            for s in res["skipped"]:
+                print("  skipped: %s" % s)
+        return 0
     try:
         targets, skipped = collect(args, root)
     except ValueError as e:

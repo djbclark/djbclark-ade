@@ -562,6 +562,18 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    is set, exit `1` for none or ambiguous multiple candidates, exit `2` for usage/validation error). Unverified guesses are
    never used to auto-redirect sends.
 
+### C0d. Instruction-file SHA-256 digest (`instruction_digest`, Issue #1106)
+
+Every `ade-self-session handoff` record records a deterministic `instruction_digest` object alongside `checkpoint_sha256`:
+`schema_version`, `combined_sha256`, `file_count`, and per-file `{scope, label, path, sha256, bytes}` covering global (`~`) and
+repository instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, deduplicated by `realpath`).
+`combined_sha256` hashes logical `(scope, label, sha256)` pairs rather than absolute worktree paths, so two worktrees running
+under identical rules produce the exact same combined digest. Any seat or auditor can print the live digest on demand with:
+
+```bash
+~/src/djbclark-ade/bin/instruction-lint --digest [--root DIR] [--no-home] [--json]
+```
+
 ### C0a. Lead ids pinned elsewhere follow the successor (2026-11-14)
 A successful `finish` leaves `handoff-<predecessor>.json` with `status: archived`, the `successor` and the successor's own
 `ack.agent_id`: that file is the succession ledger, and nothing else records one. `bin/ade_lead_succession.py` reads it
