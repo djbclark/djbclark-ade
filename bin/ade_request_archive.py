@@ -53,6 +53,7 @@ EXIT_USAGE = 2
 EXIT_REFUSED = 4
 
 SWEEP_ARCHIVEABLE_STATUSES = frozenset({"idle", "closed"})
+ACTIVE_HERDR_STATUSES = frozenset({"idle", "running", "initializing"})
 
 
 class ArchiveRequestError(RuntimeError):
@@ -620,13 +621,16 @@ class ArchiveRequestService:
             aid = str(row.get("id") or "").strip()
             if not aid or aid in seen:
                 continue
-            if row.get("archived") is True or str(row.get("status") or "").strip().lower() == "archived":
+            if row.get("archived") is True:
+                continue
+            row_status = str(row.get("status") or "").strip().lower()
+            if row_status not in ACTIVE_HERDR_STATUSES:
                 continue
             row_provider = str(row.get("provider") or "").strip()
             if row_provider.split("/", 1)[0] != expected_provider:
                 continue
             row_labels = row.get("labels")
-            if isinstance(row_labels, dict) and str(row_labels.get(HERDR_TERMINAL_LABEL) or "").strip() != terminal_id:
+            if not isinstance(row_labels, dict) or str(row_labels.get(HERDR_TERMINAL_LABEL) or "").strip() != terminal_id:
                 continue
             seen.add(aid)
             candidates.append(aid)
@@ -636,10 +640,10 @@ class ArchiveRequestService:
                 f"Herdr pane {pane_id} (terminal {terminal_id}) has no active Paseo {expected_provider} binding"
             )
         if len(candidates) > 1:
-            short_ids = ", ".join(c[:7] for c in candidates)
+            refs = ", ".join(f"{c[:7]} ({c})" for c in candidates)
             raise ArchiveRequestRefused(
                 f"ambiguous Paseo binding for Herdr pane {pane_id} (terminal {terminal_id}): "
-                f"{len(candidates)} live {expected_provider} agents ({short_ids}); refusing to guess"
+                f"{len(candidates)} live {expected_provider} agents ({refs}); refusing to guess"
             )
         return validate_uuid(candidates[0], "bound herdr caller agent id")
 

@@ -1168,10 +1168,15 @@ def test_bound_herdr_pi_caller_resolution_and_fail_closed_guards(tmp_path: Path)
 
         return runner, base
 
-    # 1. Exact single live herdr-pi binding succeeds and stamps PASEO_AGENT_ID on paseo send.
+    # 1. Exact single live herdr-pi binding succeeds (even if an inactive closed/error binding shares the terminal)
+    #    and stamps PASEO_AGENT_ID on paseo send.
     runner_ok, base_ok = make_runner(
         [{"pane_id": pane_id, "terminal_id": term_id, "agent": "pi"}],
-        [{"id": SELF_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "running", "labels": {"ade.herdr-terminal": term_id}}],
+        [
+            {"id": OTHER_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "closed", "labels": {"ade.herdr-terminal": term_id}},
+            {"id": EXPLICIT_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "error", "labels": {"ade.herdr-terminal": term_id}},
+            {"id": SELF_ID, "provider": "herdr-pi/xai-oauth/grok-4.7", "status": "running", "labels": {"ade.herdr-terminal": term_id}},
+        ],
     )
     svc_ok = _make_service(tmp_path, runner_ok, env={"HERDR_PANE_ID": pane_id})
     out = svc_ok.request_archive(explicit_to=LEAD_NEW, reason="loose finish")
