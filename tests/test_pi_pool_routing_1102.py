@@ -267,6 +267,88 @@ def test_bug3_auto_route_scarce_never_moves_techno_euphora_lead_to_closed_weight
     assert any("--exclude" in a and "go" in a and "opencode-go" in a for a in seen_argv)
 
 
+def test_codex_p2_retry_and_creation_refused_preserve_requested_role(self_session_setup, monkeypatch):
+    """Codex P2: retry() and creation-refused replacement preserve --role when predecessor lacks ade.role."""
+    service, native, checkpoint = self_session_setup
+    service.planner = None
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": ""},
+    ]
+    native.rows[PRED]["Provider"] = "pi"
+    native.rows[PRED]["Model"] = "opencode-go-djbclark/deepseek-v4.1-flash"
+    native.rows[PRED]["AvailableModes"] = []
+    native.rows[PRED]["Labels"] = {}  # predecessor does NOT carry ade.role
+
+    routed_calls: list[tuple[str, list[str], str | None]] = []
+
+    def fake_route_successor(route_kind, excluded, cwd, *, role=None):
+        routed_calls.append((route_kind, list(excluded), role))
+        if "go" in excluded:
+            return {"service": "clinepass", "model": "clinepass/cline-pass/deepseek-v4.1-flash"}
+        return {"service": "go", "model": "opencode-go/deepseek-v4.1-flash"}
+
+    monkeypatch.setattr(service, "route_successor", fake_route_successor)
+
+    # 1. Routed handoff -> first-turn-failed -> retry() without requested_role must preserve role.
+    rec1 = service.handoff(
+        checkpoint,
+        quiesced=True,
+        route_kind="code",
+        requested_role="techno-euphora-lead",
+    )
+    assert routed_calls[-1] == ("code", [], "techno-euphora-lead")
+    rec_path = Path(rec1["record"])
+    rec1["status"] = "first-turn-failed"
+    rec1["first_turn_failure"] = "provider error"
+    service.save(rec_path, rec1)
+    native.rows[rec1["successor"]]["Status"] = "idle"
+    native.rows[rec1["successor"]]["PendingPermissions"] = []
+
+    rec2 = service.retry(rec_path)
+    assert routed_calls[-1] == ("code", ["go"], "techno-euphora-lead")
+    assert rec2["identity"]["labels"]["ade.role"] == "techno-euphora-lead"
+
+
+def test_codex_p2_creation_refused_replacement_preserves_requested_role(self_session_setup, monkeypatch):
+    """Codex P2: replacing a creation-refused routed handoff preserves requested_role."""
+    service, native, checkpoint = self_session_setup
+    service.planner = None
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": ""},
+    ]
+    native.rows[PRED]["Provider"] = "pi"
+    native.rows[PRED]["Model"] = "opencode-go-djbclark/deepseek-v4.1-flash"
+    native.rows[PRED]["AvailableModes"] = []
+    native.rows[PRED]["Labels"] = {}  # predecessor does NOT carry ade.role
+
+    routed_calls: list[tuple[str, list[str], str | None]] = []
+
+    def fake_route_successor(route_kind, excluded, cwd, *, role=None):
+        routed_calls.append((route_kind, list(excluded), role))
+        return {"service": "go", "model": "opencode-go/deepseek-v4.1-flash"}
+
+    monkeypatch.setattr(service, "route_successor", fake_route_successor)
+    native.run_result = (1, "", json.dumps({"error": {"code": "INVALID_THINKING_OPTION", "message": "bad"}}))
+    refused = service.handoff(
+        checkpoint,
+        quiesced=True,
+        route_kind="code",
+        requested_role="techno-euphora-lead",
+    )
+    assert refused["status"] == "creation-refused"
+    assert routed_calls[-1] == ("code", [], "techno-euphora-lead")
+
+    native.run_result = None
+    native.labelled = []
+    routed_calls.clear()
+    replaced = service.handoff(checkpoint, quiesced=True, route_kind="code")
+    assert replaced["status"] == "awaiting-ack"
+    assert routed_calls[-1] == ("code", [], "techno-euphora-lead")
+    assert replaced["identity"]["labels"]["ade.role"] == "techno-euphora-lead"
+
+
 def test_malformed_role_policy_and_accepted_for_roles_fail_closed(tmp_path):
     bad_roles = tmp_path / "bad_roles.toml"
     bad_roles.write_text('[pools.go]\naccepted = false\naccepted_for_roles = "techno-euphora-lead"\n')

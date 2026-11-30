@@ -1441,6 +1441,12 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing.get('route_kind', route_kind)
+                if explicit_role is None and isinstance(existing.get('identity'), dict):
+                    prior_labels = existing['identity'].get('labels')
+                    cand_role = prior_labels.get('ade.role') if isinstance(prior_labels, dict) else None
+                    if isinstance(cand_role, str) and cand_role.strip():
+                        with contextlib.suppress(SessionError):
+                            explicit_role = role_ident(cand_role)
                 if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
                     inherited_wts = self._normalize_worktree_inputs([
                         w['path'] for w in existing['intended_worktrees']
@@ -1462,6 +1468,12 @@ class Service:
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing['route_kind']
+                if explicit_role is None and isinstance(existing.get('identity'), dict):
+                    prior_labels = existing['identity'].get('labels')
+                    cand_role = prior_labels.get('ade.role') if isinstance(prior_labels, dict) else None
+                    if isinstance(cand_role, str) and cand_role.strip():
+                        with contextlib.suppress(SessionError):
+                            explicit_role = role_ident(cand_role)
                 if (explicit_title is None and isinstance(existing.get('identity'), dict)
                         and existing['identity'].get('title_source') != 'derived'):
                     cand_title = usable_title(existing['identity'].get('title'))
