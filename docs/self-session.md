@@ -327,6 +327,18 @@ addressed to the predecessor to the successor (before that, `awaiting-ack`, it p
 as before), while the record is fresh: `accept` stamps `acknowledged_at` once (a repeat keeps the first stamp), and the redirect ends an hour later or at once when `finish` records a failure other than waiting (a stuck handoff has no ending state, so age is the only way back; the first `finish` check is recorded too, so drift ends it at once). It also counts `archive-unknown` when `native_error` is `AGENT_RUNNING` or `PREDECESSOR_NOT_IDLE`, because `finish` saves that status before each archive call and keeps it after Paseo refuses with `AGENT_RUNNING`. The wake-ups had stretched `finish`'s idle wait (five done notices, about 15 minutes). Details, the liveness check on the
 successor and the unchanged readers of completed links only: docs/archived-send-guard.md.
 
+**Standing `/goal` survives handoff (2026-11-29).** When a checkpoint carries a top YAML frontmatter `goal:` value (single-line
+quoted/unquoted string or YAML block scalar `>`/`>-`/`|`/`|-`, up to 1000 chars — oversized goals are **refused rather than
+silently truncated** — ANSI/bidi/control characters stripped) or the caller passes `--goal TEXT` to `ade-self-session handoff`,
+the helper stores the verbatim string in `record['goal']` (with `record['goal_source']` set to `'requested'`, `'checkpoint'`,
+or `'requested+checkpoint'`; if both `--goal` and frontmatter `goal:` are supplied and differ, `handoff` refuses rather than
+silently overriding one source with the other), preserves it across `creation-refused` and `retry-ready` retries, refuses
+idempotent replays with a conflicting `--goal`, and quotes it verbatim (JSON-delimited) in the successor's launch prompt with
+an explicit startup assertion: verify that the session `/goal` (and any project goal ledger) reads `state == "active"` with
+that exact wording (treating `state == "handed-off"` or inactive as a failure) before starting project work, re-activating via
+`/goal` if absent and failing loudly rather than going quietly idle or rewriting it. `/baton` (`skills/baton/SKILL.md`)
+enforces the same startup read-and-assert check for manual and Herdr resumes.
+
 Only the acknowledged successor may retire its predecessor. The helper rechecks
 checkpoint/HEAD and mode drift, requires predecessor idle/no pending permissions,
 archives **only that agent without `--force`**, then verifies archived readback.

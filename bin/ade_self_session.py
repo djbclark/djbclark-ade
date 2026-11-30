@@ -393,6 +393,146 @@ def checkpoint_frontmatter_repo(checkpoint_path):
     return repo
 
 
+GOAL_LIMIT = 1000
+_FRONTMATTER_GOAL_LINE = re.compile(r'^goal:[ \t]*(.*)$')
+_YAML_SINGLE_QUOTED = re.compile(r"^'((?:[^'\n]|'')*)'(?:[ \t]+#.*)?$")
+_YAML_BLOCK_HEADER = re.compile(r'^([|>])(?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$')
+_YAML_INDICATOR_PREFIX = frozenset(('[', '{', '&', '*', '!', '%', '@', '`'))
+_GOAL_PLACEHOLDER_RE = re.compile(r'^<[^>]*goal[^>]*>$', re.IGNORECASE)
+_GOAL_ANSI_OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+_GOAL_ANSI_CSI_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
+_GOAL_BIDI_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069]+')
+_GOAL_CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]+')
+_GOAL_CTRL_KEEP_NL_RE = re.compile(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]+')
+
+
+def _clean_goal_text(value: str, *, preserve_newlines: bool = False) -> str:
+    """Strip terminal escape sequences, bidi overrides, and control chars while keeping prose intact."""
+    s = _GOAL_ANSI_OSC_RE.sub('', value)
+    s = _GOAL_ANSI_CSI_RE.sub('', s)
+    s = _GOAL_BIDI_RE.sub('', s)
+    if preserve_newlines:
+        s = _GOAL_CTRL_KEEP_NL_RE.sub(' ', s)
+        lines = [' '.join(ln.split()) for ln in s.split('\n')]
+        return '\n'.join(ln for ln in lines if ln).strip()
+    s = _GOAL_CTRL_RE.sub(' ', s)
+    return ' '.join(s.split())
+
+
+def goal_ident(value: str) -> str:
+    """Validate and normalize an explicit `--goal` text, preserving line breaks to match literal `|` blocks."""
+    if not isinstance(value, str):
+        raise SessionError('goal must be a non-empty string')
+    normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+    cleaned = _clean_goal_text(normalized, preserve_newlines=True)
+    if not cleaned:
+        raise SessionError('goal must be a non-empty string')
+    if _GOAL_PLACEHOLDER_RE.fullmatch(cleaned):
+        raise SessionError('goal looks like an unedited template placeholder; supply the verbatim operator goal')
+    if len(cleaned) > GOAL_LIMIT:
+        raise SessionError(f'goal must be at most {GOAL_LIMIT} characters')
+    return cleaned
+
+
+def checkpoint_frontmatter_goal(checkpoint_path):
+    """Extract a standing `/goal` from top-of-file YAML frontmatter (`goal:`), else None.
+
+    Supports single-line quoted/unquoted values and YAML 1.2 block scalars (`|` / `>` with optional chomp/indent
+    indicators and trailing `#` comments; literal `|` blocks preserve line breaks, folded `>` blocks fold to spaces).
+    Symlinks, missing/unreadable/oversized (>1 MiB) files, null/empty/placeholder values, YAML collection/alias
+    indicators, and duplicate `goal:` keys return None. Raises `SessionError` on oversized goal values (> `GOAL_LIMIT`)
+    or multi-line unquoted plain scalars so an operator's wording is never silently truncated.
+    """
+    if not isinstance(checkpoint_path, str) or not checkpoint_path:
+        return None
+    try:
+        path = Path(checkpoint_path)
+        if not path.is_absolute() or path.is_symlink():
+            return None
+        text = read_regular(path, 1024 * 1024).decode('utf-8')
+    except (OSError, UnicodeDecodeError, SessionError, ValueError):
+        return None
+    text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    lines = text.split('\n')
+    if not lines or lines[0].rstrip(' \t') != '---':
+        return None
+    end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].rstrip(' \t') in ('---', '...'):
+            end = idx
+            break
+    if end is None:
+        return None
+    matches = []
+    idx = 1
+    while idx < end:
+        m = _FRONTMATTER_GOAL_LINE.match(lines[idx])
+        if not m:
+            idx += 1
+            continue
+        raw = m.group(1).strip()
+        bm = _YAML_BLOCK_HEADER.fullmatch(raw)
+        if bm:
+            style = bm.group(1)
+            block = []
+            idx += 1
+            while idx < end and (lines[idx][:1] in (' ', '\t') or not lines[idx].strip()):
+                if lines[idx].strip():
+                    block.append(lines[idx].strip())
+                idx += 1
+            joined = '\n'.join(block) if style == '|' else ' '.join(block)
+            matches.append((joined, True, style == '|'))
+            continue
+        if not raw:
+            matches.append(('', False, False))
+            idx += 1
+            continue
+        quoted = False
+        if raw[0] == '"':
+            try:
+                val, pos = json.JSONDecoder().raw_decode(raw)
+            except ValueError:
+                return None
+            tail = raw[pos:]
+            if not isinstance(val, str) or (tail and not re.fullmatch(r'[ \t]+#.*', tail)):
+                return None
+            quoted = True
+        elif raw[0] == "'":
+            qm = _YAML_SINGLE_QUOTED.match(raw)
+            if not qm:
+                return None
+            val, quoted = qm.group(1).replace("''", "'"), True
+        else:
+            if raw[0] in _YAML_INDICATOR_PREFIX:
+                return None
+            # Refuse a multi-line unquoted plain scalar rather than silently truncating to line 1.
+            nxt = idx + 1
+            while nxt < end and not lines[nxt].strip():
+                nxt += 1
+            if nxt < end and lines[nxt][:1] in (' ', '\t') and not lines[nxt].lstrip().startswith('#'):
+                raise SessionError(
+                    'checkpoint frontmatter goal uses a multi-line unquoted plain scalar; '
+                    'use a quoted string or YAML block scalar (`>` or `|`) so no lines are lost'
+                )
+            val = re.sub(r'[ \t]+#.*$', '', raw).strip()
+        matches.append((val, quoted, False))
+        idx += 1
+    if len(matches) != 1:
+        return None
+    val, quoted, preserve_nl = matches[0]
+    cleaned = _clean_goal_text(val, preserve_newlines=preserve_nl)
+    if not cleaned or (not quoted and cleaned.lower() in _FRONTMATTER_NULLS):
+        return None
+    if _GOAL_PLACEHOLDER_RE.fullmatch(cleaned):
+        return None
+    if len(cleaned) > GOAL_LIMIT:
+        raise SessionError(
+            f'checkpoint frontmatter goal exceeds {GOAL_LIMIT} characters ({len(cleaned)}); '
+            'refusing rather than truncating verbatim operator wording'
+        )
+    return cleaned
+
+
 def advise_window_middle(record, repo=None, row=None):
     """Derive a clean, bounded `--window-middle` value from `record['identity']['title']`, else None.
 
@@ -1215,7 +1355,8 @@ class Service:
 
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
-                allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None):
+                allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
+                requested_goal=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1229,6 +1370,7 @@ class Service:
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
         explicit_role = None if requested_role is None else role_ident(requested_role)
+        explicit_goal = None if requested_goal is None else goal_ident(requested_goal)
         explicit_worktrees = self._normalize_worktree_inputs(worktrees)
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
@@ -1237,6 +1379,8 @@ class Service:
             retry_history = []
             excluded = []
             retry_title = None
+            inherited_goal = None
+            inherited_goal_source = None
             if (isinstance(existing, dict) and existing.get('status') == 'creation-refused'
                     and existing.get('home') == str(self.home) and existing.get('kind') == 'handoff'
                     and existing.get('predecessor') == predecessor and existing.get('successor') is None
@@ -1262,6 +1406,9 @@ class Service:
                     ])
                     if inherited_wts:
                         explicit_worktrees = inherited_wts
+                if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
+                    inherited_goal = existing['goal']
+                    inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1287,6 +1434,9 @@ class Service:
                     ])
                     if inherited_wts:
                         explicit_worktrees = inherited_wts
+                if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
+                    inherited_goal = existing['goal']
+                    inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -1299,6 +1449,8 @@ class Service:
                     raise SessionError('existing transaction has a different requested provider/model; no create replayed')
                 if explicit_thinking is not None and existing.get('thinking') != explicit_thinking:
                     raise SessionError('existing transaction has a different requested thinking level; no create replayed')
+                if explicit_goal is not None and existing.get('goal') != explicit_goal:
+                    raise SessionError('existing transaction has a different requested goal; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
                         (explicit_title is not None and prior.get('title') != explicit_title)
@@ -1458,6 +1610,27 @@ class Service:
                 record['refused_before'] = refused_before
             if audited_worktrees:
                 record['intended_worktrees'] = audited_worktrees
+            fm_goal = checkpoint_frontmatter_goal(preserved)
+            if explicit_goal is not None and fm_goal is not None and explicit_goal != fm_goal:
+                raise SessionError(
+                    'explicit --goal does not match checkpoint frontmatter goal; '
+                    'keep one authoritative verbatim goal source'
+                )
+            if explicit_goal is not None:
+                carried_goal = explicit_goal
+                carried_goal_source = 'requested+checkpoint' if fm_goal is not None else 'requested'
+            elif fm_goal is not None:
+                carried_goal = fm_goal
+                carried_goal_source = 'checkpoint'
+            elif inherited_goal is not None:
+                carried_goal = inherited_goal
+                carried_goal_source = inherited_goal_source or 'requested'
+            else:
+                carried_goal = None
+                carried_goal_source = None
+            if carried_goal is not None:
+                record['goal'] = carried_goal
+                record['goal_source'] = carried_goal_source
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
@@ -1474,9 +1647,16 @@ class Service:
                 + ', '.join(w['path'] for w in audited_worktrees) + '.'
                 if audited_worktrees else ''
             )
+            goal_note = (
+                f' Active operator /goal carried verbatim in transaction record["goal"]: {json.dumps(carried_goal, ensure_ascii=False)}. '
+                'Before starting project work, assert that your session /goal (and any project goal ledger) reads state == "active" '
+                'with this exact verbatim text (treat state == "handed-off" or inactive as a failure, re-activate via /goal if absent, '
+                'and fail loudly rather than going quietly idle or rewriting it).'
+                if carried_goal is not None else ''
+            )
             prompt = (
                 f'Self-handoff {token}. {mode_instruction}'
-                f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet.{wt_note} '
+                f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet.{wt_note}{goal_note} '
                 f'Write your own nonsecret JSON acknowledgement at {self.state / (token + ".ack.json")} '
                 'containing token, checkpoint_sha256, head and next_action; head must equal the '
                 'transaction record\'s head, which is null (JSON null) when the cwd is not a git repository. Read and confirm the '
