@@ -55,9 +55,10 @@ Continuous protection against unplanned interruption is the separate, planned
 
 ## 2. Earlier Claude nudges
 
-The Claude hook warns after 32,000 tokens of growth (the early tier: delegate, "Do not compact
-yet") and suppresses repeated warnings within a tier. These warnings do not interrupt a turn or
-clear context.
+The Claude hook warns after 32,000 tokens of growth (the early tier: delegate; do not manually
+trigger `/compact` solely for this early warning, letting normal harness auto-compaction handle
+routine pressure, updated 2026-11-30 per Issue #1105) and suppresses repeated warnings within a
+tier. These warnings do not interrupt a turn or clear context.
 
 **Tiers scale with the session's real wall (2026-11-21).** The hook computes the wall at run time
 (`compaction_wall`): min(configured window, the model's own window) less the 33k buffer. Configured:
@@ -71,10 +72,24 @@ compact tier derives from that wall:
 
 | Tier | Where | On a 267k wall | On a 967k wall (`[1m]`, no window) |
 |---|---|---|---|
-| early (delegate; never compact) | +32k growth from the floor | unchanged | unchanged |
-| boundary (once per session id: "at the next task completion, if work remains, run self-handoff Step 9 yourself") | wall - 80k (`BOUNDARY_HEADROOM`), never below 120k, never above the hard tier | 187k (was a fixed 120k) | 887k |
+| early (delegate; no manual `/compact`) | +32k growth from the floor | unchanged | unchanged |
+| boundary (once per session id: "at the next task completion, if work remains, run self-handoff Step 9 yourself"; long-lived roles prefer compaction + ledger) | wall - 80k (`BOUNDARY_HEADROOM`), never below 120k, never above the hard tier | 187k (was a fixed 120k) | 887k |
 | hard / ask | wall - 50k (`ASK_HEADROOM`), by total only; repeats while at/above hard tier (`ask_repeat`, every 60 s on `PostToolUse` and every `UserPromptSubmit`), plus full level-climb ask every 100k | 217k | 917k |
-| Hermes page | once per climb at the hard tier (`level >= 2`, 2026-11-24; `PAGE_TOTAL_MIN` 400k / `PAGE_GROWTH_MIN` +300k kept as fallback for huge windows), plus one ping if auto-compaction occurs after a missed hard handoff | 217k (once) + post-compact (once) | 917k (once) + post-compact (once) |
+| Hermes page | once per climb at the hard tier (`level >= 2`, 2026-11-24; `PAGE_TOTAL_MIN` 400k / `PAGE_GROWTH_MIN` +300k kept as fallback for huge windows), plus one ping if auto-compaction occurs after a missed hard handoff (skipped for long-lived roles) | 217k (once) + post-compact (once) | 917k (once) + post-compact (once) |
+
+**Long-lived roles (2026-11-30, Issue #1105).** Roles listed in `ADE_LONG_LIVED_ROLES` (comma-separated,
+case-insensitive, default `keeper`; an empty or whitespace value disables long-lived treatment so all
+seats receive standard handoff guidance; `*` is not a wildcard) prefer normal harness auto-compaction
+plus durable external ledger state over re-rolling into a fresh seat. The hook resolves the session's
+role with zero subprocesses: `ADE_ROLE` env first (launchers of initial long-lived seats that were not
+born from a handoff should export it), else a local scan of regular `handoff-*.json` files (`<= 256 KiB`,
+symlinks skipped) under `ADE_SELF_SESSION_STATE` (default `~/.local/state/djbclark-ade/self-session`)
+sorted newest-first for the first record whose `successor` matches the UUID-gated `PASEO_AGENT_ID`
+and carries `identity.labels["ade.role"]`; a positive match is cached per Claude session id in
+`~/.claude/state/context-nudges.json` (an empty result is not cached permanently). Long-lived seats
+receive compaction-first guidance at the boundary/hard/repeat tiers (without the mid-task handoff
+footer), send a role-aware Hermes notice instead of a Step 9 transfer page, and skip `handoff_due`
+recording and post-compaction overdue handoff reminders.
 
 A small configured window cannot loop handoffs (adversary L1, PR 862; queue #98, 2026-11-24): the hard
 tier never sits below `ASK_FLOOR` (80k, above a fresh session's own 46-71k), and a wall at or under it

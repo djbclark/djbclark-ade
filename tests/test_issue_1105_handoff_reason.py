@@ -13,7 +13,14 @@ sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import ade_self_session as ss  # noqa: E402
-from test_self_session import PRED, setup as self_session_setup  # noqa: F401,E402
+from test_self_session import (  # noqa: F401,E402
+    PRED,
+    isolated_claims,
+    isolated_net_resume_plist,
+    isolated_quota,
+    isolated_supervisor,
+    setup as self_session_setup,
+)
 
 
 def test_handoff_records_top_level_reason_and_defaults_to_empty_string(self_session_setup):
@@ -39,7 +46,21 @@ def test_handoff_omitted_reason_writes_empty_top_level_key(self_session_setup):
     assert rec["reason"] == ""
 
 
-@pytest.mark.parametrize("bad", ["", "   ", "line1\nline2", "has\x00nul", "x" * (ss.MESSAGE_LIMIT + 1)])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "line1\nline2",
+        "has\x00nul",
+        "csi\x9b31m",
+        "bidi\u202espoof",
+        "zwsp\u200bchar",
+        "bom\ufeffmark",
+        "surr\ud800gate",
+        "x" * (ss.MESSAGE_LIMIT + 1),
+    ],
+)
 def test_reason_ident_rejects_empty_multiline_control_or_oversized(bad):
     with pytest.raises(ss.SessionError):
         ss.reason_ident(bad)

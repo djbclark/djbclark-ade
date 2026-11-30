@@ -438,8 +438,10 @@ def reason_ident(value: str) -> str:
     """Validate a one-line handoff `--reason` motive (issue #1105)."""
     if not isinstance(value, str):
         raise SessionError('reason must be a non-empty single-line string')
-    if '\n' in value or '\r' in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise SessionError('reason must be a single line without control characters')
+    if ('\n' in value or '\r' in value
+            or any(not ch.isprintable() or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+            or _GOAL_BIDI_RE.search(value) is not None):
+        raise SessionError('reason must be a single line without control, bidi, or non-printable characters')
     cleaned = ' '.join(value.split())
     if not cleaned:
         raise SessionError('reason must be a non-empty single-line string')

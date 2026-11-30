@@ -98,6 +98,13 @@ History:
   (3) standalone non-Paseo / non-Herdr mode directs local `/self-handoff` Steps 0-7, skips Step 9,
   and lets the operator run `/new` + `/baton`.
 
+- 2026-11-30 (Issue #1105): aligned the early-tier compaction wording ("do not manually trigger
+  /compact solely for this early warning") and added long-lived role awareness (`ADE_ROLE`,
+  `ADE_LONG_LIVED_ROLES` default `keeper`, else zero-subprocess local `ADE_SELF_SESSION_STATE`
+  `handoff-*.json` lookup on `successor == PASEO_AGENT_ID`): long-lived roles prefer harness
+  auto-compaction + durable external ledger state over re-rolling, send a role-aware Hermes
+  notice, and skip `handoff_due` recording and post-compaction overdue handoff reminders.
+
 Measure: input + cache_creation + cache_read tokens of the newest usage block,
 i.e. the real context size (cache_read alone reads 0 after a cache miss).
 The early tier counts GROWTH since the floor (the hard and boundary tiers count the total): the first usage block of the session, or of
@@ -137,6 +144,7 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -696,16 +704,28 @@ def _role_from_self_session_records(agent_id):
     try:
         if not state_dir.is_dir():
             return ""
-        candidates = sorted(
-            state_dir.glob("handoff-*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )[:64]
-        for path in candidates:
-            try:
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > 262_144:
+        candidates = []
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.startswith("handoff-") and name.endswith(".json")):
                     continue
-                rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                    continue
+                candidates.append((st.st_mtime, Path(entry.path)))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, path in candidates:
+            try:
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                if agent_id not in raw_text:
+                    continue
+                rec = json.loads(raw_text)
             except Exception:
                 continue
             if not isinstance(rec, dict) or rec.get("successor") != agent_id:
@@ -725,10 +745,12 @@ def _resolve_session_role(session_state):
     env_role = os.environ.get("ADE_ROLE", "").strip().lower()
     if env_role:
         return env_role
-    if isinstance(session_state, dict) and isinstance(session_state.get("ade_role"), str):
-        return session_state["ade_role"]
-    role = _role_from_self_session_records(os.environ.get("PASEO_AGENT_ID", "").strip())
     if isinstance(session_state, dict):
+        cached = session_state.get("ade_role")
+        if isinstance(cached, str) and cached:
+            return cached
+    role = _role_from_self_session_records(os.environ.get("PASEO_AGENT_ID", "").strip())
+    if isinstance(session_state, dict) and role:
         session_state["ade_role"] = role
     return role
 
@@ -1389,8 +1411,8 @@ def _check_state(data, event, session_id, transcript_path):
             print(message, flush=True)
         for _, kind in messages:
             _log_nudge(session_id, event, level, total, growth, kind)
-            if kind == "ask":
-                # PR 108 embeds the mid-task note in every hard-tier message.
+            if kind == "ask" and not long_lived:
+                # PR 108 embeds the mid-task note in every standard hard-tier message.
                 _log_nudge(session_id, event, level, total, growth, "midtask")
 
     pinged_this_call = False
@@ -1399,7 +1421,14 @@ def _check_state(data, event, session_id, transcript_path):
             session_state["paged"] = True
             pinged_this_call = True
             repo = _repo_name(data)
-            if mode == "paseo":
+            if long_lived:
+                ping_msg = (
+                    f"{repo}: Claude Code context at ~{total // 1000}k/{wall // 1000}k "
+                    f"(+{growth // 1000}k since start or last compact, hard tier, "
+                    f"long-lived role '{role}'); guided to let auto-compaction handle "
+                    "routine pressure and keep durable state in its external ledger."
+                )
+            elif mode == "paseo":
                 ping_msg = (
                     f"{repo}: Claude Code context at ~{total // 1000}k/{wall // 1000}k "
                     f"(+{growth // 1000}k since start or last compact, hard handoff tier); "

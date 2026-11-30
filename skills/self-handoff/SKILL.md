@@ -321,6 +321,9 @@ owned Tier 1/Tier 2 checkpoint is durable and other writes/jobs are finished, th
   successor inherits your own level when Paseo reports one (an `auto` or unknown level launches with
   no flag); a lead that must run at `high` passes it explicitly or checks the successor's level after
   launch (2026-11-14).
+- Add `--reason "<one-line motive>"` to record the predecessor's motive for handing off as a
+  top-level `reason` field on the handoff record (separate from the successor's `ack.next_action`,
+  2026-11-30, Issue #1105).
 - Add repeatable `--worktree /abs/path` when your cwd is a non-Git parent managing multiple child git
   worktrees (2026-11-29): `handoff` records `intended_worktrees` with their HEADs and claim status,
   refuses fail-closed if an active (unexpired) claim is held by another owner (live or archived), and

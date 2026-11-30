@@ -2,6 +2,7 @@
 the hook's messages (2026-10-18 rewrite: the old tests asserted
 SOFT_THRESHOLD/HARD_THRESHOLD and a `hermes send` call the hook no longer has)."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1228,3 +1229,118 @@ def test_issue_1105_role_resolved_from_local_self_session_record_without_subproc
     assert "long-lived role 'keeper'" in out
     assert "instead of /compact" not in out
     assert pings == []
+
+
+def test_issue_1105_keeper_hard_page_is_role_aware_and_no_midtask_log(hook, tmp_path, monkeypatch):
+    """LOW-1: keeper hard tier emits a role-aware Hermes notice and does not log midtask."""
+    monkeypatch.setenv("ADE_ROLE", "keeper")
+    log_path = tmp_path / "nudges.jsonl"
+    monkeypatch.setattr(nudge, "LOG_PATH", log_path)
+    path = _transcript(tmp_path, 46_000, nudge.ASK_TOTAL, name="keeper-hard.jsonl")
+    out, pings = hook("s-keeper-hard", path)
+    assert "long-lived role 'keeper'" in out
+    assert len(pings) == 1
+    assert "long-lived role 'keeper'" in pings[0][1]
+    assert "Step 9 transfer" not in pings[0][1]
+    logged_kinds = [json.loads(ln)["kind"] for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert "ask" in logged_kinds
+    assert "midtask" not in logged_kinds
+
+
+def test_issue_1105_keeper_suppresses_shrink_compacted_and_preseeded_handoff_due(hook, tmp_path, monkeypatch):
+    """LOW-5: kills M12, M14, M15 (shrink branch, COMPACTED boundary branch, and pre-seeded handoff_due)."""
+    monkeypatch.setenv("ADE_ROLE", "keeper")
+    # 1. Shrink branch (no compact_boundary record) after reaching hard tier.
+    p_shrink = _transcript(tmp_path, 46_000, nudge.ASK_TOTAL, name="keeper-shrink.jsonl")
+    hook("s-k-shrink", p_shrink)
+    _append(p_shrink, _usage(90_000))
+    out_s, pings_s = hook("s-k-shrink", p_shrink)
+    assert "Post-compaction handoff due" not in out_s
+    assert hook.state()["s-k-shrink"].get("handoff_due") is None
+    assert pings_s == []
+
+    # 2. COMPACTED branch (compact_boundary with no preTokens / unknown floor).
+    p_comp = _transcript(tmp_path, 46_000, nudge.ASK_TOTAL, name="keeper-comp.jsonl")
+    hook("s-k-comp", p_comp)
+    _append(p_comp, json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\n" + _usage(95_000))
+    out_c, pings_c = hook("s-k-comp", p_comp)
+    assert "Post-compaction handoff due" not in out_c
+    assert hook.state()["s-k-comp"].get("handoff_due") is None
+    assert pings_c == []
+
+    # 3. Pre-seeded handoff_due in state file must stay suppressed on read for keeper (M12).
+    state = hook.state()
+    state["s-k-comp"]["handoff_due"] = {"at": 1, "peak": nudge.ASK_TOTAL, "wall": nudge.AUTO_COMPACT_WALL, "paged": False}
+    nudge._save_state(state)
+    _append(p_comp, _usage(100_000))
+    out_pre, pings_pre = hook("s-k-comp", p_comp)
+    assert "Post-compaction handoff due" not in out_pre
+    assert pings_pre == []
+
+
+def test_issue_1105_record_lookup_hardening_and_resilience(hook, tmp_path, monkeypatch):
+    """LOW-2 & LOW-5: kills M16-M19 (symlink skip, size cap, UUID gate, successor match, dangling symlink, >64 files)."""
+    monkeypatch.delenv("ADE_ROLE", raising=False)
+    state_dir = tmp_path / "self-session-hardening"
+    state_dir.mkdir()
+    monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(state_dir))
+
+    my_id = "33333333-3333-4333-8333-333333333333"
+    other_id = "44444444-4444-4444-8444-444444444444"
+
+    # M19: another agent's keeper record must NOT apply to my_id.
+    (state_dir / "handoff-other.json").write_text(
+        json.dumps({"successor": other_id, "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    assert nudge._role_from_self_session_records(my_id) == ""
+
+    # M16: symlinked record matching my_id must be skipped.
+    real_target = tmp_path / "real-keeper.json"
+    real_target.write_text(
+        json.dumps({"successor": my_id, "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    (state_dir / "handoff-symlink.json").symlink_to(real_target)
+    assert nudge._role_from_self_session_records(my_id) == ""
+
+    # M17: oversized (>256 KiB) record matching my_id must be skipped.
+    big_pad = "x" * 270_000
+    (state_dir / "handoff-oversize.json").write_text(
+        json.dumps({"successor": my_id, "pad": big_pad, "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    assert nudge._role_from_self_session_records(my_id) == ""
+
+    # M18: non-UUID agent id must be rejected even if a record has that literal successor value.
+    (state_dir / "handoff-badid.json").write_text(
+        json.dumps({"successor": "../../etc/passwd", "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    assert nudge._role_from_self_session_records("../../etc/passwd") == ""
+
+    # LOW-2a + LOW-2b: dangling symlink and >64 newer unrelated records must NOT hide a valid keeper record.
+    (state_dir / "handoff-dangling.json").symlink_to(tmp_path / "missing-target.json")
+    keeper_rec = state_dir / "handoff-my-keeper.json"
+    keeper_rec.write_text(
+        json.dumps({"successor": my_id, "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    os.utime(keeper_rec, (1_700_000_000, 1_700_000_000))
+    for i in range(70):
+        filler = state_dir / f"handoff-newer-{i:03d}.json"
+        filler.write_text(json.dumps({"successor": other_id}), encoding="utf-8")
+        os.utime(filler, (1_700_001_000 + i, 1_700_001_000 + i))
+    assert nudge._role_from_self_session_records(my_id) == "keeper"
+
+    # LOW-2c: an empty lookup does not stick permanently in session_state.
+    monkeypatch.setenv("PASEO_AGENT_ID", "55555555-5555-4555-8555-555555555555")
+    sess = {}
+    assert nudge._resolve_session_role(sess) == ""
+    assert "ade_role" not in sess
+    (state_dir / "handoff-late.json").write_text(
+        json.dumps({"successor": "55555555-5555-4555-8555-555555555555", "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    assert nudge._resolve_session_role(sess) == "keeper"
+    assert sess["ade_role"] == "keeper"
