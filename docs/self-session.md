@@ -504,7 +504,9 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `successor-window-unresolved`, no `name`). The result is `lead_window` in the record and in `finish`'s JSON: `state` `ok`;
    `rename-advised` with the exact `command` (`shlex.join` starting with the resolved absolute path of `ade-worker-run` beside
    `ade_self_session.py`, since `ade-worker-run` is not on `PATH` in a normal shell, plus `rename-lead --lead <successor id>`, also
-   printed on stderr); or `unknown` (with `reason`: window not listed, listing failed). When the preserved checkpoint's top YAML
+   printed on stderr); `skipped` (added 2026-11-29, #1095: no advice emitted when `record['repo_lead']` or `ade_lead_of.resolve_repo_lead`
+   identifies a different live repo lead — `reason: "not-repo-lead"` — or when the successor's workspace already holds another live
+   top-level peer agent such as a deliberately-named shared window — `reason: "shared-window"`); or `unknown` (with `reason`: window not listed, listing failed). When the preserved checkpoint's top YAML
    frontmatter (`---` ... `---`) carries a clean single `repo:` value (`repo` or `owner/repo` matching `ade_ws_names.REPO_RE` and
    fitting within `NAME_LIMIT`; multi-repo, malformed, missing, symlinked or unreadable files omit it without failing `finish`),
    `command` appends `--repo <repo>`. When `identity.title` is a non-placeholder, non-derived, non-bootstrap, non-`RETIRED`, non-bare-`LEAD <repo>`
