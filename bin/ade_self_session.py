@@ -2064,11 +2064,12 @@ class Service:
             raise SessionError('record must be a handoff-<uuid>.json transaction in this state directory')
         return 'handoff-' + ident(path.stem.removeprefix('handoff-'))
 
-    def _inspect_successor_dead(self, successor_id, *, strict=False):
+    def _inspect_successor_dead(self, successor_id, *, token=None, strict=True):
         """Return (is_dead, cause, info) for a recorded successor that never acknowledged.
 
-        Fails closed (returns (False, None, None) when strict=False, or raises when strict=True)
-        on any transient Paseo daemon/transport error so a live successor is never mistakenly superseded.
+        Fails closed (raises when strict=True, returns (False, None, None) when strict=False)
+        on any transient Paseo daemon/transport error, generic NOT_FOUND, non-boolean Archived,
+        or uncorroborated AGENT_NOT_FOUND so a live successor is never mistakenly superseded.
         """
         try:
             succ = ident(successor_id)
@@ -2078,8 +2079,14 @@ class Service:
             row = self.inspect(succ)
         except NativeError as error:
             code = error.info.get('code')
-            msg = (error.info.get('message') or '').lower()
-            if code in ('AGENT_NOT_FOUND', 'NOT_FOUND') or (error.outcome == 'refused' and 'not found' in msg):
+            if error.outcome == 'refused' and code == 'AGENT_NOT_FOUND':
+                if token is not None and not self.token_agents_absent(token):
+                    if strict:
+                        raise SessionError(
+                            'successor inspect returned AGENT_NOT_FOUND, but token-label probe '
+                            'did not confirm absence; preserve record'
+                        ) from None
+                    return False, None, None
                 return True, 'successor-missing-before-ack', {
                     'successor': succ,
                     'native_error': native_error_record('agent inspect', error),
@@ -2106,7 +2113,7 @@ class Service:
             if not self._can_act_for_predecessor(record):
                 raise SessionError('only predecessor or cross-agent requester reconciles an ambiguous creation')
             if record['status'] == 'awaiting-ack' and record.get('ack') is None and isinstance(record.get('successor'), str) and record['successor']:
-                dead, cause, info = self._inspect_successor_dead(record['successor'], strict=True)
+                dead, cause, info = self._inspect_successor_dead(record['successor'], token=record.get('token'), strict=True)
                 if dead:
                     record['status'] = 'successor-archived'
                     record['abandoned_successor'] = {
@@ -2220,6 +2227,8 @@ class Service:
                     or row.get('Cwd') != old['cwd'] or row.get('ParentAgentId') is not None
                     or row.get('PendingPermissions') != [] or row.get('Status') not in ('running', 'idle')):
                 raise SessionError('appointed lead identity or supported first-turn adapter unavailable')
+            if old.get('status') == 'successor-archived':
+                raise SessionError('unacknowledged successor was archived; run handoff to supersede rather than appoint')
             if old.get('status') not in ('archived', 'awaiting-ack', 'ack-pending-turn', 'acknowledged', 'first-turn-failed'):
                 raise SessionError('ambiguous native lifecycle outcome must be reconciled before appointment')
             completed = old['status'] == 'archived'

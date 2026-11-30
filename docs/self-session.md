@@ -245,10 +245,13 @@ records may omit the key, so readers must use `.get('reason', '')`). Since 2026-
 (`ADE-DEAD-HANDOFF-RECORD`), `accept` validates repository HEAD via `head_drift` (the same
 `git merge-base --is-ancestor` fast-forward rule `finish` uses): commits landing on a shared
 branch between `handoff` and `accept` no longer break acknowledgement; `record['head']` stays
-immutable while `accepted_head` and `head_advanced` record the fast-forwarded HEAD and commits,
+immutable while `accepted_head` records the HEAD observed at the *first* `accept` (sticky across
+repeated `accept` calls) and `head_advanced` records the latest fast-forward range and commits,
 and rewinds, rebases, git errors, or a cwd that became or stopped being a repository still fail
-closed. Likewise, when an unacknowledged (`ack: null`) `awaiting-ack` successor is archived or
-vanishes before `accept`, `reconcile` marks the record `status: "successor-archived"` (recording
+closed. Likewise, when an unacknowledged (`ack: null`) `awaiting-ack` successor is archived
+(`Archived: true`) or missing (`outcome == "refused"` with exact code `AGENT_NOT_FOUND`,
+corroborated by `agent ls --label ade.handoff=TOKEN` returning no agent), `reconcile` marks the
+record `status: "successor-archived"` (recording
 `abandoned_successor` and restoring any `HANDING OFF ...` title banner), and a subsequent `handoff`
 cleanly replaces the `successor-archived` record (preserving history under `abandoned_attempts` and
 inheriting role/title/worktrees/goal/reason) so the predecessor can launch a fresh successor without
@@ -392,13 +395,19 @@ Creation outcome (`handoff`'s `agent run`; 2026-11-15, ss-49):
 | `awaiting-ack` | Paseo returned an `agentId` | no | keeps working until `finish` | 0 |
 | `creation-refused` | Paseo refused with a code it raises before creating anything (`PRE_CREATE_REFUSAL_CODES`: `INVALID_OPTIONS`, `INVALID_LABEL`, `INVALID_ENV`, `MISSING_PROMPT`, `INVALID_THINKING_OPTION`, `INVALID_TIMEOUT`, `MISSING_PROVIDER`, `INVALID_PROVIDER`, `INVALID_MODEL`, `CONFLICTING_MODEL_OPTIONS`, `WORKSPACE_NOT_FOUND` (see the note below), `INVALID_OUTPUT_SCHEMA`), returned no agent id, and `agent ls --label ade.handoff=TOKEN` lists none: nothing was created | never (`reconcile` returns the record unchanged) | never replaced; keeps working | 3 |
 | `creation-unknown` | anything less certain: timeout, `OSERROR`, no error code, any other code (`AGENT_CREATE_FAILED`, `UNKNOWN_ERROR`, `DAEMON_*`, `INVALID_CODE`: Paseo also raises them after creating the agent, e.g. when the initial prompt fails), a labelled agent present or a failed label probe, unparsable output, a malformed receipt | yes, read `native_error`, then `reconcile` | kept until the outcome is known | 1 |
+| `successor-archived` | `reconcile` observed an unacknowledged (`ack: null`) `awaiting-ack` successor was `Archived: true` or missing (`AGENT_NOT_FOUND` corroborated by empty `ade.handoff=TOKEN` listing) | already reconciled (`reconcile` returns unchanged) | never replaced; keeps working (`HANDING OFF` title restored); re-run `handoff` to supersede | 0 (`reconcile`), 1 (`status`) |
 
 Note: `WORKSPACE_NOT_FOUND` stays `creation-unknown` in practice. On the `--workspace` path Paseo prints a text line (`Using workspace ...`) before its multi-line envelope, and `parse_envelope` reads no envelope after a text line (pre-existing; not changed here), so the failure reads as an unknown outcome.
 
-`creation-refused` is terminal and counts as dead everywhere: the send guard and `ade_lead_succession` read only
-`acknowledged`/`archive-unknown`/`archived` records, so a refused record never redirects a peer message and is no ledger
-link. Fix the `native_error` cause and run `handoff` again: unlike every other record, a `creation-refused` one is replaced by the
-new attempt (the earlier reason is kept as `refused_before`), but only after `agent ls --label ade.handoff=OLDTOKEN` lists no agent (else it is refused with "no create replayed"); a repeat of any other status still returns the record unchanged.
+`creation-refused` and `successor-archived` are terminal and count as dead everywhere: the send guard,
+`ade_lead_succession`, and `handed_off_predecessor_guard` ignore them (reading only active/completed
+handoff states), so neither redirects a peer message, forms a ledger link, or blocks the predecessor.
+`appoint` refuses `successor-archived` with a specific message directing `handoff`. Fix the cause and run
+`handoff` again: a `creation-refused` record is replaced by the new attempt (keeping `refused_before`)
+only after `agent ls --label ade.handoff=OLDTOKEN` lists no agent, and a `successor-archived` record is
+replaced by the new attempt (appending history under `abandoned_attempts` and inheriting role/title/
+worktrees/goal/reason); a repeat `handoff` of any other status (`awaiting-ack`, `acknowledged`, etc.)
+still returns the record unchanged with zero Paseo probes.
 
 Workspace pre-check: `handoff` reads `paseo workspace ls --json` before saving the intent. A
 failure there refuses with Paseo's reason and sends nothing. When the predecessor's
