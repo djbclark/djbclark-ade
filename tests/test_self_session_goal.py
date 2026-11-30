@@ -34,7 +34,10 @@ OPERATOR_GOAL = (
         ("goal: 'don''t clobber /goal'", "don't clobber /goal"),
         ("goal: keep shipping clean fixes # inline comment", "keep shipping clean fixes"),
         ("goal: >-\n  first line of goal\n  second line of goal", "first line of goal second line of goal"),
-        ("goal: |\n  line one\n  line two", "line one line two"),
+        ("goal: >2\n  folded indent goal", "folded indent goal"),
+        ("goal: |\n  line one\n  line two", "line one\nline two"),
+        ("goal: |+\n  keep one\n  keep two", "keep one\nkeep two"),
+        ("goal: | # note\n  literal body", "literal body"),
         ("goal: Safe \x1b[31mcolored\x1b[0m \u202egoal text", "Safe colored goal text"),
     ],
 )
@@ -52,6 +55,10 @@ def test_checkpoint_frontmatter_goal_extracts_verbatim(tmp_path, frontmatter, ex
         "---\ngoal: null\n---\n",
         "---\ngoal: ~\n---\n",
         "---\ngoal: \"\"\n---\n",
+        "---\ngoal: \"<verbatim active /goal text, or omit when none>\"\n---\n",
+        "---\ngoal: [a, b]\n---\n",
+        "---\ngoal: {k: v}\n---\n",
+        "---\ngoal: *alias\n---\n",
         "---\ngoal: one\ngoal: two\n---\n",
         "---\ngoal: \"unterminated\n---\n",
     ],
@@ -60,6 +67,13 @@ def test_checkpoint_frontmatter_goal_ignores_missing_null_or_malformed(tmp_path,
     cp = tmp_path / "cp.md"
     cp.write_text(content, encoding="utf-8")
     assert ss.checkpoint_frontmatter_goal(str(cp)) is None
+
+
+def test_checkpoint_frontmatter_goal_refuses_multiline_unquoted_plain_scalar(tmp_path):
+    cp = tmp_path / "plain_multi.md"
+    cp.write_text("---\ngoal: first part\n  second part\n---\n", encoding="utf-8")
+    with pytest.raises(ss.SessionError, match="multi-line unquoted plain scalar"):
+        ss.checkpoint_frontmatter_goal(str(cp))
 
 
 def test_checkpoint_frontmatter_goal_refuses_symlink_or_relative(tmp_path):

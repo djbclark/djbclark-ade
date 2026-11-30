@@ -396,17 +396,25 @@ def checkpoint_frontmatter_repo(checkpoint_path):
 GOAL_LIMIT = 1000
 _FRONTMATTER_GOAL_LINE = re.compile(r'^goal:[ \t]*(.*)$')
 _YAML_SINGLE_QUOTED = re.compile(r"^'((?:[^'\n]|'')*)'(?:[ \t]+#.*)?$")
+_YAML_BLOCK_HEADER = re.compile(r'^([|>])(?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$')
+_YAML_INDICATOR_PREFIX = frozenset(('[', '{', '&', '*', '!', '%', '@', '`'))
+_GOAL_PLACEHOLDER_RE = re.compile(r'^<[^>]*goal[^>]*>$', re.IGNORECASE)
 _GOAL_ANSI_OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 _GOAL_ANSI_CSI_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
 _GOAL_BIDI_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069]+')
 _GOAL_CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]+')
+_GOAL_CTRL_KEEP_NL_RE = re.compile(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]+')
 
 
-def _clean_goal_text(value: str) -> str:
-    """Strip terminal escape sequences, bidi overrides, and control chars while keeping prose verbatim."""
+def _clean_goal_text(value: str, *, preserve_newlines: bool = False) -> str:
+    """Strip terminal escape sequences, bidi overrides, and control chars while keeping prose intact."""
     s = _GOAL_ANSI_OSC_RE.sub('', value)
     s = _GOAL_ANSI_CSI_RE.sub('', s)
     s = _GOAL_BIDI_RE.sub('', s)
+    if preserve_newlines:
+        s = _GOAL_CTRL_KEEP_NL_RE.sub(' ', s)
+        lines = [' '.join(ln.split()) for ln in s.split('\n')]
+        return '\n'.join(ln for ln in lines if ln).strip()
     s = _GOAL_CTRL_RE.sub(' ', s)
     return ' '.join(s.split())
 
@@ -418,16 +426,21 @@ def goal_ident(value: str) -> str:
     cleaned = _clean_goal_text(value)
     if not cleaned:
         raise SessionError('goal must be a non-empty string')
+    if _GOAL_PLACEHOLDER_RE.fullmatch(cleaned):
+        raise SessionError('goal looks like an unedited template placeholder; supply the verbatim operator goal')
     if len(cleaned) > GOAL_LIMIT:
         raise SessionError(f'goal must be at most {GOAL_LIMIT} characters')
     return cleaned
 
 
 def checkpoint_frontmatter_goal(checkpoint_path):
-    """Extract a verbatim standing `/goal` from top-of-file YAML frontmatter (`goal:`), else None.
+    """Extract a standing `/goal` from top-of-file YAML frontmatter (`goal:`), else None.
 
-    Supports single-line quoted/unquoted values and YAML folded/literal block scalars (`>`, `>-`, `|`, `|-`).
-    Symlinks, missing/unreadable/oversized files, null/empty values, and duplicate `goal:` keys return None.
+    Supports single-line quoted/unquoted values and YAML 1.2 block scalars (`|` / `>` with optional chomp/indent
+    indicators and trailing `#` comments; literal `|` blocks preserve line breaks, folded `>` blocks fold to spaces).
+    Symlinks, missing/unreadable/oversized (>1 MiB) files, null/empty/placeholder values, YAML collection/alias
+    indicators, and duplicate `goal:` keys return None. Raises `SessionError` on oversized goal values (> `GOAL_LIMIT`)
+    or multi-line unquoted plain scalars so an operator's wording is never silently truncated.
     """
     if not isinstance(checkpoint_path, str) or not checkpoint_path:
         return None
@@ -457,17 +470,20 @@ def checkpoint_frontmatter_goal(checkpoint_path):
             idx += 1
             continue
         raw = m.group(1).strip()
-        if raw in ('>', '>-', '|', '|-'):
+        bm = _YAML_BLOCK_HEADER.fullmatch(raw)
+        if bm:
+            style = bm.group(1)
             block = []
             idx += 1
             while idx < end and (lines[idx][:1] in (' ', '\t') or not lines[idx].strip()):
                 if lines[idx].strip():
                     block.append(lines[idx].strip())
                 idx += 1
-            matches.append((' '.join(block), True))
+            joined = '\n'.join(block) if style == '|' else ' '.join(block)
+            matches.append((joined, True, style == '|'))
             continue
         if not raw:
-            matches.append(('', False))
+            matches.append(('', False, False))
             idx += 1
             continue
         quoted = False
@@ -486,14 +502,27 @@ def checkpoint_frontmatter_goal(checkpoint_path):
                 return None
             val, quoted = qm.group(1).replace("''", "'"), True
         else:
+            if raw[0] in _YAML_INDICATOR_PREFIX:
+                return None
+            # Refuse a multi-line unquoted plain scalar rather than silently truncating to line 1.
+            nxt = idx + 1
+            while nxt < end and not lines[nxt].strip():
+                nxt += 1
+            if nxt < end and lines[nxt][:1] in (' ', '\t') and not lines[nxt].lstrip().startswith('#'):
+                raise SessionError(
+                    'checkpoint frontmatter goal uses a multi-line unquoted plain scalar; '
+                    'use a quoted string or YAML block scalar (`>` or `|`) so no lines are lost'
+                )
             val = re.sub(r'[ \t]+#.*$', '', raw).strip()
-        matches.append((val, quoted))
+        matches.append((val, quoted, False))
         idx += 1
     if len(matches) != 1:
         return None
-    val, quoted = matches[0]
-    cleaned = _clean_goal_text(val)
+    val, quoted, preserve_nl = matches[0]
+    cleaned = _clean_goal_text(val, preserve_newlines=preserve_nl)
     if not cleaned or (not quoted and cleaned.lower() in _FRONTMATTER_NULLS):
+        return None
+    if _GOAL_PLACEHOLDER_RE.fullmatch(cleaned):
         return None
     if len(cleaned) > GOAL_LIMIT:
         raise SessionError(
@@ -1349,6 +1378,8 @@ class Service:
             retry_history = []
             excluded = []
             retry_title = None
+            inherited_goal = None
+            inherited_goal_source = None
             if (isinstance(existing, dict) and existing.get('status') == 'creation-refused'
                     and existing.get('home') == str(self.home) and existing.get('kind') == 'handoff'
                     and existing.get('predecessor') == predecessor and existing.get('successor') is None
@@ -1375,8 +1406,8 @@ class Service:
                     if inherited_wts:
                         explicit_worktrees = inherited_wts
                 if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
-                    with contextlib.suppress(SessionError):
-                        explicit_goal = goal_ident(existing['goal'])
+                    inherited_goal = existing['goal']
+                    inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1403,8 +1434,8 @@ class Service:
                     if inherited_wts:
                         explicit_worktrees = inherited_wts
                 if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
-                    with contextlib.suppress(SessionError):
-                        explicit_goal = goal_ident(existing['goal'])
+                    inherited_goal = existing['goal']
+                    inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -1584,13 +1615,21 @@ class Service:
                     'explicit --goal does not match checkpoint frontmatter goal; '
                     'keep one authoritative verbatim goal source'
                 )
-            carried_goal = explicit_goal if explicit_goal is not None else fm_goal
+            if explicit_goal is not None:
+                carried_goal = explicit_goal
+                carried_goal_source = 'requested+checkpoint' if fm_goal is not None else 'requested'
+            elif fm_goal is not None:
+                carried_goal = fm_goal
+                carried_goal_source = 'checkpoint'
+            elif inherited_goal is not None:
+                carried_goal = inherited_goal
+                carried_goal_source = inherited_goal_source or 'requested'
+            else:
+                carried_goal = None
+                carried_goal_source = None
             if carried_goal is not None:
                 record['goal'] = carried_goal
-                record['goal_source'] = (
-                    'requested+checkpoint' if (explicit_goal is not None and fm_goal is not None)
-                    else ('requested' if explicit_goal is not None else 'checkpoint')
-                )
+                record['goal_source'] = carried_goal_source
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
