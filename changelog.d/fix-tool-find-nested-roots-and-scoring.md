@@ -1,0 +1,2 @@
+### Fixed
+- `bin/tool-index` and `bin/tool-find` (`bin/ade_tool_index.py`) now walk nested `bin/`, `tools/`, `helpers/`, and `agents/` subtrees up to `--max-depth` (default `6`, `followlinks=False`, skipping `*-worktrees` and `test_*.py`), upgrade `tool-find` ranking to stopword-filtered keyword + English stem + IDF-weighted overlap with description length normalization (fixing blind natural-language queries), state plainly in `tool-find --help` that search is keyword/stem rather than semantic, and add a blind problem-worded acceptance test suite (#1090).

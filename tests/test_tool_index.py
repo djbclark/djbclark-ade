@@ -277,3 +277,87 @@ def test_r2_adversary_regressions(tmp_path: Path) -> None:
         capture_output=True, text=True, check=False,
     )
     assert r_lim.returncode == 2
+
+
+def test_nested_repo_roots_max_depth_and_test_file_skip(tmp_path: Path) -> None:
+    """Nested tools/, helpers/, and agents/ subtrees are discovered (techno-euphora layout),
+    bounded by --max-depth, skipping test_*.py and symlinked directories."""
+    repo = tmp_path / "myrepo"
+    _write_exec(
+        repo / "agents" / "state" / "check-open-items.py",
+        '#!/usr/bin/env python3\n"""Wake an IDLE lead that still has an unblocked open item in the ledger."""\n',
+    )
+    (repo / "agents" / "state" / "test_check_open_items.py").write_text(
+        '"""Regression tests for check-open-items."""\n', encoding="utf-8"
+    )
+    _write_exec(
+        repo / "agents" / "state" / "heartbeat" / "tick.py",
+        '#!/usr/bin/env python3\n"""Periodic heartbeat tick for background seats."""\n',
+    )
+    _write_exec(
+        repo / "projects" / "alpha" / "tools" / "peer-comms" / "peer_mail.py",
+        '#!/usr/bin/env python3\n"""Send and read structured peer mail messages."""\n',
+    )
+    _write_exec(
+        repo / "projects" / "alpha" / "research" / "notes" / "helpers" / "check-citations.py",
+        '#!/usr/bin/env python3\n"""Verify report citations match source files."""\n',
+    )
+    # Symlinked directory must not be traversed.
+    outside = tmp_path / "outside_tools"
+    _write_exec(outside / "sneaky.py", '#!/usr/bin/env python3\n"""Should not be indexed via symlink dir."""\n')
+    (repo / "tools").symlink_to(outside)
+
+    idx = ti.build_index(repos=[repo])
+    names = {t["name"] for t in idx["tools"]}
+    assert "check-open-items.py" in names
+    assert "tick.py" in names
+    assert "peer_mail.py" in names
+    assert "check-citations.py" in names
+    assert "test_check_open_items.py" not in names
+    assert "sneaky.py" not in names
+
+    # Depth 2 misses deeper projects/alpha/research/notes/helpers/check-citations.py.
+    shallow = ti.build_index(repos=[repo], max_depth=2)
+    shallow_names = {t["name"] for t in shallow["tools"]}
+    assert "check-open-items.py" in shallow_names
+    assert "check-citations.py" not in shallow_names
+
+    # Blind query phrased as problem (not naming script) finds check-open-items.py first.
+    hits = ti.search_index(idx, "check the open items ledger for an idle lead", limit=3)
+    assert hits and hits[0]["name"] == "check-open-items.py"
+
+    # --max-depth 0 exits 2.
+    r_bad = subprocess.run(
+        [sys.executable, str(TOOL_INDEX), "--repo", str(repo), "--max-depth", "0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode == 2
+
+
+def test_blind_problem_worded_acceptance_queries_and_honest_help() -> None:
+    """Acceptance suite: real problem-worded queries (never naming the target tool) rank expected
+    ADE tools in top 3, and `tool-find --help` states plainly that search is keyword/stem (not semantic)."""
+    idx = ti.build_index(repos=[ROOT])
+    blind_cases = [
+        ("make sure every quote in a summary actually appears in the transcript it cites", "ade-handoff-verify"),
+        ("verify wake file grammar and pointers", "ade-handoff-verify"),
+        ("lint always-loaded agent instruction files for duplicate blocks or retired terms", "instruction-lint"),
+        ("safely re-archive retired agents that Paseo un-archived", "ade-archive-retired"),
+        ("request clean non-forced Paseo agent archives for finishing sessions", "ade-request-archive"),
+        ("wait for GitHub pull request checks or reviews via event streams", "gh-pr-wait"),
+        ("find Agent-tool sub-agents that died mid-run with working report stub", "ade-subagent-stalls"),
+        ("list every untriaged finding from an AI reviewer bot on a pull request", "review-bot-findings"),
+        ("git front door for a workspace another agent owns", "ade-git-guard"),
+    ]
+    for query, expected in blind_cases:
+        hits = ti.search_index(idx, query, limit=3)
+        top_names = [h["name"] for h in hits]
+        assert expected in top_names, f"query={query!r} expected {expected!r} in top 3, got {top_names}"
+
+    r_help = subprocess.run(
+        [sys.executable, str(TOOL_FIND), "--help"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_help.returncode == 0
+    assert "NOT semantic" in r_help.stdout
+
