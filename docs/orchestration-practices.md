@@ -291,6 +291,12 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    messages report no later delivery, so only the peer's `ack <your id>` proves it. Treat any other `.status` (and a
    pending card / non-steerable busy target from `paseo agent inspect`) as not delivered. `paseo send`'s own `$?` is
    never read as delivery (it exits 0 for every status).
+   - **Deadline-bound peer handoffs (2026-11-29 incident):** a plain `paseo send --json --no-wait` to a running peer
+     queues until that peer's current turn ends, which can outlast an operator ACK deadline. Whenever a peer handoff
+     carries an ACK deadline, record the original send time and correlation token, distinguish `queued` from
+     `acknowledged`, and if the ACK goes overdue inspect the recipient first (`paseo agent inspect`): send **one**
+     short `--behavior steer` reminder pointing at the already-queued handoff only if the recipient is still
+     `running` (or a plain send if `idle`) — never duplicate the full handoff or restart the session.
 3. Ask for the named ack whenever delivery matters: put `Please reply: ack <your id>` in the text and pass
    `--no-wait` (without it a send to a busy peer blocked over nine minutes, 2026-11-08). Always ask on first contact;
    read your own inbox for it; re-send when none arrives; report a peer you cannot reach to the operator.

@@ -40,6 +40,9 @@ TAIL_LIMIT = 512
 ARCHIVE_REQUEST_DIR_ENV = "ADE_ARCHIVE_REQUEST_DIR"
 LW_STATE_DIR_ENV = "LW_STATE_DIR"
 SUPERVISOR_STATE_ENV = "ADE_SUPERVISOR_STATE_DIR"
+HERDR_PANE_ENV = "HERDR_PANE_ID"
+HERDR_BIN_ENV = "ADE_HERDR_BIN"
+HERDR_TERMINAL_LABEL = "ade.herdr-terminal"
 DEFAULT_ARCHIVE_REQUEST_REL = Path(".local/state/djbclark-ade/archive-requests")
 DEFAULT_LW_STATE_REL = Path(".local/state/load-watch")
 DEFAULT_SUPERVISOR_STATE_REL = Path(".local/state/djbclark-ade/supervisor")
@@ -253,6 +256,7 @@ class ArchiveRequestService:
         lw_state_dir: Path | None = None,
         supervisor_state_dir: Path | None = None,
         paseo_bin: str = "paseo",
+        herdr_bin: str | None = None,
         load_watch_bin: Path | str | None = None,
         env: dict[str, str] | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -270,6 +274,7 @@ class ArchiveRequestService:
             (supervisor_state_dir or default_supervisor_state_dir(self.env)).expanduser().resolve()
         )
         self.paseo_bin = paseo_bin
+        self.herdr_bin = herdr_bin or (self.env.get(HERDR_BIN_ENV) or "").strip() or "herdr"
         self.load_watch_bin = (
             Path(load_watch_bin) if load_watch_bin is not None else default_load_watch_bin()
         )
@@ -530,13 +535,125 @@ class ArchiveRequestService:
             return False, msg
         return True, ""
 
+    def _resolve_bound_herdr_caller(self, pane_id: str) -> str:
+        """Fail-closed lookup of a single live Paseo binding for a bound Herdr agent pane.
+
+        Never creates a new binding and never guesses when multiple live bindings match.
+        """
+        try:
+            herdr_proc = self._run_cmd([self.herdr_bin, "agent", "list", "--json"], env=self.env, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ArchiveRequestRefused(
+                f"caller has {HERDR_PANE_ENV}={pane_id} but no PASEO_AGENT_ID, and herdr lookup failed: {exc}"
+            ) from None
+        if herdr_proc.returncode != 0:
+            detail = bounded_text(herdr_proc.stderr or herdr_proc.stdout)
+            raise ArchiveRequestRefused(
+                f"caller has {HERDR_PANE_ENV}={pane_id} but no PASEO_AGENT_ID, and `herdr agent list --json` "
+                f"exited {herdr_proc.returncode}" + (f": {detail}" if detail else "")
+            )
+        try:
+            herdr_parsed = json.loads(herdr_proc.stdout)
+        except ValueError:
+            raise ArchiveRequestRefused(
+                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list --json` returned non-JSON output"
+            ) from None
+        result_obj = herdr_parsed.get("result") if isinstance(herdr_parsed, dict) else None
+        raw_agents = result_obj.get("agents") if isinstance(result_obj, dict) else None
+        if not isinstance(raw_agents, list):
+            raise ArchiveRequestRefused(
+                f"caller has {HERDR_PANE_ENV}={pane_id} but `herdr agent list --json` returned an unexpected shape"
+            )
+        matches = [
+            row
+            for row in raw_agents
+            if isinstance(row, dict) and str(row.get("pane_id") or "").strip() == pane_id
+        ]
+        if not matches:
+            raise ArchiveRequestRefused(
+                f"caller has {HERDR_PANE_ENV}={pane_id} with no live Herdr agent (plain shell or unknown pane)"
+            )
+        if len(matches) > 1:
+            raise ArchiveRequestRefused(
+                f"ambiguous Herdr agent list for pane {pane_id} ({len(matches)} matches); refusing to guess"
+            )
+        agent_kind = str(matches[0].get("agent") or "").strip()
+        terminal_id = str(matches[0].get("terminal_id") or "").strip()
+        if (
+            not agent_kind
+            or not terminal_id
+            or terminal_id.startswith("-")
+            or any(c.isspace() or c in "=," for c in terminal_id)
+        ):
+            raise ArchiveRequestRefused(
+                f"Herdr pane {pane_id} has incomplete or invalid agent metadata "
+                f"(agent={agent_kind!r}, terminal_id={terminal_id!r}); refusing to guess"
+            )
+        expected_provider = "herdr-pi" if agent_kind == "pi" else "herdr-generic"
+
+        try:
+            ls_proc = self._run_cmd(
+                [self.paseo_bin, "ls", "-g", "--label", f"{HERDR_TERMINAL_LABEL}={terminal_id}", "--json"],
+                env=self._paseo_env(),
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PaseoUnavailableError(f"paseo ls for Herdr binding failed: {exc}") from None
+        if ls_proc.returncode != 0:
+            detail = bounded_text(ls_proc.stderr or ls_proc.stdout)
+            raise PaseoUnavailableError(
+                f"paseo ls for Herdr terminal {terminal_id} exited {ls_proc.returncode}"
+                + (f": {detail}" if detail else "")
+            )
+        try:
+            rows = json.loads(ls_proc.stdout)
+        except ValueError:
+            raise PaseoUnavailableError("paseo ls for Herdr binding returned non-JSON output") from None
+        if not isinstance(rows, list):
+            raise PaseoUnavailableError("paseo ls for Herdr binding did not return a JSON list")
+
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            aid = str(row.get("id") or "").strip()
+            if not aid or aid in seen:
+                continue
+            if row.get("archived") is True or str(row.get("status") or "").strip().lower() == "archived":
+                continue
+            row_provider = str(row.get("provider") or "").strip()
+            if row_provider.split("/", 1)[0] != expected_provider:
+                continue
+            row_labels = row.get("labels")
+            if isinstance(row_labels, dict) and str(row_labels.get(HERDR_TERMINAL_LABEL) or "").strip() != terminal_id:
+                continue
+            seen.add(aid)
+            candidates.append(aid)
+
+        if not candidates:
+            raise ArchiveRequestRefused(
+                f"Herdr pane {pane_id} (terminal {terminal_id}) has no active Paseo {expected_provider} binding"
+            )
+        if len(candidates) > 1:
+            short_ids = ", ".join(c[:7] for c in candidates)
+            raise ArchiveRequestRefused(
+                f"ambiguous Paseo binding for Herdr pane {pane_id} (terminal {terminal_id}): "
+                f"{len(candidates)} live {expected_provider} agents ({short_ids}); refusing to guess"
+            )
+        return validate_uuid(candidates[0], "bound herdr caller agent id")
+
     def resolve_caller(self, explicit_self: str | None = None) -> str:
         raw = explicit_self if explicit_self is not None else self.env.get("PASEO_AGENT_ID")
-        if not raw or not raw.strip():
-            raise ArchiveRequestRefused(
-                "caller is not a Paseo agent: PASEO_AGENT_ID is not set (pass --self ID only for testing)"
-            )
-        return validate_uuid(raw, "caller agent id")
+        if raw and raw.strip():
+            return validate_uuid(raw, "caller agent id")
+        if explicit_self is None:
+            herdr_pane = (self.env.get(HERDR_PANE_ENV) or "").strip()
+            if herdr_pane:
+                return self._resolve_bound_herdr_caller(herdr_pane)
+        raise ArchiveRequestRefused(
+            "caller is not a Paseo agent: PASEO_AGENT_ID is not set (pass --self ID only for testing)"
+        )
 
     def resolve_target(
         self,
@@ -716,9 +833,12 @@ class ArchiveRequestService:
         if explicit_self is not None or self.env.get("PASEO_AGENT_ID"):
             caller_id = self.resolve_caller(explicit_self)
         elif not all_requests:
-            raise ArchiveRequestRefused(
-                "sweep requires PASEO_AGENT_ID (or --self ID) to check target ownership; pass --all only as the watch lead"
-            )
+            if (self.env.get(HERDR_PANE_ENV) or "").strip():
+                caller_id = self.resolve_caller(None)
+            else:
+                raise ArchiveRequestRefused(
+                    "sweep requires PASEO_AGENT_ID (or --self ID) to check target ownership; pass --all only as the watch lead"
+                )
 
         # Fail closed if the standing watcher record or its succession ledger is broken/cyclic.
         watcher_ids: set[str] = set()

@@ -778,7 +778,15 @@ action before ending its turn:
 ```
 
 1. **Caller & standing-watcher guard.** Resolves the caller's full lowercase UUID
-   from `$PASEO_AGENT_ID` (or `--self ID` for testing), verifies it via
+   from `$PASEO_AGENT_ID` (or `--self ID` for testing). When `$PASEO_AGENT_ID` is
+   unset inside a bound Herdr agent pane (`$HERDR_PANE_ID` set; added 2026-11-29),
+   resolves the pane's `terminal_id` via `herdr agent list --json` and looks up
+   a single live non-archived Paseo binding via
+   `paseo ls -g --label ade.herdr-terminal=<terminal_id> --json` matching the
+   expected provider (`herdr-pi` or `herdr-generic`), failing closed with exit 4
+   if Herdr lookup fails, the pane is a plain shell, or zero/multiple bindings
+   exist (never creates a binding and never guesses; `sweep --all` from a plain
+   Herdr operator shell keeps working without a binding). Verifies the caller via
    `paseo agent inspect <self> --json`, and refuses if missing, invalid, already
    archived, or if the caller holds the registered standing watch/unstick role
    (`bin/load-watch watcher show --json`, mirroring `skills/loose/SKILL.md` Rule 4).
