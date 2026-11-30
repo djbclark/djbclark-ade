@@ -125,8 +125,12 @@ _WAKE_DEFAULT_GRAMMAR = (
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\s+"
     r"(?:[0-9a-f]{8}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):"
 )
-_WAKE_GRAMMAR_MARKER_RE = re.compile(r"<!--\s*wakecheck:grammar\s+(.+?)\s*-->")
-_WAKE_POINTER_RE = re.compile(r"\bactivity\s+(N/M|\d+/\d+|\d+)\b")
+# Marker must be standalone on its line (0-3 leading spaces), so inline prose examples
+# and 4-space indented code blocks do not trigger false duplicate markers.
+_WAKE_GRAMMAR_MARKER_RE = re.compile(r"^ {0,3}<!--\s*wakecheck:grammar\s+(.+?)\s*-->\s*$")
+# Case-insensitive pointer match for `<n>/<m>` and `N/M` placeholders without firing on
+# ordinary prose like "activity 3 times".
+_WAKE_POINTER_RE = re.compile(r"\bactivity\s+(N/M|\d+/\d+)\b", re.IGNORECASE)
 # Only a full ISO timestamp can be confused with a wake entry; bare dates in wrapped
 # continuations are never warned on (clean run must be empty).
 _WAKE_DATE_LEAD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
@@ -134,7 +138,7 @@ _WAKE_NAIVE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _WAKE_UPDATE_COUNT_RE = re.compile(r'updateCount["\s:=]+(\d+)')
 _WAKE_SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
 _WAKE_QUOTED_RE = re.compile(r'"([^"\n]{1,400})"')
-_WAKE_FIELD_LINE_RE = re.compile(r"^[a-z_]{3,}:\s")
+_WAKE_FIELD_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]\s+|>\s*)?[A-Za-z_][A-Za-z0-9_-]{2,}:\s")
 
 
 @dataclass(frozen=True)
@@ -1325,9 +1329,69 @@ def _check_pointer_target(
 
 
 def _wake_normalise(text: str) -> str:
-    """Collapse whitespace and literal backslash-n/t sequences for substring comparison."""
-    text = text.replace("\\n", " ").replace("\\t", " ")
+    """Collapse whitespace, smart quotes, and literal backslash-n/t sequences for substring comparison."""
+    text = (
+        text.replace("\\n", " ")
+        .replace("\\t", " ")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
     return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _iter_json_strings(obj: Any) -> List[str]:
+    """Iteratively extract decoded string values from a parsed JSON object (no recursion depth risk)."""
+    out: List[str] = []
+    stack: List[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return out
+
+
+def _parse_dump_for_wake(body: str) -> Tuple[List[str], Optional[int]]:
+    """Return normalized searchable corpora for a single dump and its top-level/header updateCount."""
+    corpora: List[str] = [_wake_normalise(body)]
+    count: Optional[int] = None
+    stripped = body.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(body)
+        except (ValueError, RecursionError):
+            parsed = None
+        if parsed is not None:
+            if isinstance(parsed, dict):
+                for key in ("updateCount", "update_count"):
+                    val = parsed.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        count = val
+                        break
+            decoded = _iter_json_strings(parsed)
+            for s in decoded:
+                if s.strip():
+                    corpora.append(_wake_normalise(s))
+            return corpora, count
+    # Plain-text dump: read updateCount from the header (first 20 non-empty lines) only,
+    # never from arbitrary message body text.
+    seen_non_empty = 0
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        seen_non_empty += 1
+        m = _WAKE_UPDATE_COUNT_RE.search(line)
+        if m and len(m.group(1)) <= MAX_LINE_DIGITS:
+            count = int(m.group(1))
+            break
+        if seen_non_empty >= 20:
+            break
+    return corpora, count
 
 
 def _wake_entry_dict(path: Path, finding: Finding) -> Dict[str, Any]:
@@ -1359,7 +1423,7 @@ def _check_wake_file(
     for lineno, line, kind in classified:
         if kind != "prose":
             continue
-        m = _WAKE_GRAMMAR_MARKER_RE.search(line)
+        m = _WAKE_GRAMMAR_MARKER_RE.match(line)
         if m:
             markers.append((lineno, m.group(1).strip()))
 
@@ -1409,7 +1473,7 @@ def _check_wake_file(
             return 0
         try:
             grammar = re.compile(source)
-        except re.error as exc:
+        except (re.error, OverflowError, RecursionError, ValueError) as exc:
             findings.append(
                 _wake_entry_dict(
                     path,
@@ -1681,10 +1745,10 @@ def verify_wake_and_index(
         )
         dump_digests.add(hashlib.sha256(raw).hexdigest().lower())
         body = raw.decode("utf-8", errors="replace")
-        dump_norms.append(_wake_normalise(body))
-        for m in _WAKE_UPDATE_COUNT_RE.findall(body):
-            if len(m) <= MAX_LINE_DIGITS:
-                update_counts.add(int(m))
+        corpora, dump_count = _parse_dump_for_wake(body)
+        dump_norms.extend(corpora)
+        if dump_count is not None:
+            update_counts.add(dump_count)
 
     findings: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
