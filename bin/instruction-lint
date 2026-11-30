@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""instruction-lint: read-only lint for agent instruction files (issue 284, 2026-11-04; ref scanner #1086, 2026-11-29).
+"""instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees).
+Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, or stale directory trees in AGENTS.md, CLAUDE.md, and GEMINI.md rules files.
 
     instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--json] [--strict] [FILE...]
 
