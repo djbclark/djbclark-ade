@@ -98,13 +98,15 @@ def _stem(tok: str) -> str:
         return tok[:-3] + "y"
     if len(tok) > 5 and tok.endswith("ied"):
         return tok[:-3] + "y"
-    if len(tok) > 5 and tok.endswith("ing"):
+    if len(tok) > 6 and tok.endswith("ing"):
         return tok[:-3]
-    if len(tok) > 4 and tok.endswith("ers"):
+    if len(tok) > 5 and tok.endswith("ers"):
         return tok[:-3]
     if len(tok) > 4 and tok.endswith("ed"):
         return tok[:-2]
-    if len(tok) > 4 and tok.endswith("es") and not tok.endswith(("ses", "xes", "zes")):
+    if len(tok) > 4 and tok.endswith(("ses", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("es"):
         return tok[:-1]
     if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
         return tok[:-1]
@@ -348,12 +350,22 @@ def _parse_tool_metadata(path: Path, raw: bytes, executable: bool) -> dict[str, 
     }
 
 
-def _discover_repo_tool_dirs(repo: Path, *, max_depth: int = DEFAULT_MAX_DEPTH) -> list[Path]:
+def _discover_repo_tool_dirs(
+    repo: Path,
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> list[Path]:
     """Walk `repo` safely (followlinks=False, bounded to `max_depth`) to find nested bin/, tools/, helpers/, and agents/ tool dirs."""
     found: list[Path] = []
     repo_str = os.fspath(repo)
+
+    def _on_walk_err(exc: OSError) -> None:
+        if unreadable_out is not None:
+            unreadable_out.append({"path": str(exc.filename or repo_str), "error": str(exc.strerror or exc)})
+
     try:
-        for dirpath, dirnames, _ in os.walk(repo_str, topdown=True, followlinks=False):
+        for dirpath, dirnames, _ in os.walk(repo_str, topdown=True, onerror=_on_walk_err, followlinks=False):
             rel = os.path.relpath(dirpath, repo_str)
             parts = () if rel == "." else tuple(Path(rel).parts)
             depth = len(parts)
@@ -369,15 +381,20 @@ def _discover_repo_tool_dirs(repo: Path, *, max_depth: int = DEFAULT_MAX_DEPTH) 
                 d for d in dirnames
                 if d not in _SKIP_WALK_DIRS
                 and not d.startswith(".")
-                and not d.endswith("-wt")
+                and not d.endswith(("-wt", "-worktrees"))
                 and not os.path.islink(os.path.join(dirpath, d))
             )
-    except OSError:
-        pass
+    except OSError as exc:
+        _on_walk_err(exc)
     return found
 
 
-def _default_roots(home: Path, *, max_depth: int = DEFAULT_MAX_DEPTH) -> tuple[list[Path], list[Path]]:
+def _default_roots(
+    home: Path,
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> tuple[list[Path], list[Path]]:
     tool_dirs: list[Path] = []
     for parent_name in ("src", "ops"):
         parent = home / parent_name
@@ -392,7 +409,7 @@ def _default_roots(home: Path, *, max_depth: int = DEFAULT_MAX_DEPTH) -> tuple[l
                 continue
             if not child.is_dir():
                 continue
-            tool_dirs.extend(_discover_repo_tool_dirs(child, max_depth=max_depth))
+            tool_dirs.extend(_discover_repo_tool_dirs(child, max_depth=max_depth, unreadable_out=unreadable_out))
 
     skill_dirs: list[Path] = []
     for rel in (
@@ -407,14 +424,19 @@ def _default_roots(home: Path, *, max_depth: int = DEFAULT_MAX_DEPTH) -> tuple[l
     return tool_dirs, skill_dirs
 
 
-def _repo_roots(repos: Sequence[Path], *, max_depth: int = DEFAULT_MAX_DEPTH) -> tuple[list[Path], list[Path]]:
+def _repo_roots(
+    repos: Sequence[Path],
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    unreadable_out: list[dict[str, str]] | None = None,
+) -> tuple[list[Path], list[Path]]:
     tool_dirs: list[Path] = []
     skill_dirs: list[Path] = []
     for repo in repos:
         r = repo.expanduser()
         if not r.is_dir():
             raise ToolIndexError(f"--repo directory does not exist: {r}")
-        tool_dirs.extend(_discover_repo_tool_dirs(r, max_depth=max_depth))
+        tool_dirs.extend(_discover_repo_tool_dirs(r, max_depth=max_depth, unreadable_out=unreadable_out))
         sk = r / "skills"
         if sk.is_dir():
             skill_dirs.append(sk)
@@ -424,6 +446,13 @@ def _repo_roots(repos: Sequence[Path], *, max_depth: int = DEFAULT_MAX_DEPTH) ->
 def _snake_module_name(name: str) -> str:
     base = name[:-3] if name.endswith(".py") else name
     return base.replace("-", "_") + ".py"
+
+
+def _path_within_any(real_path: str, allowed_roots: Sequence[str]) -> bool:
+    for root in allowed_roots:
+        if real_path == root or real_path.startswith(root + os.sep):
+            return True
+    return False
 
 
 def build_index(
@@ -440,23 +469,31 @@ def build_index(
     eff_home = (home or Path.home()).expanduser()
     resolved_tool_dirs: list[Path] = []
     resolved_skill_dirs: list[Path] = []
+    allowed_tool_roots: list[str] = []
+    unreadable: list[dict[str, str]] = []
 
     if repos:
-        rt, rs = _repo_roots(repos, max_depth=max_depth)
+        rt, rs = _repo_roots(repos, max_depth=max_depth, unreadable_out=unreadable)
         resolved_tool_dirs.extend(rt)
         resolved_skill_dirs.extend(rs)
+        allowed_tool_roots.extend(os.path.realpath(r.expanduser()) for r in repos)
     for d in tool_dirs:
         p = d.expanduser()
         if not p.is_dir():
             raise ToolIndexError(f"--root directory does not exist: {p}")
         resolved_tool_dirs.append(p)
+        allowed_tool_roots.append(os.path.realpath(p))
     for d in skill_dirs:
         p = d.expanduser()
         if not p.is_dir():
             raise ToolIndexError(f"--skills-dir directory does not exist: {p}")
         resolved_skill_dirs.append(p)
     if not repos and not tool_dirs and not skill_dirs:
-        resolved_tool_dirs, resolved_skill_dirs = _default_roots(eff_home, max_depth=max_depth)
+        resolved_tool_dirs, resolved_skill_dirs = _default_roots(eff_home, max_depth=max_depth, unreadable_out=unreadable)
+        for parent_name in ("src", "ops"):
+            cand = eff_home / parent_name
+            if cand.is_dir():
+                allowed_tool_roots.append(os.path.realpath(cand))
 
     if not resolved_tool_dirs and not resolved_skill_dirs:
         raise ToolIndexError("no readable tool or skill roots found")
@@ -479,7 +516,6 @@ def build_index(
             uniq_skill_dirs.append(d)
 
     by_realpath: dict[str, dict[str, Any]] = {}
-    unreadable: list[dict[str, str]] = []
 
     for tdir in uniq_tool_dirs:
         try:
@@ -490,22 +526,31 @@ def build_index(
 
         dir_entries: dict[str, dict[str, Any]] = {}
         for entry in entries:
-            if (
-                entry.name.startswith(".")
-                or entry.name == "__pycache__"
-                or entry.suffix in (".pyc", ".pyo")
-                or entry.name.startswith("test_")
-                or entry.stem.endswith("_test")
-            ):
+            if entry.name.startswith(".") or entry.name == "__pycache__" or entry.suffix in (".pyc", ".pyo"):
                 continue
             try:
                 if entry.is_dir():
                     continue
             except OSError:
                 continue
+            if entry.is_symlink():
+                try:
+                    rp_check = os.path.realpath(entry)
+                except OSError as exc:
+                    unreadable.append({"path": str(entry), "error": str(exc)})
+                    continue
+                if allowed_tool_roots and not _path_within_any(rp_check, allowed_tool_roots):
+                    unreadable.append({"path": str(entry), "error": "symlink target escapes root"})
+                    continue
             raw, executable, err = _read_head_bytes(entry)
             if err is not None or raw is None:
                 unreadable.append({"path": str(entry), "error": err or "unreadable"})
+                continue
+            if (
+                not executable
+                and entry.suffix == ".py"
+                and (entry.name.startswith("test_") or entry.stem.endswith("_test"))
+            ):
                 continue
             try:
                 meta = _parse_tool_metadata(entry, raw, executable)

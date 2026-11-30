@@ -302,10 +302,16 @@ def test_nested_repo_roots_max_depth_and_test_file_skip(tmp_path: Path) -> None:
         repo / "projects" / "alpha" / "research" / "notes" / "helpers" / "check-citations.py",
         '#!/usr/bin/env python3\n"""Verify report citations match source files."""\n',
     )
-    # Symlinked directory must not be traversed.
+    # Symlinked directory must not be traversed; file symlink escaping outside repo must be refused.
     outside = tmp_path / "outside_tools"
     _write_exec(outside / "sneaky.py", '#!/usr/bin/env python3\n"""Should not be indexed via symlink dir."""\n')
     (repo / "tools").symlink_to(outside)
+    secret_outside = tmp_path / "secret.env"
+    secret_outside.write_text("# API_TOKEN=should-not-leak\n", encoding="utf-8")
+    (repo / "bin").mkdir(parents=True, exist_ok=True)
+    (repo / "bin" / "leak.py").symlink_to(secret_outside)
+    # Executable named test_connectivity is a real tool and must NOT be skipped.
+    _write_exec(repo / "bin" / "test_connectivity", '#!/bin/sh\n# Check network reachability.\nexit 0\n')
 
     idx = ti.build_index(repos=[repo])
     names = {t["name"] for t in idx["tools"]}
@@ -313,8 +319,11 @@ def test_nested_repo_roots_max_depth_and_test_file_skip(tmp_path: Path) -> None:
     assert "tick.py" in names
     assert "peer_mail.py" in names
     assert "check-citations.py" in names
+    assert "test_connectivity" in names
     assert "test_check_open_items.py" not in names
     assert "sneaky.py" not in names
+    assert "leak.py" not in names
+    assert any(u["path"].endswith("leak.py") and "escapes root" in u["error"] for u in idx["unreadable"])
 
     # Depth 2 misses deeper projects/alpha/research/notes/helpers/check-citations.py.
     shallow = ti.build_index(repos=[repo], max_depth=2)
@@ -337,7 +346,7 @@ def test_nested_repo_roots_max_depth_and_test_file_skip(tmp_path: Path) -> None:
 def test_blind_problem_worded_acceptance_queries_and_honest_help() -> None:
     """Acceptance suite: real problem-worded queries (never naming the target tool) rank expected
     ADE tools in top 3, and `tool-find --help` states plainly that search is keyword/stem (not semantic)."""
-    idx = ti.build_index(repos=[ROOT])
+    idx = ti.build_index(repos=[REPO])
     blind_cases = [
         ("make sure every quote in a summary actually appears in the transcript it cites", "ade-handoff-verify"),
         ("verify wake file grammar and pointers", "ade-handoff-verify"),
@@ -359,5 +368,5 @@ def test_blind_problem_worded_acceptance_queries_and_honest_help() -> None:
         capture_output=True, text=True, check=False,
     )
     assert r_help.returncode == 0
-    assert "NOT semantic" in r_help.stdout
+    assert "NOT semantic" in " ".join(r_help.stdout.split())
 
