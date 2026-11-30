@@ -856,6 +856,7 @@ class Service:
                 'combined_sha256': res['combined_sha256'],
                 'file_count': res['file_count'],
                 'files': res['files'],
+                'skipped': list(res.get('skipped') or []),
             }
         except Exception:  # noqa: BLE001 - best-effort provenance, never blocks handoff
             return None

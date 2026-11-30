@@ -75,6 +75,11 @@ def _within_base(real_path: str, base_real: str) -> bool:
     return real_path == base_real or real_path.startswith(base_real.rstrip(os.sep) + os.sep)
 
 
+def _is_instruction_filename(real_path: str) -> bool:
+    base = os.path.basename(real_path)
+    return base in DEFAULT_FILES or base.endswith(".mdc")
+
+
 def compute_instruction_digest(
     root: str | os.PathLike[str],
     *,
@@ -89,7 +94,10 @@ def compute_instruction_digest(
     `(scope, label, file_sha256)` rather than worktree paths). Deduplication by realpath
     is scoped per `(scope, realpath)` so home symlinks into a primary checkout never drop
     the repo-scope file relative to a worktree. Default-collected symlinks whose realpath
-    escapes their scope root (`~` for home, `--root` for repo) are skipped fail-closed.
+    escapes their scope root (`~` for home, `--root` for repo) are allowed only when the
+    target basename is itself an instruction-file name (`AGENTS.md`, `CLAUDE.md`,
+    `GEMINI.md`, or `*.mdc`, e.g. shared sibling `~/src/cfengine-all/AGENTS.md`); all
+    other out-of-root targets (secrets, keys, device nodes) are skipped fail-closed.
     """
     abs_root = os.path.abspath(os.path.expanduser(str(root)))
     if not os.path.isdir(abs_root):
@@ -125,7 +133,7 @@ def compute_instruction_digest(
             skipped.append(f"{label}: broken link")
             continue
         real = os.path.realpath(abs_path)
-        if base_real is not None and not _within_base(real, base_real):
+        if base_real is not None and not _within_base(real, base_real) and not _is_instruction_filename(real):
             skipped.append(f"{label}: target outside {scope} root")
             continue
         dedup_key = (scope, real)

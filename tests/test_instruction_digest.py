@@ -169,10 +169,68 @@ def test_instruction_lint_digest_scrubs_control_chars_and_rejects_incompatible_f
     assert _run_lint("--digest", "--since", "HEAD", "--root", str(repo)).returncode == 2
 
 
+def test_digest_allows_shared_sibling_instruction_symlink_but_blocks_non_instruction_secret(tmp_path):
+    """NEW-1 regression (cfengine layout): repo/AGENTS.md -> ../shared/AGENTS.md is hashed while outside/secret.txt stays skipped."""
+    shared = tmp_path / "cfengine-all"
+    shared.mkdir()
+    (shared / "AGENTS.md").write_text("# Shared CFEngine rules\n", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("do-not-hash\n", encoding="utf-8")
+
+    repo1 = tmp_path / "cfengine-core"
+    repo2 = tmp_path / "cfengine-core-wt"
+    for repo in (repo1, repo2):
+        repo.mkdir()
+        (repo / "AGENTS.md").symlink_to(shared / "AGENTS.md")
+        (repo / "CLAUDE.md").symlink_to(shared / "AGENTS.md")
+        rules = repo / ".cursor" / "rules"
+        rules.mkdir(parents=True)
+        (rules / "evil.mdc").symlink_to(outside / "secret.txt")
+
+    d1 = compute_instruction_digest(repo1, include_home=False)
+    d2 = compute_instruction_digest(repo2, include_home=False)
+    assert d1["file_count"] == 1
+    assert d1["files"][0]["label"] == "AGENTS.md"
+    assert d1["combined_sha256"] == d2["combined_sha256"]
+    assert any("CLAUDE.md: same file as AGENTS.md" in s for s in d1["skipped"])
+    assert any("evil.mdc: target outside repo root" in s for s in d1["skipped"])
+
+
+def test_digest_nonblock_survives_stat_to_open_fifo_race(tmp_path, monkeypatch):
+    """NEW-3: pins O_NONBLOCK open so a regular->FIFO swap after os.stat never hangs."""
+    import instruction_digest as mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "AGENTS.md"
+    target.write_text("regular\n", encoding="utf-8")
+
+    real_stat = os.stat
+    swapped = False
+
+    def racing_stat(path, *args, **kwargs):
+        nonlocal swapped
+        st = real_stat(path, *args, **kwargs)
+        if not swapped and os.path.realpath(str(path)) == os.path.realpath(str(target)):
+            swapped = True
+            os.unlink(target)
+            os.mkfifo(target)
+        return st
+
+    monkeypatch.setattr(mod.os, "stat", racing_stat)
+    d = compute_instruction_digest(repo, include_home=False)
+    assert swapped is True
+    assert d["file_count"] == 0
+    assert any("AGENTS.md: not a regular file" in s for s in d["skipped"])
+
+
 def test_self_session_handoff_records_instruction_digest(self_session_setup):
     service, native, checkpoint = self_session_setup
     repo_dir = Path(native.rows["11111111-1111-4111-8111-111111111111"]["Cwd"])
     (repo_dir / "AGENTS.md").write_text("# Handoff rules v1\n", encoding="utf-8")
+    (repo_dir / "CLAUDE.md").symlink_to(repo_dir / "AGENTS.md")
     home_dir = checkpoint.parent / "fake-home"
     home_dir.mkdir(exist_ok=True)
     (home_dir / "AGENTS.md").write_text("# Global rules v1\n", encoding="utf-8")
@@ -183,8 +241,10 @@ def test_self_session_handoff_records_instruction_digest(self_session_setup):
     assert "instruction_digest" in rec
     assert rec["instruction_digest"]["combined_sha256"] == expected["combined_sha256"]
     assert rec["instruction_digest"]["file_count"] == 2
+    assert any("CLAUDE.md: same file as AGENTS.md" in s for s in rec["instruction_digest"]["skipped"])
     saved = json.loads(Path(rec["record"]).read_text(encoding="utf-8"))
     assert saved["instruction_digest"]["combined_sha256"] == expected["combined_sha256"]
+    assert saved["instruction_digest"]["skipped"] == expected["skipped"]
 
 
 def test_self_session_handoff_survives_instruction_digest_exception(self_session_setup, monkeypatch):

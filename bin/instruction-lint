@@ -12,7 +12,9 @@ never modified, and every file is opened read-only).
 Files: with no FILE, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.cursor/rules/*.mdc` under
 --root (default `.`) that exist; a missing default is silently absent. In `--digest` mode
 (#1106), both the global home scope (`~`, unless `--no-home`) and `--root` are hashed, with
-per-scope realpath deduplication and symlinks escaping their scope root skipped fail-closed.
+per-scope realpath deduplication; symlinks escaping their scope root are allowed only when
+targeting an instruction-file name (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or `*.mdc`) and
+otherwise skipped fail-closed.
 With FILE arguments, exactly those files after `~` expansion are checked/hashed (in `--digest`
 mode FILE arguments replace both the home and root defaults, so `--no-home` is ignored; a
 missing, directory, or unreadable FILE is exit 2). Home instruction files outside this repo
