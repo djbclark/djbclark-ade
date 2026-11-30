@@ -2759,7 +2759,10 @@ class Service:
                     )
                 except Exception:  # noqa: BLE001 - advisory only
                     return None
-                if (isinstance(resolved, dict) and resolved.get('status') == 'resolved'
+                if (isinstance(resolved, dict)
+                        and (resolved.get('verified') is True
+                             or (isinstance(resolved.get('source'), str)
+                                 and resolved['source'].startswith('fallback:')))
                         and isinstance(resolved.get('lead'), str)
                         and resolved['lead'] not in (successor, predecessor)):
                     return {'state': 'skipped', 'reason': 'not-repo-lead',
