@@ -187,7 +187,8 @@ def test_below_early_tier_stays_silent(hook, tmp_path):
 def test_early_message_at_plus_32k(hook, tmp_path):
     out, pings = hook("s-early", _transcript(tmp_path, 50_000, 50_000 + nudge.EARLY_GROWTH))
     assert "Context check" in out
-    assert "Do not compact yet" in out
+    assert "Do not manually trigger /compact solely for this early warning" in out
+    assert "auto-compaction" in out
     assert pings == []
     # Same level on the next prompt: no repeat.
     out2, _ = hook("s-early", _transcript(tmp_path, 50_000, 50_000 + nudge.EARLY_GROWTH + 1))
@@ -1162,3 +1163,68 @@ def test_q122_non_paseo_fable_transcript_coherent_relaunch_and_baton_note(hook, 
             assert "ade-herdr-handoff" in text and "--model claude-opus-5-5" in text, label
         else:
             assert "ade-herdr-handoff" not in text, label
+
+
+def test_issue_1105_long_lived_role_keeper_prefers_compaction_over_reroll(hook, tmp_path, monkeypatch):
+    """Issue #1105: ade.role=keeper prefers compaction + ledger over re-rolling and suppresses post-compact handoff_due."""
+    monkeypatch.setenv("ADE_ROLE", "keeper")
+    path = _transcript(tmp_path, 46_000, nudge.BOUNDARY_TOTAL, name="keeper.jsonl")
+    out_boundary, pings_b = hook("s-keeper", path)
+    assert "long-lived role 'keeper'" in out_boundary
+    assert "let the harness compact" in out_boundary
+    assert "instead of /compact" not in out_boundary
+    assert pings_b == []
+
+    _append(path, _usage(nudge.ASK_TOTAL))
+    out_ask, _ = hook("s-keeper", path)
+    assert "long-lived role 'keeper'" in out_ask
+    assert "let auto-compaction" in out_ask
+    assert "run self-handoff Step 9 yourself" not in out_ask
+
+    _append(path, _usage(nudge.ASK_TOTAL + 10_000))
+    out_repeat, _ = hook("s-keeper", path)
+    assert "Long-lived role 'keeper' context reminder" in out_repeat
+    assert "run `/self-handoff` Step 9 now" not in out_repeat
+
+    # Auto-compaction for a keeper must NOT set handoff_due or fire overdue handoff reminders.
+    _append(path, _BOUNDARY_LINE + _usage(104_000))
+    out_post, pings_post = hook("s-keeper", path)
+    assert "Post-compaction handoff due" not in out_post
+    assert hook.state()["s-keeper"].get("handoff_due") is None
+    assert pings_post == []
+
+
+def test_issue_1105_non_long_lived_role_keeps_standard_handoff_guidance(hook, tmp_path, monkeypatch):
+    """Non-long-lived role (and configurable ADE_LONG_LIVED_ROLES) keeps standard near-limit self-handoff guidance."""
+    monkeypatch.setenv("ADE_ROLE", "techno-euphora-lead")
+    path = _transcript(tmp_path, 46_000, nudge.BOUNDARY_TOTAL, name="non-keeper.jsonl")
+    out_boundary, _ = hook("s-non-keeper", path)
+    assert "instead of /compact" in out_boundary
+    assert "long-lived role" not in out_boundary
+
+    # Custom ADE_LONG_LIVED_ROLES lets operators mark another role as long-lived.
+    monkeypatch.setenv("ADE_LONG_LIVED_ROLES", "keeper,watch-host")
+    monkeypatch.setenv("ADE_ROLE", "watch-host")
+    path2 = _transcript(tmp_path, 46_000, nudge.BOUNDARY_TOTAL, name="custom-ll.jsonl")
+    out_custom, _ = hook("s-custom-ll", path2)
+    assert "long-lived role 'watch-host'" in out_custom
+    assert "instead of /compact" not in out_custom
+
+
+def test_issue_1105_role_resolved_from_local_self_session_record_without_subprocess(hook, tmp_path, monkeypatch):
+    """When ADE_ROLE is unset, a successor's ade.role is read from local self-session handoff records with zero subprocesses."""
+    monkeypatch.delenv("ADE_ROLE", raising=False)
+    state_dir = tmp_path / "self-session"
+    state_dir.mkdir()
+    succ_id = "22222222-2222-4222-8222-222222222222"
+    (state_dir / "handoff-11111111-1111-4111-8111-111111111111.json").write_text(
+        json.dumps({"successor": succ_id, "identity": {"labels": {"ade.role": "keeper"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(state_dir))
+    monkeypatch.setenv("PASEO_AGENT_ID", succ_id)
+    path = _transcript(tmp_path, 46_000, nudge.BOUNDARY_TOTAL, name="record-keeper.jsonl")
+    out, pings = hook("s-rec-keeper", path)
+    assert "long-lived role 'keeper'" in out
+    assert "instead of /compact" not in out
+    assert pings == []

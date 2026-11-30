@@ -81,7 +81,7 @@ performs it itself, including successor launch; no operator typing is required.
 Finish other writes/background jobs and prepare the briefing, then:
 
 ```
-bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--worktree PATH ...]
+bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
 ```
 
 `--quiesced` attests that other jobs/writes are finished. A running predecessor
@@ -236,7 +236,11 @@ bin/ade-self-session accept --record /absolute/state/handoff-PREDECESSOR_UUID.js
 
 The acknowledgement must contain exactly matching `token`,
 `checkpoint_sha256`, `head` (the recorded sha, or JSON `null` when the cwd is not a git
-repository; the key must be present) and a nonempty `next_action`. A cwd that became or
+repository; the key must be present) and a nonempty `next_action`. Note (issue #1105):
+`ack.next_action` is the **successor's** own planned next action, **not** the predecessor's
+motive for handing off; the predecessor's motive is recorded separately as the top-level
+`reason` string on the handoff record (`--reason TEXT`, always present as `""` when omitted,
+and preserved across `retry` and `creation-refused` replacement). A cwd that became or
 stopped being a repository since handoff fails accept and finish (2026-11-13). The receipt binds it
 to the successor's actual `PASEO_AGENT_ID`. The helper verifies the checkpoint
 bytes, repository HEAD and live successor identity/provider/model/cwd, no parent,
@@ -539,7 +543,9 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    validates both UUIDs (`predecessor != successor`), inspects Paseo to confirm `predecessor` is `Archived: true` and
    `successor` is `Archived: false`, refuses cycles in `ade_lead_succession`, and writes a completed `handoff-<predecessor>.json`
    record (`status: "archived"`, `ack.agent_id: NEW_UUID`, `mode: "operator-link"`, `operator_attested: true`) that
-   `ade_lead_succession`, `ade_send_guard`, and `ade_claims` accept. Re-running with the same predecessor and successor is
+   `ade_lead_succession`, `ade_send_guard`, and `ade_claims` accept unchanged (verified end-to-end on live retired seats:
+   `ade_lead_succession.chain`/`effective_lead` resolve the linked successor and `ade_send_guard` redirects sends addressed
+   to the archived predecessor instead of resurrecting it). Re-running with the same predecessor and successor is
    idempotent; an existing record with a different successor or status is refused. After writing the record, `link` repoints
    `supervisor/lead`, any legacy `--lead <predecessor>` `com.djbclark.ade-net-resume.plist`, and updates the repo-keyed lead
    record (guarded unless the operator explicitly passed `--repo REPO` on `link`).
