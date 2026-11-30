@@ -1,0 +1,2 @@
+### Fixed
+- Added top-level `reason` (`--reason TEXT`) to `bin/ade-self-session handoff` records (preserved across retries and distinct from the successor's `ack.next_action`), documented `link --operator-attested` redirect parity in `docs/self-session.md`, aligned `context_size_nudge.py` early-tier compaction wording with auto-compaction, and made near-limit/hard-tier/post-compaction nudges role-aware so long-lived roles (`ade.role=keeper`) prefer compaction + ledger state over re-rolling (#1108).
