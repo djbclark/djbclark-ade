@@ -186,8 +186,8 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
       operator's yes (order 11, a file outside this repo), keep `libexec/agent-bin` ahead of `~/.local/bin` in `~/.bashrc`. This change
       does none of them. A Python sender that runs bash is as exposed as the bash script.
    c. Not seen at all: an absolute path to the real paseo, and any process that does not inherit the PATH.
-3. `bin/completion-notice --send` and `--lead-ack` (exit 4 `BLOCKED` on a refusal, redirect to the successor otherwise; an ack
-   to an archived worker is skipped), `bin/fable-wait fire` (a refused lead, including one with a cyclic ledger, is reported
+3. `bin/completion-notice --send` and `--lead-ack` (exit 4 `BLOCKED` on a refusal, redirect to the successor otherwise; `--lead-ack`
+   explicitly disables `owner_proof` self-unarchive, refuses with exit `4` when the worker is already archived — **ack, then archive** — and offers `--disk-only` to write `<done>.ack` without touching Paseo), `bin/fable-wait fire` (a refused lead, including one with a cyclic ledger, is reported
    `refused` and its items stay open; a lead the guard finds replaced, e.g. one filed by an id prefix, is sent to its successor; the chain redirect of #669 is unchanged) and `bin/deadline` (redirects the owner; a
    refused owner gets exit 2 `not sent`).
 4. Not guarded by their own code: other TUIs' own tools (no hook there: this page and AGENTS.md are the rule), `bin/load-watch`, `bin/ade-tidy`

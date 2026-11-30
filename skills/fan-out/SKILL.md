@@ -254,7 +254,7 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   message, and `completion-notice --send --requester main` is a no-op (2026-11-13).
   The worker ends its turn immediately after sending. Requesters prove delivery via dual routes (operator ruling 2026-11-12):
   (a) prompt `ack <worker id> <msg-id>` sent via `paseo send` only once `paseo agent inspect <id> --json` confirms status is `idle`;
-  (b) atomic write of `{done}.ack` on disk next to the worker's done file (`bin/completion-notice --lead-ack --worker <id> --msg-id <msg-id> --done <done-path>`).
+  (b) atomic write of `{done}.ack` on disk next to the worker's done file (`bin/completion-notice --lead-ack --worker <id> --msg-id <msg-id> --done <done-path>`). Always **ack before archiving**: if the worker is already archived, `--lead-ack` refuses with exit `4` (without writing `{done}.ack` or messaging Paseo) so it cannot un-archive the worker; pass `--disk-only` to write only `{done}.ack` for an already-archived worker.
 - **Self-archiving finished sessions (operator ruling 2026-11-22; recorded 2026-11-23):** *"sessions that are no longer needed
   should always archive themselves"*. Empirical Paseo behavior: plain `paseo agent archive <own id>` from inside a running
   session fails (`rc=1`, currently running), and `paseo agent archive --force <own id>` immediately interrupts/terminates the
