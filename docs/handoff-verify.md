@@ -112,12 +112,17 @@ CommonMark fence classifier as Tier 2 mode):
    rejecting literal `N/M` placeholders (`INDEX_PLACEHOLDER_POINTER`), out-of-range `n < 1` or
    `n > m` (`INDEX_POINTER_OUT_OF_RANGE`), and denominators disagreeing with the supplied dumps'
    top-level JSON `updateCount`/`update_count` or header `updateCount` (`INDEX_POINTER_COUNT_MISMATCH`).
+   When `--dump` is supplied and pointers are checked but no dump provides a readable count, emits
+   `INDEX_POINTER_COUNT_UNVERIFIED` (warning, never silent); with mixed dumps where only some yield
+   a count, pointers are checked against the extracted counts.
 4. **Attributed quotes only (`--index` + `--dump`, `--min-quote N`, default `12`):** verifies
-   double-quoted strings only on lines carrying an `activity <n>/<m>` pointer or a Markdown
-   `key: "value"` field (including list `- key: "..."`, blockquote `> Quote: "..."`, and mixed-case
-   keys) against each dump individually (whitespace, newline, smart-quote, JSON-escape, and case
-   normalized; presence is checked anywhere within a single dump, never matching across different
-   dump files). Unattributed prose phrases are never checked.
+   complete single-line double-quoted strings (bounded only by the file size cap, no arbitrary
+   400-char ceiling) on lines carrying an `activity <n>/<m>` pointer or a Markdown `key: "value"`
+   field (value opening with `"` immediately after `key: `, including list `- key: "..."`,
+   blockquote `> Quote: "..."`, and mixed-case keys) against each dump individually (whitespace,
+   newline, smart-quote, JSON-escape, and case normalized; presence is checked anywhere within a
+   single dump, never matching across different dump files). Ordinary prose lines (such as
+   `Note: the phrase "..." is prose`) are not checked.
 5. **Dump digests (`--index` + `--dump`):** verifies any 64-hex SHA-256 on a non-fenced line
    mentioning `dump` against the exact raw-byte SHA-256 of each supplied `--dump` file
    (`INDEX_DIGEST_MISMATCH`). Note: `--dump` is only used when `--index` is supplied.

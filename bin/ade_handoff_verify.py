@@ -137,8 +137,10 @@ _WAKE_DATE_LEAD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
 _WAKE_NAIVE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _WAKE_UPDATE_COUNT_RE = re.compile(r'updateCount["\s:=]+(\d+)')
 _WAKE_SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
-_WAKE_QUOTED_RE = re.compile(r'"([^"\n]{1,400})"')
-_WAKE_FIELD_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]\s+|>\s*)?[A-Za-z_][A-Za-z0-9_-]{2,}:\s")
+_WAKE_QUOTED_RE = re.compile(r'"([^"\n]+)"')
+# Matches `key: "value"` fields (including list/blockquote prefixes and mixed case) without
+# firing on ordinary prose like `Note: the phrase "example" is prose`.
+_WAKE_FIELD_LINE_RE = re.compile(r'^ {0,3}(?:[-*+]\s+|>\s*)?[A-Za-z_][A-Za-z0-9_-]{2,}:\s+"')
 
 
 @dataclass(frozen=True)
@@ -1428,7 +1430,9 @@ def _check_wake_file(
             markers.append((lineno, m.group(1).strip()))
 
     grammar: Optional[re.Pattern[str]] = None
+    used_default = False
     if not markers:
+        used_default = True
         warnings.append(
             _wake_entry_dict(
                 path,
@@ -1535,7 +1539,8 @@ def _check_wake_file(
                 Finding("WAKE_NO_ENTRIES", "error", 1, f"{path}: no entry line matched the grammar"),
             )
         )
-    notes.append(f"{path}: {entries} entries parse under its declared grammar")
+    grammar_label = "the default grammar" if used_default else "its declared grammar"
+    notes.append(f"{path}: {entries} entries parse under {grammar_label}")
     if naive != entries:
         notes.append(
             f"{path}: a naive ^YYYY-MM-DD counter would report {naive} entries, not {entries}; "
@@ -1548,6 +1553,7 @@ def _check_index_file(
     path: Path,
     *,
     dump_norms: Sequence[str],
+    dump_count: int,
     dump_digests: set[str],
     update_counts: set[int],
     min_quote: int,
@@ -1696,6 +1702,19 @@ def _check_index_file(
                 Finding("INDEX_NO_POINTERS", "warning", 1, f"{path}: no `activity <n>/<m>` pointers found"),
             )
         )
+    elif dump_count > 0 and not update_counts:
+        warnings.append(
+            _wake_entry_dict(
+                path,
+                Finding(
+                    "INDEX_POINTER_COUNT_UNVERIFIED",
+                    "warning",
+                    1,
+                    f"{path}: {pointers_checked} pointer(s) checked, but no supplied --dump provided a "
+                    "top-level/header updateCount to verify denominators",
+                ),
+            )
+        )
     if quotes_checked > 0 and not dump_norms:
         warnings.append(
             _wake_entry_dict(
@@ -1708,8 +1727,8 @@ def _check_index_file(
                 ),
             )
         )
-    if dump_norms:
-        notes.append(f"{path}: checked {quotes_checked} attributed quote(s) against {len(dump_norms)} dump(s)")
+    if dump_count > 0:
+        notes.append(f"{path}: checked {quotes_checked} attributed quote(s) against {dump_count} dump(s)")
     return pointers_checked, quotes_checked, digests_checked
 
 
@@ -1772,6 +1791,7 @@ def verify_wake_and_index(
         p_cnt, q_cnt, d_cnt = _check_index_file(
             ipath,
             dump_norms=dump_norms,
+            dump_count=len(dump_paths),
             dump_digests=dump_digests,
             update_counts=update_counts,
             min_quote=min_quote,

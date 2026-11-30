@@ -805,3 +805,59 @@ def test_wake_r2_adversary_regressions(tmp_path):
         "INDEX_POINTER_OUT_OF_RANGE",
         "INDEX_PLACEHOLDER_POINTER",
     }
+
+
+def test_wake_r3_codex_p2_and_r2_nits(tmp_path):
+    # Codex P2: attributed quotes >400 chars MUST be checked (no silent omission).
+    long_real = "verified long quote segment " * 17  # 476 chars
+    long_fake = "fabricated long quote claim " * 16  # 448 chars
+    assert len(long_real) > 400 and len(long_fake) > 400
+    dump = tmp_path / "dump-long.txt"
+    dump.write_text(f"updateCount=10\n{long_real}\n", encoding="utf-8")
+
+    idx_fake = tmp_path / "idx-long-fake.md"
+    idx_fake.write_text(f'Entry "{long_fake}" (activity 1/10)\n', encoding="utf-8")
+    rep_fake = hv.verify_wake_and_index([], [idx_fake], [dump], min_quote=405)
+    assert rep_fake["ok"] is False
+    assert rep_fake["checks"]["quotes_checked"] == 1
+    assert {f["code"] for f in rep_fake["findings"]} == {"INDEX_QUOTE_MISSING"}
+
+    idx_real = tmp_path / "idx-long-real.md"
+    idx_real.write_text(f'Entry "{long_real}" (activity 1/10)\n', encoding="utf-8")
+    rep_real = hv.verify_wake_and_index([], [idx_real], [dump], min_quote=405)
+    assert rep_real["ok"] is True and rep_real["checks"]["quotes_checked"] == 1
+
+    # R2-1: dump with no top-level/header updateCount warns INDEX_POINTER_COUNT_UNVERIFIED.
+    no_cnt_dump = tmp_path / "dump-nocnt.json"
+    no_cnt_dump.write_text(json.dumps({"nested": {"updateCount": 10}, "text": "hello world"}), encoding="utf-8")
+    idx_nc = tmp_path / "idx-nocnt.md"
+    idx_nc.write_text('Entry "hello world" (activity 1/10)\n', encoding="utf-8")
+    rep_nc = hv.verify_wake_and_index([], [idx_nc], [no_cnt_dump], min_quote=5)
+    assert rep_nc["ok"] is True
+    assert {w["code"] for w in rep_nc["warnings"]} == {"INDEX_POINTER_COUNT_UNVERIFIED"}
+
+    # R2-2: ordinary prose `Note: the phrase "..."` is NOT treated as an attributed field quote.
+    idx_prose = tmp_path / "idx-prose.md"
+    idx_prose.write_text(
+        'Entry (activity 1/10)\n'
+        'Note: the phrase "totally unattributed prose phrase" is just prose.\n',
+        encoding="utf-8",
+    )
+    rep_prose = hv.verify_wake_and_index([], [idx_prose], [dump])
+    assert rep_prose["ok"] is True and rep_prose["checks"]["quotes_checked"] == 0 and rep_prose["warnings"] == []
+
+    # R2-3: note counts actual dump files (1), not extracted JSON string corpora.
+    json_multi = tmp_path / "dump-multi.json"
+    json_multi.write_text(json.dumps({"updateCount": 5, "a": "alpha text here", "b": "beta text here"}), encoding="utf-8")
+    idx_m = tmp_path / "idx-m.md"
+    idx_m.write_text('Says "alpha text here" (activity 1/5)\n', encoding="utf-8")
+    rep_m = hv.verify_wake_and_index([], [idx_m], [json_multi])
+    assert rep_m["ok"] is True
+    assert any("against 1 dump(s)" in n for n in rep_m["notes"]), rep_m["notes"]
+
+    # Default grammar note accurately says "the default grammar", not "its declared grammar".
+    no_marker = tmp_path / "wake-nomarker.md"
+    no_marker.write_text("2026-11-28T22:22:15Z SEAT-UP a1b2c3d4: opened\n", encoding="utf-8")
+    rep_nm = hv.verify_wake_and_index([no_marker], [], [])
+    assert rep_nm["ok"] is True
+    assert any("under the default grammar" in n for n in rep_nm["notes"]), rep_nm["notes"]
