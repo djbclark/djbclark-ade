@@ -882,6 +882,44 @@ stale_site_step() {
   done <<<"$targets"
 }
 stale_site_step
+
+# Detect Pi skill collisions (2026-11-29): Pi loads both ~/.agents/skills and ~/.pi/agent/skills
+# (docs/skill-everywhere.md §2). Third-party installers (e.g. chrome-use, pre-2026-11-12 collie)
+# can populate both, triggering Pi DefaultResourceLoader collision warnings. Report any skill name
+# with a SKILL.md in both dirs (distinct realpaths) during `--all` check/link runs; never delete
+# foreign directories automatically. Named `--check <name>` stays untouched for ade-update parsing.
+pi_collision_step() {
+  ((paseo_only)) && return 0
+  ((all)) || return 0
+  [[ $mode == check || $mode == link ]] || return 0
+  wanted pi || return 0
+  local pi_dir="${SKILL_EVERYWHERE_PI_DIR:-$HOME/.pi/agent/skills}"
+  local agents_dir="$HOME/.agents/skills"
+  [[ -d $pi_dir && -d $agents_dir ]] || return 0
+  local printed=0 p pname rp_pi rp_ag detail
+  for p in "$pi_dir"/*; do
+    [[ -f $p/SKILL.md ]] || continue
+    pname="${p##*/}"
+    [[ -f $agents_dir/$pname/SKILL.md ]] || continue
+    rp_pi="$(grealpath -- "$p/SKILL.md" 2>/dev/null || true)"
+    rp_ag="$(grealpath -- "$agents_dir/$pname/SKILL.md" 2>/dev/null || true)"
+    [[ -n $rp_pi && $rp_pi == "$rp_ag" ]] && continue
+    if cmp -s -- "$p/SKILL.md" "$agents_dir/$pname/SKILL.md"; then
+      detail="identical"
+    else
+      detail="differs — compare timestamps before removing either copy"
+    fi
+    if ((!printed)); then
+      echo "== pi skill collisions"
+      printed=1
+    fi
+    printf '  %-13s collision: %s (%s)\n' "pi" "$pname" "$detail"
+    printf 'warning: pi skill collision: %s exists in both %s/%s and %s/%s (%s; Pi loads both)\n' \
+      "$pname" "$pi_dir" "$pname" "$agents_dir" "$pname" "$detail" >&2
+    [[ $mode != check ]] || rc=1
+  done
+}
+pi_collision_step
 _save_ledger
 # --check ends with a sentinel so a caller (bin/ade-update) can tell a complete report from one cut short by a crash
 if [[ $mode == check ]]; then echo "== end"; fi

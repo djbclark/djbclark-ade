@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import ade_fork_guard
@@ -95,6 +96,82 @@ def update_macroscope() -> int:
     return 0
 
 
+def _dir_matches_subset(src_dir: Path, ref_dir: Path) -> tuple[bool, str]:
+    """Return (True, '') only when src_dir is a real non-symlink dir containing SKILL.md and
+    every entry inside src_dir (regular files only, no symlinks) exists in ref_dir with identical bytes."""
+    try:
+        if src_dir.is_symlink() or not src_dir.is_dir():
+            return False, "pi skill path is not a regular directory"
+        if ref_dir.is_symlink() or not ref_dir.is_dir():
+            return False, "shared skill path is not a regular directory"
+        if src_dir.parent.is_symlink() or ref_dir.parent.is_symlink():
+            return False, "parent skills directory is a symlink"
+        if not (src_dir / "SKILL.md").is_file() or (src_dir / "SKILL.md").is_symlink():
+            return False, "pi skill SKILL.md missing or symlinked"
+        if not (ref_dir / "SKILL.md").is_file() or (ref_dir / "SKILL.md").is_symlink():
+            return False, "shared skill SKILL.md missing or symlinked"
+
+        seen_files = 0
+        for root, dirs, files in os.walk(src_dir, followlinks=False):
+            root_p = Path(root)
+            rel_root = root_p.relative_to(src_dir)
+            for dname in dirs:
+                dp = root_p / dname
+                if dp.is_symlink():
+                    return False, f"symlinked subdirectory {rel_root / dname}"
+                rd = ref_dir / rel_root / dname
+                if rd.is_symlink() or not rd.is_dir():
+                    return False, f"extra subdirectory {rel_root / dname} absent from shared dir"
+            for fname in files:
+                sp = root_p / fname
+                st = os.lstat(sp)
+                if not stat.S_ISREG(st.st_mode):
+                    return False, f"non-regular entry {rel_root / fname}"
+                rp = ref_dir / rel_root / fname
+                try:
+                    rst = os.lstat(rp)
+                except OSError:
+                    return False, f"extra file {rel_root / fname} absent from shared dir"
+                if not stat.S_ISREG(rst.st_mode):
+                    return False, f"shared entry {rel_root / fname} is not a regular file"
+                if st.st_size != rst.st_size or sp.read_bytes() != rp.read_bytes():
+                    return False, f"content differs at {rel_root / fname}"
+                seen_files += 1
+        if seen_files == 0:
+            return False, "empty skill directory"
+        return True, ""
+    except OSError as exc:
+        return False, f"read error: {exc}"
+
+
+def dedup_chrome_use_pi_skill() -> int:
+    """Remove redundant ~/.pi/agent/skills/chrome-use written by `chrome-use upgrade` when
+    an identical copy already lives in ~/.agents/skills/chrome-use (Pi loads both dirs and
+    warns on duplicate skill names; docs/skill-everywhere.md §2)."""
+    pi_root = Path(os.environ.get("PI_SKILLS_DIR", str(Path.home() / ".pi" / "agent" / "skills"))).expanduser()
+    shared_root = Path(os.environ.get("AGENTS_SKILLS_DIR", str(Path.home() / ".agents" / "skills"))).expanduser()
+    pi_skill = pi_root / "chrome-use"
+    shared_skill = shared_root / "chrome-use"
+    if not pi_skill.exists() and not pi_skill.is_symlink():
+        return 0
+    if not shared_skill.exists():
+        return 0
+    ok, reason = _dir_matches_subset(pi_skill, shared_skill)
+    if not ok:
+        print(f"SKIPPED pi-skill:chrome-use ({reason}; reconcile manually)")
+        return 0
+    if DRY_RUN:
+        print(f"WOULD_DEDUP pi-skill:chrome-use (identical to {shared_skill})")
+        return 0
+    try:
+        shutil.rmtree(pi_skill)
+    except OSError as exc:
+        print(f"FAILED pi-skill:chrome-use dedup: {exc}")
+        return 1
+    print(f"DEDUPED pi-skill:chrome-use (removed duplicate; Pi loads {shared_skill})")
+    return 0
+
+
 def update_chrome_use(catalog: ade_fork_guard.ForkCatalog) -> int:
     rc = 0
     cli = shutil.which("chrome-use")
@@ -108,6 +185,8 @@ def update_chrome_use(catalog: ade_fork_guard.ForkCatalog) -> int:
                 rc = 1
             else:
                 print("UPDATED chrome-use (CLI + skills)")
+    if dedup_chrome_use_pi_skill() != 0:
+        rc = 1
 
     repo = Path(os.environ.get("CHROME_USE_REPO", str(Path.home() / "src" / "chrome-use"))).expanduser()
     if (repo / ".git").exists():
