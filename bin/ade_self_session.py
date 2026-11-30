@@ -1454,6 +1454,7 @@ class Service:
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
             # replaces it, keeping the earlier reason as `refused_before`. Every other record is never replayed.
             refused_before = None
+            abandoned_attempts = []
             retry_history = []
             excluded = []
             retry_title = None
@@ -1474,6 +1475,7 @@ class Service:
                         'something other than a list' if not isinstance(rows, list)
                         else 'an agent carrying its token label') + '; reconcile, no create replayed')
                 refused_before = existing['native_error']
+                abandoned_attempts = list(existing.get('abandoned_attempts') or [])
                 retry_history = existing.get('attempts', [])
                 excluded = existing.get('excluded_pools', [])
                 route_kind = existing.get('route_kind', route_kind)
@@ -1496,6 +1498,55 @@ class Service:
                 if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
                     with contextlib.suppress(SessionError):
                         explicit_reason = reason_ident(existing['reason'])
+                existing = None
+            if (isinstance(existing, dict) and existing.get('home') == str(self.home)
+                    and existing.get('kind') == 'handoff' and existing.get('predecessor') == predecessor
+                    and existing.get('ack') is None
+                    and existing.get('status') == 'successor-archived'):
+                if not self._can_act_for_predecessor(existing):
+                    raise SessionError('only predecessor or cross-agent requester may replace an abandoned handoff')
+                prev_abandoned = existing.get('abandoned_successor') if isinstance(existing.get('abandoned_successor'), dict) else {}
+                dead_cause = prev_abandoned.get('cause') or 'successor-archived-before-ack'
+                abandoned_attempts = list(existing.get('abandoned_attempts') or [])
+                abandoned_attempts.append({
+                    'token': existing.get('token'),
+                    'successor': existing.get('successor'),
+                    'provider': existing.get('provider'),
+                    'model': existing.get('model'),
+                    'cause': dead_cause,
+                    'observed_at': prev_abandoned.get('observed_at') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                })
+                retry_history = list(existing.get('attempts') or [])
+                excluded = list(existing.get('excluded_pools') or [])
+                if route_kind is None and explicit_provider is None and existing.get('route_kind') is not None:
+                    route_kind = existing.get('route_kind')
+                if explicit_role is None and isinstance(existing.get('identity'), dict):
+                    prior_labels = existing['identity'].get('labels')
+                    cand_role = prior_labels.get('ade.role') if isinstance(prior_labels, dict) else None
+                    if isinstance(cand_role, str) and cand_role.strip():
+                        with contextlib.suppress(SessionError):
+                            explicit_role = role_ident(cand_role)
+                if (explicit_title is None and isinstance(existing.get('identity'), dict)
+                        and existing['identity'].get('title_source') != 'derived'):
+                    cand_title = usable_title(existing['identity'].get('title'))
+                    if (cand_title and not cand_title.startswith(HANDING_OFF_PREFIX)
+                            and not cand_title.startswith(RETIRED_PREFIX)
+                            and not BOOTSTRAP_TITLE.match(cand_title)):
+                        retry_title = cand_title
+                if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
+                    inherited_wts = self._normalize_worktree_inputs([
+                        w['path'] for w in existing['intended_worktrees']
+                        if isinstance(w, dict) and isinstance(w.get('path'), str) and w['path']
+                    ])
+                    if inherited_wts:
+                        explicit_worktrees = inherited_wts
+                if explicit_goal is None and isinstance(existing.get('goal'), str) and existing['goal'].strip():
+                    inherited_goal = existing['goal']
+                    inherited_goal_source = existing.get('goal_source') if isinstance(existing.get('goal_source'), str) else 'requested'
+                if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
+                    with contextlib.suppress(SessionError):
+                        explicit_reason = reason_ident(existing['reason'])
+                self.restore_predecessor_from_handing_off(existing, reason=dead_cause)
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1725,6 +1776,8 @@ class Service:
                 record['requires_first_turn'] = True
             if refused_before is not None:
                 record['refused_before'] = refused_before
+            if abandoned_attempts:
+                record['abandoned_attempts'] = abandoned_attempts
             if audited_worktrees:
                 record['intended_worktrees'] = audited_worktrees
             fm_goal = checkpoint_frontmatter_goal(preserved)
@@ -1801,6 +1854,8 @@ class Service:
                 '(stop on any active unexpired claim held by another owner, live or archived). '
                 'transcript_capture is best-effort and never blocks retirement; if transcript_capture.status is error, '
                 'retirement is still complete and capture is recoverable separately via transcript_capture.recovery. '
+                'Never archive yourself or the predecessor before accept (and any required role registration) succeed; '
+                'if accept fails, stay live and report to the predecessor so it can reconcile. '
                 'If any required verification check fails (accept, HEAD/checkpoint drift, or archive), preserve both sessions and report it.'
             )
             if route:
@@ -2031,12 +2086,67 @@ class Service:
             raise SessionError('record must be a handoff-<uuid>.json transaction in this state directory')
         return 'handoff-' + ident(path.stem.removeprefix('handoff-'))
 
+    def _inspect_successor_dead(self, successor_id, *, token=None, strict=True):
+        """Return (is_dead, cause, info) for a recorded successor that never acknowledged.
+
+        Fails closed (raises when strict=True, returns (False, None, None) when strict=False)
+        on any transient Paseo daemon/transport error, generic NOT_FOUND, non-boolean Archived,
+        or uncorroborated AGENT_NOT_FOUND so a live successor is never mistakenly superseded.
+        """
+        try:
+            succ = ident(successor_id)
+        except SessionError:
+            return False, None, None
+        try:
+            row = self.inspect(succ)
+        except NativeError as error:
+            code = error.info.get('code')
+            if error.outcome == 'refused' and code == 'AGENT_NOT_FOUND':
+                if token is not None and not self.token_agents_absent(token):
+                    if strict:
+                        raise SessionError(
+                            'successor inspect returned AGENT_NOT_FOUND, but token-label probe '
+                            'did not confirm absence; preserve record'
+                        ) from None
+                    return False, None, None
+                return True, 'successor-missing-before-ack', {
+                    'successor': succ,
+                    'native_error': native_error_record('agent inspect', error),
+                }
+            if strict:
+                raise
+            return False, None, None
+        except SessionError:
+            if strict:
+                raise
+            return False, None, None
+        if row.get('Archived') is True:
+            return True, 'successor-archived-before-ack', {
+                'successor': succ,
+                'status': row.get('Status'),
+                'archived_at': row.get('ArchivedAt'),
+            }
+        return False, None, None
+
     def reconcile(self, path):
         with self.transaction(self.load_record(path)) as (target, record):
             if not record or record.get('home') != str(self.home):
                 raise SessionError('transaction unavailable on this daemon home')
             if not self._can_act_for_predecessor(record):
                 raise SessionError('only predecessor or cross-agent requester reconciles an ambiguous creation')
+            if record['status'] == 'awaiting-ack' and record.get('ack') is None and isinstance(record.get('successor'), str) and record['successor']:
+                dead, cause, info = self._inspect_successor_dead(record['successor'], token=record.get('token'), strict=True)
+                if dead:
+                    record['status'] = 'successor-archived'
+                    record['abandoned_successor'] = {
+                        **(info or {}),
+                        'token': record['token'],
+                        'cause': cause,
+                        'observed_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    }
+                    self.restore_predecessor_from_handing_off(record, reason=cause)
+                    self.save(target, record)
+                return record
             if record['status'] != 'creation-unknown':
                 return record
             rows = self.native('agent', 'ls', '-a', '-g', '--label', 'ade.handoff=' + record['token'])
@@ -2062,11 +2172,12 @@ class Service:
             self.verify_successor(record)
             if digest(read_regular(Path(record['checkpoint']), 1024 * 1024)) != record['checkpoint_sha256']:
                 raise SessionError('preserved checkpoint changed')
-            if self.git_head(record['cwd']) != record['head']:
-                raise SessionError('repository HEAD changed; reconcile before acknowledgement')
+            drift = self.head_drift(record)
             ack = json.loads(read_regular(ack_file, 65536))
-            if (not isinstance(ack, dict) or any(k not in ack or ack[k] != record[k]
-                    for k in ('token', 'checkpoint_sha256', 'head'))
+            allowed_heads = (record['head'], drift['to']) if drift is not None else (record['head'],)
+            if (not isinstance(ack, dict)
+                    or any(k not in ack or ack[k] != record[k] for k in ('token', 'checkpoint_sha256'))
+                    or 'head' not in ack or ack['head'] not in allowed_heads
                     or not isinstance(ack.get('next_action'), str) or not ack['next_action'].strip() or len(ack['next_action']) > 4096):
                 raise SessionError('ack must attest token, checkpoint digest, HEAD and next action')
             safe_ack = {k: ack[k] for k in ('token', 'checkpoint_sha256', 'head', 'next_action')}
@@ -2084,6 +2195,16 @@ class Service:
             acknowledged = datetime.datetime.now(datetime.timezone.utc)
             record.setdefault('acknowledged_at', acknowledged.strftime('%Y-%m-%dT%H:%M:%SZ'))
             record.setdefault('ack_observed_at', acknowledged.isoformat())
+            observed_head = drift['to'] if drift is not None else record['head']
+            record.setdefault('accepted_head', observed_head)
+            if drift is not None:
+                advanced = {'from': record['head'], **drift}
+                if record.get('head_advanced') != advanced:
+                    record['head_advanced'] = advanced
+                    count = 'an unknown number of' if drift.get('log_unavailable') else (
+                        f'{DRIFT_COMMITS}+' if drift['more'] else str(len(drift['commits'])))
+                    self.progress(f'HEAD advanced {count} commit(s) since the checkpoint ({record["head"][:7]}..'
+                                  f'{drift["to"][:7]}): read head_advanced.commits in the record before continuing')
             if not record.get('requires_first_turn'):
                 self.reassert_identity(record, 'accept')
             self.save(target, record)
@@ -2128,6 +2249,8 @@ class Service:
                     or row.get('Cwd') != old['cwd'] or row.get('ParentAgentId') is not None
                     or row.get('PendingPermissions') != [] or row.get('Status') not in ('running', 'idle')):
                 raise SessionError('appointed lead identity or supported first-turn adapter unavailable')
+            if old.get('status') == 'successor-archived':
+                raise SessionError('unacknowledged successor was archived; run handoff to supersede rather than appoint')
             if old.get('status') not in ('archived', 'awaiting-ack', 'ack-pending-turn', 'acknowledged', 'first-turn-failed'):
                 raise SessionError('ambiguous native lifecycle outcome must be reconciled before appointment')
             completed = old['status'] == 'archived'

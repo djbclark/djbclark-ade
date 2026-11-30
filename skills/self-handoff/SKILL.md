@@ -339,8 +339,13 @@ blocked).
 
 Follow [the acknowledged successor protocol](../../docs/self-session.md#c-self-handoff-to-a-new-session).
 Creation is pending, not completion: the exact successor reads and acknowledges the preserved
-checkpoint and next action with `accept`, then runs `finish` once: it waits (bounded, default 45 s of
+checkpoint and next action with `accept` (fast-forward commits on the repo branch between `handoff`
+and `accept` are tolerated and recorded in `accepted_head`/`head_advanced`; rewinds/rebases still
+fail closed, 2026-11-30), then runs `finish` once: it waits (bounded, default 45 s of
 stable idle, 25 min overall) for the predecessor to be idle and verifies retirement without `--force`;
+**never archive yourself or the predecessor before `accept` (and any required role registration) succeed**
+(if an unacknowledged successor is archived anyway, `reconcile` marks the record `successor-archived`
+and `handoff` cleanly supersedes it into a fresh successor without deleting state files).
 a predecessor in `error` status (out of quota) is archived at once after the ack, with no idle wait
 (operator ruling 2026-11-21). `finish` also rebinds every active claim the predecessor owned to the
 successor (same claim id, a `history` line `rebound from <pred> by self-handoff <token>`; ids in the

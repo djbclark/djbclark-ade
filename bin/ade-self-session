@@ -11,8 +11,9 @@ ade-self-session link --predecessor AGENT_ID --successor AGENT_ID --operator-att
 Checkpoint files are nonsecret agent-authored briefings. Creation/send receipts
 are requests, never completed handoffs or compactions. No force/workspace archive.
 
-Exit: 0 the step reached its reported state (requested, awaiting-ack, acknowledged, archived); 1 blocked or unknown
-(including creation-unknown: reconcile); 3 creation-refused (Paseo refused before creating anything; the predecessor keeps working).
+Exit: 0 the step reached its reported state (requested, awaiting-ack, acknowledged, archived, or
+reconcile -> successor-archived); 1 blocked or unknown (including creation-unknown: reconcile);
+3 creation-refused (Paseo refused before creating anything; the predecessor keeps working).
 """
 from __future__ import annotations
 
@@ -111,6 +112,9 @@ def main():
     if result['status'] == 'creation-refused':
         print('creation-refused: Paseo refused the successor (see native_error); nothing was created and the predecessor keeps working', file=sys.stderr)
         return 3
+    if result['status'] == 'successor-archived':
+        print('successor-archived: unacknowledged successor is archived or missing; re-run handoff to create a fresh successor', file=sys.stderr)
+        return 0 if a.command == 'reconcile' else 1
     return 0 if result['status'] in ('requested', 'awaiting-ack', 'ack-pending-turn', 'acknowledged', 'archived') else 1
 
 
