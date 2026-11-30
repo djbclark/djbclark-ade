@@ -14,8 +14,14 @@ BIN = ROOT / "bin"
 sys.path.insert(0, str(BIN))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from instruction_digest import compute_instruction_digest  # noqa: E402
-from test_self_session import setup as self_session_setup  # noqa: F401,E402
+from instruction_digest import READ_CAP, compute_instruction_digest  # noqa: E402
+from test_self_session import (  # noqa: F401,E402
+    isolated_claims,
+    isolated_net_resume_plist,
+    isolated_quota,
+    isolated_supervisor,
+    setup as self_session_setup,
+)
 
 
 def _run_lint(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -92,14 +98,75 @@ def test_instruction_lint_digest_cli_json_text_no_home_and_errors(tmp_path):
     assert p_missing.returncode == 2
 
 
-def test_digest_skips_broken_symlinks_and_non_regular_files(tmp_path):
+def test_digest_skips_broken_symlinks_non_regular_oversize_and_outside_root(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("top-secret\n", encoding="utf-8")
+
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "AGENTS.md").write_text("ok\n", encoding="utf-8")
     (repo / "GEMINI.md").symlink_to(repo / "does-not-exist.md")
+    (repo / "CLAUDE.md").mkdir()  # directory named CLAUDE.md
+    rules = repo / ".cursor" / "rules"
+    rules.mkdir(parents=True)
+    os.mkfifo(rules / "pipe.mdc")
+    (rules / "devzero.mdc").symlink_to("/dev/zero")
+    (rules / "evil.mdc").symlink_to(secret)
+
+    # Oversized sparse file (> READ_CAP) must be skipped without reading, while exact READ_CAP hashes.
+    over = rules / "oversize.mdc"
+    with open(over, "wb") as fh:
+        fh.truncate(READ_CAP + 1)
+    exact = rules / "exact.mdc"
+    with open(exact, "wb") as fh:
+        fh.truncate(READ_CAP)
+
     d = compute_instruction_digest(repo, include_home=False)
-    assert d["file_count"] == 1
+    labels = [e["label"] for e in d["files"]]
+    assert labels == [".cursor/rules/exact.mdc", "AGENTS.md"]
     assert any("GEMINI.md: broken link" in s for s in d["skipped"])
+    assert any("CLAUDE.md: not a regular file" in s for s in d["skipped"])
+    assert any("pipe.mdc: not a regular file" in s for s in d["skipped"])
+    assert any("devzero.mdc: target outside repo root" in s for s in d["skipped"])
+    assert any("evil.mdc: target outside repo root" in s for s in d["skipped"])
+    assert any("oversize.mdc: exceeds" in s for s in d["skipped"])
+
+
+def test_digest_per_scope_dedup_keeps_primary_checkout_equal_to_worktree(tmp_path):
+    """LOW-2: a home symlink into the primary repo checkout must not change combined_sha256 vs a worktree."""
+    home = tmp_path / "home"
+    primary = home / "ops" / "repo"
+    primary.mkdir(parents=True)
+    (primary / "AGENTS.md").write_text("# Shared rules\n", encoding="utf-8")
+    (home / "AGENTS.md").symlink_to(primary / "AGENTS.md")
+
+    wt = tmp_path / "repo-wt"
+    wt.mkdir()
+    (wt / "AGENTS.md").write_text("# Shared rules\n", encoding="utf-8")
+
+    d_primary = compute_instruction_digest(primary, home=home)
+    d_wt = compute_instruction_digest(wt, home=home)
+    assert d_primary["file_count"] == 2
+    assert d_wt["file_count"] == 2
+    assert d_primary["combined_sha256"] == d_wt["combined_sha256"]
+
+
+def test_instruction_lint_digest_scrubs_control_chars_and_rejects_incompatible_flags(tmp_path):
+    repo = tmp_path / "repo"
+    rules = repo / ".cursor" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "bad\nfake.mdc").write_text("hi\n", encoding="utf-8")
+
+    p_text = _run_lint("--digest", "--no-home", "--root", str(repo))
+    assert p_text.returncode == 0, p_text.stderr
+    assert "bad fake.mdc" in p_text.stdout
+    assert "\nfake.mdc" not in p_text.stdout
+
+    assert _run_lint("--no-home", "--root", str(repo)).returncode == 2
+    assert _run_lint("--digest", "--strict", "--root", str(repo)).returncode == 2
+    assert _run_lint("--digest", "--since", "HEAD", "--root", str(repo)).returncode == 2
 
 
 def test_self_session_handoff_records_instruction_digest(self_session_setup):
@@ -118,3 +185,14 @@ def test_self_session_handoff_records_instruction_digest(self_session_setup):
     assert rec["instruction_digest"]["file_count"] == 2
     saved = json.loads(Path(rec["record"]).read_text(encoding="utf-8"))
     assert saved["instruction_digest"]["combined_sha256"] == expected["combined_sha256"]
+
+
+def test_self_session_handoff_survives_instruction_digest_exception(self_session_setup, monkeypatch):
+    """LOW-4: kills M5 — digest failure is best-effort and never blocks handoff."""
+    import instruction_digest as mod
+
+    service, _native, checkpoint = self_session_setup
+    monkeypatch.setattr(mod, "compute_instruction_digest", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    rec = service.handoff(checkpoint, quiesced=True)
+    assert rec["status"] == "awaiting-ack"
+    assert "instruction_digest" not in rec

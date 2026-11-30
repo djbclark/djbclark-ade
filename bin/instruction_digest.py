@@ -31,7 +31,8 @@ def _read_regular_bytes(path: str) -> tuple[bytes | None, str | None]:
     if st.st_size > READ_CAP:
         return None, f"exceeds {READ_CAP} byte cap"
     try:
-        fd = os.open(path, os.O_RDONLY)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
     except OSError as exc:
         return None, f"open failed: {type(exc).__name__}"
     try:
@@ -55,18 +56,23 @@ def _read_regular_bytes(path: str) -> tuple[bytes | None, str | None]:
         os.close(fd)
 
 
-def _collect_dir_candidates(base_dir: str, scope: str, prefix: str) -> list[tuple[str, str, str]]:
-    """Return ordered `(scope, label, abs_path)` candidates for default instruction files under `base_dir`."""
-    out: list[tuple[str, str, str]] = []
+def _collect_dir_candidates(base_dir: str, scope: str, prefix: str) -> list[tuple[str, str, str, str]]:
+    """Return ordered `(scope, label, abs_path, base_real)` candidates for default instruction files under `base_dir`."""
+    base_real = os.path.realpath(base_dir)
+    out: list[tuple[str, str, str, str]] = []
     for name in DEFAULT_FILES:
         abs_path = os.path.join(base_dir, name)
         if os.path.lexists(abs_path):
-            out.append((scope, f"{prefix}{name}", abs_path))
-    mdc_glob = os.path.join(base_dir, ".cursor", "rules", "*.mdc")
+            out.append((scope, f"{prefix}{name}", abs_path, base_real))
+    mdc_glob = os.path.join(glob.escape(base_dir), ".cursor", "rules", "*.mdc")
     for abs_path in sorted(glob.glob(mdc_glob)):
         rel = os.path.relpath(abs_path, base_dir).replace(os.sep, "/")
-        out.append((scope, f"{prefix}{rel}", abs_path))
+        out.append((scope, f"{prefix}{rel}", abs_path, base_real))
     return out
+
+
+def _within_base(real_path: str, base_real: str) -> bool:
+    return real_path == base_real or real_path.startswith(base_real.rstrip(os.sep) + os.sep)
 
 
 def compute_instruction_digest(
@@ -80,13 +86,16 @@ def compute_instruction_digest(
 
     Two checkouts or worktrees of the same repository with identical home and repo
     instruction file contents produce the exact same `combined_sha256` (hashed over
-    `(scope, label, file_sha256)` rather than worktree paths).
+    `(scope, label, file_sha256)` rather than worktree paths). Deduplication by realpath
+    is scoped per `(scope, realpath)` so home symlinks into a primary checkout never drop
+    the repo-scope file relative to a worktree. Default-collected symlinks whose realpath
+    escapes their scope root (`~` for home, `--root` for repo) are skipped fail-closed.
     """
     abs_root = os.path.abspath(os.path.expanduser(str(root)))
     if not os.path.isdir(abs_root):
         raise ValueError(f"root is not a directory: {abs_root}")
 
-    candidates: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str, str | None]] = []
     if extra_files:
         for raw in extra_files:
             expanded = os.path.abspath(os.path.expanduser(raw))
@@ -96,10 +105,10 @@ def compute_instruction_digest(
                 raise ValueError(f"is a directory: {raw}")
             try:
                 rel = os.path.relpath(expanded, abs_root).replace(os.sep, "/")
-                label = raw if rel.startswith("..") else rel
+                label = os.path.realpath(expanded) if (rel == ".." or rel.startswith("../")) else rel
             except ValueError:
-                label = raw
-            candidates.append(("explicit", label, expanded))
+                label = os.path.realpath(expanded)
+            candidates.append(("explicit", label, expanded, None))
     else:
         if include_home:
             abs_home = os.path.abspath(os.path.expanduser(str(home) if home is not None else "~"))
@@ -107,17 +116,21 @@ def compute_instruction_digest(
                 candidates.extend(_collect_dir_candidates(abs_home, "home", "~/"))
         candidates.extend(_collect_dir_candidates(abs_root, "repo", ""))
 
-    seen_real: dict[str, str] = {}
+    seen_real: dict[tuple[str, str], str] = {}
     entries: list[dict[str, Any]] = []
     skipped: list[str] = []
 
-    for scope, label, abs_path in candidates:
+    for scope, label, abs_path, base_real in candidates:
         if not os.path.exists(abs_path):
             skipped.append(f"{label}: broken link")
             continue
         real = os.path.realpath(abs_path)
-        if real in seen_real:
-            skipped.append(f"{label}: same file as {seen_real[real]}")
+        if base_real is not None and not _within_base(real, base_real):
+            skipped.append(f"{label}: target outside {scope} root")
+            continue
+        dedup_key = (scope, real)
+        if dedup_key in seen_real:
+            skipped.append(f"{label}: same file as {seen_real[dedup_key]}")
             continue
         data, err = _read_regular_bytes(real)
         if data is None:
@@ -125,7 +138,7 @@ def compute_instruction_digest(
                 raise ValueError(f"cannot read {label}: {err}")
             skipped.append(f"{label}: {err}")
             continue
-        seen_real[real] = label
+        seen_real[dedup_key] = label
         digest = hashlib.sha256(data).hexdigest()
         entries.append({
             "scope": scope,
