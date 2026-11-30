@@ -890,8 +890,11 @@ def pi_acceptance_path() -> Path:
 
 
 def load_pi_acceptance(path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Return `{pool: {accepted: bool, note: str}}` from the Pi pool acceptance file. Missing file: {}. Unreadable or
-    malformed: raises (`ValueError`, `tomllib.TOMLDecodeError`, `OSError`). `bin/ade_pi_pools.py` reads it through here."""
+    """Return `{pool: {accepted: bool, note: str, accepted_for_roles: list[str]}}` from the Pi pool acceptance file.
+
+    Missing file: {}. Unreadable or malformed: raises (`ValueError`, `tomllib.TOMLDecodeError`, `OSError`).
+    `bin/ade_pi_pools.py` reads it through here.
+    """
     target = path or pi_acceptance_path()
     try:
         raw = target.read_bytes()
@@ -915,20 +918,79 @@ def load_pi_acceptance(path: Path | None = None) -> dict[str, dict[str, Any]]:
         note = row.get("note", "")
         if note is not None and not isinstance(note, str):
             raise ValueError(f"pi-pool-acceptance.toml: pools.{name}.note must be a string")
-        out[name] = {"accepted": accepted, "note": note or ""}
+        raw_roles = row.get("accepted_for_roles", [])
+        if not isinstance(raw_roles, list) or any(not isinstance(r, str) or not r.strip() for r in raw_roles):
+            raise ValueError(f"pi-pool-acceptance.toml: pools.{name}.accepted_for_roles must be a list of non-empty strings")
+        out[name] = {"accepted": accepted, "note": note or "", "accepted_for_roles": list(raw_roles)}
     return out
 
 
-def pi_unaccepted_services(path: Path | None = None) -> set[str]:
-    """Routing Pi services (`agent = "pi"`) the operator has not accepted for automatic routing: no row or `accepted = false`
-    (docs/pi-defaults.md B4). Fail closed: an unreadable or malformed acceptance file leaves every Pi service unaccepted."""
+def load_pi_role_policies(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return `{role: {allowed_pools: list[str], open_weights_only: bool, note: str}}` from `[roles]` in pi-pool-acceptance.toml."""
+    target = path or pi_acceptance_path()
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return {}
+    data = tomllib.loads(raw.decode("utf-8"))
+    roles = data.get("roles")
+    if roles is None:
+        return {}
+    if not isinstance(roles, dict):
+        raise ValueError("pi-pool-acceptance.toml: [roles] must be a table of role tables")  # noqa: TRY004
+    out: dict[str, dict[str, Any]] = {}
+    for name, row in roles.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("pi-pool-acceptance.toml: role names must be non-empty strings")
+        if not isinstance(row, dict):
+            raise ValueError(f"pi-pool-acceptance.toml: roles.{name} must be a table")  # noqa: TRY004
+        allowed = row.get("allowed_pools")
+        if not isinstance(allowed, list) or not allowed or any(not isinstance(p, str) or not p.strip() for p in allowed):
+            raise ValueError(f"pi-pool-acceptance.toml: roles.{name}.allowed_pools must be a non-empty list of strings")
+        open_only = row.get("open_weights_only", False)
+        if not isinstance(open_only, bool):
+            raise ValueError(f"pi-pool-acceptance.toml: roles.{name}.open_weights_only must be a bool")  # noqa: TRY004
+        note = row.get("note", "")
+        if note is not None and not isinstance(note, str):
+            raise ValueError(f"pi-pool-acceptance.toml: roles.{name}.note must be a string")
+        out[name] = {"allowed_pools": list(allowed), "open_weights_only": open_only, "note": note or ""}
+    return out
+
+
+def role_allowed_pools(role: str | None, path: Path | None = None) -> set[str] | None:
+    """Return allowed pool names for `role`, None when `role` has no policy, or empty set on unreadable/malformed config (fail closed)."""
+    if not role or not isinstance(role, str) or not role.strip():
+        return None
+    try:
+        policies = load_pi_role_policies(path)
+    except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return set()
+    row = policies.get(role)
+    if row is None:
+        return None
+    return set(row["allowed_pools"])
+
+
+def pi_unaccepted_services(path: Path | None = None, *, role: str | None = None) -> set[str]:
+    """Routing Pi services (`agent = "pi"`) not accepted for automatic routing (globally, or for `role` via `accepted_for_roles`).
+
+    Fail closed: an unreadable or malformed acceptance file leaves every Pi service unaccepted.
+    """
     pi = {s.name for s in SERVICES
           if s.acp_agent == "pi" and not s.retired and not is_never_routed(s.name)}
     try:
         rows = load_pi_acceptance(path)
     except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return pi
-    return {n for n in pi if (rows.get(n) or {}).get("accepted") is not True}
+    unaccepted: set[str] = set()
+    for n in pi:
+        row = rows.get(n) or {}
+        if row.get("accepted") is True:
+            continue
+        if role and role in (row.get("accepted_for_roles") or ()):
+            continue
+        unaccepted.add(n)
+    return unaccepted
 
 
 def is_never_routed(name: str) -> bool:
@@ -937,12 +999,15 @@ def is_never_routed(name: str) -> bool:
 
 
 def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str | None, *,
-                    pi_unaccepted: set[str] | frozenset[str] | None = None) -> str | None:
+                    pi_unaccepted: set[str] | frozenset[str] | None = None,
+                    role: str | None = None,
+                    role_allowed: set[str] | frozenset[str] | None = None) -> str | None:
     """Why `svc` may not be handed a slice working in repo `scope_repo` whatever its quota (None when it may), the one predicate
     `route` applies to every candidate, curated or discovered:
 
     - Per-task MCP provider profiles, which require explicit selection;
     - `[dispatch].operator_gated` (manual only, regardless of repo scope or Pi acceptance);
+    - `[roles.<role>].allowed_pools` in `config/pi-pool-acceptance.toml` (when `role` is passed, #1102);
     - `[routing].never_route` (a name the repo scope does not list: never);
     - `[routing.repo_scoped.NAME]` (operator 2026-11-02): only the listed repos, and only while the pool's tightest window
       reads at least `min_headroom`; an unknown repo (`scope_repo` None) or an unmeasured pool is refused (fail closed);
@@ -953,6 +1018,10 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
         return f"{svc.name}: per-task MCP provider profile"
     if svc.name in OPERATOR_GATED:
         return f"{svc.name}: operator-gated (manual only)"
+    if role:
+        allowed = role_allowed_pools(role) if role_allowed is None else role_allowed
+        if allowed is not None and svc.name not in allowed:
+            return f"{svc.name}: outside role {role} allowed pools ({', '.join(sorted(allowed)) or 'none'})"
     scope = REPO_SCOPED.get(svc.name)
     if scope is not None:
         names = ", ".join(sorted(scope.repos))
@@ -976,7 +1045,7 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
             return f"{svc.name}: malformed Pi model profile"
         if namespaces & OPERATOR_GATED:
             return f"{svc.name}: operator-gated Pi model profile (manual only)"
-        off = pi_unaccepted_services() if pi_unaccepted is None else pi_unaccepted
+        off = pi_unaccepted_services(role=role) if pi_unaccepted is None else pi_unaccepted
         if svc.name in off:
             return f"{svc.name}: Pi pool not accepted for automatic routing (config/pi-pool-acceptance.toml)"
     return None
@@ -3190,7 +3259,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
           min_headroom: float = 15.0,
           exclude: frozenset[str] | set[str] = frozenset(), repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
-          scope_repo: str | None = None) -> Choice | None:
+          scope_repo: str | None = None, role: str | None = None) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
 
     A pool with no model profile for `kind` (`models[kind]`) is passed over (rt-bulk: its dispatch line would carry a
@@ -3214,7 +3283,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         raise ValueError(f"kind must be one of {KINDS}")
     quota = {} if quota is None else quota
     services = list(discover(quota))
-    barred = _barred(services, quota, scope_repo)
+    barred = _barred(services, quota, scope_repo, role=role)
     best = quality_best(kind, services, frozenset(exclude) | barred.keys(), quota, need_profile=need_profile)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
     by_name = {s.name: s for s in services}
@@ -3306,7 +3375,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             # NO pool that can take the kind has a profile: an unprofiled one stays reachable, placeholder and warning intact.
             # A profiled pool that is merely full queues the slice instead (a placeholder line would only be blocked)
             return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, repo=repo, avoid=avoid,
-                         need_profile=False, scope_repo=scope_repo)
+                         need_profile=False, scope_repo=scope_repo, role=role)
         return None
     # A fallback (Argon) sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
     # a tie of rank + pressure + penalties (Codex review of PR 224, round 6: codex 60% left at pace 1.6 scored 5, tied Argon,
@@ -3345,18 +3414,19 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
                   kind=kind, skipped=skipped, barred=barred_list, model_note=model_note(best, kind))
 
 
-def _barred(services: list[Service], quota: dict[str, Any], scope_repo: str | None) -> dict[str, str]:
+def _barred(services: list[Service], quota: dict[str, Any], scope_repo: str | None, *, role: str | None = None) -> dict[str, str]:
     """`{service name: why}` for every service `candidate_block` refuses a slice working in `scope_repo`."""
-    pi_off = pi_unaccepted_services() if any(s.acp_agent == "pi" for s in services) else set()
+    pi_off = pi_unaccepted_services(role=role) if any(s.acp_agent == "pi" for s in services) else set()
+    r_allowed = role_allowed_pools(role) if role else None
     return {s.name: why for s in services
-            if (why := candidate_block(s, quota, scope_repo, pi_unaccepted=pi_off)) is not None}
+            if (why := candidate_block(s, quota, scope_repo, pi_unaccepted=pi_off, role=role, role_allowed=r_allowed)) is not None}
 
 
-def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None) -> list[str]:
+def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None, *, role: str | None = None) -> list[str]:
     """The refusals `route` would name in `Choice.barred` for `kind`: pools that can take it but are barred. For a slice that
     found no pool at all, where there is no Choice to carry them."""
     quota = quota or {}
-    barred = _barred(list(discover(quota)), quota, scope_repo)
+    barred = _barred(list(discover(quota)), quota, scope_repo, role=role)
     return [barred[s.name] for s in discover(quota) if s.name in barred and s.eligible(kind, quota)]
 
 
@@ -3386,7 +3456,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          kind_exclude: dict[str, set[str]] | None = None,
          reject: Callable[[str, Choice], str | None] | None = None,
          refusals: list[str | None] | None = None,
-         scope_repo: str | None = None
+         scope_repo: str | None = None,
+         role: str | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
 
@@ -3414,10 +3485,10 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             skip = skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, avoid=held,
-                       scope_repo=scope_repo)
+                       scope_repo=scope_repo, role=role)
         reason = reject(kind, choice) if reject and choice is not None else None
         if held and (choice is None or reason):
-            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, scope_repo=scope_repo)
+            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
             retry_reason = reject(kind, retry) if reject and retry is not None else None
             if retry is not None and (choice is None or not retry_reason):
                 choice, reason = retry, retry_reason
@@ -3728,17 +3799,21 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
     """
     if agent == "pi":
         # Pi is a transport, not a billing pool. Never map every Pi model to OpenAI credits.
-        provider = (model or "").split("/", 1)[0]
+        provider = (model or "").split("/", 1)[0].strip().lower()
         if provider == "cursor":
             return "cursor", "third_party"
-        if provider in ("zai", "deepseek", "google", "openrouter"):
+        if provider == "clinepass" or provider.startswith("clinepass-"):
+            return "clinepass", None
+        if provider == "opencode-go" or provider.startswith("opencode-go-"):
+            return "opencode-go", None
+        if provider in ("xai-oauth", "grok"):
+            return "grok", None
+        if provider in ("zai", "deepseek", "google", "openrouter", "venice", "rfab"):
             return provider, None
         if provider == "openai":
             return "pi", "codex_api"
         if provider == "anthropic":
             return "omp", None
-        if provider == "opencode-go":
-            return "opencode-go", None
         return None
     if agent == "cursor":
         if not model or model in ("default", "auto"):
@@ -3768,11 +3843,18 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
 
 
 def dispatch_service_name(agent: str, model: str | None) -> str:
-    """Routing service key for a dispatch record's agent+model."""
+    """Routing service key for a dispatch record's agent+model.
+
+    For `agent == "pi"`, an unresolvable model prefix (e.g. `ade/auto` or an unmapped custom provider)
+    returns `""` rather than `"pi"`, because `"pi"` in snapshots is the OpenAI API payg row (0% remaining).
+    """
     mapping = map_agent_to_provider(agent, model)
     if mapping is None:
-        return agent or "?"
-    return pool_service(mapping[0], mapping[1]) or agent or "?"
+        return "" if agent == "pi" else (agent or "?")
+    resolved = pool_service(mapping[0], mapping[1])
+    if resolved:
+        return resolved
+    return "" if agent == "pi" else (agent or "?")
 
 
 def _is_test_placeholder(rec: dict[str, Any]) -> bool:
@@ -4264,6 +4346,7 @@ def main(argv: list[str] | None = None) -> int:
                    "never read for the never_route / repo scope, which follows --cwd")
     r.add_argument("--cwd", help="the directory the slice works in (a repo checkout or worktree): its repository decides [routing.repo_scoped] "
                    "and, without --repo, [dispatch.repo_overrides] (default: the caller's cwd)")
+    r.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
     r.add_argument("--brief", help="the slice's brief file (accepted and ignored since 2026-11-06, when the "
                    "Jev shadow ask was removed)")
     pl = sub.add_parser("plan", help="assign a wave of slice kinds to services now")
@@ -4274,6 +4357,7 @@ def main(argv: list[str] | None = None) -> int:
                     "aiuse [disabled_services] are always skipped")
     pl.add_argument("--min-headroom", type=float, default=15.0)
     pl.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
+    pl.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
@@ -4345,7 +4429,7 @@ def main(argv: list[str] | None = None) -> int:
         skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
         skip |= operator_disabled()
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
-                    repo=override_repo_of(args), scope_repo=scope_repo_of(args))
+                    repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role)
         if args.brief and len(args.brief) != len(kinds):
             parser.error("--brief must be given once per kind, in --kinds order")
         apply_placement(rows, args, parser, kinds)
@@ -4364,7 +4448,7 @@ def main(argv: list[str] | None = None) -> int:
                             "dispatch": c.dispatch if c else None,
                             "dispatch_warnings": c.dispatch_warnings if c else [],
                             "skipped": c.skipped if c else [],
-                            "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args)),
+                            "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
                             "model_note": c.model_note if c else "",
                             "remaining": c.remaining if c else None,
                             "why": c.why if c else unrouted_why(k, quota, skip)}
@@ -4561,12 +4645,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if missing else 2 if unreadable else 0
 
     choice = route(args.kind, quota=quota, min_headroom=args.min_headroom, exclude=operator_disabled(),
-                   repo=override_repo_of(args), scope_repo=scope_repo_of(args))
+                   repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role)
     if choice is None:
         print(json.dumps({"kind": args.kind, "service": None,
                           "reason": unrouted_why(args.kind, quota, operator_disabled()),
                           "skipped": profile_skips(args.kind, quota, operator_disabled()),
-                          "barred": barred_notes(args.kind, quota, scope_repo_of(args))}))
+                          "barred": barred_notes(args.kind, quota, scope_repo_of(args), role=args.role)}))
         return 1
     if args.json:
         print(json.dumps({

@@ -280,8 +280,12 @@ def test_a_malformed_repo_scope_fails_the_load(table, message):
 
 
 def test_policy_output_states_the_scope():
-    assert r.policy_public()["routing"]["repo_scoped"] == {"clinepass": {"repos": ["techno-euphora"], "min_headroom": 40.0}}
+    assert r.policy_public()["routing"]["repo_scoped"] == {
+        "clinepass": {"repos": ["techno-euphora"], "min_headroom": 40.0},
+        "go": {"repos": ["techno-euphora"], "min_headroom": 40.0},
+    }
     assert "| routing.repo_scoped" in r.policy_markdown() and "clinepass: techno-euphora only, >= 40% left" in r.policy_markdown()
+    assert "go: techno-euphora only, >= 40% left" in r.policy_markdown()
 
 
 # -- LOW-1 (PR 945 review, 2026-11-22): the retry paths keep the --cwd scope, never fall back to a name --------------------------

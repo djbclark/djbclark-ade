@@ -42,13 +42,15 @@ note = "SIPB shared GPU"
 
 [pools.go]
 accepted = false
-# awaits account scoping (docs/pi-defaults.md B3)
-note = "Pi Go path; not automatic"
+accepted_for_roles = ["techno-euphora-lead"]
+# Operator ruling 2026-11-30 (#1102): off by default for non-Dann agents; auto-routable for techno-euphora-lead only.
+note = "Pi Go path (opencode-go-*); accepted for techno-euphora-lead role only, off for all other agents"
 
 [pools.clinepass]
 accepted = false
-# Pi-mediated ClinePass is an emergency/manual pool, not automatic routing.
-note = "manual emergency access through Pi; native clinepass dispatch is not configured"
+accepted_for_roles = ["techno-euphora-lead"]
+# Operator ruling 2026-11-30 (#1102): off by default for non-Dann agents; auto-routable for techno-euphora-lead only.
+note = "Pi ClinePass path; accepted for techno-euphora-lead role only, off for all other agents"
 
 [pools.venice]
 accepted = false
@@ -57,3 +59,12 @@ note = "Venice.ai via Pi; operator-gated — use only when explicitly asked, age
 [pools.rfab]
 accepted = false
 note = "Reality Fabricator (rfab.ai) via Pi; operator-gated — use only when explicitly asked, agents may recommend"
+
+# Per-role substrate constraints (operator ruling 2026-11-30, #1102).
+# When a caller passes `--role <name>` (or `ade-self-session` reads `ade.role`), automatic routing
+# and quota-scarce rerouting are restricted strictly to `allowed_pools` (failing closed rather than
+# silently moving an open-weights seat onto a closed-weights provider).
+[roles.techno-euphora-lead]
+allowed_pools = ["go", "clinepass"]
+open_weights_only = true
+note = "Operator ruling 2026-11-30: Dann techno-euphora lead runs only on open-weights Pi pools (opencode-go-*, clinepass-*, DeepSeek Flash preferred); closed-weights models require explicit operator override."

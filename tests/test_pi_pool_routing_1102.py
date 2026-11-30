@@ -1,0 +1,251 @@
+"""Regression tests for Issue #1102: Pi pool prefix resolution, explicit --provider pi handoffs,
+per-role open-weights Pi pool routing (`techno-euphora-lead`), and --role space error."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import ade_pi_pools as pools  # noqa: E402
+import ade_self_session as ss  # noqa: E402
+import pi_defaults as defaults  # noqa: E402
+import route_agent as r  # noqa: E402
+from test_self_session import (  # noqa: E402
+    PRED,
+    run_args,
+    setup as self_session_setup,  # noqa: F401
+)
+
+
+def _reading(left: float) -> dict:
+    return {"remaining": left, "age_s": 0, "windows": {"weekly": left}}
+
+
+# --- Bug 1: Pi provider prefix resolution & unmeasured Pi models never hit generic `pi` (0.0%) ---
+
+@pytest.mark.parametrize(
+    "model, expected_map, expected_service",
+    [
+        ("clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017", ("clinepass", None), "clinepass"),
+        ("clinepass/cline-pass/deepseek-v4.1-flash", ("clinepass", None), "clinepass"),
+        ("opencode-go-djbclark/deepseek-v4.1-flash", ("opencode-go", None), "opencode-go"),
+        ("opencode-go-dclark/deepseek-v4.1-flash", ("opencode-go", None), "opencode-go"),
+        ("opencode-go-t-e/deepseek-v4.1-flash", ("opencode-go", None), "opencode-go"),
+        ("opencode-go/deepseek-v4.1-flash", ("opencode-go", None), "opencode-go"),
+        ("xai-oauth/grok-4.7", ("grok", None), "grok"),
+        ("venice/aion-labs-aion-3-0", ("venice", None), "venice"),
+        ("cursor/composer-2.5", ("cursor", "third_party"), "cursor"),
+        ("zai/glm-5.3-flash", ("zai", None), "zai"),
+        ("ade/auto", None, ""),
+        ("unknown-ext/some-model", None, ""),
+    ],
+)
+def test_bug1_pi_model_prefix_resolves_real_pool_never_generic_pi(model, expected_map, expected_service):
+    assert r.map_agent_to_provider("pi", model) == expected_map
+    assert r.dispatch_service_name("pi", model) == expected_service
+
+
+def test_bug1_check_pool_headroom_reads_real_clinepass_and_treats_unmeasured_pi_as_non_scarce(
+    self_session_setup, monkeypatch
+):
+    service, _native, checkpoint = self_session_setup
+    service.quota_checker = None
+    fake_quota = {
+        "pi": {"remaining": 0.0, "billing_kind": "payg_api", "absent_from_available": True},
+        "clinepass": {"remaining": 47.0},
+        "opencode-go": {"remaining": 62.0},
+    }
+    monkeypatch.setattr(r, "load_snapshot", lambda **_: (fake_quota, 5.0))
+
+    cp_q = service.check_pool_headroom("pi", "clinepass-t-e/cline-pass/deepseek-v4.1-flash-1017", str(checkpoint.parent))
+    assert cp_q is not None
+    assert cp_q["pool"] == "clinepass"
+    assert cp_q["remaining"] == 47.0
+    assert cp_q["scarce"] is False
+
+    go_q = service.check_pool_headroom("pi", "opencode-go-djbclark/deepseek-v4.1-flash", str(checkpoint.parent))
+    assert go_q is not None
+    assert go_q["pool"] == "opencode-go"
+    assert go_q["remaining"] == 62.0
+    assert go_q["scarce"] is False
+
+    auto_q = service.check_pool_headroom("pi", "ade/auto", str(checkpoint.parent))
+    assert auto_q is not None
+    assert auto_q["remaining"] is None
+    assert auto_q["scarce"] is False
+
+
+# --- Bug 2: Explicit `--provider pi/<model>` cross-provider handoff takes first-real-turn plan ---
+
+def test_bug2_explicit_pi_provider_handoff_from_claude_uses_first_real_turn(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    service.planner = None
+    # Predecessor is claude/opus; Pi in provider ls is available and modeless.
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": ""},
+    ]
+    native.rows[PRED]["Provider"] = "claude"
+    native.rows[PRED]["Model"] = "claude-opus-5-5"
+
+    rec = service.handoff(
+        checkpoint,
+        quiesced=True,
+        requested_provider="pi/opencode-go-djbclark/deepseek-v4.1-flash",
+        requested_title="Dann 11",
+    )
+    assert rec["status"] == "awaiting-ack"
+    assert rec["provider"] == "pi"
+    assert rec["model"] == "opencode-go-djbclark/deepseek-v4.1-flash"
+    assert rec["mode_plan"]["mechanism"] == "first-real-turn"
+    assert rec["mode_plan"]["mode_id"] is None
+    assert rec["requires_first_turn"] is True
+    assert "pi/opencode-go-djbclark/deepseek-v4.1-flash" in run_args(native)
+
+    # Restrictive explicit --mode on modeless Pi is still refused.
+    with pytest.raises(ss.SessionError, match="supported unattended successor mode unavailable"):
+        service.mode_plan(
+            native.rows[PRED],
+            requested="read-only",
+            target_provider="pi",
+            explicit_pi_model="opencode-go-djbclark/deepseek-v4.1-flash",
+        )
+
+
+def test_bug2_explicit_pi_ade_auto_from_claude_uses_first_real_turn(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": []},
+    ]
+    native.rows[PRED]["Provider"] = "claude"
+    native.rows[PRED]["Model"] = "claude-opus-5-5"
+
+    rec = service.handoff(
+        checkpoint,
+        quiesced=True,
+        requested_provider="pi/ade/auto",
+    )
+    assert rec["provider"] == "pi"
+    assert rec["model"] == "ade/auto"
+    assert rec["requires_first_turn"] is True
+
+
+# --- Bug 3 & per-role policy: `go` and `clinepass` scoped strictly to `techno-euphora-lead` ---
+
+def test_bug3_per_role_acceptance_and_open_weights_constraint(monkeypatch, tmp_path):
+    monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
+    monkeypatch.setattr(r, "AIUSE_CONFIG", tmp_path / "no-config.toml")
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [])
+
+    quota = {
+        "claude": _reading(95),
+        "codex": _reading(95),
+        "cursor": _reading(95),
+        "zai": _reading(95),
+        "opencode-go": _reading(85),
+        "go": _reading(85),
+        "clinepass": _reading(75),
+    }
+
+    # Default (non-Dann) caller: go and clinepass are BOTH unaccepted, even inside techno-euphora!
+    assert "go" in r.pi_unaccepted_services()
+    assert "clinepass" in r.pi_unaccepted_services()
+    c_default = r.route("code", quota=quota, scope_repo="techno-euphora")
+    assert c_default is not None and c_default.service.name not in ("go", "clinepass")
+
+    # Non-techno-euphora repo: even techno-euphora-lead cannot use repo-scoped go/clinepass outside techno-euphora.
+    assert r.route("code", quota=quota, scope_repo="djbclark-ade", role="techno-euphora-lead") is None
+
+    # techno-euphora-lead inside techno-euphora: go and clinepass ARE accepted, AND all closed-weights pools are barred!
+    assert "go" not in r.pi_unaccepted_services(role="techno-euphora-lead")
+    assert "clinepass" not in r.pi_unaccepted_services(role="techno-euphora-lead")
+    c_role = r.route("code", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
+    assert c_role is not None and c_role.service.name == "go"
+    assert c_role.service.acp_agent == "pi"
+    assert c_role.model == "opencode-go/deepseek-v4.1-flash"
+    assert any("claude: outside role techno-euphora-lead" in b for b in c_role.barred)
+
+    # Excluding `go` fails over cleanly to `clinepass`, never to `claude` or `codex`!
+    c_fallback = r.route("bulk", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
+    assert c_fallback is not None and c_fallback.service.name == "clinepass"
+
+    # When both open-weights pools are below their 40% floor, techno-euphora-lead gets None (NEVER closed weights!).
+    low_open = {**quota, "opencode-go": _reading(20), "go": _reading(20), "clinepass": _reading(20)}
+    assert r.route("code", quota=low_open, scope_repo="techno-euphora", role="techno-euphora-lead") is None
+
+    # pi_defaults.choose honours --role too!
+    models = ["opencode-go/deepseek-v4.1-flash", "clinepass/cline-pass/deepseek-v4.1-flash", "cursor/composer-2.5", "zai/glm-5.3-flash"]
+    pick_default = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora")
+    assert pick_default["service"] not in ("go", "clinepass")
+    pick_dann = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
+    assert pick_dann["service"] == "go" and pick_dann["model_id"] == "opencode-go/deepseek-v4.1-flash"
+
+
+def test_bug3_auto_route_scarce_never_moves_techno_euphora_lead_to_closed_weights(self_session_setup, monkeypatch):
+    service, native, checkpoint = self_session_setup
+    service.planner = None
+    monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
+    native.providers = [
+        {"provider": "claude", "status": "available", "enabled": True, "modes": "default, bypassPermissions"},
+        {"provider": "pi", "status": "available", "enabled": True, "modes": ""},
+    ]
+    native.rows[PRED]["Provider"] = "pi"
+    native.rows[PRED]["Model"] = "opencode-go-djbclark/deepseek-v4.1-flash"
+    native.rows[PRED]["AvailableModes"] = []
+    native.rows[PRED]["Labels"] = {"ade.role": "techno-euphora-lead"}
+    service.quota_checker = lambda *_: {"pool": "opencode-go", "remaining": 5.0, "floor": 40.0, "scarce": True, "window": None}
+
+    # Even if a mocked router returns claude/opus, auto_route_scarce rejects closed weights and refuses loudly!
+    seen_argv: list[list[str]] = []
+
+    def fake_plan(argv, kwargs):
+        seen_argv.append(list(argv))
+        payload = {
+            "stale": False,
+            "slices": [{"kind": "judgment", "service": "claude", "agent": "claude", "model": "claude-opus-5-5", "remaining": 90.0}],
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    native.route_plan_fn = fake_plan
+    with pytest.raises(ss.SessionError, match="role techno-euphora-lead pool policy enforced"):
+        service.handoff(checkpoint, quiesced=True)
+    # Verify --role techno-euphora-lead AND both --exclude go and --exclude opencode-go were passed!
+    assert any("--role" in a and "techno-euphora-lead" in a for a in seen_argv)
+    assert any("--exclude" in a and "go" in a and "opencode-go" in a for a in seen_argv)
+
+
+def test_malformed_role_policy_and_accepted_for_roles_fail_closed(tmp_path):
+    bad_roles = tmp_path / "bad_roles.toml"
+    bad_roles.write_text('[pools.go]\naccepted = false\naccepted_for_roles = "techno-euphora-lead"\n')
+    with pytest.raises(ValueError, match="accepted_for_roles"):
+        r.load_pi_acceptance(bad_roles)
+    assert "go" in r.pi_unaccepted_services(bad_roles, role="techno-euphora-lead")
+
+    bad_policy = tmp_path / "bad_policy.toml"
+    bad_policy.write_text('[roles.techno-euphora-lead]\nallowed_pools = []\n')
+    with pytest.raises(ValueError, match="allowed_pools"):
+        r.load_pi_role_policies(bad_policy)
+    assert r.role_allowed_pools("techno-euphora-lead", bad_policy) == set()
+
+
+def test_role_ident_names_spaces_and_docs_pi_defaults_documents_mapping():
+    with pytest.raises(ss.SessionError, match="spaces are not allowed"):
+        ss.role_ident("techno-euphora lead")
+    assert ss.role_ident("techno-euphora-lead") == "techno-euphora-lead"
+
+    doc = (ROOT / "docs" / "pi-defaults.md").read_text(encoding="utf-8")
+    assert "Section E" in doc or "## E." in doc
+    assert "--no-extensions" in doc
+    assert "xai-oauth/grok-4.7" in doc
+    assert "accepted_for_roles" in doc
+    assert "techno-euphora-lead" in doc
