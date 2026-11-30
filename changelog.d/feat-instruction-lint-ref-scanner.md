@@ -1,0 +1,2 @@
+### Added
+- Extended `bin/instruction-lint` with `--check-refs` and `--since GIT_REF` (#1086): scans backticked path/script references outside fenced blocks, classifies them into `resolved`, `retired`, `placeholder`, `sibling-repo`, `external`, and `unresolved` (emitting `unresolved-ref` warnings only on genuinely unresolvable paths so clean runs stay empty), supports fail-closed git-diff `--since` baseline filtering, and verifies zero unresolved refs on `djbclark-ade` itself (#1086).

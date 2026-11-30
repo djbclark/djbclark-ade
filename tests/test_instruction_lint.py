@@ -238,3 +238,103 @@ def test_real_repo_has_no_errors():
     d = json.loads(out)
     assert rc == 0 and d["summary"]["error"] == 0, out
     assert "AGENTS.md" in d["files"] and "CLAUDE.md" not in d["files"]
+
+
+# --- #1086: calibrated unresolvable-reference scanner (--check-refs, --since) -----------------
+
+def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "ops" / "site-private-djbclark" / "bin").mkdir(parents=True)
+    (home / "ops" / "site-private-djbclark" / "bin" / "bgrun").write_text("#!/bin/sh\n")
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "repo"
+    write(repo, "bin/real-tool", "#!/bin/sh\n")
+    write(repo, "docs/guide.md", "# Guide\n")
+    write(
+        repo,
+        "AGENTS.md",
+        "\n".join([
+            "# Instructions",
+            "Run `bin/real-tool` and read `docs/guide.md:10-20` and `docs/`.",
+            "Old path `bin/old-relay.py` <!-- retired: 2026-11-14 -->.",
+            "Historical `bin/deleted-tool` was deleted on 2026-11-14.",
+            "Template `docs/<slug>.md` and proposed `config/future.toml`.",
+            "Sibling `memory/feedback_foo.md` and `../other-repo/bin/x`.",
+            "External `~/.codex/config.toml` and `/var/db/sudo-ask/grant` and `djbclark/djbclark-ade` and `/goal`.",
+            "Broken local `bin/missing-script` and broken ops `~/ops/site-private-djbclark/bin/bg`.",
+            "```bash",
+            "bin/inside-fence-ignored",
+            "```",
+            "",
+        ]),
+    )
+
+    rc, d = lint(repo, "--check-refs")
+    assert rc == 0
+    counts = d["refs"]["counts"]
+    assert counts["resolved"] == 3  # bin/real-tool, docs/guide.md, docs/
+    assert counts["retired"] == 2  # old-relay.py, deleted-tool
+    assert counts["placeholder"] == 2  # docs/<slug>.md, config/future.toml
+    assert counts["sibling-repo"] == 2  # memory/feedback_foo.md, ../other-repo/bin/x
+    assert counts["external"] == 2  # ~/.codex/config.toml, /var/db/sudo-ask/grant
+    assert counts["unresolved"] == 2  # bin/missing-script, ~/ops/site-private-djbclark/bin/bg
+
+    unres = checks(d, "unresolved-ref")
+    assert len(unres) == 2
+    assert all(f["severity"] == "warn" for f in unres)
+    assert any("bin/missing-script" in f["detail"] for f in unres)
+    assert any("~/ops/site-private-djbclark/bin/bg" in f["detail"] for f in unres)
+
+    # --strict turns unresolved-ref warnings into exit 1.
+    rc_strict, _ = lint(repo, "--check-refs", "--strict")
+    assert rc_strict == 1
+
+    # Without --check-refs, existing schema has no `refs` key and zero unresolved-ref findings.
+    rc_plain, d_plain = lint(repo)
+    assert rc_plain == 0 and "refs" not in d_plain and checks(d_plain, "unresolved-ref") == []
+
+
+def test_since_baseline_filters_findings_and_fails_closed_on_bad_ref(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "gitrepo"
+    repo.mkdir()
+    def git(*a):
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *a],
+            cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    write(repo, "bin/ok-tool", "#!/bin/sh\n")
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n")
+    git("add", "AGENTS.md", "bin/ok-tool")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+
+    # No changes since base -> clean run is empty even with --strict.
+    rc0, d0 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc0 == 0 and d0["findings"] == []
+
+    # Adding a new broken ref on line 3 is caught while line 1 legacy ref stays filtered out.
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\nNew broken `bin/new-typo`.\n")
+    rc1, d1 = lint(repo, "--check-refs", "--strict", "--since", base)
+    assert rc1 == 1
+    unres = checks(d1, "unresolved-ref")
+    assert len(unres) == 1 and unres[0]["line"] == 3 and "bin/new-typo" in unres[0]["detail"]
+
+    # Invalid --since ref fails closed with exit 2.
+    rc_bad, _, err_bad = run("--root", repo, "--check-refs", "--since", "nonexistent-ref-xyz")
+    assert rc_bad == 2 and "invalid --since git ref" in err_bad
+
+
+def test_real_repo_check_refs_has_zero_unresolved():
+    rc, out, err = run("--root", REPO, "--check-refs", "--json")
+    assert rc == 0, err
+    d = json.loads(out)
+    assert d["refs"]["counts"]["unresolved"] == 0, [f for f in d["findings"] if f["check"] == "unresolved-ref"]
+    assert d["refs"]["counts"]["resolved"] >= 50
+

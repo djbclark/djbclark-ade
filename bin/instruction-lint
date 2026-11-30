@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""instruction-lint: read-only lint for agent instruction files (issue 284, 2026-11-04).
+"""instruction-lint: read-only lint for agent instruction files (issue 284, 2026-11-04; ref scanner #1086, 2026-11-29).
 
-    instruction-lint [--root DIR] [--skills-dir DIR]... [--json] [--strict] [FILE...]
+    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--since GIT_REF] [--json] [--strict] [FILE...]
 
 Keeps the always-loaded instruction files (the text every session pays for before its first
 prompt) short and non-stale. It NEVER writes anything: every file is opened read-only.
@@ -38,17 +38,27 @@ Checks (finding `check` ids):
                         `-`: the skill already documents that topic, so the heading is likely a
                         stale copy of it. Skill names are the `skills/*/` folders with a SKILL.md
                         and their front-matter `name`.
+  unresolved-ref warn   (--check-refs, #1086) a backticked path or repo-local script reference
+                        outside fenced code blocks that does not exist on disk and is not
+                        classified as `retired` (`<!-- retired: ... -->` or explicit historical
+                        wording), `placeholder` (`<...>`, `{...}`, `*`, `$VAR`), `sibling-repo`
+                        (another repo whose parent checkout is absent here), or `external`
+                        (OS/tool dotfile paths, npm packages, URLs). Covers explicit backticked
+                        paths only; prose imperatives naming no tool or path (e.g. "run that
+                        check") are outside check 1. Use `--since GIT_REF` to report findings
+                        only on lines added/modified since `GIT_REF`.
 
 Output: plain text (a summary line, then one `severity [check] path:line - detail` line per
 finding, with no document text echoed); --json emits
 {"tool","root","files","skipped","findings":[{check,severity,path,line,detail,key}],
-"summary":{"error","warn"}}. There is no timestamp, so two runs over the same tree are
-byte-identical. `key` is the first 12 hex of sha1("check|path|normalised text"), stable under
-line-number drift (a repeated identical text in one file gets "#2", "#3"... in its hash input).
+"summary":{"error","warn"}} (plus `"refs":{"counts":{...},"items":[...]}` when `--check-refs`
+is enabled). There is no timestamp, so two runs over the same tree are byte-identical.
+`key` is the first 12 hex of sha1("check|path|normalised text"), stable under line-number drift
+(a repeated identical text in one file gets "#2", "#3"... in its hash input).
 
 Exit status: 0 no errors (warnings are still printed), 1 errors (or any warning with --strict),
-2 bad usage, an unreadable root or file, or an internal error (which prints only the exception
-class name: its message could carry file text).
+2 bad usage, an unreadable root or file, invalid --since git ref, or an internal error (which
+prints only the exception class name: its message could carry file text).
 """
 import argparse
 import glob
@@ -57,6 +67,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 
 TOOL = "instruction-lint"
@@ -77,6 +88,221 @@ RETIRED_RE = re.compile(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % "|".join(RETI
                         re.IGNORECASE)
 EXEMPT_RE = re.compile(r"herdr4paseo|paseo4herdr", re.IGNORECASE)
 FM_NAME_RE = re.compile(r"^name:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
+
+# --- #1086: calibrated unresolvable-reference scanner (--check-refs, --since) -----------------
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)([^`\n]+?)\1(?!`)")
+RETIRED_MARKER_RE = re.compile(
+    r"<!--\s*(?:retired|historical)\b|\b(?:retired|deleted|removed|deprecated|superseded|replaced\s+by|no\s+longer\s+exists|was\s+removed|left\s+this\s+repo)\b",
+    re.IGNORECASE,
+)
+PLACEHOLDER_RE = re.compile(
+    r"<[^>\s]+>|\{[^}\s]+\}|\*|(?:\.\.\.|…)|\$[A-Za-z_][A-Za-z0-9_]*|\b(?:YYYY|MM|DD|NNNN|NNN|XXXX|EXAMPLE|REPO|SLUG|NAME|FILE|PATH|DIR|ID|TOKEN)\b"
+)
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+SLASH_CMD_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_-]*$")
+LINE_RANGE_SUFFIX_RE = re.compile(r"(?::L?\d+(?:-L?\d+)?|#[^\s]+)$")
+REF_EXT_RE = re.compile(
+    r"\.(?:py|sh|bash|zsh|mjs|cjs|js|ts|tsx|md|mdc|toml|ya?ml|json|jsonl|plist|txt|cfg|ini|env|sql|service|timer)$",
+    re.IGNORECASE,
+)
+REPO_TOP_DIRS = frozenset({
+    "bin", "docs", "skills", "config", "tests", "libexec", "claude", "codex",
+    "tools", "agents", "projects", "scripts", "hooks", "pi-extensions", "vendor",
+    "changelog.d", ".github", ".cursor", ".claude",
+})
+NON_PATH_PAIR_WORDS = frozenset({
+    "yes", "no", "true", "false", "on", "off", "read", "write", "pass", "fail",
+    "ok", "error", "warn", "stdout", "stderr", "get", "post", "put", "delete",
+    "and", "or", "in", "out", "up", "down", "old", "new", "left", "right",
+    "open", "closed", "idle", "running", "active", "inactive", "allow", "deny",
+    "approve", "block", "accept", "finish", "handoff", "baton", "compact",
+    "claude", "codex", "pi", "antigravity", "hermes", "cursor", "paseo",
+    "mac", "macos", "linux", "darwin", "ios", "android", "http", "https",
+    "text", "application", "image", "audio", "video", "multipart",
+})
+KNOWN_ORG_PREFIXES = frozenset({
+    "djbclark", "frdminc", "getpaseo", "omercnet", "sipb", "cfengine",
+    "northerntechhq", "anthropics", "openai", "google", "github", "npm",
+})
+SIBLING_PREFIXES = (
+    "memory/", "site-private/", "site-private-djbclark/", "site-public-djbclark/",
+    "site-djbclark/", "stayturgid/", "djbclark-ade/", "techno-euphora/",
+    "paseo/", "paseo-plugins/", "paseo-session-recovery/", "handqa/", "aiuse/",
+)
+PROPOSED_MARKER_RE = re.compile(
+    r"<!--\s*(?:planned|proposed|placeholder)\b|\b(?:proposed|planned)\s+(?:`|file|path|config)",
+    re.IGNORECASE,
+)
+SIBLING_CONTEXT_RE = re.compile(
+    r"\b(?:site-djbclark|site-private(?:-djbclark)?|site-public(?:-djbclark)?|djbclark-ade|stayturgid|techno-euphora)'s\b",
+    re.IGNORECASE,
+)
+REF_CATEGORIES = ("resolved", "retired", "placeholder", "sibling-repo", "external", "unresolved")
+
+
+def _extract_path_candidate(raw_code):
+    """Return a clean path-like candidate from an inline backticked span, or None if not a path ref."""
+    s = raw_code.strip()
+    if not s or len(s) > 240:
+        return None
+    # For command-like spans (`python3 bin/foo.py --flag` or `./bin/bar arg`), inspect path-shaped tokens.
+    tokens = s.split()
+    cands = []
+    for idx, tok in enumerate(tokens):
+        t = tok.strip("()[]{}.,;:\"'")
+        if not t or t.startswith("-") or "=" in t:
+            continue
+        if URL_SCHEME_RE.match(t) or SLASH_CMD_RE.match(t):
+            continue
+        if t.startswith(("@", "npm:", "git:", "file:")):
+            continue
+        # Strip trailing :line or #anchor before checking shape.
+        clean = LINE_RANGE_SUFFIX_RE.sub("", t)
+        if not clean or clean in ("/", ".", "..", "~", "~/"):
+            continue
+        # Ignore command-only first token unless it has a slash or explicit file extension.
+        if "/" not in clean and not REF_EXT_RE.search(clean):
+            continue
+        # Ignore bare filenames without a slash unless they look like an explicit script/config file,
+        # and only when it's a single-token span (avoid prose mentions like `README.md` or `SKILL.md`
+        # that refer generically to any repo's convention).
+        if "/" not in clean:
+            continue
+        # Skip `a/b` two-segment prose ratios, MIME types, provider/model IDs, GitHub owner/repo pairs.
+        segs = [p for p in clean.split("/") if p]
+        if not segs:
+            continue
+        first_low = segs[0].lower()
+        if not clean.startswith(("/", "~/", "./", "../")):
+            if len(segs) == 2 and not clean.endswith("/") and not REF_EXT_RE.search(clean):
+                if first_low in NON_PATH_PAIR_WORDS or segs[1].lower() in NON_PATH_PAIR_WORDS:
+                    continue
+                if first_low in KNOWN_ORG_PREFIXES:
+                    continue
+                # Provider/model like `pi/opencode-go/...` or `claude/sonnet-5-5` or `P/M`
+                if first_low not in REPO_TOP_DIRS and first_low + "/" not in SIBLING_PREFIXES:
+                    # Generic two-segment non-file token like `foo/bar` or `LEAD/WORKER`: skip unless first segment is a known dir.
+                    continue
+            if len(segs) >= 3 and first_low in ("pi", "claude", "codex", "antigravity", "xai-oauth"):
+                continue
+        cands.append(clean)
+        if idx >= 3:
+            break
+    return cands
+
+
+def _classify_ref(ref, line_text, root, home):
+    """Classify one path-like reference into one of REF_CATEGORIES (zero-noise calibrated predicate)."""
+    if PLACEHOLDER_RE.search(ref):
+        return "placeholder", "contains template placeholder"
+
+    # Explicit home-dir paths (`~/...`)
+    if ref.startswith("~/"):
+        expanded = os.path.join(home, ref[2:])
+        if os.path.exists(expanded):
+            return "resolved", "exists at home path"
+        if RETIRED_MARKER_RE.search(line_text):
+            return "retired", "marked retired/historical"
+        # ~/src/<repo>/... or ~/ops/<repo>/...: if parent dir exists locally, the missing leaf is real!
+        parts = [p for p in ref[2:].split("/") if p]
+        if len(parts) >= 3 and parts[0] in ("src", "ops"):
+            parent_dir = os.path.dirname(expanded.rstrip("/"))
+            if os.path.isdir(parent_dir):
+                return "unresolved", f"`{ref}` does not exist (parent directory exists locally)"
+            return "sibling-repo", "sibling repo checkout absent on this host"
+        return "external", "external home/config path"
+
+    # Absolute OS paths (`/var/...`, `/usr/...`, etc.)
+    if ref.startswith("/"):
+        if os.path.exists(ref):
+            return "resolved", "exists at absolute path"
+        if RETIRED_MARKER_RE.search(line_text):
+            return "retired", "marked retired/historical"
+        # If it points inside --root directly, it's a real unresolved repo path.
+        root_norm = os.path.abspath(root)
+        if ref == root_norm or ref.startswith(root_norm + os.sep):
+            return "unresolved", f"`{ref}` does not exist under root"
+        return "external", "external absolute path"
+
+    # Parent-relative (`../...`)
+    if ref.startswith("../"):
+        cand = os.path.normpath(os.path.join(root, ref))
+        if os.path.exists(cand):
+            return "resolved", "exists at relative path"
+        if RETIRED_MARKER_RE.search(line_text):
+            return "retired", "marked retired/historical"
+        return "sibling-repo", "parent-relative sibling repo path"
+
+    # Repo-relative (`./...` or `dir/...`)
+    rel = ref[2:] if ref.startswith("./") else ref
+    cand = os.path.join(root, rel)
+    if os.path.exists(cand):
+        return "resolved", "exists under root"
+    if RETIRED_MARKER_RE.search(line_text):
+        return "retired", "marked retired/historical"
+    if PROPOSED_MARKER_RE.search(line_text):
+        return "placeholder", "marked proposed/planned"
+
+    # Known sibling-repo prefix (e.g. `memory/foo.md`, `site-private/...`, or `<other-repo>/...`)
+    if any(rel.startswith(pref) for pref in SIBLING_PREFIXES):
+        repo_base = os.path.basename(os.path.abspath(root))
+        first_seg = rel.split("/", 1)[0]
+        if first_seg != repo_base:
+            return "sibling-repo", f"references sibling repo `{first_seg}`"
+
+    # Explicit possessive sibling context on the line (e.g. "site-djbclark's `bin/fleet-watch`")
+    if SIBLING_CONTEXT_RE.search(line_text):
+        return "sibling-repo", "qualified as sibling-repo path in prose"
+
+    # Check if the path resolves in a sibling checkout (e.g. `djbclark-ade` toolchain referenced from another repo or `~`)
+    root_real = os.path.realpath(root)
+    for sib in (
+        os.path.join(home, "src", "djbclark-ade"),
+        os.path.join(home, "ops", "site-private-djbclark"),
+        os.path.join(home, "ops", "site-public-djbclark"),
+    ):
+        if os.path.isdir(sib) and os.path.realpath(sib) != root_real and os.path.exists(os.path.join(sib, rel)):
+            return "sibling-repo", f"resolves in sibling repo `{os.path.basename(sib)}`"
+
+    first_seg = rel.split("/", 1)[0]
+    if first_seg not in REPO_TOP_DIRS:
+        for base in (os.path.dirname(os.path.abspath(root)), os.path.join(home, "src"), os.path.join(home, "ops")):
+            if os.path.exists(os.path.join(base, rel)):
+                return "sibling-repo", "resolves in sibling checkout"
+        if not os.path.isdir(os.path.join(root, first_seg)):
+            return "external", f"top-level `{first_seg}/` is outside this repo"
+
+    return "unresolved", f"`{ref}` does not exist under root"
+
+
+def git_changed_lines(root, since_ref, abs_path):
+    """Return set of 1-based added/modified line numbers in `abs_path` since `since_ref`.
+
+    Raises ValueError (exit 2) when `since_ref` is invalid or git diff fails (fail closed).
+    """
+    r = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", "--quiet", since_ref + "^{commit}"],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        raise ValueError("invalid --since git ref: %s" % since_ref)
+    d = subprocess.run(
+        ["git", "-C", root, "diff", "-U0", "--no-color", since_ref, "--", abs_path],
+        capture_output=True, text=True, check=False,
+    )
+    if d.returncode != 0:
+        raise ValueError("git diff failed for --since %s" % since_ref)
+    lines = set()
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+    for raw in d.stdout.splitlines():
+        m = hunk_re.match(raw)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = 1 if m.group(2) is None else int(m.group(2))
+        for ln in range(start, start + count):
+            lines.add(ln)
+    return lines
 
 
 def norm(text):
@@ -173,9 +399,13 @@ def skill_names(dirs):
 
 
 class Linter:
-    def __init__(self, skills):
+    def __init__(self, skills, *, check_refs=False, root=".", home=None):
         self.skills = skills
+        self.check_refs = check_refs
+        self.root = root
+        self.home = home if home is not None else os.path.expanduser("~")
         self.findings = []
+        self.refs = []
         self._seen = {}
 
     def add(self, check, severity, path, line, detail, text):
@@ -212,6 +442,24 @@ class Linter:
                         self.add("heading-skill", "warn", path, start + i,
                                  "heading matches skill `%s`; link to the skill instead of "
                                  "restating it" % max(hits, key=len), m.group(1))
+                if self.check_refs:
+                    seen_line_refs = set()
+                    for cm in INLINE_CODE_RE.finditer(ln):
+                        for cand in (_extract_path_candidate(cm.group(2)) or ()):
+                            if cand in seen_line_refs:
+                                continue
+                            seen_line_refs.add(cand)
+                            cat, reason = _classify_ref(cand, ln, self.root, self.home)
+                            self.refs.append({
+                                "path": path,
+                                "line": start + i,
+                                "ref": cand,
+                                "category": cat,
+                                "reason": reason,
+                            })
+                            if cat == "unresolved":
+                                self.add("unresolved-ref", "warn", path, start + i,
+                                         "unresolved path reference: %s" % reason, cand)
         for i, ln in enumerate(lines, 1):
             found = []
             for m in RETIRED_RE.finditer(EXEMPT_RE.sub(lambda e: " " * len(e.group(0)), ln)):
@@ -291,6 +539,11 @@ def run(argv):
     ap.add_argument("--skills-dir", action="append", default=[], metavar="DIR",
                     help="skills folder for the heading-skill check; repeatable "
                          "(default: <root>/skills)")
+    ap.add_argument("--check-refs", action="store_true",
+                    help="check backticked path/script references against --root and classify into "
+                         "resolved/retired/placeholder/sibling-repo/external/unresolved (#1086)")
+    ap.add_argument("--since", default=None, metavar="GIT_REF",
+                    help="report findings only on lines added or modified since GIT_REF in --root")
     ap.add_argument("--json", action="store_true",
                     help="emit one JSON object (tool, root, files, skipped, findings, summary)")
     ap.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
@@ -308,7 +561,17 @@ def run(argv):
     sdirs = [os.path.abspath(os.path.expanduser(d)) for d in args.skills_dir] \
         or [os.path.join(root, "skills")]
 
-    linter = Linter(skill_names(sdirs))
+    changed_by_file = None
+    if args.since is not None:
+        changed_by_file = {}
+        try:
+            for shown, abs_path in targets:
+                changed_by_file[shown] = git_changed_lines(root, args.since, abs_path)
+        except ValueError as e:
+            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            return 2
+
+    linter = Linter(skill_names(sdirs), check_refs=args.check_refs, root=root)
     per_file = []
     files = []
     for shown, path in targets:
@@ -324,15 +587,28 @@ def run(argv):
         per_file.append((shown, linter.lint_file(shown, lines)))
     linter.lint_duplicates(per_file)
 
-    findings = sorted(linter.findings, key=lambda f: (f["path"], f["line"], f["check"], f["key"]))
+    findings = linter.findings
+    refs_list = linter.refs
+    if changed_by_file is not None:
+        findings = [f for f in findings if f["line"] in changed_by_file.get(f["path"], ())]
+        refs_list = [r for r in refs_list if r["line"] in changed_by_file.get(r["path"], ())]
+
+    findings = sorted(findings, key=lambda f: (f["path"], f["line"], f["check"], f["key"]))
     summary = {"error": sum(1 for f in findings if f["severity"] == "error"),
                "warn": sum(1 for f in findings if f["severity"] == "warn")}
     if args.json:
-        print(json.dumps({"tool": TOOL, "root": root, "files": files, "skipped": skipped,
-                          "findings": findings, "summary": summary}, indent=2))
+        payload = {"tool": TOOL, "root": root, "files": files, "skipped": skipped,
+                   "findings": findings, "summary": summary}
+        if args.check_refs:
+            counts = {cat: sum(1 for r in refs_list if r["category"] == cat) for cat in REF_CATEGORIES}
+            payload["refs"] = {"counts": counts, "items": refs_list}
+        print(json.dumps(payload, indent=2))
     else:
         print("%s: %d error(s), %d warning(s) in %d file(s) (root: %s)"
               % (TOOL, summary["error"], summary["warn"], len(files), root))
+        if args.check_refs:
+            counts = {cat: sum(1 for r in refs_list if r["category"] == cat) for cat in REF_CATEGORIES}
+            print("  refs: " + ", ".join("%s=%d" % (c, counts[c]) for c in REF_CATEGORIES))
         for s in skipped:
             print("  skipped: %s" % s)
         for f in findings:
