@@ -1,0 +1,18 @@
+#!/usr/bin/env -S python3 -I
+"""tool-find: search indexed tools and skills across repos/ops by purpose (Issue #1090).
+
+Usage:
+    tool-find <query...> [--limit 5] [--kind all|script|module|skill|binary] [--repo PATH]... [--refresh] [--json]
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ade_tool_index import main_find  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main_find())
