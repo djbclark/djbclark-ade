@@ -89,7 +89,7 @@ under that login) is ours; the org name or another org member is not. The review
 **Listed reviewer bots (operator, 2026-11-14, rb-01): "We need to make sure we pay attention to any coderabbit or similar code
 reviews, both ourself and to projects that use us. We can have a configurable set of github users like coderabbit we trust."**
 The list is `config/review-bots.toml` (CodeRabbit, Codex, Greptile, Cursor Bugbot, Copilot code review, Macroscope; a repo adds or drops
-bots in `.github/ade-review-bots.toml` on its default branch, docs/review-boundary.md), identity the exact login AND actor
+bots in `.github/ade-review-bots.toml` <!-- optional: per-repo override --> on its default branch, docs/review-boundary.md), identity the exact login AND actor
 type `Bot`. Trust level "must-triage": such a bot's unresolved finding **blocks merge-ready** until each is fixed or answered
 with a reason (thread resolved by `djbclark`'s account, or a reply from it starting `fixed` / `wontfix` / `not a bug` / `by design`
 / `deferred` plus a reason), checked mechanically by `bin/review-bot-findings` and `bin/ade-merge-ready` (classes

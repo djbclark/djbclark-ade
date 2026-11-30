@@ -252,6 +252,7 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
     write(repo, "bin/real-tool", "#!/bin/sh\n")
     write(repo, "claude/hooks/real_gate.py", "# hook\n")
     write(repo, "docs/guide.md", "# Guide\n")
+    write(repo, ".github/workflows/ci.yml", "name: ci\n")
     # Put a file with the same name in a fake sibling checkout to prove implicit host fallback is OFF.
     write(home, "src/djbclark-ade/bin/missing-script", "#!/bin/sh\n")
     write(
@@ -259,13 +260,13 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
         "AGENTS.md",
         "\n".join([
             "# Instructions",
-            "Run `bin/real-tool` and read `docs/guide.md:10-20` and `docs/` and `claude/hooks/real_gate.py`.",
+            "Run `bin/real-tool`, `./bin/real-tool`, `.github/workflows/ci.yml`, `docs/guide.md:10-20`, `docs/`, and `claude/hooks/real_gate.py`.",
             "Old path `bin/old-relay.py` <!-- retired: 2026-11-14 -->.",
             "Historical `bin/deleted-tool` was deleted on 2026-11-14.",
             "Template `docs/<slug>.md` and proposed `config/future.toml`.",
             "Sibling `memory/feedback_foo.md` and `../other-repo/bin/x`.",
-            "External `~/.codex/config.toml` and `/var/db/sudo-ask/grant` and `djbclark/djbclark-ade` and `/goal`.",
-            "Broken local `bin/missing-script`, `claude/hooks/typo_gate.py`, `bin/foo-deleted.sh`, and `~/ops/site-private-djbclark/bin/bg`.",
+            "External `~/.codex/config.toml`, `/var/db/sudo-ask/grant`, `djbclark/djbclark-ade`, `claude/sonnet-5-5`, `codex/gpt-6-astra`, and `/goal`.",
+            "Broken local `bin/missing-script`, `./bin/typo`, `.github/workflows/typo.yml`, `claude/hooks/typo_gate.py`, `bin/foo-deleted.sh`, and `~/ops/site-private-djbclark/bin/bg`.",
             "```bash",
             "bin/inside-fence-ignored",
             "```",
@@ -276,22 +277,32 @@ def test_check_refs_classifies_all_six_categories_and_clean_run_is_empty(tmp_pat
     rc, d = lint(repo, "--check-refs")
     assert rc == 0
     counts = d["refs"]["counts"]
-    assert counts["resolved"] == 4  # bin/real-tool, docs/guide.md, docs/, claude/hooks/real_gate.py
+    items = d["refs"]["items"]
+    assert counts["resolved"] == 6  # bin/real-tool, ./bin/real-tool, .github/workflows/ci.yml, docs/guide.md, docs/, claude/hooks/real_gate.py
     assert counts["retired"] == 2  # old-relay.py, deleted-tool
     assert counts["placeholder"] == 2  # docs/<slug>.md, config/future.toml
     assert counts["sibling-repo"] == 2  # memory/feedback_foo.md, ../other-repo/bin/x
     assert counts["external"] == 2  # ~/.codex/config.toml, /var/db/sudo-ask/grant
-    assert counts["unresolved"] == 4  # bin/missing-script, claude/hooks/typo_gate.py, bin/foo-deleted.sh, ~/ops/.../bin/bg
+    assert counts["unresolved"] == 6  # bin/missing-script, ./bin/typo, .github/workflows/typo.yml, claude/hooks/typo_gate.py, bin/foo-deleted.sh, ~/ops/.../bin/bg
+    assert any(i["ref"] == "../other-repo/bin/x" and i["category"] == "sibling-repo" for i in items)
+    assert not any(i["ref"] in ("claude/sonnet-5-5", "codex/gpt-6-astra") for i in items)
 
     unres = checks(d, "unresolved-ref")
-    assert len(unres) == 4
+    assert len(unres) == 6
     assert all(f["severity"] == "warn" for f in unres)
-    for expected in ("bin/missing-script", "claude/hooks/typo_gate.py", "bin/foo-deleted.sh", "~/ops/site-private-djbclark/bin/bg"):
+    for expected in (
+        "bin/missing-script",
+        "./bin/typo",
+        ".github/workflows/typo.yml",
+        "claude/hooks/typo_gate.py",
+        "bin/foo-deleted.sh",
+        "~/ops/site-private-djbclark/bin/bg",
+    ):
         assert any(expected in f["detail"] for f in unres), expected
 
     # Opt-in --sibling-root resolves `bin/missing-script` as sibling-repo when explicitly passed.
     rc_sib, d_sib = lint(repo, "--check-refs", "--sibling-root", home / "src" / "djbclark-ade")
-    assert rc_sib == 0 and d_sib["refs"]["counts"]["unresolved"] == 3
+    assert rc_sib == 0 and d_sib["refs"]["counts"]["unresolved"] == 5
 
     # --strict turns unresolved-ref warnings into exit 1.
     rc_strict, _ = lint(repo, "--check-refs", "--strict")
@@ -322,19 +333,27 @@ def test_since_baseline_filters_findings_and_fails_closed_on_bad_ref(tmp_path, m
     git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "base")
     base = git("rev-parse", "HEAD")
 
-    # Configure a bogus diff.external to prove `--no-ext-diff` ignores it (fail-closed, never executes it).
-    git("config", "diff.external", "/usr/bin/true")
+    # Configure a bogus diff.external AND make AGENTS.md stat-dirty + chmod-only; read-only git cat-file
+    # must never invoke diff.external, never write `.git/index`, and treat mode-only changes as unchanged.
+    git("config", "diff.external", "/usr/bin/false")
+    index_path = repo / ".git" / "index"
+    idx_before = (index_path.stat().st_ino, index_path.stat().st_mtime_ns, index_path.stat().st_size)
+    os.chmod(repo / "AGENTS.md", 0o755)
+    os.utime(repo / "AGENTS.md", None)
 
-    # No changes since base -> clean run is empty even with --strict.
+    # No content changes since base -> clean run is empty even with --strict, and `.git/index` is untouched.
     rc0, d0 = lint(repo, "--check-refs", "--strict", "--since", base)
     assert rc0 == 0 and d0["findings"] == []
+    idx_after = (index_path.stat().st_ino, index_path.stat().st_mtime_ns, index_path.stat().st_size)
+    assert idx_after == idx_before
 
-    # Adding a new broken ref on line 5 is caught while line 1 legacy ref stays filtered out.
-    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\nNew broken `bin/new-typo`.\n" % LONG)
+    # Adding a new broken ref on line 6 (separated by a blank line so LONG stays its own paragraph) is caught
+    # while line 1 legacy ref stays filtered out.
+    write(repo, "AGENTS.md", "Legacy broken `bin/legacy-missing`.\nValid `bin/ok-tool`.\n\n%s\n\nNew broken `bin/new-typo`.\n" % LONG)
     rc1, d1 = lint(repo, "--check-refs", "--strict", "--since", base)
     assert rc1 == 1
     unres = checks(d1, "unresolved-ref")
-    assert len(unres) == 1 and unres[0]["line"] == 5 and "bin/new-typo" in unres[0]["detail"]
+    assert len(unres) == 1 and unres[0]["line"] == 6 and "bin/new-typo" in unres[0]["detail"]
 
     # Untracked file with a broken ref AND a cross-file duplicate of unchanged AGENTS.md are BOTH caught under --since!
     write(repo, "GEMINI.md", "Untracked broken `bin/untracked-typo`.\n\n%s\n" % LONG)

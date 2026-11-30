@@ -4,8 +4,9 @@
     instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--json] [--strict] [FILE...]
 
 Keeps the always-loaded instruction files (the text every session pays for before its first
-prompt) short and non-stale. It NEVER writes anything (git diff runs with `--no-optional-locks`
-and `GIT_OPTIONAL_LOCKS=0`, and every file is opened read-only).
+prompt) short and non-stale. It NEVER writes anything (uses read-only `git cat-file` plus
+Python `difflib` with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` so `.git/index` is
+never modified, and every file is opened read-only).
 
 Files: with no FILE, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.cursor/rules/*.mdc` under
 --root (default `.`) that exist; a missing default is silently absent. With FILE arguments,
@@ -64,6 +65,7 @@ Exit status: 0 no errors (warnings are still printed), 1 errors (or any warning 
 prints only the exception class name: its message could carry file text).
 """
 import argparse
+import difflib
 import glob
 import hashlib
 import json
@@ -133,7 +135,7 @@ SIBLING_PREFIXES = (
     "paseo/", "paseo-plugins/", "paseo-session-recovery/", "handqa/", "aiuse/",
 )
 PROPOSED_MARKER_RE = re.compile(
-    r"<!--\s*(?:planned|proposed|placeholder)\b|\b(?:proposed|planned)\b",
+    r"<!--\s*(?:planned|proposed|placeholder|optional)\b|\b(?:proposed|planned)\b",
     re.IGNORECASE,
 )
 SIBLING_CONTEXT_RE = re.compile(
@@ -141,7 +143,7 @@ SIBLING_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 EXTERNAL_ABS_PREFIXES = ("/var/", "/usr/", "/etc/", "/opt/", "/home/", "/tmp/", "/private/", "/System/", "/Library/")
-CTRL_SCRUB_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+CTRL_SCRUB_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
 REF_CATEGORIES = ("resolved", "retired", "placeholder", "sibling-repo", "external", "unresolved")
 
 
@@ -157,7 +159,8 @@ def _extract_path_candidate(raw_code, root):
     tokens = s.split()
     cands = []
     for idx, tok in enumerate(tokens):
-        t = tok.strip("()[]{}.,;:\"'")
+        # Preserve leading `.` so `./`, `../`, `.github/`, `.claude/` keep their real prefix.
+        t = tok.lstrip("([{\"'").rstrip(")]}.,;:\"'")
         if not t or t.startswith("-") or "=" in t:
             continue
         if URL_SCHEME_RE.match(t) or SLASH_CMD_RE.match(t):
@@ -177,6 +180,9 @@ def _extract_path_candidate(raw_code, root):
         if not clean.startswith(("/", "~/", "./", "../")):
             if len(segs) == 2 and not clean.endswith("/") and not REF_EXT_RE.search(clean):
                 if first_low in KNOWN_ORG_PREFIXES and not first_is_root_dir:
+                    continue
+                # Provider/model specs like `claude/sonnet-5-5` or `codex/gpt-6-astra` (not real paths).
+                if first_low in ("claude", "codex", "pi", "antigravity", "xai-oauth") and not os.path.exists(os.path.join(root, clean)):
                     continue
                 if first_low not in REPO_TOP_DIRS and not first_is_root_dir:
                     if first_low in NON_PATH_PAIR_WORDS or segs[1].lower() in NON_PATH_PAIR_WORDS:
@@ -285,11 +291,11 @@ def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, s
 
 
 def git_changed_lines(root, since_ref, abs_path):
-    """Return set of 1-based added/modified line numbers in `abs_path` since `since_ref`, or None for untracked files (all lines).
+    """Return set of 1-based added/modified line numbers in `abs_path` since `since_ref`, or None for new/untracked files (all lines).
 
-    Fail-closed: uses `--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`, `--no-ext-diff --no-textconv`,
-    diffs the realpath against the resolved commit SHA, and raises ValueError (exit 2) on invalid refs,
-    files outside the git worktree, or unparsable non-empty diffs.
+    Strictly read-only and fail-closed: uses `git rev-parse` + `git cat-file` (never touches
+    `.git/index`, never invokes `diff.external` or `textconv`) and Python `difflib.SequenceMatcher`
+    against the worktree file text. Raises ValueError (exit 2) on invalid refs or out-of-repo targets.
     """
     git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     top = subprocess.run(
@@ -303,6 +309,7 @@ def git_changed_lines(root, since_ref, abs_path):
     if not (real_target == repo_root or real_target.startswith(repo_root + os.sep)):
         raise ValueError("--since target lies outside git repository: %s" % abs_path)
     rel_target = os.path.relpath(real_target, repo_root)
+    git_rel = rel_target.replace(os.sep, "/")
 
     r = subprocess.run(
         ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "--verify", "--quiet", since_ref + "^{commit}"],
@@ -312,36 +319,37 @@ def git_changed_lines(root, since_ref, abs_path):
     if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit_sha):
         raise ValueError("invalid --since git ref: %s" % since_ref)
 
-    tracked = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo_root, "ls-files", "--error-unmatch", "--", rel_target],
-        capture_output=True, text=True, check=False, env=git_env, timeout=60,
+    obj_spec = f"{commit_sha}:{git_rel}"
+    exists = subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo_root, "cat-file", "-e", obj_spec],
+        capture_output=True, check=False, env=git_env, timeout=60,
     )
-    if tracked.returncode != 0:
-        return None  # untracked file: every line is newly introduced
+    if exists.returncode != 0:
+        return None  # file did not exist at base commit (untracked or newly added): all lines changed
 
-    d = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo_root, "diff", "--no-ext-diff", "--no-textconv",
-         "-U0", "--no-color", "--end-of-options", commit_sha, "--", rel_target],
-        capture_output=True, text=True, check=False, env=git_env, timeout=60,
+    blob = subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo_root, "cat-file", "blob", obj_spec],
+        capture_output=True, check=False, env=git_env, timeout=60,
     )
-    if d.returncode != 0:
-        raise ValueError("git diff failed for --since %s" % since_ref)
-    if not d.stdout.strip():
+    if blob.returncode != 0:
+        raise ValueError("git cat-file failed for --since %s" % since_ref)
+
+    old_text = blob.stdout[:READ_CAP].decode("utf-8", errors="replace").lstrip("\ufeff")
+    new_text = read_text(real_target)
+    if new_text is None:
+        raise ValueError("cannot read target file for --since: %s" % abs_path)
+
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    if old_lines == new_lines:
         return set()
+
     lines = set()
-    hunks = 0
-    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-    for raw in d.stdout.splitlines():
-        m = hunk_re.match(raw)
-        if not m:
-            continue
-        hunks += 1
-        start = int(m.group(1))
-        count = 1 if m.group(2) is None else int(m.group(2))
-        for ln in range(start, start + count):
-            lines.add(ln)
-    if hunks == 0:
-        raise ValueError("git diff produced non-empty output with no parsable hunks for --since %s" % since_ref)
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag in ("insert", "replace"):
+            for ln in range(j1 + 1, j2 + 1):
+                lines.add(ln)
     return lines
 
 
