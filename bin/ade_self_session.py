@@ -2706,8 +2706,14 @@ class Service:
         """Observe the successor's own window name and print the exact `rename-lead` command when it is not `LEAD <repo> (<work>)`.
 
         Observe and advise only: `ade-worker-run rename-lead` resolves the window from the calling lead's agent record and holds its own
-        lock, and the name is the operator's sidebar. Recorded as `lead_window` (`state` `ok`, `rename-advised` or `unknown`, `name`,
-        `command`, `reason`); read-only, never fails finish, recomputed on every run."""
+        lock, and the name is the operator's sidebar. Two deterministic guards prevent advising a rename for non-lead successors
+        or deliberately-named shared windows (#1095):
+          1. Skip (`state='skipped'`, `reason='not-repo-lead'`) when `record['repo_lead']` already recorded `skipped-not-repo-lead`
+             or `ade_lead_of.resolve_repo_lead()` resolves a different live lead for the repo.
+          2. Skip (`state='skipped'`, `reason='shared-window'`) when the successor's workspace already holds another live
+             top-level peer agent (neither predecessor nor successor, not archived/background, not a child of this lead).
+        Recorded as `lead_window` (`state` `ok`, `skipped`, `rename-advised` or `unknown`, `name`, `command`, `reason`);
+        read-only, never fails finish, recomputed on every run."""
         info = {'state': 'unknown'}
         try:
             workspace = self.successor_workspace(record)
@@ -2715,15 +2721,86 @@ class Service:
             row = next((r for r in rows if isinstance(r, dict) and r.get('workspaceId') == workspace), None) \
                 if isinstance(rows, list) else None
             name = row.get('name') if isinstance(row, dict) else None
+            successor = record.get('successor')
+            predecessor = record.get('predecessor')
+
+            agents_cache = [None]
+
+            def live_agents():
+                if agents_cache[0] is None:
+                    try:
+                        listed = self.native('agent', 'ls', '-g')
+                        agents_cache[0] = listed if isinstance(listed, list) else []
+                    except Exception:  # noqa: BLE001 - advisory only
+                        agents_cache[0] = []
+                return agents_cache[0]
+
+            def skip_reason_for_non_lead(repo_hint):
+                repo_lead_info = record.get('repo_lead')
+                if isinstance(repo_lead_info, dict) and repo_lead_info.get('status') == 'skipped-not-repo-lead':
+                    extra = {'state': 'skipped', 'reason': 'not-repo-lead'}
+                    if isinstance(repo_lead_info.get('repo'), str) and repo_lead_info['repo']:
+                        extra['repo'] = repo_lead_info['repo']
+                    if isinstance(repo_lead_info.get('lead'), str) and repo_lead_info['lead']:
+                        extra['repo_lead'] = repo_lead_info['lead']
+                    return extra
+                if not repo_hint:
+                    return None
+                try:
+                    lead_of = _load_sibling('ade_lead_of')
+                    resolved = lead_of.resolve_repo_lead(
+                        repo_hint,
+                        inspect=self.inspect,
+                        list_agents=live_agents,
+                        list_workspaces=lambda: rows if isinstance(rows, list) else [],
+                        state_dir=self.state,
+                        home=self.home,
+                        env=self.env,
+                    )
+                except Exception:  # noqa: BLE001 - advisory only
+                    return None
+                if (isinstance(resolved, dict) and resolved.get('status') == 'resolved'
+                        and isinstance(resolved.get('lead'), str)
+                        and resolved['lead'] not in (successor, predecessor)):
+                    return {'state': 'skipped', 'reason': 'not-repo-lead',
+                            'repo': repo_hint, 'repo_lead': resolved['lead']}
+                return None
+
+            def skip_reason_for_shared_window(wks):
+                if not wks:
+                    return None
+                peers = []
+                for agent in live_agents():
+                    if not isinstance(agent, dict) or agent.get('workspaceId') != wks:
+                        continue
+                    aid = agent.get('id')
+                    if not isinstance(aid, str) or not aid or aid in (successor, predecessor):
+                        continue
+                    if agent.get('archived') is True or agent.get('background') is True:
+                        continue
+                    alabels = agent.get('labels') if isinstance(agent.get('labels'), dict) else {}
+                    if alabels.get('paseo.parent-agent-id') or agent.get('parentAgentId'):
+                        continue
+                    if alabels.get('ade.lead') in (successor, predecessor):
+                        continue
+                    peers.append(aid)
+                if peers:
+                    return {'state': 'skipped', 'reason': 'shared-window', 'peer_agents': sorted(set(peers))[:8]}
+                return None
+
             if workspace is None:
-                # a new-local successor sits in a window of its own that the record does not name: it certainly has no
-                # LEAD name yet, so the advice is given without a name to show
                 command, repo, middle = build_rename_lead_command(record)
-                hints = ([h for h, missing in (('[--window-middle "WORK"]', middle is None),
-                                               ('[--repo REPO]', repo is None)) if missing])
-                suffix = (' ' + ' '.join(hints)) if hints else ''
-                info.update(state='rename-advised', reason='successor-window-unresolved', command=command)
-                self.progress(f'the successor\'s window is new (not the predecessor\'s); run as the successor: {command}{suffix}')
+                non_lead = skip_reason_for_non_lead(repo or record.get('repo'))
+                if non_lead:
+                    info.update(non_lead)
+                else:
+                    # a new-local successor sits in a window of its own that the record does not name: it certainly has no
+                    # LEAD name yet, so the advice is given without a name to show
+                    hints = ([h for h, missing in (('[--window-middle "WORK"]', middle is None),
+                                                   ('[--repo REPO]', repo is None)) if missing])
+                    suffix = (' ' + ' '.join(hints)) if hints else ''
+                    info.update(state='rename-advised', reason='successor-window-unresolved', command=command)
+                    self.progress(f'the successor\'s window is new (not the predecessor\'s); run as the successor: {command}{suffix}')
             elif not isinstance(name, str):
                 info['reason'] = 'window-not-listed'
             else:
@@ -2732,11 +2809,15 @@ class Service:
                     info['state'] = 'ok'
                 else:
                     command, repo, middle = build_rename_lead_command(record, row=row)
-                    hints = ([h for h, missing in (('[--window-middle "WORK"]', middle is None),
-                                                   ('[--repo REPO]', repo is None)) if missing])
-                    suffix = (' ' + ' '.join(hints)) if hints else ''
-                    info.update(state='rename-advised', command=command)
-                    self.progress(f'window {info["name"]!r} is not LEAD <repo> (<work>); run as the successor: {info["command"]}{suffix}')
+                    skip = skip_reason_for_non_lead(repo or record.get('repo')) or skip_reason_for_shared_window(workspace)
+                    if skip:
+                        info.update(skip)
+                    else:
+                        hints = ([h for h, missing in (('[--window-middle "WORK"]', middle is None),
+                                                       ('[--repo REPO]', repo is None)) if missing])
+                        suffix = (' ' + ' '.join(hints)) if hints else ''
+                        info.update(state='rename-advised', command=command)
+                        self.progress(f'window {info["name"]!r} is not LEAD <repo> (<work>); run as the successor: {info["command"]}{suffix}')
         except Exception as error:  # noqa: BLE001 - recorded, never raised
             info['reason'] = bounded(
                 str(error) if isinstance(error, SessionError) else f'{type(error).__name__}: {error}',

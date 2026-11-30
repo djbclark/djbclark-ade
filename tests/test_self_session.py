@@ -5423,6 +5423,97 @@ def test_scarce_pi_predecessor_auto_routes_to_alternate_pi_pool(setup):
     assert service.finish(path)['status'] == 'archived'
 
 
+# --- #1095: advise_lead_window skips non-lead successors and shared windows ---------------------------------
+
+def test_advise_lead_window_skips_when_not_repo_lead(setup, tmp_path):
+    """Guard 1: a non-lead successor (e.g. host keeper) gets no rename-lead advice when another lead owns the repo."""
+    import ade_lead_of as lead_of
+    service, native, checkpoint = setup
+    messages = []
+    service.progress = messages.append
+    native.workspaces[0]['name'] = 'Dann Home'
+
+    other_lead = 'cccccccc-1111-4111-8111-111111111111'
+    lead_of.write_repo_lead('techno-euphora', other_lead, source='manual', state_dir=service.state, home=service.home)
+
+    checkpoint.write_text('---\nrepo: frdminc/techno-euphora\n---\nKeeper handoff.\n')
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+    finished = settle(service, native, record, path)
+
+    assert finished['repo_lead']['status'] == 'skipped-not-repo-lead'
+    assert finished['lead_window']['state'] == 'skipped'
+    assert finished['lead_window']['reason'] == 'not-repo-lead'
+    assert finished['lead_window']['repo_lead'] == other_lead
+    assert finished['lead_window']['name'] == 'Dann Home'
+    assert 'command' not in finished['lead_window']
+    assert not any('rename-lead' in m for m in messages)
 
 
+def test_advise_lead_window_skips_not_repo_lead_via_live_resolve_when_repo_lead_absent(setup):
+    """Guard 1 also works when advise_lead_window is called without a prior skipped-not-repo-lead record."""
+    import ade_lead_of as lead_of
+    service, native, checkpoint = setup
+    messages = []
+    service.progress = messages.append
+    native.workspaces[0]['name'] = 'Dann Home'
 
+    other_lead = 'dddddddd-2222-4222-8222-222222222222'
+    native.rows[other_lead] = {
+        'Id': other_lead, 'Archived': False, 'Status': 'idle',
+        'Provider': 'claude', 'Model': 'claude-opus-5-5', 'Name': 'LEAD demo (main)',
+        'Cwd': '/x/demo', 'PendingPermissions': [],
+    }
+    lead_of.write_repo_lead('demo', other_lead, source='manual', state_dir=service.state, home=service.home)
+
+    checkpoint.write_text('---\nrepo: demo\n---\nNon-lead handoff.\n')
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+    record.pop('repo_lead', None)
+    service.advise_lead_window(record, path)
+
+    assert record['lead_window']['state'] == 'skipped'
+    assert record['lead_window']['reason'] == 'not-repo-lead'
+    assert record['lead_window']['repo_lead'] == other_lead
+    assert 'command' not in record['lead_window']
+    assert not any('rename-lead' in m for m in messages)
+
+
+def test_advise_lead_window_skips_shared_window_with_peer_but_allows_own_child(setup):
+    """Guard 2: a shared window with another live top-level peer (e.g. Dann Home) is never advised to rename,
+    while a solo lead window containing only the lead's own child tab still receives rename-lead advice."""
+    service, native, record, path = named_chain(setup)
+    native.workspaces[0]['name'] = 'Dann Home'
+    peer_id = 'eeeeeeee-3333-4333-8333-333333333333'
+    child_id = 'ffffffff-4444-4444-8444-444444444444'
+
+    def with_ls_rows(extra_rows):
+        base_native = native
+
+        def runner(argv, **kwargs):
+            if len(argv) >= 6 and argv[4:6] == ['agent', 'ls'] and '--label' not in argv:
+                rows = [{'id': PRED, 'workspaceId': WS, 'labels': {}},
+                        {'id': SUCC, 'workspaceId': WS, 'labels': {}}] + extra_rows
+                return subprocess.CompletedProcess(argv, 0, json.dumps(rows), '')
+            return base_native(argv, **kwargs)
+        return runner
+
+    # Case A: another top-level peer in the same workspace -> skipped (shared-window).
+    messages_shared = []
+    service.progress = messages_shared.append
+    service.runner = with_ls_rows([{'id': peer_id, 'workspaceId': WS, 'labels': {'ade.interactive': '1'}}])
+    service.advise_lead_window(record, path)
+    assert record['lead_window']['state'] == 'skipped'
+    assert record['lead_window']['reason'] == 'shared-window'
+    assert record['lead_window']['peer_agents'] == [peer_id]
+    assert 'command' not in record['lead_window']
+    assert not any('rename-lead' in m for m in messages_shared)
+
+    # Case B: only a child tab of the successor in the same workspace -> still advises rename-lead.
+    messages_child = []
+    service.progress = messages_child.append
+    service.runner = with_ls_rows([{'id': child_id, 'workspaceId': WS, 'labels': {'paseo.parent-agent-id': SUCC}}])
+    service.advise_lead_window(record, path)
+    assert record['lead_window']['state'] == 'rename-advised'
+    assert 'command' in record['lead_window']
+    assert any('rename-lead' in m for m in messages_child)
