@@ -189,6 +189,7 @@ otherwise (slug: 2–4 kebab words; multi-bead chains use the primary bead in th
     head_sha: <sha>
     created_at: <ISO 8601 with offset>
     writer: claude-code
+    goal: "<verbatim active /goal text, or omit when none>"
     ---
     # Handoff — <title>
     ## The Goal
@@ -230,6 +231,7 @@ and what to do with its report. The next `/baton` re-arms from these entries.
 ## Step 5 — Validation gate (all required; line count is NOT the gate)
 
 - [ ] Objective stated
+- [ ] Active standing `/goal` (if any) copied **verbatim** into top YAML frontmatter `goal:` (and/or `--goal` on `ade-self-session handoff`) — never summarized, rewritten, or silently dropped across handoffs
 - [ ] Exact git state (branch, head_sha, dirty list)
 - [ ] Files changed this session
 - [ ] Tests run + results (or explicit "none run")

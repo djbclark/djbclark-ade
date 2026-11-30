@@ -76,6 +76,15 @@ the staleness check against real `HEAD`, state a resume plan before
 touching anything, bootstrap a minimal log if none exists — never ask
 the operator for information the file already answers).
 
+**Preserve active `/goal` across handoff and `/baton` (2026-11-29).** If the
+handoff transaction record (`record["goal"]`) or the Tier 1/Tier 2 checkpoint
+YAML frontmatter (`goal:`) carries a standing operator `/goal`, read it
+**verbatim** and assert on startup — before beginning project work — that your
+session's `/goal` (and any project goal ledger) reads `active` with that exact
+wording. Re-activate it via `/goal` if missing; fail loudly if the carried goal
+cannot be verified rather than going quietly idle or rewriting the operator's
+words. Only a new explicit `/goal` from the operator replaces or clears it.
+
 **Which chain, before resolving by directory (2026-10-25).** A `/baton` after a handoff belongs to the chain that
 session just handed off, and the directory can name a different one: a fresh load watcher resumed the repo's `main`
 chain while its own was `load-spike-monitor-t`. A successor's first prompt names its chain's `SESSION_LOG.md`: resume
