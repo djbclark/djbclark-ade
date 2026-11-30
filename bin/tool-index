@@ -1,0 +1,19 @@
+#!/usr/bin/env -S python3 -I
+"""tool-index: deterministically index tools and skills across repos/ops by purpose (Issue #1090).
+
+Usage:
+    tool-index [--repo PATH]... [--write] [--tsv] [--json]
+    tool-index --census [--min-score 0.25] [--all-tools] [--limit 30] [--json]
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ade_tool_index import main_index  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main_index())
