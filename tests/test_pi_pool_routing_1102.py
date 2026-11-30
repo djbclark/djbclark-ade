@@ -218,6 +218,19 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     assert c_role.model == "opencode-go/deepseek-v4.1-flash"
     assert any("claude: outside role techno-euphora-lead" in b for b in c_role.barred)
 
+    # Operator ruling 2026-11-30 (/steps 2/4): judgment routes to go (r38) -> clinepass (r40) for techno-euphora-lead,
+    # while non-role judgment callers remain barred and outside quality_max_rank_gap.
+    c_judg = r.route("judgment", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
+    assert c_judg is not None and c_judg.service.name == "go"
+    assert c_judg.model == "opencode-go/deepseek-v4.1-flash"
+    c_judg_fb = r.route("judgment", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
+    assert c_judg_fb is not None and c_judg_fb.service.name == "clinepass"
+    assert c_judg_fb.model == "clinepass/cline-pass/glm-5.3"
+    only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-argon": _reading(0)}
+    assert r.route("judgment", quota=only_open_quota, scope_repo="techno-euphora") is None
+    # frontier still strictly requires judgment_tier (never bypassed by role_allowed).
+    assert r.route("frontier", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead") is None
+
     # Excluding `go` fails over cleanly to `clinepass`, never to `claude` or `codex`!
     c_fallback = r.route("bulk", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_fallback is not None and c_fallback.service.name == "clinepass"
