@@ -1352,7 +1352,7 @@ def update(rep, args, repo):
             write_state(state_path, new_head, fragments=fold is not None)
         except OSError as e:
             d["state_written"] = False
-            raise Stop(EXIT_ERROR, f"cannot write the state file {state_path}: {e}")
+            raise Stop(EXIT_ERROR, f"cannot write the state file {state_path}: {e}") from e
         rep.say(f"{state_note}: recorded {short(new_head)}")
         d["state_written"] = True
 

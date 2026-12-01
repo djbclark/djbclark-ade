@@ -374,8 +374,8 @@ def format_row(row):
 def nonneg(text):
     try:
         value = float(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from exc
     if not math.isfinite(value) or value < 0:
         raise argparse.ArgumentTypeError(f"must be finite and not negative: {text!r}")
     return value

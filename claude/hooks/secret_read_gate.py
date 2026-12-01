@@ -1861,8 +1861,8 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
     if shell_tool and "<<" in shell:
         try:
             full_text, literal_only_bodies = split_quoted_heredocs(shell)
-        except OutOfTime:
-            raise GlobBudgetExceeded("heredoc")
+        except OutOfTime as exc:
+            raise GlobBudgetExceeded("heredoc") from exc
     else:
         full_text, literal_only_bodies = shell, []
     words = shell_words(full_text)
@@ -1895,8 +1895,8 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
             found = ck.glob_pattern_only(w)
             if found:
                 return found
-    except OutOfTime:
-        raise GlobBudgetExceeded(w)
+    except OutOfTime as exc:
+        raise GlobBudgetExceeded(w) from exc
     globs.sort(key=lambda w: "**" in w)   # stable: cheap glob words first, in command order
     first_until = time.monotonic() + FIRST_PASS_S
     try:
@@ -1940,9 +1940,9 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
             if ck._glob_budget_hit:
                 raise GlobBudgetExceeded(w)
             # Else the walk completed with no hit (verified miss).
-    except OutOfTime:
+    except OutOfTime as exc:
         # Overall budget ended with Bash glob words still unresolved: fail closed (secret paths may remain).
-        raise GlobBudgetExceeded(ck.deferred[0] if ck.deferred else (globs[-1] if globs else ""))
+        raise GlobBudgetExceeded(ck.deferred[0] if ck.deferred else (globs[-1] if globs else "")) from exc
     return None
 
 

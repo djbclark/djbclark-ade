@@ -210,7 +210,7 @@ def _ps(args: list[str], absent_rc: tuple[int, ...] = ()) -> str:
     try:
         r = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=15, env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise ProcUnknown(str(e))
+        raise ProcUnknown(str(e)) from e
     if (r.returncode != 0 and r.returncode not in absent_rc) or (r.stderr or "").strip() or (r.returncode != 0 and (r.stdout or "").strip()):
         raise ProcUnknown(f"ps exited {r.returncode}: {(r.stderr or '').strip()[:100]}")
     return r.stdout
@@ -1035,7 +1035,7 @@ def dur_arg(v: str) -> float:
     try:
         return parse_dur(v)
     except ValueError as e:
-        raise argparse.ArgumentTypeError(str(e))
+        raise argparse.ArgumentTypeError(str(e)) from e
 
 
 def check_action(v: str) -> str:

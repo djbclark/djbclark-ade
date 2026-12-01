@@ -4,7 +4,6 @@
 [lint]
 select = ["E9", "F", "B", "PLE"]
 ignore = [
-    "B904",  # raise-without-from-inside-except: deferred (48 existing sites need a case-by-case read), not rejected
     "B905",  # zip-without-explicit-strict: deferred (18 sites; strict= can change behaviour), not rejected
     "B023",  # function-uses-loop-variable: deferred (35 closure sites need a case-by-case read), not rejected
 ]

@@ -108,10 +108,10 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
         try:
             rc = subprocess.run([paseo_bin(), *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 timeout=timeout).returncode
-        except FileNotFoundError:
-            raise Refused("paseo is not on PATH")
-        except subprocess.TimeoutExpired:
-            raise Refused(f"paseo {' '.join(args[:2])} timed out after {timeout}s")
+        except FileNotFoundError as exc:
+            raise Refused("paseo is not on PATH") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise Refused(f"paseo {' '.join(args[:2])} timed out after {timeout}s") from exc
         out.seek(0)
         err.seek(0)
         return rc, out.read(), err.read()
@@ -123,8 +123,8 @@ def paseo_json(args: list[str]):
         raise Refused(f"paseo {' '.join(args[:2])} failed (rc {rc}): {clean(err.strip() or out.strip())[:200]}")
     try:
         return json.loads(out)
-    except ValueError:
-        raise Refused(f"paseo {' '.join(args[:2])} did not print JSON")
+    except ValueError as exc:
+        raise Refused(f"paseo {' '.join(args[:2])} did not print JSON") from exc
 
 
 def clean(text: str, limit: int = EXCERPT) -> str:
@@ -773,7 +773,7 @@ def chain_of(lead: str) -> set[str]:
     try:
         return set(succ.lineage(lead)) | {lead}
     except succ.SuccessionError as e:
-        raise Refused(f"{e}; fix or remove the handoff records by hand")
+        raise Refused(f"{e}; fix or remove the handoff records by hand") from e
 
 
 def claim_holders() -> set[str]:
@@ -784,12 +784,12 @@ def claim_holders() -> set[str]:
     try:
         import ade_claims
     except ImportError as e:
-        raise Refused(f"bin/ade_claims.py cannot be imported ({e}): claims are unknown, nothing is archived")
+        raise Refused(f"bin/ade_claims.py cannot be imported ({e}): claims are unknown, nothing is archived") from e
     d = ade_claims.claims_dir()
     try:
         files = sorted(p for p in d.iterdir() if p.suffix == ".json" and not p.name.startswith(".")) if d.exists() else []
     except OSError as e:
-        raise Refused(f"the claims directory {d} cannot be read ({type(e).__name__}): nothing is archived")
+        raise Refused(f"the claims directory {d} cannot be read ({type(e).__name__}): nothing is archived") from e
     out: set[str] = set()
     for f in files:
         c = ade_claims.read_claim(f.stem)  # None for an invalid id, an unreadable file or a non-object: not "no claim"
@@ -918,10 +918,10 @@ def flock_timeout(path: Path, seconds: int = 120):
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fh
-        except OSError:
+        except OSError as exc:
             if time.time() > end:
                 fh.close()
-                raise Refused(f"could not take {path} within {seconds}s (another ade-tidy or ade-worker-run holds it)")
+                raise Refused(f"could not take {path} within {seconds}s (another ade-tidy or ade-worker-run holds it)") from exc
             time.sleep(0.5)
 
 
@@ -973,8 +973,8 @@ def read_registry_entries(lead: str) -> tuple[set[str], dict[str, dict]]:
         return set(ids), {k: v for k, v in raw_entries.items() if k in ids and isinstance(v, dict)}
     except FileNotFoundError:
         return set(), {}
-    except (OSError, ValueError, KeyError, TypeError):
-        raise Refused(f"the window ownership record {path} is unreadable: nothing is renamed or archived (fix or remove it by hand)")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Refused(f"the window ownership record {path} is unreadable: nothing is renamed or archived (fix or remove it by hand)") from exc
 
 
 def read_registry(lead: str) -> set[str]:
@@ -1807,7 +1807,7 @@ def load_excludes(cli: list[str] | tuple = ()) -> set[str]:
     except FileNotFoundError:
         return ids
     except (OSError, UnicodeDecodeError) as e:
-        raise ExcludeRefused(f"cannot read {p}: {clean(str(e), 120)}")
+        raise ExcludeRefused(f"cannot read {p}: {clean(str(e), 120)}") from e
     for n, line in enumerate(text.splitlines(), 1):
         line = line.split("#", 1)[0].strip().lower()
         if not line:
@@ -2009,7 +2009,7 @@ def ps_rows(pid: int | None = None) -> list[dict]:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise Refused(f"ps failed: {clean(str(e), 100)}")
+        raise Refused(f"ps failed: {clean(str(e), 100)}") from e
     if r.returncode != 0 and pid is None:
         raise Refused(f"ps failed (rc {r.returncode})")
     rows = []

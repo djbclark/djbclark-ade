@@ -277,8 +277,8 @@ def immutable(path, content):
         with os.fdopen(fd, 'wb') as f:
             f.write(content); f.flush(); os.fchmod(f.fileno(), 0o444); os.fsync(f.fileno())
         try: os.link(name, path)
-        except FileExistsError:
-            if read_regular(path) != content: raise ContractError('retained identity corruption')
+        except FileExistsError as exc:
+            if read_regular(path) != content: raise ContractError('retained identity corruption') from exc
         sync_dir(path.parent)
     finally: os.unlink(name)
 

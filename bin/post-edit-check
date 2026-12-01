@@ -78,8 +78,8 @@ def run(budget, argv):
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=budget.left())
-    except subprocess.TimeoutExpired:
-        raise OutOfBudget()
+    except subprocess.TimeoutExpired as exc:
+        raise OutOfBudget() from exc
     except OSError:
         return None, ""
     return r.returncode, r.stdout.decode("utf-8", "replace")

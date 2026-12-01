@@ -207,9 +207,9 @@ class GitHubEvaluation:
             temporary.chmod(0o444)
             try:
                 os.link(temporary, destination)
-            except FileExistsError:
+            except FileExistsError as exc:
                 if destination.is_symlink() or not destination.is_file() or _file_digest(destination) != expected.archive_sha256:
-                    raise ContractError("retained_artifact_corrupt")
+                    raise ContractError("retained_artifact_corrupt") from exc
             directory_fd = os.open(archive_dir, os.O_RDONLY)
             try:
                 os.fsync(directory_fd)

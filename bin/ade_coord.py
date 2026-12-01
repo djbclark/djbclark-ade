@@ -872,9 +872,9 @@ def materialize(request):
             with os.fdopen(fd,"wb") as output:
                 output.write(content); output.flush(); os.fsync(output.fileno())
             try: os.link(temp,target)
-            except FileExistsError:
+            except FileExistsError as exc:
                 if target.is_symlink() or target.read_bytes() != content:
-                    raise CoordinationError("IMMUTABLE_ARTIFACT_CACHE_CONFLICT")
+                    raise CoordinationError("IMMUTABLE_ARTIFACT_CACHE_CONFLICT") from exc
         finally: os.unlink(temp)
     os.chmod(target, 0o600)
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
