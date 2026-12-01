@@ -147,8 +147,9 @@ def shebang_line(path: Path) -> bytes:
 
 def file_argument(name: str) -> str:
     """A repo file name as a linter argument. ruff up to 0.16 reads `@name` as a file of more arguments, even after
-    `--` and when `@name` exists, so a repo could have any file of the machine linted, and quoted."""
-    return f"./{name}" if name.startswith("@") else name
+    `--` and when `@name` exists, so a repo could have any file of the machine linted, and quoted; every version
+    reads a file named `-` as standard input."""
+    return f"./{name}" if name.startswith(("@", "-")) else name
 
 
 def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str]]:

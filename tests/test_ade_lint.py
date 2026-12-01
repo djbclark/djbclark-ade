@@ -63,7 +63,15 @@ def _lint(argv: list[str]) -> int:
 
 
 def _git(repo: Path, *args: str) -> None:
-    subprocess.run([GIT, "-C", str(repo), *args], check=True, capture_output=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # no GIT_DIR, GIT_CONFIG_* of the caller
+    subprocess.run([GIT, "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+
+def test_the_git_helper_ignores_the_git_variables_of_the_caller(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    repo = make_repo(tmp_path / "repo", {"a.py": ""})
+    assert (repo / ".git").is_dir() and not (tmp_path / "elsewhere").exists()
 
 
 def make_repo(path: Path, files: dict[str, str]) -> Path:
@@ -148,13 +156,13 @@ def test_non_repo_target_could_not_run(tmp_path, tools, capsys):
     (plain / "a.py").write_text(UNUSED)
     assert _lint(["--repo", str(plain)]) == core.FAILED
     assert "git rev-parse" in capsys.readouterr().err
-    assert tools.calls() == []
+    assert tools.all_calls() == []
 
 
 @pytest.mark.parametrize("value", ["", "/nonexistent/ade-lint-target"])
 def test_empty_or_missing_repo_argument_could_not_run(tools, value):
     assert _lint(["--repo", value]) == core.FAILED
-    assert tools.calls() == []
+    assert tools.all_calls() == []
 
 
 def test_default_target_is_the_repo_holding_the_cwd(tmp_path, tools, monkeypatch):
@@ -185,7 +193,7 @@ def test_failing_git_listing_is_not_an_empty_repo(tmp_path, tools):
     repo = make_repo(tmp_path / "repo", {"a.py": "x = 1\n"})
     (repo / ".git" / "index").write_bytes(b"not an index")
     assert _lint(["--repo", str(repo)]) == core.FAILED
-    assert tools.calls() == []
+    assert tools.all_calls() == []
 
 
 # --- discovery -------------------------------------------------------------------------------------
@@ -199,7 +207,22 @@ def test_list_prints_language_and_file_and_runs_nothing(tmp_path, tools, capsys)
     _git(repo, "add", "link.py")
     assert _lint(["--repo", str(repo), "--list"]) == core.CLEAN
     assert capsys.readouterr().out.splitlines() == ["python\ta.py", "python\tbin/tool"]
-    assert tools.calls() == []
+    assert tools.all_calls() == []
+
+
+def test_list_null_ends_each_line_with_nul_so_a_newline_in_a_name_is_safe(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.py": "", "odd\nname.py": ""})
+    assert _lint(["--repo", str(repo), "--list", "--null"]) == core.CLEAN
+    assert capsys.readouterr().out == "python\ta.py\0python\todd\nname.py\0"
+    assert tools.all_calls() == []
+
+
+def test_null_without_list_is_a_usage_error(tmp_path, tools):
+    repo = make_repo(tmp_path / "repo", {"a.py": ""})
+    with pytest.raises(SystemExit) as exited:
+        _lint(["--repo", str(repo), "--null"])
+    assert exited.value.code == core.FAILED
+    assert tools.all_calls() == []
 
 
 def test_a_tracked_directory_replaced_by_a_file_is_not_an_error(tmp_path, tools):
@@ -239,12 +262,26 @@ def test_batches_keep_every_file_in_order():
 @pytest.mark.parametrize("config", [{}, {"ruff.toml": ""}], ids=["default", "own"])
 def test_a_file_named_like_an_argument_file_is_passed_as_a_path(tmp_path, tools, config):
     # ruff up to 0.16 expands `@list` into the lines of `list`, after `--` too: any file could be linted and quoted.
-    files = {"@list": "#!/usr/bin/env python3\n", "@d/a.py": "", "list": "/outside/the/repo\n", **config}
+    files = {"-": "#!/usr/bin/env python3\n", "@list": "#!/usr/bin/env python3\n", "@d/a.py": "",
+             "list": "/outside/the/repo\n", **config}
     repo = make_repo(tmp_path / "repo", files)
     assert _lint(["--repo", str(repo)]) == core.CLEAN
     runs = [argv for _, argv in tools.all_calls() if "--" in argv]  # the check and, under a repo config, the count
     assert len(runs) == 1 + len(config)
-    assert all(_files(argv) == ["./@d/a.py", "./@list"] for argv in runs)
+    assert all(_files(argv) == ["./-", "./@d/a.py", "./@list"] for argv in runs)
+
+
+def test_a_count_run_that_cannot_start_keeps_the_lint_result(tmp_path, tools, monkeypatch, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.py": "", "ruff.toml": ""})
+    monkeypatch.setenv("FAKE_RC", "1")
+
+    def cannot_start(*_args):
+        raise core.LintError("ruff did not run: boom")
+
+    monkeypatch.setattr(lang_python, "checked_count", cannot_start)
+    assert _lint(["--repo", str(repo)]) == core.FINDINGS
+    err = capsys.readouterr().err
+    assert "did not say how many" in err and "number checked not known" in err
 
 
 # --- config selection ------------------------------------------------------------------------------
@@ -294,6 +331,8 @@ def test_the_default_group_is_given_the_nearest_requires_python(tmp_path, tools)
 @pytest.mark.parametrize(("spec", "want"), [
     (">=3.11", "py311"), (">= 3.9, < 3.13", "py39"), ("~=3.12", "py312"), ("==3.10.*", "py310"), (">3.8", "py38"),
     (">=3.6", "py37"), (">=3", None), ("<3.12", None), ("", None),
+    (">=3.9,!=3.9.*", "py310"), (">=3.8,!=3.8.*,!=3.9.*", "py310"), (">=3.9,<3.9", None), ("~=3.9.5", "py39"),
+    (">=3.9,!=3.9.1", "py39"), ("==3.10", "py310"), ("!=3.9.*", None),
 ])
 def test_target_version_is_the_lower_bound(spec, want):
     assert lang_python.target_version(spec) == want
@@ -303,7 +342,7 @@ def test_an_unparsable_pyproject_could_not_run(tmp_path, tools, capsys):
     repo = make_repo(tmp_path / "repo", {"a.py": "", "pyproject.toml": "[tool.ruff\n"})
     assert _lint(["--repo", str(repo)]) == core.FAILED
     assert "pyproject.toml" in capsys.readouterr().err
-    assert tools.calls() == []
+    assert tools.all_calls() == []
 
 
 def test_the_default_config_matches_this_repos_rules():
@@ -370,7 +409,7 @@ def test_a_tool_that_cannot_start_could_not_run(tmp_path, tools, capsys):
 def test_unknown_language_could_not_run(tmp_path, tools):
     repo = make_repo(tmp_path / "repo", {"a.py": ""})
     assert _load().main(["--repo", str(repo), "--lang", "cobol"]) == core.FAILED
-    assert tools.calls() == []
+    assert tools.all_calls() == []
     assert _load().main(["--repo", str(repo), "--lang", "python"]) == core.CLEAN
 
 
@@ -408,6 +447,9 @@ def _module(result: str) -> str:
     ({"a": _module("raise RuntimeError('boom')"), "b": _module("print('b ran'); return 1")}, 2),
     ({"a": "import no_such_module_for_ade_lint\n", "b": _module("print('b ran'); return 0")}, 2),
     ({"a": _module("return None")}, 2),
+    ({"a": _module("return True")}, 2),
+    ({"a": _module("return 1.0")}, 2),
+    ({"a": _module("return __import__('ade_lint.core').core.Checked(1.0, 1)")}, 2),
 ])
 def test_modules_are_found_by_file_name_and_the_worst_result_wins(tmp_path, tools, modules, want):
     repo = make_repo(tmp_path / "repo", {"a.txt": ""})
@@ -768,6 +810,12 @@ def test_real_ruff_cannot_be_made_to_quote_a_file_outside(tmp_path, real_ruff, m
     assert _lint(["--repo", str(repo)]) == core.FAILED
     out = capfd.readouterr()
     assert MARKER not in out.out + out.err
+
+
+@pytest.mark.skipif(os.isatty(0), reason="ruff would read the terminal when it takes `-` for stdin")
+def test_real_ruff_lints_a_file_named_dash_instead_of_reading_stdin(tmp_path, real_ruff):
+    repo = make_repo(tmp_path / "repo", {"-": "#!/usr/bin/env python3\nx = (\n"})
+    assert _lint(["--repo", str(repo)]) == core.FINDINGS
 
 
 def test_real_ruff_reports_how_many_files_the_excludes_leave(tmp_path, real_ruff, capfd):

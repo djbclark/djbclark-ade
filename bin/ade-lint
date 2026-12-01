@@ -7,7 +7,9 @@ undefined names and syntax errors across a project without copying lint scripts 
 USAGE
   ade-lint                    lint the git repo that holds the current directory
   ade-lint --repo DIR         lint the git repo that holds DIR
-  ade-lint --list             print "<language><TAB><file>" for every file that would be checked; run no linter
+  ade-lint --list             print "<language><TAB><file>" for every file selected for checking (before the linter's
+                              own excludes); run no linter
+  ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
 
 A language runs only when the repo has tracked files for it. Languages today: python (ruff; the repo's own ruff
@@ -41,13 +43,13 @@ def language_names() -> list[str]:
     return sorted(p.stem.removeprefix("lang_") for p in (LIB / "ade_lint").glob("lang_*.py"))
 
 
-def run_language(name: str, root: Path, tracked: list[str], list_only: bool) -> int:
+def run_language(name: str, root: Path, tracked: list[str], list_only: bool, end: str = "\n") -> int:
     try:
         module = importlib.import_module(f"ade_lint.lang_{name}")
         files = module.select(root, tracked)
         if list_only:
             for rel in files:
-                print(f"{name}\t{rel}")
+                sys.stdout.write(f"{name}\t{rel}{end}")
             return core.CLEAN
         if not files:
             print(f"ade-lint: {name}: no files", file=sys.stderr, flush=True)
@@ -63,7 +65,7 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool) -> 
         traceback.print_exc()
         print(f"ade-lint: {name}: the check crashed", file=sys.stderr, flush=True)
         return core.FAILED
-    if result not in (core.CLEAN, core.FINDINGS, core.FAILED, core.NO_TOOL):
+    if type(result) is not int or result not in (core.CLEAN, core.FINDINGS, core.FAILED, core.NO_TOOL):  # not True, 1.0
         print(f"ade-lint: {name}: the check returned {result!r}, not a result code", file=sys.stderr, flush=True)
         return core.FAILED
     word = {core.CLEAN: "clean", core.FINDINGS: "findings"}.get(result, "could not run")
@@ -84,7 +86,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repo", metavar="DIR", help="a directory in the target repo (default: the current one)")
     parser.add_argument("--lang", action="append", metavar="NAME", help="check only this language (repeatable)")
     parser.add_argument("--list", action="store_true", help="print the files per language and run no linter")
+    parser.add_argument("--null", action="store_true", help="with --list: end each line with NUL, not a newline")
     args = parser.parse_args(argv)
+    if args.null and not args.list:
+        parser.error("--null needs --list")
     known = language_names()
     if not known:
         print(f"ade-lint: no language module in {LIB / 'ade_lint'}", file=sys.stderr)
@@ -107,7 +112,8 @@ def main(argv: list[str]) -> int:
         return core.FAILED
     if not args.list:
         print(f"ade-lint: {root}", file=sys.stderr, flush=True)
-    return max(run_language(name, root, tracked, args.list) for name in known if name in wanted)
+    end = "\0" if args.null else "\n"
+    return max(run_language(name, root, tracked, args.list, end) for name in known if name in wanted)
 
 
 if __name__ == "__main__":

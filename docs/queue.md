@@ -11,7 +11,7 @@ under **Carried**, newest first, one line each; an item leaves when it ships (in
 
 ## Carried
 
-141. **`test_bash_habits_gate` linearity guards** (2026-12-01, PR 1181 adversary Low; queued only): no wall-clock backstop in `run_linear` for a slowdown that blocks without using CPU; the newline guard limit (12 CPU s) could be tighter.
+141. **`test_bash_habits_gate` linearity guards** (2026-12-01, PR 1181 adversary Low; queued only): `run_linear` already has a subprocess timeout of `UNBUDGETED + 30` s; what remains is how large and how broad that backstop is for a slowdown that blocks without using CPU, and the newline guard limit (12 CPU s) could be tighter.
 
 140. **Lint gate for every language, in every active own project** (operator, 2026-12-01, staged: this repo's languages and the shared dispatcher first; [docs/lint-gate.md](lint-gate.md)): djbclark-ade slices D0 `bin/ade-lint` dispatcher with python (this change), D1 shell (`shellcheck -S warning`), D2 workflows (`actionlint`), D3 JS/TS (`oxlint` default + `node --check`), D4 Swift (local only: warnings-as-errors typecheck + swiftlint lint rules), D5 second passes (shellcheck `-S info`, extra oxlint rules, `zizmor` medium and up), D6 typing evaluations (issues, no gate), D7 config syntax (JSON/TOML/YAML), D8 reusable GitHub workflow; then, after D0 and D8, the other active own projects and tell their leads, in the order tendcf, site-public-djbclark, techno-euphora, the secretspec pair, then the rest in batches (each needs the operator's yes under order 11, through its live lead where there is one); forks of third-party projects are out of scope; `zizmor` `unpinned-uses` is listed, never gated (no version pins).
 

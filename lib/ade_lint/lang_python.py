@@ -23,6 +23,8 @@ RUFF_CHOICES = (("ruff",), ("uvx", "ruff"))
 OWN_CONFIG_NAMES = (".ruff.toml", "ruff.toml")
 CONFIG_NAMES = (*OWN_CONFIG_NAMES, "pyproject.toml")
 EXTEND_LIMIT = 16  # configs in one `extend` chain
+SPECIFIER = re.compile(r"^\s*(~=|==|!=|<=|>=|<|>)\s*(\d+(?:\.\d+)*)(\.\*)?\s*$")  # one clause of a requires-python
+LOWEST_MINOR, HIGHEST_MINOR = 7, 40  # the 3.x that --target-version may name: ruff does not know older ones
 # ruff's verbose log; the only place it says how many files it linted (`--show-files` misses `lint.exclude`).
 CHECKED_LINE = re.compile(r"^[^\n]*\[ruff::commands::check\]\[DEBUG\] Checked (\d+) files? in", re.MULTILINE)
 NOTHING_TO_CHECK = "No Python files found under the given path(s)"
@@ -139,10 +141,33 @@ def _directory_facts(root: Path, tracked: Collection[str], directory: Path) -> t
     return own, requires
 
 
+def _allows_minor(op: str, wanted: tuple[int, ...], wild: bool, minor: int) -> bool:
+    """True when some version 3.<minor>.x meets the clause `op wanted` (`wild`: it ended in `.*`)."""
+    low, high = (3, minor, 0), (3, minor + 1, 0)  # the versions of this minor: low <= v < high
+    bound = (*wanted, 0, 0, 0)[:3]
+    if op == "~=":
+        return _allows_minor(">=", wanted, False, minor) and _allows_minor("==", wanted[:-1], True, minor)
+    if op in ("==", "!="):
+        if not wild:
+            return low <= bound < high if op == "==" else True
+        head = wanted[:2]
+        same = head == (3, minor)[:len(head)]
+        return same if op == "==" else not (same and len(wanted) <= 2)  # `!=3.9.*` rules out the whole of 3.9
+    return {">=": high > bound, ">": high > bound, "<": low < bound, "<=": low <= bound}[op]
+
+
 def target_version(requires_python: str) -> str | None:
-    """ruff's `--target-version` for the lower bound of a `requires-python` string (3.x only), else None."""
-    minors = [int(m) for m in re.findall(r"(?:>=|~=|==|>)\s*3\.(\d+)", requires_python)]
-    return f"py3{max(7, max(minors))}" if minors else None
+    """ruff's `--target-version`: the lowest 3.x (not below 3.7) that the whole `requires-python` specifier allows
+    (`>=3.9,!=3.9.*` gives py310), else None: no 3.x lower bound, or nothing fits."""
+    clauses = []
+    for part in requires_python.split(","):
+        found = SPECIFIER.match(part)
+        if found:
+            clauses.append((found[1], tuple(int(n) for n in found[2].split(".")), bool(found[3])))
+    if not any(op in (">=", ">", "~=", "==") and wanted[0] == 3 and len(wanted) >= 2 for op, wanted, _ in clauses):
+        return None
+    return next((f"py3{m}" for m in range(LOWEST_MINOR, HIGHEST_MINOR)
+                 if all(_allows_minor(op, wanted, wild, m) for op, wanted, wild in clauses)), None)
 
 
 def plan(root: Path, files: Sequence[str]) -> tuple[list[str], dict[str | None, list[str]]]:
@@ -220,7 +245,10 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
                 result = max(result, core.FAILED)
     if result == core.FAILED:
         return core.Checked(result, None)
-    seen = checked_count(root, own_argv, own) if own else 0
+    try:
+        seen = checked_count(root, own_argv, own) if own else 0
+    except core.LintError:  # the count is extra: the lint result stands, the number is unknown
+        seen = None
     if seen is None:
         print("ade-lint: python: warning: ruff did not say how many files it checked under the repo's own config",
               file=sys.stderr, flush=True)

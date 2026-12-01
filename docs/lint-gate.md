@@ -11,7 +11,8 @@ formatting or type check. This repo runs it in the `context-policy` job of `.git
 ```sh
 ade-lint                      # the git repo holding the current directory
 ade-lint --repo ~/src/NAME    # another repo (a subdirectory means its whole repo)
-ade-lint --list               # "<language><TAB><file>" for each file it would check; runs no linter
+ade-lint --list               # "<language><TAB><file>" for each file selected for checking (before ruff's own excludes)
+ade-lint --list --null        # the same, each line ended by NUL: a file name may hold a newline
 ade-lint --lang python        # one language (repeatable)
 ```
 
@@ -54,12 +55,13 @@ machine) or the index lists a path git never checks out (absolute, or with a `..
   table, in its directory or any directory above it up to the repo root) is checked with ruff's own discovery and
   `--force-exclude`. The repo's rules and excludes apply, whatever they are.
 - Every other file is checked with [config/lint/ruff-default.toml](../config/lint/ruff-default.toml): the rules of this
-  repo's `ruff.toml` (`E9`, `F`, `B`, `PLE`, `PLW1510`, `BLE001`; `F811` and `PLW1510` off under `tests/`). The lower
-  bound of the nearest `requires-python` is passed as `--target-version`. A config above the repo or in your home
+  repo's `ruff.toml` (`E9`, `F`, `B`, `PLE`, `PLW1510`, `BLE001`; `F811` and `PLW1510` off under `tests/`). The lowest
+  Python 3 minor that the whole nearest `requires-python` allows (`>=3.9,!=3.9.*` gives py310) is passed as
+  `--target-version`. A config above the repo or in your home
   directory does not apply.
 - Excludes (the repo's, or ruff's defaults such as `venv`) can skip files under a repo config. A second, silent run
   (`--verbose --exit-zero`) asks ruff how many it read: the summary says `X of N file(s) checked` and a warning gives
-  the number skipped. The exit status does not change. If ruff does not say, the summary says the number is not known.
+  the number skipped. The exit status does not change. If ruff does not say, or the count run cannot start, the summary says the number is not known.
 
 This repo's own `ruff.toml` is found by that discovery. A test (`tests/test_ade_lint.py`) fails if a second ruff config
 is tracked here, because it would narrow the CI gate for its subtree.
@@ -72,8 +74,9 @@ is tracked here, because it would narrow the CI gate for its subtree.
 `ade-lint` runs no program from the target repo: tools come only from absolute PATH entries outside it (the linter gets
 that same trimmed PATH), git runs with `core.fsmonitor` off (`git ls-files` would otherwise run the command the repo's
 git config names), and ruff has no plugins. It writes nothing there: ruff runs with `--no-cache --no-fix --no-fix-only`,
-whatever the config says. A file whose name starts with `@` is passed as `./@name`: ruff up to 0.16 reads `@name` as a
-file of arguments (even after `--`), which would lint, and quote, any file it lists.
+whatever the config says. A file whose name starts with `@` or `-` is passed as `./name`: ruff up to 0.16 reads `@name` as a
+file of arguments (even after `--`), which would lint, and quote, any file it lists, and any version reads `-` as
+standard input.
 
 The target repo can still influence the result and the output:
 
