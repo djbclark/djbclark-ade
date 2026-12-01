@@ -1,0 +1,105 @@
+#!/usr/bin/env -S python3 -I
+"""ade-repo-preflight: read-only repo maintenance and security-posture preflight (docs/repo-preflight.md).
+
+  ade-repo-preflight --repo-dir PATH [--github OWNER/REPO] [--json] [--run-zizmor] [--fail-on LEVEL]
+  ade-repo-preflight --github OWNER/REPO [--require-permission push] [--json]
+  ade-repo-preflight --adb-target [--serial S] [--repo-dir PATH]      # print the one ADB serial to use, or refuse
+
+--repo-dir inspects a local checkout offline; --github adds GET-only `gh api` reads (permissions, private vulnerability
+reporting, Dependabot, branch rules, environments, releases and tags). Nothing is ever written, pushed or configured;
+repository and GitHub text is untrusted data.
+
+--adb-target resolves --serial, then ANDROID_SERIAL, then PATH/.adb-serial, else the only listed device; it runs
+`adb devices` (which starts the local adb server) and nothing else.
+
+Exit: 0 no finding at or above --fail-on (default medium) and every check ran; 1 findings at or above it (or, with
+--adb-target, no single usable device); 2 usage error; 3 no such finding but a check could not be performed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # `python -I` does not put the script's folder on the path
+try:
+    import ade_repo_preflight as pf
+finally:
+    sys.path.pop(0)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=pf.TOOL, description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo-dir", metavar="PATH", help="local checkout to inspect (offline)")
+    p.add_argument("--github", metavar="OWNER/REPO", help="also inspect GitHub settings (read-only)")
+    p.add_argument("--require-permission", choices=pf.PERMISSIONS, help="high finding unless this permission is held")
+    p.add_argument("--run-zizmor", action="store_true", help="run `zizmor --offline` on --repo-dir")
+    p.add_argument("--fail-on", choices=("high", "medium", "low", "never"), default="medium",
+                   help="lowest severity that exits 1 (default medium)")
+    p.add_argument("--json", action="store_true", help="print one JSON document")
+    p.add_argument("--gh", default="gh", help="gh binary (tests inject a fake)")
+    p.add_argument("--adb-target", action="store_true", help="print the ADB serial to use, or refuse")
+    p.add_argument("--serial", help="with --adb-target: the device you mean")
+    p.add_argument("--adb", default="adb", help="adb binary (tests inject a fake)")
+    return p
+
+
+def adb_target(a: argparse.Namespace) -> int:
+    config = None
+    if a.repo_dir:
+        config = pf.LocalTree(Path(a.repo_dir)).read(pf.ADB_CONFIG_FILE)
+    try:
+        p = subprocess.run([a.adb, "devices"], check=False, capture_output=True, text=True, errors="replace",
+                           timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"{pf.TOOL}: `adb devices` failed: {type(e).__name__}", file=sys.stderr)
+        return 1
+    if p.returncode != 0:
+        print(f"{pf.TOOL}: `adb devices` exited {p.returncode}: {pf.safe(p.stderr)}", file=sys.stderr)
+        return 1
+    try:
+        serial, source = pf.resolve_adb_serial(p.stdout, explicit=a.serial, env=os.environ, config_text=config)
+    except pf.AdbTargetError as e:
+        print(f"{pf.TOOL}: no ADB target: {e}", file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps({"serial": serial, "source": source}, sort_keys=True))
+    else:
+        print(serial)
+    return 0
+
+
+def main(argv: list[str] | None = None, gh_runner: pf.rb.GhRunner | None = None) -> int:
+    try:
+        a = parser().parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if a.adb_target:
+        if a.github or a.run_zizmor or a.require_permission:
+            print(f"{pf.TOOL}: --adb-target takes only --serial, --repo-dir, --adb and --json", file=sys.stderr)
+            return 2
+        return adb_target(a)
+    if a.serial:
+        print(f"{pf.TOOL}: --serial needs --adb-target", file=sys.stderr)
+        return 2
+    try:
+        document = pf.run_preflight(
+            a.repo_dir, a.github, gh=gh_runner or (pf.rb.make_gh(a.gh) if a.github else None),
+            require_permission=a.require_permission, run_zizmor=a.run_zizmor,
+        )
+    except ValueError as e:
+        print(f"{pf.TOOL}: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        sys.stdout.write(json.dumps(document, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(pf.format_text(document))
+    return pf.exit_code(document, a.fail_on)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5,15 +5,75 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import ade_fork_guard
 
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
+_MAX_CHECK_BYTES = 262144
 
 
 def run(argv: list[str], timeout: int = 240):
     return ade_fork_guard.run_safe(argv, cwd=Path.home(), timeout=timeout)
+
+
+def _read_regular_utf8_nofollow(path: Path) -> str | None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CHECK_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_CHECK_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def verify_pi_goal_pacing(settings_path: Path) -> tuple[bool, str]:
+    """Verify `pi-goal` carries continuation pacing (`Michaelliv/pi-goal#19`, Issue #1157).
+
+    Guards against an upstream `pi-goal` upgrade silently wiping `continuation-pacing.ts`
+    and restoring the unpaced microtask continuation loop.
+    """
+    override = os.environ.get("PI_GOAL_INSTALL_DIR", "").strip()
+    pkg_dir = (
+        Path(override).expanduser()
+        if override
+        else settings_path.parent / "npm" / "node_modules" / "pi-goal"
+    )
+    ext_dir = pkg_dir / ".pi" / "extensions" / "pi-goal"
+    pacing_file = ext_dir / "continuation-pacing.ts"
+    index_file = ext_dir / "index.ts"
+    pacing_text = _read_regular_utf8_nofollow(pacing_file)
+    if pacing_text is None:
+        return False, f"continuation-pacing.ts missing or unreadable at {pacing_file}"
+    if "PI_GOAL_MIN_INTERVAL_MS" not in pacing_text or "readPacingOptions" not in pacing_text:
+        return False, f"continuation-pacing.ts at {pacing_file} lacks expected pacing symbols"
+    index_text = _read_regular_utf8_nofollow(index_file)
+    if index_text is None or "continuation-pacing" not in index_text:
+        return False, f"index.ts at {index_file} does not reference continuation-pacing"
+    return True, f"continuation-pacing.ts verified ({pacing_file})"
 
 
 def extract_package_sources(settings: dict) -> list[str]:
@@ -50,11 +110,16 @@ def main() -> int:
     catalog = ade_fork_guard.load_fork_catalog()
     rc = 0
 
+    pi_goal_configured = False
     for ext in settings.get("extensions") or []:
         if isinstance(ext, str) and ext.strip():
+            if ade_fork_guard.is_pi_goal_source(ext.strip()):
+                pi_goal_configured = True
             print(f"SKIPPED pi-local-extension {ext.strip()} (local file path)")
 
     for src in extract_package_sources(settings):
+        if ade_fork_guard.is_pi_goal_source(src):
+            pi_goal_configured = True
         is_fork, reason = ade_fork_guard.is_fork_pi_extension(src, catalog)
         if is_fork:
             print(f"SKIPPED pi-extension {src} ({reason})")
@@ -72,6 +137,17 @@ def main() -> int:
                 print(f"UPDATED pi-extension {src} ({summary})")
             else:
                 print(f"UPDATED pi-extension {src}")
+
+    if pi_goal_configured:
+        ok, detail = verify_pi_goal_pacing(settings_path)
+        if not ok:
+            print(
+                f"FAILED pi-extension pi-goal pacing-guard: {detail} "
+                "(re-apply Michaelliv/pi-goal#19 / djbclark/pi-goal pace-continuations before running Pi seats)"
+            )
+            rc = 1
+        else:
+            print(f"SKIPPED pi-extension pi-goal-pacing-check ({detail})")
 
     if DRY_RUN:
         print("WOULD_UPDATE pi-models (pi update --models --no-approve)")

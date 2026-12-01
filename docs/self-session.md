@@ -355,17 +355,17 @@ addressed to the predecessor to the successor (before that, `awaiting-ack`, it p
 as before), while the record is fresh: `accept` stamps `acknowledged_at` once (a repeat keeps the first stamp), and the redirect ends an hour later or at once when `finish` records a failure other than waiting (a stuck handoff has no ending state, so age is the only way back; the first `finish` check is recorded too, so drift ends it at once). It also counts `archive-unknown` when `native_error` is `AGENT_RUNNING` or `PREDECESSOR_NOT_IDLE`, because `finish` saves that status before each archive call and keeps it after Paseo refuses with `AGENT_RUNNING`. The wake-ups had stretched `finish`'s idle wait (five done notices, about 15 minutes). Details, the liveness check on the
 successor and the unchanged readers of completed links only: docs/archived-send-guard.md.
 
-**Standing `/goal` survives handoff (2026-11-29).** When a checkpoint carries a top YAML frontmatter `goal:` value (single-line
+**Standing `/goal` survives handoff (2026-11-29; harness readback & text-only honesty 2026-12-01, #1150).** When a checkpoint carries a top YAML frontmatter `goal:` value (single-line
 quoted/unquoted string or YAML block scalar `>`/`>-`/`|`/`|-`, up to 1000 chars — oversized goals are **refused rather than
 silently truncated** — ANSI/bidi/control characters stripped) or the caller passes `--goal TEXT` to `ade-self-session handoff`,
 the helper stores the verbatim string in `record['goal']` (with `record['goal_source']` set to `'requested'`, `'checkpoint'`,
 or `'requested+checkpoint'`; if both `--goal` and frontmatter `goal:` are supplied and differ, `handoff` refuses rather than
 silently overriding one source with the other), preserves it across `creation-refused` and `retry-ready` retries, refuses
-idempotent replays with a conflicting `--goal`, and quotes it verbatim (JSON-delimited) in the successor's launch prompt with
-an explicit startup assertion: verify that the session `/goal` (and any project goal ledger) reads `state == "active"` with
-that exact wording (treating `state == "handed-off"` or inactive as a failure) before starting project work, re-activating via
-`/goal` if absent and failing loudly rather than going quietly idle or rewriting it. `/baton` (`skills/baton/SKILL.md`)
-enforces the same startup read-and-assert check for manual and Herdr resumes.
+idempotent replays with a conflicting `--goal`, and verifies successor harness carry by readback:
+
+1. **Clarification on `#1099` (`c73a5487` / `GOAL-SURVIVES-HANDOFF` `7acd7a6`):** `#1099` verified **text carry** (`--goal` + checkpoint frontmatter + prompt quote) only, not harness `/goal` state. On Claude (`paseo` lacks `tryHandleOutOfBand` for Claude so self-sent `/goal` arrives wrapped as plain text), Antigravity (Paseo Build 8 `#11387` neutralizes slash commands in delivered agent messages), and Pi (`pi-goal` restores only from the current session branch and intentionally hides `get_goal` when no goal is active, `Michaelliv/pi-goal#2/#3`), a fresh successor cannot activate `/goal` from a prompt alone.
+2. **Agreed Paseo-vs-ADE readback contract (`getpaseo/paseo#11604`, `Michaelliv/pi-goal#18`):** When Paseo advertises `initialGoal` capability on `provider ls --json` (or `ADE_PASEO_GOAL_FLAG=1`), `ade-self-session handoff` passes `--goal <objective>` at creation and reads back `agent.metadata["paseo.goal"]` (`{ objective, harness: "native" | "metadata_only", seededAt }`) via `paseo agent inspect --json` (refreshed at `accept`). It records machine-readable `record['goal_harness']` (`'native'` | `'metadata_only'` | `'text_only'`) and `record['goal_state']` (`'verified_active'` | `'unverified_text_only'` | `'mismatch'`).
+3. **Honest launch prompt & Pi pacing defaults:** Only when Paseo natively seeds `/goal` does the launch prompt ask the successor to verify session `/goal` reads active; for `'text_only'` / `'metadata_only'` providers it explicitly states the goal is carried text-only in `record['goal']`, forbids self-sending `/goal` via `paseo send`, emits a visible handoff warning, and directs the successor to honor the verbatim text (and note if operator `/goal` re-creation is needed). Pi successors also receive default `PI_GOAL_MIN_INTERVAL_MS=30000`, `PI_GOAL_MAX_INTERVAL_MS=1800000`, and `PI_GOAL_MAX_IDLE_CONTINUATIONS=5` pacing env flags (`#1157`). `/baton` (`skills/baton/SKILL.md`) enforces verbatim goal continuity for manual and Herdr resumes.
 
 Only the acknowledged successor may retire its predecessor. The helper rechecks
 checkpoint/HEAD and mode drift, requires predecessor idle/no pending permissions,

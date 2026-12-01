@@ -527,3 +527,17 @@ upstream = "https://github.com/omercnet/paseo-plugins/pull/721"
 trial_required = false
 order = 96
 notes = "operator-approved 2026-12-01 (/steps 1/1, Issue #1119); rebased onto omercnet/paseo-plugins:main (preserving #669/#675 byte-safe non-UTF-8 submodulePaths handling) from Adversary-R4-reviewed local branch 7c0b93f, verified 737/737 vitest + tsc + biome clean, pushed to frdminc/paseo-plugins-omercnet:fix/pr-radar-gitlink-casefold @ ee2a1d31a50cb485c43dbca332872d2577775362, and opened upstream PR https://github.com/omercnet/paseo-plugins/pull/721"
+
+[[pick]]
+id = "pi-goal-pace-continuations"
+component = "pi-goal"
+repo = "djbclark/pi-goal"
+branch = "pace-continuations"
+expected_head = "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+intent = "pace pi-goal continuations with min interval, idle exponential backoff, and max idle self-pause (cost-driver fix)"
+target = "pigoal-build-1"
+status = "carried"
+upstream = "https://github.com/Michaelliv/pi-goal/pull/19"
+trial_required = false
+order = 97
+notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard"
