@@ -5936,3 +5936,24 @@ def test_enrolled_finish_retries_prearchived_and_stale_epoch_list_contracts(setu
     assert req['allowed_identities'] == []
     assert req['runtime']['ownership_epoch'] == 2
     assert req['runtime']['close_contract']['daemon_version'] == '0.18.1'
+
+    # Codex P2 (4751182920): archive_reconciliation forwarded by Service.finish() and CLI --archive-reconciliation
+    reconcile_proof = {'agent': PRED, 'draining_revision': 9, 'completed': True, 'endpoint_evidence': {'source': 'paseo-inspect'}}
+    rec_retry = json.loads(path.read_text())
+    rec_retry['status'] = 'archive-unknown'
+    path.write_text(json.dumps(rec_retry))
+    done_rec = service.finish(path, archive_reconciliation=reconcile_proof)
+    assert done_rec['status'] == 'archived'
+    assert len(transfer_calls) == 2
+    assert transfer_calls[-1][0]['archive_reconciliation'] == reconcile_proof
+
+    import argparse
+    import importlib.machinery
+    import importlib.util
+    cli_loader = importlib.machinery.SourceFileLoader('ade_self_session_cli', str(Path(__file__).resolve().parents[1] / 'bin/ade-self-session'))
+    cli_spec = importlib.util.spec_from_loader(cli_loader.name, cli_loader)
+    cli_mod = importlib.util.module_from_spec(cli_spec)
+    cli_loader.exec_module(cli_mod)
+    assert cli_mod._parse_json_object(json.dumps(reconcile_proof)) == reconcile_proof
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli_mod._parse_json_object('[]')

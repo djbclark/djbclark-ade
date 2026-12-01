@@ -585,6 +585,63 @@ class HandoffRecoverTests(unittest.TestCase):
                     protocol=proto_rf,
                 )
 
+            # Codex P1 (4751182906): require positive runtime-retirement evidence during recovery
+            Path(cfg_rf["generation_manifest"]).write_text(json.dumps({"generation": "g1", "reconciled": True}))
+            cfg_no_rt = copy.deepcopy(cfg_rf)
+            cfg_no_rt["roles"]["pilot"].pop("runtime", None)
+            proto_no_ev = _FakeProtocol(role_record=rec_rf)
+            dead_no_contract = lambda *a: (
+                {"daemonVersion": "0.14.0", "serverId": "s1"}
+                if a == ("daemon-status",)
+                else {"Provider": "claude", "Status": "idle", "Archived": True, "PendingPermissions": []}
+            )
+            with self.assertRaisesRegex(coord.CoordinationError, "BOUND_PROVIDER_RETIREMENT_CONTRACT_REQUIRED"):
+                handoff_mod.recover(
+                    {"role_id": "pilot", "next_owner": _n, "attempt_id": "rec-no-proof"},
+                    cfg=cfg_no_rt,
+                    native_call=dead_no_contract,
+                    protocol=proto_no_ev,
+                )
+            # With explicit stopped process birth identity on request.runtime -> succeeds cleanly!
+            out_proc = handoff_mod.recover(
+                {
+                    "role_id": "pilot",
+                    "next_owner": _n,
+                    "attempt_id": "rec-proc-proof",
+                    "runtime": {
+                        "owner": _p,
+                        "ownership_epoch": 1,
+                        "processes": [{"pid": 99991, "pgid": 99991, "birth": "b_dead", "boot": "boot1"}],
+                    },
+                },
+                cfg=cfg_no_rt,
+                native_call=dead_no_contract,
+                inspect=lambda _pid: None,
+                protocol=_FakeProtocol(role_record=rec_rf),
+            )
+            self.assertEqual(out_proc["status"], "recovered")
+
+            # Codex P2 (4751182915): omitting attempt_id scopes defaults per ownership_epoch across multiple recoveries
+            _r2, _sd2, cfg_ep, rec_ep, _p2, next1 = self._env_setup(tmp + "-ep", resource_free=True)
+            next2 = {"host": "h1", "server": "s1", "agent": "a_succ2"}
+            proto_ep = _FakeProtocol(role_record=rec_ep)
+            ep1 = handoff_mod.recover(
+                {"role_id": "pilot", "next_owner": next1},
+                cfg=cfg_ep,
+                native_call=dead_nat,
+                protocol=proto_ep,
+            )
+            self.assertEqual(ep1["role"]["record"]["ownership_epoch"], 2)
+            ep2 = handoff_mod.recover(
+                {"role_id": "pilot", "next_owner": next2},
+                cfg=cfg_ep,
+                native_call=dead_nat,
+                protocol=proto_ep,
+            )
+            self.assertEqual(ep2["status"], "recovered")
+            self.assertEqual(ep2["role"]["record"]["ownership_epoch"], 3)
+            self.assertEqual(ep2["role"]["record"]["owner"], next2)
+
 
 if __name__ == "__main__":
     unittest.main()

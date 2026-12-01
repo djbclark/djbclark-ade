@@ -446,11 +446,14 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
     next_owner = None if retire else request.get("next_owner")
     if not retire and not _valid_owner(next_owner):
         raise CoordinationError("INVALID_NEXT_OWNER")
-    attempt = request.get("attempt_id") or ("recover-" + role)
-    if not isinstance(attempt, str) or not attempt:
+    explicit_attempt = request.get("attempt_id")
+    if explicit_attempt is not None and (not isinstance(explicit_attempt, str) or not explicit_attempt):
         raise CoordinationError("ATTEMPT_ID_REQUIRED")
     allowed_identities = request.get("allowed_identities") or []
     _validate_identities(allowed_identities, "ALLOWED_IDENTITY_INVALID")
+    req_runtime = request.get("runtime")
+    if req_runtime is not None and not isinstance(req_runtime, dict):
+        raise CoordinationError("BOUND_PROVIDER_RETIREMENT_CONTRACT_REQUIRED")
     root = Path(cfg["state_dir"]); root.mkdir(parents=True, mode=0o700, exist_ok=True)
     lock_fd = os.open(root / "handoff.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     db = None
@@ -471,7 +474,22 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
         except sqlite3.OperationalError:
             pass
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_recovery ON recovery_attempts(role) WHERE status!='complete'")
-        old = db.execute("SELECT status, intent, result FROM recovery_attempts WHERE role=? AND attempt=?", (role, attempt)).fetchone()
+        initial = None
+        if explicit_attempt is not None:
+            attempt = explicit_attempt
+            old = db.execute("SELECT status, intent, result FROM recovery_attempts WHERE role=? AND attempt=?", (role, attempt)).fetchone()
+        else:
+            pending_row = db.execute("SELECT attempt, status, intent, result FROM recovery_attempts WHERE role=? AND status!='complete'", (role,)).fetchone()
+            if pending_row:
+                attempt = pending_row[0]
+                old = pending_row[1:]
+            else:
+                initial = protocol("role get", {"role_id": role}, cfg=cfg)
+                if not isinstance(initial, dict) or not isinstance(initial.get("record"), dict):
+                    raise CoordinationError("ROLE_NOT_FOUND")
+                prefix = "retire" if retire else "recover"
+                attempt = f"{prefix}-{role}-e{initial['record']['ownership_epoch']}"
+                old = db.execute("SELECT status, intent, result FROM recovery_attempts WHERE role=? AND attempt=?", (role, attempt)).fetchone()
         if old:
             if old[1]:
                 intent = json.loads(old[1])
@@ -485,7 +503,8 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
         else:
             if db.execute("SELECT attempt FROM recovery_attempts WHERE role=? AND status!='complete'", (role,)).fetchone():
                 raise CoordinationError("UNFINISHED_RECOVERY_MUST_RECONCILE_FIRST")
-            initial = protocol("role get", {"role_id": role}, cfg=cfg)
+            if initial is None:
+                initial = protocol("role get", {"role_id": role}, cfg=cfg)
             if not isinstance(initial, dict) or not isinstance(initial.get("record"), dict):
                 raise CoordinationError("ROLE_NOT_FOUND")
             prior = initial["record"]
@@ -580,6 +599,7 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
         manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
         prov = post_inspect.get("Provider")
         matching_contracts = [c for c in _manifest_contracts(manifest) if c.get("provider") == prov and c.get("server") == prior["owner"]["server"] and c.get("verified") is True]
+        has_verified_close_contract = False
         if matching_contracts:
             live_status = native_call("daemon-status")
             selected = next(
@@ -589,17 +609,28 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
             _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect)
             if post_inspect.get("Status") != "closed":
                 raise CoordinationError("PROVIDER_RUNTIME_NOT_CLOSED")
+            has_verified_close_contract = True
         static_runtime = settings.get("runtime")
+        fresh_runtime = None
         if (
             isinstance(static_runtime, dict)
             and static_runtime.get("owner") == prior["owner"]
             and static_runtime.get("ownership_epoch") == prior["ownership_epoch"]
         ):
-            rt_procs = static_runtime.get("processes") or []
-            _validate_identities(rt_procs, "BOUND_PROVIDER_IDENTITY_INVALID")
-            for identity in rt_procs:
-                if same_process(inspect(identity["pid"]), identity):
-                    raise CoordinationError("PROVIDER_PROCESS_STILL_PRESENT")
+            fresh_runtime = static_runtime
+        elif (
+            isinstance(req_runtime, dict)
+            and req_runtime.get("owner") == prior["owner"]
+            and req_runtime.get("ownership_epoch") == prior["ownership_epoch"]
+        ):
+            fresh_runtime = req_runtime
+        rt_procs = (fresh_runtime.get("processes") or []) if isinstance(fresh_runtime, dict) else []
+        _validate_identities(rt_procs, "BOUND_PROVIDER_IDENTITY_INVALID")
+        for identity in rt_procs:
+            if same_process(inspect(identity["pid"]), identity):
+                raise CoordinationError("PROVIDER_PROCESS_STILL_PRESENT")
+        if not has_verified_close_contract and not rt_procs:
+            raise CoordinationError("BOUND_PROVIDER_RETIREMENT_CONTRACT_REQUIRED")
         wake_mod = _sibling("ade_coord_wake")
         wake_reconciled = wake_mod.reconcile_epoch_for_recovery(
             cfg, role, prior["ownership_epoch"],

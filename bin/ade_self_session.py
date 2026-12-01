@@ -2579,7 +2579,9 @@ class Service:
                 raise IdleTimeout('predecessor never stayed idle', row)
             self.sleep(min(poll, deadline - now))
 
-    def finish(self, path, *, stable=FINISH_STABLE, timeout=FINISH_TIMEOUT, poll=FINISH_POLL):
+    def finish(self, path, *, stable=FINISH_STABLE, timeout=FINISH_TIMEOUT, poll=FINISH_POLL, archive_reconciliation=None):
+        if archive_reconciliation is not None and not isinstance(archive_reconciliation, dict):
+            raise SessionError('archive reconciliation must be a JSON object')
         if not (all(math.isfinite(x) for x in (stable, timeout, poll)) and 0 <= stable and MIN_POLL <= poll <= MAX_POLL
                 and timeout <= MAX_TIMEOUT and (stable < timeout or stable == timeout == 0)):
             raise SessionError(f'need finite seconds with 0 <= stable < timeout (or both 0), timeout <= {MAX_TIMEOUT:g} '
@@ -2787,6 +2789,7 @@ class Service:
                             'allowed_identities': allowed_ids,
                             'bind_successor_alias': True,
                             **({'runtime': runtime_arg} if runtime_arg is not None else {}),
+                            **({'archive_reconciliation': archive_reconciliation} if archive_reconciliation is not None else {}),
                         },
                         cfg=cfg_coord,
                         native_call=native_bridge,
