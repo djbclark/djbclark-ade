@@ -2,7 +2,7 @@
 """instruction-lint: read-only checker and linter for agent instruction files (rules, dead or broken paths, duplicate sections, retired tool names, directory trees, SHA-256 ruleset digest).
 Solves: find broken or unresolvable file/script paths, dead references, duplicated rules, retired tool names, stale directory trees, or compute a SHA-256 digest of active AGENTS.md, CLAUDE.md, and GEMINI.md instruction files.
 
-    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--sibling-root DIR]... [--since GIT_REF] [--digest] [--no-home] [--json] [--strict] [FILE...]
+    instruction-lint [--root DIR] [--skills-dir DIR]... [--check-refs] [--refs-only] [--scan-dir DIR]... [--retirements-file FILE] [--sibling-root DIR]... [--since GIT_REF] [--digest] [--no-home] [--list-retirements] [--json] [--strict] [FILE...]
 
 Keeps the always-loaded instruction files (the text every session pays for before its first
 prompt) short and non-stale. It NEVER writes anything (uses read-only `git cat-file` plus
@@ -57,6 +57,14 @@ Checks (finding `check` ids):
                         paths only; prose imperatives naming no tool or path (e.g. "run that
                         check") are outside check 1. Use `--since GIT_REF` to report findings
                         only on lines/blocks added or modified since `GIT_REF`.
+  retired-toolchain-ref warn
+                        (--check-refs, #1111) an unannotated backticked reference (bare command or
+                        path basename) to a retired ADE/Paseo toolchain binary, script, or TUI
+                        listed in `config/toolchain-retirements.toml` (overridable with
+                        `--retirements-file`; exportable via `--list-retirements [--json]`). Works
+                        across any consumer repo and with `--scan-dir DIR` / `--refs-only` for
+                        design/spec markdown files; respects `<!-- retired: ... -->` and explicit
+                        historical wording (classified as `retired` with no warning).
 
 Output: plain text (a summary line, then one `severity [check] path:line - detail` line per
 finding, with control characters scrubbed and no arbitrary document prose echoed; `--check-refs`
@@ -85,6 +93,7 @@ import re
 import stat
 import subprocess
 import sys
+import tomllib
 
 TOOL = "instruction-lint"
 GRAFT_START = "<!-- graft:start -->"
@@ -155,21 +164,102 @@ SIBLING_CONTEXT_RE = re.compile(
 )
 EXTERNAL_ABS_PREFIXES = ("/var/", "/usr/", "/etc/", "/opt/", "/home/", "/tmp/", "/private/", "/System/", "/Library/")
 CTRL_SCRUB_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
-REF_CATEGORIES = ("resolved", "retired", "placeholder", "sibling-repo", "external", "unresolved")
+REF_CATEGORIES = ("resolved", "retired", "retired-toolchain", "placeholder", "sibling-repo", "external", "unresolved")
+DEFAULT_RETIREMENTS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    "config",
+    "toolchain-retirements.toml",
+)
+RETIRED_TOOL_PARENT_DIRS = frozenset({"bin", "tools", "libexec"})
+
+
+def load_toolchain_retirements(path=None):
+    """Load the canonical toolchain-retirement catalog (Issue #1111) read-only.
+
+    Returns (abs_path, entries_list, by_name_dict). Raises ValueError on missing/unreadable/malformed
+    catalog so callers fail closed with exit 2.
+    """
+    src = os.path.abspath(os.path.expanduser(path)) if path is not None else DEFAULT_RETIREMENTS_PATH
+    text = read_text(src)
+    if text is None:
+        raise ValueError("cannot read toolchain retirements catalog: %s" % src)
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError("malformed toolchain retirements catalog %s: %s" % (src, e)) from None
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != 1:
+        raise ValueError("unsupported toolchain retirements schema_version in %s" % src)
+    raw_entries = data.get("retirements")
+    if not isinstance(raw_entries, list):
+        raise ValueError("retirements must be a list in %s" % src)
+    valid_kinds = ("script", "hook", "tui", "harness")
+    entries = []
+    by_name = {}
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            raise ValueError("retirement entry must be a table in %s" % src)
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError("retirement entry missing string name in %s" % src)
+        name = raw_name.strip()
+        if "/" in name or any(ch.isspace() for ch in name):
+            raise ValueError("invalid retirement entry name %r in %s" % (name, src))
+        key = name.lower()
+        if key in by_name:
+            raise ValueError("duplicate retirement entry %r in %s" % (name, src))
+        raw_kind = item.get("kind", "script")
+        if not isinstance(raw_kind, str) or raw_kind.strip() not in valid_kinds:
+            raise ValueError("invalid retirement entry kind %r in %s" % (raw_kind, src))
+        entry = {
+            "name": name,
+            "kind": raw_kind.strip(),
+            "retired_on": str(item.get("retired_on") or "").strip(),
+            "replacement": str(item.get("replacement") or "").strip(),
+            "source": str(item.get("source") or "").strip(),
+        }
+        entries.append(entry)
+        by_name[key] = entry
+    return src, entries, by_name
+
+
+def _match_retired_toolchain(clean, retirements_by_name):
+    """Return the matching retirement entry if `clean` names a retired toolchain tool/binary.
+
+    Matches exact standalone token or path basename (case-insensitive, never substring), or a
+    `bin/<retired>/...`, `tools/<retired>/...`, `libexec/<retired>/...` path segment.
+    """
+    if not retirements_by_name:
+        return None
+    stripped = clean.rstrip("/")
+    if not stripped:
+        return None
+    if "/" not in stripped:
+        return retirements_by_name.get(stripped.lower())
+    segs = [p for p in stripped.split("/") if p]
+    if not segs:
+        return None
+    hit = retirements_by_name.get(segs[-1].lower())
+    if hit is not None:
+        return hit
+    for idx in range(len(segs) - 1):
+        if segs[idx].lower() in RETIRED_TOOL_PARENT_DIRS:
+            seg_hit = retirements_by_name.get(segs[idx + 1].lower())
+            if seg_hit is not None:
+                return seg_hit
+    return None
 
 
 def _scrub_ref(text):
     return CTRL_SCRUB_RE.sub(" ", text).strip()
 
 
-def _extract_path_candidate(raw_code, root):
-    """Return a clean list of path-like candidates from an inline backticked span."""
+def _iter_clean_code_tokens(raw_code):
+    """Yield cleaned candidate tokens from a backticked inline code span."""
     s = _scrub_ref(raw_code)
     if not s or len(s) > 240:
-        return []
-    tokens = s.split()
-    cands = []
-    for idx, tok in enumerate(tokens):
+        return
+    for tok in s.split():
         # Preserve leading `.` so `./`, `../`, `.github/`, `.claude/` keep their real prefix.
         t = tok.lstrip("([{\"'").rstrip(")]}.,;:\"'")
         if not t or t.startswith("-") or "=" in t:
@@ -181,7 +271,19 @@ def _extract_path_candidate(raw_code, root):
         clean = LINE_RANGE_SUFFIX_RE.sub("", t)
         if not clean or clean in ("/", ".", "..", "~", "~/"):
             continue
+        yield clean
+
+
+def _extract_path_candidate(raw_code, root, retirements_by_name=None):
+    """Return a clean list of path-like (or retired-toolchain) candidates from an inline backticked span."""
+    cands = []
+    for clean in _iter_clean_code_tokens(raw_code):
         if "/" not in clean:
+            if retirements_by_name and _match_retired_toolchain(clean, retirements_by_name) is not None:
+                cands.append(clean)
+            continue
+        if retirements_by_name and _match_retired_toolchain(clean, retirements_by_name) is not None:
+            cands.append(clean)
             continue
         segs = [p for p in clean.split("/") if p]
         if not segs:
@@ -204,6 +306,31 @@ def _extract_path_candidate(raw_code, root):
                 continue
         cands.append(clean)
     return cands
+
+
+def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root):
+    """Classify a candidate matching a canonical retired toolchain entry.
+
+    Returns (category, reason) or None if `ref` is an existing local path under `root`.
+    """
+    if ref.startswith("/"):
+        root_norm = os.path.abspath(root)
+        ref_norm = os.path.abspath(ref)
+        if (ref_norm == root_norm or ref_norm.startswith(root_norm + os.sep)) and os.path.exists(ref_norm):
+            return None
+    elif "/" in ref and not ref.startswith(("~/", "../")):
+        rel = ref[2:] if ref.startswith("./") else ref
+        if os.path.exists(os.path.join(root, rel)):
+            return None
+    if is_retired:
+        return "retired", f"retired toolchain tool `{entry['name']}` (annotated)"
+    parts = []
+    if entry.get("retired_on"):
+        parts.append("retired %s" % entry["retired_on"])
+    if entry.get("replacement"):
+        parts.append("use %s" % entry["replacement"])
+    suffix = " (%s)" % "; ".join(parts) if parts else ""
+    return "retired-toolchain", f"`{ref}` names retired toolchain tool `{entry['name']}`{suffix}"
 
 
 def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, sibling_roots=()):
@@ -467,12 +594,15 @@ def skill_names(dirs):
 
 
 class Linter:
-    def __init__(self, skills, *, check_refs=False, root=".", home=None, sibling_roots=()):
+    def __init__(self, skills, *, check_refs=False, refs_only=False, root=".", home=None,
+                 sibling_roots=(), retirements=None):
         self.skills = skills
         self.check_refs = check_refs
+        self.refs_only = refs_only
         self.root = root
         self.home = home if home is not None else os.path.expanduser("~")
         self.sibling_roots = tuple(sibling_roots)
+        self.retirements = retirements or {}
         self.findings = []
         self.refs = []
         self._seen = {}
@@ -495,26 +625,28 @@ class Linter:
         segs = segments(lines)
         cands = []
         for start, kind, seg in segs:
-            tree = [i for i, ln in enumerate(seg) if TREE_RE.match(ln) and not TABLE_SEP_RE.match(ln)]
-            if len(tree) >= TREE_MIN_LINES:
-                self.add("tree", "error", path, start + tree[0],
-                         "%d directory-tree lines in one block; link to the directory instead"
-                         % len(tree), "\n".join(seg),
-                         spans=[(path, start + idx) for idx in range(len(seg))])
-            text = norm("\n".join(seg))
-            if len(text) >= MIN_DUP_CHARS:
-                cands.append((text, start, start + len(seg) - 1))
+            if not self.refs_only:
+                tree = [i for i, ln in enumerate(seg) if TREE_RE.match(ln) and not TABLE_SEP_RE.match(ln)]
+                if len(tree) >= TREE_MIN_LINES:
+                    self.add("tree", "error", path, start + tree[0],
+                             "%d directory-tree lines in one block; link to the directory instead"
+                             % len(tree), "\n".join(seg),
+                             spans=[(path, start + idx) for idx in range(len(seg))])
+                text = norm("\n".join(seg))
+                if len(text) >= MIN_DUP_CHARS:
+                    cands.append((text, start, start + len(seg) - 1))
             if kind != "para":
                 continue
             for i, ln in enumerate(seg):
-                m = HEADING_RE.match(ln)
-                if m and self.skills:
-                    s = slugify(m.group(1))
-                    hits = [k for k in self.skills if s == k or s.startswith(k + "-")]
-                    if hits:
-                        self.add("heading-skill", "warn", path, start + i,
-                                 "heading matches skill `%s`; link to the skill instead of "
-                                 "restating it" % max(hits, key=len), m.group(1))
+                if not self.refs_only:
+                    m = HEADING_RE.match(ln)
+                    if m and self.skills:
+                        s = slugify(m.group(1))
+                        hits = [k for k in self.skills if s == k or s.startswith(k + "-")]
+                        if hits:
+                            self.add("heading-skill", "warn", path, start + i,
+                                     "heading matches skill `%s`; link to the skill instead of "
+                                     "restating it" % max(hits, key=len), m.group(1))
                 if self.check_refs:
                     # Compute prose-only line markers once per line (O(N), never matching text inside backticks).
                     prose_only = INLINE_CODE_RE.sub(" ", ln)
@@ -523,10 +655,28 @@ class Linter:
                     is_sibling_ctx = bool(SIBLING_CONTEXT_RE.search(prose_only))
                     seen_line_refs = set()
                     for cm in INLINE_CODE_RE.finditer(ln):
-                        for cand in _extract_path_candidate(cm.group(2), self.root):
+                        for cand in _extract_path_candidate(cm.group(2), self.root, self.retirements):
                             if cand in seen_line_refs:
                                 continue
                             seen_line_refs.add(cand)
+                            ret_entry = _match_retired_toolchain(cand, self.retirements)
+                            ret_res = (
+                                _classify_retired_toolchain_ref(cand, ret_entry, is_retired=is_retired, root=self.root)
+                                if ret_entry is not None else None
+                            )
+                            if ret_res is not None:
+                                cat, reason = ret_res
+                                self.refs.append({
+                                    "path": path,
+                                    "line": start + i,
+                                    "ref": cand,
+                                    "category": cat,
+                                    "reason": reason,
+                                })
+                                if cat == "retired-toolchain":
+                                    self.add("retired-toolchain-ref", "warn", path, start + i,
+                                             "retired toolchain reference: %s" % reason, cand)
+                                continue
                             cat, reason = _classify_ref(
                                 cand,
                                 is_retired=is_retired,
@@ -546,15 +696,16 @@ class Linter:
                             if cat == "unresolved":
                                 self.add("unresolved-ref", "warn", path, start + i,
                                          "unresolved path reference: %s" % reason, cand)
-        for i, ln in enumerate(lines, 1):
-            found = []
-            for m in RETIRED_RE.finditer(EXEMPT_RE.sub(lambda e: " " * len(e.group(0)), ln)):
-                t = m.group(1).lower()
-                if t not in found:
-                    found.append(t)
-            if found:
-                self.add("retired-term", "warn", path, i,
-                         "names D7 sweep term(s): %s" % ", ".join(found), ln)
+        if not self.refs_only:
+            for i, ln in enumerate(lines, 1):
+                found = []
+                for m in RETIRED_RE.finditer(EXEMPT_RE.sub(lambda e: " " * len(e.group(0)), ln)):
+                    t = m.group(1).lower()
+                    if t not in found:
+                        found.append(t)
+                if found:
+                    self.add("retired-term", "warn", path, i,
+                             "names D7 sweep term(s): %s" % ", ".join(found), ln)
         return cands
 
     def lint_duplicates(self, per_file):
@@ -583,21 +734,48 @@ def display(path, root):
     return os.path.relpath(ap, root) if ap == root or ap.startswith(root + os.sep) else ap
 
 
+def _collect_scan_dir(raw_dir, root, skipped):
+    """Recursively collect `*.md` files inside `raw_dir`, refusing symlinks escaping the scan dir."""
+    expanded = os.path.expanduser(raw_dir)
+    sd_abs = os.path.abspath(expanded if os.path.isabs(expanded) else os.path.join(root, expanded))
+    if not os.path.isdir(sd_abs):
+        raise ValueError("scan dir is not a directory: %s" % display(sd_abs, root))
+    sd_real = os.path.realpath(sd_abs)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(sd_abs, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fn in sorted(filenames):
+            if not fn.lower().endswith(".md"):
+                continue
+            fp = os.path.join(dirpath, fn)
+            fp_real = os.path.realpath(fp)
+            if not (fp_real == sd_real or fp_real.startswith(sd_real + os.sep)):
+                skipped.append("%s: symlink escapes scan dir" % display(fp, root))
+                continue
+            found.append(fp)
+    # Prefer real files over symlink aliases so deduplication keeps the canonical path.
+    found.sort(key=lambda fp: (os.path.islink(fp), fp))
+    return found
+
+
 def collect(args, root):
     """The files to read as [(display path, abs path)], plus skipped notes. ValueError = usage."""
     skipped = []
-    if args.files:
+    scan_dirs = getattr(args, "scan_dir", None) or []
+    if args.files or scan_dirs:
         # Expand ~ the same way --root does, so quoted ~/AGENTS.md (and home-agents.mdc)
         # work when the shell did not expand them (issue 284 D7 home follow-up).
-        cands = [os.path.abspath(os.path.expanduser(f)) for f in args.files]
-        explicit = True
+        cands = [(os.path.abspath(os.path.expanduser(f)), True) for f in args.files]
+        for sd in scan_dirs:
+            for fp in _collect_scan_dir(sd, root, skipped):
+                cands.append((fp, False))
     else:
-        cands = [os.path.join(root, n) for n in DEFAULT_FILES]
-        cands += sorted(glob.glob(os.path.join(glob.escape(root), ".cursor", "rules", "*.mdc")))
-        explicit = False
+        default_paths = [os.path.join(root, n) for n in DEFAULT_FILES]
+        default_paths += sorted(glob.glob(os.path.join(glob.escape(root), ".cursor", "rules", "*.mdc")))
+        cands = [(p, False) for p in default_paths]
     out = []
     real_seen = {}
-    for p in cands:
+    for p, explicit in cands:
         shown = display(p, root)
         if not os.path.exists(p):
             if explicit:
@@ -608,7 +786,7 @@ def collect(args, root):
             skipped.append("%s: same file as %s" % (shown, real_seen[real]))
             continue
         real_seen[real] = shown
-        out.append((shown, p))
+        out.append((shown, p, explicit))
     return out, skipped
 
 
@@ -617,7 +795,7 @@ def run(argv):
         prog=TOOL,
         description="Read-only lint for agent instruction files: directory trees, text "
                     "duplicated across files, D7 sweep terms, headings that restate a skill, "
-                    "and (--check-refs) calibrated backticked path reference verification.",
+                    "and (--check-refs) calibrated backticked path & retired toolchain reference verification.",
         epilog="Exit status: 0 no errors (warnings still printed), 1 errors (or any warning "
                "with --strict), 2 usage error, invalid --since git ref, or internal error (class name only).")
     ap.add_argument("files", nargs="*", metavar="FILE",
@@ -628,8 +806,16 @@ def run(argv):
                     help="skills folder for the heading-skill check; repeatable "
                          "(default: <root>/skills)")
     ap.add_argument("--check-refs", action="store_true",
-                    help="check backticked path/script references against --root and classify into "
-                         "resolved/retired/placeholder/sibling-repo/external/unresolved (#1086)")
+                    help="check backticked path/script and retired toolchain references against --root "
+                         "and classify into resolved/retired/retired-toolchain/placeholder/sibling-repo/external/unresolved (#1086, #1111)")
+    ap.add_argument("--refs-only", action="store_true",
+                    help="with --check-refs, skip tree/duplicate/heading-skill/D7 checks (useful for scanning design/spec docs)")
+    ap.add_argument("--scan-dir", action="append", default=[], metavar="DIR",
+                    help="recursively scan *.md files under DIR (relative to --root or absolute; repeatable; replaces default files)")
+    ap.add_argument("--retirements-file", default=None, metavar="FILE",
+                    help="override canonical toolchain-retirements TOML catalog (default: config/toolchain-retirements.toml)")
+    ap.add_argument("--list-retirements", action="store_true",
+                    help="print the canonical toolchain-retirements catalog (plain text or --json) and exit (#1111)")
     ap.add_argument("--sibling-root", action="append", default=[], metavar="DIR",
                     help="optional explicit sibling repository root to classify cross-repo refs as "
                          "`sibling-repo` (repeatable; off by default so missing paths under --root fail closed)")
@@ -644,9 +830,53 @@ def run(argv):
     ap.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
     args = ap.parse_args(argv)
 
+    if args.refs_only and not args.check_refs:
+        ap.error("--refs-only is only valid with --check-refs")
+    if args.retirements_file is not None and not (args.check_refs or args.list_retirements):
+        ap.error("--retirements-file is only valid with --check-refs or --list-retirements")
+    if args.list_retirements:
+        bad_combo = [
+            flag for flag, active in (
+                ("--digest", args.digest),
+                ("--no-home", args.no_home),
+                ("--since", args.since is not None),
+                ("--strict", args.strict),
+                ("--check-refs", args.check_refs),
+                ("--refs-only", args.refs_only),
+                ("--scan-dir", bool(args.scan_dir)),
+                ("--skills-dir", bool(args.skills_dir)),
+                ("--sibling-root", bool(args.sibling_root)),
+                ("FILE", bool(args.files)),
+            ) if active
+        ]
+        if bad_combo:
+            ap.error("--list-retirements cannot be combined with %s" % ", ".join(bad_combo))
+        try:
+            src, entries, _ = load_toolchain_retirements(args.retirements_file)
+        except ValueError as e:
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({
+                "tool": TOOL,
+                "mode": "retirements",
+                "schema_version": 1,
+                "source": src,
+                "count": len(entries),
+                "retirements": entries,
+            }, indent=2))
+        else:
+            print("%s retirements: %d entry(s) (source: %s)" % (TOOL, len(entries), _scrub_ref(src)))
+            for e in entries:
+                print("  %-24s  %-8s  %-10s  %s" % (
+                    _scrub_ref(e["name"]), _scrub_ref(e["kind"]),
+                    _scrub_ref(e["retired_on"] or "-"), _scrub_ref(e["replacement"] or "-"),
+                ))
+        return 0
+
     root = os.path.abspath(os.path.expanduser(args.root))
     if not os.path.isdir(root):
-        print("%s: root is not a directory: %s" % (TOOL, root), file=sys.stderr)
+        print("%s: root is not a directory: %s" % (TOOL, _scrub_ref(root)), file=sys.stderr)
         return 2
     if args.no_home and not args.digest:
         ap.error("--no-home is only valid with --digest")
@@ -656,6 +886,9 @@ def run(argv):
                 ("--since", args.since is not None),
                 ("--strict", args.strict),
                 ("--check-refs", args.check_refs),
+                ("--refs-only", args.refs_only),
+                ("--scan-dir", bool(args.scan_dir)),
+                ("--retirements-file", args.retirements_file is not None),
                 ("--skills-dir", bool(args.skills_dir)),
                 ("--sibling-root", bool(args.sibling_root)),
             ) if active
@@ -673,7 +906,7 @@ def run(argv):
                 extra_files=args.files or None,
             )
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
         if args.json:
             payload = {"tool": TOOL, "mode": "digest", **res}
@@ -688,10 +921,17 @@ def run(argv):
             for s in res["skipped"]:
                 print("  skipped: %s" % _scrub_ref(s))
         return 0
+    retirements_by_name = {}
+    if args.check_refs:
+        try:
+            _, _, retirements_by_name = load_toolchain_retirements(args.retirements_file)
+        except ValueError as e:
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
+            return 2
     try:
         targets, skipped = collect(args, root)
     except ValueError as e:
-        print("%s: %s" % (TOOL, e), file=sys.stderr)
+        print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
         return 2
     sdirs = [os.path.abspath(os.path.expanduser(d)) for d in args.skills_dir] \
         or [os.path.join(root, "skills")]
@@ -702,27 +942,35 @@ def run(argv):
         changed_by_file = {}
         try:
             baseline = resolve_git_baseline(root, args.since)
-            for shown, abs_path in targets:
+            for shown, abs_path, _explicit in targets:
                 changed_by_file[shown] = git_changed_lines(root, args.since, abs_path, baseline=baseline)
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
 
-    linter = Linter(skill_names(sdirs), check_refs=args.check_refs, root=root, sibling_roots=sib_roots)
+    linter = Linter(
+        skill_names(sdirs) if not args.refs_only else set(),
+        check_refs=args.check_refs,
+        refs_only=args.refs_only,
+        root=root,
+        sibling_roots=sib_roots,
+        retirements=retirements_by_name,
+    )
     per_file = []
     files = []
-    for shown, path in targets:
+    for shown, path, explicit in targets:
         text = read_text(path)
         if text is None:
-            if args.files:
-                print("%s: cannot read %s" % (TOOL, shown), file=sys.stderr)
+            if explicit:
+                print("%s: cannot read %s" % (TOOL, _scrub_ref(shown)), file=sys.stderr)
                 return 2
             skipped.append("%s: not readable" % shown)
             continue
         files.append(shown)
         lines = mask_graft(text.replace("\r\n", "\n").split("\n"))
         per_file.append((shown, linter.lint_file(shown, lines)))
-    linter.lint_duplicates(per_file)
+    if not args.refs_only:
+        linter.lint_duplicates(per_file)
 
     def _line_changed(file_path, line_num):
         changed = changed_by_file.get(file_path)
@@ -759,14 +1007,14 @@ def run(argv):
         print(json.dumps(payload, indent=2))
     else:
         print("%s: %d error(s), %d warning(s) in %d file(s) (root: %s)"
-              % (TOOL, summary["error"], summary["warn"], len(files), root))
+              % (TOOL, summary["error"], summary["warn"], len(files), _scrub_ref(root)))
         if args.check_refs:
             counts = {cat: sum(1 for r in refs_list if r["category"] == cat) for cat in REF_CATEGORIES}
             print("  refs: " + ", ".join("%s=%d" % (c, counts[c]) for c in REF_CATEGORIES))
         for s in skipped:
-            print("  skipped: %s" % s)
+            print("  skipped: %s" % _scrub_ref(s))
         for f in findings:
-            print("  %s [%s] %s:%d - %s" % (f["severity"], f["check"], f["path"], f["line"],
+            print("  %s [%s] %s:%d - %s" % (f["severity"], f["check"], _scrub_ref(f["path"]), f["line"],
                                             f["detail"]))
     return 1 if summary["error"] or (args.strict and summary["warn"]) else 0
 
