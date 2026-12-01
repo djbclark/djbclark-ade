@@ -200,7 +200,7 @@ E3. An account is usable only if every window has headroom: the fullest binds.
 E4. One provider can hold several pools (Cursor Auto vs third-party): a 429 describes the pool the model draws on.
 Claude's Fable is not such a pool: it is a sublimit that also bills the shared windows.
 E5. State moves within a session: re-probe before each batch. After a 429 you saw, `aiuse note-exhausted <provider>
---resets-in 4h53m` so the next agent skips that pool until its reset.
+--resets-in 4h53m` so the next agent skips that pool until its reset. If re-planning before the reading refreshes, pass `--exclude-pool <service>` to skip a shared quota pool and its `shares_pool` peers (e.g. `antigravity-neon` and `antigravity-carbon`), whereas `--exclude <service>` skips only that service.
 
 ## F. Fallback chains: what runs when a chosen model fails
 

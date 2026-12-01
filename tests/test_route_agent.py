@@ -1648,12 +1648,12 @@ class TestAntigravityGeminiNeonAndCarbonOnly(unittest.TestCase):
         carbon = r.BY_NAME["antigravity-carbon"].rank_for("research")
         self.assertLess(neon, carbon)
 
-    def test_neon_takes_research_over_carbon_and_shared_pool_exclude_blocks_both(self):
+    def test_neon_takes_research_over_carbon_and_exclude_pools_blocks_both(self):
         q = self.quota(**{"antigravity-neon": 100.0, "antigravity-carbon": 100.0})
         self.assertEqual(r.route("research", quota=q).service.name, "antigravity-neon")
-        self.assertEqual(r.route("research", quota=q, avoid={"antigravity-neon"}).service.name, "antigravity-carbon")
-        self.assertIsNone(r.route("research", quota=q, exclude={"antigravity-neon"}))
-        self.assertIsNone(r.route("research", quota=q, exclude={"antigravity-carbon"}))
+        self.assertEqual(r.route("research", quota=q, exclude={"antigravity-neon"}).service.name, "antigravity-carbon")
+        self.assertIsNone(r.route("research", quota=q, exclude_pools={"antigravity-neon"}))
+        self.assertIsNone(r.route("research", quota=q, exclude_pools={"antigravity-carbon"}))
 
 
 class TestLastResortKinds(unittest.TestCase):
@@ -3281,23 +3281,36 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
              ("paseo run --provider antigravity/gemini-4-neon --thinking high --mode full-access "
               "--label ade.kind=frontier --no-wait")),
         )
-        c_carbon = r.route("frontier", quota=q, avoid={"antigravity-neon"})
+        c_carbon = r.route("frontier", quota=q, exclude={"antigravity-neon"})
         self.assertEqual(
             (c_carbon.service.name, c_carbon.dispatch),
             ("antigravity-carbon",
              ("paseo run --provider antigravity/gemini-4-carbon --thinking high --mode full-access "
               "--label ade.kind=frontier --no-wait")),
         )
-        # Pool-level exclude propagates across shares_pool (Neon <-> Carbon on google:gemini).
+        # Pool-level exclude_pools propagates across shares_pool (Neon <-> Carbon on google:gemini),
+        # while per-service exclude keeps sibling/parent slots routable.
         q_with_grok = {**q, "cursor-grok": {"remaining": 56.0}}
         for excluded in ("antigravity-neon", "antigravity-carbon"):
-            picked = r.route("frontier", quota=q_with_grok, exclude={excluded})
+            picked = r.route("frontier", quota=q_with_grok, exclude_pools={excluded})
             self.assertIsNotNone(picked)
             self.assertEqual(picked.service.name, "cursor-grok")
         q_no_grok = {**q, "cursor": {"remaining": 0.0}, "cursor-grok": {"remaining": 0.0}}
         for excluded in ("antigravity-neon", "antigravity-carbon"):
-            self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude={excluded}))
-            self.assertEqual(r.plan(["frontier"], quota=q_no_grok, exclude={excluded}), [("frontier", None)])
+            self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}))
+            self.assertEqual(r.plan(["frontier"], quota=q_no_grok, exclude_pools={excluded}), [("frontier", None)])
+        self.assertEqual(r.shared_pool_peers({"cursor-cloud"}), {"cursor", "cursor-cloud", "cursor-grok"})
+        q_cursor = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
+                    "cursor": {"remaining": 80.0}, "cursor-grok": {"remaining": 80.0}, "cursor-cloud": {"remaining": 80.0}}
+        self.assertEqual(r.plan(["frontier"], quota=q_cursor, exclude={"cursor-cloud"})[0][1].service.name, "cursor-grok")
+        with fake_paseo(), \
+                mock.patch.object(r, "load_snapshot", return_value=(q_no_grok, 5.0)), \
+                mock.patch.object(r, "operator_disabled", return_value=set()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = r.main(["plan", "--kinds", "frontier", "--exclude-pool", "antigravity-neon", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertIsNone(json.loads(buf.getvalue())["slices"][0]["service"])
         q.pop("antigravity-neon")
         q.pop("antigravity-carbon")
         self.assertIsNone(r.route("frontier", quota=q))          # no reading fails closed
@@ -3312,19 +3325,19 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertIsNotNone(reason)
             self.assertIn("is a fallback behind codex, claude", reason)
             self.assertIsNone(
-                r.route("frontier", quota=q, exclude={"codex", "claude", "cursor-grok"}, avoid={"antigravity-neon"})
+                r.route("frontier", quota=q, exclude={"codex", "claude", "antigravity-neon", "cursor-grok"})
             )
 
             q_short = {**q, "codex": {"remaining": 0.0}}
             self.assertIsNone(r.fallback_block(fb, "frontier", q_short))
-            chosen = r.route("frontier", quota=q_short, exclude={"claude", "cursor-grok"}, avoid={"antigravity-neon"})
+            chosen = r.route("frontier", quota=q_short, exclude={"claude", "antigravity-neon", "cursor-grok"})
             self.assertIsNotNone(chosen)
             self.assertEqual(chosen.service.name, "antigravity-carbon")
 
             q_missing = dict(q_short)
             q_missing.pop("antigravity-carbon")
             self.assertIsNone(
-                r.route("frontier", quota=q_missing, exclude={"claude", "cursor-grok"}, avoid={"antigravity-neon"})
+                r.route("frontier", quota=q_missing, exclude={"claude", "antigravity-neon", "cursor-grok"})
             )
 
 

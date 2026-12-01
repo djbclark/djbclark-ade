@@ -29,6 +29,18 @@ class OperatorDisabledTests(unittest.TestCase):
             cfg.write_text('[disabled_services]\n"copilot" = "off"\n"cursor" = "grokbot"\n')
             self.assertEqual(r.operator_disabled(cfg), {"copilot", "cursor", "cursor-cloud", "cursor-grok"})   # shares_pool: disabling `cursor` disables both
 
+    def test_disabling_parent_disables_children_but_disabling_child_keeps_parent_and_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('[disabled_services]\n"antigravity-neon" = "off"\n')
+            self.assertEqual(r.operator_disabled(cfg), {"antigravity-neon", "antigravity-carbon"})
+            cfg.write_text('[disabled_services]\n"cursor-cloud" = "off"\n"go" = "off"\n')
+            disabled = r.operator_disabled(cfg)
+            self.assertEqual(disabled, {"cursor-cloud", "go"})
+            self.assertNotIn("cursor", disabled)
+            self.assertNotIn("cursor-grok", disabled)
+            self.assertNotIn("opencode-go", disabled)
+
     def test_missing_or_bad_config_disables_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(r.operator_disabled(Path(tmp) / "absent.toml"), set())

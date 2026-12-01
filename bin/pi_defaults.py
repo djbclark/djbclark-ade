@@ -27,16 +27,14 @@ def choose(kind: str, models: list[str], *, native_tools: bool = False,
         quota, age = router.load_snapshot(bypass_memo=True)
     available = set(models)
     unaccepted = ade_pi_pools.unaccepted_auto_services(role=role)
-    pool_skip = set(excluded or ()) | router.operator_disabled()
-    service_skip = set(unaccepted)
+    skip = set(excluded or ()) | router.operator_disabled() | unaccepted
     for svc in router.discover(quota):
         spec = shlex.split(svc.models.get(kind, ""))
         if (svc.acp_agent != "pi" or not spec or spec[0] not in available
                 or router.pi_excluded(spec[0])
                 or (native_tools and spec[0].startswith("cursor/"))):
-            service_skip.add(svc.name)
-    picked = router.route(kind, quota=quota, exclude=pool_skip, service_skip=service_skip,
-                          repo=repo, scope_repo=scope_repo, role=role)
+            skip.add(svc.name)
+    picked = router.route(kind, quota=quota, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
     if picked is None:
         reason = "No qualified Pi route with fresh quota and the required tools/model"
         if unaccepted:
