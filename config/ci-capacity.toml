@@ -1,0 +1,69 @@
+# Shared CI runner capacity fallback policy (2026-12-01).
+# Read by `bin/ci_capacity_fallback.py` (`bin/ci-capacity-fallback` and `bin/load-watch ci fallback`).
+# See `docs/ci-runners.md` and `docs/approval-window.md`.
+schema_version = 1
+
+[hosted]
+# Max initial hosted runner acquisition attempts per exact (repo, head_sha, job) before checking local VM / cooldown.
+initial_attempts = 2
+# Cooldown before the single final hosted acquisition attempt when local isolated VM is not admitted.
+cooldown_seconds = 300
+# Number of post-cooldown hosted attempts (>= 1) before escalating to WarpBuild / operator options.
+post_cooldown_attempts = 1
+# Age bound (seconds) after which a `running` attempt with no updates is considered stale and no longer blocks forever.
+running_stale_seconds = 7200
+
+[local_ui]
+# Host admission thresholds for predicting local UI impact of running an isolated local VM.
+max_load_per_core = 5.0
+max_compressor_churn_pages_s = 60000.0
+max_pageins_s = 150.0
+max_swapins_s = 20.0
+min_available_mb = 1000.0
+# Extra RAM headroom margin above min_available_mb to classify UI impact as "low" vs "moderate".
+ui_headroom_margin_mb = 2048.0
+# Foreground UI responsiveness threshold (milliseconds stall); values above this refuse local admission.
+max_foreground_stall_ms = 250.0
+# Default job peak estimates when no job-specific profile is supplied.
+default_peak_ram_mb = 4096.0
+default_peak_cores = 2.0
+default_duration_min = 10.0
+
+[warpbuild]
+# Existing site-public-djbclark approval-gate name (must be registered with policy = "window-ok" to auto-dispatch;
+# fails closed when absent, closed, expired, or revoked).
+approval_gate_name = "load-watch-ci-warpbuild-fallback"
+# Only organization-owned repos where the WarpBuild GitHub App is installed qualify (docs/ci-runners.md §C).
+allowed_orgs = ["frdminc"]
+# Budget caps (on estimated job cost; callers should bind timeout-minutes to recommended_timeout_minutes)
+# enforced at dispatch time alongside token scope, expiry, and (repo, head_sha, job) dedup.
+monthly_budget_usd = 10.0
+max_single_job_usd = 2.0
+# Strict allowlist of GitHub Actions events permitted on third-party WarpBuild runners (docs/ci-runners.md §E).
+allowed_events = ["push", "pull_request", "workflow_dispatch", "schedule"]
+
+# Runner label -> compatible WarpBuild SKU and billing rate metadata.
+# Billing rounds each job up to whole minutes with a 1-minute floor (docs/ci-runners.md).
+# Rates below are conservative placeholder estimates pending citation/rate refresh from SecretSpec research;
+# update `rate_per_min_usd` and `rate_source` here once verified.
+[[warpbuild.skus]]
+hosted_labels = ["macos-26", "macos-latest", "macos-15", "macos-14"]
+sku = "warp-macos-26-arm64-6x"
+platform = "macos"
+arch = "arm64"
+vcpus = 6
+ram_gb = 14
+rate_per_min_usd = 0.08
+min_billable_minutes = 1
+rate_source = "estimate-2026-12-01 (update from docs/ci-runners.md & WarpBuild pricing citation)"
+
+[[warpbuild.skus]]
+hosted_labels = ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"]
+sku = "warp-ubuntu-2404-x64-4x"
+platform = "linux"
+arch = "x64"
+vcpus = 4
+ram_gb = 16
+rate_per_min_usd = 0.016
+min_billable_minutes = 1
+rate_source = "estimate-2026-12-01 (update from docs/ci-runners.md & WarpBuild pricing citation)"

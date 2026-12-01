@@ -71,7 +71,7 @@ status` first for a tart VM. Do not start one over the other.
 
 ## References
 
-- docs/ci-runners.md — runner label mapping and timings.
+- docs/ci-runners.md — runner label mapping, timings, and shared CI runner capacity fallback (`bin/ci-capacity-fallback`, `load-watch ci fallback`, `config/ci-capacity.toml`).
 - ~/src/cfengine-all/AGENTS.md "Linux gate" — the gate commands and the route
   trap in full.
 - ~/src/cfengine-all/docs/local-ci-containers-vs-tart.md — container vs tart.

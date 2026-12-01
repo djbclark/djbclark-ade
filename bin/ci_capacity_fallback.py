@@ -1,0 +1,1398 @@
+#!/usr/bin/env python3
+"""ci_capacity_fallback: shared CI runner capacity fallback router and policy engine.
+
+Solves: classify GitHub Actions runner capacity exhaustion separately from test failures, cap initial hosted
+acquisition retries per exact (repo, head_sha, job), predict local UI impact for isolated local VM admission,
+coordinate 5-minute cooldown + final hosted retry, evaluate WarpBuild fallback SKU/cost/eligibility and
+time-limited operator approval tokens (scope, expiry, budget, dedup) with zero secret reads or token logging,
+and present optional user-chosen app closures without automatic app quits.
+
+Usage:
+    ci-capacity-fallback decide --repo OWNER/NAME --head 40HEX --job JOB --runner-label LABEL [options]
+    ci-capacity-fallback record --repo OWNER/NAME --head 40HEX --job JOB --attempt ID --source SRC --classification CLS
+    ci-capacity-fallback classify --input JSON_FILE
+
+See docs/ci-runners.md and docs/approval-window.md.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = ROOT / "config" / "ci-capacity.toml"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "load-watch"
+
+HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,127}$")
+GATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+APPROVAL_GATE_TIMEOUT_S = 5.0
+
+# Patterns identifying GitHub-hosted runner acquisition / capacity exhaustion when zero steps ran.
+# Intentionally excludes "no matching runner" (often a runs-on label typo/misconfiguration).
+CAPACITY_ANNOTATION_RE = re.compile(
+    r"(?:"
+    r"no\s+hosted\s+runner"
+    r"|unable\s+to\s+acquire\s+(?:a\s+)?runner"
+    r"|runner\s+acquisition"
+    r"|job\s+was\s+not\s+acquired\s+by\s+(?:a\s+)?runner"
+    r"|the\s+job\s+was\s+not\s+acquired"
+    r"|could\s+not\s+be\s+provisioned"
+    r"|hosted\s+runner\s+(?:is\s+)?unavailable"
+    r"|runner\s+capacity"
+    r")",
+    re.IGNORECASE,
+)
+
+RUNNING_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
+VALID_CLASSIFICATIONS = frozenset({"capacity", "test_failure", "running", "success", "cancelled", "other"})
+VALID_SOURCES = frozenset({"github_hosted", "local_vm", "warpbuild"})
+VALID_VM_KINDS = frozenset({"tart", "container", "none"})
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+")
+
+
+def _clean(text: Any, limit: int = 200) -> str:
+    if not isinstance(text, str):
+        return ""
+    return _CTRL_RE.sub(" ", text).strip()[:limit]
+
+
+def _finite(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _safe_ts(val: Any, default: float = 0.0) -> float:
+    f = _finite(val)
+    return default if f is None else f
+
+
+def validate_repo(repo: str) -> str:
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo.strip()):
+        raise ValueError(f"invalid repository OWNER/NAME: {repo!r}")
+    return repo.strip()
+
+
+def validate_head_sha(head_sha: str) -> str:
+    if not isinstance(head_sha, str):
+        raise ValueError("head_sha must be a 40-hex commit SHA")
+    low = head_sha.strip().lower()
+    if not HEAD_SHA_RE.fullmatch(low):
+        raise ValueError(f"head_sha must be an exact 40-hex commit SHA: {head_sha!r}")
+    return low
+
+
+def validate_job(job: str) -> str:
+    if not isinstance(job, str) or not SAFE_IDENT_RE.fullmatch(job.strip()):
+        raise ValueError(f"invalid job identifier: {job!r}")
+    return job.strip()
+
+
+def job_key_str(repo: str, head_sha: str, job: str) -> str:
+    """Canonical exact-head key for attempts and dispatch deduplication."""
+    return json.dumps([validate_repo(repo).lower(), validate_head_sha(head_sha), validate_job(job)])
+
+
+def dedup_digest(repo: str, head_sha: str, job: str) -> str:
+    return hashlib.sha256(job_key_str(repo, head_sha, job).encode("utf-8")).hexdigest()[:16]
+
+
+# ------------------------------------------------------------------ policy config
+
+
+@dataclass(frozen=True)
+class WarpSku:
+    hosted_labels: Tuple[str, ...]
+    sku: str
+    platform: str
+    arch: str
+    vcpus: int
+    ram_gb: int
+    rate_per_min_usd: float
+    min_billable_minutes: int
+    rate_source: str
+
+
+@dataclass(frozen=True)
+class CapacityPolicy:
+    initial_hosted_attempts: int = 2
+    cooldown_seconds: int = 300
+    post_cooldown_hosted_attempts: int = 1
+    running_stale_seconds: int = 7200
+    max_load_per_core: float = 5.0
+    max_compressor_churn_pages_s: float = 60000.0
+    max_pageins_s: float = 150.0
+    max_swapins_s: float = 20.0
+    min_available_mb: float = 1000.0
+    ui_headroom_margin_mb: float = 2048.0
+    max_foreground_stall_ms: float = 250.0
+    default_peak_ram_mb: float = 4096.0
+    default_peak_cores: float = 2.0
+    default_duration_min: float = 10.0
+    approval_gate_name: str = "load-watch-ci-warpbuild-fallback"
+    allowed_orgs: Tuple[str, ...] = ("frdminc",)
+    monthly_budget_usd: float = 10.0
+    max_single_job_usd: float = 2.0
+    allowed_events: Tuple[str, ...] = ("push", "pull_request", "workflow_dispatch", "schedule")
+    skus: Tuple[WarpSku, ...] = ()
+
+
+def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
+    """Load and validate config/ci-capacity.toml. Fails closed with ValueError on malformed config."""
+    cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+    with cfg_path.open("rb") as f:
+        data = tomllib.load(f)
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != 1:
+        raise ValueError(f"unsupported ci-capacity schema_version: {ver!r}")
+    hosted = data.get("hosted") or {}
+    local_ui = data.get("local_ui") or {}
+    wb = data.get("warpbuild") or {}
+
+    gate_name = str(wb.get("approval_gate_name") or "").strip()
+    if not GATE_NAME_RE.fullmatch(gate_name):
+        raise ValueError(f"invalid approval_gate_name: {gate_name!r}")
+
+    skus: List[WarpSku] = []
+    for raw in wb.get("skus") or []:
+        labels = tuple(str(x).strip().lower() for x in (raw.get("hosted_labels") or []) if str(x).strip())
+        sku_name = str(raw.get("sku") or "").strip()
+        rate = _finite(raw.get("rate_per_min_usd"))
+        min_min = raw.get("min_billable_minutes", 1)
+        if not labels or not sku_name or rate is None or rate < 0 or isinstance(min_min, bool) or not isinstance(min_min, int) or min_min < 1:
+            raise ValueError(f"invalid warpbuild SKU entry: {raw!r}")
+        skus.append(WarpSku(
+            hosted_labels=labels,
+            sku=sku_name,
+            platform=str(raw.get("platform") or "").strip().lower(),
+            arch=str(raw.get("arch") or "").strip().lower(),
+            vcpus=int(raw.get("vcpus") or 0),
+            ram_gb=int(raw.get("ram_gb") or 0),
+            rate_per_min_usd=rate,
+            min_billable_minutes=min_min,
+            rate_source=_clean(str(raw.get("rate_source") or ""), 160),
+        ))
+
+    def _pos_int(tbl: dict, key: str, default: int, lo: int = 0) -> int:
+        v = tbl.get(key, default)
+        if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+            raise ValueError(f"invalid integer {key}: {v!r}")
+        return v
+
+    def _pos_float(tbl: dict, key: str, default: float, lo: float = 0.0) -> float:
+        v = _finite(tbl.get(key, default))
+        if v is None or v < lo:
+            raise ValueError(f"invalid float {key}: {tbl.get(key)!r}")
+        return v
+
+    allowed_events = tuple(str(e).strip().lower() for e in (wb.get("allowed_events") or []) if str(e).strip())
+    if not allowed_events:
+        raise ValueError("warpbuild.allowed_events must be a non-empty allowlist")
+
+    return CapacityPolicy(
+        initial_hosted_attempts=_pos_int(hosted, "initial_attempts", 2, lo=1),
+        cooldown_seconds=_pos_int(hosted, "cooldown_seconds", 300, lo=0),
+        post_cooldown_hosted_attempts=_pos_int(hosted, "post_cooldown_attempts", 1, lo=1),
+        running_stale_seconds=_pos_int(hosted, "running_stale_seconds", 7200, lo=60),
+        max_load_per_core=_pos_float(local_ui, "max_load_per_core", 5.0, lo=0.1),
+        max_compressor_churn_pages_s=_pos_float(local_ui, "max_compressor_churn_pages_s", 60000.0, lo=0.0),
+        max_pageins_s=_pos_float(local_ui, "max_pageins_s", 150.0, lo=0.0),
+        max_swapins_s=_pos_float(local_ui, "max_swapins_s", 20.0, lo=0.0),
+        min_available_mb=_pos_float(local_ui, "min_available_mb", 1000.0, lo=0.0),
+        ui_headroom_margin_mb=_pos_float(local_ui, "ui_headroom_margin_mb", 2048.0, lo=0.0),
+        max_foreground_stall_ms=_pos_float(local_ui, "max_foreground_stall_ms", 250.0, lo=0.0),
+        default_peak_ram_mb=_pos_float(local_ui, "default_peak_ram_mb", 4096.0, lo=0.0),
+        default_peak_cores=_pos_float(local_ui, "default_peak_cores", 2.0, lo=0.0),
+        default_duration_min=_pos_float(local_ui, "default_duration_min", 10.0, lo=0.1),
+        approval_gate_name=gate_name,
+        allowed_orgs=tuple(str(o).strip().lower() for o in (wb.get("allowed_orgs") or []) if str(o).strip()),
+        monthly_budget_usd=_pos_float(wb, "monthly_budget_usd", 10.0, lo=0.0),
+        max_single_job_usd=_pos_float(wb, "max_single_job_usd", 2.0, lo=0.0),
+        allowed_events=allowed_events,
+        skus=tuple(skus),
+    )
+
+
+# ------------------------------------------------------------------ classification
+
+
+@dataclass(frozen=True)
+class AttemptClassification:
+    classification: str  # capacity | test_failure | running | success | cancelled | other
+    reason: str
+    steps_executed: int
+    capacity_signal: bool
+
+
+def _executed_steps(payload: Dict[str, Any]) -> int:
+    """Count steps that actually started or executed in a GitHub Actions job payload.
+
+    When `steps` list is present, it is authoritative (even if a synthetic `steps_count` contradicts it).
+    """
+    steps = payload.get("steps")
+    if isinstance(steps, list):
+        started = 0
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            st = str(s.get("status") or "").lower()
+            if s.get("started_at") or s.get("completed_at") or st in ("in_progress", "completed"):
+                started += 1
+        return started
+    explicit = payload.get("steps_count")
+    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit >= 0:
+        return explicit
+    return -1  # unknown (fail closed: never misclassify unknown as zero-step capacity)
+
+
+def classify_ci_attempt(payload: Dict[str, Any]) -> AttemptClassification:
+    """Classify a CI job/attempt separately into capacity exhaustion vs test failure vs running/success."""
+    if not isinstance(payload, dict):
+        return AttemptClassification("other", "payload is not an object", -1, False)
+
+    status = str(payload.get("status") or "").strip().lower()
+    conclusion = str(payload.get("conclusion") or "").strip().lower()
+    steps_n = _executed_steps(payload)
+
+    if status in RUNNING_STATUSES or (status and status != "completed" and not conclusion):
+        return AttemptClassification("running", f"job status is {status or 'active'}", steps_n, False)
+    if conclusion == "success":
+        return AttemptClassification("success", "job concluded with success", steps_n, False)
+
+    texts: List[str] = []
+    for key in ("annotation", "message", "error", "failure_reason"):
+        v = payload.get(key)
+        if isinstance(v, str) and v.strip():
+            texts.append(v)
+    anns = payload.get("annotations")
+    if isinstance(anns, list):
+        for item in anns:
+            if isinstance(item, str) and item.strip():
+                texts.append(item)
+            elif isinstance(item, dict):
+                for k in ("message", "title", "raw_details"):
+                    v = item.get(k)
+                    if isinstance(v, str) and v.strip():
+                        texts.append(v)
+
+    cap_hit = any(CAPACITY_ANNOTATION_RE.search(t) for t in texts)
+
+    if steps_n == 0 and cap_hit and conclusion in ("", "failure", "cancelled", "timed_out", "startup_failure", "action_required"):
+        return AttemptClassification(
+            "capacity",
+            "zero executed steps with hosted runner acquisition/capacity annotation",
+            0,
+            True,
+        )
+
+    if conclusion in ("failure", "timed_out", "startup_failure", "action_required"):
+        if steps_n > 0:
+            return AttemptClassification(
+                "test_failure",
+                f"job executed {steps_n} step(s) and concluded {conclusion}",
+                steps_n,
+                cap_hit,
+            )
+        return AttemptClassification(
+            "test_failure",
+            f"job concluded {conclusion} without zero-step hosted capacity proof",
+            steps_n,
+            cap_hit,
+        )
+
+    if conclusion == "cancelled":
+        return AttemptClassification(
+            "cancelled",
+            "job cancelled without zero-step hosted capacity annotation",
+            steps_n,
+            cap_hit,
+        )
+
+    return AttemptClassification("other", f"unrecognized status={status!r} conclusion={conclusion!r}", steps_n, cap_hit)
+
+
+# ------------------------------------------------------------------ local UI impact predictor
+
+
+@dataclass(frozen=True)
+class HostPressure:
+    cores: int
+    load1_per_core: float
+    compressor_churn_pages_s: float
+    pageins_s: float
+    available_mb: float
+    swapins_s: float = 0.0
+    foreground_stall_ms: Optional[float] = 0.0
+    ui_responsive: bool = True
+    tart_running: bool = False
+    container_running: bool = False
+
+
+@dataclass(frozen=True)
+class AppClosureCandidate:
+    app: str
+    bundle_id: str
+    rss_mb: float
+    cpu_pct: float = 0.0
+    protected: bool = False
+
+
+@dataclass(frozen=True)
+class JobSpec:
+    repo: str
+    head_sha: str
+    job: str
+    runner_label: str
+    peak_ram_mb: Optional[float] = None
+    peak_cores: Optional[float] = None
+    duration_min: Optional[float] = None
+    isolated_vm_kind: str = "tart"  # tart | container | none
+    isolated_vm_available: bool = False
+    # Fail-closed WarpBuild safety attestations: None (unattested) and True both block WarpBuild eligibility.
+    uses_secrets: Optional[bool] = None
+    has_environment: Optional[bool] = None
+    has_write_permissions: Optional[bool] = None
+    from_fork: Optional[bool] = None
+    event: str = ""
+
+
+@dataclass(frozen=True)
+class LocalUiPrediction:
+    admitted: bool
+    ui_impact: str  # low | moderate | high
+    predicted_load_per_core: Optional[float]
+    predicted_available_mb: Optional[float]
+    vm_kind: str
+    evidence_label: str
+    reasons: Tuple[str, ...]
+    optional_app_closures: Tuple[Dict[str, Any], ...]  # strictly user-chosen; auto_quit is ALWAYS False
+    auto_quit: bool = False
+
+
+def predict_local_ui_impact(
+    pressure: Optional[HostPressure],
+    spec: JobSpec,
+    policy: CapacityPolicy,
+    app_candidates: Sequence[AppClosureCandidate] = (),
+) -> LocalUiPrediction:
+    """Predict local UI impact from host pressure, foreground responsiveness, and measured job peaks.
+
+    Strictly read-only and fail-closed on missing, non-finite, or negative metrics: never quits or freezes apps.
+    """
+    vm_kind = (spec.isolated_vm_kind or "none").strip().lower()
+    if vm_kind not in VALID_VM_KINDS:
+        vm_kind = "none"
+    peak_ram = policy.default_peak_ram_mb if spec.peak_ram_mb is None else spec.peak_ram_mb
+    peak_cores = policy.default_peak_cores if spec.peak_cores is None else spec.peak_cores
+
+    reasons: List[str] = []
+    if not spec.isolated_vm_available or vm_kind == "none":
+        reasons.append("isolated-vm-unavailable")
+
+    if pressure is None:
+        reasons.append("missing-host-pressure")
+        return LocalUiPrediction(
+            admitted=False,
+            ui_impact="high",
+            predicted_load_per_core=None,
+            predicted_available_mb=None,
+            vm_kind=vm_kind,
+            evidence_label="local-isolated-vm",
+            reasons=tuple(reasons),
+            optional_app_closures=(),
+            auto_quit=False,
+        )
+
+    cores = pressure.cores
+    load1 = _finite(pressure.load1_per_core)
+    churn = _finite(pressure.compressor_churn_pages_s)
+    pageins = _finite(pressure.pageins_s)
+    avail = _finite(pressure.available_mb)
+    swapins = _finite(pressure.swapins_s)
+    stall = None if pressure.foreground_stall_ms is None else _finite(pressure.foreground_stall_ms)
+    pram = _finite(peak_ram)
+    pcores = _finite(peak_cores)
+
+    # Reject non-finite OR negative host-pressure / peak metrics (e.g. -1 collector sentinels) fail-closed.
+    if (isinstance(cores, bool) or not isinstance(cores, int) or cores < 1
+            or load1 is None or churn is None or pageins is None or avail is None or swapins is None
+            or stall is None or pram is None or pcores is None
+            or load1 < 0 or churn < 0 or pageins < 0 or avail < 0 or swapins < 0
+            or stall < 0 or pram < 0 or pcores < 0):
+        reasons.append("invalid-pressure-or-peak-metric")
+        return LocalUiPrediction(
+            admitted=False,
+            ui_impact="high",
+            predicted_load_per_core=None,
+            predicted_available_mb=None,
+            vm_kind=vm_kind,
+            evidence_label="local-isolated-vm",
+            reasons=tuple(reasons),
+            optional_app_closures=(),
+            auto_quit=False,
+        )
+
+    # Mutual exclusion (skills/ci-resources/SKILL.md): tart VM and Apple container cannot coexist.
+    if vm_kind == "tart" and pressure.container_running:
+        reasons.append("vm-conflict:container-running")
+    if vm_kind == "container" and pressure.tart_running:
+        reasons.append("vm-conflict:tart-running")
+
+    pred_load = round(load1 + (pcores / float(cores)), 3)
+    pred_avail = round(avail - pram, 1)
+
+    if not pressure.ui_responsive or stall > policy.max_foreground_stall_ms:
+        reasons.append(f"foreground-unresponsive:stall_ms={stall:.0f}>{policy.max_foreground_stall_ms:.0f}")
+    if churn > policy.max_compressor_churn_pages_s:
+        reasons.append(f"compressor-churn:{churn:.0f}>{policy.max_compressor_churn_pages_s:.0f}")
+    if pageins > policy.max_pageins_s:
+        reasons.append(f"pageins:{pageins:.1f}>{policy.max_pageins_s:.1f}")
+    if swapins > policy.max_swapins_s:
+        reasons.append(f"swapins:{swapins:.1f}>{policy.max_swapins_s:.1f}")
+    if pred_load > policy.max_load_per_core:
+        reasons.append(f"predicted-load:{pred_load:.2f}>{policy.max_load_per_core:.2f}")
+    if pred_avail < policy.min_available_mb:
+        reasons.append(f"predicted-ram:{pred_avail:.0f}MB<{policy.min_available_mb:.0f}MB")
+
+    admitted = len(reasons) == 0
+
+    if admitted:
+        ample_ram = pred_avail >= (policy.min_available_mb + policy.ui_headroom_margin_mb)
+        ample_cpu = pred_load <= (policy.max_load_per_core * 0.75)
+        ui_impact = "low" if (ample_ram and ample_cpu) else "moderate"
+    else:
+        severe = any(
+            r.startswith(("foreground-unresponsive", "compressor-churn", "swapins", "vm-conflict"))
+            for r in reasons
+        ) or pred_avail < 0
+        ui_impact = "high" if severe else "moderate"
+
+    non_ram_blockers = [r for r in reasons if not r.startswith("predicted-ram:")]
+    ram_deficit = max(0.0, policy.min_available_mb - pred_avail)
+    closures: List[Dict[str, Any]] = []
+    for cand in sorted(app_candidates, key=lambda c: (-c.rss_mb, c.app.lower())):
+        if cand.protected:
+            continue
+        rss = _finite(cand.rss_mb)
+        cpu = _finite(cand.cpu_pct)
+        if rss is None or rss <= 0:
+            continue
+        closures.append({
+            "app": _clean(cand.app, 80),
+            "bundle_id": _clean(cand.bundle_id, 120),
+            "reclaimable_ram_mb": round(rss, 1),
+            "cpu_pct": round(max(0.0, cpu or 0.0), 1),
+            "would_clear_ram_deficit": bool(ram_deficit > 0 and rss >= ram_deficit and not non_ram_blockers),
+            "auto_quit": False,
+        })
+
+    return LocalUiPrediction(
+        admitted=admitted,
+        ui_impact=ui_impact,
+        predicted_load_per_core=pred_load,
+        predicted_available_mb=pred_avail,
+        vm_kind=vm_kind,
+        evidence_label="local-isolated-vm",
+        reasons=tuple(reasons),
+        optional_app_closures=tuple(closures[:8]),
+        auto_quit=False,
+    )
+
+
+# ------------------------------------------------------------------ WarpBuild eligibility & cost
+
+
+@dataclass(frozen=True)
+class WarpBuildQuote:
+    eligible: bool
+    sku: Optional[str]
+    billed_minutes: int
+    recommended_timeout_minutes: int
+    estimated_cost_usd: Optional[float]
+    rate_per_min_usd: Optional[float]
+    rate_source: str
+    reasons: Tuple[str, ...]
+
+
+def evaluate_warpbuild_quote(spec: JobSpec, policy: CapacityPolicy) -> WarpBuildQuote:
+    """Determine WarpBuild fallback eligibility (fail-closed positive attestations + event allowlist), SKU, and rounded cost."""
+    reasons: List[str] = []
+    repo = validate_repo(spec.repo)
+    org = repo.split("/", 1)[0].lower()
+    if org not in policy.allowed_orgs:
+        reasons.append(f"ineligible:owner-not-allowed-org:{org}")
+
+    if spec.uses_secrets is True:
+        reasons.append("ineligible:job-uses-secrets")
+    elif spec.uses_secrets is not False:
+        reasons.append("ineligible:secrets-unattested")
+
+    if spec.has_environment is True:
+        reasons.append("ineligible:job-uses-environment")
+    elif spec.has_environment is not False:
+        reasons.append("ineligible:environment-unattested")
+
+    if spec.has_write_permissions is True:
+        reasons.append("ineligible:job-has-write-permissions")
+    elif spec.has_write_permissions is not False:
+        reasons.append("ineligible:write-permissions-unattested")
+
+    if spec.from_fork is True:
+        reasons.append("ineligible:fork-pull-request")
+    elif spec.from_fork is not False:
+        reasons.append("ineligible:fork-origin-unattested")
+
+    event = (spec.event or "").strip().lower()
+    if event not in policy.allowed_events:
+        reasons.append(f"ineligible:event-not-allowed:{event or 'empty'}")
+
+    label = (spec.runner_label or "").strip().lower()
+    matched: Optional[WarpSku] = None
+    for s in policy.skus:
+        if label in s.hosted_labels:
+            matched = s
+            break
+    if matched is None:
+        reasons.append(f"ineligible:no-compatible-sku:{label or 'empty'}")
+        return WarpBuildQuote(
+            eligible=False,
+            sku=None,
+            billed_minutes=0,
+            recommended_timeout_minutes=0,
+            estimated_cost_usd=None,
+            rate_per_min_usd=None,
+            rate_source="",
+            reasons=tuple(reasons),
+        )
+
+    dur = policy.default_duration_min if spec.duration_min is None else spec.duration_min
+    dur_f = _finite(dur)
+    if dur_f is None or dur_f <= 0:
+        dur_f = policy.default_duration_min
+    billed_minutes = max(matched.min_billable_minutes, int(math.ceil(dur_f)))
+    est_cost = round(billed_minutes * matched.rate_per_min_usd, 4)
+
+    return WarpBuildQuote(
+        eligible=len(reasons) == 0,
+        sku=matched.sku,
+        billed_minutes=billed_minutes,
+        recommended_timeout_minutes=billed_minutes,
+        estimated_cost_usd=est_cost,
+        rate_per_min_usd=matched.rate_per_min_usd,
+        rate_source=matched.rate_source,
+        reasons=tuple(reasons),
+    )
+
+
+# ------------------------------------------------------------------ time-limited operator token
+
+
+@dataclass(frozen=True)
+class TokenCheck:
+    active: bool
+    gate: str
+    reason: str
+    ttl_s: Optional[int] = None
+    expires_epoch: Optional[int] = None
+    gate_override_used: bool = False
+
+
+def _helper_env(home: Path) -> Dict[str, str]:
+    """Scrubbed environment matching bin/load-watch helper_env() so caller BASH_ENV cannot spoof exit 0."""
+    env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home)}
+    for k in ("USER", "LOGNAME", "LANG", "LC_ALL", "TERM"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
+
+
+def check_approval_gate_token(
+    gate_name: str,
+    *,
+    now: Optional[float] = None,
+    gate_bin: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> TokenCheck:
+    """Check an active time-limited operator approval token via existing `approval-gate check --gate NAME`.
+
+    Strictly read-only and fail-closed:
+      - Never reads secret stores or logs raw token nonces/values.
+      - Production callers resolve `~/.local/bin/approval-gate`. `ADE_APPROVAL_GATE_BIN` is honored ONLY when
+        `ADE_APPROVAL_GATE_ALLOW_OVERRIDE=1` is also set (so a stray test env var cannot authorize spend), and
+        any non-default binary is surfaced as `gate_override_used=True`.
+    """
+    now_t = time.time() if now is None else now
+    if not isinstance(gate_name, str) or not GATE_NAME_RE.fullmatch(gate_name):
+        return TokenCheck(False, _clean(str(gate_name), 64), "invalid-gate-name")
+
+    eff_home = Path.home() if home is None else Path(home)
+    default_bin = eff_home / ".local" / "bin" / "approval-gate"
+    override_used = False
+    if gate_bin is not None:
+        resolved_bin = Path(gate_bin)
+        override_used = resolved_bin != default_bin
+    else:
+        override = os.environ.get("ADE_APPROVAL_GATE_BIN", "").strip()
+        allow_override = os.environ.get("ADE_APPROVAL_GATE_ALLOW_OVERRIDE", "").strip() == "1"
+        if override and allow_override:
+            resolved_bin = Path(override)
+            override_used = True
+        else:
+            resolved_bin = default_bin
+
+    try:
+        if not (resolved_bin.is_absolute() and resolved_bin.is_file() and os.access(resolved_bin, os.X_OK)):
+            return TokenCheck(False, gate_name, "approval-gate-unavailable", gate_override_used=override_used)
+        r = subprocess.run(
+            [str(resolved_bin), "check", "--gate", gate_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=APPROVAL_GATE_TIMEOUT_S,
+            env=_helper_env(eff_home),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return TokenCheck(False, gate_name, "approval-gate-error", gate_override_used=override_used)
+
+    if r.returncode != 0:
+        return TokenCheck(False, gate_name, "token-closed-or-denied", gate_override_used=override_used)
+
+    vals: Dict[str, str] = {}
+    for raw in r.stdout.splitlines():
+        if "=" not in raw:
+            continue
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        if k in vals:
+            return TokenCheck(False, gate_name, "malformed-gate-output", gate_override_used=override_used)
+        vals[k] = v.strip()
+
+    ttl_s, exp_s = vals.get("ttl", ""), vals.get("expires_epoch", "")
+    if not (re.fullmatch(r"[0-9]+", ttl_s) and re.fullmatch(r"[0-9]+", exp_s)):
+        return TokenCheck(False, gate_name, "malformed-gate-output", gate_override_used=override_used)
+    ttl, exp = int(ttl_s), int(exp_s)
+    if ttl < 1 or exp <= int(now_t):
+        return TokenCheck(False, gate_name, "token-expired", gate_override_used=override_used)
+    return TokenCheck(True, gate_name, "token-active", ttl_s=ttl, expires_epoch=exp, gate_override_used=override_used)
+
+
+# ------------------------------------------------------------------ state store (exact-head attempts + fail-closed dispatch ledger)
+
+
+def _month_bucket(epoch_s: float) -> str:
+    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).strftime("%Y-%m")
+
+
+class CapacityStore:
+    """File-locked atomic JSON state store for exact-head CI attempts and WarpBuild dispatch dedup/budget.
+
+    Stores ONLY non-secret operational metadata. Dispatch ledger reads FAIL CLOSED on any corruption or
+    unreadable file (never silently resetting dedup or monthly spend, and never overwriting a damaged ledger).
+    """
+
+    def __init__(self, state_dir: Optional[Path] = None):
+        self.state_dir = Path(state_dir) if state_dir is not None else DEFAULT_STATE_DIR
+        self.attempts_path = self.state_dir / "ci-capacity-attempts.json"
+        self.dispatches_path = self.state_dir / "ci-capacity-dispatches.json"
+        self.lock_path = self.state_dir / "ci-capacity.lock"
+
+    def _read_attempts_json(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.attempts_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _validate_dispatch_record(self, key: Any, rec: Any) -> bool:
+        if not isinstance(key, str) or not key or not isinstance(rec, dict):
+            return False
+        month = rec.get("month")
+        if not isinstance(month, str) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+            return False
+        cost = _finite(rec.get("estimated_cost_usd"))
+        if cost is None or cost < 0:
+            return False
+        try:
+            expected_key = job_key_str(rec.get("repo", ""), rec.get("head_sha", ""), rec.get("job", ""))
+        except (ValueError, TypeError):
+            return False
+        return expected_key == key
+
+    def _read_dispatch_ledger(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Fail-closed dispatch ledger reader.
+
+        Returns `(dict, None)` ONLY when the file is missing (`FileNotFoundError` -> empty `{}`) or valid
+        UTF-8 JSON whose top-level object is a dict whose entries each carry valid identity (`repo`,
+        `head_sha`, `job` matching key) and budget (`month`, non-negative finite `estimated_cost_usd`)
+        fields. Any other OSError, decode error, JSON error, or malformed entry returns
+        `(None, "dispatch-ledger-unreadable")` so callers block auto-dispatch and preserve the file.
+        """
+        try:
+            raw = self.dispatches_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, UnicodeDecodeError):
+            return None, "dispatch-ledger-unreadable"
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None, "dispatch-ledger-unreadable"
+        if not isinstance(data, dict):
+            return None, "dispatch-ledger-unreadable"
+        for k, rec in data.items():
+            if not self._validate_dispatch_record(k, rec):
+                return None, "dispatch-ledger-unreadable"
+        return data, None
+
+    def _write_json_atomic(self, path: Path, data: Dict[str, Any]) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(self.state_dir))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _with_lock(self, fn: Callable[[], Any]) -> Any:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self.lock_path.open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                return fn()
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def record_attempt(
+        self,
+        *,
+        repo: str,
+        head_sha: str,
+        job: str,
+        attempt_id: str,
+        source: str,
+        classification: str,
+        observed_at: Optional[float] = None,
+        run_id: Optional[str] = None,
+        reason: str = "",
+        evidence_label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        key = job_key_str(repo, head_sha, job)
+        if source not in VALID_SOURCES:
+            raise ValueError(f"invalid attempt source: {source!r}")
+        if classification not in VALID_CLASSIFICATIONS:
+            raise ValueError(f"invalid classification: {classification!r}")
+        att = _clean(attempt_id, 128)
+        if not att:
+            raise ValueError("attempt_id must be nonempty")
+        ts = time.time() if observed_at is None else _finite(observed_at)
+        if ts is None:
+            raise ValueError(f"invalid observed_at timestamp: {observed_at!r}")
+        label = evidence_label or ("local-isolated-vm" if source == "local_vm" else source)
+
+        def _mutate() -> Dict[str, Any]:
+            data = self._read_attempts_json()
+            bucket = data.get(key)
+            if not isinstance(bucket, dict):
+                bucket = {}
+            existing = bucket.get(att)
+            first_ts = _safe_ts(existing.get("observed_at"), ts) if isinstance(existing, dict) else ts
+            cap_ts: Optional[float] = None
+            if classification == "capacity":
+                if isinstance(existing, dict) and existing.get("classification") == "capacity":
+                    prev_cap = _finite(existing.get("capacity_observed_at"))
+                    if prev_cap is None:
+                        prev_cap = _finite(existing.get("updated_at"))
+                    cap_ts = prev_cap if prev_cap is not None else ts
+                else:
+                    cap_ts = ts
+            rec = {
+                "repo": validate_repo(repo),
+                "head_sha": validate_head_sha(head_sha),
+                "job": validate_job(job),
+                "attempt_id": att,
+                "source": source,
+                "classification": classification,
+                "observed_at": first_ts,
+                "updated_at": ts,
+                "capacity_observed_at": cap_ts,
+                "run_id": _clean(run_id, 64) if run_id else None,
+                "reason": _clean(reason, 200),
+                "evidence_label": _clean(label, 64),
+            }
+            bucket[att] = rec
+            data[key] = bucket
+            self._write_json_atomic(self.attempts_path, data)
+            return rec
+
+        return self._with_lock(_mutate)
+
+    def list_attempts(self, repo: str, head_sha: str, job: str) -> List[Dict[str, Any]]:
+        key = job_key_str(repo, head_sha, job)
+        data = self._read_attempts_json()
+        bucket = data.get(key)
+        if not isinstance(bucket, dict):
+            return []
+        rows = [r for r in bucket.values() if isinstance(r, dict)]
+        rows.sort(key=lambda r: (_safe_ts(r.get("observed_at"), 0.0), str(r.get("attempt_id", ""))))
+        return rows
+
+    def monthly_warpbuild_spend(self, now: Optional[float] = None) -> Optional[float]:
+        """Return total estimated USD spend for the UTC month of `now`, or None if ledger is unreadable."""
+        now_t = time.time() if now is None else now
+        month = _month_bucket(now_t)
+        data, err = self._read_dispatch_ledger()
+        if err is not None or data is None:
+            return None
+        total = 0.0
+        for rec in data.values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("month") == month:
+                c = _finite(rec.get("estimated_cost_usd"))
+                if c is not None and c > 0:
+                    total += c
+        return round(total, 4)
+
+    def get_dispatch(self, repo: str, head_sha: str, job: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Return `(existing_record, error_reason)`. Fails closed with `(None, 'dispatch-ledger-unreadable')`."""
+        key = job_key_str(repo, head_sha, job)
+        data, err = self._read_dispatch_ledger()
+        if err is not None or data is None:
+            return None, err
+        rec = data.get(key)
+        return (rec if isinstance(rec, dict) else None), None
+
+    def try_claim_warpbuild_dispatch(
+        self,
+        *,
+        repo: str,
+        head_sha: str,
+        job: str,
+        sku: str,
+        estimated_cost_usd: float,
+        billed_minutes: int,
+        policy: CapacityPolicy,
+        token: TokenCheck,
+        now: Optional[float] = None,
+        record: bool = True,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically verify ledger integrity + dedup + budget and (when record=True) reserve the WarpBuild slot."""
+        key = job_key_str(repo, head_sha, job)
+        now_t = time.time() if now is None else now
+        month = _month_bucket(now_t)
+
+        def _claim() -> Tuple[bool, str, Dict[str, Any]]:
+            data, err = self._read_dispatch_ledger()
+            if err is not None or data is None:
+                return False, "dispatch-ledger-unreadable", {"path": str(self.dispatches_path)}
+            existing = data.get(key)
+            if isinstance(existing, dict):
+                return False, "already-dispatched", {
+                    "dedup_digest": dedup_digest(repo, head_sha, job),
+                    "existing_dispatch": existing,
+                }
+            if estimated_cost_usd > policy.max_single_job_usd:
+                return False, "over-single-job-budget", {
+                    "estimated_cost_usd": estimated_cost_usd,
+                    "max_single_job_usd": policy.max_single_job_usd,
+                }
+            spent = 0.0
+            for rec in data.values():
+                if isinstance(rec, dict) and rec.get("month") == month:
+                    c = _finite(rec.get("estimated_cost_usd"))
+                    if c is not None and c > 0:
+                        spent += c
+            spent = round(spent, 4)
+            projected = round(spent + estimated_cost_usd, 4)
+            if projected > policy.monthly_budget_usd:
+                return False, "over-monthly-budget", {
+                    "spent_this_month_usd": spent,
+                    "estimated_cost_usd": estimated_cost_usd,
+                    "monthly_budget_usd": policy.monthly_budget_usd,
+                }
+            rec = {
+                "repo": validate_repo(repo),
+                "head_sha": validate_head_sha(head_sha),
+                "job": validate_job(job),
+                "dedup_digest": dedup_digest(repo, head_sha, job),
+                "sku": sku,
+                "billed_minutes": billed_minutes,
+                "recommended_timeout_minutes": billed_minutes,
+                "estimated_cost_usd": estimated_cost_usd,
+                "month": month,
+                "dispatched_at": now_t,
+                "gate": token.gate,
+                "token_expires_epoch": token.expires_epoch,
+                "evidence_label": "warpbuild-fallback",
+            }
+            if record:
+                data[key] = rec
+                self._write_json_atomic(self.dispatches_path, data)
+            return True, "dispatched" if record else "eligible-dry-run", {
+                "dispatch": rec,
+                "spent_before_usd": spent,
+                "budget_remaining_after_usd": round(policy.monthly_budget_usd - projected, 4),
+            }
+
+        return self._with_lock(_claim)
+
+
+# ------------------------------------------------------------------ main decision router
+
+
+def decide_capacity_fallback(
+    spec: JobSpec,
+    *,
+    policy: Optional[CapacityPolicy] = None,
+    store: Optional[CapacityStore] = None,
+    attempts: Optional[Sequence[Dict[str, Any]]] = None,
+    pressure: Optional[HostPressure] = None,
+    app_candidates: Sequence[AppClosureCandidate] = (),
+    token_checker: Optional[Callable[[str, float], TokenCheck]] = None,
+    now: Optional[float] = None,
+    record_dispatch: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate the deterministic CI runner capacity fallback flow for one exact (repo, head_sha, job)."""
+    pol = load_policy() if policy is None else policy
+    st = CapacityStore() if store is None else store
+    now_t = time.time() if now is None else float(now)
+
+    repo = validate_repo(spec.repo)
+    head_sha = validate_head_sha(spec.head_sha)
+    job = validate_job(spec.job)
+
+    raw_attempts = list(st.list_attempts(repo, head_sha, job)) if attempts is None else list(attempts)
+    exact_attempts: List[Dict[str, Any]] = []
+    for row in raw_attempts:
+        if not isinstance(row, dict):
+            continue
+        r_head = str(row.get("head_sha") or "").strip().lower()
+        r_repo = str(row.get("repo") or "").strip().lower()
+        r_job = str(row.get("job") or "").strip()
+        if r_head == head_sha and r_repo == repo.lower() and r_job == job:
+            exact_attempts.append(row)
+    exact_attempts.sort(key=lambda r: (_safe_ts(r.get("observed_at"), 0.0), str(r.get("attempt_id", ""))))
+
+    stale_running = 0
+    active_running: List[Dict[str, Any]] = []
+    for r in exact_attempts:
+        if r.get("classification") != "running":
+            continue
+        ref_ts = _safe_ts(r.get("updated_at"), _safe_ts(r.get("observed_at"), 0.0))
+        if ref_ts > 0 and (now_t - ref_ts) > pol.running_stale_seconds:
+            stale_running += 1
+        else:
+            active_running.append(r)
+
+    base: Dict[str, Any] = {
+        "repo": repo,
+        "head_sha": head_sha,
+        "job": job,
+        "runner_label": spec.runner_label,
+        "dry_run": not record_dispatch,
+        "provenance": {
+            "exact_head_sha": head_sha,
+            "dedup_digest": dedup_digest(repo, head_sha, job),
+            "attempts_on_head": len(exact_attempts),
+            "stale_running_ignored": stale_running,
+        },
+        "auto_quit": False,
+    }
+
+    # 1. Never replay success or active running jobs; never mask a real test failure as capacity fallback.
+    success_rows = [r for r in exact_attempts if r.get("classification") == "success"]
+    if success_rows:
+        return {
+            **base,
+            "action": "noop_already_passed",
+            "reason": "job already succeeded on this exact head_sha",
+            "evidence_label": success_rows[-1].get("evidence_label") or success_rows[-1].get("source"),
+        }
+
+    if active_running:
+        return {
+            **base,
+            "action": "noop_running",
+            "reason": "job is already running on this exact head_sha; never replay",
+            "running_attempt_id": active_running[-1].get("attempt_id"),
+        }
+
+    test_failures = [r for r in exact_attempts if r.get("classification") == "test_failure"]
+    if test_failures:
+        return {
+            **base,
+            "action": "report_test_failure",
+            "reason": "real test failure observed on this exact head_sha (not runner capacity exhaustion)",
+            "failed_attempt_id": test_failures[-1].get("attempt_id"),
+        }
+
+    hosted_cap = [
+        r for r in exact_attempts
+        if r.get("source") == "github_hosted" and r.get("classification") == "capacity"
+    ]
+    hosted_cap_n = len(hosted_cap)
+    base["hosted_capacity_attempts"] = hosted_cap_n
+
+    local_vm_failed = [
+        r for r in exact_attempts
+        if r.get("source") == "local_vm" and r.get("classification") in ("capacity", "cancelled", "other")
+    ]
+    base["local_vm_failed_attempts"] = len(local_vm_failed)
+
+    # 2. Max `initial_hosted_attempts` (2) initial hosted acquisition attempts.
+    if hosted_cap_n < pol.initial_hosted_attempts:
+        return {
+            **base,
+            "action": "retry_hosted",
+            "attempt_number": hosted_cap_n + 1,
+            "max_initial_hosted_attempts": pol.initial_hosted_attempts,
+            "reason": f"within initial hosted acquisition cap ({hosted_cap_n}/{pol.initial_hosted_attempts})",
+        }
+
+    local_pred = predict_local_ui_impact(pressure, spec, pol, app_candidates)
+    local_dict = dataclasses.asdict(local_pred)
+    base["local_ui_prediction"] = local_dict
+
+    # 3. After 2 initial hosted capacity attempts: choose admitted isolated local VM (unless a local VM attempt
+    #    already aborted/failed on this exact head), else 5m cooldown + 1 final hosted attempt.
+    max_total_hosted = pol.initial_hosted_attempts + max(1, pol.post_cooldown_hosted_attempts)
+    if hosted_cap_n < max_total_hosted:
+        if local_pred.admitted and not local_vm_failed:
+            return {
+                **base,
+                "action": "run_local_isolated_vm",
+                "vm_kind": local_pred.vm_kind,
+                "evidence_label": "local-isolated-vm",
+                "reason": "initial hosted attempts exhausted on capacity; isolated local VM admitted with acceptable UI impact",
+            }
+        def _cap_ts(row: Dict[str, Any]) -> float:
+            for field in ("capacity_observed_at", "updated_at", "observed_at"):
+                v = _finite(row.get(field))
+                if v is not None:
+                    return v
+            return now_t
+
+        last_cap_ts = max(_cap_ts(r) for r in hosted_cap)
+        elapsed = max(0.0, now_t - last_cap_ts)
+        if elapsed < pol.cooldown_seconds:
+            wait_s = int(math.ceil(pol.cooldown_seconds - elapsed))
+            return {
+                **base,
+                "action": "cooldown_wait",
+                "wait_seconds": wait_s,
+                "cooldown_seconds": pol.cooldown_seconds,
+                "next_action": "retry_hosted_final",
+                "reason": (
+                    "prior local isolated VM attempt did not succeed; wait out cooldown before final hosted attempt"
+                    if local_vm_failed
+                    else "local isolated VM not admitted; wait out 5-minute cooldown before final hosted attempt"
+                ),
+            }
+        return {
+            **base,
+            "action": "retry_hosted_final",
+            "attempt_number": hosted_cap_n + 1,
+            "reason": "cooldown elapsed after unadmitted/failed local VM; make one final hosted acquisition attempt",
+        }
+
+    # 4. All hosted attempts (2 initial + 1 post-cooldown) hit capacity: evaluate WarpBuild + token vs operator options.
+    quote = evaluate_warpbuild_quote(spec, pol)
+    quote_dict = dataclasses.asdict(quote)
+    base["warpbuild"] = quote_dict
+
+    existing_dispatch, ledger_err = st.get_dispatch(repo, head_sha, job)
+    if existing_dispatch is not None:
+        return {
+            **base,
+            "action": "noop_already_dispatched",
+            "reason": "WarpBuild fallback already dispatched for this exact (repo, head_sha, job)",
+            "dedup_digest": dedup_digest(repo, head_sha, job),
+            "existing_dispatch": existing_dispatch,
+        }
+
+    check_fn = token_checker if token_checker is not None else (lambda g, t: check_approval_gate_token(g, now=t))
+    tok = check_fn(pol.approval_gate_name, now_t)
+    token_summary = {
+        "active": bool(tok.active),
+        "gate": _clean(tok.gate, 64),
+        "reason": _clean(tok.reason, 80),
+        "ttl_s": tok.ttl_s,
+        "expires_epoch": tok.expires_epoch,
+        "gate_override_used": bool(tok.gate_override_used),
+    }
+    base["approval_token"] = token_summary
+
+    auto_block_reason: Optional[str] = None
+    if ledger_err is not None:
+        auto_block_reason = ledger_err
+    elif not quote.eligible:
+        auto_block_reason = quote.reasons[0] if quote.reasons else "warpbuild-ineligible"
+    elif not tok.active or tok.ttl_s is None or tok.ttl_s < 1 or tok.expires_epoch is None or tok.expires_epoch <= int(now_t):
+        auto_block_reason = tok.reason or "token-inactive"
+    else:
+        assert quote.sku is not None and quote.estimated_cost_usd is not None
+        ok, claim_reason, detail = st.try_claim_warpbuild_dispatch(
+            repo=repo,
+            head_sha=head_sha,
+            job=job,
+            sku=quote.sku,
+            estimated_cost_usd=quote.estimated_cost_usd,
+            billed_minutes=quote.billed_minutes,
+            policy=pol,
+            token=tok,
+            now=now_t,
+            record=record_dispatch,
+        )
+        if ok:
+            return {
+                **base,
+                "action": "dispatch_warpbuild_auto" if record_dispatch else "would_dispatch_warpbuild_auto",
+                "reason": (
+                    "active eligible operator approval token covers compatible WarpBuild fallback within budget"
+                    if record_dispatch
+                    else "dry-run: active eligible operator approval token would auto-dispatch compatible WarpBuild fallback"
+                ),
+                "sku": quote.sku,
+                "billed_minutes": quote.billed_minutes,
+                "recommended_timeout_minutes": quote.recommended_timeout_minutes,
+                "estimated_cost_usd": quote.estimated_cost_usd,
+                "evidence_label": "warpbuild-fallback",
+                "dispatch_detail": detail,
+            }
+        if claim_reason == "already-dispatched":
+            return {
+                **base,
+                "action": "noop_already_dispatched",
+                "reason": "WarpBuild fallback already dispatched for this exact (repo, head_sha, job)",
+                "dispatch_detail": detail,
+            }
+        auto_block_reason = claim_reason
+
+    spent_month = st.monthly_warpbuild_spend(now=now_t)
+    return {
+        **base,
+        "action": "present_options",
+        "reason": f"hosted capacity exhausted after {hosted_cap_n} attempts; unattended auto-dispatch not active ({auto_block_reason})",
+        "auto_dispatch_blocked_by": auto_block_reason,
+        "options": [
+            {
+                "id": "warpbuild",
+                "eligible": quote.eligible,
+                "sku": quote.sku,
+                "billed_minutes": quote.billed_minutes,
+                "recommended_timeout_minutes": quote.recommended_timeout_minutes,
+                "estimated_cost_usd": quote.estimated_cost_usd,
+                "rate_per_min_usd": quote.rate_per_min_usd,
+                "rate_source": quote.rate_source,
+                "monthly_spent_usd": spent_month,
+                "monthly_budget_usd": pol.monthly_budget_usd,
+                "reasons": list(quote.reasons),
+            },
+            {
+                "id": "local_isolated_vm",
+                "admitted": local_pred.admitted,
+                "vm_kind": local_pred.vm_kind,
+                "ui_impact": local_pred.ui_impact,
+                "predicted_load_per_core": local_pred.predicted_load_per_core,
+                "predicted_available_mb": local_pred.predicted_available_mb,
+                "evidence_label": "local-isolated-vm",
+                "reasons": list(local_pred.reasons),
+                "optional_app_closures": list(local_pred.optional_app_closures),
+                "auto_quit": False,
+            },
+            {
+                "id": "defer",
+                "reason": "wait for GitHub-hosted runner capacity to recover",
+            },
+        ],
+    }
+
+
+# ------------------------------------------------------------------ CLI
+
+
+def _require_bool(obj: Dict[str, Any], key: str, default: bool) -> bool:
+    if key not in obj:
+        return default
+    val = obj[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"pressure field {key!r} must be a JSON boolean, got {type(val).__name__}")
+    return val
+
+
+def _parse_pressure_json(raw: Optional[str]) -> Tuple[Optional[HostPressure], List[AppClosureCandidate]]:
+    if not raw:
+        return None, []
+    p = Path(raw)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("pressure JSON must be an object")
+    pr_raw = data.get("pressure") if isinstance(data.get("pressure"), dict) else data
+    cores = pr_raw["cores"]
+    if isinstance(cores, bool) or not isinstance(cores, int):
+        raise ValueError("pressure field 'cores' must be an integer")
+    pressure = HostPressure(
+        cores=cores,
+        load1_per_core=float(pr_raw["load1_per_core"]),
+        compressor_churn_pages_s=float(pr_raw["compressor_churn_pages_s"]),
+        pageins_s=float(pr_raw["pageins_s"]),
+        available_mb=float(pr_raw["available_mb"]),
+        swapins_s=float(pr_raw.get("swapins_s", 0.0)),
+        foreground_stall_ms=pr_raw.get("foreground_stall_ms", 0.0),
+        ui_responsive=_require_bool(pr_raw, "ui_responsive", True),
+        tart_running=_require_bool(pr_raw, "tart_running", False),
+        container_running=_require_bool(pr_raw, "container_running", False),
+    )
+    cands: List[AppClosureCandidate] = []
+    for item in data.get("app_candidates") or []:
+        if not isinstance(item, dict):
+            continue
+        cands.append(AppClosureCandidate(
+            app=str(item.get("app") or ""),
+            bundle_id=str(item.get("bundle_id") or ""),
+            rss_mb=float(item.get("rss_mb") or 0.0),
+            cpu_pct=float(item.get("cpu_pct") or 0.0),
+            protected=_require_bool(item, "protected", False),
+        ))
+    return pressure, cands
+
+
+def _resolve_attestation(positive: bool, negative: bool) -> Optional[bool]:
+    if negative:
+        return True
+    if positive:
+        return False
+    return None
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="ci-capacity-fallback", description="Shared CI runner capacity fallback router")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_cls = sub.add_parser("classify", help="Classify a GitHub Actions job JSON payload")
+    p_cls.add_argument("--input", type=Path, required=True, help="Path to job JSON file")
+
+    p_rec = sub.add_parser("record", help="Record a classified CI attempt for an exact (repo, head_sha, job)")
+    p_rec.add_argument("--repo", required=True)
+    p_rec.add_argument("--head", required=True, dest="head_sha")
+    p_rec.add_argument("--job", required=True)
+    p_rec.add_argument("--attempt", required=True, dest="attempt_id")
+    p_rec.add_argument("--source", choices=sorted(VALID_SOURCES), default="github_hosted")
+    p_rec.add_argument("--classification", choices=sorted(VALID_CLASSIFICATIONS), required=True)
+    p_rec.add_argument("--run-id", default=None)
+    p_rec.add_argument("--reason", default="")
+    p_rec.add_argument("--observed-at", type=float, default=None)
+
+    p_dec = sub.add_parser("decide", help="Compute the capacity fallback decision for an exact (repo, head_sha, job)")
+    p_dec.add_argument("--repo", required=True)
+    p_dec.add_argument("--head", required=True, dest="head_sha")
+    p_dec.add_argument("--job", required=True)
+    p_dec.add_argument("--runner-label", required=True)
+    p_dec.add_argument("--peak-ram-mb", type=float, default=None)
+    p_dec.add_argument("--peak-cores", type=float, default=None)
+    p_dec.add_argument("--duration-min", type=float, default=None)
+    p_dec.add_argument("--vm-kind", choices=sorted(VALID_VM_KINDS), default="tart")
+    p_dec.add_argument("--vm-available", action="store_true")
+    p_dec.add_argument("--attested-no-secrets", action="store_true")
+    p_dec.add_argument("--attested-no-environment", action="store_true")
+    p_dec.add_argument("--attested-read-only", action="store_true")
+    p_dec.add_argument("--attested-not-fork", action="store_true")
+    p_dec.add_argument("--uses-secrets", action="store_true")
+    p_dec.add_argument("--has-environment", action="store_true")
+    p_dec.add_argument("--has-write-permissions", action="store_true")
+    p_dec.add_argument("--from-fork", action="store_true")
+    p_dec.add_argument("--event", default="")
+    p_dec.add_argument("--pressure-json", default=None)
+    p_dec.add_argument("--now", type=float, default=None, help="Override clock (only permitted with --dry-run)")
+    p_dec.add_argument("--dry-run", action="store_true", help="Do not record a WarpBuild dispatch claim")
+
+    args = ap.parse_args(list(argv) if argv is not None else None)
+    try:
+        if args.cmd == "classify":
+            payload = json.loads(args.input.read_text(encoding="utf-8"))
+            res = classify_ci_attempt(payload)
+            print(json.dumps(dataclasses.asdict(res), indent=2, sort_keys=True))
+            return 0
+        store = CapacityStore(args.state_dir)
+        if args.cmd == "record":
+            rec = store.record_attempt(
+                repo=args.repo,
+                head_sha=args.head_sha,
+                job=args.job,
+                attempt_id=args.attempt_id,
+                source=args.source,
+                classification=args.classification,
+                observed_at=args.observed_at,
+                run_id=args.run_id,
+                reason=args.reason,
+            )
+            print(json.dumps(rec, indent=2, sort_keys=True))
+            return 0
+        if args.cmd == "decide":
+            if args.now is not None and not args.dry_run:
+                raise ValueError("--now requires --dry-run on decide (live dispatches always use wall clock)")
+            policy = load_policy(args.config)
+            pressure, cands = _parse_pressure_json(args.pressure_json)
+            spec = JobSpec(
+                repo=args.repo,
+                head_sha=args.head_sha,
+                job=args.job,
+                runner_label=args.runner_label,
+                peak_ram_mb=args.peak_ram_mb,
+                peak_cores=args.peak_cores,
+                duration_min=args.duration_min,
+                isolated_vm_kind=args.vm_kind,
+                isolated_vm_available=args.vm_available,
+                uses_secrets=_resolve_attestation(args.attested_no_secrets, args.uses_secrets),
+                has_environment=_resolve_attestation(args.attested_no_environment, args.has_environment),
+                has_write_permissions=_resolve_attestation(args.attested_read_only, args.has_write_permissions),
+                from_fork=_resolve_attestation(args.attested_not_fork, args.from_fork),
+                event=args.event,
+            )
+            decision = decide_capacity_fallback(
+                spec,
+                policy=policy,
+                store=store,
+                pressure=pressure,
+                app_candidates=cands,
+                now=args.now,
+                record_dispatch=not args.dry_run,
+            )
+            print(json.dumps(decision, indent=2, sort_keys=True))
+            return 0
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        print(f"ci-capacity-fallback: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
