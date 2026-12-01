@@ -83,6 +83,19 @@ In `--for checks`, a genuine empty `statusCheckRollup` (`[]`) waits (`checks_pen
 rather than falsely declaring success right after a push; pass `--allow-empty-checks` only
 when a PR genuinely has no checks. Malformed or missing rollups always fail closed.
 
+## Runner Capacity (`--for checks`)
+
+Reruns and cancels happen only in `djbclark/` and `frdminc/` repositories (`bin/gh_pr_infra.py`).
+
+- **`infra_not_acquired`** (exit 1) is not a test failure: every failed job ran zero steps and carries the runner
+  acquisition annotation. First the failed jobs of a run attempt 1 are rerun once, logged (`--no-auto-rerun` to
+  turn that off). On the final verdict, use the fallback in `docs/ci-runners.md` sections F and G; do not "fix" code.
+- **`timeout_queued_runner_capacity`** (exit 8): at the timeout every pending check was still queued. Queued time
+  still counts toward `--timeout`; re-wait or use the fallback.
+- **Superseded heads:** while checks are pending, `queued` `pull_request` runs of this PR's older heads with no job
+  started are cancelled (`--no-cancel-superseded` to turn that off). In-progress work is never cancelled; GitHub has no
+  conditional cancel, so a job that starts between the last re-read and the cancel can still be stopped.
+
 ## Destructive Cleanup (`cleanup --all`)
 
 `gh-pr-wait cleanup --all` deletes **every** active subscription on the account, including

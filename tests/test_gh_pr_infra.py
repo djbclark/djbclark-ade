@@ -1,0 +1,274 @@
+"""Issue #1144 addendum: runner-capacity classification, one rerun, superseded queued-run cancel, queued timeouts."""
+import importlib.machinery
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "bin"))
+import gh_pr_infra as infra  # noqa: E402
+
+_loader = importlib.machinery.SourceFileLoader("gh_pr_wait_under_test", str(REPO / "bin" / "gh-pr-wait"))
+wait = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+sys.modules[_loader.name] = wait
+_loader.exec_module(wait)
+
+HEAD, OLD = "a" * 40, "b" * 40
+PR = SimpleNamespace(host="github.com", owner="frdminc", repo="demo", number=7)
+NOTE = [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+
+
+class Api:
+    """Fake `gh api`: routes by the path after repos/<o>/<r>/; records POSTs."""
+
+    def __init__(self, routes):
+        self.routes, self.posts = routes, []
+
+    def __call__(self, args, timeout):
+        method, path = args[args.index("-X") + 1], args[-1].split("/", 3)[3]
+        if method == "POST":
+            self.posts.append(path)
+            return 0, "", ""
+        if path not in self.routes:
+            return 1, "", "not found"
+        return 0, json.dumps(self.routes[path]), ""
+
+
+def _listing(key, rows):
+    return {key: rows, "total_count": len(rows)}
+
+
+def _failed_routes(attempt=1, steps=(), notes=NOTE, extra_jobs=(), event="pull_request", job_extra=None):
+    run = {"id": 5, "run_attempt": attempt, "status": "completed", "conclusion": "failure",
+           "head_sha": HEAD, "event": event}
+    job = {"id": 50, "name": "macos", "status": "completed", "conclusion": "failure", "steps": list(steps)}
+    if job_extra:
+        job.update(job_extra)
+    return {
+        f"actions/runs?head_sha={HEAD}&per_page=100": _listing("workflow_runs", [run]),
+        "actions/runs/5/jobs?filter=latest&per_page=100": _listing("jobs", [job, *extra_jobs]),
+        "check-runs/50/annotations?per_page=50": notes,
+        "check-runs/51/annotations?per_page=50": [],
+    }
+
+
+def _sibling(steps=(), conclusion="cancelled"):
+    return {"id": 51, "name": "linux", "status": "completed", "conclusion": conclusion, "steps": list(steps)}
+
+
+def test_a_never_acquired_job_is_infra_even_with_a_zero_step_cancelled_sibling():
+    api = Api(_failed_routes(extra_jobs=[_sibling()]))
+    assert infra.infra_failed_runs(api, PR, HEAD, ["macos", "linux"], 5) == [(5, 1)]
+
+
+@pytest.mark.parametrize("routes,failed", [
+    (_failed_routes(steps=[{"name": "x"}]), ["macos"]),                       # a step ran
+    (_failed_routes(notes=[{"message": "Process completed with exit code 1"}]), ["macos"]),
+    (_failed_routes(extra_jobs=[_sibling(conclusion="failure")]), ["macos"]),  # a second, unexplained failure
+    (_failed_routes(extra_jobs=[_sibling(steps=[{"name": "t"}])]), ["macos"]),
+    (_failed_routes(), ["macos", "external-check"]),                          # a failed check no run explains
+    (_failed_routes(), ["macos", "macos"]),
+    ({}, ["macos"]),                                                          # unreadable
+], ids=["steps", "no-annotation", "second-failure", "cancelled-after-steps", "foreign", "same-name", "unreadable"])
+def test_anything_else_stays_a_check_failure(routes, failed):
+    assert infra.infra_failed_runs(Api(routes), PR, HEAD, failed, 5) is None
+
+
+def test_rerun_once_only_for_attempt_one_and_our_repositories(tmp_path):
+    api, log = Api({}), []
+    assert infra.rerun_once(api, PR, tmp_path, 5, 1, 5, log.append)
+    assert not infra.rerun_once(api, PR, tmp_path, 5, 1, 5, log.append)
+    assert not infra.rerun_once(api, PR, tmp_path, 6, 2, 5, log.append)
+    other = SimpleNamespace(host="github.com", owner="someone", repo="demo", number=7)
+    assert not infra.rerun_once(api, other, tmp_path, 8, 1, 5, log.append)
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+    assert len(log) == 1
+
+
+def _run(run_id, sha, status, created, event="pull_request", repo="frdminc/demo", branch="feat/x"):
+    return {"id": run_id, "head_sha": sha, "status": status, "event": event, "head_branch": branch,
+            "head_repository": {"full_name": repo}, "created_at": f"2026-12-01T00:{created:02d}:00Z"}
+
+
+def _sweep_routes(rows, jobs=None):
+    routes = {
+        "pulls/7": {"head": {"sha": HEAD, "ref": "feat/x", "repo": {"full_name": "frdminc/demo"}}},
+        "actions/runs?branch=feat%2Fx&per_page=100": {"workflow_runs": rows},
+    }
+    for r in rows:
+        routes[f"actions/runs/{r['id']}"] = r
+        routes[f"actions/runs/{r['id']}/jobs?filter=latest&per_page=100"] = _listing(
+            "jobs", (jobs or {}).get(r["id"], [{"status": "queued"}]))
+    return routes
+
+
+def test_only_queued_unstarted_runs_of_older_heads_are_cancelled():
+    rows = [
+        _run(1, OLD, "queued", 1),
+        _run(2, OLD, "in_progress", 1),
+        _run(3, OLD, "queued", 1),                                  # has a started job
+        _run(4, HEAD, "queued", 10),                                # current head
+        _run(5, "c" * 40, "queued", 20),                            # newer than the current head
+        _run(6, OLD, "queued", 1, event="pull_request_target"),
+        _run(7, OLD, "queued", 1, repo="someone/demo"),
+        _run(8, OLD, "queued", 1, branch="other"),
+        _run(9, OLD, "queued", 1),                                  # a job already finished
+    ]
+    api = Api(_sweep_routes(rows, jobs={3: [{"status": "in_progress"}, {"status": "queued"}],
+                                        9: [{"status": "completed"}]}))
+    assert infra.cancel_superseded(api, PR, HEAD, 5, lambda m: None) == [1]
+    assert api.posts == ["actions/runs/1/cancel"]
+
+
+@pytest.mark.parametrize("change", ["moved-head", "no-current-run", "started-meanwhile"])
+def test_the_sweep_leaves_github_alone_when_unsure(change):
+    rows = [_run(1, OLD, "queued", 1), _run(4, HEAD, "queued", 10)]
+    routes = _sweep_routes(rows)
+    if change == "moved-head":
+        routes["pulls/7"]["head"]["sha"] = "c" * 40
+    elif change == "no-current-run":
+        routes = _sweep_routes(rows[:1])
+    else:
+        routes["actions/runs/1"] = {**rows[0], "status": "in_progress"}
+    api = Api(routes)
+    assert not infra.cancel_superseded(api, PR, HEAD, 5, lambda m: None)
+    assert api.posts == []
+
+
+def _pr(status, conclusion=""):
+    return {"state": "OPEN", "headRefOid": HEAD, "statusCheckRollup": [
+        {"__typename": "CheckRun", "name": "macos", "status": status, "conclusion": conclusion}]}
+
+
+def _policy(monkeypatch, tmp_path, api, state):
+    monkeypatch.setattr(wait, "run_gh", lambda args, timeout: api(args, timeout))
+    monkeypatch.setenv("GH_PR_WAIT_STATE_DIR", str(tmp_path))
+    pr = _pr("COMPLETED", "FAILURE")
+    failed = wait.EvalDecision(done=True, exit_code=1, reason="checks_failed")
+    return wait._apply_infra_policy(PR, pr, state, failed, deadline_mono=time.monotonic() + 30, log_fn=None)
+
+
+def test_wait_reruns_once_then_surfaces_infra_not_acquired(monkeypatch, tmp_path):
+    api = Api(_failed_routes())
+    state = wait.EvalState(for_mode="checks", auto_rerun=True)
+    first = _policy(monkeypatch, tmp_path, api, state)
+    assert (first.done, first.reason) == (False, "infra_rerun_pending")
+    assert _policy(monkeypatch, tmp_path, api, state).done is False  # GitHub has not shown the new attempt yet
+    api.routes.update(_failed_routes(attempt=2))
+    last = _policy(monkeypatch, tmp_path, api, state)
+    assert (last.done, last.ok, last.exit_code, last.reason) == (True, False, 1, "infra_not_acquired")
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+
+
+def test_without_auto_rerun_the_verdict_is_immediate_and_real_failures_are_unchanged(monkeypatch, tmp_path):
+    api = Api(_failed_routes())
+    state = wait.EvalState(for_mode="checks")
+    assert _policy(monkeypatch, tmp_path, api, state).reason == "infra_not_acquired"
+    real = Api(_failed_routes(steps=[{"name": "pytest"}]))
+    assert _policy(monkeypatch, tmp_path, real, state).reason == "checks_failed"
+    assert api.posts == [] and real.posts == []
+
+
+@pytest.mark.parametrize("status,reason", [
+    ("QUEUED", "timeout_queued_runner_capacity"), ("WAITING", "timeout_queued_runner_capacity"),
+    ("IN_PROGRESS", "timeout"), ("COMPLETED", "timeout")])
+def test_a_queued_only_timeout_says_so(status, reason):
+    log = []
+    assert wait._timeout_reason("checks", _pr(status, "SUCCESS"), log.append) == reason
+    assert bool(log) is (reason != "timeout")
+
+
+def test_review_waits_keep_the_plain_timeout():
+    assert wait._timeout_reason("review", _pr("QUEUED"), lambda m: None) == "timeout"
+
+
+def test_mixed_failed_and_queued_checks_keep_plain_timeout():
+    """Codex P2 regression: never report capacity-only timeout when any check already failed."""
+    pr = {
+        "state": "OPEN",
+        "headRefOid": HEAD,
+        "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "linux", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "macos", "status": "QUEUED", "conclusion": ""},
+        ],
+    }
+    log = []
+    assert wait._timeout_reason("checks", pr, log.append) == "timeout"
+    assert log == []
+
+
+def test_the_cli_documents_both_switches():
+    parsed = wait._build_wait_parser().parse_args(["frdminc/demo#7", "--no-auto-rerun", "--no-cancel-superseded"])
+    assert parsed.no_auto_rerun and parsed.no_cancel_superseded
+
+
+def test_workflow_dispatch_warpbuild_run_is_never_auto_rerun_beside_hosted_run(monkeypatch, tmp_path):
+    """B1 regression: a paid WarpBuild workflow_dispatch run on the same SHA must never be rerun."""
+    hosted_run = {"id": 5, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+                  "head_sha": HEAD, "event": "pull_request"}
+    warp_run = {"id": 6, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+                "head_sha": HEAD, "event": "workflow_dispatch"}
+    routes = {
+        f"actions/runs?head_sha={HEAD}&per_page=100": _listing("workflow_runs", [hosted_run, warp_run]),
+        "actions/runs/5/jobs?filter=latest&per_page=100": _listing(
+            "jobs", [{"id": 50, "name": "macos", "status": "completed", "conclusion": "failure", "steps": [],
+                      "labels": ["macos-26"]}]),
+        "actions/runs/6/jobs?filter=latest&per_page=100": _listing(
+            "jobs", [{"id": 60, "name": "macos [fallback run]", "status": "completed", "conclusion": "failure",
+                      "steps": [], "labels": ["warp-macos-26-arm64-6x"]}]),
+        "check-runs/50/annotations?per_page=50": NOTE,
+        "check-runs/60/annotations?per_page=50": [
+            {"message": "The job was not acquired by Runner of type self-hosted even after multiple attempts"}],
+    }
+    api = Api(routes)
+    assert infra.infra_failed_runs(api, PR, HEAD, ["macos"], 5) == [(5, 1)]
+    state = wait.EvalState(for_mode="checks", auto_rerun=True)
+    dec = _policy(monkeypatch, tmp_path, api, state)
+    assert (dec.done, dec.reason) == (False, "infra_rerun_pending")
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+
+
+@pytest.mark.parametrize("routes", [
+    _failed_routes(event="workflow_dispatch"),
+    _failed_routes(event="push"),
+    _failed_routes(event="schedule"),
+    _failed_routes(job_extra={"labels": ["warp-macos-26-arm64-6x"]}),
+    _failed_routes(job_extra={"labels": ["self-hosted", "macos"]}),
+    _failed_routes(job_extra={"runner_group_name": "WarpBuild"}),
+    _failed_routes(notes=[{"message": "The job was not acquired by Runner of type self-hosted"}]),
+], ids=["workflow-dispatch", "push", "schedule", "warp-label", "self-hosted-label", "custom-group", "self-hosted-note"])
+def test_non_pull_request_or_non_hosted_runs_are_never_classified_for_auto_rerun(routes):
+    assert infra.infra_failed_runs(Api(routes), PR, HEAD, ["macos"], 5) is None
+
+
+def test_concurrent_waiter_treats_fresh_rerun_marker_as_pending_until_settled(monkeypatch, tmp_path):
+    """L1 regression: second waiter sharing state_dir waits while peer's rerun marker is fresh."""
+    api = Api(_failed_routes())
+    waiter1 = wait.EvalState(for_mode="checks", auto_rerun=True)
+    waiter2 = wait.EvalState(for_mode="checks", auto_rerun=True)
+    d1 = _policy(monkeypatch, tmp_path, api, waiter1)
+    assert (d1.done, d1.reason) == (False, "infra_rerun_pending")
+    d2 = _policy(monkeypatch, tmp_path, api, waiter2)
+    assert (d2.done, d2.reason) == (False, "infra_rerun_pending")
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+    # Once the marker ages past RERUN_SETTLE_S, waiter2 surfaces infra_not_acquired.
+    marker = tmp_path / "infra-rerun" / "frdminc__demo__5"
+    old_t = time.time() - (infra.RERUN_SETTLE_S + 5)
+    import os
+    os.utime(marker, (old_t, old_t))
+    d2_late = _policy(monkeypatch, tmp_path, api, waiter2)
+    assert (d2_late.done, d2_late.reason) == (True, "infra_not_acquired")
+
+
+def test_ghes_host_is_refused_for_auto_rerun_and_cancel(tmp_path):
+    """L2 regression: auto actions require host == github.com even for owned orgs."""
+    ghes_pr = SimpleNamespace(host="ghes.example.com", owner="frdminc", repo="demo", number=7)
+    api, log = Api(_sweep_routes([_run(1, OLD, "queued", 1), _run(4, HEAD, "queued", 10)])), []
+    assert not infra.rerun_once(api, ghes_pr, tmp_path, 5, 1, 5, log.append)
+    assert infra.cancel_superseded(api, ghes_pr, HEAD, 5, log.append) == []
+    assert api.posts == []

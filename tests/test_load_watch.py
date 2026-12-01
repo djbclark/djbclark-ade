@@ -1676,28 +1676,61 @@ def test_ci_macos_retry_route(tmp_path, monkeypatch):
     monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
     monkeypatch.setattr(lw, "main_worktree", lambda top: "/repo")
     monkeypatch.setattr(lw, "pasture_source", lambda top: "")
+    monkeypatch.delenv("LW_FAKE_LOAD1", raising=False)
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (16, 0, 0))
+    monkeypatch.setattr(lw, "ci_route_pressure", lambda: [])   # a calm host; pressure has its own tests
     route = lambda platform="macos", job="build": lw.ci_job_route("/wt", platform, job)
     record = lambda attempt, result: lw.record_ci_attempt("/wt", "macos", "build", attempt, result)
     assert route() == ("ci", "-", 0)
     record("run1", "cancelled")
-    record("run1", "cancelled")  # same run reported twice must not bypass the gate
-    assert route() == ("local", "16", 1)
+    record("run1", "cancelled")  # same run reported twice must not count twice
+    assert route() == ("ci", "-", 1)  # single failure stays CI-first (#1144)
     assert route("linux") == ("ci", "-", 0)
     assert route(job="other") == ("ci", "-", 0)
     assert lw.ci_job_route("/wt", "linux", "build", True) == ("ci", "-", 0)
-    monkeypatch.setattr(lw.os, "getloadavg", lambda: (16.01, 0, 0))
-    assert route() == ("wait", "16", 1)
     record("run2", "failure")
-    assert route() == ("local", "bypass", 2)
+    assert route() == ("local", "16", 2)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (16.01, 0, 0))
+    assert route() == ("wait", "load", 2)  # two failures never bypass high load (#1144)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (15.9, 0, 0))
+    assert route() == ("local", "16", 2)
+    monkeypatch.setattr(lw, "ci_route_pressure", lambda: ["pageins"])
+    assert route() == ("wait", "pressure", 2)  # nor memory pressure
+    monkeypatch.setattr(lw, "ci_route_pressure", lambda: [])
     record("run3", "success")
     record("run1", "cancelled")  # old event keeps its position before success
     assert route() == ("ci", "-", 0)
-    assert lw.ci_job_route("/wt", "macos", "build", True) == ("wait", "16", 0)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (16.01, 0, 0))
+    assert lw.ci_job_route("/wt", "macos", "build", True) == ("wait", "load", 0)
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (15.9, 0, 0))
     record("slow-run", "slow")
     assert route() == ("local", "16", 0)
     assert lw.ci_job_route("/other-wt", "macos", "build") == route()
+
+
+def test_ci_route_unreadable_load_or_memory_withholds_the_fallback(tmp_path, monkeypatch):
+    lw = load_module()
+    for name in ("LW_FAKE_LOAD1", "LW_FAKE_CHURN", "LW_FAKE_FREE_MB", "LW_FAKE_PAGEINS", "LW_FAKE_SWAPINS", "LW_FAKE_AGENTS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+
+    def no_load():
+        raise OSError("no loadavg")
+
+    monkeypatch.setattr(lw.os, "getloadavg", no_load)
+    lw.record_ci_attempt(str(tmp_path), "macos", "build", "r1", "failure")
+    lw.record_ci_attempt(str(tmp_path), "macos", "build", "r2", "failure")
+    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "load", 2)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (1.0, 0, 0))
+    monkeypatch.setattr(lw, "vm_snapshot", lambda: None)   # no vm_stat and no /proc: `admit` stays open, this must not
+    assert lw.ci_route_pressure() == ["memory_unreadable"]
+
+    def broken():
+        raise lw.ReadFailed("vm_stat exited 1")
+
+    monkeypatch.setattr(lw, "vm_snapshot", broken)
+    assert lw.ci_route_pressure() == ["memory_unreadable"]
+    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "pressure", 2)
 
 
 def test_ci_attempt_cli(tmp_path):
@@ -1707,8 +1740,13 @@ def test_ci_attempt_cli(tmp_path):
         r = run(tmp_path, "ci", "record", str(tmp_path), *args,
                 "--attempt", attempt, "--result", "failure")
         assert r.returncode == 0, r.stderr
-    r = run(tmp_path, "ci", "route", str(tmp_path), *args)
-    assert (r.returncode, r.stdout.strip()) == (0, "local\tbypass\t2")
+    calm = {"LW_FAKE_LOAD1": "2", "LW_FAKE_CHURN": "1000", "LW_FAKE_FREE_MB": "8000", "LW_FAKE_PAGEINS": "5",
+            "LW_FAKE_SWAPINS": "0"}
+    r = run(tmp_path, "ci", "route", str(tmp_path), *args, **calm)
+    assert (r.returncode, r.stdout.strip()) == (0, "local\t16\t2"), r.stderr
+    r = run(tmp_path, "ci", "route", str(tmp_path), *args, **{**calm, "LW_FAKE_PAGEINS": "9000"})
+    assert (r.returncode, r.stdout.strip()) == (0, "wait\tpressure\t2")
+    assert "pageins" in r.stderr
 
 
 def test_damaged_row_refuses_before_any_dialog(tmp_path):

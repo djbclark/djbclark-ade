@@ -51,6 +51,14 @@ Operational invariants:
     deleting; that check-then-delete sequence is non-atomic (a closed PR could be reopened
     in the brief window before delete).
 
+Runner capacity (`--for checks`, bin/gh_pr_infra.py, issue #1144; reruns and cancels only in djbclark/ and frdminc/):
+  - Every failed job never got a runner (zero steps and the acquisition annotation): the failed jobs are rerun once
+    (run attempt 1 only; `--no-auto-rerun` turns this off), then the verdict is `infra_not_acquired` (exit 1), not
+    `checks_failed`.
+  - A timeout while every pending check is still queued reports `timeout_queued_runner_capacity` (exit 8).
+  - While checks are pending, `queued` pull_request runs of older heads of this PR, with no job started, are cancelled
+    (`--no-cancel-superseded` turns this off); in-progress work is never cancelled.
+
 Exit codes:
   0    condition met (checks passed, new submitted review, PR merged, or valid event;
        or cleanup succeeded)
@@ -93,6 +101,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import deadline_wait  # noqa: E402
+import gh_pr_infra  # noqa: E402
 
 EV_CHECK_SUITE = "com.github.pull_request.check_suite.status.changed.v1"
 EV_REVIEW = "com.github.pull_request.review.submitted.v1"
@@ -1104,6 +1113,10 @@ class EvalState:
     reconciled_completed_sig: tuple[str, tuple[tuple[int, str], ...]] | None = None
     rate_backoff_s: float = 0.0
     last_read_mono: float = 0.0
+    auto_rerun: bool = False
+    cancel_superseded: bool = False
+    infra_rerun_at: dict[int, float] = field(default_factory=dict)
+    superseded_sweeps: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -1225,7 +1238,96 @@ def evaluate_pr(
     raise UsageError(f"unknown --for mode: {ev_state.for_mode!r}")
 
 
+def _apply_infra_policy(
+    pr_ref: PRRef, pr: dict[str, Any], ev_state: EvalState, dec: EvalDecision, *, deadline_mono: float, log_fn
+) -> EvalDecision:
+    """Runner-capacity handling on top of a checks verdict (bin/gh_pr_infra.py, issue #1144)."""
+    log = log_fn or (lambda _msg: None)
+    head = str(pr.get("headRefOid") or "").strip()
+    timeout = call_timeout(deadline_mono)
+    if ev_state.for_mode != "checks" or timeout is None:
+        return dec
+
+    def api(args: list[str], _timeout: float) -> tuple[int, str, str]:
+        left = call_timeout(deadline_mono)  # re-read per call: several calls must not outlive the wait
+        return (124, "", "wait deadline reached") if left is None else run_gh(args, timeout=left)
+
+    if not dec.done:
+        tries = ev_state.superseded_sweeps.get(head, 0)
+        if ev_state.cancel_superseded and pr_state_name(pr) == "OPEN" and tries < 5:
+            swept = gh_pr_infra.cancel_superseded(api, pr_ref, head, timeout, log)
+            ev_state.superseded_sweeps[head] = 5 if swept is not None else tries + 1
+        return dec
+    if dec.reason != "checks_failed":
+        return dec
+    _, _, tuples = summarize_checks(pr)
+    failed: list[str] = []
+    for kind, name, status, conclusion in tuples:
+        if kind == "CheckRun" and status == "COMPLETED" and conclusion not in CHECK_PASS_CONCLUSIONS:
+            failed.append(name)
+        elif kind == "StatusContext" and status not in STATUS_PENDING_STATES | STATUS_PASS_STATES:
+            return dec  # a commit status is never a runner-acquisition failure
+    runs = gh_pr_infra.infra_failed_runs(api, pr_ref, head, failed, timeout)
+    if not runs:
+        return dec
+    waiting = EvalDecision(done=False, reason="infra_rerun_pending", checks_summary=dec.checks_summary)
+    now = time.monotonic()
+    sdir = state_dir()
+    if all(
+        a == 1
+        and (
+            now - ev_state.infra_rerun_at.get(r, float("-inf")) < gh_pr_infra.RERUN_SETTLE_S
+            or (ev_state.auto_rerun and gh_pr_infra.rerun_pending_elsewhere(sdir, pr_ref, r))
+        )
+        for r, a in runs
+    ):
+        return waiting
+    if ev_state.auto_rerun and all(a == 1 and r not in ev_state.infra_rerun_at for r, a in runs):
+        accepted = [r for r, a in runs if gh_pr_infra.rerun_once(api, pr_ref, sdir, r, a, timeout, log)]
+        ev_state.infra_rerun_at.update({r: now for r in accepted})
+        if len(accepted) == len(runs) or all(
+            r in ev_state.infra_rerun_at or gh_pr_infra.rerun_pending_elsewhere(sdir, pr_ref, r) for r, _ in runs
+        ):
+            return waiting
+    log(f"infra_not_acquired: runs {', '.join(str(r) for r, _ in runs)} got no runner (no test ran); "
+        f"{gh_pr_infra.FALLBACK_HINT}")
+    return EvalDecision(
+        done=True, ok=False, exit_code=EXIT_FAIL, reason="infra_not_acquired", checks_summary=dec.checks_summary
+    )
+
+
+def _timeout_reason(for_mode: str, pr: dict[str, Any], log_fn) -> str:
+    """`timeout`, or `timeout_queued_runner_capacity` when zero checks failed and every pending check waits for a runner."""
+    if for_mode != "checks" or not pr:
+        return "timeout"
+    summary, valid, tuples = summarize_checks(pr)
+    if not valid or summary.get("failed", 0) > 0:
+        return "timeout"
+    only, n = gh_pr_infra.queued_only(tuples)
+    if not only:
+        return "timeout"
+    log_fn(f"queued: runner capacity: {n} check(s) queued and 0 in progress at the timeout; no test failed")
+    return "timeout_queued_runner_capacity"
+
+
 def _evaluate_with_workflow_runs(
+    pr_ref: PRRef,
+    pr_data: dict[str, Any],
+    ev_state: EvalState,
+    *,
+    deadline_mono: float,
+    event_review_ids: set[str] | None = None,
+    log_fn=None,
+) -> tuple[EvalDecision, dict[str, Any], bool]:
+    dec, eff_pr, rate_limited = _evaluate_core(
+        pr_ref, pr_data, ev_state, deadline_mono=deadline_mono, event_review_ids=event_review_ids, log_fn=log_fn
+    )
+    if not rate_limited:
+        dec = _apply_infra_policy(pr_ref, eff_pr, ev_state, dec, deadline_mono=deadline_mono, log_fn=log_fn)
+    return dec, eff_pr, rate_limited
+
+
+def _evaluate_core(
     pr_ref: PRRef,
     pr_data: dict[str, Any],
     ev_state: EvalState,
@@ -2167,6 +2269,8 @@ def _run_event_stream(
     ev_state.last_read_mono = ev_state.last_read_mono or 0.0
 
     def _finish(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int, None]:
+        if reason == "timeout":
+            reason = _timeout_reason(for_mode, last_pr, log_fn)
         deleted = session.close()
         res: dict[str, Any] = {
             "ok": ok,
@@ -2582,6 +2686,8 @@ def _run_poll_fallback(
                 cancel.raise_immediately = False
 
     def _poll_result(ok: bool, exit_code: int, reason: str) -> tuple[dict[str, Any], int]:
+        if reason == "timeout":
+            reason = _timeout_reason(for_mode, last_pr, log_fn)
         res: dict[str, Any] = {
             "ok": ok,
             "mode": "poll-fallback",
@@ -2892,6 +2998,10 @@ def _build_wait_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep the subscription on exit (default behavior; mutually exclusive with --delete-on-exit)",
     )
+    parser.add_argument("--no-auto-rerun", action="store_true",
+                   help="do not rerun (once) workflow runs that never got a runner (--for checks, our repositories)")
+    parser.add_argument("--no-cancel-superseded", action="store_true",
+                   help="do not cancel queued runs of this PR's older heads (--for checks, our repositories)")
     parser.add_argument(
         "--allow-empty-checks",
         action="store_true",
@@ -2968,7 +3078,10 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     try:
-        ev_state = EvalState(for_mode=args.for_mode, allow_empty_checks=args.allow_empty_checks)
+        ev_state = EvalState(
+            for_mode=args.for_mode, allow_empty_checks=args.allow_empty_checks,
+            auto_rerun=not args.no_auto_rerun, cancel_superseded=not args.no_cancel_superseded,
+        )
         result: dict[str, Any] | None = None
         exit_code: int | None = None
         fallback_reason: str | None = None
