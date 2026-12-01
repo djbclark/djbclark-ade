@@ -1347,13 +1347,50 @@ def test_watcher_set_from_paseo_env_show_clear(tmp_path):
 
 def test_watcher_set_replaces_and_tells_the_old_one(tmp_path):
     cli, log = fake_paseo(tmp_path)
-    assert run_env(tmp_path, {"PASEO_AGENT_ID": "old", "PASEO_CLI": str(cli)}, "watcher", "set").returncode == 0
+    assert run_env(tmp_path, {"PASEO_AGENT_ID": "old", "PASEO_CLI": str(cli)}, "watcher", "set", "--name", "Load watcher").returncode == 0
     r = run_env(tmp_path, {"PASEO_AGENT_ID": "new", "PASEO_CLI": str(cli)}, "watcher", "set", "--name", "B")
     assert r.returncode == 0 and "replaced paseo old" in r.stdout and "told the old watcher" in r.stdout
-    sent = [json.loads(ln) for ln in log.read_text().splitlines()]
-    assert len(sent) == 1 and sent[0][:7] == ["send", "--no-wait", "--json", "--behavior", "steer", "--", "old"]
-    assert "no longer the load watcher" in sent[0][-1] and "B took over" in sent[0][-1]
+    assert "renamed old watcher tab to RETIRING Load watcher" in r.stdout
+    calls = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert calls[0] == ["agent", "inspect", "old", "--json"]
+    assert calls[1] == ["agent", "update", "old", "--name=RETIRING Load watcher"]
+    assert calls[2][:7] == ["send", "--no-wait", "--json", "--behavior", "steer", "--", "old"]
+    assert "no longer the load watcher" in calls[2][-1] and "B took over" in calls[2][-1]
+    assert "RETIRED " in calls[2][-1]
     assert json.loads((tmp_path / "state" / "watcher.json").read_text())["target"] == "new"
+
+
+def test_watcher_set_skips_archived_old_watcher_and_avoids_double_retiring_prefix(tmp_path):
+    """Operator ruling 2026-11-30: never un-archive an already-archived watcher on replace, and never double-prefix RETIRING."""
+    log = tmp_path / "calls.jsonl"
+    cli = tmp_path / "paseo_smart"
+    cli.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    aid = sys.argv[3]\n"
+        "    if aid == 'old-archived':\n"
+        "        print(json.dumps({'Id': aid, 'Name': 'Load watcher', 'Archived': True}))\n"
+        "    else:\n"
+        "        print(json.dumps({'Id': aid, 'Name': 'RETIRING Load watcher', 'Archived': False}))\n"
+        "else:\n"
+        "    print(json.dumps({'agentId': sys.argv[-2], 'status': 'sent'}))\n"
+    )
+    cli.chmod(0o755)
+    # Already-archived old watcher: neither renamed nor messaged (must not be un-archived).
+    assert run_env(tmp_path, {"PASEO_AGENT_ID": "old-archived", "PASEO_CLI": str(cli)}, "watcher", "set").returncode == 0
+    r1 = run_env(tmp_path, {"PASEO_AGENT_ID": "new-1", "PASEO_CLI": str(cli)}, "watcher", "set", "--name", "WATCH all")
+    assert r1.returncode == 0 and "already archived; skipped stand-down send" in r1.stdout
+    calls1 = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert calls1 == [["agent", "inspect", "old-archived", "--json"]]
+
+    # Already-RETIRING live watcher: not double-prefixed, still told to stand down.
+    assert run_env(tmp_path, {"PASEO_AGENT_ID": "old-retiring", "PASEO_CLI": str(cli)}, "watcher", "set").returncode == 0
+    log.unlink()
+    r2 = run_env(tmp_path, {"PASEO_AGENT_ID": "new-2", "PASEO_CLI": str(cli)}, "watcher", "set", "--name", "WATCH all")
+    assert r2.returncode == 0 and "told the old watcher" in r2.stdout
+    calls2 = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert [c[:2] for c in calls2] == [["agent", "inspect"], ["send", "--no-wait"]]
 
 
 def fake_send(monkeypatch, lw, results, clock=None):
@@ -1840,3 +1877,17 @@ def test_watcher_howto_pins_the_round1_rules_and_has_no_unconditional_send():
     pos = h.index("send it one line")
     assert "reads `Status` idle, `Archived: false` and no pending permissions" in h[max(0, pos - 160):pos]
     assert "a running one is listed for djbclark, not messaged" in h
+
+
+def test_single_instance_watcher_lifecycle_and_dann_boundary_codified():
+    """Operator ruling 2026-11-30: single-instance retirement lifecycle + Dann self-sufficiency boundary."""
+    lw = load_module()
+    root = LW.parent.parent
+    assert "Dann (`techno-euphora`) is self-sufficient" in lw.WATCHER_HOWTO
+    skill = (root / "skills" / "watch" / "SKILL.md").read_text(encoding="utf-8")
+    assert "### 3b. Single-instance watcher lifecycle & Dann self-sufficiency boundary" in skill
+    assert "start with `RETIRING `" in skill and "start with `RETIRED `" in skill
+    assert "Dann (`techno-euphora`) self-sufficiency boundary" in skill
+    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Single-instance & retirement lifecycle (2026-11-30" in agents
+    assert "Dann (`techno-euphora`) self-sufficiency boundary" in agents
