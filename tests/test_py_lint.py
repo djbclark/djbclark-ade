@@ -122,6 +122,6 @@ def test_missing_ruff_and_uvx_exits_3_with_message(repo, monkeypatch, capsys):
 def test_ruff_toml_selects_the_gate_rules():
     tomllib = pytest.importorskip("tomllib")
     cfg = tomllib.loads((ROOT / "ruff.toml").read_text())
-    assert cfg["lint"]["select"] == ["E9", "F", "B", "PLE"]
-    assert set(cfg["lint"]["ignore"]) == {"B904", "B905", "B023", "B007"}
+    assert cfg["lint"]["select"] == ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
+    assert "ignore" not in cfg["lint"]  # fix a finding or suppress it in place with a reason; never widen the config
     assert "format" not in cfg

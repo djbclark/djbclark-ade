@@ -14,8 +14,8 @@ select = ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
     "PLW1510",
 ]
 # B905 (zip without strict=) needs Python 3.10. The toolchain minimum is 3.11 (bin/ade-install and bin/ade-bootstrap refuse
-# older; CI uses 3.12+; config/launchd/com.djbclark.ade-backup-stores.plist puts Homebrew python ahead of Apple's 3.9),
-# but these files are written to run on Apple's /usr/bin/python3 (3.9.6), so `strict=` would crash them:
+# older; CI uses 3.12+; config/launchd/com.djbclark.ade-backup-stores.plist puts Homebrew python ahead of Apple's 3.9).
+# These three files are written to run on Apple's /usr/bin/python3 (3.9.6), where `strict=` would crash them:
 # the hook that runs under it (docs/secret-deny.md), the edit-time hook (it guards on sys.version_info), and the stdlib-only
 # 3.9+ Paseo client (docs/ram-relief-p3.md). No zip() in them today; this keeps it that way.
 "claude/hooks/secret_read_gate.py" = ["B905"]
