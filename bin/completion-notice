@@ -106,7 +106,7 @@ def _rev_parse(sha: str, cwd: str | None = None) -> str | None:
     """The full commit SHA that `sha` names in `cwd` (the process directory by default), or None."""
     try:
         r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
-                           capture_output=True, text=True, cwd=cwd, timeout=20, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, cwd=cwd, timeout=20, stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     full = r.stdout.strip()
@@ -267,7 +267,7 @@ def inspect_agent(worker_id: str, *, paseo: str = "paseo") -> tuple[str, bool | 
     Returns `(status_lower, archived_bool_or_None)`. Fails open to `('unknown', None)` on CLI/parse errors.
     """
     try:
-        r = subprocess.run([paseo, "agent", "inspect", worker_id, "--json"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run([paseo, "agent", "inspect", worker_id, "--json"], capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return "unknown", None
     if r.returncode != 0:
@@ -444,7 +444,7 @@ def guard_target(requester: str, paseo: str) -> tuple[str, str | None]:
 
 def run_send(argv: Sequence[str]) -> tuple[int, str, str]:
     try:
-        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=60)
+        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", f"{type(e).__name__}: {e}"
     return r.returncode, r.stdout or "", r.stderr or ""

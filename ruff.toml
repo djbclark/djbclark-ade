@@ -2,11 +2,17 @@
 # bin/post-edit-check stays the narrow edit-time hook; this file is the CI counterpart. See docs/post-edit-check.md.
 
 [lint]
-select = ["E9", "F", "B", "PLE"]
+select = ["E9", "F", "B", "PLE", "PLW1510"]
 
 [lint.per-file-ignores]
 # pytest fixture imports (`from conftest import fixture`, then used as a parameter name) look like redefinitions.
-"tests/**" = ["F811"]
+"tests/**" = [
+    "F811",
+    # PLW1510 (subprocess.run without check=): 400 findings under tests/ (measured 2026-12-01). Test helpers run the tool
+    # under test and assert on `returncode` or its output, so a nonzero exit is the thing being checked; non-test code
+    # carries an explicit `check=` on every call.
+    "PLW1510",
+]
 # B905 (zip without strict=) needs Python 3.10. The toolchain minimum is 3.11 (bin/ade-install and bin/ade-bootstrap refuse
 # older; CI uses 3.12+; config/launchd/com.djbclark.ade-backup-stores.plist puts Homebrew python ahead of Apple's 3.9),
 # but these files are written to run on Apple's /usr/bin/python3 (3.9.6), so `strict=` would crash them:

@@ -45,7 +45,7 @@ def proc_start_matches(pid: int, recorded: Any) -> bool:
     fmt = "%a %b %d %H:%M:%S %Y"
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=10, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}).stdout.strip()
+                             timeout=10, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, check=False).stdout.strip()
         if not out:
             return True
         live = calendar.timegm(time.strptime(" ".join(out.split()), fmt))
@@ -58,7 +58,7 @@ def proc_start_matches(pid: int, recorded: Any) -> bool:
 def ancestor_pids() -> list[int]:
     """Pids above this process, nearest first (one `ps` call). Empty when the process table cannot be read."""
     try:
-        text = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+        text = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
     parent: dict[int, int] = {}

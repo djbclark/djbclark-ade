@@ -61,7 +61,7 @@ def run(argv: list[str], *, cwd: Path | None = None, timeout: float = 60) -> tup
             argv,
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
-            timeout=timeout,
+            timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError) as e:
         return 127, "", f"{type(e).__name__}: {e}"

@@ -958,7 +958,7 @@ class Service:
             resolved = Path(os.path.realpath(path))
             top_r = subprocess.run(
                 ['git', '-C', str(resolved.parent), 'rev-parse', '--show-toplevel'],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, check=False,
             )
             if top_r.returncode != 0 or not top_r.stdout.strip():
                 return []
@@ -973,7 +973,7 @@ class Service:
         try:
             br = subprocess.run(
                 ['git', '-C', str(top), 'symbolic-ref', '--quiet', '--short', 'HEAD'],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, check=False,
             )
             if br.returncode == 0 and br.stdout.strip():
                 bname = br.stdout.strip()
@@ -983,7 +983,7 @@ class Service:
             for key in config_keys:
                 rr = subprocess.run(
                     ['git', '-C', str(top), 'config', '--get', key],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, timeout=5, check=False,
                 )
                 val = rr.stdout.strip()
                 if rr.returncode == 0 and val and val not in remotes:
@@ -999,7 +999,7 @@ class Service:
                 try:
                     ur = subprocess.run(
                         ['git', '-C', str(top), 'remote', 'get-url', *extra, '--', rname],
-                        capture_output=True, text=True, timeout=5,
+                        capture_output=True, text=True, timeout=5, check=False,
                     )
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     continue
@@ -1017,7 +1017,7 @@ class Service:
         try:
             r = subprocess.run(
                 ['gh', 'repo', 'view', '--json', 'visibility', '--jq', '.visibility', '--', owner_repo],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, check=False,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
@@ -2709,7 +2709,7 @@ class Service:
                                 stat_text = Path(f'/proc/{pid_val}/stat').read_text()
                                 return int(stat_text.rsplit(') ', 1)[1].split()[1]), Path(f'/proc/{pid_val}').stat().st_uid
                             p_res = subprocess.run(['/bin/ps', '-p', str(pid_val), '-o', 'ppid=,uid='],
-                                                   capture_output=True, text=True, timeout=5)
+                                                   capture_output=True, text=True, timeout=5, check=False)
                             if p_res.returncode or not p_res.stdout.strip():
                                 return None, None
                             parts = p_res.stdout.split()

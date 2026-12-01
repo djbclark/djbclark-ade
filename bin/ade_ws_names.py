@@ -308,7 +308,7 @@ def _git(path: str, *argv: str) -> str:
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         out = subprocess.run(["git", "-C", path, *argv], capture_output=True, text=True, timeout=10,
-                             stdin=subprocess.DEVNULL, env=env)
+                             stdin=subprocess.DEVNULL, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return out.stdout.strip() if out.returncode == 0 else ""
@@ -363,7 +363,7 @@ def repo_of(cwd: str) -> str:
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # GIT_DIR & co. would name the wrong repo
         out = subprocess.run(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, env=env)
+                             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         out = None
     if out is not None and out.returncode == 0 and out.stdout.strip():

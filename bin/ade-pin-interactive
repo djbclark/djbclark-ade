@@ -119,7 +119,7 @@ def resolve_paseo_bin(cli_value: str | None = None) -> str:
 
 def paseo_json(*argv: str, paseo_bin: str = "paseo"):
     try:
-        proc = subprocess.run([paseo_bin, *argv, "--json"], capture_output=True, text=True, timeout=120)
+        proc = subprocess.run([paseo_bin, *argv, "--json"], capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"paseo {' '.join(argv)} failed: {exc}") from exc
     if proc.returncode != 0:

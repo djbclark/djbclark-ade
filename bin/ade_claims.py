@@ -2196,7 +2196,7 @@ def _own_pids() -> Optional[set[int]]:
     for exe in ("/bin/ps", "ps"):
         try:
             r = subprocess.run([exe, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10,
-                               stdin=subprocess.DEVNULL, cwd="/")
+                               stdin=subprocess.DEVNULL, cwd="/", check=False)
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode == 0 and r.stdout.strip():

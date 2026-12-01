@@ -157,7 +157,7 @@ def cwd_refusal(cwd):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         proc = subprocess.run(["git", "-C", real, "rev-parse", "--show-toplevel"], env=env, capture_output=True,
-                              text=True, timeout=30)
+                              text=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"cannot check that --cwd is a git work-tree root: {exc}"
     top = proc.stdout.rstrip("\n")
@@ -189,7 +189,7 @@ def proc_info(pid):
     """(start time, command name) of a live, non-zombie process, else None."""
     try:
         proc = subprocess.run(["ps", "-o", "state=,lstart=,comm=", "-p", str(pid)], capture_output=True, text=True,
-                              timeout=10, env=dict(os.environ, LC_ALL="C"))
+                              timeout=10, env=dict(os.environ, LC_ALL="C"), check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     parts = proc.stdout.split(None, 6)
@@ -619,7 +619,7 @@ class PaseoSession:
         else:
             limit = min(PASEO_CALL_TIMEOUT, max(floor, self.deadline - time.monotonic()))
         try:
-            proc = subprocess.run(argv, capture_output=True, timeout=limit)
+            proc = subprocess.run(argv, capture_output=True, timeout=limit, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expired = floor is None and time.monotonic() >= self.deadline
             raise (DeadlineExpired if expired else WorkerError)(f"{doing} failed: {exc}") from exc

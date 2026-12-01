@@ -399,7 +399,7 @@ def proc_start(pid):
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
             return "proc:" + fields[19]
         env = dict(os.environ, LC_ALL="C", TZ="UTC")
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=2, env=env)
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=2, env=env, check=False)
         out = " ".join(r.stdout.split())
         return out if r.returncode == 0 and out else None
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
@@ -499,7 +499,7 @@ def proc_starts(pids):
         return {p: s for p in pids if (s := proc_start(p))}
     try:
         env = dict(os.environ, LC_ALL="C", TZ="UTC")
-        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)], capture_output=True, text=True, timeout=5, env=env)
+        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)], capture_output=True, text=True, timeout=5, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out = {}
@@ -640,7 +640,7 @@ def collect_lsappinfo(timeout=5):
     """`lsappinfo list` parsed, or [] when it is missing, fails, times out or prints nothing parseable."""
     try:
         r = subprocess.run(["lsappinfo", "list"], capture_output=True, text=True, timeout=timeout,
-                           env=dict(os.environ, LC_ALL="C"))
+                           env=dict(os.environ, LC_ALL="C"), check=False)
         return parse_lsappinfo(r.stdout) if r.returncode == 0 else []
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -1353,7 +1353,7 @@ def collect_table(timeout=15):
     """(table, rss_kb, ttys) from one `ps` call, in the shape `group_apps` takes ({pid str: (ppid int, uid int, cores, command)}), or None when ps fails or times out."""
     try:
         r = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,rss=,tty=,command="], capture_output=True, text=True, timeout=timeout,
-                           env=dict(os.environ, LC_ALL="C"))
+                           env=dict(os.environ, LC_ALL="C"), check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:

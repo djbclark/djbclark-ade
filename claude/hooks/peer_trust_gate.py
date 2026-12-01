@@ -268,7 +268,7 @@ def live_agents():
     try:
         r = subprocess.run(
             [paseo, "ls", "-g", "--json"],
-            capture_output=True, text=True, timeout=PASEO_TIMEOUT, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=PASEO_TIMEOUT, stdin=subprocess.DEVNULL, check=False,
         )
         if r.returncode != 0:
             return None

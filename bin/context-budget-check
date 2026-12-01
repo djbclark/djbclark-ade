@@ -194,7 +194,7 @@ def measure(label: str) -> dict:
         # --no-session-persistence: no transcript file per night. stderr holds the connector warnings.
         r = subprocess.run([claude, "-p", "/context", "--output-format", "text",
                             "--no-session-persistence"], cwd=cwd, capture_output=True, text=True,
-                           timeout=CLAUDE_TIMEOUT_S)
+                           timeout=CLAUDE_TIMEOUT_S, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ParseError(f"claude did not run in {label}: {e}") from e
     if r.returncode != 0:
@@ -381,7 +381,7 @@ def lint_dir(label: str) -> dict:
     lint = os.environ.get("CONTEXT_BUDGET_LINT") or str(LINT)
     try:
         r = subprocess.run([sys.executable, lint, "--json", "--root", str(expand(label))],
-                           capture_output=True, text=True, timeout=LINT_TIMEOUT_S)
+                           capture_output=True, text=True, timeout=LINT_TIMEOUT_S, check=False)
         if r.returncode not in (0, 1):
             return {"error": f"exit {r.returncode}"}
         summary = json.loads(r.stdout)["summary"]
@@ -402,7 +402,7 @@ def lint_clause(lint: dict) -> str:
 def send_ping(text: str) -> int:
     ping = os.environ.get("CONTEXT_BUDGET_PING") or str(Path.home() / ".local" / "bin" / "hermes-ping")
     try:
-        return subprocess.run([ping, text], capture_output=True, timeout=120).returncode
+        return subprocess.run([ping, text], capture_output=True, timeout=120, check=False).returncode
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"context-budget-check: ping failed: {e}", file=sys.stderr)
         return 1

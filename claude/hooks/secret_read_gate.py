@@ -1008,7 +1008,7 @@ def rg_live_types() -> dict:
         if not rg or left <= 0.05:
             return {}
         r = subprocess.run([rg, "--type-list"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=min(RG_LIST_S, left))
+                           stderr=subprocess.DEVNULL, timeout=min(RG_LIST_S, left), check=False)
         if r.returncode != 0 or len(r.stdout) > RG_LIST_MAX_BYTES:
             return {}
         out = {}

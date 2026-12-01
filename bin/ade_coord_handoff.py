@@ -39,7 +39,7 @@ def native(*args):
 
 def census(path, *, timeout=30):
     try:
-        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode not in (0, 1) or result.stderr.strip():
             raise ValueError()
         return sorted({int(pid) for pid in result.stdout.split()})

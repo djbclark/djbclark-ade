@@ -1485,7 +1485,7 @@ def hermes_session_counts(db_path):
 def hermes_run(hermes, args, cwd, env):
     proc = subprocess.run(
         [hermes, "sessions", "export", *args], capture_output=True, text=True, errors="replace",
-        timeout=HERMES_TIMEOUT, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
+        timeout=HERMES_TIMEOUT, cwd=cwd, env=env, stdin=subprocess.DEVNULL, check=False)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 

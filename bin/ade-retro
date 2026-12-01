@@ -68,7 +68,7 @@ SECTION_ORDER = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security
 def run(argv, cwd=None):
     """(rc, stdout, stderr) of an argv list; a missing binary or a timeout is rc 127 / 124, never an exception."""
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT, check=False)
     except FileNotFoundError:
         return 127, "", "%s: not found" % argv[0]
     except subprocess.TimeoutExpired:

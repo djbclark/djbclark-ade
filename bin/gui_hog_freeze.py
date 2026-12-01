@@ -100,7 +100,7 @@ class Ops:
         ps_table. Raises OSError when ps fails or times out."""
         try:
             out = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True, text=True,
-                                 timeout=timeout, env=dict(os.environ, LC_ALL="C")).stdout
+                                 timeout=timeout, env=dict(os.environ, LC_ALL="C"), check=False).stdout
         except subprocess.TimeoutExpired as e:
             raise OSError("ps timed out") from e
         table, rss, ttys, states = {}, {}, set(), {}
@@ -138,7 +138,7 @@ class Ops:
             chunk = pids[i:i + 200]
             try:
                 r = subprocess.run(["ps", "-o", "pid=,uid=,state=,lstart=", "-p", ",".join(map(str, chunk))], capture_output=True, text=True,
-                                   timeout=5, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+                                   timeout=5, env=dict(os.environ, LC_ALL="C", TZ="UTC"), check=False)
             except subprocess.TimeoutExpired as e:
                 raise OSError("ps timed out") from e
             if r.returncode < 0:   # ps itself was killed (memory pressure): an empty answer is not "everything is gone"
@@ -586,7 +586,7 @@ def sampler_loaded(my_uid):
     if sys.platform != "darwin":
         return True
     try:
-        return subprocess.run(["launchctl", "print", f"gui/{my_uid}/{LABEL}"], capture_output=True, timeout=10).returncode == 0
+        return subprocess.run(["launchctl", "print", f"gui/{my_uid}/{LABEL}"], capture_output=True, timeout=10, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

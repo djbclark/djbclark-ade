@@ -29,7 +29,7 @@ def verified(broker):
         "-I", "-c",
         'import os, re, sys; sys.exit(not bool(re.fullmatch(r"csp_live_[A-Za-z0-9_-]+", '
         'os.environ.get("CSPAPER_API_KEY", ""))))',
-    ], env=env).returncode == 0
+    ], env=env, check=False).returncode == 0
 
 
 def main():
@@ -51,7 +51,7 @@ def main():
         result = subprocess.run([
             sys.executable, "-I", str(collector), "--declare", "--reason", REASON,
             "--secret", f"{SECRET}={DESCRIPTION}",
-        ])
+        ], check=False)
         if result.returncode:
             return result.returncode
         if not verified(broker):
@@ -71,7 +71,7 @@ def main():
             paseo, "send", "--no-wait", "--json", str(args.notify_agent),
             "CSPAPER_API_KEY is enrolled in sudo-secretspec and its format was verified. "
             "Continue the CSPaper review when ready.",
-        ], env=env).returncode
+        ], env=env, check=False).returncode
     return 0
 
 

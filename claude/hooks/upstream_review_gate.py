@@ -417,7 +417,7 @@ def git(dirpath: str, *args: str, gitdir=None):
             env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
             argv = ["git", "--git-dir", gitdir] if gitdir else ["git", "-C", dirpath]
             r = subprocess.run(argv + list(args), capture_output=True, text=True, cwd=dirpath,
-                               timeout=GIT_TIMEOUT_S, env=env)
+                               timeout=GIT_TIMEOUT_S, env=env, check=False)
             res = (r.returncode, r.stdout)
         except (OSError, subprocess.SubprocessError):
             res = (127, "")

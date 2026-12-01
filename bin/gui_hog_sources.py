@@ -285,7 +285,7 @@ def proc_cwds(pids, timeout=3):
         return {}
     try:
         r = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(pids)], capture_output=True, text=True, timeout=timeout,
-                           env=dict(os.environ, LC_ALL="C"))
+                           env=dict(os.environ, LC_ALL="C"), check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out, cur = {}, None

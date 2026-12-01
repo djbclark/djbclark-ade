@@ -154,7 +154,7 @@ def route(kind: str, repo: str, router: Path | None = None, timeout: float = ROU
     argv.append("--json")
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, env=os.environ.copy(), timeout=timeout,
-                              stdin=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, check=False)
     except subprocess.TimeoutExpired:
         raise RouteFailure(f"route_agent.py timed out after {timeout:g}s") from None
     except OSError as exc:

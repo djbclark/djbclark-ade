@@ -147,7 +147,7 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         try:
             rc = subprocess.run([paseo_bin, *args], env=child_env(), stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=err, timeout=timeout).returncode
+                                stderr=err, timeout=timeout, check=False).returncode
         except FileNotFoundError as cause:
             raise PreExecRefused(f"{paseo_bin} is not on PATH") from cause
         except OSError as exc:

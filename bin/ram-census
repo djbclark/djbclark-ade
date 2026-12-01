@@ -101,7 +101,7 @@ def classify_daemon(cmd: str) -> str | None:
 
 def footprint_mb(pid: int) -> float | None:
     try:
-        r = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(r"Footprint:\s+([\d.]+)\s*(KB|MB|GB)", r.stdout)
@@ -123,7 +123,7 @@ def host_boottime_epoch(override: float | None = None, now: float | None = None)
     now_s = time.time() if now is None else now
     if sys.platform == "darwin":
         try:
-            r = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5)
+            r = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
             return None
         return parse_boottime_sysctl(r.stdout) if r.returncode == 0 else None
@@ -224,7 +224,7 @@ def daemon_census(
 
 
 def cwd_of(pid: int) -> str | None:
-    r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True)
+    r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, check=False)
     for ln in r.stdout.splitlines():
         if ln.startswith("n"):
             return ln[1:]

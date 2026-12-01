@@ -32,7 +32,7 @@ def read_key(broker_bin: str | os.PathLike[str] = "sudo-secretspec") -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=15,
+            timeout=15, check=False,
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         raise BridgeError("RFAB_API_KEY could not be resolved") from None

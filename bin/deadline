@@ -208,7 +208,7 @@ def _ps(args: list[str], absent_rc: tuple[int, ...] = ()) -> str:
     """ps stdout. A failed read raises ProcUnknown: a non-zero exit is only accepted when it is in `absent_rc` (`ps -p PID` exits 1
     with no output and no error text for a pid that does not exist) and stderr is empty; anything else is a failure, not "gone"."""
     try:
-        r = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=15, env={**os.environ, "LC_ALL": "C"})
+        r = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=15, env={**os.environ, "LC_ALL": "C"}, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ProcUnknown(str(e)) from e
     if (r.returncode != 0 and r.returncode not in absent_rc) or (r.stderr or "").strip() or (r.returncode != 0 and (r.stdout or "").strip()):
@@ -380,7 +380,7 @@ def settle(rec: dict, secs: float) -> bool:
 def sh(argv: list[str], text: str | None = None, timeout: float = 30, keep: int = 400) -> tuple[int, str]:
     """(rc, combined output; the last `keep` chars, or all of stdout when keep == 0). Never raises."""
     try:
-        r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return 124, f"timeout after {timeout:g}s"
     except OSError as e:
@@ -489,7 +489,7 @@ def _paseo_json(*args: str, timeout: float = 30) -> tuple[int, object | None, st
         except pc.DaemonError as e:
             return 1, None, str(e)[:120]
     try:
-        r = subprocess.run(paseo_cmd(*args), capture_output=True, text=True, timeout=timeout, env=clean_env())
+        r = subprocess.run(paseo_cmd(*args), capture_output=True, text=True, timeout=timeout, env=clean_env(), check=False)
     except subprocess.TimeoutExpired:
         return 1, None, f"paseo {args[0] if args else '?'} timeout after {timeout:g}s"
     except OSError as e:
@@ -513,7 +513,7 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
     if os.environ.get("DEADLINE_RELAY"):
         argv = tool("DEADLINE_RELAY", "DEADLINE_RELAY") + [owner, "--message-file", "-"]
         try:
-            r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=90, env=clean_env())
+            r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=90, env=clean_env(), check=False)
         except subprocess.TimeoutExpired:
             return 124, "relay timeout after 90s"
         except OSError as e:
@@ -544,7 +544,7 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
         try:
             r = subprocess.run(
                 paseo_cmd("send", owner, "--prompt-file", path, "--behavior", "steer", "--no-wait", "--json"),
-                capture_output=True, text=True, timeout=90, env=clean_env(),
+                capture_output=True, text=True, timeout=90, env=clean_env(), check=False,
             )
         except subprocess.TimeoutExpired:
             return 124, "relay timeout after 90s"

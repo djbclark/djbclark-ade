@@ -438,7 +438,7 @@ def run_paseo_json(paseo_bin: str, argv: list[str], timeout: int) -> tuple[int, 
         except pc.DaemonError as exc:
             return 1, None, clean(str(exc), 160)
     try:
-        proc = subprocess.run([paseo_bin, *argv], capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run([paseo_bin, *argv], capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return -1, None, f"timed out after {timeout}s"
     except OSError as exc:

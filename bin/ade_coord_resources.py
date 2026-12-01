@@ -43,7 +43,7 @@ def process_identity(pid: int) -> dict | None:
     # ps is a read-only census. Full argv/env are deliberately never collected.
     try:
         p = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart=,pgid=,stat="],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, check=False)
         if p.returncode == 1 and not p.stdout.strip():
             return None
         if p.returncode:

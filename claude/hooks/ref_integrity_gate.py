@@ -246,7 +246,7 @@ def mint_ref(bot: str, session: str, exclude: str | None = None) -> str | None:
             argv,
             env=env,
             capture_output=True,
-            timeout=REF_MINT_TIMEOUT,
+            timeout=REF_MINT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

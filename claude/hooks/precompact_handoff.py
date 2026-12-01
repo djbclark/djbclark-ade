@@ -162,7 +162,7 @@ def resolve_workspace(directory):
 def run_git(args, cwd):
     try:
         out = subprocess.run(["git", *args], cwd=cwd,
-                             capture_output=True, text=True, timeout=10)
+                             capture_output=True, text=True, timeout=10, check=False)
         return out.stdout.strip() if out.returncode == 0 else ""
     except Exception:
         return ""

@@ -238,7 +238,7 @@ class Web:
         if not tool: raise Failure('pdftotext unavailable')
         with tempfile.TemporaryDirectory(prefix='ade-web-') as directory:
             path = Path(directory) / 'page.pdf'; path.write_bytes(raw)
-            output = subprocess.run([tool, str(path), '-'], capture_output=True, timeout=self.args.timeout)
+            output = subprocess.run([tool, str(path), '-'], capture_output=True, timeout=self.args.timeout, check=False)
         if output.returncode: raise Failure('PDF extraction failed')
         return output.stdout.decode('utf-8', 'replace'), False
 

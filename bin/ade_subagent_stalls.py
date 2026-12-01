@@ -564,7 +564,7 @@ def _run(argv: list[str], warnings: list[str]) -> subprocess.CompletedProcess | 
 
 def _run_env(argv: list[str], env: dict[str, str] | None, warnings: list[str]) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=NOTIFY_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=NOTIFY_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         warnings.append(f"{argv[0]} failed: {exc}")
         return None

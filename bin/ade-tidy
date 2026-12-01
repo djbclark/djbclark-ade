@@ -107,7 +107,7 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         try:
             rc = subprocess.run([paseo_bin(), *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                timeout=timeout).returncode
+                                timeout=timeout, check=False).returncode
         except FileNotFoundError as exc:
             raise Refused("paseo is not on PATH") from exc
         except subprocess.TimeoutExpired as exc:
@@ -281,11 +281,11 @@ def scan_log(log: str | None) -> tuple[bool, bool]:
 def repo_info(repo_arg: str | None) -> tuple[str, list[str]]:
     """(repo name, realpaths of the main checkout and every linked worktree). The name is the main checkout's."""
     start = os.path.realpath(repo_arg or os.getcwd())
-    r = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
     if r.returncode != 0:
         raise Refused(f"{start} is not inside a git repository")
     top = os.path.realpath(r.stdout.strip())
-    w = subprocess.run(["git", "-C", top, "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    w = subprocess.run(["git", "-C", top, "worktree", "list", "--porcelain"], capture_output=True, text=True, check=False)
     paths = [os.path.realpath(ln[len("worktree "):]) for ln in w.stdout.splitlines() if ln.startswith("worktree ")]
     if w.returncode != 0 or not paths:
         raise Refused(f"git worktree list failed in {top}")
@@ -2007,7 +2007,7 @@ def ps_rows(pid: int | None = None) -> list[dict]:
     argv = [ps_exec, "-ax", "-o", PS_COLS] if pid is None else [ps_exec, "-o", PS_COLS, "-p", str(pid)]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={**os.environ, "LC_ALL": "C", "LANG": "C"}, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Refused(f"ps failed: {clean(str(e), 100)}") from e
     if r.returncode != 0 and pid is None:

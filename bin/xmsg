@@ -91,7 +91,7 @@ def _herdr_json(subcmd: list[str]) -> dict[str, Any]:
             [herdr_bin, *subcmd],
             capture_output=True,
             text=True,
-            timeout=HERDR_SUBPROCESS_TIMEOUT_S,
+            timeout=HERDR_SUBPROCESS_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"herdr {' '.join(subcmd)} failed: {exc}") from exc
@@ -349,7 +349,7 @@ def to_paseo(
     body_text = text.rstrip("\n") + "\n\n" + reply_instructions(my_id, reply_file, reply_name)
     paseo_bin = os.environ.get("ADE_PASEO_BIN") or "paseo"
     argv = [paseo_bin, "send", "--json", "--no-wait", "--prompt", body_text, "--", agent_id]
-    r = subprocess.run(argv, capture_output=True, text=True, env=send_env)
+    r = subprocess.run(argv, capture_output=True, text=True, env=send_env, check=False)
     try:
         body = json.loads(r.stdout)
     except ValueError:
