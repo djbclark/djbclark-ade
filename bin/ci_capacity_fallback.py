@@ -188,6 +188,33 @@ class CapacityPolicy:
         return any(not o.local_allowed and o.repo.rsplit("/", 1)[-1].lower() in names and o.names_job(job)
                    for o in self.opt_ins)
 
+    def branch_hosted_only(self, repo_names: Sequence[str], branch: Optional[str]) -> bool:
+        """True when `branch` is a tag, detached sentinel, or matches global/per-repo hosted_only_branches."""
+        raw = str(branch or "").strip()
+        if not raw:
+            return False
+        if raw == "HEAD" or raw.startswith("refs/tags/"):
+            return True
+        norm = raw[len("refs/heads/"):] if raw.startswith("refs/heads/") else raw
+        names = {str(n).strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".git") for n in repo_names}
+        patterns: List[str] = list(self.hosted_only_branches)
+        for o in self.opt_ins:
+            if o.repo.rsplit("/", 1)[-1].lower() in names:
+                patterns.extend(o.hosted_only_branches)
+        return any(fnmatch.fnmatchcase(norm, p) for p in patterns)
+
+    def trusted_local_remote(self, repo_names: Sequence[str], remote_url: str) -> bool:
+        """For opted-in repos, require a GitHub tracking remote to match an opted-in OWNER/REPO (never a fork)."""
+        names = {str(n).strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".git") for n in repo_names}
+        matched_opt_ins = [o.repo.lower() for o in self.opt_ins if o.repo.rsplit("/", 1)[-1].lower() in names]
+        if not matched_opt_ins:
+            return True
+        m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", str(remote_url or "").strip(), re.I)
+        if not m:
+            return False
+        slug = f"{m.group(1)}/{m.group(2)}".lower()
+        return slug in matched_opt_ins
+
     def pool_for(self, label: str) -> str:
         low = str(label or "").strip().lower()
         return dict(self.pools).get(low, low)
@@ -467,6 +494,7 @@ class JobSpec:
     has_write_permissions: Optional[bool] = None
     from_fork: Optional[bool] = None
     event: str = ""
+    branch: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -813,6 +841,9 @@ def evaluate_warpbuild_quote(spec: JobSpec, policy: CapacityPolicy) -> WarpBuild
     event = (spec.event or "").strip().lower()
     if event not in policy.allowed_events:
         reasons.append(f"ineligible:event-not-allowed:{event or 'empty'}")
+
+    if spec.branch and policy.branch_hosted_only([repo], spec.branch):
+        reasons.append(f"ineligible:hosted-only-branch:{_clean(spec.branch, 80)}")
 
     label = (spec.runner_label or "").strip().lower()
     matched: Optional[WarpSku] = None
@@ -1366,9 +1397,22 @@ def decide_capacity_fallback(
         }
 
     local_pred = predict_local_ui_impact(pressure, spec, pol, app_candidates)
+    extra_local_blocks: List[str] = []
+    if spec.from_fork is True:
+        extra_local_blocks.append("fork-pr-not-local")
+    elif spec.from_fork is None:
+        extra_local_blocks.append("unattested-fork-status")
+    if (spec.event or "").strip().lower() == "pull_request_target":
+        extra_local_blocks.append("pull-request-target-not-local")
+    if spec.uses_secrets is True or spec.has_environment is True or spec.has_write_permissions is True:
+        extra_local_blocks.append("hosted-only-job")
+    if spec.branch and pol.branch_hosted_only([repo], spec.branch):
+        extra_local_blocks.append("hosted-only-branch")
     if pol.local_denied([repo], job):
+        extra_local_blocks.append("local-not-allowed")
+    if extra_local_blocks:
         local_pred = dataclasses.replace(
-            local_pred, admitted=False, reasons=type(local_pred.reasons)([*local_pred.reasons, "local-not-allowed"])
+            local_pred, admitted=False, reasons=type(local_pred.reasons)([*local_pred.reasons, *extra_local_blocks])
         )
     local_dict = dataclasses.asdict(local_pred)
     base["local_ui_prediction"] = local_dict
@@ -1646,6 +1690,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_dec.add_argument("--has-write-permissions", action="store_true")
     p_dec.add_argument("--from-fork", action="store_true")
     p_dec.add_argument("--event", default="")
+    p_dec.add_argument("--branch", default=None)
     p_dec.add_argument("--pressure-json", default=None)
     p_dec.add_argument("--now", type=float, default=None, help="Override clock (only permitted with --dry-run)")
     p_dec.add_argument("--dry-run", action="store_true", help="Do not record a WarpBuild dispatch claim")
@@ -1706,6 +1751,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 has_write_permissions=_resolve_attestation(args.attested_read_only, args.has_write_permissions),
                 from_fork=_resolve_attestation(args.attested_not_fork, args.from_fork),
                 event=args.event,
+                branch=args.branch,
             )
             decision = decide_capacity_fallback(
                 spec,

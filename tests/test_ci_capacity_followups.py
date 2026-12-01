@@ -177,7 +177,7 @@ def test_decide_never_offers_the_local_vm_for_a_denied_job(tmp_path):
             store.record_attempt(repo=REPO_SS, head_sha=SHA, job=job, attempt_id=n, source="github_hosted",
                                  classification="capacity", observed_at=1000.0)
         spec = cc.JobSpec(repo=REPO_SS, head_sha=SHA, job=job, runner_label="macos-26", peak_ram_mb=1000.0,
-                          peak_cores=1.0, duration_min=5.0, isolated_vm_available=True)
+                          peak_cores=1.0, duration_min=5.0, isolated_vm_available=True, from_fork=False)
         got = cc.decide_capacity_fallback(spec, store=store, policy=POLICY, pressure=pressure, now=1001.0,
                                           record_dispatch=False)
         actions[job] = got["action"]
@@ -187,7 +187,7 @@ def test_decide_never_offers_the_local_vm_for_a_denied_job(tmp_path):
 def test_ci_route_answers_denied_for_a_local_forbidden_job(tmp_path):
     top = tmp_path / "checkout"
     top.mkdir()
-    subprocess.run(["git", "init", "-q", str(top)], check=True, timeout=30)
+    subprocess.run(["git", "init", "-q", "-b", "feat/test", str(top)], check=True, timeout=30)
     subprocess.run(["git", "-C", str(top), "remote", "add", "origin", "git@github.com:frdminc/sudo-secretspec.git"],
                    check=True, timeout=30)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LW_", "BG_"))}
@@ -197,10 +197,11 @@ def test_ci_route_answers_denied_for_a_local_forbidden_job(tmp_path):
     for job in ("lifecycle", "tests-macos"):
         base = [str(REPO / "bin" / "load-watch"), "ci"]
         tail = [str(top), "--job", job, "--platform", "macos"]
-        subprocess.run(base + ["record"] + tail + ["--attempt", "1", "--result", "failure"], check=True, env=env,
-                       timeout=30, capture_output=True)
+        for n in ("1", "2"):
+            subprocess.run(base + ["record"] + tail + ["--attempt", n, "--result", "failure"], check=True, env=env,
+                           timeout=30, capture_output=True)
         got[job] = subprocess.run(base + ["route"] + tail, capture_output=True, text=True, env=env,
-                                  timeout=30).stdout.split()[:2]
+                                  timeout=30, check=False).stdout.split()[:2]
     assert got == {"lifecycle": ["wait", "denied"], "tests-macos": ["local", "16"]}
 
 
@@ -230,16 +231,67 @@ NONE = {"EXPECTED_SHA": "", "RUNNER": "", "MINUTES": "", "JOB": "", "SOURCE_SHA"
 def test_the_documented_guard_script(tmp_path, change, ok, runner):
     out = tmp_path / "out"
     out.write_text("")
-    gh = tmp_path / "gh"
-    gh.write_text('#!/bin/sh\ncase "$2" in */git/commits/*) echo "$FAKE_PARENTS" ;; *) echo "$FAKE_FOUND" ;; esac\n')
+    gh = tmp_path / "fake-gh"
+    gh.write_text('#!/bin/sh\ncase "$*" in */git/commits/*) echo "$FAKE_PARENTS" ;; *) echo "$FAKE_FOUND" ;; esac\n')
     gh.chmod(0o755)
-    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out), "EVENT": "workflow_dispatch",
+    # Inject fake gh via shell function + explicit path env var so PATH (and installed guards) stay untouched.
+    script = 'gh() { "$FAKE_GH" "$@"; }\n' + _guard_script()
+    env = {"PATH": os.environ["PATH"], "FAKE_GH": str(gh), "GITHUB_OUTPUT": str(out), "EVENT": "workflow_dispatch",
            "REPO": REPO_SS, "REF_TYPE": "branch", "REF_NAME": "feat/x", "RUN_SHA": SHA, "EXPECTED_SHA": SHA,
            "RUNNER": "warp-macos-26-arm64-6x", "MINUTES": "20", "JOB": "tests-macos", "SOURCE_SHA": "",
            "FAKE_PARENTS": f"{'c' * 40} {SHA}", "FAKE_FOUND": "1", **change}
-    r = subprocess.run(["bash", "-c", _guard_script()], env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False)
     assert (r.returncode == 0) is ok, r.stderr
     written = out.read_text()
     assert ("runner=" in written) is runner
     if runner:
         assert f"checkout={change.get('SOURCE_SHA') or SHA}" in written
+
+
+@pytest.mark.parametrize("overrides,expected_reason", [
+    ({"from_fork": True}, "fork-pr-not-local"),
+    ({"from_fork": None}, "unattested-fork-status"),
+    ({"event": "pull_request_target"}, "pull-request-target-not-local"),
+    ({"uses_secrets": True}, "hosted-only-job"),
+    ({"has_environment": True}, "hosted-only-job"),
+    ({"has_write_permissions": True}, "hosted-only-job"),
+    ({"branch": "sudo-main"}, "hosted-only-branch"),
+    ({"branch": "main"}, "hosted-only-branch"),
+    ({"branch": "release/v1"}, "hosted-only-branch"),
+    ({"branch": "refs/tags/v1.0.0"}, "hosted-only-branch"),
+], ids=["fork", "unattested-fork", "pr-target", "secrets", "env", "write-perm",
+        "sudo-main", "main", "release-branch", "tag-ref"])
+def test_decide_refuses_local_for_untrusted_or_hosted_only_heads(tmp_path, overrides, expected_reason):
+    store = cc.CapacityStore(tmp_path / "state")
+    for idx in (1, 2):
+        store.record_attempt(
+            repo=REPO_SS, head_sha=SHA, job="tests-macos", attempt_id=f"a{idx}",
+            source="github_hosted", classification="capacity", observed_at=1000.0 + idx,
+            runner_label="macos-26",
+        )
+    base_spec = {
+        "repo": REPO_SS, "head_sha": SHA, "job": "tests-macos", "runner_label": "macos-26",
+        "isolated_vm_kind": "tart", "isolated_vm_available": True,
+        "uses_secrets": False, "has_environment": False, "has_write_permissions": False,
+        "from_fork": False, "event": "pull_request", "branch": "feat/ok",
+    }
+    base_spec.update(overrides)
+    spec = cc.JobSpec(**base_spec)
+    calm = cc.HostPressure(
+        cores=10, load1_per_core=0.5, compressor_churn_pages_s=100.0,
+        pageins_s=1.0, available_mb=24000.0, swapins_s=0.0,
+        foreground_stall_ms=5.0, ui_responsive=True,
+    )
+    dec = cc.decide_capacity_fallback(spec, policy=POLICY, store=store, pressure=calm, now=1010.0)
+    assert dec["action"] != "run_local_isolated_vm"
+    assert expected_reason in dec["local_ui_prediction"]["reasons"]
+    if expected_reason == "hosted-only-branch":
+        # Hosted-only branches must also stay ineligible for WarpBuild after final hosted retry.
+        store.record_attempt(
+            repo=REPO_SS, head_sha=SHA, job="tests-macos", attempt_id="a3",
+            source="github_hosted", classification="capacity", observed_at=2000.0,
+            runner_label="macos-26",
+        )
+        dec2 = cc.decide_capacity_fallback(spec, policy=POLICY, store=store, pressure=calm, now=2500.0)
+        assert not dec2["warpbuild"]["eligible"]
+        assert any("hosted-only-branch" in r for r in dec2["warpbuild"]["reasons"])

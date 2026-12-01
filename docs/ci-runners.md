@@ -190,8 +190,18 @@ of `head_sha`:
 BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/ops/site-private-djbclark/bin/bgrun <the repo's own local test command>
 ```
 
-It takes the local route only for a repository in `load-watch` CI mode, when `load-watch ci route` answers `local 16`. Set
-`BG_CI_JOB` to the `fallback_job` name: `bgrun` otherwise uses the command text.
+**Trust, isolation, and branch boundary (fail closed):**
+
+- **Unisolated host execution, not a VM:** `bgrun` runs directly on this Mac (not inside a Tart VM or Apple container). It
+  must **never** be recorded as `local-isolated-vm` (label any recorded evidence `local-unisolated-host`; `run_local_isolated_vm`
+  in `decide` is reserved strictly for an admitted isolated VM).
+- **Trusted same-repo branch heads only:** never run fork PR code, `pull_request_target`, unattested heads, or detached HEADs /
+  tags locally. `decide` refuses local admission unless `from_fork` is positively attested `False`, `event != pull_request_target`,
+  the job carries no secrets/environment/write permissions, and `--branch` is not hosted-only. `load-watch ci route` refuses
+  detached HEADs, hosted-only branches/tags, and opted-in branches tracking a non-opted-in (fork) remote (`wait denied`).
+- **Two-attempt hosted threshold:** `load-watch ci route` requires at least `2` recorded hosted failures/cancellations (matching
+  `initial_hosted_attempts = 2`) before opening `local 16` — a single failure stays `ci` — and `capacity` attempts still route
+  through `ci-capacity-fallback decide`. Set `BG_CI_JOB` to the `fallback_job` name (`bgrun` otherwise uses the command text).
 
 `local_allowed = false` makes `decide` refuse the local VM (`local-not-allowed`) and `ci route` answer `wait denied`. The job is
 recognised by repository name (any git remote, or the directory) and by a job text naming the job or the workflow (`lifecycle`,
@@ -253,9 +263,9 @@ jobs:
           [ "$MINUTES" -le 25 ] || exit 1
           if [ -n "$SOURCE_SHA" ]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            parents=$(gh api "repos/$REPO/git/commits/$SOURCE_SHA" --jq '[.parents[].sha] | join(" ")')
+            parents=$(gh api -H "X-GitHub-Api-Version: 2022-11-28" "repos/$REPO/git/commits/$SOURCE_SHA" --jq '[.parents[].sha] | join(" ")')
             [[ "$parents" =~ ^[0-9a-f]{40}\ ${EXPECTED_SHA}$ ]] || exit 1
-            found=$(gh api "repos/$REPO/commits/$EXPECTED_SHA/pulls" --jq '[.[] | select(.state == "open"
+            found=$(gh api -H "X-GitHub-Api-Version: 2022-11-28" "repos/$REPO/commits/$EXPECTED_SHA/pulls" --jq '[.[] | select(.state == "open"
               and .head.sha == env.EXPECTED_SHA and .head.repo.full_name == env.REPO
               and .merge_commit_sha == env.SOURCE_SHA)] | length')
             [ "$found" -ge 1 ] || exit 1

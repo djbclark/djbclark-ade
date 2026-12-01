@@ -1297,12 +1297,14 @@ def _apply_infra_policy(
 
 
 def _timeout_reason(for_mode: str, pr: dict[str, Any], log_fn) -> str:
-    """`timeout`, or `timeout_queued_runner_capacity` when every pending check still waits for a runner."""
+    """`timeout`, or `timeout_queued_runner_capacity` when zero checks failed and every pending check waits for a runner."""
     if for_mode != "checks" or not pr:
         return "timeout"
-    _, valid, tuples = summarize_checks(pr)
+    summary, valid, tuples = summarize_checks(pr)
+    if not valid or summary.get("failed", 0) > 0:
+        return "timeout"
     only, n = gh_pr_infra.queued_only(tuples)
-    if not (valid and only):
+    if not only:
         return "timeout"
     log_fn(f"queued: runner capacity: {n} check(s) queued and 0 in progress at the timeout; no test failed")
     return "timeout_queued_runner_capacity"

@@ -187,6 +187,21 @@ def test_review_waits_keep_the_plain_timeout():
     assert wait._timeout_reason("review", _pr("QUEUED"), lambda m: None) == "timeout"
 
 
+def test_mixed_failed_and_queued_checks_keep_plain_timeout():
+    """Codex P2 regression: never report capacity-only timeout when any check already failed."""
+    pr = {
+        "state": "OPEN",
+        "headRefOid": HEAD,
+        "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "linux", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "macos", "status": "QUEUED", "conclusion": ""},
+        ],
+    }
+    log = []
+    assert wait._timeout_reason("checks", pr, log.append) == "timeout"
+    assert log == []
+
+
 def test_the_cli_documents_both_switches():
     parsed = wait._build_wait_parser().parse_args(["frdminc/demo#7", "--no-auto-rerun", "--no-cancel-superseded"])
     assert parsed.no_auto_rerun and parsed.no_cancel_superseded

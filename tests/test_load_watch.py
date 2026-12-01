@@ -1684,13 +1684,13 @@ def test_ci_macos_retry_route(tmp_path, monkeypatch):
     assert route() == ("ci", "-", 0)
     record("run1", "cancelled")
     record("run1", "cancelled")  # same run reported twice must not count twice
-    assert route() == ("local", "16", 1)
+    assert route() == ("ci", "-", 1)  # single failure stays CI-first (#1144)
     assert route("linux") == ("ci", "-", 0)
     assert route(job="other") == ("ci", "-", 0)
     assert lw.ci_job_route("/wt", "linux", "build", True) == ("ci", "-", 0)
-    monkeypatch.setattr(lw.os, "getloadavg", lambda: (16.01, 0, 0))
-    assert route() == ("wait", "load", 1)
     record("run2", "failure")
+    assert route() == ("local", "16", 2)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (16.01, 0, 0))
     assert route() == ("wait", "load", 2)  # two failures never bypass high load (#1144)
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (15.9, 0, 0))
     assert route() == ("local", "16", 2)
@@ -1719,7 +1719,8 @@ def test_ci_route_unreadable_load_or_memory_withholds_the_fallback(tmp_path, mon
 
     monkeypatch.setattr(lw.os, "getloadavg", no_load)
     lw.record_ci_attempt(str(tmp_path), "macos", "build", "r1", "failure")
-    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "load", 1)
+    lw.record_ci_attempt(str(tmp_path), "macos", "build", "r2", "failure")
+    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "load", 2)
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (1.0, 0, 0))
     monkeypatch.setattr(lw, "vm_snapshot", lambda: None)   # no vm_stat and no /proc: `admit` stays open, this must not
     assert lw.ci_route_pressure() == ["memory_unreadable"]
@@ -1729,7 +1730,7 @@ def test_ci_route_unreadable_load_or_memory_withholds_the_fallback(tmp_path, mon
 
     monkeypatch.setattr(lw, "vm_snapshot", broken)
     assert lw.ci_route_pressure() == ["memory_unreadable"]
-    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "pressure", 1)
+    assert lw.ci_job_route(str(tmp_path), "macos", "build") == ("wait", "pressure", 2)
 
 
 def test_ci_attempt_cli(tmp_path):

@@ -56,7 +56,6 @@ PRESSURE = {
     "high-load": {"LW_FAKE_LOAD1": "40"},
 }
 HISTORIES = {
-    "one-failure": ("failure",),
     "two-failures": ("failure", "failure"),
     "two-cancelled": ("cancelled", "cancelled"),
     "five-failures": ("failure",) * 5,
@@ -136,16 +135,23 @@ def test_the_caller_harness_does_see_a_bypass(tmp_path, mac_route):
     assert r.stdout.strip() == "local gate=bypass wait_s=0"
 
 
+def test_single_failure_stays_ci_first(tmp_path, mac_route):
+    """R3 regression: one hosted failure must never open the local fallback."""
+    record(tmp_path, ("failure",))
+    assert bgrun_decides(tmp_path, mac_route, CALM) == "ci-first"
+
+
 def test_unreadable_git_config_fails_closed_for_local_denied(tmp_path, mac_route):
     """B2 regression: git config returning != 0/1 must deny local fallback, not silently allow it."""
     repo_dir = tmp_path / "neutral-worktree"
     repo_dir.mkdir()
     subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True, text=True)
     (repo_dir / ".git" / "config").write_text("[corrupt\n")
-    r_rec = subprocess.run([str(LW), "ci", "record", str(repo_dir), "--platform", "macos", "--job", "lifecycle",
-                            "--attempt", "run-0", "--result", "failure"],
-                           capture_output=True, text=True, timeout=30, env=environment(repo_dir, {}), check=False)
-    assert r_rec.returncode == 0, r_rec.stderr
+    for idx in (0, 1):
+        r_rec = subprocess.run([str(LW), "ci", "record", str(repo_dir), "--platform", "macos", "--job", "lifecycle",
+                                "--attempt", f"run-{idx}", "--result", "failure"],
+                               capture_output=True, text=True, timeout=30, env=environment(repo_dir, {}), check=False)
+        assert r_rec.returncode == 0, r_rec.stderr
     r = subprocess.run([str(LW), "ci", "route", str(repo_dir), "--job", "lifecycle", "--platform", "macos"],
                        capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
     assert r.returncode == 0, r.stderr
@@ -154,3 +160,61 @@ def test_unreadable_git_config_fails_closed_for_local_denied(tmp_path, mac_route
                           capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
     assert r_bg.returncode == 0, r_bg.stderr
     assert r_bg.stdout.strip() == "ci-first"
+
+
+def _init_repo(repo_dir: Path, branch: str, remote_url: str, *, track_remote: str = "origin", detach: bool = False):
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", branch, str(repo_dir)], check=True, capture_output=True, text=True)
+    for k, v in (("user.name", "Test"), ("user.email", "t@example.invalid")):
+        subprocess.run(["git", "-C", str(repo_dir), "config", k, v], check=True, capture_output=True, text=True)
+    (repo_dir / "f").write_text("x\n")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "f"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "--no-verify", "-m", "init"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo_dir), "remote", "add", track_remote, remote_url], check=True, capture_output=True, text=True)
+    if track_remote:
+        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.remote", track_remote], check=True, capture_output=True, text=True)
+    if detach:
+        sha = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo_dir), "checkout", "--detach", sha], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("branch,remote_url,detach", [
+    ("main", "https://github.com/frdminc/sudo-secretspec.git", False),
+    ("sudo-main", "https://github.com/frdminc/sudo-secretspec.git", False),
+    ("release/v1", "https://github.com/frdminc/sudo-secretspec.git", False),
+    ("release-1", "https://github.com/frdminc/sudo-secretspec.git", False),
+    ("feat/x", "https://github.com/frdminc/sudo-secretspec.git", True),
+    ("feat/x", "https://github.com/stranger/sudo-secretspec.git", False),
+], ids=["main", "sudo-main", "release-slash", "release-dash", "detached-head", "fork-remote"])
+def test_hosted_only_branch_detached_head_or_fork_remote_denied_locally(tmp_path, mac_route, branch, remote_url, detach):
+    """R3 regression: hosted-only branches, detached HEADs/tags, and fork remotes must never go local."""
+    repo_dir = tmp_path / "sudo-secretspec"
+    _init_repo(repo_dir, branch, remote_url, detach=detach)
+    for idx in (0, 1):
+        r_rec = subprocess.run([str(LW), "ci", "record", str(repo_dir), "--platform", "macos", "--job", "tests-macos",
+                                "--attempt", f"run-{idx}", "--result", "failure"],
+                               capture_output=True, text=True, timeout=30, env=environment(repo_dir, {}), check=False)
+        assert r_rec.returncode == 0, r_rec.stderr
+    r = subprocess.run([str(LW), "ci", "route", str(repo_dir), "--job", "tests-macos", "--platform", "macos"],
+                       capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().startswith("wait\tdenied\t")
+    r_bg = subprocess.run(["bash", "-c", CALLER % mac_route, "bgrun", str(LW), str(repo_dir), "tests-macos"],
+                          capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
+    assert r_bg.returncode == 0, r_bg.stderr
+    assert r_bg.stdout.strip() == "ci-first"
+
+
+def test_trusted_same_repo_feature_branch_allowed_after_two_failures(tmp_path, mac_route):
+    """Trusted feature branch of an opted-in repo still routes local 16 when calm after >=2 failures."""
+    repo_dir = tmp_path / "sudo-secretspec"
+    _init_repo(repo_dir, "feat/ok", "https://github.com/frdminc/sudo-secretspec.git")
+    for idx in (0, 1):
+        r_rec = subprocess.run([str(LW), "ci", "record", str(repo_dir), "--platform", "macos", "--job", "tests-macos",
+                                "--attempt", f"run-{idx}", "--result", "failure"],
+                               capture_output=True, text=True, timeout=30, env=environment(repo_dir, {}), check=False)
+        assert r_rec.returncode == 0, r_rec.stderr
+    r = subprocess.run([str(LW), "ci", "route", str(repo_dir), "--job", "tests-macos", "--platform", "macos"],
+                       capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "local\t16\t2"

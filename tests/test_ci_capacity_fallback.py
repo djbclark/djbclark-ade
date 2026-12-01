@@ -463,14 +463,26 @@ def test_load_watch_ci_record_and_fallback_cli_end_to_end(tmp_path):
     assert r_route.returncode == 0
     assert r_route.stdout.strip() == "ci\t-\t0"
 
-    # `load-watch ci fallback` reads those 2 exact-head capacity attempts and admits isolated local VM!
-    # (`--now` requires `--dry-run` on CLI; tested separately for M3.)
-    r_fb = subprocess.run(
+    # Without --attested-not-fork, fail-closed trust policy refuses local admission.
+    r_unatt = subprocess.run(
         [lw, "ci", "fallback", "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A,
          "--job", "macos-install-purge", "--runner-label", "macos-26",
          "--vm-kind", "tart", "--vm-available", "--pressure-json", str(pressure_file),
          "--dry-run", "--now", "1070.0"],
-        capture_output=True, text=True, env=env, timeout=20,
+        capture_output=True, text=True, env=env, timeout=20, check=False,
+    )
+    assert r_unatt.returncode == 0, r_unatt.stderr
+    assert "unattested-fork-status" in json.loads(r_unatt.stdout)["local_ui_prediction"]["reasons"]
+
+    # With --attested-not-fork, `load-watch ci fallback` reads those 2 exact-head capacity attempts and admits isolated local VM!
+    # (`--now` requires `--dry-run` on CLI; tested separately for M3.)
+    r_fb = subprocess.run(
+        [lw, "ci", "fallback", "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A,
+         "--job", "macos-install-purge", "--runner-label", "macos-26",
+         "--vm-kind", "tart", "--vm-available", "--attested-not-fork",
+         "--pressure-json", str(pressure_file),
+         "--dry-run", "--now", "1070.0"],
+        capture_output=True, text=True, env=env, timeout=20, check=False,
     )
     assert r_fb.returncode == 0, r_fb.stderr
     out = json.loads(r_fb.stdout)

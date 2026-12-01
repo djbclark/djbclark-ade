@@ -281,14 +281,17 @@ may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
 machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
 a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
 
-**Host pressure always wins (2026-12-01, issue #1144; replaces the 2026-11-12 "two failures bypass the load gate"
-step).** `ci route` never answers `bypass`: `bgrun` turned that into no load wait at all, so a runner-capacity
-outage (two failed or cancelled runs) started local builds on a starving host. `ci route` now reads `admit`'s memory
-gates (compressor churn, available memory, swap-ins, page-ins) itself, because `bgrun`'s `16` gate looks at the load
-alone; a reading that cannot be taken counts as pressure. A withheld fallback prints `wait load` or `wait pressure`,
-which `bgrun` does not accept: it carries on CI-first (a targeted test run stays here behind the full `admit` gate; a
-build goes to CI or exits 3) and does not queue for the fallback. Run it again when the host is calm. `bgrun` reads the
-route once, so memory pressure that starts after that answer is not seen by its `16` gate.
+**Host pressure, trust, and two-failure threshold (2026-12-01, issue #1144; replaces the 2026-11-12 "one failure / two failures bypass"
+steps).** `ci route` never answers `bypass`: `bgrun` turned that into no load wait at all, so a runner-capacity
+outage (two failed or cancelled runs) started local builds on a starving host. `ci route` now requires at least `2`
+recorded hosted failures/cancellations (a single failure stays `ci`) or `slow`, denies `local_allowed = false` jobs,
+hosted-only branches/tags, detached HEADs, and opted-in branches tracking non-opted-in (fork) remotes (`wait denied`),
+and reads `admit`'s memory gates (compressor churn, available memory, swap-ins, page-ins) itself, because `bgrun`'s
+`16` gate looks at the load alone; a reading that cannot be taken counts as pressure. A withheld fallback prints
+`wait denied`, `wait load`, or `wait pressure`, which `bgrun` does not accept: it carries on CI-first (a targeted test
+run stays here behind the full `admit` gate; a build goes to CI or exits 3) and does not queue for the fallback. Run it
+again when the host is calm. `bgrun` reads the route once, so memory pressure that starts after that answer is not seen
+by its `16` gate.
 
 `ci decide` still records the repo-wide `ci|local|pending` policy. Job retry state
 is separate: `ci record DIR --job NAME --platform macos|linux|other --attempt ID

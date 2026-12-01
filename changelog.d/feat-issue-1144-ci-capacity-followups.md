@@ -1,6 +1,6 @@
 ### Changed
 
-- `load-watch ci route` never answers `local bypass`: the macOS CI fallback is withheld (`wait load` or `wait pressure`) when load is above 16 or the memory gates refuse or cannot be read, however many CI runs failed (#1168)
+- `load-watch ci route` never answers `local bypass`, requires at least `2` recorded hosted failures/cancellations before opening `local 16`, and withholds the macOS fallback (`wait denied`, `wait load`, or `wait pressure`) on `local_allowed = false` jobs, hosted-only branches/tags, detached HEADs, fork-tracking remotes, high load, or unreadable/refused memory gates (#1168)
 - WarpBuild rates come from the public price list (macOS 26 6x at USD 0.08/min, Ubuntu x64 4x at USD 0.008/min) and each hosted OS version maps to its own SKU (#1168)
 
 ### Added

@@ -8,8 +8,8 @@
     load-watch ci list|check DIR|rm DIR       the CI-first decisions `bg` reads
     load-watch ci decide DIR ci "CI CMD"|local "why"|pending "note"   (`local` and `pending` need djbclark's approval: Allow dialog + Touch ID)
     load-watch ci record DIR --job NAME --platform macos|linux|other --attempt ID --result failure|cancelled|success|slow
-    load-watch ci route DIR --job NAME --platform macos|linux|other [--slow]
-                                             TSV route (ci|local|wait), load gate (16|bypass|-), failures; exit 0
+    load-watch ci route DIR --job NAME --platform macos|linux|other [--slow] [--branch REF]
+                                             TSV route (ci|local|wait), gate (16|denied|load|pressure|-), failures; exit 0
     load-watch ci-only list|add DIR "CMD"|rm DIR|check DIR   (older form of `ci`, kept for scripts)
     load-watch guard status|list|add LABEL [KEY=VALUE...] [--note N]|rm LABEL|reset LABEL
     load-watch admit [--max-per-core N] [--max-mem-churn N] [--min-free-mb N] [--max-pageins N] [--max-swapins N] [--max-agents [N]] [--no-reserve]
@@ -2038,6 +2038,7 @@ def record_ci_attempt(top, platform, job, attempt, result):
 
 
 CI_ROUTE_MAX_LOAD1 = 16.0   # the macOS CI fallback line (1-minute load average; operator ruling 2026-11-12)
+CI_ROUTE_MIN_FAILURES = 2   # max 2 initial hosted attempts before local fallback (issue #1144)
 
 
 def ci_route_load():
@@ -2069,34 +2070,64 @@ def ci_route_pressure():
     return refused
 
 
-def ci_route_local_denied(top, job):
-    """True when config/ci-capacity.toml says this job never runs here (`local_allowed = false`, docs/ci-runners.md
-    section G), matched by any git remote's repository name or the directory name. An unreadable config denies."""
+def ci_route_local_denied(top, job, branch=None):
+    """True when config/ci-capacity.toml denies local execution for this job, branch/tag/detached HEAD, or fork remote
+    (docs/ci-runners.md section G). Fails closed on unreadable config or git metadata errors."""
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        d = str(Path(__file__).resolve().parent)
+        if d not in sys.path:
+            sys.path.insert(0, d)
         import ci_capacity_fallback as _ccf
         policy = _ccf.load_policy()
-        if all(o.local_allowed for o in policy.opt_ins):
-            return False
+        urls = []
+        ref_branch = branch
+        tracking_url = None
         if Path(top).is_dir():
             r = subprocess.run(["git", "-C", str(top), "config", "--get-regexp", r"^remote\..*\.url$"],
                                capture_output=True, text=True, timeout=10, check=False)
             if r.returncode not in (0, 1):
                 return True
             urls = [line.split(None, 1)[1] for line in r.stdout.splitlines() if " " in line]
-        else:
-            urls = []
-        return policy.local_denied([*(u.replace(":", "/") for u in urls), Path(top).name], job)
-    except Exception:  # noqa: BLE001 - a destructive job must not run because a read failed
+            in_git = subprocess.run(["git", "-C", str(top), "rev-parse", "--git-dir"],
+                                    capture_output=True, text=True, timeout=10, check=False)
+            if in_git.returncode == 0:
+                if ref_branch is None:
+                    sym = subprocess.run(["git", "-C", str(top), "symbolic-ref", "--quiet", "--short", "HEAD"],
+                                         capture_output=True, text=True, timeout=10, check=False)
+                    if sym.returncode != 0 or not sym.stdout.strip():
+                        return True  # detached HEAD (e.g., release tag or fetched fork PR): never local
+                    ref_branch = sym.stdout.strip()
+                if ref_branch and not ref_branch.startswith("refs/tags/") and ref_branch != "HEAD":
+                    b_norm = ref_branch[len("refs/heads/"):] if ref_branch.startswith("refs/heads/") else ref_branch
+                    rem = subprocess.run(["git", "-C", str(top), "config", "--get", f"branch.{b_norm}.remote"],
+                                         capture_output=True, text=True, timeout=10, check=False)
+                    if rem.returncode == 0 and rem.stdout.strip():
+                        rname = rem.stdout.strip()
+                        if rname != ".":
+                            rurl = subprocess.run(["git", "-C", str(top), "remote", "get-url", "--", rname],
+                                                  capture_output=True, text=True, timeout=10, check=False)
+                            if rurl.returncode != 0:
+                                return True
+                            tracking_url = rurl.stdout.strip()
+        targets = [*(u.replace(":", "/") for u in urls), Path(top).name]
+        if policy.local_denied(targets, job):
+            return True
+        if ref_branch and policy.branch_hosted_only(targets, ref_branch):
+            return True
+        if tracking_url and not policy.trusted_local_remote(targets, tracking_url):
+            return True
+        return False
+    except Exception:  # noqa: BLE001 - a destructive or untrusted job must not run locally because a read failed
         return True
 
 
-def ci_job_route(top, platform, job, slow=False):
-    """CI first; a macOS retry may run here only at load <=16 AND without memory pressure, however many attempts failed.
+def ci_job_route(top, platform, job, slow=False, branch=None):
+    """CI first; a macOS retry may run here only after >=2 failures (or explicit/recorded slow), on an allowed trusted
+    non-hosted-only branch, at load <=16 AND without memory pressure.
 
     Never `bypass` (issue #1144, 2026-12-01): `bgrun` turns `local:bypass` into BG_LOAD_WAIT=0, so two failed or
     cancelled runs (what a runner-capacity outage looks like to it) started a local build on a starving host. A
-    withheld fallback is `wait` with gate `load` or `pressure`; `bgrun` accepts neither and stays CI-first."""
+    withheld fallback is `wait` with gate `denied`, `load`, or `pressure`; `bgrun` accepts none and stays CI-first."""
     history = ci_attempts().get(ci_job_key(top, platform, job), {})
     entries = history.values() if isinstance(history, dict) else []
     entries = sorted((r for r in entries if isinstance(r, dict)), key=lambda r: r.get("t", 0))
@@ -2110,9 +2141,9 @@ def ci_job_route(top, platform, job, slow=False):
             failures += 1
         elif result == "slow":
             slow = True
-    if platform != "macos" or (not failures and not (slow or explicit_slow)):
+    if platform != "macos" or (failures < CI_ROUTE_MIN_FAILURES and not (slow or explicit_slow)):
         return "ci", "-", failures
-    if ci_route_local_denied(top, job):
+    if ci_route_local_denied(top, job, branch=branch):
         return "wait", "denied", failures
     load = ci_route_load()
     if load is None or load > CI_ROUTE_MAX_LOAD1:
@@ -2306,6 +2337,8 @@ def cmd_ci(a):
             argv.append("--from-fork")
         if a.event:
             argv.extend(["--event", a.event])
+        if a.branch:
+            argv.extend(["--branch", a.branch])
         if a.pressure_json:
             argv.extend(["--pressure-json", a.pressure_json])
         if a.now is not None:
@@ -2364,7 +2397,7 @@ def cmd_ci(a):
             else:
                 record_ci_attempt(top, a.platform, a.job, a.attempt, a.result)
         else:
-            print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow))))
+            print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow, branch=a.branch))))
         return 0
     if a.op == "check":  # bg: "mode<TAB>text<TAB>key", exit 1 when undecided
         key, row = decision(top, rows)
@@ -3675,6 +3708,7 @@ def main(supervise=False):
     p.add_argument("--attempt", help="unique CI run/job id; recording it twice does not count twice")
     p.add_argument("--result", choices=["failure", "cancelled", "success", "slow", "capacity", "running"])
     p.add_argument("--slow", action="store_true", help="this macOS job is especially slow on CI")
+    p.add_argument("--branch", default=None, help="branch or ref name for hosted-only branch enforcement")
     p.add_argument("--repo", help="GitHub OWNER/NAME for exact-head capacity fallback tracking")
     p.add_argument("--head", help="exact 40-hex commit SHA for capacity fallback tracking")
     p.add_argument("--source", choices=["github_hosted", "local_vm", "warpbuild"], default="github_hosted")
