@@ -156,7 +156,7 @@ source = "docs/slim/log.md"
 name = "agy"
 kind = "tui"
 retired_on = "2026-11-06"
-replacement = "paseo run --provider antigravity"
+replacement = "paseo run --provider antigravity (standalone agy CLI route retired)"
 source = "docs/slim/log.md"
 
 [[retirements]]

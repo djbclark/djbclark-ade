@@ -187,25 +187,33 @@ def load_toolchain_retirements(path=None):
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError("malformed toolchain retirements catalog %s: %s" % (src, e)) from None
-    if data.get("schema_version") != 1:
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != 1:
         raise ValueError("unsupported toolchain retirements schema_version in %s" % src)
     raw_entries = data.get("retirements")
     if not isinstance(raw_entries, list):
         raise ValueError("retirements must be a list in %s" % src)
+    valid_kinds = ("script", "hook", "tui", "harness")
     entries = []
     by_name = {}
     for item in raw_entries:
         if not isinstance(item, dict):
             raise ValueError("retirement entry must be a table in %s" % src)
-        name = str(item.get("name") or "").strip()
-        if not name:
-            raise ValueError("retirement entry missing name in %s" % src)
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError("retirement entry missing string name in %s" % src)
+        name = raw_name.strip()
+        if "/" in name or any(ch.isspace() for ch in name):
+            raise ValueError("invalid retirement entry name %r in %s" % (name, src))
         key = name.lower()
         if key in by_name:
             raise ValueError("duplicate retirement entry %r in %s" % (name, src))
+        raw_kind = item.get("kind", "script")
+        if not isinstance(raw_kind, str) or raw_kind.strip() not in valid_kinds:
+            raise ValueError("invalid retirement entry kind %r in %s" % (raw_kind, src))
         entry = {
             "name": name,
-            "kind": str(item.get("kind") or "script").strip(),
+            "kind": raw_kind.strip(),
             "retired_on": str(item.get("retired_on") or "").strip(),
             "replacement": str(item.get("replacement") or "").strip(),
             "source": str(item.get("source") or "").strip(),
@@ -305,7 +313,12 @@ def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root):
 
     Returns (category, reason) or None if `ref` is an existing local path under `root`.
     """
-    if "/" in ref and not ref.startswith(("/", "~/", "../")):
+    if ref.startswith("/"):
+        root_norm = os.path.abspath(root)
+        ref_norm = os.path.abspath(ref)
+        if (ref_norm == root_norm or ref_norm.startswith(root_norm + os.sep)) and os.path.exists(ref_norm):
+            return None
+    elif "/" in ref and not ref.startswith(("~/", "../")):
         rel = ref[2:] if ref.startswith("./") else ref
         if os.path.exists(os.path.join(root, rel)):
             return None
@@ -773,7 +786,7 @@ def collect(args, root):
             skipped.append("%s: same file as %s" % (shown, real_seen[real]))
             continue
         real_seen[real] = shown
-        out.append((shown, p))
+        out.append((shown, p, explicit))
     return out, skipped
 
 
@@ -841,7 +854,7 @@ def run(argv):
         try:
             src, entries, _ = load_toolchain_retirements(args.retirements_file)
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
         if args.json:
             print(json.dumps({
@@ -863,7 +876,7 @@ def run(argv):
 
     root = os.path.abspath(os.path.expanduser(args.root))
     if not os.path.isdir(root):
-        print("%s: root is not a directory: %s" % (TOOL, root), file=sys.stderr)
+        print("%s: root is not a directory: %s" % (TOOL, _scrub_ref(root)), file=sys.stderr)
         return 2
     if args.no_home and not args.digest:
         ap.error("--no-home is only valid with --digest")
@@ -893,7 +906,7 @@ def run(argv):
                 extra_files=args.files or None,
             )
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
         if args.json:
             payload = {"tool": TOOL, "mode": "digest", **res}
@@ -913,12 +926,12 @@ def run(argv):
         try:
             _, _, retirements_by_name = load_toolchain_retirements(args.retirements_file)
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
     try:
         targets, skipped = collect(args, root)
     except ValueError as e:
-        print("%s: %s" % (TOOL, e), file=sys.stderr)
+        print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
         return 2
     sdirs = [os.path.abspath(os.path.expanduser(d)) for d in args.skills_dir] \
         or [os.path.join(root, "skills")]
@@ -929,10 +942,10 @@ def run(argv):
         changed_by_file = {}
         try:
             baseline = resolve_git_baseline(root, args.since)
-            for shown, abs_path in targets:
+            for shown, abs_path, _explicit in targets:
                 changed_by_file[shown] = git_changed_lines(root, args.since, abs_path, baseline=baseline)
         except ValueError as e:
-            print("%s: %s" % (TOOL, e), file=sys.stderr)
+            print("%s: %s" % (TOOL, _scrub_ref(str(e))), file=sys.stderr)
             return 2
 
     linter = Linter(
@@ -945,11 +958,11 @@ def run(argv):
     )
     per_file = []
     files = []
-    for shown, path in targets:
+    for shown, path, explicit in targets:
         text = read_text(path)
         if text is None:
-            if args.files:
-                print("%s: cannot read %s" % (TOOL, shown), file=sys.stderr)
+            if explicit:
+                print("%s: cannot read %s" % (TOOL, _scrub_ref(shown)), file=sys.stderr)
                 return 2
             skipped.append("%s: not readable" % shown)
             continue
@@ -994,14 +1007,14 @@ def run(argv):
         print(json.dumps(payload, indent=2))
     else:
         print("%s: %d error(s), %d warning(s) in %d file(s) (root: %s)"
-              % (TOOL, summary["error"], summary["warn"], len(files), root))
+              % (TOOL, summary["error"], summary["warn"], len(files), _scrub_ref(root)))
         if args.check_refs:
             counts = {cat: sum(1 for r in refs_list if r["category"] == cat) for cat in REF_CATEGORIES}
             print("  refs: " + ", ".join("%s=%d" % (c, counts[c]) for c in REF_CATEGORIES))
         for s in skipped:
-            print("  skipped: %s" % s)
+            print("  skipped: %s" % _scrub_ref(s))
         for f in findings:
-            print("  %s [%s] %s:%d - %s" % (f["severity"], f["check"], f["path"], f["line"],
+            print("  %s [%s] %s:%d - %s" % (f["severity"], f["check"], _scrub_ref(f["path"]), f["line"],
                                             f["detail"]))
     return 1 if summary["error"] or (args.strict and summary["warn"]) else 0
 

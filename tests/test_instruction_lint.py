@@ -450,6 +450,14 @@ def test_list_retirements_json_text_and_validation(tmp_path):
         'schema_version = 1\n[[retirements]]\nname = "agy"\n[[retirements]]\nname = "AGY"\n',
     )
     assert run("--list-retirements", "--retirements-file", dup_toml)[0] == 2
+    bool_ver = write(tmp_path, "bool_ver.toml", "schema_version = true\nretirements = []\n")
+    assert run("--list-retirements", "--retirements-file", bool_ver)[0] == 2
+    int_name = write(tmp_path, "int_name.toml", "schema_version = 1\n[[retirements]]\nname = 5\n")
+    assert run("--list-retirements", "--retirements-file", int_name)[0] == 2
+    slash_name = write(tmp_path, "slash_name.toml", 'schema_version = 1\n[[retirements]]\nname = "bin/agy"\n')
+    assert run("--list-retirements", "--retirements-file", slash_name)[0] == 2
+    bad_kind = write(tmp_path, "bad_kind.toml", 'schema_version = 1\n[[retirements]]\nname = "agy"\nkind = "bogus"\n')
+    assert run("--list-retirements", "--retirements-file", bad_kind)[0] == 2
 
 
 def test_check_refs_flags_retired_toolchain_across_consumer_repos_without_false_positives(tmp_path, monkeypatch):
@@ -553,4 +561,52 @@ def test_scan_dir_and_refs_only_for_spec_docs_and_symlink_escape(tmp_path, monke
     # Missing or non-dir --scan-dir fails closed with exit 2.
     assert run("--root", repo, "--check-refs", "--scan-dir", "docs/nope")[0] == 2
     assert run("--root", repo, "--check-refs", "--scan-dir", "AGENTS.md")[0] == 2
+
+
+def test_r2_hardening_terminal_scrubbing_abs_local_file_and_scan_dir_fifo_with_file(tmp_path, monkeypatch):
+    """F1/F3/F6 regressions from PR #1117 adversary review."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "repo"
+    local_crush = write(repo, "bin/crush", "#!/bin/sh\n")
+    # F3: absolute path to an existing file under --root resolves cleanly (not flagged as retired).
+    abs_doc = write(repo, "docs/abs.md", f"Run `{local_crush}`.\n")
+    rc_abs, d_abs = lint(repo, "--check-refs", "--refs-only", abs_doc)
+    assert rc_abs == 0
+    assert checks(d_abs, "retired-toolchain-ref") == []
+    assert d_abs["refs"]["counts"]["resolved"] == 1
+
+    # F1: control chars / ANSI escape sequences in --scan-dir filenames are scrubbed from stdout and stderr.
+    evil_name = "evil\x1b[31mRED\x1b[0m.md"
+    write(repo, f"scan/{evil_name}", "Run `acp-dispatch`.\n")
+    outside = write(tmp_path, "outside.md", "secret\n")
+    os.symlink(outside, repo / "scan" / "esc\x1b[32mLINK\x1b[0m.md")
+    rc_txt, out_txt, err_txt = run("--root", repo, "--check-refs", "--refs-only", "--scan-dir", "scan")
+    assert rc_txt == 0 and err_txt == ""
+    assert "\x1b" not in out_txt
+    assert "retired-toolchain-ref" in out_txt
+    assert "symlink escapes scan dir" in out_txt
+
+    # F1 stderr: --since out-of-repo error path also scrubs ESC.
+    git_repo = tmp_path / "gitrepo"
+    git_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+    write(git_repo, "README.md", "hi\n")
+    subprocess.run(["git", "add", "README.md"], cwd=git_repo, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"],
+        cwd=git_repo, check=True,
+    )
+    rc_err, _, err_since = run("--root", git_repo, "--check-refs", "--refs-only", "--since", "HEAD", "--scan-dir", str(repo / "scan"))
+    assert rc_err == 2 and "\x1b" not in err_since
+
+    # F6: unreadable FIFO in --scan-dir is skipped (not exit 2) even when an explicit FILE is also passed.
+    fifo_dir = repo / "fifo_scan"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "pipe.md")
+    rc_fifo, d_fifo = lint(repo, "--check-refs", "--refs-only", "--scan-dir", "fifo_scan", abs_doc)
+    assert rc_fifo == 0
+    assert any("pipe.md: not readable" in s for s in d_fifo["skipped"])
 
