@@ -1,9 +1,9 @@
 {
   "id": "ade-coord",
   "name": "ADE durable coordination",
-  "description": "Optional enrolled-role launch context and bounded machine inbox controller; no delivery hook or model ack inference. Uninstalled until approved pilot.",
-  "version": "0.1.1",
+  "description": "Enrolled-role launch context, persistent NATS coordination daemon, local coord.sock IPC, and event-driven machine wakes.",
+  "version": "0.2.0",
   "requirements": {
-    "paseo": ">=0.16.0-beta.2"
+    "paseo": ">=0.18.1"
   }
 }

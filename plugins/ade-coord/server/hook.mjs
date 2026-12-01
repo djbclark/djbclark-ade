@@ -1,90 +1,400 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
-import { join, delimiter } from "node:path";
-import { readFileSync } from "node:fs";
+import { join, delimiter, isAbsolute } from "node:path";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import net from "node:net";
 import { spawn } from "node:child_process";
 import { resolveRuntimePaths } from "./runtime-paths.mjs";
+
+const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
+const ALLOWED_ENV = new Set([
+  "PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE",
+  "TMPDIR", "TMP", "TEMP", "ADE_NATS_URL", "ADE_COORD_CONFIG",
+  "ADE_COORD_NODE", "ADE_COORD_ENROLLMENT_MARKER", "ADE_STATE_DIR",
+  "ADE_COORD_METRICS", "PASEO_HOME", "PASEO_DAEMON_HOME",
+]);
+
 function configuration() {
-  let file=process.env.ADE_COORD_CONFIG;
-  if(!file) {
-    try { file=JSON.parse(readFileSync(process.env.ADE_COORD_ENROLLMENT_MARKER??join(homedir(),".local/state/ade-coord/enrollment.json"),"utf8")).config; }
-    catch(error) { if(error.code==="ENOENT") return null; throw new Error("ADE enrollment marker unavailable"); }
+  let file = process.env.ADE_COORD_CONFIG;
+  if (!file) {
+    try {
+      file = JSON.parse(readFileSync(process.env.ADE_COORD_ENROLLMENT_MARKER ?? join(homedir(), ".local/state/ade-coord/enrollment.json"), "utf8")).config;
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw new Error("ADE enrollment marker unavailable");
+    }
   }
-  try { return {...JSON.parse(readFileSync(file,"utf8")),_adeConfigPath:file}; } catch { throw new Error("ADE enrollment unavailable"); }
-}
-function admissionMarker(cfg,role) {
-  if(!cfg.state_dir)throw new Error("Enrolled admission state directory required");
-  const path=join(cfg.state_dir,"admission-"+createHash("sha256").update(role).digest("hex")+".json");
-  try{
-    const value=JSON.parse(readFileSync(path,"utf8"));
-    if(value.role_id!==role||typeof value.generation!=="string"||!value.owner||(!Number.isSafeInteger(value.ownership_epoch)||value.ownership_epoch<1)||!['host','server','agent'].every(key=>typeof value.owner[key]==='string'&&value.owner[key])||!["draining","retired"].includes(value.state))throw new Error();
-    return value;
-  }catch(error){if(error.code==="ENOENT")return null;throw new Error("Enrolled admission marker unavailable");}
-}
-function assertAdmission(marker,current) {
-  if(marker&&marker.generation===current.record.generation&&marker.ownership_epoch===current.record.ownership_epoch&&isDeepStrictEqual(marker.owner,current.record.owner))throw new Error("Enrolled role admission is draining or retired");
+  try {
+    return { ...JSON.parse(readFileSync(file, "utf8")), _adeConfigPath: file };
+  } catch {
+    throw new Error("ADE enrollment unavailable");
+  }
 }
 
-export function execute(argv,input,{signal,timeoutMs=30000,killGraceMs=2000}={}) {
-  return new Promise((resolve,reject)=>{
-    const allowed=new Set(["PATH","HOME","XDG_CONFIG_HOME","LANG","LC_ALL","LC_CTYPE","TMPDIR","TMP","TEMP","ADE_NATS_URL","ADE_COORD_CONFIG","ADE_COORD_NODE","ADE_COORD_ENROLLMENT_MARKER","ADE_STATE_DIR","ADE_COORD_METRICS","PASEO_HOME","PASEO_DAEMON_HOME"]);
-    const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>allowed.has(key)));
-    const child=spawn(process.env.ADE_COORD_PYTHON??"python3",argv,{env,detached:true,stdio:["pipe","pipe","ignore"]});
-    let text="",failed=false,stopping=false,settled=false,hardTimer,finalTimer;
-    const error=()=>Object.assign(new Error(stopping?"ADE controller timed out or was aborted":"ADE controller failed closed"),{code:stopping?"EXECUTOR_TIMEOUT":"EXECUTOR_FAILED",pid:child.pid});
-    const rejectOnce=()=>{if(!settled){settled=true;reject(error());}};
-    const kill=signalName=>{try{if(child.pid)process.kill(-child.pid,signalName);}catch{}};
-    const stop=()=>{
-      if(stopping)return; stopping=true;kill("SIGTERM");
-      hardTimer=setTimeout(()=>kill("SIGKILL"),killGraceMs);
-      finalTimer=setTimeout(rejectOnce,killGraceMs*2);
+function admissionMarker(cfg, role) {
+  if (!cfg.state_dir) throw new Error("Enrolled admission state directory required");
+  const path = join(cfg.state_dir, "admission-" + createHash("sha256").update(role).digest("hex") + ".json");
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    if (value.role_id !== role || typeof value.generation !== "string" || !value.owner ||
+        (!Number.isSafeInteger(value.ownership_epoch) || value.ownership_epoch < 1) ||
+        !["host", "server", "agent"].every(key => typeof value.owner[key] === "string" && value.owner[key]) ||
+        !["draining", "retired"].includes(value.state)) {
+      throw new Error();
+    }
+    return value;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error("Enrolled admission marker unavailable");
+  }
+}
+
+function assertAdmission(marker, current) {
+  if (marker && marker.generation === current.record.generation &&
+      marker.ownership_epoch === current.record.ownership_epoch &&
+      isDeepStrictEqual(marker.owner, current.record.owner)) {
+    throw new Error("Enrolled role admission is draining or retired");
+  }
+}
+
+export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, realpathFn = realpathSync, statFn = statSync } = {}) {
+  const candidate = cfg?.node_binary ?? env.ADE_COORD_NODE ?? execPath;
+  if (typeof candidate !== "string" || !isAbsolute(candidate)) {
+    throw new Error("Pinned Node interpreter path required");
+  }
+  const real = realpathFn(candidate);
+  const st = statFn(real);
+  const uid = process.getuid?.();
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+    throw new Error("Pinned Node interpreter untrusted");
+  }
+  return real;
+}
+
+export function resolvePythonInterpreter(cfg) {
+  const candidate = cfg?.python_binary;
+  if (!candidate) return "python3";
+  if (typeof candidate !== "string" || !isAbsolute(candidate)) {
+    throw new Error("Pinned Python interpreter path required");
+  }
+  const real = realpathSync(candidate);
+  const st = statSync(real);
+  const uid = process.getuid?.();
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+    throw new Error("Pinned Python interpreter untrusted");
+  }
+  return real;
+}
+
+export function execute(argv, input, { signal, timeoutMs = 30000, killGraceMs = 2000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key)));
+    const child = spawn(process.env.ADE_COORD_PYTHON ?? "python3", argv, { env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+    let text = "", failed = false, stopping = false, settled = false, hardTimer, finalTimer;
+    const error = () => Object.assign(
+      new Error(stopping ? "ADE controller timed out or was aborted" : "ADE controller failed closed"),
+      { code: stopping ? "EXECUTOR_TIMEOUT" : "EXECUTOR_FAILED", pid: child.pid },
+    );
+    const rejectOnce = () => { if (!settled) { settled = true; reject(error()); } };
+    const kill = signalName => { try { if (child.pid) process.kill(-child.pid, signalName); } catch {} };
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      kill("SIGTERM");
+      hardTimer = setTimeout(() => kill("SIGKILL"), killGraceMs);
+      finalTimer = setTimeout(rejectOnce, killGraceMs * 2);
     };
-    signal?.addEventListener("abort",stop,{once:true});
-    if(signal?.aborted)stop();
-    const timeout=setTimeout(stop,timeoutMs);
-    child.stdout.on("data",d=>{text+=d;if(text.length>4*1024*1024)stop();});
-    child.once("error",()=>{failed=true;});
-    child.once("close",code=>{
-      clearTimeout(timeout);clearTimeout(hardTimer);clearTimeout(finalTimer);signal?.removeEventListener("abort",stop);
-      if(settled)return;
-      try{const value=JSON.parse(text);if(stopping||failed||code!==0||!value.ok)throw new Error();settled=true;resolve(value.result);}
-      catch{rejectOnce();}
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+    const timeout = setTimeout(stop, timeoutMs);
+    child.stdout.on("data", d => { text += d; if (text.length > 4 * 1024 * 1024) stop(); });
+    child.once("error", () => { failed = true; });
+    child.once("close", code => {
+      clearTimeout(timeout); clearTimeout(hardTimer); clearTimeout(finalTimer);
+      signal?.removeEventListener("abort", stop);
+      if (settled) return;
+      try {
+        const value = JSON.parse(text);
+        if (stopping || failed || code !== 0 || !value.ok) throw new Error();
+        settled = true;
+        resolve(value.result);
+      } catch {
+        rejectOnce();
+      }
     });
-    child.stdin.on("error",()=>{});
-    child.stdin.end(JSON.stringify(input??{}));
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(input ?? {}));
   });
 }
-export function contribute(server,deps={}) {
-  const paths=resolveRuntimePaths({metaUrl:import.meta?.url});
-  const {driver,controller}=paths;
-  const read=deps.configuration??configuration, run=deps.execute??execute;
-  const schedule=deps.setInterval??setInterval, cancel=deps.clearInterval??clearInterval;
-  const abort=new AbortController(), inflight=new Map(); let stopped=false;
-  const pump=()=>{
-    if(stopped) return;
-    let cfg; try{cfg=read();}catch{return;}
-    for(const [role,settings] of Object.entries(cfg?.roles??{})) {
-      if(settings.controller!==true||inflight.has(role)) continue;
-      const pending=run([controller,"--role",role],{}, {signal:abort.signal}).catch(()=>{}).finally(()=>inflight.delete(role));
-      inflight.set(role,pending);
+
+export function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const makeUnavailable = msg => Object.assign(new Error(msg), { code: "SOCKET_UNAVAILABLE" });
+    if (!stateDir) { reject(makeUnavailable("Enrolled state directory required")); return; }
+    const sockPath = join(stateDir, "coord.sock");
+    try {
+      const dst = lstatSync(stateDir), sst = lstatSync(sockPath);
+      const uid = process.getuid?.();
+      if (dst.isSymbolicLink() || !dst.isDirectory() || sst.isSymbolicLink() || !sst.isSocket() ||
+          (uid !== undefined && (dst.uid !== uid || sst.uid !== uid))) {
+        reject(new Error("Coordination socket path untrusted"));
+        return;
+      }
+    } catch {
+      reject(makeUnavailable("Coordination daemon socket unavailable"));
+      return;
+    }
+    const conn = net.createConnection(sockPath);
+    let text = "", done = false, wrote = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      conn.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error("Coordination daemon socket timed out")), timeoutMs);
+    conn.on("error", err => {
+      if (!wrote || err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+        finish(makeUnavailable("Coordination daemon socket unavailable"));
+      } else {
+        finish(err);
+      }
+    });
+    conn.on("data", chunk => {
+      text += chunk.toString("utf8");
+      if (text.length > 4 * 1024 * 1024) { finish(new Error("Coordination daemon reply too large")); return; }
+      const nl = text.indexOf("\n");
+      if (nl !== -1) {
+        try {
+          const parsed = JSON.parse(text.slice(0, nl));
+          if (!parsed?.ok) finish(Object.assign(new Error(parsed?.error?.code ?? "Coordination daemon refused request"), { daemonCode: parsed?.error?.code }));
+          else finish(null, parsed.result);
+        } catch {
+          finish(new Error("Malformed coordination daemon reply"));
+        }
+      }
+    });
+    conn.once("end", () => finish(new Error("Coordination daemon closed connection prematurely")));
+    wrote = true;
+    conn.write(JSON.stringify({ command, input: input ?? {} }) + "\n");
+  });
+}
+
+function contributeLegacy(server, paths, deps) {
+  const { driver, controller } = paths;
+  const read = deps.configuration ?? configuration, run = deps.execute ?? execute;
+  const schedule = deps.setInterval ?? setInterval, cancel = deps.clearInterval ?? clearInterval;
+  const abort = new AbortController(), inflight = new Map();
+  let stopped = false;
+  const pump = () => {
+    if (stopped) return;
+    let cfg;
+    try { cfg = read(); } catch { return; }
+    for (const [role, settings] of Object.entries(cfg?.roles ?? {})) {
+      if (settings.controller !== true || inflight.has(role)) continue;
+      const pending = run([controller, "--role", role], {}, { signal: abort.signal }).catch(() => {}).finally(() => inflight.delete(role));
+      inflight.set(role, pending);
     }
   };
-  const remove=server.addHook("agent.open.before",async({request})=>{
-    const cfg=read(); const enrolled=request.labels?.["ade.coord.role"];
-    const role=enrolled??cfg?.aliases?.[request.agentId];
-    if(!role) return;
-    if(!cfg?.roles?.[role]) throw new Error("Enrolled role configuration missing");
-    const before=admissionMarker(cfg,role);
-    const current=await run([driver,"role","get"],{role_id:role},{signal:abort.signal});
-    if(current?.record?.state!=="active"||current.record.owner.agent!==request.agentId||current.record.owner.host!==cfg.identity?.host||current.record.owner.server!==cfg.identity?.server) throw new Error("Current active local enrolled role authority required");
-    assertAdmission(before,current);assertAdmission(admissionMarker(cfg,role),current);
-    if(request.purpose==="history")return; // Provider history reopen is fenced too; no new env grant.
-
-    // beta.2's real strict schema permits env/tools/mcpServers only. The
-    // enrolled role brief is supplied explicitly at creation, never here.
-    return {...request,env:{...request.env,ADE_COORD_ROLE:role,ADE_COORD_CONFIG:cfg._adeConfigPath??request.env.ADE_COORD_CONFIG??process.env.ADE_COORD_CONFIG??"",PATH:paths.agentBin+delimiter+(request.env.PATH??process.env.PATH??""),ADE_COORD_INSTRUCTIONS:paths.instructions}};
+  const remove = server.addHook("agent.open.before", async ({ request }) => {
+    const cfg = read();
+    const enrolled = request.labels?.["ade.coord.role"];
+    const role = enrolled ?? cfg?.aliases?.[request.agentId];
+    if (!role) return;
+    if (!cfg?.roles?.[role]) throw new Error("Enrolled role configuration missing");
+    const before = admissionMarker(cfg, role);
+    const current = await run([driver, "role", "get"], { role_id: role }, { signal: abort.signal });
+    if (current?.record?.state !== "active" || current.record.owner.agent !== request.agentId ||
+        current.record.owner.host !== cfg.identity?.host || current.record.owner.server !== cfg.identity?.server) {
+      throw new Error("Current active local enrolled role authority required");
+    }
+    assertAdmission(before, current);
+    assertAdmission(admissionMarker(cfg, role), current);
+    if (request.purpose === "history") return;
+    return {
+      ...request,
+      env: {
+        ...request.env,
+        ADE_COORD_ROLE: role,
+        ADE_COORD_CONFIG: cfg._adeConfigPath ?? request.env.ADE_COORD_CONFIG ?? process.env.ADE_COORD_CONFIG ?? "",
+        PATH: paths.agentBin + delimiter + (request.env.PATH ?? process.env.PATH ?? ""),
+        ADE_COORD_INSTRUCTIONS: paths.instructions,
+      },
+    };
   });
-  const timer=schedule(pump,30000); pump();
-  return async()=>{stopped=true;cancel(timer);remove();abort.abort();await Promise.allSettled([...inflight.values()]);};
+  const timer = schedule(pump, 30000);
+  pump();
+  return async () => {
+    stopped = true;
+    cancel(timer);
+    remove();
+    abort.abort();
+    await Promise.allSettled([...inflight.values()]);
+  };
+}
+
+export function contribute(server, deps = {}) {
+  const paths = resolveRuntimePaths({ metaUrl: import.meta?.url });
+  const read = deps.configuration ?? configuration;
+  const useLegacy = Boolean(deps.execute) || Boolean(process.env.ADE_COORD_SYNTHETIC_EXECUTOR) ||
+    (Boolean(process.env.ADE_COORD_PYTHON) && process.env.ADE_COORD_FORCE_DAEMON !== "1");
+  if (useLegacy) return contributeLegacy(server, paths, deps);
+
+  let stopped = false, child = null, childExitPromise = null, respawnTimer = null, crashCount = 0;
+  const abort = new AbortController();
+  const spawner = deps.spawn ?? spawn;
+  const sockCall = deps.socketCall ?? socketRequest;
+
+  const ensureDaemon = () => {
+    if (stopped || child || respawnTimer) return;
+    let cfg;
+    try { cfg = read(); } catch { cfg = null; }
+    if (!cfg?.state_dir) return;
+    let nodeBin, py, currentPaths;
+    let stage = "runtime";
+    try {
+      try { currentPaths = resolveRuntimePaths({}); } catch { currentPaths = resolveRuntimePaths({ metaUrl: import.meta?.url }); }
+      stage = "node";
+      nodeBin = resolveNodeInterpreter(cfg);
+      stage = "python";
+      py = resolvePythonInterpreter(cfg);
+    } catch {
+      deps.onSupervisorError?.(stage);
+      return;
+    }
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
+    if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
+    const daemonScript = deps.daemonPath ?? currentPaths.daemon;
+    const launched = spawner(
+      py,
+      [currentPaths.flockExec, "--state-dir", cfg.state_dir, "--", nodeBin, daemonScript, "--state-dir", cfg.state_dir],
+      { env, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    child = launched;
+    launched.stdout?.resume?.();
+    launched.stderr?.resume?.();
+    childExitPromise = new Promise(resolveExit => {
+      launched.once("error", () => {
+        if (child === launched) child = null;
+        resolveExit();
+      });
+      launched.once("close", code => {
+        if (child === launched) child = null;
+        resolveExit();
+        if (stopped || code === 75) return;
+        const upgradeExit = code === 76;
+        const delay = upgradeExit ? 100 : BACKOFF_MS[Math.min(crashCount, BACKOFF_MS.length - 1)];
+        crashCount = upgradeExit ? 0 : Math.min(crashCount + 1, BACKOFF_MS.length - 1);
+        respawnTimer = setTimeout(() => { respawnTimer = null; ensureDaemon(); }, delay);
+        respawnTimer.unref?.();
+      });
+    });
+    // Reset crash backoff if daemon stays healthy past 15s.
+    setTimeout(() => { if (child === launched) crashCount = 0; }, 15_000).unref?.();
+  };
+
+  ensureDaemon();
+
+  const callWithWarmup = async (stateDir, command, payload, opts) => {
+    const deadline = Date.now() + (deps.startupGraceMs ?? 2000);
+    while (true) {
+      try {
+        return await sockCall(stateDir, command, payload, opts);
+      } catch (err) {
+        if (err?.code !== "SOCKET_UNAVAILABLE" || stopped || Date.now() >= deadline) throw err;
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+  };
+
+  const offOpen = server.addHook("agent.open.before", async ({ request }) => {
+    const cfg = read();
+    const enrolled = request.labels?.["ade.coord.role"];
+    const roleHint = enrolled ?? cfg?.aliases?.[request.agentId];
+    if (!roleHint && !cfg?.aliases_dynamic) return;
+    if (!cfg?.roles?.[roleHint] && roleHint) throw new Error("Enrolled role configuration missing");
+    ensureDaemon();
+    const before = roleHint ? admissionMarker(cfg, roleHint) : null;
+    let role, configPath = cfg._adeConfigPath;
+    try {
+      const check = await callWithWarmup(cfg.state_dir, "hook open-before", {
+        agentId: request.agentId,
+        purpose: request.purpose,
+        labels: request.labels ?? {},
+        generation: cfg.generation,
+      }, { timeoutMs: 5000 });
+      if (!check?.enrolled) return;
+      role = check.role;
+      configPath = check.configPath ?? configPath;
+      const after = admissionMarker(cfg, role);
+      if (before && before.state) {
+        // Double check local admission markers even if socket returned ok.
+        const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
+        assertAdmission(before, cur);
+        assertAdmission(after, cur);
+      } else if (after && after.state) {
+        const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
+        assertAdmission(after, cur);
+      }
+    } catch (err) {
+      if (err?.code !== "SOCKET_UNAVAILABLE" || cfg?.aliases_dynamic || !roleHint) throw err;
+      const run = deps.fallbackExecute ?? execute;
+      const current = await run([paths.driver, "role", "get"], { role_id: roleHint }, { signal: abort.signal });
+      if (current?.record?.state !== "active" || current.record.owner.agent !== request.agentId ||
+          current.record.owner.host !== cfg.identity?.host || current.record.owner.server !== cfg.identity?.server) {
+        throw new Error("Current active local enrolled role authority required");
+      }
+      assertAdmission(before, current);
+      assertAdmission(admissionMarker(cfg, roleHint), current);
+      role = roleHint;
+    }
+    if (request.purpose === "history") return;
+    return {
+      ...request,
+      env: {
+        ...request.env,
+        ADE_COORD_ROLE: role,
+        ADE_COORD_CONFIG: configPath ?? request.env.ADE_COORD_CONFIG ?? process.env.ADE_COORD_CONFIG ?? "",
+        PATH: paths.agentBin + delimiter + (request.env.PATH ?? process.env.PATH ?? ""),
+        ADE_COORD_INSTRUCTIONS: paths.instructions,
+      },
+    };
+  });
+
+  const notifyIdle = agentId => {
+    if (stopped || !agentId) return;
+    try {
+      const cfg = read();
+      if (!cfg?.state_dir) return;
+      sockCall(cfg.state_dir, "hook agent-idle", { agentId }, { timeoutMs: 2000 }).catch(() => {});
+    } catch {}
+  };
+
+  const offTurn = server.addHook("agent.turn.after", async event => {
+    try { notifyIdle(event?.agentId ?? event?.agent?.id); } catch {}
+  });
+  const offClose = server.addHook("agent.close.after", async event => {
+    try { notifyIdle(event?.agentId ?? event?.agent?.id); } catch {}
+  });
+
+  return async () => {
+    stopped = true;
+    abort.abort();
+    if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+    offOpen();
+    offTurn();
+    offClose();
+    if (child) {
+      const target = child;
+      try { target.stdin?.end(); } catch {}
+      const sigTimer = setTimeout(() => { try { target.kill("SIGTERM"); } catch {} }, 1000);
+      const killTimer = setTimeout(() => { try { target.kill("SIGKILL"); } catch {} }, 3000);
+      await Promise.race([childExitPromise, new Promise(r => setTimeout(r, 3500))]);
+      clearTimeout(sigTimer);
+      clearTimeout(killTimer);
+    }
+  };
 }

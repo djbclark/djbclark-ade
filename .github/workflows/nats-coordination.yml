@@ -19,6 +19,13 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: lts/*
+      - name: Harden runner Node binary permissions (Ubuntu image ships /opt 0777)
+        run: |
+          set -eu
+          node_bin="$(readlink -f "$(command -v node)")"
+          sudo chown root:root "$node_bin" "$(dirname "$node_bin")"
+          sudo chmod 0755 "$node_bin" "$(dirname "$node_bin")"
+          stat -L -c '%a %U:%G %F' "$node_bin"
       - name: Install current released server
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,6 +90,13 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: lts/*
+      - name: Harden runner Node binary permissions (Ubuntu image ships /opt 0777)
+        run: |
+          set -eu
+          node_bin="$(readlink -f "$(command -v node)")"
+          sudo chown root:root "$node_bin" "$(dirname "$node_bin")"
+          sudo chmod 0755 "$node_bin" "$(dirname "$node_bin")"
+          stat -L -c '%a %U:%G %F' "$node_bin"
       - name: Resolve current released Paseo without provider calls
         run: |
           timeout 300 npm install --prefix "$RUNNER_TEMP/paseo-loader" --ignore-scripts --no-audit --no-fund @getpaseo/server@latest
