@@ -748,3 +748,228 @@ def test_lead_ack_worker_archived_mid_wait_skips_prompt_ack(tmp_path):
     assert "archived during wait" in result["warning"]
 
 
+# --- #1190: --lead-ack waits for post-ack idle so immediate archive does not race ---------------------------
+
+
+def test_lead_ack_waits_for_post_ack_running_then_idle(tmp_path):
+    """After a queued prompt ack, wait through quiet batching -> running -> idle before returning."""
+    done_file = tmp_path / "settle.done"
+    done_file.write_text("DONE\n")
+    state_log = tmp_path / "inspect_calls.txt"
+    state_log.write_text("0")
+
+    # Sequence of agent inspect statuses:
+    # 1: initial archive check (idle)
+    # 2: pre-send wait_for_idle (idle)
+    # 3: post-ack poll 1 (still idle during Paseo's 2s quiet queue)
+    # 4: post-ack poll 2 (running — worker woke to ingest ack)
+    # 5: post-ack poll 3 (running — still ingesting)
+    # 6: post-ack poll 4 (idle — settled and ready to archive!)
+    statuses = ["idle", "idle", "idle", "running", "running", "idle"]
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(state_log)!r})\n"
+        f"statuses = {statuses!r}\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    idx = int(cpath.read_text())\n"
+        "    cpath.write_text(str(idx + 1))\n"
+        "    st = statuses[min(idx, len(statuses) - 1)]\n"
+        "    print(json.dumps({'Id': sys.argv[3], 'Status': st, 'Archived': False}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:3] == ['send', '--json']:\n"
+        "    print(json.dumps({'status': 'queued'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(
+        worker=SENDER,
+        msg_id=TEST_MSG_ID,
+        done=done_file,
+        timeout=5.0,
+        post_ack_timeout=5.0,
+        post_ack_wake_window=1.0,
+        post_ack_poll_interval=0.01,
+        paseo=str(fake_paseo),
+    )
+    assert rc == 0
+    assert result["status"] == "acked"
+    assert result["routes"] == ["disk", "prompt"]
+    assert result["post_ack_settled"] is True
+    assert "warning" not in result
+    assert int(state_log.read_text()) == len(statuses)
+
+
+def test_lead_ack_post_ack_timeout_warns_without_failing_ack(tmp_path):
+    """If the worker stays running past post_ack_timeout, report post_ack_settled=False + warning, exit 0."""
+    done_file = tmp_path / "slow.done"
+    done_file.write_text("DONE\n")
+    state_log = tmp_path / "inspect_calls.txt"
+    state_log.write_text("0")
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(state_log)!r})\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    idx = int(cpath.read_text())\n"
+        "    cpath.write_text(str(idx + 1))\n"
+        "    st = 'idle' if idx < 2 else 'running'\n"
+        "    print(json.dumps({'Id': sys.argv[3], 'Status': st, 'Archived': False}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:3] == ['send', '--json']:\n"
+        "    print(json.dumps({'status': 'sent'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(
+        worker=SENDER,
+        msg_id=TEST_MSG_ID,
+        done=done_file,
+        timeout=5.0,
+        post_ack_timeout=0.08,
+        post_ack_wake_window=0.04,
+        post_ack_poll_interval=0.01,
+        paseo=str(fake_paseo),
+    )
+    assert rc == 0
+    assert result["status"] == "acked"
+    assert result["routes"] == ["disk", "prompt"]
+    assert result["post_ack_settled"] is False
+    assert "did not return to idle after prompt ack" in result["warning"]
+
+
+def test_lead_ack_cli_no_wait_post_ack_skips_post_ack_inspect(tmp_path):
+    """--no-wait-post-ack skips the post-ack settle loop completely."""
+    done_file = tmp_path / "nowait.done"
+    done_file.write_text("DONE\n")
+    events_log = tmp_path / "events.txt"
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"epath = Path({str(events_log)!r})\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    with epath.open('a') as f: f.write('inspect\\n')\n"
+        "    print(json.dumps({'Id': sys.argv[3], 'Status': 'idle', 'Archived': False}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:3] == ['send', '--json']:\n"
+        "    with epath.open('a') as f: f.write('send\\n')\n"
+        "    print(json.dumps({'status': 'queued'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    r = run_cli(
+        "--lead-ack",
+        "--worker",
+        SENDER,
+        "--msg-id",
+        TEST_MSG_ID,
+        "--done",
+        str(done_file),
+        "--no-wait-post-ack",
+        "--paseo",
+        str(fake_paseo),
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["status"] == "acked"
+    assert out["routes"] == ["disk", "prompt"]
+    assert "post_ack_settled" not in out
+    events = events_log.read_text().splitlines()
+    assert events[-1] == "send", f"expected no post-ack inspect calls after send, got {events}"
+
+
+def test_lead_ack_completed_delivery_status_settles_immediately(tmp_path):
+    """When paseo send reports status=completed, no extra post-ack inspect poll is needed."""
+    done_file = tmp_path / "done_completed.done"
+    done_file.write_text("DONE\n")
+    state_log = tmp_path / "inspect_calls.txt"
+    state_log.write_text("0")
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(state_log)!r})\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    idx = int(cpath.read_text())\n"
+        "    cpath.write_text(str(idx + 1))\n"
+        "    print(json.dumps({'Id': sys.argv[3], 'Status': 'idle', 'Archived': False}))\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:3] == ['send', '--json']:\n"
+        "    print(json.dumps({'status': 'completed'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(
+        worker=SENDER,
+        msg_id=TEST_MSG_ID,
+        done=done_file,
+        timeout=5.0,
+        paseo=str(fake_paseo),
+    )
+    assert rc == 0
+    assert result["post_ack_settled"] is True
+    assert int(state_log.read_text()) == 2
+
+
+def test_lead_ack_post_ack_inspect_failure_fails_closed(tmp_path):
+    """If inspect fails during post-ack settle, report post_ack_settled=False + warning."""
+    done_file = tmp_path / "err.done"
+    done_file.write_text("DONE\n")
+    state_log = tmp_path / "inspect_calls.txt"
+    state_log.write_text("0")
+
+    fake_paseo = tmp_path / "fake_paseo"
+    fake_paseo.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"cpath = Path({str(state_log)!r})\n"
+        "if sys.argv[1:3] == ['agent', 'inspect']:\n"
+        "    idx = int(cpath.read_text())\n"
+        "    cpath.write_text(str(idx + 1))\n"
+        "    if idx < 2:\n"
+        "        print(json.dumps({'Id': sys.argv[3], 'Status': 'idle', 'Archived': False}))\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "if sys.argv[1:3] == ['send', '--json']:\n"
+        "    print(json.dumps({'status': 'sent'}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    fake_paseo.chmod(0o755)
+
+    rc, result = mod.lead_ack(
+        worker=SENDER,
+        msg_id=TEST_MSG_ID,
+        done=done_file,
+        timeout=5.0,
+        post_ack_timeout=5.0,
+        post_ack_wake_window=0.05,
+        post_ack_poll_interval=0.01,
+        paseo=str(fake_paseo),
+    )
+    assert rc == 0
+    assert result["post_ack_settled"] is False
+    assert "did not return to idle after prompt ack" in result["warning"]
+
+
+

@@ -222,7 +222,13 @@ root="$(run_preflight)"
 if [ "$staged" -eq 1 ]; then
   mapfile -t changed < <(git diff --cached --name-only --diff-filter=d)
 else
-  mapfile -t changed < <({ git diff --name-only --diff-filter=d HEAD -- "$@"; git ls-files --full-name -o --exclude-standard -- "$@"; } | sort -u)
+  if git rev-parse --verify --quiet HEAD >/dev/null; then
+    mapfile -t changed < <({ git diff --name-only --diff-filter=d HEAD -- "$@"; git ls-files --full-name -o --exclude-standard -- "$@"; } | sort -u)
+  else
+    # Unborn HEAD (#1190): collect staged and untracked files under the given pathspecs,
+    # filtering out entries deleted from the working tree so pre-commit checks every live staged file.
+    mapfile -t changed < <({ git ls-files --full-name --cached -- "$@"; git ls-files --full-name -o --exclude-standard -- "$@"; } | sort -u | while IFS= read -r f; do { [ -e "$root/$f" ] || [ -L "$root/$f" ]; } && printf '%s\n' "$f"; done)
+  fi
 fi
 
 if [ "${#changed[@]}" -gt 0 ] && [ -f "$root/.pre-commit-config.yaml" ] && command -v pre-commit >/dev/null 2>&1; then
