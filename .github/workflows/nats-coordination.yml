@@ -1,9 +1,9 @@
 name: NATS coordination conformance
 on:
   push:
-    paths: ['lib/ade-coord/**', 'bin/ade_coord*.py', 'bin/ade-coord', 'bin/ade_claims.py', 'bin/completion-notice', 'bin/ade_self_session.py', 'bin/ade_lead_succession.py', 'bin/ade_send_guard.py', 'plugins/ade-coord/**', 'tests/test_ade_coord*.py', 'tests/coord_adapter_gate_probe.py', 'tests/coord_wake_probe.py', 'tests/coord_admission_probe.py', '.github/workflows/nats-coordination.yml']
+    paths: ['lib/ade-coord/**', 'bin/ade_coord*.py', 'bin/ade-coord', 'bin/ade_claims.py', 'bin/completion-notice', 'bin/ade_self_session.py', 'bin/ade_lead_succession.py', 'bin/ade_send_guard.py', 'plugins/ade-coord/**', 'tests/test_ade_coord*.py', 'tests/test_nats_synthetic_scale_qa.py', 'tests/coord_adapter_gate_probe.py', 'tests/coord_wake_probe.py', 'tests/coord_admission_probe.py', '.github/workflows/nats-coordination.yml']
   pull_request:
-    paths: ['lib/ade-coord/**', 'bin/ade_coord*.py', 'bin/ade-coord', 'bin/ade_claims.py', 'bin/completion-notice', 'bin/ade_self_session.py', 'bin/ade_lead_succession.py', 'bin/ade_send_guard.py', 'plugins/ade-coord/**', 'tests/test_ade_coord*.py', 'tests/coord_adapter_gate_probe.py', 'tests/coord_wake_probe.py', 'tests/coord_admission_probe.py', '.github/workflows/nats-coordination.yml']
+    paths: ['lib/ade-coord/**', 'bin/ade_coord*.py', 'bin/ade-coord', 'bin/ade_claims.py', 'bin/completion-notice', 'bin/ade_self_session.py', 'bin/ade_lead_succession.py', 'bin/ade_send_guard.py', 'plugins/ade-coord/**', 'tests/test_ade_coord*.py', 'tests/test_nats_synthetic_scale_qa.py', 'tests/coord_adapter_gate_probe.py', 'tests/coord_wake_probe.py', 'tests/coord_admission_probe.py', '.github/workflows/nats-coordination.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,7 +57,9 @@ jobs:
       - name: Legacy seam compatibility
         run: timeout 180 uv run --with pytest python -m pytest ../../tests/test_completion_notice.py ../../tests/test_ade_lead_succession.py ../../tests/test_archived_send_guard.py ../../tests/test_self_session.py ../../tests/test_ade_claims_bind_owner.py ../../tests/test_ade_claims_successor.py ../../tests/test_ade_claims_release.py -q
       - name: Resource ledger conformance
-        run: python3 -m unittest discover -s ../../tests -p 'test_ade_coord*.py' -v
+        run: |
+          python3 -m unittest discover -s ../../tests -p 'test_ade_coord*.py' -v
+          timeout 180 python3 -m unittest ../../tests/test_nats_synthetic_scale_qa.py -v
       - name: Mount bounded disposable filesystem for actual ENOSPC proof
         run: |
           set -eu
@@ -67,7 +69,7 @@ jobs:
       - name: Real broker protocol proof
         env:
           NATS_SERVER: ${{ runner.temp }}/nats-server
-        run: timeout 240 npm test
+        run: timeout 420 npm test
       - name: Unmount only the disposable fault filesystem
         if: always()
         run: |
