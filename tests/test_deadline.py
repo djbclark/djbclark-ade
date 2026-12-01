@@ -1354,11 +1354,27 @@ def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
     # Exact new UTC-prefixed match
     assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:15 2026") is True
     # Legacy unprefixed UTC record (written by a TZ=UTC worker before upgrade)
-    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026") is True
-    # Legacy unprefixed host-local record (written under system local TZ before upgrade)
     from datetime import datetime, timezone
-    dt_local = datetime(2026, 12, 1, 15, 42, 15, tzinfo=timezone.utc).astimezone()
-    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", dl._format_lstart(dt_local)) is True
+    started_epoch = datetime(2026, 12, 1, 15, 42, 16, tzinfo=timezone.utc).timestamp()
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026", not_after=started_epoch) is True
+    # Legacy unprefixed host-local record tested explicitly under off-UTC TZ so UTC CI runners exercise local conversion
+    orig_tz = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "America/New_York"
+        if hasattr(time, "tzset"):
+            time.tzset()
+        dt_local = datetime(2026, 12, 1, 15, 42, 15, tzinfo=timezone.utc).astimezone()
+        assert dl._format_lstart(dt_local) == "Tue Dec 1 10:42:15 2026"
+        assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 10:42:15 2026", not_after=started_epoch) is True
+        # L1 hardening: PID reused +5h later (after started_epoch) MUST NOT match legacy unprefixed token
+        assert dl.same_start("UTC:Tue Dec 1 20:42:15 2026", "Tue Dec 1 15:42:15 2026", not_after=started_epoch) is False
+    finally:
+        if orig_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = orig_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
     # Genuine PID reuse (different instant) MUST NOT match
     assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:16 2026") is False
     assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:16 2026") is False
@@ -1367,6 +1383,7 @@ def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
     # End-to-end target_status / registrar_alive / holder_gone stay alive on cross-TZ legacy record
     rec = {
         "name": "admit-wait-49388", "kind": "run", "pid": 49441, "pgid": None,
+        "started": started_epoch,
         "pid_start": "Tue Dec 1 15:42:15 2026",
         "registrar_pid": 49407, "registrar_start": "Tue Dec 1 15:42:15 2026",
         "holder_pid": 48818, "holder_start": "Tue Dec 1 15:42:15 2026",

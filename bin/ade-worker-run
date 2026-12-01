@@ -35,7 +35,8 @@ ade.placement=main, ade.box=LEAD.
 Tab names: concise `worker <slice>` (or `other <slice>`) plus ` [wt: <worktree dir>]` when --worktree DIR names the worktree the
 worker writes in or --cwd is a linked worktree (a display hint, shortened to fit 100 characters; the brief still carries the path).
 Every launch carries `--label ade.lead=<lead>`, `--label slice=<NAME>`, `--label ade.box=<LEAD|WORKER|OTHER>`, and `--label ade.repo=<repo>`.
-One JSON line goes to stdout: {agentId, workspaceId, windowName, tabName} (plus reportPath and donePath unless --no-footer).
+One JSON line goes to stdout: {agentId, workspaceId, windowName, tabName} (plus reportPath and donePath unless --no-footer;
+plus claimId and claimAction ("bound"|"delegated") or claimError when a worktree claim handover ran).
 Pass --no-wait to paseo. The last `--` argument (the brief) gets one line appended: `Also follow every item of <repo root>/docs/
 dispatch-footer.md.` (skipped by --no-footer; refused when the last argument is not recognisably the brief). A `Footer values:` line
 always follows it and fills {lead}, {report}, {done}, {inbox} and {replies}. A report path the brief LABELS (a line-start `Report:`/
@@ -1469,7 +1470,7 @@ def launch(opts, rest: list[str]) -> int:
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                   if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
-    claim_plan = plan_claim_handover(claim_path, lead, rebind_claim=bool(opts.rebind_claim))
+    claim_plan = plan_claim_handover(claim_path, lead, rebind_claim=bool(getattr(opts, "rebind_claim", False)))
     lock = lock_for(lead)  # held to the end: launches and archive-window of one lead serialize (paseo run --no-wait is quick)
     try:
         rename_to = None
