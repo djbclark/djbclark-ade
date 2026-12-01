@@ -1,0 +1,1185 @@
+"""Tests for Issue #1143: automatic /loose & LEAD lifecycle decisions, per-handoff route/floor
+evaluation, Astra step-down, and canonical YAML `goal:` serialization/validation alignment."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "bin"))
+sys.path.insert(0, str(REPO / "claude" / "hooks" / "handoff-tools"))
+
+import ade_handoff_verify as ahv  # noqa: E402
+import ade_lifecycle as alc  # noqa: E402
+import ade_self_session as ass  # noqa: E402
+import session_log  # noqa: E402
+
+
+def _planner_from_map(mapping):
+    """Build a deterministic fake route_planner `(kind, excluded) -> plan_json`."""
+    def _plan(kind, excluded):
+        for candidate in mapping.get(kind, []):
+            svc = candidate.get("service")
+            if svc is None or svc not in excluded:
+                return {
+                    "stale": candidate.get("stale", False),
+                    "slices": [candidate],
+                }
+        return {"stale": False, "slices": [{"service": None, "why": "no eligible pool"}]}
+    return _plan
+
+
+# ------------------------------------------------------------------ 1. Core lifecycle scenarios
+
+
+def test_81pct_external_waits_astra_lead_auto_hands_off_to_cheaper_qualified_lead():
+    """Representative case 1: ~81% context, mostly external waits on Astra high -> auto handoff
+    to cheaper qualified lead (never Astra), with observable cost/route/floor telemetry."""
+    planner = _planner_from_map({
+        "bulk": [
+            {
+                "service": "antigravity-carbon",
+                "agent": "antigravity",
+                "model": "gemini-4-carbon --effort medium",
+                "remaining": 82.0,
+                "why": "cheaper qualified watch/coordination pool",
+            }
+        ],
+    })
+    dec = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=81.0,
+        context_tokens=216_000,
+        context_ceiling=267_000,
+        open_items_count=2,
+        active_claims_count=1,
+        current_provider="codex",
+        current_model="gpt-6.2-astra",
+        current_thinking="high",
+        cwd=REPO,
+        lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
+        route_planner=planner,
+        quota_snapshot={"antigravity-carbon": {"remaining": 82.0}},
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["safety_invariants"]["operator_prompt_required"] is False
+    assert dec["safety_invariants"]["never_auto_astra"] is True
+    assert dec["safety_invariants"]["require_ack_before_archive"] is True
+    assert dec["safety_invariants"]["no_force_archive"] is True
+    assert dec["cost_comparison"]["transfer_cheaper_than_compaction"] is True
+    sel = dec["recommended_route"]
+    assert sel["provider"] == "antigravity"
+    assert sel["model"] == "gemini-4-carbon"
+    assert sel["thinking"] == "low"  # capped from medium -> low for external_waits
+    assert sel["cost_tier"] == "economy"
+    assert sel["effective_floor_pct"] >= 15.0
+    assert sel["floor_source"]
+    assert dec["recommended_handoff_args"] == ["--work-profile", "external_waits", "--quiesced"]
+
+
+def test_fresh_successor_keeps_working_without_redundant_handoff():
+    """Representative case 2: fresh successor with healthy context keeps working."""
+    dec = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=18.0,
+        fresh_successor=True,
+        open_items_count=3,
+        current_provider="claude",
+        current_model="claude-sonnet-5-5",
+        cwd=REPO,
+    )
+    assert dec["decision"] == "keep_working"
+    assert dec["reason_code"] == "fresh-successor-healthy-context"
+    assert dec["recommended_route"] is None
+
+
+def test_complex_inflight_work_at_81pct_keeps_working_not_blind_cutoff():
+    """Representative case 3: ~81% is NOT an unconditional trigger; complex in-flight work
+    preserves working knowledge below the compaction wall, and active transactions never transfer mid-flight."""
+    dec_complex = alc.evaluate_lifecycle(
+        work_profile="complex_code",
+        context_pct=81.0,
+        open_items_count=1,
+        current_provider="claude",
+        current_model="claude-opus-5-5",
+        current_thinking="high",
+        cwd=REPO,
+    )
+    assert dec_complex["decision"] == "keep_working"
+    assert dec_complex["reason_code"] == "preserve-complex-working-knowledge"
+    assert dec_complex["cost_comparison"]["transfer_cheaper_than_compaction"] is False
+
+    dec_tx = alc.evaluate_lifecycle(
+        work_profile="routine_code",
+        context_pct=81.0,
+        active_transactions=True,
+        open_items_count=1,
+        cwd=REPO,
+    )
+    assert dec_tx["decision"] == "keep_working"
+    assert dec_tx["reason_code"] == "active-transactions-in-flight"
+
+    dec_tx_wall = alc.evaluate_lifecycle(
+        work_profile="routine_code",
+        context_pct=90.0,
+        active_transactions=True,
+        open_items_count=1,
+        cwd=REPO,
+    )
+    assert dec_tx_wall["decision"] == "compact"
+    assert dec_tx_wall["reason_code"] == "active-transactions-at-compaction-wall"
+
+
+def test_effective_router_floor_codex_20pct_below_25pct_judgment_floor_and_stale_fail_closed():
+    """Representative case 4 + SecretSpec finding #1: aiuse display floor (5%) vs actual router
+    floor (25% for codex:judgment) is computed and surfaced; unavailable/below-floor/stale pools fail closed."""
+    fl = alc.effective_pool_floor(
+        "codex",
+        "judgment",
+        cwd=REPO,
+        quota_info={"remaining": 20.0, "display_floor": 5.0},
+    )
+    assert fl["effective_floor_pct"] == 25.0
+    assert "estimate_floor" in fl["floor_source"]
+    assert fl["display_floor_pct"] == 5.0
+    assert fl["below_floor"] is True
+    assert fl["eligible"] is False
+
+    # Router only returns codex at 20% on judgment -> rejected for below-effective-router-floor!
+    planner_below = _planner_from_map({
+        "judgment": [
+            {
+                "service": "codex",
+                "agent": "codex",
+                "model": "gpt-6.1-sol --effort high",
+                "remaining": 20.0,
+            }
+        ],
+    })
+    dec_below = alc.evaluate_lifecycle(
+        work_profile="security_review",
+        context_pct=89.0,  # at wall, but no eligible successor -> compact instead of bad launch
+        current_provider="claude",
+        current_model="claude-opus-5-5",
+        cwd=REPO,
+        route_planner=planner_below,
+        quota_snapshot={"codex": {"remaining": 20.0, "display_floor": 5.0}},
+    )
+    assert dec_below["decision"] == "compact"
+    evals = dec_below["route_evaluation"]["candidates_evaluated"]
+    assert any(
+        c.get("service") == "codex"
+        and c.get("effective_floor_pct") == 25.0
+        and "below-effective-router-floor" in (c.get("reject_reason") or "")
+        for c in evals
+    )
+
+    # At 81% with stale snapshot -> fails closed to keep_working (`quota-snapshot-stale`).
+    planner_stale = _planner_from_map({
+        "bulk": [{"stale": True, "service": "antigravity-carbon", "agent": "antigravity", "model": "gemini-4-carbon"}],
+        "code": [{"stale": True, "service": "claude", "agent": "claude", "model": "claude-sonnet-5-5"}],
+        "judgment": [{"stale": True, "service": "claude", "agent": "claude", "model": "claude-opus-5-5"}],
+    })
+    dec_stale = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=81.0,
+        cwd=REPO,
+        route_planner=planner_stale,
+    )
+    assert dec_stale["decision"] == "keep_working"
+    assert dec_stale["reason_code"] == "quota-snapshot-stale"
+
+
+def test_auto_route_rejects_frontier_astra_and_falls_back_to_next_eligible_pool():
+    """Automatic handoff routing MUST NEVER select `astra` or `fable`, skipping them cleanly."""
+    planner = _planner_from_map({
+        "judgment": [
+            {
+                "service": "codex",
+                "agent": "codex",
+                "model": "gpt-6.2-astra --effort high",
+                "remaining": 90.0,
+            },
+            {
+                "service": "claude",
+                "agent": "claude",
+                "model": "claude-opus-5-5 --effort high",
+                "remaining": 60.0,
+            },
+        ],
+    })
+    route_eval = alc.evaluate_handoff_route(
+        "security_review",
+        cwd=REPO,
+        lead_id="da998a19-1776-433d-8ac2-eaefdfa5d6da",
+        route_planner=planner,
+        quota_snapshot={"codex": {"remaining": 90.0}, "claude": {"remaining": 60.0}},
+    )
+    assert route_eval["eligible"] is True
+    assert route_eval["selected"]["service"] == "claude"
+    assert route_eval["selected"]["model"] == "claude-opus-5-5"
+    rejected = [c for c in route_eval["candidates_evaluated"] if not c["accepted"]]
+    assert any(c["reject_reason"] == "frontier-model-disallowed-on-auto-handoff" for c in rejected)
+
+
+def test_standing_watcher_never_finishes_while_clean_non_standing_session_finishes():
+    """Standing roles (`WATCH all`, `load-watcher`) never get `finish_archive`; clean completed sessions do."""
+    dec_watch = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        standing_role="WATCH all",
+        cwd=REPO,
+    )
+    assert dec_watch["decision"] == "keep_working"
+    assert dec_watch["safety_invariants"]["standing_role_preserved"] is True
+
+    dec_done = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        standing_role=None,
+        cwd=REPO,
+    )
+    assert dec_done["decision"] == "finish_archive"
+    assert dec_done["reason_code"] == "work-complete-clean-finish"
+
+    dec_sub = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=92.0,
+        open_items_count=0,
+        active_claims_count=0,
+        is_top_level=False,
+        cwd=REPO,
+    )
+    assert dec_sub["decision"] == "keep_working"
+    assert dec_sub["reason_code"] == "non-top-level-session"
+
+
+# ------------------------------------------------------------------ 2. Actual CLI & Service.handoff entry points
+
+
+def test_cli_ade_self_session_lifecycle_records_0600_jsonl(tmp_path):
+    """Exercise the actual `bin/ade-self-session lifecycle --record-decision` CLI entry point."""
+    state_dir = tmp_path / "self-session-state"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+    }
+    proc = subprocess.run(
+        [
+            str(REPO / "bin" / "ade-self-session"),
+            "--state-dir",
+            str(state_dir),
+            "--paseo-home",
+            str(tmp_path / "paseo"),
+            "lifecycle",
+            "--work-profile",
+            "done",
+            "--context-pct",
+            "25",
+            "--open-items",
+            "0",
+            "--active-claims",
+            "0",
+            "--record-decision",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["decision"] == "finish_archive"
+    log_path = Path(out["decision_log"])
+    assert log_path.exists()
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0]["decision"] == "finish_archive"
+
+
+def test_handoff_work_profile_and_astra_stepdown_preserve_unattended_mode_and_require_ack(tmp_path):
+    """End-to-end `Service.handoff` test:
+    (a) `--work-profile external_waits` steps down Astra high -> cheaper qualified lead with unattended mode,
+        records observable `lifecycle_routing`, and stays `awaiting-ack` (no archive before ack).
+    (b) Plain `handoff()` without `--work-profile` on an Astra predecessor also refuses to inherit Astra
+        automatically and steps down cleanly."""
+    pred_id = "716ecf0f-8dc1-41a4-aa1b-51c013a58a77"
+    succ_id = "691a0507-48ef-4307-aacf-bbbe02257086"
+    ws_id = "wks_303bcdb2c0de6f2c"
+    paseo_home = tmp_path / "paseo"
+    (paseo_home / "agents").mkdir(parents=True)
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    chk = tmp_path / "HANDOFF_test_2026-12-01_a1b2.md"
+    chk.write_text("---\nschema_version: 1\nhandoff_id: a1b2\n---\n\n## The Goal\nKeep CI green.\n", encoding="utf-8")
+
+    created_args = []
+
+    def fake_runner(argv, **kwargs):
+        if len(argv) >= 2 and Path(argv[1]).name == "route_agent.py":
+            plan = {
+                "stale": False,
+                "slices": [
+                    {
+                        "service": "claude",
+                        "agent": "claude",
+                        "model": "claude-sonnet-5-5 --effort high",
+                        "remaining": 75.0,
+                        "why": "cheaper qualified lead for external waits",
+                    }
+                ],
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(plan), stderr="")
+        if argv[0] == "paseo":
+            # Strip leading `--home DIR` and `--json` inserted by Service.native().
+            rest = list(argv[1:])
+            if len(rest) >= 2 and rest[0] == "--home":
+                rest = rest[2:]
+            if rest and rest[0] == "--json":
+                rest = rest[1:]
+            sub = rest[:2]
+            if sub == ["agent", "inspect"]:
+                target = rest[2]
+                if target == pred_id:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "Id": pred_id,
+                            "Provider": "codex",
+                            "Model": "gpt-6.2-astra",
+                            "Thinking": "high",
+                            "Cwd": str(work_dir),
+                            "Title": "LEAD SecretSpec",
+                            "Status": "running",
+                            "Archived": False,
+                            "PendingPermissions": [],
+                            "CurrentModeId": "full-access",
+                            "AvailableModes": [{"id": "full-access"}],
+                            "WorkspaceId": ws_id,
+                            "Labels": {},
+                        }),
+                        stderr="",
+                    )
+                if target == succ_id:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "Id": succ_id,
+                            "Provider": "claude",
+                            "Model": "claude-sonnet-5-5",
+                            "Thinking": "low",
+                            "Cwd": str(work_dir),
+                            "Title": "LEAD SecretSpec",
+                            "Status": "idle",
+                            "Archived": False,
+                            "PendingPermissions": [],
+                            "CurrentModeId": "bypassPermissions",
+                            "AvailableModes": [{"id": "bypassPermissions"}],
+                            "WorkspaceId": ws_id,
+                            "ParentAgentId": None,
+                        }),
+                        stderr="",
+                    )
+            if sub == ["workspace", "ls"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"id": ws_id}]), stderr="")
+            if sub == ["provider", "ls"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([
+                        {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                        {"provider": "codex", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                    ]),
+                    stderr="",
+                )
+            if sub == ["agent", "update"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
+            if sub == ["agent", "run"]:
+                created_args.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"agentId": succ_id}), stderr="")
+        if argv[0] == "git" and "rev-parse" in argv:
+            return SimpleNamespace(returncode=128, stdout="", stderr="fatal: not a git repository (or any of the parent directories): .git")
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    env = {
+        "PASEO_AGENT_ID": pred_id,
+        "PASEO_WORKSPACE_ID": ws_id,
+        "PASEO_HOME": str(paseo_home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    svc = ass.Service(
+        tmp_path / "state1",
+        paseo_home,
+        env=env,
+        runner=fake_runner,
+        planner=lambda provider, _cat, requested=None: {
+            "status": "ready",
+            "provider": provider,
+            "mode_id": "bypassPermissions" if provider == "claude" else "full-access",
+            "mechanism": "mode-id",
+            "evidence": "catalog",
+            "provider_options": {},
+        },
+        verifier=lambda _plan, _row: {"ok": True},
+        quota_checker=lambda p, m, c: {"pool": "codex", "remaining": 80.0, "floor": 25.0, "scarce": False, "window": None},
+    )
+    rec = svc.handoff(chk, quiesced=True, work_profile="external_waits")
+    assert rec["status"] == "awaiting-ack"  # never archived before successor accept
+    assert rec["provider"] == "claude"
+    assert rec["model"] == "claude-sonnet-5-5"
+    assert rec["thinking"] == "low"
+    assert rec["predecessor_provider"] == "codex"
+    assert rec["predecessor_model"] == "gpt-6.2-astra"
+    assert rec["lifecycle_routing"]["work_profile"] == "external_waits"
+    assert rec["lifecycle_routing"]["stepped_down_cost"] is True
+    assert rec["mode_plan"]["mode_id"] == "bypassPermissions"
+
+    # Plain handoff() without --work-profile on Astra predecessor also steps down (never inherits Astra).
+    svc2 = ass.Service(
+        tmp_path / "state2",
+        paseo_home,
+        env=env,
+        runner=fake_runner,
+        planner=lambda provider, _cat, requested=None: {
+            "status": "ready",
+            "provider": provider,
+            "mode_id": "bypassPermissions" if provider == "claude" else "full-access",
+            "mechanism": "mode-id",
+            "evidence": "catalog",
+            "provider_options": {},
+        },
+        verifier=lambda _plan, _row: {"ok": True},
+        quota_checker=lambda p, m, c: {"pool": "codex", "remaining": 80.0, "floor": 25.0, "scarce": False, "window": None},
+    )
+    # Use medium thinking on coordination step-down (fake inspect checks Thinking when set).
+    orig_runner = fake_runner
+    def fake_runner_coord(argv, **kwargs):
+        res = orig_runner(argv, **kwargs)
+        rest = list(argv[1:])
+        if len(rest) >= 2 and rest[0] == "--home":
+            rest = rest[2:]
+        if rest and rest[0] == "--json":
+            rest = rest[1:]
+        if argv[0] == "paseo" and rest[:2] == ["agent", "inspect"] and rest[2] == succ_id:
+            d = json.loads(res.stdout)
+            d["Thinking"] = "medium"
+            return SimpleNamespace(returncode=0, stdout=json.dumps(d), stderr="")
+        return res
+
+    svc2.runner = fake_runner_coord
+    rec2 = svc2.handoff(chk, quiesced=True)
+    assert rec2["provider"] == "claude"
+    assert rec2["model"] == "claude-sonnet-5-5"
+    assert "frontier-model-stepdown" in rec2["lifecycle_routing"]["reason"]
+
+
+# ------------------------------------------------------------------ 3. Canonical YAML goal round-trip (finding #2)
+
+
+def test_canonical_yaml_long_goal_roundtrip_across_session_log_verify_and_self_session(tmp_path):
+    """SecretSpec finding #2 (checkpoint f312): long (>120 char) single-line goal rendered by
+    `session_log.render_frontmatter` must stay single-line and pass BOTH `ade-handoff-verify`
+    and `ade_self_session.checkpoint_frontmatter_goal` verbatim."""
+    long_goal = (
+        "Finish upstream SecretSpec PR 19 CI verification, coordinate shared ADE CI runner capacity "
+        "fallback contract on issue 20, and keep all host security gates fail-closed without regressions."
+    )
+    assert len(long_goal) > 120
+    fm = {
+        "schema_version": 1,
+        "handoff_id": "f312",
+        "lineage": "root",
+        "repo": "sudo-secretspec",
+        "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z",
+        "goal": long_goal,
+    }
+    rendered_fm = session_log.render_frontmatter(fm)
+    # Must NOT wrap `goal:` across multiple lines.
+    goal_lines = [ln for ln in rendered_fm.splitlines() if ln.startswith("goal:")]
+    assert len(goal_lines) == 1
+    assert long_goal in goal_lines[0]
+
+    body = (
+        "\n## The Goal\nKeep SecretSpec green.\n"
+        "\n## Where We Are\nPR 19 green.\n"
+        "\n## What We Tried\nChecked hosted capacity.\n"
+        "\n## Key Decisions\nUse shared ADE fallback.\n"
+        "\n## Where We're Going\nLink issue 20.\n"
+        "\n## Quick Start\nCheck PR 19.\n"
+    )
+    doc_path = tmp_path / "HANDOFF_f312.md"
+    doc_path.write_text(rendered_fm + body, encoding="utf-8")
+
+    # 1. ade-handoff-verify passes with 0 errors.
+    report = ahv.verify_handoff(doc_path, repo_root=tmp_path)
+    errors = [f for f in report["findings"] if f["severity"] == "error"]
+    assert errors == [], errors
+
+    # 2. ade_self_session.checkpoint_frontmatter_goal extracts verbatim.
+    assert ass.checkpoint_frontmatter_goal(str(doc_path)) == long_goal
+
+
+def test_multiline_unquoted_goal_scalar_refused_by_both_verify_and_self_session(tmp_path):
+    """Both `ade-handoff-verify` and `ade_self_session.checkpoint_frontmatter_goal` reject
+    a multiline unquoted plain scalar on `goal:` while accepting a valid YAML `>` block scalar."""
+    bad_doc = tmp_path / "HANDOFF_bad_goal.md"
+    bad_doc.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: f312\n"
+        "lineage: root\n"
+        "repo: sudo-secretspec\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: line one of a wrapped plain scalar\n"
+        "  line two wrapped by default 80-col yaml dump\n"
+        "---\n"
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n",
+        encoding="utf-8",
+    )
+    bad_report = ahv.verify_handoff(bad_doc, repo_root=tmp_path)
+    assert any(
+        f["code"] == "MALFORMED_FRONTMATTER_VALUE" and "plain scalar" in f["message"]
+        for f in bad_report["findings"]
+    )
+    with pytest.raises(ass.SessionError, match="multi-line unquoted plain scalar"):
+        ass.checkpoint_frontmatter_goal(str(bad_doc))
+
+    # Valid YAML folded block scalar `>` passes BOTH!
+    good_block = tmp_path / "HANDOFF_block_goal.md"
+    good_block.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: f312\n"
+        "lineage: root\n"
+        "repo: sudo-secretspec\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: >-\n"
+        "  line one of a folded scalar\n"
+        "  line two preserved cleanly\n"
+        "---\n"
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n",
+        encoding="utf-8",
+    )
+    good_report = ahv.verify_handoff(good_block, repo_root=tmp_path)
+    findings_ok = [f for f in good_report["findings"] if f["severity"] == "error"]
+    assert findings_ok == [], findings_ok
+    assert ass.checkpoint_frontmatter_goal(str(good_block)) == "line one of a folded scalar line two preserved cleanly"
+
+
+# ------------------------------------------------------------------ 4. /loose and /self-handoff entry points
+
+
+def test_loose_and_self_handoff_skills_wire_automatic_lifecycle_and_route_evaluation():
+    loose_text = (REPO / "skills" / "loose" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ade-self-session lifecycle" in loose_text
+    assert "--work-profile" in loose_text
+    assert "--record-decision" in loose_text
+    assert "effective router floor" in loose_text
+    assert "close by asking: handoff and continue" not in loose_text
+
+    handoff_text = (REPO / "skills" / "self-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    assert "--work-profile" in handoff_text
+    assert "effective router floor" in handoff_text
+    assert "lifecycle_routing" in handoff_text
+
+
+# ------------------------------------------------------------------ 5. R2 Adversary Hardening Tests
+
+
+def test_standing_watcher_real_schema_blocks_finish_and_maps_done_to_external_waits(tmp_path):
+    """H1 + H4: `load-watch watcher show --json` uses `{"channel":"paseo","target":...,"paseo_home":...}`
+    (not `holder`); standing watcher at 85% with `work_profile='done'` must hand off via `external_waits`,
+    never `finish_archive` and never emit invalid `--work-profile done`."""
+    actor = "11111111-1111-4111-8111-111111111111"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "running",
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "load-watch" in cmd and "watcher" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "channel": "paseo",
+                    "target": actor,
+                    "paseo_home": str(paseo_home),
+                }),
+                stderr="",
+            )
+        if "context-watch" in cmd:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([{
+                    "id": actor, "status": "ok",
+                    "pct": 85.0, "tokens": 170000, "ceiling": 200000,
+                    "headroom": 30000, "nudge_growth": 40000,
+                }]),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected command: {argv}")
+
+    env = {
+        "PASEO_AGENT_ID": actor,
+        "PASEO_HOME": str(paseo_home),
+        "LW_STATE_DIR": str(lw_state),
+    }
+    svc = ass.Service(state_dir, paseo_home, runner=runner, env=env)
+    planner = _planner_from_map({
+        "bulk": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-carbon", "remaining": 80.0}],
+        "coordination": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+    })
+    snap = {"antigravity": {"remaining": 80.0, "window": "5h"}}
+    dec = svc.lifecycle(
+        work_profile="done",
+        open_items_count=0,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot=snap,
+    )
+    assert dec["state"]["standing_role"] == "load-watcher"
+    assert dec["decision"] == "handoff"
+    assert dec["context"]["pct"] == 85.0
+    assert dec["recommended_handoff_args"] == ["--work-profile", "external_waits", "--quiesced"]
+    assert dec["recommended_route"]["provider"] == "antigravity"
+    assert dec["recommended_route"]["model"] == "gemini-4-carbon"
+
+
+def test_standing_watcher_corrupt_disk_state_fails_closed_against_finish_archive(tmp_path):
+    """H1: when `load-watch watcher show` exits 1 and disk `watcher.json` is corrupt, fail closed."""
+    actor = "22222222-2222-4222-8222-222222222222"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    (lw_state / "watcher.json").write_text("{corrupt json", encoding="utf-8")
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "running",
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="corrupt watcher")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "watcher-state-unverified"
+    assert dec["decision"] == "keep_working"
+
+
+def test_disk_agent_state_ade_role_blocks_finish_archive(tmp_path):
+    """H1: `ade.role: WATCH all` stored in Paseo's disk JSON (not returned by `agent inspect`)
+    blocks `finish_archive` even when caller passes explicit `--provider` and `--cwd`."""
+    actor = "33333333-3333-4333-8333-333333333333"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    agent_dir = paseo_home / "agents" / "wks_test"
+    state_dir.mkdir()
+    agent_dir.mkdir(parents=True)
+    lw_state.mkdir()
+    (agent_dir / f"{actor}.json").write_text(
+        json.dumps({"id": actor, "labels": {"ade.role": "WATCH all"}}),
+        encoding="utf-8",
+    )
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=40.0,
+        open_items_count=0,
+        active_claims_count=0,
+        current_provider="claude",
+        current_model="opus",
+        cwd=str(tmp_path),
+    )
+    assert dec["state"]["standing_role"] == "WATCH all"
+    assert dec["decision"] == "keep_working"
+
+
+def test_claims_unreadable_blocks_finish_archive():
+    """H1 + M2: unreadable `ade_claims` must never fail open to `finish_archive`."""
+    dec = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        claims_unreadable=True,
+    )
+    assert dec["decision"] == "keep_working"
+    assert "claims" in dec["reason"].lower()
+
+
+def test_automatic_lifecycle_routing_rejects_non_pi_to_pi_modeless_handoff(tmp_path):
+    """H2: automatic routing must omit `explicit_pi_model` so non-Pi -> Pi cross-provider handoffs stay blocked."""
+    actor = "44444444-4444-4444-8444-444444444444"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "pi", "status": "available", "enabled": True, "modes": []},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    # Planner first proposes Pi (must be rejected by mode_verifier!), then falls back to Antigravity.
+    def planner(kind, excluded):
+        if "pi-openrouter" not in excluded:
+            return {
+                "stale": False,
+                "slices": [{"service": "pi-openrouter", "agent": "pi", "model": "openrouter/kimi-k2.5", "remaining": 90.0}],
+            }
+        if "antigravity" not in excluded:
+            return {
+                "stale": False,
+                "slices": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+            }
+        return {"stale": False, "slices": []}
+
+    snap = {"pi-openrouter": {"remaining": 90.0, "window": "5h"}, "antigravity": {"remaining": 80.0, "window": "5h"}}
+    dec = svc.lifecycle(
+        work_profile="external_waits",
+        context_pct=83.0,
+        open_items_count=1,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot=snap,
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["recommended_route"]["provider"] == "antigravity"
+    pi_rejected = [c for c in dec["route_evaluation"]["candidates_evaluated"] if c.get("service") == "pi-openrouter"]
+    assert pi_rejected and (pi_rejected[0].get("reject_reason") or "").startswith("mode-verification-failed:")
+
+
+def test_cap_thinking_none_stays_none_and_auto_route_does_not_leak_predecessor_thinking():
+    """M1 + L4: `cap_thinking_for_profile(None, ...)` returns `None`, never fabricates effort."""
+    for prof in alc.VALID_WORK_PROFILES:
+        assert alc.cap_thinking_for_profile(None, prof) is None
+    assert alc.cap_thinking_for_profile("high", "external_waits") == "low"
+    assert alc.cap_thinking_for_profile("low", "complex_code") == "low"
+
+
+def test_parse_routed_model_spec_rejects_default_wildcards_and_retired():
+    """M1: `_parse_routed_model_spec` enforces concrete provider/model/thinking validation."""
+    assert alc._parse_routed_model_spec("cursor-auto", "default") is None
+    assert alc._parse_routed_model_spec("xai", "grok-*") is None
+    assert alc._parse_routed_model_spec("Claude", "sonnet") is None
+    assert alc._parse_routed_model_spec("opencode", "sonnet") is None
+    assert alc._parse_routed_model_spec("omp", "sonnet") is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort " + "a" * 33) is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort medium") == ("claude", "sonnet", "medium")
+    assert alc._parse_routed_model_spec("pi", "openrouter/kimi-k2.5") == ("pi", "openrouter/kimi-k2.5", None)
+
+
+def test_evaluate_lifecycle_rejects_bool_negative_and_non_finite_inputs():
+    """M2: reject `bool`, negative, and non-finite numeric inputs cleanly with `ValueError`."""
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_tokens=True, context_ceiling=True)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", headroom_tokens=False)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=-5.0)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=float("nan"))
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=float("inf"))
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", open_items_count=-1)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", active_claims_count=-1)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=50.0, auto_compact_wall_pct=float("nan"))
+
+
+def test_record_lifecycle_decision_refuses_symlinks(tmp_path):
+    """M3: `record_lifecycle_decision` refuses symlinks on log and lock paths."""
+    target = tmp_path / "sensitive.txt"
+    target.write_text("do-not-touch", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "lifecycle-decisions.jsonl").symlink_to(target)
+    with pytest.raises(OSError):
+        alc.record_lifecycle_decision(state_dir, {"decision": "keep_working"})
+    assert target.read_text(encoding="utf-8") == "do-not-touch"
+
+
+def test_yaml_goal_alignment_indent_before_chomp_quotes_and_multiline(tmp_path):
+    """M4: `ade-handoff-verify`, `session_log.render_frontmatter`, and `checkpoint_frontmatter_goal`
+    agree on indent-before-chomp (`>2-`), internal quotes (`Fix the bug in "ade_lifecycle.py"`),
+    and multiline `/goal` values."""
+    body = (
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n"
+    )
+    # 1. Indent-before-chomp header `>2-`
+    doc_chomp = tmp_path / "HANDOFF_chomp.md"
+    doc_chomp.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: c101\n"
+        "lineage: root\n"
+        "repo: djbclark-ade\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: >2-\n"
+        "  folded indent\n"
+        "  before chomp\n"
+        "---\n" + body,
+        encoding="utf-8",
+    )
+    rep1 = ahv.verify_handoff(doc_chomp, repo_root=tmp_path)
+    assert [f for f in rep1["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_chomp)) == "folded indent before chomp"
+
+    # 2. Quote-terminated plain scalar emitted by session_log
+    quoted_goal = 'Fix the bug in "ade_lifecycle.py"'
+    fm_q = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c102", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": quoted_goal,
+    })
+    doc_q = tmp_path / "HANDOFF_q.md"
+    doc_q.write_text(fm_q + body, encoding="utf-8")
+    rep2 = ahv.verify_handoff(doc_q, repo_root=tmp_path)
+    assert [f for f in rep2["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_q)) == quoted_goal
+
+    # 3. Multiline goal serialized via YAML `|` block scalar
+    ml_goal = "Line 1: keep CI green\nLine 2: ship Issue #1143"
+    fm_ml = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c103", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": ml_goal,
+    })
+    doc_ml = tmp_path / "HANDOFF_ml.md"
+    doc_ml.write_text(fm_ml + body, encoding="utf-8")
+    rep3 = ahv.verify_handoff(doc_ml, repo_root=tmp_path)
+    assert [f for f in rep3["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_ml)) == ml_goal
+
+
+def test_effective_pool_floor_marks_unmeasured_fail_closed_pool_ineligible():
+    """M5: unmeasured (`remaining is None`) pools with `reserve_floor`/`plenty_kinds`/`fallback_after`
+    must be marked `eligible=False`."""
+    info = alc.effective_pool_floor("codex", "judgment", cwd=REPO, quota_info={})
+    assert info["eligible"] is False
+    assert info["unmeasured_fail_closed"] is True
+
+
+def test_model_cost_tier_economy_before_codex_high():
+    """N1: economy tokens (`luna`, `mini`, `carbon`) stay `economy` even on `codex` with `high` thinking."""
+    assert alc.model_cost_tier("codex", "gpt-5.4-mini", "high") == "economy"
+    assert alc.model_cost_tier("codex", "gpt-5.4-luna", "high") == "economy"
+    assert alc.model_cost_tier("codex", "gpt-5.4", "high") == "high"
+
+
+def test_cli_lifecycle_rejects_invalid_provider_flag(tmp_path):
+    """L2: `bin/ade-self-session lifecycle --provider` validates concrete provider/model identifiers."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)}
+    for bad in ("cursor-auto/default", "opencode/sonnet", "BadUpper/model", "opencode"):
+        proc = subprocess.run(
+            [
+                str(REPO / "bin" / "ade-self-session"),
+                "--state-dir", str(tmp_path / "state"),
+                "--paseo-home", str(tmp_path / "paseo"),
+                "lifecycle", "--work-profile", "done", "--context-pct", "25",
+                "--provider", bad,
+            ],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        assert proc.returncode == 1, f"expected refusal for --provider {bad!r}: {proc.stdout}"
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "blocked"
+
+
+def test_over_ceiling_context_watch_payload_does_not_crash_lifecycle(tmp_path):
+    """R2-H1: `context-watch --json` legitimately reports `pct > 100.0` and `headroom < 0` on
+    over-ceiling sessions; `Service.lifecycle` must hand off (or compact), never crash with `SessionError`."""
+    actor = "55555555-5555-4555-8555-555555555555"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "context-watch" in cmd:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([{
+                    "id": actor, "status": "ok",
+                    "pct": 105.0, "tokens": 210000, "ceiling": 200000,
+                    "headroom": -10000, "nudge_growth": 50000,
+                }]),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    planner = _planner_from_map({
+        "code": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+    })
+    dec = svc.lifecycle(
+        work_profile="coordination",
+        open_items_count=1,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot={"antigravity": {"remaining": 80.0, "window": "5h"}},
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["context"]["pct"] == 105.0
+    assert dec["context"]["headroom_tokens"] == -10000
+    assert dec["context"]["compaction_risk"] == "high"
+
+
+def test_chain_identity_labels_ade_role_blocks_finish_archive_without_disk_labels(tmp_path):
+    """R2-M1: handed-off standing watcher (`identity.labels['ade.role'] = 'WATCH all'` in `handoff-*.json`)
+    is detected even when Paseo disk JSON has no labels."""
+    pred = "66666666-6666-4666-8666-666666666666"
+    actor = "77777777-7777-4777-8777-777777777777"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    (state_dir / f"handoff-{pred}.json").write_text(
+        json.dumps({
+            "kind": "handoff",
+            "home": str(paseo_home),
+            "predecessor": pred,
+            "successor": actor,
+            "status": "archived",
+            "identity": {
+                "title": "WATCH all",
+                "labels": {"ade.role": "WATCH all", "ade.predecessor": pred},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=35.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "WATCH all"
+    assert dec["decision"] == "keep_working"
+
+
+def test_symlinked_watcher_json_fails_closed(tmp_path):
+    """R2-L1: symlinked `watcher.json` pointing to a non-paseo relay file must still fail closed."""
+    actor = "88888888-8888-4888-8888-888888888888"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    target = tmp_path / "relay.json"
+    target.write_text(json.dumps({"channel": "relay"}), encoding="utf-8")
+    (lw_state / "watcher.json").symlink_to(target)
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "watcher-state-unverified"
+    assert dec["decision"] == "keep_working"
+
+
+def test_r2_l2_model_spec_strictness_and_contraction_quote_goal(tmp_path):
+    """R2-L2: reject slash in non-Pi model and leading hyphen in thinking; accept apostrophe + single-quoted goal."""
+    assert alc._parse_routed_model_spec("claude", "foo/bar") is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort -high") is None
+    assert alc._parse_routed_model_spec("pi", "a/b/c/d/e") is None
+
+    body = (
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n"
+    )
+    goal_text = "Don't touch 'x'"
+    fm = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c104", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": goal_text,
+    })
+    doc = tmp_path / "HANDOFF_contraction.md"
+    doc.write_text(fm + body, encoding="utf-8")
+    rep = ahv.verify_handoff(doc, repo_root=tmp_path)
+    assert [f for f in rep["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc)) == goal_text
+
+

@@ -179,9 +179,25 @@ def sidecar_entries(state_dir: Path) -> tuple[list[HistoryEntry], list[Path]]:
     return entries, to_delete
 
 
+class _FrontmatterDumper(yaml.SafeDumper):
+    """SafeDumper that keeps multiline strings as YAML `|` block scalars instead of wrapped quoted lines."""
+
+
+def _represent_frontmatter_str(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    if "\n" in value:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|")
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value)
+
+
+_FrontmatterDumper.add_representer(str, _represent_frontmatter_str)
+
+
 def render_frontmatter(frontmatter: dict[str, Any]) -> str:
-    dumped = yaml.safe_dump(frontmatter, sort_keys=False, default_flow_style=False,
-                            allow_unicode=True)
+    # Keep long single-line scalars (e.g. verbatim `goal:`) on one line (`width=10_000`) and emit
+    # multiline strings as YAML `|` block scalars so neither `ade-self-session` nor `ade-handoff-verify`
+    # ever sees a wrapped plain/quoted multiline scalar.
+    dumped = yaml.dump(frontmatter, Dumper=_FrontmatterDumper, sort_keys=False,
+                       default_flow_style=False, allow_unicode=True, width=10_000)
     return "---\n" + dumped + "---\n"
 
 

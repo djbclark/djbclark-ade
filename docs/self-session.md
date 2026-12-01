@@ -3,9 +3,11 @@
 2026-11-12. Explicit agent-invoked operations restore the functionality requested
 in the slim-down audit. These are same-host operations against an already
 running local Paseo daemon. They do not deploy tools, install plugins, restart
-a daemon, pick a new provider/model unasked (operator-authorized cross-provider
-handoffs pass `--provider PROVIDER/MODEL`, Section C), transfer files between computers or decide
-unattended crash recovery. Tests use fake native commands; live acceptance remains
+a daemon, transfer files between computers or decide
+unattended crash recovery. Handoffs evaluate the best available eligible successor
+provider/model/reasoning effort for the remaining work profile via `--work-profile`
+/ `--auto-route` (Section I; explicit operator-authorized overrides pass
+`--provider PROVIDER/MODEL`, Section C). Tests use fake native commands; live acceptance remains
 unverified. Ordinary successors use positively supported unattended modes.
 Modeless providers (such as Go, and cross-provider handoffs into Pi) expose no
 verified unattended mode and remain blocked for ordinary unattended succession:
@@ -81,7 +83,7 @@ performs it itself, including successor launch; no operator typing is required.
 Finish other writes/background jobs and prepare the briefing, then:
 
 ```
-bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
+bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
 ```
 
 `--quiesced` attests that other jobs/writes are finished. A running predecessor
@@ -982,3 +984,18 @@ machine:
    ambiguous, another live owner exists, or no `session-handoff` exemption applies.
 5. **Exit codes.** `0` launched / dry-run / status ok; `1` operational or Herdr error;
    `2` usage or input validation error; `4` refused by caller/process-tree/lock guard.
+
+## I. Automatic `/loose` & LEAD lifecycle evaluation and per-handoff routing (2026-12-01, #1143)
+
+Operator requirement (2026-12-01, Issue #1143): routine **keep working vs acknowledged handoff vs finish** and successor **provider/model/reasoning effort** selection are decided automatically instead of prompting the operator after every `/loose`.
+
+```sh
+bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|routine_code|complex_code|security_review> \
+  [--context-pct PCT] [--context-tokens N] [--context-ceiling N] [--headroom-tokens N] [--growth-tokens N] \
+  [--fresh-successor] [--active-transactions] [--open-items N] [--active-claims N] [--standing-role ROLE] \
+  [--non-top-level] [--provider PROVIDER[/MODEL]] [--thinking LEVEL] [--role ROLE] [--cwd DIR] [--record-decision]
+```
+
+1. **Pre-compaction cost/quality decision (`bin/ade_lifecycle.py`):** compares actual context utilization/headroom (auto-probed via `bin/context-watch --json` when omitted), expected next-work growth, compaction cost (~150k tokens) against cold-start + checkpoint + working-knowledge transfer cost, active transactions, and standing roles (`load-watch watcher show --json` with disk/chain fail-closed verification and merged disk/chain `ade.role`). `~81%` is an illustrative usual transfer zone for durable external-wait tails, not an unconditional cutoff: fresh successors (`< 60%`), active in-flight transactions below the wall (`< 88%`), deep `complex_code` working knowledge below the wall, and unavailable/stale/below-floor successor pools stay in-session (`keep_working`, or `compact` at `>= 88%` wall). Standing roles and unreadable `ade_claims` never receive `finish_archive`.
+2. **Per-handoff route & effective router floor:** passing `--work-profile <PROFILE>` (or `--auto-route`) to `bin/ade-self-session handoff` evaluates eligible pools via `bin/route_agent.py plan --json` against each pool's **effective router floor** (`max(default_floor=15%, reserve_floor, plenty_min, estimate_floor, repo_scope_floor)` — surfacing why e.g. `codex` at 20% remaining is below its `estimate_floor(codex:judgment)=25%` even while above `aiuse`'s 5% display floor). Cheaper qualified leads are preferred for `external_waits`/`coordination`; `complex_code`/`security_review` escalate to `judgment`; frontier models (`astra`, `fable`) are never automatically selected or inherited on handoff (explicit `--provider PROVIDER/MODEL` is required); unattended mode is verified via `mode_plan` (keeping non-Pi -> Pi cross-provider handoffs blocked unless explicitly requested); and `lifecycle_routing` is recorded on the handoff transaction (and `--record-decision` appends an atomic `0600` `O_NOFOLLOW` JSONL line with 1 MiB tail rotation to `<state-dir>/lifecycle-decisions.jsonl`).
+3. **Canonical YAML `goal:` serialization & validation:** `claude/hooks/handoff-tools/session_log.py` serializes frontmatter with `width=10000` for single-line scalars and YAML `|` block scalars for multiline strings so long or multiline `goal:` values never wrap into multiline unquoted plain scalars, and `bin/ade_handoff_verify.py` rejects multiline unquoted `goal:` scalars (while accepting YAML `>` / `|` block scalars including indent-before-chomp headers like `>2-` and balanced internal quotes) to align with `bin/ade_self_session.py:checkpoint_frontmatter_goal`.

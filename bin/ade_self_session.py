@@ -274,6 +274,15 @@ def provider_model_ident(value: str) -> tuple[str, str]:
     return provider, model
 
 
+def provider_ident(value: str) -> str:
+    if (not isinstance(value, str) or not value or any(c.isspace() or not c.isprintable() for c in value)
+            or PROVIDER_RE.fullmatch(value) is None):
+        raise SessionError('a concrete lowercase provider name is required')
+    if value.lower() in _paseo_yolo().RETIRED_PROVIDERS:
+        raise SessionError(f'retired provider {value!r} is not supported')
+    return value
+
+
 def thinking_ident(value: str) -> str:
     # A Paseo thinking option ID (observed 2026-11-14: low, medium, high, auto, ultracode);
     # a conservative identifier shape, since the native catalog decides what exists.
@@ -1205,14 +1214,34 @@ class Service:
             if svc is not None and 'judgment' not in (svc.good_at or {}) and 'code' in (svc.good_at or {}):
                 role_kind = 'code'
             floor = DEFAULT_QUOTA_FLOOR
+            floor_source = f'default_floor({DEFAULT_QUOTA_FLOOR:g}%)'
+            floor_components = {'default_floor': DEFAULT_QUOTA_FLOOR}
             info = quota.get(pool) if isinstance(quota.get(pool), dict) else {}
             if svc is not None:
-                floor = max(floor, float(svc.reserve_floor or 0.0))
+                res = float(svc.reserve_floor or 0.0)
+                if res > 0:
+                    floor_components['reserve_floor'] = res
+                    if res > floor:
+                        floor, floor_source = res, f'reserve_floor({pool})={res:g}%'
                 if role_kind in (svc.plenty_kinds or ()):
-                    floor = max(floor, float(route_agent.PLENTY_MIN))
+                    plenty = float(route_agent.PLENTY_MIN)
+                    floor_components['plenty_min'] = plenty
+                    if plenty > floor:
+                        floor, floor_source = plenty, f'plenty_min({pool}:{role_kind})={plenty:g}%'
                 repo = route_agent.repo_of(cwd)
                 est_floor, _cap = route_agent.estimate_floor(svc, role_kind, info, repo)
-                floor = max(floor, float(est_floor or 0.0))
+                est_val = float(est_floor or 0.0)
+                if est_val > 0:
+                    floor_components['estimate_floor'] = est_val
+                    if est_val > floor:
+                        floor, floor_source = est_val, f'estimate_floor({pool}:{role_kind})={est_val:g}%'
+            scope = (getattr(route_agent, 'REPO_SCOPED', {}) or {}).get(pool)
+            if scope is not None:
+                sc_floor = float(getattr(scope, 'min_headroom', 0.0) or 0.0)
+                if sc_floor > 0:
+                    floor_components['repo_scope_floor'] = sc_floor
+                    if sc_floor > floor:
+                        floor, floor_source = sc_floor, f'repo_scope_floor({pool})={sc_floor:g}%'
             raw_rem = info.get('remaining')
             remaining = (
                 float(raw_rem)
@@ -1229,10 +1258,17 @@ class Service:
                     else None
                 )
                 fable_floor = float((route_agent.frontier_gate() or {}).get('frontier1_min_left', DEFAULT_QUOTA_FLOOR))
+                floor_components['fable_sublimit_floor'] = fable_floor
                 if fable_rem is not None and fable_rem < fable_floor:
                     if not scarce or (remaining is not None and fable_rem < remaining):
                         remaining, floor, scarce, window = fable_rem, fable_floor, True, 'fable'
-            return {'pool': pool, 'remaining': remaining, 'floor': floor, 'scarce': scarce, 'window': window}
+                        floor_source = f'fable_sublimit_floor={fable_floor:g}%'
+            return {
+                'pool': pool, 'remaining': remaining, 'floor': floor,
+                'effective_floor_pct': floor, 'floor_source': floor_source,
+                'floor_components': floor_components,
+                'scarce': scarce, 'window': window,
+            }
         except Exception:  # noqa: BLE001 - fail-safe on unreadable quota/snapshot
             return None
         finally:
@@ -1311,6 +1347,12 @@ class Service:
                     if not spec or len(spec) not in (1, 3) or (len(spec) == 3 and spec[1] != '--effort'):
                         raise SessionError('invalid routed model spec')
                     target_provider, target_model = provider_model_ident(f'{agent}/{spec[0]}')
+                    try:
+                        import ade_lifecycle as _lc_scarce
+                        if _lc_scarce.is_frontier_model(target_model):
+                            raise SessionError('frontier model not eligible for automatic scarce reroute')
+                    except ImportError:
+                        pass
                     effort = thinking_ident(spec[2]) if len(spec) == 3 else None
                     if target_provider == source.get('Provider') and target_model == source.get('Model'):
                         raise SessionError('candidate matches scarce predecessor')
@@ -1454,7 +1496,7 @@ class Service:
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
-                requested_goal=None, requested_reason=None):
+                requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1484,6 +1526,12 @@ class Service:
                 raise SessionError("enrolled handoff blocked: predecessor must own active local enrolled role")
         if requested_provider is not None and route_kind is not None:
             raise SessionError('--provider and --route-kind are mutually exclusive')
+        if (work_profile is not None or auto_route_best) and (requested_provider is not None or route_kind is not None):
+            raise SessionError('--work-profile/--auto-route is mutually exclusive with --provider and --route-kind')
+        if work_profile is not None:
+            import ade_lifecycle
+            if work_profile not in ade_lifecycle.VALID_WORK_PROFILES or work_profile == 'done':
+                raise SessionError(f'unsupported handoff --work-profile: {work_profile!r}')
         explicit_provider = None if requested_provider is None else provider_model_ident(requested_provider)
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
@@ -1714,6 +1762,7 @@ class Service:
             launch_source = source
             auto_route = None
             quota_reroute = None
+            lifecycle_routing = None
             if route:
                 if requested_mode is not None:
                     raise SessionError('routed Pi handoff cannot preserve a restrictive mode')
@@ -1729,12 +1778,53 @@ class Service:
                 )
                 target_quota = self.check_pool_headroom(target_provider, target_model, cwd)
                 if isinstance(target_quota, dict) and target_quota.get('scarce'):
+                    floor_src = target_quota.get('floor_source') or f"{target_quota['floor']:.0f}%"
                     self.progress(
                         f'warning: requested target {target_provider}/{target_model} '
-                        f'(pool {target_quota["pool"]}) is under the router quota floor '
-                        f'({target_quota["remaining"]:.0f}% remaining < {target_quota["floor"]:.0f}% floor); '
+                        f'(pool {target_quota["pool"]}) is under the effective router floor '
+                        f'({target_quota["remaining"]:.0f}% remaining < {target_quota["floor"]:.0f}% {floor_src}); '
                         'honoring explicit --provider'
                     )
+            elif work_profile is not None or auto_route_best:
+                import ade_lifecycle
+                profile = work_profile or 'coordination'
+
+                def _verify_candidate_mode(tp, tm):
+                    return self.mode_plan(source, requested_mode, target_provider=tp)
+
+                route_eval = ade_lifecycle.evaluate_handoff_route(
+                    profile,
+                    cwd=cwd,
+                    lead_id=requester,
+                    current_provider=source.get('Provider'),
+                    current_model=source.get('Model'),
+                    current_thinking=source.get('Thinking'),
+                    role=effective_role,
+                    runner=self.runner,
+                    env=self.env,
+                    mode_verifier=_verify_candidate_mode,
+                )
+                if not route_eval.get('eligible') or not isinstance(route_eval.get('selected'), dict):
+                    raise SessionError(
+                        f'handoff lifecycle routing found no eligible successor for profile {profile!r} '
+                        f'({route_eval.get("reason")}); keep working or pass explicit --provider PROVIDER/MODEL'
+                    )
+                sel = route_eval['selected']
+                plan = sel.pop('mode_plan')
+                auto_route = {
+                    'service': sel['service'], 'provider': sel['provider'], 'model': sel['model'],
+                    'thinking': sel.get('thinking'), 'remaining': sel.get('remaining_pct'),
+                    'kind': sel['kind'], 'mode_plan': plan,
+                }
+                launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
+                lifecycle_routing = {
+                    'work_profile': profile,
+                    'reason': route_eval['reason'],
+                    'selected': sel,
+                    'stepped_down_cost': bool(route_eval.get('stepped_down_cost')),
+                    'candidates_evaluated': route_eval.get('candidates_evaluated', []),
+                }
+                self.progress(f'lifecycle handoff router ({profile}): {route_eval["reason"]}')
             else:
                 source_quota = self.check_pool_headroom(source['Provider'], source['Model'], cwd)
                 if isinstance(source_quota, dict) and source_quota.get('scarce'):
@@ -1751,9 +1841,10 @@ class Service:
                         )
                         if auto_route is None:
                             role_note = f' (role {effective_role} pool policy enforced)' if effective_role else ''
+                            floor_src = source_quota.get('floor_source') or f'{source_quota["floor"]:.0f}% floor'
                             raise SessionError(
-                                f'predecessor pool {source_quota["pool"]} is under the router quota floor '
-                                f'({source_quota["remaining"]:.0f}% remaining < {source_quota["floor"]:.0f}% floor) '
+                                f'predecessor pool {source_quota["pool"]} is under the effective router quota floor '
+                                f'({source_quota["remaining"]:.0f}% remaining < {source_quota["floor"]:.0f}% [{floor_src}]) '
                                 f'and no eligible unattended alternative pool is available{role_note}; '
                                 'pass --provider PROVIDER/MODEL or --allow-scarce-pool to override'
                             )
@@ -1764,6 +1855,8 @@ class Service:
                             'source_pool': source_quota['pool'],
                             'source_remaining_pct': source_quota['remaining'],
                             'floor_pct': source_quota['floor'],
+                            'effective_floor_pct': source_quota.get('effective_floor_pct', source_quota['floor']),
+                            'floor_source': source_quota.get('floor_source'),
                             'routed_to': routed_to,
                             'target_service': auto_route['service'],
                             'route_kind': auto_route['kind'],
@@ -1780,15 +1873,65 @@ class Service:
                             f'auto-routed successor to {routed_to} (service {auto_route["service"]}{rem_note})'
                         )
                 else:
-                    plan = self.mode_plan(source, requested_mode)
+                    # Never inherit a frontier model (`astra` / `fable`) automatically on handoff unless
+                    # explicitly authorized via `--provider PROVIDER/MODEL` (#1143).
+                    try:
+                        import ade_lifecycle as _lc
+                        frontier_pred = _lc.is_frontier_model(source.get('Model'))
+                    except Exception:  # noqa: BLE001
+                        _lc = None
+                        frontier_pred = False
+                    if frontier_pred and _lc is not None:
+                        def _verify_stepdown_mode(tp, tm):
+                            return self.mode_plan(source, requested_mode, target_provider=tp)
+
+                        route_eval = _lc.evaluate_handoff_route(
+                            'coordination',
+                            cwd=cwd,
+                            lead_id=requester,
+                            current_provider=source.get('Provider'),
+                            current_model=source.get('Model'),
+                            current_thinking=source.get('Thinking'),
+                            role=effective_role,
+                            runner=self.runner,
+                            env=self.env,
+                            mode_verifier=_verify_stepdown_mode,
+                        )
+                        if not route_eval.get('eligible') or not isinstance(route_eval.get('selected'), dict):
+                            raise SessionError(
+                                f'automatic handoff will not inherit frontier model {source.get("Model")!r} '
+                                f'and no eligible non-frontier route is available ({route_eval.get("reason")}); '
+                                'pass explicit --provider PROVIDER/MODEL to override'
+                            )
+                        sel = route_eval['selected']
+                        plan = sel.pop('mode_plan')
+                        auto_route = {
+                            'service': sel['service'], 'provider': sel['provider'], 'model': sel['model'],
+                            'thinking': sel.get('thinking'), 'remaining': sel.get('remaining_pct'),
+                            'kind': sel['kind'], 'mode_plan': plan,
+                        }
+                        launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
+                        lifecycle_routing = {
+                            'work_profile': 'coordination',
+                            'reason': f'frontier-model-stepdown ({source.get("Model")}): {route_eval["reason"]}',
+                            'selected': sel,
+                            'stepped_down_cost': True,
+                            'candidates_evaluated': route_eval.get('candidates_evaluated', []),
+                        }
+                        self.progress(
+                            f'frontier-handoff guard: stepping down from {source["Provider"]}/{source["Model"]} '
+                            f'-> {sel["provider"]}/{sel["model"]} ({route_eval["reason"]})'
+                        )
+                    else:
+                        plan = self.mode_plan(source, requested_mode)
             thinking = (
                 explicit_thinking
                 or (route.get('thinking') if route else None)
                 or (auto_route.get('thinking') if auto_route else None)
             )
-            if thinking is None:
+            if thinking is None and auto_route is None:
                 # Inherit the predecessor's own level (2026-11-14: a lead at `high` handed off to
-                # a successor at `auto`). Unknown, unusable or `auto` source: launch as before.
+                # a successor at `auto`). Skip when auto_route switched provider/model (#1143).
                 inherited = source.get('Thinking')
                 if isinstance(inherited, str) and inherited not in NO_INHERITED_THINKING:
                     with contextlib.suppress(SessionError):
@@ -1824,6 +1967,8 @@ class Service:
                     record['cross_provider'] = True
             if quota_reroute is not None:
                 record['quota_reroute'] = quota_reroute
+            if lifecycle_routing is not None:
+                record['lifecycle_routing'] = lifecycle_routing
             if allow_scarce_pool:
                 record['allow_scarce_pool'] = True
             if route:
@@ -3883,6 +4028,280 @@ class Service:
                 record['native_error'] = native_error_record('agent send', error)
             self.save(path, record)
             return record
+
+    def _read_watcher_json_nofollow(self, path: Path) -> dict | None:
+        """Read a regular non-symlink JSON object from `path`, else None (fail-closed)."""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        try:
+            fd = os.open(os.fspath(path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+                return None
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 262144:
+                    return None
+                chunks.append(chunk)
+            parsed = json.loads(b''.join(chunks).decode('utf-8'))
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(fd)
+
+    def _probe_standing_watcher(self, actor_id: str) -> str | None:
+        """Return `'load-watcher'` if `actor_id` holds (or succeeded) the standing load-watcher role,
+        `'watcher-state-unverified'` when watcher state exists/fails in a way that cannot be verified
+        (fail-closed against `finish_archive`), or `None` when confirmed not the watcher."""
+        lw_state_dir = Path(self.env.get('LW_STATE_DIR') or Path.home() / '.local/state/load-watch')
+        watcher_file = lw_state_dir / 'watcher.json'
+        lw_env = dict(self.env)
+        lw_env['LW_STATE_DIR'] = str(lw_state_dir)
+        lw_script = _resolve_sibling('load-watch')
+        data = None
+        if Path(lw_script).exists():
+            try:
+                res = self.runner(
+                    [sys.executable, lw_script, 'watcher', 'show', '--json'],
+                    env=lw_env, capture_output=True, text=True, timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return 'watcher-state-unverified'
+            if res.returncode == 0:
+                try:
+                    parsed = json.loads(res.stdout or '')
+                except ValueError:
+                    return 'watcher-state-unverified'
+                if not isinstance(parsed, dict):
+                    return 'watcher-state-unverified'
+                data = parsed
+            elif res.returncode == 1:
+                # load-watch exits 1 for missing, retired relay, OR corrupt/unreadable watcher.json.
+                # Verify disk state without following symlinks so corrupt/symlinked/malformed watcher.json fails closed.
+                if not os.path.lexists(watcher_file):
+                    return None
+                disk = self._read_watcher_json_nofollow(watcher_file)
+                if disk is None:
+                    return 'watcher-state-unverified'
+                if disk.get('channel') != 'paseo':
+                    return None
+                return 'watcher-state-unverified'
+            else:
+                return 'watcher-state-unverified'
+        else:
+            if not os.path.lexists(watcher_file):
+                return None
+            data = self._read_watcher_json_nofollow(watcher_file)
+            if data is None:
+                return 'watcher-state-unverified'
+
+        if data.get('channel') != 'paseo':
+            return None
+        target = data.get('target')
+        if not isinstance(target, str) or not target.strip():
+            return 'watcher-state-unverified'
+        try:
+            target_norm = str(uuid.UUID(target.strip()))
+        except ValueError:
+            return 'watcher-state-unverified'
+        w_home = data.get('paseo_home')
+        if w_home is not None:
+            if not isinstance(w_home, str):
+                return 'watcher-state-unverified'
+            if w_home.strip():
+                try:
+                    resolved_w_home = Path(w_home).expanduser().resolve()
+                    resolved_self_home = self.home.expanduser().resolve()
+                except (OSError, RuntimeError, ValueError):
+                    return 'watcher-state-unverified'
+                if resolved_w_home != resolved_self_home:
+                    return None
+        if actor_id.strip().lower() == target_norm.lower():
+            return 'load-watcher'
+        # Follow lead succession chain (completed + fresh acknowledged handoffs) matching ade_request_archive.
+        seen = {target_norm.lower()}
+        try:
+            import ade_lead_succession as succ
+            current = target_norm
+            while True:
+                for hop in succ.chain(current, state_dir=self.state, home=self.home):
+                    seen.add(hop.lower())
+                    current = hop
+                eff = succ.effective_lead(current, state_dir=self.state, home=self.home)
+                if eff and eff.lower() not in seen:
+                    seen.add(eff.lower())
+                    current = eff
+                nxt = succ.successor_of(
+                    current, state_dir=self.state, home=self.home, statuses=succ.ACKNOWLEDGED,
+                )
+                if not nxt:
+                    break
+                if nxt.lower() in seen:
+                    return 'watcher-state-unverified'
+                seen.add(nxt.lower())
+                current = nxt
+        except ImportError:
+            pass
+        except Exception:  # noqa: BLE001 - cyclic or corrupt succession ledger fails closed
+            return 'watcher-state-unverified'
+        if actor_id.strip().lower() in seen:
+            return 'load-watcher'
+        return None
+
+    def lifecycle(
+        self,
+        *,
+        work_profile: str = 'coordination',
+        context_pct: float | None = None,
+        context_tokens: int | None = None,
+        context_ceiling: int | None = None,
+        headroom_tokens: int | None = None,
+        growth_tokens: int | None = None,
+        fresh_successor: bool = False,
+        active_transactions: bool = False,
+        open_items_count: int = 0,
+        active_claims_count: int | None = None,
+        standing_role: str | None = None,
+        is_top_level: bool = True,
+        current_provider: str | None = None,
+        current_model: str | None = None,
+        current_thinking: str | None = None,
+        cwd: str | None = None,
+        role: str | None = None,
+        record_decision: bool = False,
+        route_planner=None,
+        quota_snapshot=None,
+    ):
+        """Evaluate automatic `/loose` and LEAD lifecycle decision (`keep_working`, `handoff`, `finish_archive`, `compact`)."""
+        import ade_lifecycle
+
+        actor_id = ''
+        source = None
+        try:
+            actor_id = self.actor()
+        except SessionError:
+            actor_id = ''
+        # Always inspect when actor_id is known so unattended mode_verifier and labels are populated.
+        if actor_id:
+            with contextlib.suppress(SessionError):
+                source = self.inspect(actor_id)
+        if isinstance(source, dict):
+            current_provider = current_provider or source.get('Provider')
+            current_model = current_model or source.get('Model')
+            current_thinking = current_thinking or source.get('Thinking')
+            cwd = cwd or source.get('Cwd')
+        # Read merged disk + inspect labels and succession chain identity (`paseo agent inspect` omits labels).
+        src_labels = self._merged_labels(actor_id, source) if actor_id else (
+            source.get('Labels') if isinstance(source, dict) and isinstance(source.get('Labels'), dict) else {}
+        )
+        chain_id = self.chain_identity(actor_id) if actor_id else None
+        chain_labels = (
+            chain_id.get('labels')
+            if isinstance(chain_id, dict) and isinstance(chain_id.get('labels'), dict)
+            else {}
+        )
+        chain_role = chain_labels.get('ade.role') or (chain_id.get('role') if isinstance(chain_id, dict) else None)
+        effective_ade_role = src_labels.get('ade.role') or chain_role
+        role = role or effective_ade_role
+        if standing_role is None:
+            raw_role = str(effective_ade_role or '').strip()
+            if raw_role and ('watch' in raw_role.lower() or raw_role.lower() == 'standing'):
+                standing_role = raw_role
+        cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
+
+        # Best-effort live context probe via `bin/context-watch --json` when context metrics were omitted.
+        if context_pct is None and context_tokens is None and actor_id:
+            cw_script = _resolve_sibling('context-watch')
+            if Path(cw_script).exists():
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+                    res = self.runner(
+                        [sys.executable, cw_script, '--json'],
+                        env=self.env, capture_output=True, text=True, timeout=20,
+                    )
+                    if res.returncode == 0:
+                        rows = json.loads(res.stdout)
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if isinstance(row, dict) and row.get('id') == actor_id and row.get('status') == 'ok':
+                                    context_pct = row.get('pct')
+                                    context_tokens = row.get('tokens')
+                                    context_ceiling = row.get('ceiling')
+                                    headroom_tokens = row.get('headroom')
+                                    growth_tokens = row.get('nudge_growth')
+                                    break
+
+        # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
+        claims_unreadable = False
+        if active_claims_count is None:
+            if actor_id:
+                try:
+                    import ade_claims
+                    active_claims_count = len(ade_claims.active_claim_ids_of(actor_id))
+                except Exception:  # noqa: BLE001
+                    active_claims_count = 0
+                    claims_unreadable = True
+            else:
+                active_claims_count = 0
+
+        # Standing watcher role probe via `load-watch watcher show --json` + disk verification + succession chain.
+        if standing_role is None and actor_id:
+            standing_role = self._probe_standing_watcher(actor_id)
+
+        mode_verifier = None
+        if isinstance(source, dict):
+            def _mv(tp, tm):
+                return self.mode_plan(source, None, target_provider=tp)
+            mode_verifier = _mv
+
+        try:
+            decision = ade_lifecycle.evaluate_lifecycle(
+                work_profile=work_profile,
+                context_pct=context_pct,
+                context_tokens=context_tokens,
+                context_ceiling=context_ceiling,
+                headroom_tokens=headroom_tokens,
+                growth_tokens=growth_tokens,
+                fresh_successor=fresh_successor,
+                active_transactions=active_transactions,
+                open_items_count=open_items_count,
+                active_claims_count=active_claims_count,
+                claims_unreadable=claims_unreadable,
+                standing_role=standing_role,
+                is_top_level=is_top_level,
+                current_provider=current_provider,
+                current_model=current_model,
+                current_thinking=current_thinking,
+                cwd=cwd_eff,
+                lead_id=actor_id,
+                role=role,
+                route_planner=route_planner,
+                mode_verifier=mode_verifier,
+                quota_snapshot=quota_snapshot,
+                runner=self.runner,
+                env=self.env,
+            )
+        except ValueError as exc:
+            raise SessionError(str(exc)) from None
+
+        if actor_id:
+            decision['agent_id'] = actor_id
+        if record_decision:
+            log_path = ade_lifecycle.record_lifecycle_decision(self.state, decision)
+            decision['decision_log'] = str(log_path)
+        return decision
 
     def status(self, path):
         if path.parent.resolve() != self.state or not re.fullmatch(

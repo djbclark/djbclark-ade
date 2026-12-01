@@ -1,0 +1,1072 @@
+"""Automatic `/loose` and LEAD lifecycle decision engine + per-handoff route evaluator (#1143).
+
+Implements operator requirements (2026-12-01, Issue #1143):
+1. Automatic lifecycle choice (`keep_working`, `handoff`, `finish_archive`, or `compact` under
+   active-transaction wall pressure) without routine operator prompting.
+2. Pre-compaction evaluation using actual context utilization/headroom, growth, expected next
+   work, compaction vs cold-start/checkpoint/working-knowledge costs, active transactions, and
+   standing role guards (`~81%` is an illustrative transfer zone, never a blind cutoff).
+3. Per-handoff evaluation of the best available eligible provider/model/reasoning effort for the
+   remaining work profile and fresh quota/cost — preferring cheaper qualified leads for watch and
+   external-wait tails, escalating only for complex code/security decisions, surfacing the
+   effective router floor (not merely aiuse's display floor), and NEVER inheriting frontier
+   `astra` or `fable` automatically.
+4. Safety invariants: preserve unattended (`yolo`) mode, standing watcher roles, and never force
+   or archive before explicit successor acknowledgement.
+5. Observable structured decision records persisted atomically (`0600`, `O_NOFOLLOW`, bounded size).
+"""
+from __future__ import annotations
+
+import datetime
+import fcntl
+import json
+import math
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+VALID_WORK_PROFILES = (
+    "done",
+    "external_waits",
+    "coordination",
+    "routine_code",
+    "complex_code",
+    "security_review",
+)
+
+# Ordered route_agent.py kinds to evaluate per remaining work profile.
+WORK_PROFILE_ROUTE_KINDS: dict[str, tuple[str, ...]] = {
+    "done": (),
+    "external_waits": ("bulk", "code", "judgment"),
+    "coordination": ("code", "bulk", "judgment"),
+    "routine_code": ("code", "judgment"),
+    "complex_code": ("judgment", "code"),
+    "security_review": ("judgment",),
+}
+
+# Expected additional context utilization percentage for the next wave of work.
+WORK_PROFILE_GROWTH_PCT: dict[str, float] = {
+    "done": 0.0,
+    "external_waits": 4.0,
+    "coordination": 8.0,
+    "routine_code": 12.0,
+    "complex_code": 18.0,
+    "security_review": 15.0,
+}
+
+# Estimated token-equivalent cost of losing warm in-session working knowledge on transfer.
+WORK_PROFILE_KNOWLEDGE_LOSS_TOKENS: dict[str, int] = {
+    "done": 0,
+    "external_waits": 10_000,
+    "coordination": 25_000,
+    "routine_code": 45_000,
+    "complex_code": 140_000,
+    "security_review": 110_000,
+}
+
+# Desired ceiling reasoning effort per remaining work profile when auto-routing a successor.
+WORK_PROFILE_MAX_EFFORT: dict[str, str] = {
+    "external_waits": "low",
+    "coordination": "medium",
+    "routine_code": "medium",
+    "complex_code": "high",
+    "security_review": "high",
+}
+
+EFFORT_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "max": 4, "ultracode": 4}
+
+# Frontier-only model markers that MUST NEVER be automatically selected or inherited on handoff.
+FRONTIER_MODEL_MARKERS = ("astra", "fable")
+
+DEFAULT_QUOTA_FLOOR = 15.0
+DEFAULT_COMPACTION_COST_TOKENS = 150_000
+DEFAULT_COLD_START_COST_TOKENS = 35_000
+DEFAULT_CHECKPOINT_OVERHEAD_TOKENS = 12_000
+DEFAULT_AUTO_COMPACT_WALL_PCT = 88.0
+DEFAULT_PRECOMPACT_ZONE_PCT = 78.0
+DEFAULT_MODERATE_ZONE_PCT = 65.0
+DEFAULT_FRESH_SUCCESSOR_MAX_PCT = 60.0
+DEFAULT_LOW_HEADROOM_TOKENS = 60_000
+DEFAULT_HIGH_GROWTH_TOKENS = 140_000  # aligns with feedback_self_compact compact tier
+MAX_ROUTE_CANDIDATE_ATTEMPTS = 6
+MAX_DECISION_LOG_BYTES = 1024 * 1024
+
+_SAFE_POOL_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
+_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_MODEL_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
+_THINKING_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_MAX_PI_MODEL_SEGMENTS = 4
+_MAX_PI_MODEL_LEN = 256
+_RETIRED_PROVIDERS = frozenset({"opencode", "omp", "kiro", "crush", "cline", "goose", "qwen", "aider"})
+_QUOTA_ENV_KEYS = (
+    "ROUTE_AGENT_AIUSE_JSON",
+    "ROUTE_AGENT_AIUSE",
+    "ROUTE_AGENT_PASEO_USAGE",
+    "AIUSE_SNAPSHOT",
+    "AIUSE_BIN",
+    "PASEO_HOME",
+)
+
+
+def _finite(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _require_int(val: Any, name: str, *, allow_none: bool = False) -> int | None:
+    if val is None and allow_none:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    return val
+
+
+def _require_nonneg_int(val: Any, name: str, *, allow_none: bool = False, min_value: int = 0) -> int | None:
+    if val is None and allow_none:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {val!r}")
+    return val
+
+
+def _require_finite_float(
+    val: Any,
+    name: str,
+    *,
+    allow_none: bool = False,
+    min_value: float = 0.0,
+    max_value: float | None = None,
+    strict_min: bool = False,
+) -> float | None:
+    if val is None and allow_none:
+        return None
+    f = _finite(val)
+    if f is None:
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    if (f <= min_value if strict_min else f < min_value) or (max_value is not None and f > max_value):
+        bound = f">{min_value}" if strict_min else f">={min_value}"
+        hi = f" and <={max_value}" if max_value is not None else ""
+        raise ValueError(f"{name} must be {bound}{hi}, got {val!r}")
+    return f
+
+
+def is_frontier_model(model: str | None) -> bool:
+    """True when `model` names a frontier-only model (`astra`, `fable`) barred from automatic handoff."""
+    if not isinstance(model, str) or not model.strip():
+        return False
+    low = model.strip().lower()
+    return any(marker in low for marker in FRONTIER_MODEL_MARKERS)
+
+
+def model_cost_tier(provider: str | None, model: str | None, thinking: str | None = None) -> str:
+    """Coarse observable cost tier (`frontier`, `high`, `standard`, `economy`, `unknown`)."""
+    low_m = (model or "").strip().lower()
+    low_p = (provider or "").strip().lower()
+    low_t = (thinking or "").strip().lower()
+    if not low_m and not low_p:
+        return "unknown"
+    if is_frontier_model(low_m):
+        return "frontier"
+    if any(tok in low_m for tok in ("carbon", "haiku", "flash", "mini", "nano", "lite", "small", "luna")):
+        return "economy"
+    if "opus" in low_m or ("neon" in low_m and low_t == "high") or (low_p == "codex" and low_t == "high"):
+        return "high"
+    return "standard"
+
+
+COST_TIER_RANK: dict[str, int] = {
+    "economy": 1,
+    "standard": 2,
+    "high": 3,
+    "frontier": 4,
+    "unknown": 2,
+}
+
+
+def cap_thinking_for_profile(thinking: str | None, work_profile: str) -> str | None:
+    """Cap an explicit router reasoning effort for `work_profile`; never fabricates effort when omitted."""
+    if thinking is None or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
+        return None
+    max_eff = WORK_PROFILE_MAX_EFFORT.get(work_profile)
+    if not max_eff:
+        return thinking
+    cur_r = EFFORT_RANK.get(thinking.lower())
+    cap_r = EFFORT_RANK.get(max_eff.lower())
+    if cur_r is not None and cap_r is not None and cur_r > cap_r:
+        return max_eff
+    return thinking
+
+
+def effective_pool_floor(
+    pool: str,
+    kind: str,
+    *,
+    cwd: str | Path,
+    quota_info: Mapping[str, Any] | None = None,
+    route_mod: Any = None,
+    default_floor: float = DEFAULT_QUOTA_FLOOR,
+) -> dict[str, Any]:
+    """Compute the binding effective router floor for `(pool, kind, cwd)` and explain its source.
+
+    Surfaces why a pool may appear above `aiuse`'s 5% display floor yet be ineligible under the
+    handoff router (e.g. `codex` at 20% remaining vs `estimate_floor(codex:judgment)=25%`), and
+    fails closed (`eligible=False`) when a pool requiring a measurement has `remaining is None`.
+    """
+    info = dict(quota_info) if isinstance(quota_info, Mapping) else {}
+    components: dict[str, float] = {"default_floor": float(default_floor)}
+    floor = float(default_floor)
+    source = f"default_floor({default_floor:g}%)"
+    requires_measurement = False
+
+    if route_mod is None:
+        try:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import route_agent as route_mod  # type: ignore[no-redef]
+        except Exception:  # noqa: BLE001 - standalone copy fallback
+            route_mod = None
+
+    if route_mod is not None and isinstance(pool, str) and pool:
+        svc = getattr(route_mod, "BY_NAME", {}).get(pool)
+        if svc is not None:
+            res = _finite(getattr(svc, "reserve_floor", 0.0)) or 0.0
+            if res > 0:
+                requires_measurement = True
+                components["reserve_floor"] = res
+                if res > floor:
+                    floor, source = res, f"reserve_floor({pool})={res:g}%"
+            plenty_kinds = getattr(svc, "plenty_kinds", ()) or ()
+            if kind in plenty_kinds:
+                requires_measurement = True
+                plenty = _finite(getattr(route_mod, "PLENTY_MIN", 20.0)) or 20.0
+                components["plenty_min"] = plenty
+                if plenty > floor:
+                    floor, source = plenty, f"plenty_min({pool}:{kind})={plenty:g}%"
+            if getattr(svc, "fallback_after", ()):
+                requires_measurement = True
+            try:
+                repo = route_mod.repo_of(str(cwd))
+                est_floor, _cap = route_mod.estimate_floor(svc, kind, info, repo)
+                est_val = _finite(est_floor) or 0.0
+                if est_val > 0:
+                    components["estimate_floor"] = est_val
+                    if est_val > floor:
+                        floor, source = est_val, f"estimate_floor({pool}:{kind})={est_val:g}%"
+            except Exception:  # noqa: BLE001
+                pass
+        repo_scoped = getattr(route_mod, "REPO_SCOPED", {}) or {}
+        scope = repo_scoped.get(pool)
+        if scope is not None:
+            requires_measurement = True
+            sc_floor = _finite(getattr(scope, "min_headroom", 0.0)) or 0.0
+            if sc_floor > 0:
+                components["repo_scope_floor"] = sc_floor
+                if sc_floor > floor:
+                    floor, source = sc_floor, f"repo_scope_floor({pool})={sc_floor:g}%"
+
+    remaining = _finite(info.get("remaining"))
+    display_floor = _finite(info.get("display_floor"))
+    below_floor = remaining is not None and remaining < floor
+    unmeasured_fail_closed = remaining is None and requires_measurement
+    return {
+        "pool": pool,
+        "kind": kind,
+        "remaining_pct": remaining,
+        "effective_floor_pct": floor,
+        "floor_source": source,
+        "floor_components": components,
+        "display_floor_pct": display_floor,
+        "below_floor": below_floor,
+        "unmeasured_fail_closed": unmeasured_fail_closed,
+        "eligible": (not below_floor and not unmeasured_fail_closed),
+    }
+
+
+def _parse_routed_model_spec(agent: str, raw_model: str) -> tuple[str, str, str | None] | None:
+    """Validate routed `(agent, model [--effort LEVEL])` with concrete provider/model/thinking rules."""
+    if not isinstance(agent, str) or not agent.strip() or not isinstance(raw_model, str) or not raw_model.strip():
+        return None
+    provider = agent.strip()
+    if not _PROVIDER_RE.fullmatch(provider) or provider in _RETIRED_PROVIDERS:
+        return None
+    try:
+        spec = shlex.split(raw_model)
+    except ValueError:
+        return None
+    if not spec or len(spec) not in (1, 3):
+        return None
+    if len(spec) == 3 and spec[1] != "--effort":
+        return None
+    model = spec[0].strip()
+    effort = spec[2].strip() if len(spec) == 3 else None
+    if not model or model.lower() in ("default", "auto", "-") or "*" in model or "?" in model:
+        return None
+    if provider == "pi":
+        segs = model.split("/")
+        if (
+            len(model) > _MAX_PI_MODEL_LEN
+            or not (1 <= len(segs) <= _MAX_PI_MODEL_SEGMENTS)
+            or any(not _MODEL_SEG_RE.fullmatch(seg) for seg in segs)
+            or segs[-1].lower() in ("default", "auto", "-")
+        ):
+            return None
+    else:
+        if "/" in model or not _MODEL_SEG_RE.fullmatch(model):
+            return None
+    if effort is not None and not _THINKING_RE.fullmatch(effort):
+        return None
+    return provider, model, effort
+
+
+def _load_snapshot_with_env(route_mod: Any, run_env: Mapping[str, str]) -> dict[str, Any]:
+    saved: dict[str, str | None] = {}
+    try:
+        for key in _QUOTA_ENV_KEYS:
+            if key in run_env:
+                if os.environ.get(key) != run_env[key]:
+                    saved[key] = os.environ.get(key)
+                    os.environ[key] = run_env[key]
+            elif key in os.environ:
+                saved[key] = os.environ[key]
+                os.environ.pop(key, None)
+        loaded, _age = route_mod.load_snapshot(bypass_memo=True)
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        for key, old in saved.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
+def evaluate_handoff_route(
+    work_profile: str,
+    *,
+    cwd: str | Path,
+    lead_id: str,
+    current_provider: str | None = None,
+    current_model: str | None = None,
+    current_thinking: str | None = None,
+    role: str | None = None,
+    excluded_pools: Sequence[str] = (),
+    runner: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    route_planner: Callable[[str, list[str]], dict[str, Any] | None] | None = None,
+    mode_verifier: Callable[[str, str], dict[str, Any] | None] | None = None,
+    quota_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the best available eligible successor route for `work_profile` on a handoff.
+
+    Never selects `astra` or `fable`. Enforces effective router floors, fresh quota, role pool
+    constraints, and unattended mode verification (`mode_verifier` when provided).
+    """
+    if work_profile not in VALID_WORK_PROFILES:
+        raise ValueError(f"unsupported work_profile: {work_profile!r}")
+    kinds = WORK_PROFILE_ROUTE_KINDS[work_profile]
+    if not kinds:
+        return {
+            "work_profile": work_profile,
+            "eligible": False,
+            "selected": None,
+            "stepped_down_cost": False,
+            "candidates_evaluated": [],
+            "reason": "no-route-needed-for-done-profile",
+        }
+
+    route_script = str(Path(__file__).resolve().with_name("route_agent.py"))
+    run_fn = runner or subprocess.run
+    run_env = dict(os.environ if env is None else env)
+    base_excluded = {p for p in excluded_pools if isinstance(p, str) and _SAFE_POOL_RE.fullmatch(p)}
+
+    route_mod = None
+    snapshot: Mapping[str, Any] = quota_snapshot if isinstance(quota_snapshot, Mapping) else {}
+    role_allowed: set[str] | None = None
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import route_agent as route_mod  # type: ignore[no-redef]
+        if not snapshot and route_planner is None:
+            snapshot = _load_snapshot_with_env(route_mod, run_env)
+        if role:
+            role_allowed = route_mod.role_allowed_pools(role)
+    except Exception:  # noqa: BLE001
+        route_mod = None
+        if role:
+            role_allowed = set()
+
+    if role_allowed is not None and not role_allowed:
+        return {
+            "work_profile": work_profile,
+            "eligible": False,
+            "selected": None,
+            "stepped_down_cost": False,
+            "candidates_evaluated": [],
+            "reason": f"role-{role}-has-no-accepted-pools",
+        }
+
+    def _call_planner(kind: str, excluded: list[str]) -> dict[str, Any] | None:
+        if route_planner is not None:
+            return route_planner(kind, excluded)
+        argv = [
+            sys.executable,
+            route_script,
+            "plan",
+            "--kinds",
+            kind,
+            "--json",
+            "--lead",
+            lead_id or "self-handoff",
+            "--slice",
+            f"handoff-{work_profile}",
+            "--cwd",
+            str(cwd),
+        ]
+        if role:
+            argv.extend(("--role", role))
+        for pool in excluded:
+            argv.extend(("--exclude", pool))
+        try:
+            res = run_fn(argv, env=run_env, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                return None
+            return json.loads(res.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+            return None
+
+    evaluated: list[dict[str, Any]] = []
+    stale_seen = False
+
+    for kind in kinds:
+        excluded = set(base_excluded)
+        for _ in range(MAX_ROUTE_CANDIDATE_ATTEMPTS):
+            data = _call_planner(kind, sorted(excluded))
+            if not isinstance(data, dict):
+                evaluated.append({
+                    "kind": kind,
+                    "service": None,
+                    "accepted": False,
+                    "reject_reason": "router-unavailable",
+                })
+                break
+            if data.get("stale") is not False:
+                stale_seen = True
+                evaluated.append({
+                    "kind": kind,
+                    "service": None,
+                    "accepted": False,
+                    "reject_reason": "quota-snapshot-stale",
+                })
+                break
+            slices = data.get("slices")
+            if not isinstance(slices, list) or len(slices) != 1 or not isinstance(slices[0], dict):
+                evaluated.append({
+                    "kind": kind,
+                    "service": None,
+                    "accepted": False,
+                    "reject_reason": "router-invalid-plan",
+                })
+                break
+            row = slices[0]
+            svc_name = row.get("service")
+            if not isinstance(svc_name, str) or not svc_name or not _SAFE_POOL_RE.fullmatch(svc_name):
+                evaluated.append({
+                    "kind": kind,
+                    "service": None,
+                    "accepted": False,
+                    "reject_reason": str(row.get("why") or "no-eligible-pool"),
+                    "barred": row.get("barred") if isinstance(row.get("barred"), list) else [],
+                })
+                break
+            if svc_name in excluded:
+                break
+
+            q_info = dict(snapshot.get(svc_name) or {}) if isinstance(snapshot.get(svc_name), Mapping) else {}
+            row_rem = _finite(row.get("remaining"))
+            if row_rem is not None:
+                q_info["remaining"] = row_rem
+            floor_info = effective_pool_floor(svc_name, kind, cwd=cwd, quota_info=q_info, route_mod=route_mod)
+
+            parsed = _parse_routed_model_spec(str(row.get("agent") or ""), str(row.get("model") or ""))
+            if parsed is None:
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "accepted": False,
+                    "reject_reason": "invalid-model-spec",
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
+            target_provider, target_model, routed_effort = parsed
+            target_thinking = cap_thinking_for_profile(routed_effort, work_profile)
+
+            if role_allowed is not None and svc_name not in role_allowed:
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "provider": target_provider,
+                    "model": target_model,
+                    "accepted": False,
+                    "reject_reason": f"role-{role}-pool-not-allowed",
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
+
+            if is_frontier_model(target_model):
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "provider": target_provider,
+                    "model": target_model,
+                    "accepted": False,
+                    "reject_reason": "frontier-model-disallowed-on-auto-handoff",
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
+
+            if floor_info["below_floor"] or floor_info["unmeasured_fail_closed"]:
+                if floor_info["below_floor"]:
+                    rej = (
+                        f"below-effective-router-floor("
+                        f"{floor_info['remaining_pct']:.0f}%<{floor_info['effective_floor_pct']:.0f}% "
+                        f"via {floor_info['floor_source']})"
+                    )
+                else:
+                    rej = f"unmeasured-pool-fail-closed({floor_info['floor_source']})"
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "provider": target_provider,
+                    "model": target_model,
+                    "accepted": False,
+                    "reject_reason": rej,
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
+
+            mode_plan = None
+            if mode_verifier is not None:
+                try:
+                    mode_plan = mode_verifier(target_provider, target_model)
+                except Exception as exc:  # noqa: BLE001
+                    evaluated.append({
+                        "kind": kind,
+                        "service": svc_name,
+                        "provider": target_provider,
+                        "model": target_model,
+                        "accepted": False,
+                        "reject_reason": f"mode-verification-failed: {exc}",
+                        **floor_info,
+                    })
+                    excluded.add(svc_name)
+                    continue
+                if mode_plan is None:
+                    evaluated.append({
+                        "kind": kind,
+                        "service": svc_name,
+                        "provider": target_provider,
+                        "model": target_model,
+                        "accepted": False,
+                        "reject_reason": "unattended-mode-unsupported",
+                        **floor_info,
+                    })
+                    excluded.add(svc_name)
+                    continue
+
+            selected = {
+                "service": svc_name,
+                "provider": target_provider,
+                "model": target_model,
+                "thinking": target_thinking,
+                "routed_thinking": routed_effort,
+                "kind": kind,
+                "remaining_pct": floor_info["remaining_pct"],
+                "effective_floor_pct": floor_info["effective_floor_pct"],
+                "floor_source": floor_info["floor_source"],
+                "floor_components": floor_info["floor_components"],
+                "cost_tier": model_cost_tier(target_provider, target_model, target_thinking),
+                "why": str(row.get("why") or f"routed {kind} via {svc_name}"),
+            }
+            if mode_plan is not None:
+                selected["mode_plan"] = mode_plan
+            evaluated.append({
+                "kind": kind,
+                "service": svc_name,
+                "provider": target_provider,
+                "model": target_model,
+                "thinking": target_thinking,
+                "accepted": True,
+                "reject_reason": None,
+                **floor_info,
+            })
+            stepped_down = (
+                COST_TIER_RANK.get(selected["cost_tier"], 2)
+                < COST_TIER_RANK.get(model_cost_tier(current_provider, current_model, current_thinking), 2)
+            )
+            return {
+                "work_profile": work_profile,
+                "eligible": True,
+                "selected": selected,
+                "stepped_down_cost": stepped_down,
+                "candidates_evaluated": evaluated,
+                "reason": (
+                    f"selected {target_provider}/{target_model}"
+                    + (f" (thinking={target_thinking})" if target_thinking else "")
+                    + f" via {svc_name} ({kind}, floor={floor_info['effective_floor_pct']:g}% "
+                    + f"{floor_info['floor_source']})"
+                ),
+            }
+
+    reason = "quota-snapshot-stale" if stale_seen else "no-eligible-successor-route"
+    return {
+        "work_profile": work_profile,
+        "eligible": False,
+        "selected": None,
+        "stepped_down_cost": False,
+        "candidates_evaluated": evaluated,
+        "reason": reason,
+    }
+
+
+def evaluate_lifecycle(
+    *,
+    work_profile: str = "coordination",
+    context_pct: float | None = None,
+    context_tokens: int | None = None,
+    context_ceiling: int | None = None,
+    headroom_tokens: int | None = None,
+    growth_tokens: int | None = None,
+    fresh_successor: bool = False,
+    active_transactions: bool = False,
+    open_items_count: int = 0,
+    active_claims_count: int = 0,
+    claims_unreadable: bool = False,
+    standing_role: str | None = None,
+    is_top_level: bool = True,
+    current_provider: str | None = None,
+    current_model: str | None = None,
+    current_thinking: str | None = None,
+    cwd: str | Path = ".",
+    lead_id: str = "",
+    role: str | None = None,
+    excluded_pools: Sequence[str] = (),
+    compaction_cost_tokens: int = DEFAULT_COMPACTION_COST_TOKENS,
+    cold_start_cost_tokens: int = DEFAULT_COLD_START_COST_TOKENS,
+    checkpoint_overhead_tokens: int = DEFAULT_CHECKPOINT_OVERHEAD_TOKENS,
+    auto_compact_wall_pct: float = DEFAULT_AUTO_COMPACT_WALL_PCT,
+    route_evaluator: Callable[..., dict[str, Any]] | None = None,
+    route_planner: Callable[[str, list[str]], dict[str, Any] | None] | None = None,
+    mode_verifier: Callable[[str, str], dict[str, Any] | None] | None = None,
+    quota_snapshot: Mapping[str, Any] | None = None,
+    runner: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Decide automatically: `keep_working`, `handoff`, `finish_archive`, or `compact`.
+
+    Never asks the operator for a routine lifecycle choice; returns full observable decision
+    telemetry, cost comparison, effective router floors, and safety invariants.
+    """
+    if work_profile not in VALID_WORK_PROFILES:
+        raise ValueError(f"unsupported work_profile: {work_profile!r}")
+
+    pct = _require_finite_float(context_pct, "context_pct", allow_none=True, min_value=0.0)
+    toks = _require_nonneg_int(context_tokens, "context_tokens", allow_none=True, min_value=0)
+    ceil = _require_nonneg_int(context_ceiling, "context_ceiling", allow_none=True, min_value=1)
+    # Over-ceiling sessions from `context-watch --json` legitimately report `pct > 100.0` and `headroom < 0`.
+    headroom = _require_int(headroom_tokens, "headroom_tokens", allow_none=True)
+    growth = _require_nonneg_int(growth_tokens, "growth_tokens", allow_none=True, min_value=0)
+    open_items = _require_nonneg_int(open_items_count, "open_items_count", min_value=0)
+    active_claims = _require_nonneg_int(active_claims_count, "active_claims_count", min_value=0)
+    comp_cost = _require_nonneg_int(compaction_cost_tokens, "compaction_cost_tokens", min_value=0)
+    cold_cost = _require_nonneg_int(cold_start_cost_tokens, "cold_start_cost_tokens", min_value=0)
+    chk_cost = _require_nonneg_int(checkpoint_overhead_tokens, "checkpoint_overhead_tokens", min_value=0)
+    wall_pct = _require_finite_float(
+        auto_compact_wall_pct, "auto_compact_wall_pct", min_value=0.0, max_value=100.0, strict_min=True
+    )
+    assert open_items is not None and active_claims is not None
+    assert comp_cost is not None and cold_cost is not None and chk_cost is not None and wall_pct is not None
+
+    if pct is None and toks is not None and ceil is not None:
+        pct = round((toks / ceil) * 100.0, 1)
+    if headroom is None and toks is not None and ceil is not None:
+        headroom = ceil - toks
+
+    growth_est_pct = WORK_PROFILE_GROWTH_PCT[work_profile]
+    projected_pct = round(pct + growth_est_pct, 1) if pct is not None else None
+    high_growth = growth is not None and growth >= DEFAULT_HIGH_GROWTH_TOKENS
+
+    if pct is None:
+        compaction_risk = "moderate" if high_growth else "unknown"
+    elif (
+        pct >= DEFAULT_PRECOMPACT_ZONE_PCT
+        or (projected_pct is not None and projected_pct >= wall_pct)
+        or (headroom is not None and headroom <= DEFAULT_LOW_HEADROOM_TOKENS)
+    ):
+        compaction_risk = "high"
+    elif pct >= DEFAULT_MODERATE_ZONE_PCT or (projected_pct is not None and projected_pct >= DEFAULT_PRECOMPACT_ZONE_PCT) or high_growth:
+        compaction_risk = "moderate"
+    else:
+        compaction_risk = "low"
+
+    knowledge_loss = WORK_PROFILE_KNOWLEDGE_LOSS_TOKENS[work_profile]
+    transfer_cost = cold_cost + chk_cost + knowledge_loss
+    current_tier = model_cost_tier(current_provider, current_model, current_thinking)
+    expensive_lead = current_tier in ("frontier", "high")
+
+    cost_comparison = {
+        "compaction_cost_tokens": comp_cost,
+        "cold_start_cost_tokens": cold_cost,
+        "checkpoint_overhead_tokens": chk_cost,
+        "working_knowledge_loss_tokens": knowledge_loss,
+        "transfer_total_tokens": transfer_cost,
+        "transfer_cheaper_than_compaction": transfer_cost < comp_cost,
+        "current_cost_tier": current_tier,
+        "projected_context_pct": projected_pct,
+        "compaction_risk": compaction_risk,
+    }
+
+    standing = standing_role.strip() if isinstance(standing_role, str) and standing_role.strip() else None
+    safety_invariants = {
+        "unattended_mode_preserved": True,
+        "require_ack_before_archive": True,
+        "no_force_archive": True,
+        "standing_role_preserved": standing is not None,
+        "claims_verified": not claims_unreadable,
+        "never_auto_astra": True,
+        "operator_prompt_required": False,
+    }
+
+    base: dict[str, Any] = {
+        "schema_version": 1,
+        "evaluated_at": datetime.datetime.now(datetime.UTC).isoformat(),
+        "work_profile": work_profile,
+        "context": {
+            "pct": pct,
+            "tokens": toks,
+            "ceiling": ceil,
+            "headroom_tokens": headroom,
+            "growth_tokens": growth,
+            "projected_pct": projected_pct,
+            "auto_compact_wall_pct": wall_pct,
+            "compaction_risk": compaction_risk,
+        },
+        "state": {
+            "fresh_successor": bool(fresh_successor),
+            "active_transactions": bool(active_transactions),
+            "open_items_count": open_items,
+            "active_claims_count": active_claims,
+            "claims_unreadable": bool(claims_unreadable),
+            "standing_role": standing,
+            "is_top_level": bool(is_top_level),
+            "current_provider": current_provider,
+            "current_model": current_model,
+            "current_thinking": current_thinking,
+            "current_cost_tier": current_tier,
+        },
+        "cost_comparison": cost_comparison,
+        "safety_invariants": safety_invariants,
+        "recommended_route": None,
+        "route_evaluation": None,
+    }
+
+    # 1. Sub-agents / non-top-level slices never perform whole-session handoff or finish.
+    if not is_top_level:
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": "non-top-level-session",
+            "reason": "sub-agent or dispatched slice stays document-only; never auto-handoffs or archives parent",
+        }
+
+    # 2. Eligible finish when work is genuinely done, claims verified empty, no active transactions,
+    #    and no standing role.
+    if (
+        work_profile == "done"
+        and open_items == 0
+        and active_claims == 0
+        and not claims_unreadable
+        and not active_transactions
+        and standing is None
+    ):
+        return {
+            **base,
+            "decision": "finish_archive",
+            "reason_code": "work-complete-clean-finish",
+            "reason": "all work complete, zero open items/claims, no standing role; request clean idle archive via bin/ade-request-archive",
+        }
+
+    # 3. Fresh successor guard: never immediately bounce a newly-accepted successor with low context.
+    if fresh_successor and (pct is None or pct < DEFAULT_FRESH_SUCCESSOR_MAX_PCT):
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": "fresh-successor-healthy-context",
+            "reason": "fresh successor with healthy context; continue directly without redundant transfer",
+        }
+
+    # 4. Active transaction protection: never transfer mid-transaction; compact only if at wall.
+    if active_transactions:
+        if pct is not None and pct >= wall_pct:
+            return {
+                **base,
+                "decision": "compact",
+                "reason_code": "active-transactions-at-compaction-wall",
+                "reason": (
+                    f"context at {pct:.1f}% (>= {wall_pct:.0f}% wall) with active in-flight transactions; "
+                    "compact safely instead of transferring mid-transaction"
+                ),
+            }
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": "active-transactions-in-flight",
+            "reason": "active transactions/unquiesced writes in flight; finish current transaction before transferring",
+        }
+
+    # Effective transfer profile when `work_profile == "done"` cannot finish (standing role, claims, or open items).
+    route_profile = work_profile
+    if route_profile == "done":
+        route_profile = "external_waits" if (standing is not None and open_items == 0) else "coordination"
+
+    def _eval_route() -> dict[str, Any]:
+        if route_evaluator is not None:
+            return route_evaluator(
+                route_profile,
+                cwd=cwd,
+                lead_id=lead_id,
+                current_provider=current_provider,
+                current_model=current_model,
+                current_thinking=current_thinking,
+                role=role,
+                excluded_pools=excluded_pools,
+            )
+        return evaluate_handoff_route(
+            route_profile,
+            cwd=cwd,
+            lead_id=lead_id,
+            current_provider=current_provider,
+            current_model=current_model,
+            current_thinking=current_thinking,
+            role=role,
+            excluded_pools=excluded_pools,
+            runner=runner,
+            env=env,
+            route_planner=route_planner,
+            mode_verifier=mode_verifier,
+            quota_snapshot=quota_snapshot,
+        )
+
+    # 5. Evaluate whether a pre-compaction or cost-downsizing transfer is warranted.
+    want_transfer = False
+    transfer_trigger = ""
+
+    if compaction_risk == "high":
+        if transfer_cost < comp_cost:
+            want_transfer = True
+            transfer_trigger = (
+                f"pre-compaction transfer favored (context={pct:.1f}%, risk=high, "
+                f"transfer_cost={transfer_cost} < compaction_cost={comp_cost})"
+            )
+        elif pct is not None and pct >= wall_pct:
+            want_transfer = True
+            transfer_trigger = (
+                f"context at compaction wall ({pct:.1f}% >= {wall_pct:.0f}%) with quiesced state; "
+                "clean transfer beats unplanned auto-compaction"
+            )
+        else:
+            return {
+                **base,
+                "decision": "keep_working",
+                "reason_code": "preserve-complex-working-knowledge",
+                "reason": (
+                    f"context at {pct:.1f}% for {work_profile} (working-knowledge transfer cost {transfer_cost} "
+                    f">= compaction cost {comp_cost} and below {wall_pct:.0f}% wall); "
+                    "keep working to finish the current milestone before handing off"
+                ),
+            }
+    elif (
+        compaction_risk == "moderate"
+        and expensive_lead
+        and route_profile in ("external_waits", "coordination")
+    ):
+        want_transfer = True
+        pct_str = "unknown" if pct is None else f"{pct:.1f}%"
+        transfer_trigger = (
+            f"costly {current_tier} lead ({current_provider}/{current_model}) on {route_profile} "
+            f"at {pct_str} context; evaluate step-down to cheaper qualified lead"
+        )
+
+    if not want_transfer:
+        extra = ""
+        if work_profile == "done" and claims_unreadable:
+            extra = " (finish_archive blocked: ade_claims unreadable)"
+        elif work_profile == "done" and standing is not None:
+            extra = f" (finish_archive blocked: standing role {standing!r})"
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": "healthy-context-keep-working",
+            "reason": (
+                f"context healthy ({'unknown' if pct is None else f'{pct:.1f}%'}, risk={compaction_risk}) "
+                f"for {work_profile}{extra}; keep working"
+            ),
+        }
+
+    # 6. Evaluate concrete successor route BEFORE committing to `handoff` (fail closed if unavailable).
+    route_eval = _eval_route()
+    base["route_evaluation"] = route_eval
+    selected = route_eval.get("selected") if route_eval.get("eligible") else None
+    base["recommended_route"] = selected
+
+    if not selected:
+        if pct is not None and pct >= wall_pct:
+            return {
+                **base,
+                "decision": "compact",
+                "reason_code": f"fallback-compact-{route_eval.get('reason', 'no-eligible-route')}",
+                "reason": (
+                    f"context at {pct:.1f}% wall and no eligible successor route available "
+                    f"({route_eval.get('reason')}); compact locally and keep working"
+                ),
+            }
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": str(route_eval.get("reason") or "no-eligible-successor-route"),
+            "reason": (
+                f"transfer deferred ({route_eval.get('reason')}): no eligible successor with fresh quota "
+                "above its effective router floor; keep working rather than spawning an unqualified lead"
+            ),
+        }
+
+    # For moderate-risk cost step-down only transfer if the chosen route is actually cheaper.
+    if compaction_risk == "moderate" and not route_eval.get("stepped_down_cost"):
+        pct_str = "unknown" if pct is None else f"{pct:.1f}%"
+        return {
+            **base,
+            "decision": "keep_working",
+            "reason_code": "no-cheaper-qualified-successor",
+            "reason": (
+                f"moderate context ({pct_str}) and best available successor ({selected['provider']}/{selected['model']}, "
+                f"tier={selected['cost_tier']}) is not cheaper than current {current_tier} lead; keep working"
+            ),
+        }
+
+    return {
+        **base,
+        "decision": "handoff",
+        "reason_code": "auto-handoff-precompaction-or-cost",
+        "reason": f"{transfer_trigger}; {route_eval['reason']}",
+        "recommended_handoff_args": [
+            "--work-profile",
+            route_profile,
+            "--quiesced",
+        ],
+    }
+
+
+def _read_regular_tail_lines(path: Path, max_bytes: int) -> list[bytes]:
+    """Read existing regular file without following symlinks, returning bounded complete tail lines."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"lifecycle decision log is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            raw = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                raw += chunk
+            # Drop potentially partial first line after seek.
+            nl = raw.find(b"\n")
+            raw = raw[nl + 1 :] if nl != -1 else b""
+        else:
+            raw = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                raw += chunk
+    finally:
+        os.close(fd)
+    return [ln + b"\n" for ln in raw.splitlines() if ln.strip()]
+
+
+def record_lifecycle_decision(state_dir: Path, decision: Mapping[str, Any]) -> Path:
+    """Append one observable lifecycle decision JSONL line atomically under `flock` (`0600`, `O_NOFOLLOW`, bounded)."""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = state_dir / "lifecycle-decisions.jsonl"
+    lock_path = state_dir / "lifecycle-decisions.lock"
+    line_bytes = (json.dumps(dict(decision), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+    lock_flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lock_fd = os.open(os.fspath(lock_path), lock_flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise OSError(f"lifecycle decision lock is not a regular file: {lock_path}")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            keep_budget = max(0, MAX_DECISION_LOG_BYTES - len(line_bytes))
+            tail_lines = _read_regular_tail_lines(log_path, keep_budget) if keep_budget > 0 else []
+            # Trim oldest lines if total exceeds budget.
+            total = sum(len(x) for x in tail_lines)
+            while tail_lines and total > keep_budget:
+                total -= len(tail_lines.pop(0))
+            fd, tmp = tempfile.mkstemp(prefix=".lifecycle-decisions.", dir=str(state_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    for existing_ln in tail_lines:
+                        handle.write(existing_ln)
+                    handle.write(line_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, log_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+    return log_path
