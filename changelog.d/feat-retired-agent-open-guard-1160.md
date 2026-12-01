@@ -1,0 +1,2 @@
+### Added
+- `plugins/ade-retired-guard`: add a Paseo server plugin hooking `agent.open.before` to refuse interactive non-create opens of agents carrying a positive structured `ade.retired` (`1`/`true`/`yes`) label (triggering Paseo `sendPreparedPromptToAgent`'s automatic `archivedAt` rollback across MCP `send_agent_prompt` / Pi `codemode`, WS, and CLI while leaving read-only `history` opens untouched), with offline Node tests wired into pytest (`tests/test_ade_retired_guard_plugin.py`) and docs in `docs/archived-send-guard.md` (issue #1160) (#PR)

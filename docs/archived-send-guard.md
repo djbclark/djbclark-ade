@@ -285,7 +285,15 @@ error; `4` refused / blocked (replaced/handed-off, cyclic ledger, archived succe
    (`eval watch su fish script parallel ssh at tmux osascript`, `-c`/`-e`/`--command`/`--run`) that takes a quoted command string is not seen;
    a `case ... in a) ...` pattern inside a `$(...)` (zsh only) desynchronises the parser and can hide a send in it or glue a following `#`; a quoted runner word (`'eval' '...'`) is not recognised; a command text built for `eval` by `printf` (`eval "$(printf 'paseo send %s' A)"`, the format string is
    text after `printf`) and `source FILE` / `. FILE` of a file that holds a send are not seen (`sh FILE` is); an fd-numbered redirect before the agent (`2>x`) is skipped, but an agent prefix of one or two digits directly followed by a redirect word is taken for the fd (`paseo send 2 >x A` judges `A`, the shell sends to `2`), as is a quoted `'>'` for a redirect (the lexer drops the quotes; `paseo send '>' A hi` judges `hi`): both read the wrong word in the false-deny direction. A redirect after `--` is skipped like one before it (in the hook only: the shim reads a real argv, where `>` is a word). In an ANSI-C `$'...'` list of ids, `\n \t \r \v \f`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\cX` (`\cJ`) and octal escapes that make a blank (`\x0a`, `\012`) split the ids; any other escape leaves the string masked.
-6. Upstream: Paseo itself should not un-archive on a message (getpaseo/paseo/issues/9684).
+6. Upstream: Paseo itself should not un-archive on a message (getpaseo/paseo/issues/9684,
+   getpaseo/paseo/discussions/11631).
+7. **Server-side daemon guard (`plugins/ade-retired-guard`, 2026-12-01, `#1160`):** shell shims and Claude hooks cannot
+   intercept direct MCP tool calls (`mcp__paseo__send_agent_prompt` via Pi `codemode`, verified root cause of the
+   `73b8930b` resurrection). `plugins/ade-retired-guard` hooks `agent.open.before` and throws when
+   `request.purpose === "interactive"` (`reason !== "create"`) and `ade.retired` is positive (`1`/`true`/`yes`),
+   causing Paseo's `sendPreparedPromptToAgent` to roll back `archivedAt` before rethrowing. Read-only `purpose === "history"`
+   opens stay allowed; operator escape hatches are clearing `ade.retired=0` or setting `ADE_ALLOW_RETIRED_OPEN=<exact-uuid>`.
+   `bin/ade-archive-retired` (scheduled via `bin/ade-pin-sweep`) remains as the belt-and-suspenders re-archiver.
 
 Tests: `tests/test_archived_send_guard.py` (decision table, parser, hook end to end against a fake `paseo`),
 `tests/test_ade_paseo_guard.py` (the shim and helper end to end, including a Python `subprocess.run(["paseo", "send", ...])`
