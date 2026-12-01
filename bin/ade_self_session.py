@@ -303,6 +303,12 @@ RETIRED_TO_LABEL = 'ade.retired_to'
 # `ade.handed_off_to=<successor>` (never `ade.retired=1`) so two live tabs never share the exact same title.
 HANDING_OFF_PREFIX = 'HANDING OFF '
 HANDED_OFF_TO_LABEL = 'ade.handed_off_to'
+# Abandoned unacknowledged successor disambiguation (#1118, 2026-12-01): when `reconcile` marks an
+# unacknowledged successor `successor-archived` or `handoff` supersedes an unacknowledged successor that
+# still exists in Paseo, rename its display title `ABANDONED <name> (never accepted)` as a human sidebar
+# cue (avoiding double-prefixing and preserving `Archived: true` if already archived).
+ABANDONED_PREFIX = 'ABANDONED '
+ABANDONED_SUFFIX = ' (never accepted)'
 LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # the current window name `ade-worker-run rename-lead` gives a lead
 # Matches `bin/ade_ws_names.py` (`REPO_RE` and `NAME_LIMIT`) so advised `rename-lead` flags are always accepted.
 WS_REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -665,6 +671,14 @@ def handing_off_title(old):
     while head and utf16_len(HANDING_OFF_PREFIX + head) > TITLE_LIMIT:
         head = head[:-1].rstrip()
     return HANDING_OFF_PREFIX + (head or 'agent')
+
+
+def abandoned_title(old):
+    """`ABANDONED <old> (never accepted)`, the old name cut (never prefix/suffix) to Paseo's 200 UTF-16 units."""
+    head = title_ident(old)
+    while head and utf16_len(ABANDONED_PREFIX + head + ABANDONED_SUFFIX) > TITLE_LIMIT:
+        head = head[:-1].rstrip()
+    return ABANDONED_PREFIX + (head or 'agent') + ABANDONED_SUFFIX
 
 
 # The only labels the successor identity may carry, each with its validator (a record file is not trusted:
@@ -1535,6 +1549,7 @@ class Service:
                     cand_title = usable_title(existing['identity'].get('title'))
                     if (cand_title and not cand_title.startswith(HANDING_OFF_PREFIX)
                             and not cand_title.startswith(RETIRED_PREFIX)
+                            and not cand_title.startswith(ABANDONED_PREFIX)
                             and not BOOTSTRAP_TITLE.match(cand_title)):
                         retry_title = cand_title
                 if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
@@ -1551,6 +1566,9 @@ class Service:
                     with contextlib.suppress(SessionError):
                         explicit_reason = reason_ident(existing['reason'])
                 self.restore_predecessor_from_handing_off(existing, reason=dead_cause)
+                self.rename_abandoned_successor(existing, reason=dead_cause)
+                if isinstance(existing.get('abandoned_successor_rename'), dict):
+                    abandoned_attempts[-1]['rename'] = existing['abandoned_successor_rename']
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -1573,6 +1591,7 @@ class Service:
                     cand_title = usable_title(existing['identity'].get('title'))
                     if (cand_title and not cand_title.startswith(HANDING_OFF_PREFIX)
                             and not cand_title.startswith(RETIRED_PREFIX)
+                            and not cand_title.startswith(ABANDONED_PREFIX)
                             and not BOOTSTRAP_TITLE.match(cand_title)):
                         retry_title = cand_title
                 if explicit_worktrees is None and isinstance(existing.get('intended_worktrees'), list):
@@ -1588,6 +1607,9 @@ class Service:
                 if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
                     with contextlib.suppress(SessionError):
                         explicit_reason = reason_ident(existing['reason'])
+                self.rename_abandoned_successor(existing, reason='superseded-by-retry')
+                if retry_history and isinstance(existing.get('abandoned_successor_rename'), dict):
+                    retry_history[-1]['rename'] = existing['abandoned_successor_rename']
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -2149,6 +2171,7 @@ class Service:
                         'observed_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                     }
                     self.restore_predecessor_from_handing_off(record, reason=cause)
+                    self.rename_abandoned_successor(record, reason=cause)
                     self.save(target, record)
                 return record
             if record['status'] != 'creation-unknown':
@@ -3029,6 +3052,114 @@ class Service:
             pre['restored'] = {
                 'state': 'failed',
                 'reason': 'native-error',
+                'trigger': reason,
+                'native_error': native_error_record(op, error),
+            }
+        if target is not None:
+            self.save(target, record)
+
+    def rename_abandoned_successor(self, record, target=None, *, reason='successor-archived'):
+        """Best-effort rename of an unacknowledged dead/superseded successor tab to
+        `ABANDONED <name> (never accepted)` (#1118) so abandoned tabs are visually distinct in the sidebar.
+
+        Never renames an acknowledged successor or the predecessor, avoids double-prefixing existing
+        `ABANDONED ` / `RETIRED ` titles, checks that `Archived: true` is preserved when already archived,
+        and never raises so reconcile/handoff cannot be blocked by a transient Paseo error.
+        """
+        if not isinstance(record, dict) or record.get('ack') is not None:
+            return
+        try:
+            succ = ident(record.get('successor'))
+        except SessionError:
+            return
+        if succ == record.get('predecessor'):
+            return
+        earlier = record.get('abandoned_successor_rename')
+        if (isinstance(earlier, dict) and earlier.get('successor') == succ
+                and (earlier.get('state') == 'ok'
+                     or (earlier.get('state') == 'skipped' and earlier.get('reason') == 'successor-missing'))):
+            return
+        op = 'agent inspect'
+        try:
+            try:
+                row = self.inspect(succ)
+            except NativeError as error:
+                if error.outcome == 'refused' and error.info.get('code') == 'AGENT_NOT_FOUND':
+                    record['abandoned_successor_rename'] = {
+                        'state': 'skipped',
+                        'reason': 'successor-missing',
+                        'successor': succ,
+                        'trigger': reason,
+                    }
+                    if target is not None:
+                        self.save(target, record)
+                    return
+                raise
+            was_archived = row.get('Archived') is True
+            current_name = usable_title(row.get('Name'))
+            if current_name is not None and current_name.startswith(ABANDONED_PREFIX):
+                record['abandoned_successor_rename'] = {
+                    'state': 'ok',
+                    'reason': 'already-abandoned',
+                    'successor': succ,
+                    'name': current_name,
+                    'archived': was_archived,
+                    'trigger': reason,
+                }
+            elif current_name is not None and current_name.startswith(RETIRED_PREFIX):
+                record['abandoned_successor_rename'] = {
+                    'state': 'skipped',
+                    'reason': 'already-retired',
+                    'successor': succ,
+                    'name': current_name,
+                    'archived': was_archived,
+                    'trigger': reason,
+                }
+            else:
+                identity = record.get('identity')
+                fallback_name = usable_title(identity.get('title')) if isinstance(identity, dict) else None
+                base = current_name or fallback_name or 'agent'
+                if base.startswith((ABANDONED_PREFIX, RETIRED_PREFIX)):
+                    base = 'agent'
+                new = abandoned_title(base)
+                op = 'agent update'
+                self.native('agent', 'update', succ, '--name=' + new)
+                op = 'agent inspect'
+                after = self.inspect(succ)
+                if was_archived and after.get('Archived') is not True:
+                    record['abandoned_successor_rename'] = {
+                        'state': 'failed',
+                        'reason': 'rename-unarchived-successor',
+                        'successor': succ,
+                        'name': new,
+                        'archived': after.get('Archived'),
+                        'trigger': reason,
+                    }
+                elif after.get('Name') != new:
+                    record['abandoned_successor_rename'] = {
+                        'state': 'failed',
+                        'reason': 'name-readback-mismatch',
+                        'successor': succ,
+                        'name': new,
+                        'archived': after.get('Archived'),
+                        'trigger': reason,
+                    }
+                else:
+                    record['abandoned_successor_rename'] = {
+                        'state': 'ok',
+                        'reason': 'renamed',
+                        'successor': succ,
+                        'name': new,
+                        'original_name': current_name,
+                        'archived': after.get('Archived') is True,
+                        'trigger': reason,
+                    }
+                    self.progress(f'abandoned successor {succ} renamed {new!r} ({reason})')
+        except SessionError as error:
+            record['abandoned_successor_rename'] = {
+                'state': 'failed',
+                'reason': 'native-error',
+                'successor': succ,
                 'trigger': reason,
                 'native_error': native_error_record(op, error),
             }

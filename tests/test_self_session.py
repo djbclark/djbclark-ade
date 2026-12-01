@@ -5554,3 +5554,211 @@ def test_advise_lead_window_skips_shared_window_with_peer_but_allows_own_child(s
     assert record['lead_window']['state'] == 'rename-advised'
     assert 'command' in record['lead_window']
     assert any('rename-lead' in m for m in messages_child)
+
+
+# --- #1118: rename unaccepted/superseded dead successor tabs to ABANDONED <name> (never accepted) -----------
+
+def test_abandoned_title_bounds_utf16_and_scrubs_control_chars():
+    """abandoned_title preserves prefix+suffix, strips control chars, and stays <= 200 UTF-16 units."""
+    t = ss.abandoned_title('Dann\x1b[31m\nVPS 9 (keeper)')
+    assert t.startswith(ss.ABANDONED_PREFIX) and t.endswith(ss.ABANDONED_SUFFIX)
+    assert '\x1b' not in t and '\n' not in t
+    assert ss.utf16_len(t) <= ss.TITLE_LIMIT
+
+    # Long astral/emoji title (2 UTF-16 units per char) truncates only head, never prefix or suffix.
+    long_title = '🔥' * 150
+    bounded = ss.abandoned_title(long_title)
+    assert bounded.startswith(ss.ABANDONED_PREFIX)
+    assert bounded.endswith(ss.ABANDONED_SUFFIX)
+    assert ss.utf16_len(bounded) <= ss.TITLE_LIMIT
+
+
+def test_reconcile_successor_archived_renames_tab_and_preserves_archived_true(setup):
+    """#1118: reconcile marking successor-archived renames the archived successor tab to
+    `ABANDONED <name> (never accepted)` while preserving `Archived: true` and avoiding double-prefixing."""
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+    assert native.rows[SUCC]['Name'] == 'Dann VPS 9 (keeper)'
+
+    # Simulate the unacknowledged successor being archived externally before accept.
+    native.rows[SUCC]['Archived'] = True
+    native.rows[SUCC]['Status'] = 'closed'
+    reconciled = service.reconcile(path)
+
+    assert reconciled['status'] == 'successor-archived'
+    assert reconciled['abandoned_successor_rename']['state'] == 'ok'
+    assert reconciled['abandoned_successor_rename']['reason'] == 'renamed'
+    assert reconciled['abandoned_successor_rename']['archived'] is True
+    expected = 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[SUCC]['Name'] == expected
+    assert native.rows[SUCC]['Archived'] is True
+
+    # Calling rename_abandoned_successor again (or superseding via handoff) never double-prefixes.
+    reconciled.pop('abandoned_successor_rename')
+    service.rename_abandoned_successor(reconciled, reason='repeat')
+    assert reconciled['abandoned_successor_rename']['state'] == 'ok'
+    assert reconciled['abandoned_successor_rename']['reason'] == 'already-abandoned'
+    assert native.rows[SUCC]['Name'] == expected
+
+
+def test_reconcile_detects_rename_unarchived_successor(setup):
+    """#1118: if Paseo `agent update` ever flips `Archived` from True to False, fail-record cleanly."""
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+    native.rows[SUCC]['Archived'] = True
+
+    base_native = native
+
+    def unarchiving_runner(argv, **kwargs):
+        res = base_native(argv, **kwargs)
+        if 'update' in argv and SUCC in argv:
+            native.rows[SUCC]['Archived'] = False
+        return res
+
+    service.runner = unarchiving_runner
+    reconciled = service.reconcile(path)
+    assert reconciled['status'] == 'successor-archived'
+    assert reconciled['abandoned_successor_rename']['state'] == 'failed'
+    assert reconciled['abandoned_successor_rename']['reason'] == 'rename-unarchived-successor'
+
+
+def _with_replacement_succ(native, new_succ):
+    """Wrap `native` so the next `agent run` creates `new_succ` instead of overwriting `SUCC`."""
+    base = native
+
+    def runner(argv, **kwargs):
+        if len(argv) >= 6 and argv[4:6] == ['agent', 'run']:
+            args = argv[4:]
+            native.created += 1
+            native.rows[new_succ] = {
+                **native.rows[PRED],
+                'Id': new_succ,
+                'Status': 'running',
+                'Archived': False,
+                'Mode': args[args.index('--mode') + 1] if '--mode' in args else 'default',
+            }
+            provider, model = args[args.index('--provider') + 1].split('/', 1)
+            native.rows[new_succ].update(Provider=provider, Model=model)
+            if provider == 'pi':
+                native.rows[new_succ]['AvailableModes'] = []
+            title = next((a.split('=', 1)[1] for a in args if a.startswith('--title=')), None)
+            if title is not None:
+                native.rows[new_succ]['Name'] = title
+            native.labelled = [{'id': new_succ}]
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'agentId': new_succ, 'status': 'running'}), '')
+        return base(argv, **kwargs)
+
+    return runner
+
+
+def test_handoff_superseding_legacy_successor_archived_renames_dead_successor(setup):
+    """#1118: a subsequent handoff superseding a pre-existing `successor-archived` record renames
+    the unacknowledged successor if not yet renamed and records the outcome under abandoned_attempts."""
+    service, native, checkpoint = setup
+    native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+
+    # Simulate a legacy `successor-archived` record written before #1118 (no abandoned_successor_rename).
+    native.rows[SUCC]['Archived'] = True
+    record['status'] = 'successor-archived'
+    record['abandoned_successor'] = {'successor': SUCC, 'cause': 'successor-archived-before-ack'}
+    service.save(path, record)
+
+    # Launch replacement successor via handoff().
+    succ2 = '99999999-9999-4999-8999-999999999999'
+    service.runner = _with_replacement_succ(native, succ2)
+    new_rec = service.handoff(checkpoint, quiesced=True)
+    assert new_rec['successor'] == succ2
+    assert native.rows[SUCC]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[SUCC]['Archived'] is True
+    assert new_rec['abandoned_attempts'][-1]['rename']['state'] == 'ok'
+    assert new_rec['abandoned_attempts'][-1]['rename']['reason'] == 'renamed'
+    # New successor inherits clean original title, never an ABANDONED prefix.
+    assert native.rows[succ2]['Name'] == 'Dann VPS 9 (keeper)'
+
+
+def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup):
+    """#1118: superseding an unacknowledged live `retry-ready` successor (failed first turn) renames
+    it to `ABANDONED <name> (never accepted)` while leaving acknowledged successors untouched."""
+    service, native, checkpoint = setup
+    native.providers = copy.deepcopy(LIVE_PROVIDERS)
+    native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
+    native.route_choice = {'service': 'go-account-a', 'agent': 'pi', 'model': 'opencode-go-account-a/test-model'}
+    record = service.handoff(checkpoint, quiesced=True, route_kind='code')
+    path = Path(record['record'])
+    first_succ = record['successor']
+    assert native.rows[first_succ]['Archived'] is False
+    assert native.rows[first_succ]['Name'] == 'Dann VPS 9 (keeper)'
+
+    # Mark first turn failed and retry onto a second successor.
+    record['status'] = 'first-turn-failed'
+    record['first_turn_failure'] = {'state': 'failed', 'cause': 'runtime-error-before-ack'}
+    service.save(path, record)
+    native.rows[first_succ]['Status'] = 'error'
+    succ2 = '88888888-8888-4888-8888-888888888888'
+    native.route_choice = {'service': 'go-account-b', 'agent': 'pi', 'model': 'opencode-go-account-b/test-model'}
+    service.runner = _with_replacement_succ(native, succ2)
+
+    retried = service.retry(path)
+    assert retried['successor'] == succ2
+    assert native.rows[first_succ]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[first_succ]['Archived'] is False
+    assert retried['attempts'][-1]['rename']['state'] == 'ok'
+
+    # Safety guard: an acknowledged successor is NEVER renamed by rename_abandoned_successor.
+    retried['ack'] = {'token': retried['token']}
+    service.rename_abandoned_successor(retried, reason='should-skip')
+    assert 'abandoned_successor_rename' not in retried
+    assert not native.rows[succ2]['Name'].startswith(ss.ABANDONED_PREFIX)
+
+
+def test_rename_abandoned_successor_skips_missing_and_already_retired_and_never_raises(setup):
+    """#1118: AGENT_NOT_FOUND skips cleanly, RETIRED tabs are not clobbered, and update failures never raise."""
+    service, native, checkpoint = setup
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+
+    # Already RETIRED tab is skipped without overwriting.
+    native.rows[SUCC]['Name'] = 'RETIRED Old Lead (-> other)'
+    service.rename_abandoned_successor(record, reason='test')
+    assert record['abandoned_successor_rename']['state'] == 'skipped'
+    assert record['abandoned_successor_rename']['reason'] == 'already-retired'
+    assert native.rows[SUCC]['Name'] == 'RETIRED Old Lead (-> other)'
+
+    # Missing successor (AGENT_NOT_FOUND) skips cleanly.
+    record.pop('abandoned_successor_rename')
+    base_native = native
+
+    def missing_runner(argv, **kwargs):
+        if len(argv) >= 7 and argv[4:6] == ['agent', 'inspect'] and argv[6] == SUCC:
+            return subprocess.CompletedProcess(argv, 1, '', envelope('AGENT_NOT_FOUND', 'Agent not found'))
+        return base_native(argv, **kwargs)
+
+    service.runner = missing_runner
+    service.rename_abandoned_successor(record, reason='successor-missing-before-ack')
+    assert record['abandoned_successor_rename']['state'] == 'skipped'
+    assert record['abandoned_successor_rename']['reason'] == 'successor-missing'
+
+    # Transient update error records failed without raising.
+    record.pop('abandoned_successor_rename')
+    native.rows[SUCC] = {
+        'Id': SUCC, 'Archived': True, 'Status': 'closed', 'Name': 'Dann VPS 9 (keeper)',
+        'Provider': 'claude', 'Model': 'claude-opus-5-5', 'Cwd': str(Path(record['cwd'])),
+        'PendingPermissions': [],
+    }
+
+    def failing_update(argv, **kwargs):
+        if 'update' in argv and SUCC in argv:
+            return subprocess.CompletedProcess(argv, 1, '', 'daemon busy')
+        return base_native(argv, **kwargs)
+
+    service.runner = failing_update
+    service.rename_abandoned_successor(record, reason='test-err')
+    assert record['abandoned_successor_rename']['state'] == 'failed'
+    assert record['abandoned_successor_rename']['reason'] == 'native-error'
+
