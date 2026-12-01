@@ -1062,6 +1062,28 @@ def _claim_disk_origin(claim: dict[str, Any]) -> str:
         return ""
 
 
+def _claim_common_dir(claim: dict[str, Any]) -> Optional[Path]:
+    """Resolved common git dir of the workspace whose ROOT is `claim['path']` (Issue #1114 / remoteless guard).
+    Requires `_same_path(cws.root, p)` so a deleted/corrupted nested path never adopts an enclosing repo's
+    common dir. Returns None when missing, unreadable, non-root, or when a linked worktree's commondir fails."""
+    raw_path = str(claim.get("path") or "").strip()
+    if not raw_path:
+        return None
+    try:
+        p = Path(raw_path)
+        if not p.exists():
+            return None
+        cws = find_workspace(p)
+        if cws is None or not _same_path(cws.root, p):
+            return None
+        common = _common_dir(cws.gitdir).resolve()
+        if cws.linked and common == cws.gitdir.resolve():
+            return None
+        return common
+    except OSError:
+        return None
+
+
 def _claim_matches_origin(claim: dict[str, Any], urls: Sequence[str]) -> bool:
     """True when `claim` matches any push/hook URL in `urls` (non-empty normalised set).
     - Stored `repo_origin` non-empty: matches if stored matches OR the same-root on-disk origin
@@ -1087,6 +1109,39 @@ def claims_for_branch(branch: str, origin: str | Iterable[str] = "") -> list[dic
         return [c for c in list_claims("active") if c.get("branch") == branch]
     return [c for c in list_claims("active")
             if c.get("branch") == branch and _claim_matches_origin(c, urls)]
+
+
+def claims_for_workspace_branch(branch: str, ws: Optional[Workspace]) -> list[dict[str, Any]]:
+    """Active claims on `branch` scoped to `ws`:
+    - When `ws` has configured remote URLs, matches by repository origin (`claims_for_branch`).
+    - When `ws` cleanly reports no remotes (`remoteless`), scopes by verified common git dir (catching
+      claims in any worktree of the same repository, and failing closed for orphan empty-origin missing-path
+      claims) without letting unrelated remote repositories block local branches like `main`.
+    - When `ws` is None or config/commondir fails, fails closed (`claims_for_branch(branch, "")`)."""
+    if ws is None:
+        return claims_for_branch(branch, "")
+    state, urls = _workspace_remote_urls(ws)
+    if state == "set":
+        return claims_for_branch(branch, urls)
+    if state != "remoteless":
+        return claims_for_branch(branch, "")
+    try:
+        ws_common = _common_dir(ws.gitdir).resolve()
+        if ws.linked and ws_common == ws.gitdir.resolve():
+            return claims_for_branch(branch, "")
+    except OSError:
+        return claims_for_branch(branch, "")
+    matched: list[dict[str, Any]] = []
+    for c in list_claims("active"):
+        if c.get("branch") != branch:
+            continue
+        c_common = _claim_common_dir(c)
+        if c_common is not None:
+            if c_common == ws_common:
+                matched.append(c)
+        elif not normalize_origin(str(c.get("repo_origin") or "")):
+            matched.append(c)
+    return matched
 
 
 def repo_worktrees(ws: Workspace) -> list[tuple[Path, Path]]:
@@ -2322,9 +2377,8 @@ def _target_decision(call: GitCall, wss: list[Optional[Workspace]], ident: Optio
         elif s.shorts & set("cC") or s.longs & {"copy"}:
             names = s.pos[-1:]                            # a copy only writes its destination (`-c SRC DST`, `-c DST`)
     if names and ws0 is not None:
-        origin = _git_out(ws0.root, "config", "--get", "remote.origin.url")
         for nm in names:
-            for c in claims_for_branch(nm, origin):
+            for c in claims_for_workspace_branch(nm, ws0):
                 if not is_mine(c, ident):
                     return _foreign(c, f"{sub} of a claimed branch", "message the owner; never move or delete another agent's branch")
             for root, gd in repo_worktrees(ws0):
@@ -2937,6 +2991,59 @@ def _config_origin(common: Path) -> str:
     return out.rstrip("\n") if rc == 0 else ""
 
 
+def _workspace_remote_urls(ws: Workspace) -> tuple[str, list[str]]:
+    """Inspect repository-local remote URLs cleanly without caller config overrides:
+    returns `("set", urls)`, `("remoteless", [])`, or `("error", [])` (fail closed on git config error,
+    broken include, blank URL, or linked worktree whose commondir cannot be resolved)."""
+    try:
+        common = _common_dir(ws.gitdir).resolve()
+        ws_gd = ws.gitdir.resolve()
+    except OSError:
+        return "error", []
+    if ws.linked and common == ws_gd:
+        return "error", []
+    gitdirs = [common] if common == ws_gd else [common, ws_gd]
+    drop = {k: None for k in os.environ if k in _ORIGIN_QUESTION_DROP or k.startswith("GIT_CONFIG")}
+    origins: list[str] = []
+    for gd in gitdirs:
+        rc, out = _run_git(
+            ["--git-dir", str(gd), "config", "--local", "--includes", "--null", "--get-all", "remote.origin.url"],
+            3, drop,
+        )
+        if rc not in (0, 1):
+            return "error", []
+        if rc == 0:
+            raw_vals = out[:-1].split("\0") if out.endswith("\0") else ([out] if out else [])
+            vals = [entry.strip() for entry in raw_vals]
+            if not vals or any(not normalize_origin(v) for v in vals):
+                return "error", []
+            origins.extend(vals)
+    if origins:
+        return "set", origins
+    others: list[str] = []
+    for gd in gitdirs:
+        rc, out = _run_git(
+            ["--git-dir", str(gd), "config", "--local", "--includes", "--null", "--get-regexp", r"^remote\..*\.url$"],
+            3, drop,
+        )
+        if rc not in (0, 1):
+            return "error", []
+        if rc == 0:
+            entries = out[:-1].split("\0") if out.endswith("\0") else ([out] if out else [])
+            if not entries:
+                return "error", []
+            for entry in entries:
+                if "\n" not in entry:
+                    return "error", []
+                val = entry.split("\n", 1)[1].strip()
+                if not normalize_origin(val):
+                    return "error", []
+                others.append(val)
+    if others:
+        return "set", others
+    return "remoteless", []
+
+
 def _hook_workspace(env: dict[str, str], cwd: str) -> Optional[Workspace]:
     """The workspace the hook runs in: git runs a hook with GIT_DIR exported in a linked worktree and with the cwd at the
     work tree's root (the git dir in a bare repository)."""
@@ -3039,11 +3146,10 @@ def hook_ref(state: str, text: str, env: Optional[dict[str, str]] = None, cwd: O
         return 0
     ident = caller_ident(env)
     ws = _hook_workspace(env, cwd)
-    origin = _config_origin(_common_dir(ws.gitdir)) if ws else ""
     if state == "committed":
         for old, new, ref in updates:
             if ref.startswith("refs/heads/"):
-                cs = claims_for_branch(ref[len("refs/heads/"):], origin)
+                cs = claims_for_workspace_branch(ref[len("refs/heads/"):], ws)
                 if cs:
                     append_guard_log({"ts": utc_now(), "outcome": "ref-change", "via": "reference-transaction",
                                       "ref": ref, "old": old, "new": new, "ident": ident or "", "pid": os.getpid(),
@@ -3056,7 +3162,7 @@ def hook_ref(state: str, text: str, env: Optional[dict[str, str]] = None, cwd: O
         rule = ""
         if ref.startswith("refs/heads/"):
             b = ref[len("refs/heads/"):]
-            for c in claims_for_branch(b, origin):
+            for c in claims_for_workspace_branch(b, ws):
                 if not is_mine(c, ident):
                     rule = "ref-claimed-branch"
                     d = _foreign(c, rule, "message the owner; never move, delete or write another agent's branch "

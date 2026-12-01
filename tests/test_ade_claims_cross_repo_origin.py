@@ -288,3 +288,120 @@ def test_remote_set_url_after_claim_still_matches_and_deleted_explicit_claim_sta
     assert [c["id"] for c in ade_claims.claims_for_branch("master", "https://github.com/djbclark/site-dann.git")] == [
         "deleted-explicit"
     ]
+
+
+def test_remoteless_greenfield_repo_not_blocked_by_other_repos_main_claim(tmp_path):
+    """Greenfield local repos with no remotes must not be blocked on `main` by an active `main` claim
+    in an unrelated repo, while same-repo claims, orphan empty-origin claims, and broken includes stay guarded."""
+    repo_other_remote, sha_other_remote = _make_repo(
+        tmp_path / "techno-euphora", branch="main", origin="https://github.com/frdminc/techno-euphora.git"
+    )
+    repo_other_local, sha_other_local = _make_repo(tmp_path / "other-local", branch="main", origin=None)
+    repo_greenfield = tmp_path / "kobo"
+    repo_greenfield.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", "-b", "main", cwd=repo_greenfield)
+
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="other-remote-main",
+            path=repo_other_remote,
+            branch="main",
+            base_sha=sha_other_remote,
+            repo_origin="https://github.com/frdminc/techno-euphora.git",
+            owner_agent=OWNER_A,
+            owner_record=OWNER_A,
+        )
+    )
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="other-local-main",
+            path=repo_other_local,
+            branch="main",
+            base_sha=sha_other_local,
+            repo_origin="",
+            owner_agent=OWNER_A,
+            owner_record=OWNER_A,
+        )
+    )
+    # Missing-path claim with explicit remote origin belongs to that remote repo, not greenfield.
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="deleted-remote-main",
+            path=tmp_path / "gone-remote",
+            branch="main",
+            base_sha="c" * 40,
+            repo_origin="https://github.com/frdminc/gone.git",
+            owner_agent=OWNER_A,
+        )
+    )
+
+    env_b = {**os.environ, "PASEO_AGENT_ID": OWNER_B, "ADE_STATE_DIR": os.environ["ADE_STATE_DIR"]}
+    # Unborn initial commit (0*40 -> sha) to refs/heads/main in remote-less greenfield repo succeeds.
+    assert ade_claims.hook_ref(
+        "prepared",
+        f"{'0' * 40} {'a' * 40} refs/heads/main\n",
+        env=env_b,
+        cwd=str(repo_greenfield),
+    ) == 0
+
+    # `guard_argv` branch rename in remote-less greenfield repo is also allowed.
+    _git("commit", "-q", "--allow-empty", "-m", "seed", cwd=repo_greenfield)
+    ws_green = ade_claims.find_workspace(repo_greenfield)
+    assert ws_green is not None
+    assert ade_claims.claims_for_workspace_branch("main", ws_green) == []
+    assert ade_claims.guard_argv(["branch", "-m", "main"], env=env_b, cwd=str(repo_greenfield)) == 0
+
+    # Claim on a linked worktree of the SAME remote-less repo MUST still block OWNER_B on `main`.
+    wt_green = tmp_path / "kobo-wt"
+    _git("worktree", "add", "-q", "-b", "wt-branch", str(wt_green), cwd=repo_greenfield)
+    sha_green = _git("rev-parse", "HEAD", cwd=repo_greenfield).stdout.strip()
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="greenfield-own-claim",
+            path=wt_green,
+            branch="main",
+            base_sha=sha_green,
+            repo_origin="",
+            owner_agent=OWNER_A,
+            owner_record=OWNER_A,
+        )
+    )
+    assert ade_claims.hook_ref(
+        "prepared",
+        f"{sha_green} {'b' * 40} refs/heads/main\n",
+        env=env_b,
+        cwd=str(repo_greenfield),
+    ) == ade_claims.EXIT_REFUSED
+    assert ade_claims.guard_argv(["branch", "-m", "main"], env=env_b, cwd=str(repo_greenfield)) == ade_claims.EXIT_REFUSED
+    assert ade_claims.set_state("greenfield-own-claim", "released") is not None
+
+    # Orphan missing-path claim with empty `repo_origin` still fails closed against remote-less repo.
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="orphan-empty-origin",
+            path=tmp_path / "gone-unknown",
+            branch="main",
+            base_sha="d" * 40,
+            repo_origin="",
+            owner_agent=OWNER_A,
+        )
+    )
+    assert ade_claims.hook_ref(
+        "prepared",
+        f"{sha_green} {'b' * 40} refs/heads/main\n",
+        env=env_b,
+        cwd=str(repo_greenfield),
+    ) == ade_claims.EXIT_REFUSED
+    assert ade_claims.set_state("orphan-empty-origin", "released") is not None
+
+    # Broken config include in remote-less repo still fails closed (round 11 invariant).
+    bad_cfg = tmp_path / "broken.cfg"
+    bad_cfg.write_text("[broken\n")
+    with open(repo_greenfield / ".git" / "config", "a") as fh:
+        fh.write(f'[include]\n\tpath = {bad_cfg}\n')
+    assert ade_claims.hook_ref(
+        "prepared",
+        f"{sha_green} {'b' * 40} refs/heads/main\n",
+        env=env_b,
+        cwd=str(repo_greenfield),
+    ) == ade_claims.EXIT_REFUSED

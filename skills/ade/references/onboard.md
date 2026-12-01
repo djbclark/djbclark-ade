@@ -24,15 +24,32 @@ reports, it never overwrites. `REPO` is the repo's shared checkout under `~/src/
 
 - A repo other than djbclark-ade needs the operator's explicit yes before any write
   (`AGENTS.md` standing order 11). Ask once, through `steps`, naming the repo.
-- Fork or own repo? Read the origin with `git -C REPO remote get-url origin`, then ask
+- **Greenfield local directory (no `.git` or no `origin` remote yet, 2026-12-01):**
+  When `REPO` is a brand-new local directory under `~/src/<name>` (for example, a new
+  Paseo project directory), initialize it locally before creating the onboard worktree:
+  1. Run `git -C REPO init -b main` and install the git guard hooks right away:
+     `~/src/djbclark-ade/bin/ade-git-guard install REPO`.
+  2. Write minimal `.gitignore` (at least `/graft/` plus `graft init` untracked paths:
+     `/.adal/`, `/.gemini/`, `/.grok/`, `/.kiro/`, `/.windsurf/`,
+     `/.github/copilot-instructions.md`) and `.ignore` (`!graft/`), then create the
+     initial seed commit with `git-commit-own --no-push "chore: initialize repository" .gitignore .ignore`
+     in `REPO` (`ade-git-guard`'s `claims_for_workspace_branch` scopes remote-less repos
+     by common git dir so unrelated active `main` claims do not block `refs/heads/main`).
+  3. Create `WT` from `main` (`git -C REPO worktree add -b ade-onboard WT main`) and claim
+     `WT` with `ade_claims.py new --path WT --purpose "ade onboard"`. Keep commits local
+     (`--no-push`) until the operator chooses a public (`frdminc/<name>`) or private
+     (`djbclark/<name>`) GitHub remote (skip Step 4 override unless needed; in Step 9,
+     fast-forward `REPO` `main` cleanly with `git -C REPO merge --ff-only ade-onboard`
+     before releasing the claim and removing `WT`).
+- **Existing repo — fork or own repo?** Read the origin with `git -C REPO remote get-url origin`, then ask
   GitHub about **that** repo by name: `gh repo view OWNER/NAME --json isFork,parent`
   (never without the argument: it would describe the repo of your cwd). Treat it as a
   fork when `isFork` is true, when origin is a third party's repo, or when origin is not
   on GitHub. **A fork keeps its upstream's layout** (`~/CLAUDE.md` item 20): steps 1, 2
   and 4 then add nothing to tracked files; local-only state goes in `.git/info/exclude`.
-- Never edit `REPO` itself. `WT` is `~/src/<name>-ade-onboard-wt`. If `WT` already exists
-  and its claim is yours, reuse it. Otherwise run `git -C REPO fetch origin` and
-  `git -C REPO remote set-head origin --auto`, then
+- Never edit `REPO` itself once seeded. `WT` is `~/src/<name>-ade-onboard-wt`. If `WT` already exists
+  and its claim is yours, reuse it. Otherwise, for an existing repo with `origin`, run
+  `git -C REPO fetch origin` and `git -C REPO remote set-head origin --auto`, then
   `git -C REPO worktree add -b ade-onboard WT refs/remotes/origin/HEAD`. Git resolves the
   default branch from that symbolic ref itself; never type the branch name into a
   command, because the remote's owner chooses it and it can hold shell metacharacters.
@@ -119,7 +136,12 @@ body as the baseline. `--since GIT_REF` limits a later run to new lines.
 Skip unless the repo is tested on real devices or with a human in the loop. Otherwise
 follow djbclark-ade `docs/qa-harness.md`: `qa/README.md` and `qa/SETUP.md` required,
 `qa/Justfile` recommended, `qa/AGENTS.md` optional (recommended on forks). Real Android
-devices go through `handqa` (`docs/handqa.md`).
+devices go through `handqa` (`docs/handqa.md`); non-Android SSH/embedded-Linux devices
+(such as Rakuten Kobo via `skills/kobo`) use the same `qa/` discovery pair with explicit
+target host/IP parameters and `sudo-secretspec` credential names. For owned HTTP/web
+repos considering Paseo workspace `scripts`, follow `docs/paseo-workspace-setup.md`
+(on-demand `type: "service"` with OS ephemeral `PASEO_PORT` only; skip `worktree.setup`,
+`worktree.teardown`, and `worktree.terminals`).
 
 ## 7. Fork enrollment (only for a maintained fork)
 
