@@ -1,0 +1,2 @@
+### Added
+- Added automatic `/loose` and LEAD lifecycle decision engine (`bin/ade_lifecycle.py`, `bin/ade-self-session lifecycle`) and per-handoff route/effort evaluation (`bin/ade-self-session handoff --work-profile` / `--auto-route`) surfacing effective router floors, barring automatic `astra`/`fable` inheritance, and aligning canonical YAML `goal:` serialization and validation across `session_log.py`, `ade-handoff-verify`, and `ade-self-session` (#1153).
