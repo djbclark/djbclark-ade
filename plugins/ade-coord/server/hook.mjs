@@ -363,7 +363,8 @@ export function contribute(server, deps = {}) {
     }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
     env.ELECTRON_RUN_AS_NODE = "1";
-    env.NODE_OPTIONS = cfg.node_options ?? "--max-old-space-size=32 --max-semi-space-size=2";
+    env.MALLOC_ARENA_MAX = "2";
+    env.NODE_OPTIONS = cfg.node_options ?? "--max-old-space-size=28 --max-semi-space-size=2";
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
     const daemonScript = deps.daemonPath ?? currentPaths.daemon;
     const launched = spawner(
