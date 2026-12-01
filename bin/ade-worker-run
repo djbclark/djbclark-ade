@@ -1148,6 +1148,12 @@ def same_dir(a: str, b: str) -> bool:
     return ade_claims.same_path(a, b)
 
 
+def claim_root_for(path: str) -> str:
+    """Resolve `path` (which may be a subdirectory inside a linked worktree) to its git worktree root for claim matching."""
+    top = wsn._git(path, "rev-parse", "--show-toplevel")
+    return os.path.realpath(top) if top else os.path.realpath(path)
+
+
 def plan_claim_handover(claim_path: str | None, lead: str, *, rebind_claim: bool) -> tuple[str, str, str | None] | None:
     """Preflight active worktree claim ownership on `claim_path` before launching a worker.
 
@@ -1468,11 +1474,13 @@ def launch(opts, rest: list[str]) -> int:
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
-    claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
-                  if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
-    claim_plan = plan_claim_handover(claim_path, lead, rebind_claim=bool(getattr(opts, "rebind_claim", False)))
-    lock = lock_for(lead)  # held to the end: launches and archive-window of one lead serialize (paseo run --no-wait is quick)
+    raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
+                      if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
+    claim_path = claim_root_for(raw_claim_path) if raw_claim_path else None
+    lock = lock_for(lead)  # held to the end: launches, claim handovers, and archive-window of one lead serialize
+    claim_out: dict[str, object] = {}
     try:
+        claim_plan = plan_claim_handover(claim_path, lead, rebind_claim=bool(getattr(opts, "rebind_claim", False)))
         rename_to = None
         found_meta: Found | None = None
         if main_place:
@@ -1626,30 +1634,34 @@ def launch(opts, rest: list[str]) -> int:
                                   f"{'stopped (interrupted, not archived)' if stopped else 'NOT stopped: stop or archive it now'}; {again}")
         except (Refused, OSError) as e:
             raise Refused(f"{e} (agent {agent_id} was launched; fix its placement by hand)") from e
+        if claim_plan is not None:
+            c_action, cid, c_from = claim_plan
+            if c_action == "note":
+                sys.stderr.write(
+                    f"ade-worker-run: note: active claim {cid} on {esc(claim_path or '')} is still owned by lead {c_from}; "
+                    f"pass --rebind-claim to delegate at launch, or run: ade_claims.py delegate --id {cid} "
+                    f"--from-agent {c_from} --owner-agent {agent_id}\n"
+                )
+            else:
+                try:
+                    if c_action == "bind":
+                        ade_claims.bind_owner(cid, owner_agent=agent_id)
+                        claim_out.update({"claimId": cid, "claimAction": "bound"})
+                    elif c_action == "delegate" and c_from:
+                        ade_claims.delegate_claim(cid, from_agent=c_from, to_agent=agent_id,
+                                                  reason="ade-worker-run --rebind-claim")
+                        claim_out.update({"claimId": cid, "claimAction": "delegated"})
+                except Exception as exc:  # noqa: BLE001 - stop fresh worker so it never runs in a foreign-claimed worktree, while still reporting agentId
+                    stopped = stop_agent(agent_id)
+                    sys.stderr.write(
+                        f"ade-worker-run: warning: claim {c_action} failed for {cid} -> {agent_id}: {exc}; "
+                        f"worker {'stopped (interrupted, not archived)' if stopped else 'NOT stopped: stop or archive it now'}\n"
+                    )
+                    claim_out.update({"claimId": cid, "claimError": str(exc), "claimStopped": stopped})
     finally:
         if lock is not None:
             lock.close()
-    out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab}
-    if claim_plan is not None:
-        c_action, cid, c_from = claim_plan
-        if c_action == "note":
-            sys.stderr.write(
-                f"ade-worker-run: note: active claim {cid} on {esc(claim_path or '')} is still owned by lead {c_from}; "
-                f"pass --rebind-claim to delegate at launch, or run: ade_claims.py delegate --id {cid} "
-                f"--from-agent {c_from} --owner-agent {agent_id}\n"
-            )
-        else:
-            try:
-                if c_action == "bind":
-                    ade_claims.bind_owner(cid, owner_agent=agent_id)
-                    out.update({"claimId": cid, "claimAction": "bound"})
-                elif c_action == "delegate" and c_from:
-                    ade_claims.delegate_claim(cid, from_agent=c_from, to_agent=agent_id,
-                                              reason="ade-worker-run --rebind-claim")
-                    out.update({"claimId": cid, "claimAction": "delegated"})
-            except Exception as exc:  # noqa: BLE001 - never hide a live paid worker after `paseo run` succeeded
-                sys.stderr.write(f"ade-worker-run: warning: claim {c_action} failed for {cid} -> {agent_id}: {exc}\n")
-                out.update({"claimId": cid, "claimError": str(exc)})
+    out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out}
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
             assign_res = coord_mod.assign_worker(

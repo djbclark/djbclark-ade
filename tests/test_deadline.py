@@ -1375,9 +1375,11 @@ def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
             os.environ["TZ"] = orig_tz
         if hasattr(time, "tzset"):
             time.tzset()
+    # Unbounded legacy unprefixed token (not_after=None, e.g. legacy anchor without seen_at) fails closed
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026") is False
     # Genuine PID reuse (different instant) MUST NOT match
     assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:16 2026") is False
-    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:16 2026") is False
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:16 2026", not_after=started_epoch) is False
     assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", None) is False
 
     # End-to-end target_status / registrar_alive / holder_gone stay alive on cross-TZ legacy record

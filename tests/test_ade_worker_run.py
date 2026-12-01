@@ -3777,6 +3777,17 @@ def test_worker_run_auto_binds_ownerless_claim_and_rebinds_lead_claim(env):
     assert c3["owner"]["agent"] == AGENT and c3["owner"]["record"] == AGENT and not c3["owner"].get("session")
     assert any(f"delegated from {LEAD} to {AGENT}" in h for h in c3.get("history", []))
 
+    # Subdirectory of a claimed worktree resolves to its worktree root for claim matching (Codex P2 / CodeRabbit)
+    wt_sub = env.tmp / "wt-sub"
+    sub_dir = wt_sub / "pkg/sub"
+    sub_dir.mkdir(parents=True)
+    _new_claim(env, "c-sub", wt_sub, owner_agent=LEAD)
+    r4 = env.run("--lead", LEAD, "--slice", "sub-wt", "--cwd", "/repo", "--worktree", str(sub_dir), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {sub_dir}")
+    assert r4.returncode == 0, r4.stderr
+    out4 = json.loads(r4.stdout)
+    assert out4["claimId"] == "c-sub" and out4["claimAction"] == "delegated"
+
 
 def test_worker_run_rebind_claim_refuses_foreign_session_or_missing_before_launch(env):
     """Issue #1182: --rebind-claim fails closed BEFORE launching a paid worker when claim is missing, foreign, or session-bound."""

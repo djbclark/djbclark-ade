@@ -240,21 +240,23 @@ def _format_lstart(dt: datetime) -> str:
 def same_start(live_start: str, recorded_start: str | None, *, not_after: float | None = None) -> bool:
     """Compare a live `proc_info` start token against a recorded one.
     New macOS tokens carry a `UTC:` prefix (from `TZ=UTC ps -o lstart=`). Legacy unprefixed macOS
-    tokens (written before TZ pinning, in either UTC or the host's local TZ) also match during
-    upgrade transition so live in-flight records are not falsely marked `reused`. When `not_after`
-    (the record's `started` epoch) is supplied, the legacy fallback rejects any live process that
-    started after `not_after + 5s`, closing the +TZ-offset PID-reuse window."""
+    tokens (written before TZ pinning, in either UTC or the host's local TZ) match during upgrade
+    transition ONLY when bounded by `not_after` (the record's `started` or anchor's `seen_at` epoch),
+    rejecting any live process that started after `not_after + 5s` (or when `not_after` is absent,
+    failing closed so an unbounded legacy token can never authorize signalling a recycled PID)."""
     if not recorded_start:
         return False
     if live_start == recorded_start:
         return True
     if live_start.startswith("UTC:") and not recorded_start.startswith("UTC:"):
+        if not_after is None:
+            return False
         utc_raw = live_start[4:]
         try:
             dt_utc = datetime.strptime(utc_raw, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
         except ValueError:
             return False
-        if not_after is not None and dt_utc.timestamp() > not_after + 5.0:
+        if dt_utc.timestamp() > not_after + 5.0:
             return False
         if recorded_start == utc_raw:
             return True
@@ -294,7 +296,8 @@ def anchor_alive(rec: dict) -> bool:
     an = rec.get("anchor")
     if isinstance(an, dict) and an.get("pid") and an.get("start"):
         info = proc_info(int(an["pid"]))
-        if info and info[1] != "Z" and same_start(info[0], an["start"]):
+        seen_at = an.get("seen_at") if isinstance(an.get("seen_at"), (int, float)) and not isinstance(an.get("seen_at"), bool) else None
+        if info and info[1] != "Z" and same_start(info[0], an["start"], not_after=seen_at):
             try:
                 if os.getpgid(int(an["pid"])) == int(rec["pgid"]):
                     return True
@@ -313,9 +316,9 @@ def refresh_anchor(rec: dict) -> bool:
         if m != int(pgid):
             info = proc_info(m)
             if info and info[1] != "Z":
-                new = {"pid": m, "start": info[0]}
-                if rec.get("anchor") != new:
-                    rec["anchor"] = new
+                old = rec.get("anchor")
+                if not isinstance(old, dict) or old.get("pid") != m or old.get("start") != info[0]:
+                    rec["anchor"] = {"pid": m, "start": info[0], "seen_at": now()}
                     return True
                 return False
     return False
