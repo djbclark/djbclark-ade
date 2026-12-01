@@ -12,8 +12,9 @@ import uuid
 from ade_coord import call, CoordinationError, authority, _sibling, metric
 
 def native(argv):
+    paseo_bin=(os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
     try:
-        result=subprocess.run(["paseo",*argv],capture_output=True,text=True,timeout=10)
+        result=subprocess.run([paseo_bin,*argv],capture_output=True,text=True,timeout=10)
         data=json.loads(result.stdout)
         if result.returncode not in (0,5):raise ValueError()
         return data
