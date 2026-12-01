@@ -50,6 +50,7 @@ def _make_spec(**overrides) -> ccf.JobSpec:
         uses_secrets=False,
         has_environment=False,
         has_write_permissions=False,
+        from_fork=False,
         event="pull_request",
     )
     base.update(overrides)
@@ -360,9 +361,16 @@ print("nonce=deadbeef0123456789abcdef01234567")
 @pytest.mark.parametrize(("overrides", "expected_block"), [
     ({"repo": "djbclark/djbclark-ade"}, "ineligible:owner-not-allowed-org:djbclark"),
     ({"uses_secrets": True}, "ineligible:job-uses-secrets"),
+    ({"uses_secrets": None}, "ineligible:secrets-unattested"),
     ({"has_environment": True}, "ineligible:job-uses-environment"),
+    ({"has_environment": None}, "ineligible:environment-unattested"),
     ({"has_write_permissions": True}, "ineligible:job-has-write-permissions"),
-    ({"event": "pull_request_target"}, "ineligible:disallowed-event:pull_request_target"),
+    ({"has_write_permissions": None}, "ineligible:write-permissions-unattested"),
+    ({"from_fork": True}, "ineligible:fork-pull-request"),
+    ({"from_fork": None}, "ineligible:fork-origin-unattested"),
+    ({"event": "pull_request_target"}, "ineligible:event-not-allowed:pull_request_target"),
+    ({"event": "pull_request_review_comment"}, "ineligible:event-not-allowed:pull_request_review_comment"),
+    ({"event": ""}, "ineligible:event-not-allowed:empty"),
     ({"runner_label": "windows-latest"}, "ineligible:no-compatible-sku:windows-latest"),
     ({"duration_min": 30.0}, "over-single-job-budget"),  # 30 * 0.08 = $2.40 > $2.00 cap
 ])
@@ -456,11 +464,12 @@ def test_load_watch_ci_record_and_fallback_cli_end_to_end(tmp_path):
     assert r_route.stdout.strip() == "ci\t-\t0"
 
     # `load-watch ci fallback` reads those 2 exact-head capacity attempts and admits isolated local VM!
+    # (`--now` requires `--dry-run` on CLI; tested separately for M3.)
     r_fb = subprocess.run(
         [lw, "ci", "fallback", "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A,
          "--job", "macos-install-purge", "--runner-label", "macos-26",
          "--vm-kind", "tart", "--vm-available", "--pressure-json", str(pressure_file),
-         "--now", "1070.0"],
+         "--dry-run", "--now", "1070.0"],
         capture_output=True, text=True, env=env, timeout=20,
     )
     assert r_fb.returncode == 0, r_fb.stderr
@@ -469,3 +478,172 @@ def test_load_watch_ci_record_and_fallback_cli_end_to_end(tmp_path):
     assert out["evidence_label"] == "local-isolated-vm"
     assert out["hosted_capacity_attempts"] == 2
     assert stat.S_IMODE((state_dir / "ci-capacity-attempts.json").stat().st_mode) == 0o600
+
+
+# ------------------------------------------------------------------ 6. PR #1140 Round-2 adversary regressions (M1-M4, L1-L7, N1-N3)
+
+
+def test_m1_corrupted_dispatch_ledger_fails_closed_and_is_not_overwritten(tmp_path):
+    pol = ccf.load_policy()
+    store = ccf.CapacityStore(tmp_path / "state")
+    spec = _make_spec(duration_min=5.0)
+    for i, ts in enumerate((1000.0, 1060.0, 1400.0), 1):
+        store.record_attempt(repo=spec.repo, head_sha=HEAD_A, job=spec.job, attempt_id=f"c{i}",
+                             source="github_hosted", classification="capacity", observed_at=ts)
+    open_token = lambda g, t: ccf.TokenCheck(True, g, "token-active", ttl_s=600, expires_epoch=int(t) + 600)
+
+    # Non-UTF-8 garbage over dispatch ledger must block auto-dispatch and remain intact.
+    raw_corrupt = b"\xff\xfe garbage"
+    store.dispatches_path.parent.mkdir(parents=True, exist_ok=True)
+    store.dispatches_path.write_bytes(raw_corrupt)
+    dec = ccf.decide_capacity_fallback(spec, policy=pol, store=store, pressure=_make_pressure(available_mb=2000.0),
+                                       token_checker=open_token, now=1500.0)
+    assert dec["action"] == "present_options"
+    assert dec["auto_dispatch_blocked_by"] == "dispatch-ledger-unreadable"
+    assert store.dispatches_path.read_bytes() == raw_corrupt
+
+    # Non-dict JSON list also fails closed and is preserved.
+    store.dispatches_path.write_text("[1, 2, 3]\n", encoding="utf-8")
+    dec2 = ccf.decide_capacity_fallback(spec, policy=pol, store=store, pressure=_make_pressure(available_mb=2000.0),
+                                        token_checker=open_token, now=1500.0)
+    assert dec2["action"] == "present_options"
+    assert dec2["auto_dispatch_blocked_by"] == "dispatch-ledger-unreadable"
+    assert store.dispatches_path.read_text(encoding="utf-8") == "[1, 2, 3]\n"
+
+
+@pytest.mark.parametrize("bad_field", [
+    {"load1_per_core": -1.0},
+    {"compressor_churn_pages_s": -1.0},
+    {"pageins_s": -0.5},
+    {"available_mb": -100.0},
+    {"swapins_s": -1.0},
+    {"foreground_stall_ms": -1.0},
+])
+def test_m2_negative_host_pressure_metrics_fail_closed(bad_field):
+    pol = ccf.load_policy()
+    pred = ccf.predict_local_ui_impact(_make_pressure(**bad_field), _make_spec(), pol)
+    assert pred.admitted is False
+    assert "invalid-pressure-or-peak-metric" in pred.reasons
+
+
+def test_m3_cli_rejects_now_without_dry_run_and_l1_dry_run_action(tmp_path):
+    state_dir = tmp_path / "state"
+    store = ccf.CapacityStore(state_dir)
+    for i, ts in enumerate((1000.0, 1060.0, 1400.0), 1):
+        store.record_attempt(repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="macos-install-purge",
+                             attempt_id=f"a{i}", source="github_hosted", classification="capacity", observed_at=ts)
+
+    # M3: `--now` without `--dry-run` exits 2.
+    rc = ccf.main([
+        "--state-dir", str(state_dir), "decide",
+        "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A, "--job", "macos-install-purge",
+        "--runner-label", "macos-26", "--now", "9999999999",
+    ])
+    assert rc == 2
+
+    # L1 + L2: dry-run returns distinct action `would_dispatch_warpbuild_auto`, `dry_run=True`,
+    # `recommended_timeout_minutes`, and writes NO dispatch ledger record.
+    pol = ccf.load_policy()
+    open_token = lambda g, t: ccf.TokenCheck(True, g, "token-active", ttl_s=600, expires_epoch=int(t) + 600)
+    dec = ccf.decide_capacity_fallback(
+        _make_spec(duration_min=4.2), policy=pol, store=store, pressure=_make_pressure(available_mb=2000.0),
+        token_checker=open_token, now=1500.0, record_dispatch=False,
+    )
+    assert dec["action"] == "would_dispatch_warpbuild_auto"
+    assert dec["dry_run"] is True
+    assert dec["recommended_timeout_minutes"] == 5
+    assert not store.dispatches_path.exists()
+
+
+def test_l4_l5_l6_l7_and_n1_n2_n3_regressions(tmp_path, monkeypatch):
+    # L6: "No matching runner" label typo is NOT classified as hosted capacity exhaustion.
+    typo = ccf.classify_ci_attempt({
+        "status": "completed",
+        "conclusion": "failure",
+        "steps": [],
+        "annotation": "No matching runner for label macos-2",
+    })
+    assert typo.classification == "test_failure"
+
+    # N3: `steps` list overrides contradicting synthetic `steps_count: 0`.
+    contradict = ccf.classify_ci_attempt({
+        "status": "completed",
+        "conclusion": "failure",
+        "steps_count": 0,
+        "steps": [{"name": "Run tests", "status": "completed", "started_at": "2026-12-01T10:00:00Z"}],
+        "annotation": "No hosted runner available",
+    })
+    assert contradict.classification == "test_failure" and contradict.steps_executed == 1
+
+    # L5a: stale `running` row older than running_stale_seconds no longer blocks forever.
+    pol = ccf.load_policy()
+    store = ccf.CapacityStore(tmp_path / "st")
+    store.record_attempt(repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="j",
+                         attempt_id="r-old", source="github_hosted", classification="running", observed_at=1000.0)
+    dec_stale = ccf.decide_capacity_fallback(
+        _make_spec(job="j"), policy=pol, store=store, pressure=_make_pressure(), now=1000.0 + pol.running_stale_seconds + 10.0,
+    )
+    assert dec_stale["action"] == "retry_hosted"
+    assert dec_stale["provenance"]["stale_running_ignored"] == 1
+
+    # L5b: failed local_vm attempt stops looping back into run_local_isolated_vm and moves to cooldown.
+    store2 = ccf.CapacityStore(tmp_path / "st2")
+    store2.record_attempt(repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="j",
+                          attempt_id="h1", source="github_hosted", classification="capacity", observed_at=1000.0)
+    store2.record_attempt(repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="j",
+                          attempt_id="h2", source="github_hosted", classification="capacity", observed_at=1050.0)
+    store2.record_attempt(repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="j",
+                          attempt_id="vm1", source="local_vm", classification="cancelled", observed_at=1060.0)
+    dec_vm = ccf.decide_capacity_fallback(_make_spec(job="j"), policy=pol, store=store2, pressure=_make_pressure(), now=1100.0)
+    assert dec_vm["action"] == "cooldown_wait"
+    assert dec_vm["local_vm_failed_attempts"] == 1
+
+    # N1: `observed_at: null` in attempts file does not crash decide.
+    store3 = ccf.CapacityStore(tmp_path / "st3")
+    dec_null = ccf.decide_capacity_fallback(
+        _make_spec(job="j"), policy=pol, store=store3,
+        attempts=[{"repo": "frdminc/sudo-secretspec", "head_sha": HEAD_A, "job": "j",
+                   "attempt_id": "x1", "source": "github_hosted", "classification": "capacity", "observed_at": None}],
+        now=2000.0,
+    )
+    assert dec_null["action"] == "retry_hosted"
+
+    # N2: string `"false"` for boolean field in pressure JSON fails closed (ValueError).
+    bad_p = tmp_path / "bad_pressure.json"
+    bad_p.write_text(json.dumps({
+        "cores": 10, "load1_per_core": 1.0, "compressor_churn_pages_s": 0.0,
+        "pageins_s": 0.0, "available_mb": 10000.0, "ui_responsive": "false",
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON boolean"):
+        ccf._parse_pressure_json(str(bad_p))
+
+    # L7: ADE_APPROVAL_GATE_BIN is ignored unless ADE_APPROVAL_GATE_ALLOW_OVERRIDE=1 is also set.
+    fake_gate = _write_fake_approval_gate(tmp_path, 'print("ttl=600\\nexpires_epoch=9999999999")\n')
+    monkeypatch.setenv("ADE_APPROVAL_GATE_BIN", str(fake_gate))
+    monkeypatch.delenv("ADE_APPROVAL_GATE_ALLOW_OVERRIDE", raising=False)
+    tok_ignored = ccf.check_approval_gate_token(pol.approval_gate_name, now=1000.0, home=tmp_path)
+    assert tok_ignored.active is False
+    monkeypatch.setenv("ADE_APPROVAL_GATE_ALLOW_OVERRIDE", "1")
+    tok_allowed = ccf.check_approval_gate_token(pol.approval_gate_name, now=1000.0, home=tmp_path)
+    assert tok_allowed.active is True and tok_allowed.gate_override_used is True
+
+    # L4: `load-watch ci record` rejects unpaired `--head` and validates bad `--head` BEFORE mutating legacy ledger.
+    lw = str(REPO / "bin" / "load-watch")
+    lw_state = tmp_path / "lw-l4"
+    repo_dir = tmp_path / "repo-l4"
+    repo_dir.mkdir()
+    env_lw = {**os.environ, "LW_STATE_DIR": str(lw_state)}
+    r_unpaired = subprocess.run(
+        [lw, "ci", "record", str(repo_dir), "--platform", "macos", "--job", "j",
+         "--attempt", "a1", "--result", "capacity", "--head", HEAD_A],
+        capture_output=True, text=True, env=env_lw, timeout=20,
+    )
+    assert r_unpaired.returncode == 2
+    r_bad_head = subprocess.run(
+        [lw, "ci", "record", str(repo_dir), "--platform", "macos", "--job", "j",
+         "--attempt", "a2", "--result", "failure", "--repo", "frdminc/sudo-secretspec", "--head", "deadbeef"],
+        capture_output=True, text=True, env=env_lw, timeout=20,
+    )
+    assert r_bad_head.returncode == 2
+    assert not (lw_state / "ci-attempts.json").exists()
+

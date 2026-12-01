@@ -54,11 +54,14 @@ older `sudo-ask` rejects `--no-window`) or `/usr/bin/sudo -k`.
 ***c.*** *`load-watch ci fallback` / `bin/ci-capacity-fallback` (`load-watch-ci-warpbuild-fallback`, coordinated `site-public-djbclark` gate)*:
 after hosted runner capacity exhaustion (2 initial attempts + 5-minute cooldown + 1 final hosted attempt when local isolated VM
 is not admitted), `bin/ci_capacity_fallback.py` checks `approval-gate check --gate load-watch-ci-warpbuild-fallback` (same
-scrubbed-env, fail-closed reader as `load-watch-ci-local`) plus scope (allowed org repo, secret-free read-only job, safe event,
-compatible SKU), expiry (`ttl >= 1`, `expires_epoch > now`), per-job/monthly budget caps (`config/ci-capacity.toml`), and atomic
-`(repo, head_sha, job)` dedup before defaulting to compatible WarpBuild without prompting. It reads no secrets, logs no token
-values or nonces, and fails closed to `present_options` until `load-watch-ci-warpbuild-fallback` is registered with
-`policy = "window-ok"` in `site-public-djbclark/config/approval-gates.toml` and an operator window is open.
+scrubbed-env, fail-closed reader as `load-watch-ci-local`; note that this reuses the machine-wide sudo-ask approval window rather
+than a spend-specific grant, and `ADE_APPROVAL_GATE_BIN` is ignored unless `ADE_APPROVAL_GATE_ALLOW_OVERRIDE=1` is also set) plus
+fail-closed positive caller attestations (allowed org repo, no secrets, no environment, read-only permissions, non-fork origin,
+allowlisted event, compatible SKU), expiry (`ttl >= 1`, `expires_epoch > now`), per-job/monthly estimated-cost budget caps
+(`config/ci-capacity.toml`), and atomic `(repo, head_sha, job)` dedup (failing closed if the dispatch ledger is unreadable) before
+defaulting to compatible WarpBuild without prompting. It reads no secrets, logs no token values or nonces, and fails closed to
+`present_options` until `load-watch-ci-warpbuild-fallback` is registered with `policy = "window-ok"` in
+`site-public-djbclark/config/approval-gates.toml` and an operator window is open.
 
 ## II. The window file
 

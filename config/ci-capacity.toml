@@ -8,8 +8,10 @@ schema_version = 1
 initial_attempts = 2
 # Cooldown before the single final hosted acquisition attempt when local isolated VM is not admitted.
 cooldown_seconds = 300
-# Number of post-cooldown hosted attempts before escalating to WarpBuild / operator options.
+# Number of post-cooldown hosted attempts (>= 1) before escalating to WarpBuild / operator options.
 post_cooldown_attempts = 1
+# Age bound (seconds) after which a `running` attempt with no updates is considered stale and no longer blocks forever.
+running_stale_seconds = 7200
 
 [local_ui]
 # Host admission thresholds for predicting local UI impact of running an isolated local VM.
@@ -33,11 +35,12 @@ default_duration_min = 10.0
 approval_gate_name = "load-watch-ci-warpbuild-fallback"
 # Only organization-owned repos where the WarpBuild GitHub App is installed qualify (docs/ci-runners.md §C).
 allowed_orgs = ["frdminc"]
-# Budget caps enforced at dispatch time alongside token scope, expiry, and (repo, head_sha, job) dedup.
+# Budget caps (on estimated job cost; callers should bind timeout-minutes to recommended_timeout_minutes)
+# enforced at dispatch time alongside token scope, expiry, and (repo, head_sha, job) dedup.
 monthly_budget_usd = 10.0
 max_single_job_usd = 2.0
-# Events disallowed from ever running on third-party WarpBuild runners (docs/ci-runners.md §E).
-disallowed_events = ["pull_request_target", "workflow_run", "issue_comment"]
+# Strict allowlist of GitHub Actions events permitted on third-party WarpBuild runners (docs/ci-runners.md §E).
+allowed_events = ["push", "pull_request", "workflow_dispatch", "schedule"]
 
 # Runner label -> compatible WarpBuild SKU and billing rate metadata.
 # Billing rounds each job up to whole minutes with a 1-minute floor (docs/ci-runners.md).

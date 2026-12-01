@@ -2227,12 +2227,22 @@ def cmd_ci(a):
             argv.extend(["--vm-kind", a.vm_kind])
         if a.vm_available:
             argv.append("--vm-available")
+        if a.attested_no_secrets:
+            argv.append("--attested-no-secrets")
+        if a.attested_no_environment:
+            argv.append("--attested-no-environment")
+        if a.attested_read_only:
+            argv.append("--attested-read-only")
+        if a.attested_not_fork:
+            argv.append("--attested-not-fork")
         if a.uses_secrets:
             argv.append("--uses-secrets")
         if a.has_environment:
             argv.append("--has-environment")
         if a.has_write_permissions:
             argv.append("--has-write-permissions")
+        if a.from_fork:
+            argv.append("--from-fork")
         if a.event:
             argv.extend(["--event", a.event])
         if a.pressure_json:
@@ -2251,7 +2261,9 @@ def cmd_ci(a):
             print("load-watch ci record|route requires --job and --platform; record also --attempt and --result", file=sys.stderr)
             return 2
         if a.op == "record":
-            record_ci_attempt(top, a.platform, a.job, a.attempt, a.result)
+            if bool(a.head) != bool(a.repo):
+                print("load-watch ci record: --head and --repo must be passed together", file=sys.stderr)
+                return 2
             if a.head and a.repo:
                 d = str(Path(__file__).resolve().parent)
                 if d not in sys.path:
@@ -2265,6 +2277,15 @@ def cmd_ci(a):
                     "cancelled": "cancelled",
                     "slow": "other",
                 }
+                # Validate exact-head inputs BEFORE mutating either ledger so both stay in sync.
+                try:
+                    _ccf.validate_repo(a.repo)
+                    _ccf.validate_head_sha(a.head)
+                    _ccf.validate_job(a.job)
+                except ValueError as exc:
+                    print(f"load-watch ci record: {exc}", file=sys.stderr)
+                    return 2
+                record_ci_attempt(top, a.platform, a.job, a.attempt, a.result)
                 try:
                     _ccf.CapacityStore(STATE_DIR).record_attempt(
                         repo=a.repo,
@@ -2278,6 +2299,8 @@ def cmd_ci(a):
                 except ValueError as exc:
                     print(f"load-watch ci record: {exc}", file=sys.stderr)
                     return 2
+            else:
+                record_ci_attempt(top, a.platform, a.job, a.attempt, a.result)
         else:
             print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow))))
         return 0
@@ -3599,10 +3622,15 @@ def main(supervise=False):
     p.add_argument("--duration-min", type=float, default=None)
     p.add_argument("--vm-kind", choices=["tart", "container", "none"], default="tart")
     p.add_argument("--vm-available", action="store_true")
+    p.add_argument("--attested-no-secrets", action="store_true")
+    p.add_argument("--attested-no-environment", action="store_true")
+    p.add_argument("--attested-read-only", action="store_true")
+    p.add_argument("--attested-not-fork", action="store_true")
     p.add_argument("--uses-secrets", action="store_true")
     p.add_argument("--has-environment", action="store_true")
     p.add_argument("--has-write-permissions", action="store_true")
-    p.add_argument("--event", default="pull_request")
+    p.add_argument("--from-fork", action="store_true")
+    p.add_argument("--event", default="")
     p.add_argument("--pressure-json", default=None)
     p.add_argument("--now", type=float, default=None)
     p.add_argument("--dry-run", action="store_true")
