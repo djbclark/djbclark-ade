@@ -669,6 +669,7 @@ def check_approval_gate_token(
             text=True,
             timeout=APPROVAL_GATE_TIMEOUT_S,
             env=_helper_env(eff_home),
+            check=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return TokenCheck(False, gate_name, "approval-gate-error", gate_override_used=override_used)
