@@ -160,6 +160,14 @@ class FlockExecTests(unittest.TestCase):
             bad.chmod(0o775)
             with self.assertRaisesRegex(coord.CoordinationError, "MANAGED_BOUNDARY_UNAVAILABLE"):
                 coord.pinned_credential_boundary({"credential_boundary": str(bad)})
+            sub = Path(tmp) / "sub"
+            sub.mkdir()
+            sub.chmod(0o775)
+            good = sub / "b"
+            good.write_text("#!/bin/sh\nprintf M\n", encoding="utf-8")
+            good.chmod(0o700)
+            with self.assertRaisesRegex(coord.CoordinationError, "MANAGED_BOUNDARY_UNAVAILABLE"):
+                coord.pinned_credential_boundary({"credential_boundary": str(good)})
 
 
 if __name__ == "__main__":
