@@ -151,7 +151,7 @@ def values_equal(left: Any, right: Any) -> bool:
     if isinstance(left, list):
         if len(left) != len(right):
             return False
-        return all(values_equal(a, b) for a, b in zip(left, right))
+        return all(values_equal(a, b) for a, b in zip(left, right, strict=False))
     return left == right
 
 

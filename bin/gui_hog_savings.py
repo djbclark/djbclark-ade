@@ -81,7 +81,7 @@ def window_metrics(ring, a, b):
     out = {"n": len(rows), "span_s": int(rows[-1][0] - rows[0][0]), "load": round(sum(loads) / len(loads), 2) if loads else None}
     for i, key in enumerate(RATE_KEYS, start=2):
         num = den = 0.0
-        for p, q in zip(rows, rows[1:]):
+        for p, q in zip(rows, rows[1:], strict=False):
             dt = q[0] - p[0]
             if 0 < dt <= GAP_S and p[i] is not None and q[i] is not None and q[i] >= p[i]:
                 num, den = num + (q[i] - p[i]), den + dt

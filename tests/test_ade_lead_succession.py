@@ -77,7 +77,7 @@ def test_the_successor_of_a_record_is_checked_on_its_own(ledger):
 def test_recent_lineage_is_bounded_but_lineage_is_whole(ledger):
     state, home = ledger
     ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(1, 31)]
-    for pred, nxt in zip(ids, ids[1:]):
+    for pred, nxt in zip(ids, ids[1:], strict=False):
         write_link(state, home, pred, nxt)
     head = ids[-1]
     assert len(succ.lineage(head, state, home)) == 30

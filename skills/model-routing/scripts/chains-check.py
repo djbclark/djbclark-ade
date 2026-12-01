@@ -76,7 +76,7 @@ def _one_cycle(graph: dict[str, list[str]]) -> list[str]:
 
 def _same_vendor_pairs(hops: list[tuple[str, str]]) -> list[str]:
     bad = []
-    for (v1, n1), (v2, n2) in zip(hops, hops[1:]):
+    for (v1, n1), (v2, n2) in zip(hops, hops[1:], strict=False):
         if v1 and v1 == v2:
             bad.append(f"{v1}/{n1} -> {v2}/{n2}")
     return bad

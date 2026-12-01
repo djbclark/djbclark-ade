@@ -181,7 +181,7 @@ def test_invalid_tier_reload_leaves_all_previous_runtime_state(tree, monkeypatch
         router.reload_policy()
     current = (router.POLICY, router.SERVICES, router.POLICY_PATH,
                router.POLICY_PROVENANCE, router.MODEL_TIERS, router.SUBLIMIT_FAMILIES)
-    assert all(before is after for before, after in zip(previous, current))
+    assert all(before is after for before, after in zip(previous, current, strict=False))
     assert router.PLENTY_MIN == plenty
 
 

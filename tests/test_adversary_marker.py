@@ -561,9 +561,9 @@ def test_strip_code_masks_with_spaces_and_never_changes_a_line() -> None:
     src = body.splitlines()
     dst = load_module()._strip_code(body).splitlines()
     assert len(dst) == len(src)
-    for line_in, line_out in zip(src, dst):
+    for line_in, line_out in zip(src, dst, strict=True):
         assert len(line_in) == len(line_out), (line_in, line_out)
-        for a, b in zip(line_in, line_out):
+        for a, b in zip(line_in, line_out, strict=True):
             assert b == " " or b == a, (line_in, line_out)
     assert dst[0] == src[0] and dst[1] == src[1], "live lines are untouched"
     assert not dst[2].strip() and not dst[3].strip() and not dst[4].strip(), "the fence is masked"

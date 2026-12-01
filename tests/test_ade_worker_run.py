@@ -1231,7 +1231,7 @@ def handoff(pred, nxt, status="archived"):
 
 
 def chain(*ids, status="archived"):
-    for pred, nxt in zip(ids, ids[1:]):
+    for pred, nxt in zip(ids, ids[1:], strict=False):
         handoff(pred, nxt, status)
 
 
