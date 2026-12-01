@@ -513,3 +513,17 @@ status = "carried"
 trial_required = false
 order = 95
 notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on djbclark/hermes-agent:main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied live to ~/.hermes/hermes-agent @ ff971b078b via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+
+[[pick]]
+id = "pr-radar-gitlink-casefold"
+component = "pr-radar"
+repo = "frdminc/paseo-plugins-omercnet"
+branch = "fix/pr-radar-gitlink-casefold"
+expected_head = "ee2a1d31a50cb485c43dbca332872d2577775362"
+intent = "harden pr-radar gitlink overwrite guard against case/Unicode collisions, malformed tree entries, and tag shadowing"
+target = "prradar-build-1"
+status = "queued"
+upstream = "https://github.com/omercnet/paseo-plugins/pull/721"
+trial_required = false
+order = 96
+notes = "operator-approved 2026-12-01 (/steps 1/1, Issue #1119); rebased onto omercnet/paseo-plugins:main (preserving #669/#675 byte-safe non-UTF-8 submodulePaths handling) from Adversary-R4-reviewed local branch 7c0b93f, verified 737/737 vitest + tsc + biome clean, pushed to frdminc/paseo-plugins-omercnet:fix/pr-radar-gitlink-casefold @ ee2a1d31a50cb485c43dbca332872d2577775362, and opened upstream PR https://github.com/omercnet/paseo-plugins/pull/721"

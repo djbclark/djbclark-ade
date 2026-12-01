@@ -108,7 +108,16 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 38
+    assert len(by_id) == 39
+    pr_radar_gitlink = by_id["pr-radar-gitlink-casefold"]
+    assert pr_radar_gitlink["component"] == "pr-radar"
+    assert pr_radar_gitlink["repo"] == "frdminc/paseo-plugins-omercnet"
+    assert pr_radar_gitlink["branch"] == "fix/pr-radar-gitlink-casefold"
+    assert pr_radar_gitlink["expected_head"] == "ee2a1d31a50cb485c43dbca332872d2577775362"
+    assert pr_radar_gitlink["targets"] == ["prradar-build-1"]
+    assert pr_radar_gitlink["status"] == "queued"
+    assert pr_radar_gitlink["upstream"] == "https://github.com/omercnet/paseo-plugins/pull/721"
+    assert pr_radar_gitlink["trial_required"] is False
     b8_ordering = by_id["paseo-shared-ordering-9830-followup"]
     assert b8_ordering["component"] == "paseo"
     assert b8_ordering["repo"] == "frdminc/paseo"
