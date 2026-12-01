@@ -17,8 +17,10 @@ See docs/ci-runners.md and docs/approval-window.md.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 import fcntl
+import fnmatch
 import hashlib
 import json
 import math
@@ -42,6 +44,9 @@ HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,127}$")
 GATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+WORKFLOW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml$")
+JOB_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,99}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 APPROVAL_GATE_TIMEOUT_S = 5.0
 
 # Patterns identifying GitHub-hosted runner acquisition / capacity exhaustion when zero steps ran.
@@ -116,6 +121,18 @@ def dedup_digest(repo: str, head_sha: str, job: str) -> str:
     return hashlib.sha256(job_key_str(repo, head_sha, job).encode("utf-8")).hexdigest()[:16]
 
 
+# Optional host signals: (HostPressure field, policy field, "max"|"min" bound, short name).
+HOST_SIGNALS = (
+    ("event_loop_delay_ms", "max_event_loop_delay_ms", "max", "event-loop-delay"),
+    ("swap_used_fraction", "max_swap_used_fraction", "max", "swap-used"),
+    ("compressor_fraction", "max_compressor_fraction", "max", "compressor-size"),
+    ("cpu_speed_limit_pct", "min_cpu_speed_limit_pct", "min", "thermal-limit"),
+    ("psi_cpu_some_avg10", "max_psi_cpu_some_avg10", "max", "psi-cpu"),
+    ("psi_memory_some_avg10", "max_psi_memory_some_avg10", "max", "psi-memory"),
+    ("psi_io_some_avg10", "max_psi_io_some_avg10", "max", "psi-io"),
+)
+
+
 # ------------------------------------------------------------------ policy config
 
 
@@ -154,6 +171,41 @@ class CapacityPolicy:
     max_single_job_usd: float = 2.0
     allowed_events: Tuple[str, ...] = ("push", "pull_request", "workflow_dispatch", "schedule")
     skus: Tuple[WarpSku, ...] = ()
+    max_event_loop_delay_ms: float = 100.0
+    max_swap_used_fraction: float = 0.95
+    max_compressor_fraction: float = 0.50
+    min_cpu_speed_limit_pct: float = 80.0
+    max_psi_cpu_some_avg10: float = 60.0
+    max_psi_memory_some_avg10: float = 10.0
+    max_psi_io_some_avg10: float = 40.0
+    pools: Tuple[Tuple[str, str], ...] = ()
+    hosted_only_branches: Tuple[str, ...] = ()
+    opt_ins: Tuple["DispatchOptIn", ...] = ()
+
+    def local_denied(self, repo_names: Sequence[str], job: str) -> bool:
+        """True when a `local_allowed = false` row covers this job. Repositories match by name alone (any owner)."""
+        names = {str(n).strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".git") for n in repo_names}
+        return any(not o.local_allowed and o.repo.rsplit("/", 1)[-1].lower() in names and o.names_job(job)
+                   for o in self.opt_ins)
+
+    def pool_for(self, label: str) -> str:
+        low = str(label or "").strip().lower()
+        return dict(self.pools).get(low, low)
+
+
+@dataclass(frozen=True)
+class DispatchOptIn:
+    repo: str
+    workflow: str
+    runner_labels: Tuple[str, ...]
+    hosted_only_branches: Tuple[str, ...] = ()
+    fallback_jobs: Tuple[str, ...] = ()
+    local_allowed: bool = True
+
+    def names_job(self, job: str) -> bool:
+        """Whether free job text (a matrix row, a command line) names one of these jobs or this workflow."""
+        words = [*self.fallback_jobs, self.workflow.rsplit(".", 1)[0]]
+        return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", job or "", re.I) for w in words)
 
 
 def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
@@ -208,7 +260,41 @@ def load_policy(path: Optional[Path] = None) -> CapacityPolicy:
     if not allowed_events:
         raise ValueError("warpbuild.allowed_events must be a non-empty allowlist")
 
+    dispatch = data.get("dispatch") or {}
+    if dispatch and dispatch.get("contract_version") != 1:
+        raise ValueError(f"unsupported dispatch.contract_version: {dispatch.get('contract_version')!r}")
+
+    def _str_list(tbl: dict, key: str) -> Tuple[str, ...]:
+        v = tbl.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise ValueError(f"{key} must be a list of nonempty strings")
+        return tuple(x.strip() for x in v)
+
+    sku_names = {s.sku for s in skus}
+    opt_ins: List[DispatchOptIn] = []
+    for raw in dispatch.get("opt_in") or []:
+        o_repo = validate_repo(raw.get("repo"))
+        workflow = str(raw.get("workflow") or "")
+        labels = _str_list(raw, "runner_labels")
+        jobs, local = _str_list(raw, "fallback_jobs"), raw.get("local_allowed", True)
+        if (not WORKFLOW_RE.fullmatch(workflow) or not labels or any(x not in sku_names for x in labels)
+                or not jobs or not all(JOB_ID_RE.fullmatch(j) for j in jobs) or not isinstance(local, bool)):
+            raise ValueError("invalid dispatch.opt_in entry (workflow file name, fallback_jobs job ids, runner_labels from "
+                             f"warpbuild.skus, boolean local_allowed): {raw!r}")
+        if any(o.repo.lower() == o_repo.lower() and o.workflow == workflow and set(o.fallback_jobs) & set(jobs)
+               for o in opt_ins):
+            raise ValueError(f"dispatch.opt_in lists a job twice: {o_repo} {workflow}")
+        opt_ins.append(DispatchOptIn(o_repo, workflow, labels, _str_list(raw, "hosted_only_branches"), jobs, local))
+
+    pools = hosted.get("pools") or {}
+    if not isinstance(pools, dict) or not all(isinstance(v, str) and v.strip() for v in pools.values()):
+        raise ValueError("hosted.pools must map runner labels to pool names")
+
     return CapacityPolicy(
+        pools=tuple((str(k).strip().lower(), v.strip().lower()) for k, v in pools.items()),
+        hosted_only_branches=_str_list(dispatch, "hosted_only_branches"),
+        opt_ins=tuple(opt_ins),
+        **{pf: _pos_float(local_ui, pf, getattr(CapacityPolicy, pf), lo=0.0) for _, pf, _, _ in HOST_SIGNALS},
         initial_hosted_attempts=_pos_int(hosted, "initial_attempts", 2, lo=1),
         cooldown_seconds=_pos_int(hosted, "cooldown_seconds", 300, lo=0),
         post_cooldown_hosted_attempts=_pos_int(hosted, "post_cooldown_attempts", 1, lo=1),
@@ -345,6 +431,14 @@ class HostPressure:
     ui_responsive: bool = True
     tart_running: bool = False
     container_running: bool = False
+    # Optional host signals (HOST_SIGNALS); None means not measured.
+    event_loop_delay_ms: Optional[float] = None
+    swap_used_fraction: Optional[float] = None
+    compressor_fraction: Optional[float] = None
+    cpu_speed_limit_pct: Optional[float] = None
+    psi_cpu_some_avg10: Optional[float] = None
+    psi_memory_some_avg10: Optional[float] = None
+    psi_io_some_avg10: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -473,6 +567,16 @@ def predict_local_ui_impact(
     if pred_avail < policy.min_available_mb:
         reasons.append(f"predicted-ram:{pred_avail:.0f}MB<{policy.min_available_mb:.0f}MB")
 
+    for field, policy_field, bound, name in HOST_SIGNALS:
+        raw = getattr(pressure, field)
+        if raw is None:
+            continue
+        value, line = _finite(raw), getattr(policy, policy_field)
+        if value is None or value < 0:
+            reasons.append(f"invalid-host-signal:{name}")
+        elif (value > line) if bound == "max" else (value < line):
+            reasons.append(f"{name}:{value:g}{'>' if bound == 'max' else '<'}{line:g}")
+
     admitted = len(reasons) == 0
 
     if admitted:
@@ -481,7 +585,7 @@ def predict_local_ui_impact(
         ui_impact = "low" if (ample_ram and ample_cpu) else "moderate"
     else:
         severe = any(
-            r.startswith(("foreground-unresponsive", "compressor-churn", "swapins", "vm-conflict"))
+            r.startswith(("foreground-unresponsive", "compressor-churn", "swapins", "vm-conflict", "thermal-limit", "psi-memory"))
             for r in reasons
         ) or pred_avail < 0
         ui_impact = "high" if severe else "moderate"
@@ -516,6 +620,151 @@ def predict_local_ui_impact(
         optional_app_closures=tuple(closures[:8]),
         auto_quit=False,
     )
+
+
+# ------------------------------------------------------------------ host signals (read-only collector)
+
+
+def _run_text(argv: Sequence[str]) -> Optional[str]:
+    try:
+        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def parse_psi_some_avg10(text: str) -> Optional[float]:
+    m = re.search(r"^some\s+avg10=([0-9]+(?:\.[0-9]+)?)\s", text, re.M)
+    return float(m.group(1)) if m else None
+
+
+def parse_swap_used_fraction(text: str) -> Optional[float]:
+    """`sysctl -n vm.swapusage`: used / total of this host's swap (0 when no swap is allocated)."""
+    got = {k: float(v) for k, v in re.findall(r"(total|used) = ([0-9.]+)M", text)}
+    if set(got) != {"total", "used"}:
+        return None
+    return round(got["used"] / got["total"], 4) if got["total"] > 0 else 0.0
+
+
+def parse_compressor_fraction(vm_stat: str, ram_bytes: float) -> Optional[float]:
+    page = re.search(r"page size of (\d+) bytes", vm_stat)
+    used = re.search(r"^Pages occupied by compressor:\s+(\d+)", vm_stat, re.M)
+    if not page or not used or ram_bytes <= 0:
+        return None
+    return round(int(used.group(1)) * int(page.group(1)) / ram_bytes, 4)
+
+
+def parse_cpu_speed_limit(pmset_therm: str) -> Optional[float]:
+    """`pmset -g therm`; None when macOS reports no limit line (Apple silicon often prints only notes)."""
+    m = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", pmset_therm)
+    return float(m.group(1)) if m else None
+
+
+def event_loop_delay_ms(samples: int = 5, interval_s: float = 0.02) -> float:
+    """Worst wake-up overshoot of an asyncio timer: how late this host runs a ready task."""
+    async def _probe() -> float:
+        loop = asyncio.get_running_loop()
+        worst = 0.0
+        for _ in range(samples):
+            start = loop.time()
+            await asyncio.sleep(interval_s)
+            worst = max(worst, loop.time() - start - interval_s)
+        return round(worst * 1000.0, 3)
+
+    return asyncio.run(_probe())
+
+
+def collect_host_signals(proc_pressure: Path = Path("/proc/pressure"), platform: str = sys.platform,
+                         run: Callable[[Sequence[str]], Optional[str]] = _run_text) -> Dict[str, float]:
+    """The optional HostPressure signals this host can report. Unreadable ones are left out, never guessed."""
+    out: Dict[str, Optional[float]] = {"event_loop_delay_ms": event_loop_delay_ms()}
+    if platform == "darwin":
+        swap, vm, ram, therm = (run(a) for a in (["/usr/sbin/sysctl", "-n", "vm.swapusage"], ["/usr/bin/vm_stat"],
+                                                 ["/usr/sbin/sysctl", "-n", "hw.memsize"], ["/usr/bin/pmset", "-g", "therm"]))
+        if swap:
+            out["swap_used_fraction"] = parse_swap_used_fraction(swap)
+        if vm and ram and ram.strip().isdigit():
+            out["compressor_fraction"] = parse_compressor_fraction(vm, float(ram.strip()))
+        if therm:
+            out["cpu_speed_limit_pct"] = parse_cpu_speed_limit(therm)
+    else:
+        for res in ("cpu", "memory", "io"):
+            try:
+                out[f"psi_{res}_some_avg10"] = parse_psi_some_avg10((proc_pressure / res).read_text())
+            except OSError:
+                pass
+    return {k: v for k, v in out.items() if v is not None}
+
+
+# ------------------------------------------------------------------ optional app-closure savings (reuses gui_hog_savings)
+
+GUI_STATE_DIR = Path(os.environ.get("LW_STATE_DIR", Path.home() / ".local/state/load-watch"))
+
+
+def estimate_app_closure_savings(state_dir: Path, apps: Sequence[str], days: int = 30,
+                                 now: Optional[float] = None) -> Dict[str, Any]:
+    """Measured gui-hog history for the apps the user chose (bundle id or name). Estimates only; nothing is closed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import gui_hog_savings as ghs
+
+    now = time.time() if now is None else now
+    per = ghs.collect(ghs.read_events(state_dir, days, now), ghs.read_would_show(state_dir, days, now))
+    rows: List[Dict[str, Any]] = []
+    for want in apps:
+        key = want.strip().casefold()
+        hit = next((v for k, v in per.items() if key in (k, str(v["name"]).casefold())), None)
+        evidence, cores, rss = "none", None, None
+        if hit and hit["freezes"]:
+            evidence, cores, rss = "freeze-history", ghs._stats(hit["freezes"]), ghs._stats(hit["rss"])
+        elif hit and hit["shows"]:
+            evidence, cores, rss = "dialog-samples", ghs._stats(hit["shows"]), ghs._stats(hit["show_rss"])
+        rows.append({"app": _clean(want, 80), "evidence": evidence, "samples": cores["n"] if cores else 0,
+                     "cores_freed_est": cores["median"] if cores else None,
+                     "rss_held_mb": rss["median"] if rss else None})
+    return {"days": days, "apps": rows, "auto_quit": False,
+            "note": "medians of past readings; rss_held_mb is what the app held, an upper bound on what quitting it may release"}
+
+
+# ------------------------------------------------------------------ repo opt-in trusted dispatch (docs/ci-runners.md section G)
+
+
+def plan_trusted_dispatch(policy: CapacityPolicy, *, repo: str, head_sha: str, branch: str, workflow: str,
+                          runner_label: str, timeout_minutes: int, job: str,
+                          source_sha: Optional[str] = None) -> Dict[str, Any]:
+    """Validate one fallback `workflow_dispatch` against the opt-in list and return its argv. Runs nothing and
+    authorizes no spend: `decide` (approval window, budget, dedup) stays the spend gate."""
+    repo, head_sha = validate_repo(repo), validate_head_sha(head_sha)
+    if not BRANCH_RE.fullmatch(branch or "") or ".." in branch or branch.startswith("refs/"):
+        raise ValueError(f"branch must be a plain branch name: {branch!r}")
+    rows = [o for o in policy.opt_ins if o.repo.lower() == repo.lower() and o.workflow == workflow]
+    if not rows:
+        raise ValueError(f"repository/workflow is not opted in to trusted dispatch: {repo} {workflow!r}")
+    entry = next((o for o in rows if job in o.fallback_jobs), None)
+    if entry is None:
+        raise ValueError(f"job is not in this workflow's fallback jobs: {job!r}")
+    if source_sha:
+        source_sha = validate_head_sha(source_sha)
+        if source_sha == head_sha:
+            raise ValueError("source_sha is the merge commit to test; omit it to test the head itself")
+    if repo.split("/")[0].lower() not in policy.allowed_orgs:
+        raise ValueError(f"repository owner is not an allowed WarpBuild org: {repo}")
+    if runner_label not in entry.runner_labels:
+        raise ValueError(f"runner label is not in this repository's allowlist: {runner_label!r}")
+    if any(fnmatch.fnmatchcase(branch, p) for p in policy.hosted_only_branches + entry.hosted_only_branches):
+        raise ValueError(f"branch is hosted-only: {branch}")
+    max_minutes = max((int(policy.max_single_job_usd / s.rate_per_min_usd + 1e-9) if s.rate_per_min_usd else 360
+                       for s in policy.skus if s.sku == runner_label), default=0)
+    if isinstance(timeout_minutes, bool) or not 1 <= timeout_minutes <= min(max_minutes, 360):
+        raise ValueError(f"timeout_minutes must be 1..{min(max_minutes, 360)} for {runner_label}")
+    inputs = {"expected_sha": head_sha, "runner_label": runner_label, "timeout_minutes": str(timeout_minutes),
+              "fallback_job": job}
+    if source_sha:
+        inputs["source_sha"] = source_sha
+    argv = ["gh", "workflow", "run", workflow, "--repo", repo, "--ref", branch]
+    for k, v in inputs.items():
+        argv += ["-f", f"{k}={v}"]
+    return {"contract": "ade-ci-fallback-dispatch/v1", "contract_version": 1, "repo": repo, "head_sha": head_sha, "ref": branch, "workflow": workflow, "job": job, "local_allowed": entry.local_allowed,
+            "inputs": inputs, "argv": argv, "executes": False}
 
 
 # ------------------------------------------------------------------ WarpBuild eligibility & cost
@@ -801,6 +1050,7 @@ class CapacityStore:
         run_id: Optional[str] = None,
         reason: str = "",
         evidence_label: Optional[str] = None,
+        runner_label: Optional[str] = None,
     ) -> Dict[str, Any]:
         key = job_key_str(repo, head_sha, job)
         if source not in VALID_SOURCES:
@@ -844,6 +1094,8 @@ class CapacityStore:
                 "run_id": _clean(run_id, 64) if run_id else None,
                 "reason": _clean(reason, 200),
                 "evidence_label": _clean(label, 64),
+                "runner_label": (_clean(runner_label, 64).lower() if runner_label else
+                                 (existing.get("runner_label") if isinstance(existing, dict) else None)),
             }
             bucket[att] = rec
             data[key] = bucket
@@ -861,6 +1113,25 @@ class CapacityStore:
         rows = [r for r in bucket.values() if isinstance(r, dict)]
         rows.sort(key=lambda r: (_safe_ts(r.get("observed_at"), 0.0), str(r.get("attempt_id", ""))))
         return rows
+
+    def pool_capacity_ts(self, repo: str, head_sha: str, pool: str, policy: CapacityPolicy,
+                         exclude_job: str) -> Optional[float]:
+        """Latest hosted capacity observation by ANOTHER job of runner pool `pool` on this exact head, else None."""
+        want = (validate_repo(repo).lower(), validate_head_sha(head_sha))
+        latest: Optional[float] = None
+        for bucket in self._read_attempts_json().values():
+            for row in (bucket.values() if isinstance(bucket, dict) else ()):
+                if not isinstance(row, dict) or row.get("classification") != "capacity" or row.get("source") != "github_hosted":
+                    continue
+                if (str(row.get("repo") or "").lower(), str(row.get("head_sha") or "").lower()) != want:
+                    continue
+                label = row.get("runner_label")
+                if row.get("job") == exclude_job or not label or policy.pool_for(label) != pool:
+                    continue
+                ts = _finite(row.get("capacity_observed_at"))
+                if ts is not None and (latest is None or ts > latest):
+                    latest = ts
+        return latest
 
     def monthly_warpbuild_spend(self, now: Optional[float] = None) -> Optional[float]:
         """Return total estimated USD spend for the UTC month of `now`, or None if ledger is unreadable."""
@@ -1065,8 +1336,27 @@ def decide_capacity_fallback(
     ]
     base["local_vm_failed_attempts"] = len(local_vm_failed)
 
+    # A sibling matrix job that just found the same runner pool exhausted holds back every hosted retry of that pool.
+    pool = pol.pool_for(spec.runner_label)
+    pool_ts = st.pool_capacity_ts(repo, head_sha, pool, pol, job)
+    pool_wait = 0 if pool_ts is None else int(math.ceil(max(0.0, pol.cooldown_seconds - max(0.0, now_t - pool_ts))))
+    base["runner_pool"] = pool
+
+    def _pool_cooldown(next_action: str) -> Dict[str, Any]:
+        return {
+            **base,
+            "action": "cooldown_wait",
+            "cooldown_scope": "runner-pool",
+            "wait_seconds": pool_wait,
+            "cooldown_seconds": pol.cooldown_seconds,
+            "next_action": next_action,
+            "reason": f"another job of runner pool {_clean(pool, 64)} hit hosted capacity exhaustion; shared cooldown",
+        }
+
     # 2. Max `initial_hosted_attempts` (2) initial hosted acquisition attempts.
     if hosted_cap_n < pol.initial_hosted_attempts:
+        if pool_wait > 0:
+            return _pool_cooldown("retry_hosted")
         return {
             **base,
             "action": "retry_hosted",
@@ -1076,6 +1366,10 @@ def decide_capacity_fallback(
         }
 
     local_pred = predict_local_ui_impact(pressure, spec, pol, app_candidates)
+    if pol.local_denied([repo], job):
+        local_pred = dataclasses.replace(
+            local_pred, admitted=False, reasons=type(local_pred.reasons)([*local_pred.reasons, "local-not-allowed"])
+        )
     local_dict = dataclasses.asdict(local_pred)
     base["local_ui_prediction"] = local_dict
 
@@ -1114,6 +1408,8 @@ def decide_capacity_fallback(
                     else "local isolated VM not admitted; wait out 5-minute cooldown before final hosted attempt"
                 ),
             }
+        if pool_wait > 0:
+            return _pool_cooldown("retry_hosted_final")
         return {
             **base,
             "action": "retry_hosted_final",
@@ -1268,6 +1564,7 @@ def _parse_pressure_json(raw: Optional[str]) -> Tuple[Optional[HostPressure], Li
         ui_responsive=_require_bool(pr_raw, "ui_responsive", True),
         tart_running=_require_bool(pr_raw, "tart_running", False),
         container_running=_require_bool(pr_raw, "container_running", False),
+        **{f: pr_raw.get(f) for f, _, _, _ in HOST_SIGNALS},
     )
     cands: List[AppClosureCandidate] = []
     for item in data.get("app_candidates") or []:
@@ -1311,6 +1608,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_rec.add_argument("--reason", default="")
     p_rec.add_argument("--observed-at", type=float, default=None)
 
+    p_rec.add_argument("--runner-label", default=None, help="Hosted runner label (shares its pool's cooldown)")
+
+    sub.add_parser("host-signals", help="Print this host's optional pressure signals as JSON (read-only)")
+
+    p_sav = sub.add_parser("app-savings", help="Estimate what closing apps YOU name might save, from gui-hog history")
+    p_sav.add_argument("--app", action="append", required=True, help="App bundle id or name (repeatable)")
+    p_sav.add_argument("--days", type=int, default=30)
+    p_sav.add_argument("--gui-state-dir", type=Path, default=GUI_STATE_DIR)
+
+    p_plan = sub.add_parser("dispatch-plan", help="Validate a repo opt-in fallback dispatch and print its argv (runs nothing)")
+    p_plan.add_argument("--repo", required=True)
+    p_plan.add_argument("--head", required=True, dest="head_sha")
+    p_plan.add_argument("--branch", required=True)
+    p_plan.add_argument("--workflow", required=True)
+    p_plan.add_argument("--runner-label", required=True)
+    p_plan.add_argument("--timeout-minutes", type=int, required=True)
+    p_plan.add_argument("--job", required=True, help="the one fallback job to run")
+    p_plan.add_argument("--source-sha", default=None, help="merge commit of --head to test instead of --head")
+
     p_dec = sub.add_parser("decide", help="Compute the capacity fallback decision for an exact (repo, head_sha, job)")
     p_dec.add_argument("--repo", required=True)
     p_dec.add_argument("--head", required=True, dest="head_sha")
@@ -1341,6 +1657,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = classify_ci_attempt(payload)
             print(json.dumps(dataclasses.asdict(res), indent=2, sort_keys=True))
             return 0
+        if args.cmd == "host-signals":
+            print(json.dumps(collect_host_signals(), indent=2, sort_keys=True))
+            return 0
+        if args.cmd == "app-savings":
+            print(json.dumps(estimate_app_closure_savings(args.gui_state_dir, args.app, args.days), indent=2, sort_keys=True))
+            return 0
+        if args.cmd == "dispatch-plan":
+            plan = plan_trusted_dispatch(load_policy(args.config), repo=args.repo, head_sha=args.head_sha, branch=args.branch,
+                                         workflow=args.workflow, runner_label=args.runner_label,
+                                         timeout_minutes=args.timeout_minutes, job=args.job,
+                                         source_sha=args.source_sha)
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
         store = CapacityStore(args.state_dir)
         if args.cmd == "record":
             rec = store.record_attempt(
@@ -1353,6 +1682,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 observed_at=args.observed_at,
                 run_id=args.run_id,
                 reason=args.reason,
+                runner_label=args.runner_label,
             )
             print(json.dumps(rec, indent=2, sort_keys=True))
             return 0

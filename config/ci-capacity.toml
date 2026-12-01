@@ -8,10 +8,15 @@ schema_version = 1
 initial_attempts = 2
 # Cooldown before the single final hosted acquisition attempt when local isolated VM is not admitted.
 cooldown_seconds = 300
+# The cooldown is shared by every job of one runner pool on the same (repo, head_sha): see [hosted.pools].
 # Number of post-cooldown hosted attempts (>= 1) before escalating to WarpBuild / operator options.
 post_cooldown_attempts = 1
 # Age bound (seconds) after which a `running` attempt with no updates is considered stale and no longer blocks forever.
 running_stale_seconds = 7200
+
+# Hosted runner label -> pool name. A label not listed is its own pool.
+[hosted.pools]
+"macos-latest" = "macos-26"
 
 [local_ui]
 # Host admission thresholds for predicting local UI impact of running an isolated local VM.
@@ -25,6 +30,15 @@ ui_headroom_margin_mb = 2048.0
 # Foreground UI responsiveness threshold (milliseconds stall); values above this refuse local admission.
 max_foreground_stall_ms = 250.0
 # Default job peak estimates when no job-specific profile is supplied.
+# Optional host signals (`ci-capacity-fallback host-signals`); each is judged only when present. Fractions are of
+# this host's own swap and RAM; PSI values are `some avg10` percentages from Linux /proc/pressure.
+max_event_loop_delay_ms = 100.0
+max_swap_used_fraction = 0.95
+max_compressor_fraction = 0.50
+min_cpu_speed_limit_pct = 80.0
+max_psi_cpu_some_avg10 = 60.0
+max_psi_memory_some_avg10 = 10.0
+max_psi_io_some_avg10 = 40.0
 default_peak_ram_mb = 4096.0
 default_peak_cores = 2.0
 default_duration_min = 10.0
@@ -42,12 +56,12 @@ max_single_job_usd = 2.0
 # Strict allowlist of GitHub Actions events permitted on third-party WarpBuild runners (docs/ci-runners.md §E).
 allowed_events = ["push", "pull_request", "workflow_dispatch", "schedule"]
 
-# Runner label -> compatible WarpBuild SKU and billing rate metadata.
-# Billing rounds each job up to whole minutes with a 1-minute floor (docs/ci-runners.md).
-# Rates below are conservative placeholder estimates pending citation/rate refresh from SecretSpec research;
-# update `rate_per_min_usd` and `rate_source` here once verified.
+# Runner label -> same-OS WarpBuild SKU and public rate. Billing rounds each job up to whole minutes with a 1-minute
+# floor (docs/ci-runners.md). WarpBuild's `warp-macos-latest-*` labels alias macOS 15, not 26, so only versioned
+# warp labels appear here and each hosted macOS version maps to its own SKU.
+
 [[warpbuild.skus]]
-hosted_labels = ["macos-26", "macos-latest", "macos-15", "macos-14"]
+hosted_labels = ["macos-26", "macos-latest"]
 sku = "warp-macos-26-arm64-6x"
 platform = "macos"
 arch = "arm64"
@@ -55,15 +69,77 @@ vcpus = 6
 ram_gb = 14
 rate_per_min_usd = 0.08
 min_billable_minutes = 1
-rate_source = "estimate-2026-12-01 (update from docs/ci-runners.md & WarpBuild pricing citation)"
+rate_source = "https://www.warpbuild.com/docs/ci/cloud-runners (public list price; page updated 2026-11-25, read 2026-12-01)"
 
 [[warpbuild.skus]]
-hosted_labels = ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"]
+hosted_labels = ["macos-15"]
+sku = "warp-macos-15-arm64-6x"
+platform = "macos"
+arch = "arm64"
+vcpus = 6
+ram_gb = 14
+rate_per_min_usd = 0.08
+min_billable_minutes = 1
+rate_source = "https://www.warpbuild.com/docs/ci/cloud-runners (public list price; page updated 2026-11-25, read 2026-12-01)"
+
+[[warpbuild.skus]]
+hosted_labels = ["macos-14"]
+sku = "warp-macos-14-arm64-6x"
+platform = "macos"
+arch = "arm64"
+vcpus = 6
+ram_gb = 14
+rate_per_min_usd = 0.08
+min_billable_minutes = 1
+rate_source = "https://www.warpbuild.com/docs/ci/cloud-runners (public list price; page updated 2026-11-25, read 2026-12-01)"
+
+[[warpbuild.skus]]
+hosted_labels = ["ubuntu-latest", "ubuntu-24.04"]
 sku = "warp-ubuntu-2404-x64-4x"
 platform = "linux"
 arch = "x64"
 vcpus = 4
 ram_gb = 16
-rate_per_min_usd = 0.016
+rate_per_min_usd = 0.008
 min_billable_minutes = 1
-rate_source = "estimate-2026-12-01 (update from docs/ci-runners.md & WarpBuild pricing citation)"
+rate_source = "https://www.warpbuild.com/docs/ci/cloud-runners (public list price; page updated 2026-11-25, read 2026-12-01)"
+
+[[warpbuild.skus]]
+hosted_labels = ["ubuntu-22.04"]
+sku = "warp-ubuntu-2204-x64-4x"
+platform = "linux"
+arch = "x64"
+vcpus = 4
+ram_gb = 16
+rate_per_min_usd = 0.008
+min_billable_minutes = 1
+rate_source = "https://www.warpbuild.com/docs/ci/cloud-runners (public list price; page updated 2026-11-25, read 2026-12-01)"
+
+# Repo opt-in trusted dispatch (docs/ci-runners.md section G). A repository, workflow or job without a row is refused
+# by `ci-capacity-fallback dispatch-plan`. `local_allowed = false` also keeps the job off the local fallback.
+[dispatch]
+contract_version = 1
+# Branch patterns (fnmatch) that stay hosted-only in every repo, whatever an entry says.
+hosted_only_branches = ["release/*", "release-*"]
+
+[[dispatch.opt_in]]
+repo = "frdminc/sudo-secretspec"
+workflow = "test.yml"
+fallback_jobs = ["tests-macos"]
+runner_labels = ["warp-macos-26-arm64-6x"]
+hosted_only_branches = ["main", "sudo-main"]
+
+[[dispatch.opt_in]]
+repo = "frdminc/sudo-secretspec"
+workflow = "sdks.yml"
+fallback_jobs = ["swift"]
+runner_labels = ["warp-macos-26-arm64-6x"]
+hosted_only_branches = ["main", "sudo-main"]
+
+[[dispatch.opt_in]]
+repo = "frdminc/sudo-secretspec"
+workflow = "test-boundary.yml"
+fallback_jobs = ["lifecycle"]
+runner_labels = ["warp-macos-26-arm64-6x"]
+hosted_only_branches = ["main", "sudo-main"]
+local_allowed = false   # destructive: never run on the operator's Mac

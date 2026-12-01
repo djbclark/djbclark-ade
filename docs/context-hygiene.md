@@ -276,11 +276,19 @@ an existing permanent row of the same mode (a new reason or note) stay ungated; 
 
 ### macOS CI fallback (operator ruling, 2026-11-12)
 
-CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled
-once, may run locally through `~/ops/site-private-djbclark/bin/bgrun` at 1-minute
-machine load <=16. After two failed/cancelled CI attempts for that job, it bypasses
-the load gate. Linux/other heavy jobs stay on CI; a macOS PR leg still requires
-an explicit request. Slots and parallelism caps remain in force.
+CI remains first. A macOS job that is especially slow on CI, or failed/was cancelled,
+may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
+machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
+a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
+
+**Host pressure always wins (2026-12-01, issue #1144; replaces the 2026-11-12 "two failures bypass the load gate"
+step).** `ci route` never answers `bypass`: `bgrun` turned that into no load wait at all, so a runner-capacity
+outage (two failed or cancelled runs) started local builds on a starving host. `ci route` now reads `admit`'s memory
+gates (compressor churn, available memory, swap-ins, page-ins) itself, because `bgrun`'s `16` gate looks at the load
+alone; a reading that cannot be taken counts as pressure. A withheld fallback prints `wait load` or `wait pressure`,
+which `bgrun` does not accept: it carries on CI-first (a targeted test run stays here behind the full `admit` gate; a
+build goes to CI or exits 3) and does not queue for the fallback. Run it again when the host is calm. `bgrun` reads the
+route once, so memory pressure that starts after that answer is not seen by its `16` gate.
 
 `ci decide` still records the repo-wide `ci|local|pending` policy. Job retry state
 is separate: `ci record DIR --job NAME --platform macos|linux|other --attempt ID
@@ -292,7 +300,8 @@ must not be recorded as a failure. History is serialized and atomically saved in
 `LW_STATE_DIR/ci-attempts.json` (the normal load-watch state directory by default).
 
 `ci route DIR --job NAME --platform macos|linux|other [--slow]` prints three TSV
-fields: route (`ci|local|wait`), load gate (`-|16|bypass`), failure count; exit 0.
+fields: route (`ci|local|wait`), gate (`-` with `ci`, `16` with `local`, `load` or `pressure` with `wait`), failure
+count; exit 0. A macOS answer takes about 2 s (two memory samples).
 `--slow` says this invocation is especially slow on CI without recording an
 attempt. Missing job/platform (or attempt/result for record) exits 2.
 `bg` callers set `BG_CI_JOB` to that same stable job name and `BG_CI_PLATFORM=macos`;

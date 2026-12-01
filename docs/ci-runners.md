@@ -18,6 +18,15 @@ Use a `warp-*` label only as a fallback when GitHub-hosted runners are unavailab
 |---|---|
 | `ubuntu-latest`, `ubuntu-24.04` | `warp-ubuntu-2404-x64-4x` |
 | `macos-latest`, `macos-26` | `warp-macos-26-arm64-6x` |
+| `ubuntu-22.04` | `warp-ubuntu-2204-x64-4x` |
+| `macos-15` | `warp-macos-15-arm64-6x` |
+| `macos-14` | `warp-macos-14-arm64-6x` |
+
+Public list prices ([WarpBuild cloud runners](https://www.warpbuild.com/docs/ci/cloud-runners), page updated 2026-11-25, read
+2026-12-01), the rates in `config/ci-capacity.toml`: `warp-macos-26-arm64-6x` (6 vCPU, 14 GB) **USD 0.08/min**, the same for the
+macOS 15 and 14 6x runners; the Ubuntu x64 4x runners (4 vCPU, 16 GB) USD 0.008/min. WarpBuild's `warp-macos-latest-arm64-6x`
+aliases **macOS 15**, not 26, so use versioned `warp-*` labels only. Hosted `macos-latest` is mapped to the macOS 26 runner here;
+pin `macos-26` or `macos-15` in a workflow when the OS version matters. Prices change: re-read the page before relying on a quote.
 
 Same-size mapping for other labels; go bigger (`8x`, `12x`) only when a smaller runner cannot complete the job (for example, OOM). Change only `runs-on`.
 Leave self-hosted labels and `runs-on` expressions alone and list them in the PR.
@@ -94,3 +103,204 @@ When GitHub-hosted runners fail to acquire due to capacity exhaustion (for examp
    - When an active, eligible time-limited operator approval window (`approval-gate check --gate load-watch-ci-warpbuild-fallback`, fail-closed; this uses the machine-wide sudo-ask approval window, not a spend-specific grant) is open **and** fail-closed caller attestations (`--attested-no-secrets`, `--attested-no-environment`, `--attested-read-only`, `--attested-not-fork`, allowed org repo, allowlisted event, compatible SKU), expiry (`ttl >= 1`, `expires_epoch > now`), estimated-cost budget caps (`max_single_job_usd` and rolling `monthly_budget_usd` in `config/ci-capacity.toml`, returning `recommended_timeout_minutes` so callers bound actual runtime), and atomic `(repo, head_sha, job)` dedup (failing closed if the dispatch ledger is corrupted/unreadable) all pass, the router defaults to `dispatch_warpbuild_auto` without prompting (or `would_dispatch_warpbuild_auto` under `--dry-run`, with zero secret reads and zero token logging).
    - Otherwise, it returns `present_options` with (a) eligible WarpBuild SKU and whole-minute rounded cost estimate, (b) local expected load/UI impact plus strictly informational user-chosen `optional_app_closures` (`auto_quit: false`, never auto-quitting apps), or (c) `defer`.
 
+
+### Shared runner-pool cooldown
+
+Matrix jobs of one runner pool run out of capacity together. Pass `--runner-label` to `record`; when another job of the same pool
+recorded capacity on the same `(repo, head_sha)` within `cooldown_seconds`, `decide` answers `cooldown_wait`
+(`cooldown_scope: "runner-pool"`) instead of any hosted retry. A pool is the hosted label, or the name `[hosted.pools]` maps it to.
+A job's own two immediate retries are unchanged, attempt limits still apply, and a record without a label shares nothing.
+
+### Host-relative signals and app-closure savings
+
+`ci-capacity-fallback host-signals` prints what this host can report, read-only: event-loop delay (both platforms); swap use,
+compressor size and the thermal CPU speed limit (macOS; Apple silicon often reports no limit); `/proc/pressure/{cpu,memory,io}`
+PSI `some avg10` (Linux). Merge the keys into the `pressure` object of `decide --pressure-json`. Each present value is judged
+against `[local_ui]`; an invalid one refuses local admission, an absent one is not judged (the existing load, churn, paging and
+memory readings stay required).
+
+`ci-capacity-fallback app-savings --app NAME [--app NAME]` estimates what closing apps **you name** might save, from the
+gui-hog history (`bin/gui_hog_savings.py`): median CPU cores, and the memory the app held (an upper bound; a freeze itself frees
+none). It closes nothing.
+
+## G. Repo opt-in trusted dispatch
+
+`gh run rerun` replays the same workflow with the same `runs-on`, so a workflow that hardwires `runs-on: ${{ matrix.os }}` cannot
+move to another runner. A repository opts in by (1) adding the contract below to the workflow on its default branch and (2) an
+`[[dispatch.opt_in]]` row in `config/ci-capacity.toml`. A repository, workflow or job without a row is refused. Rows ship for
+`frdminc/sudo-secretspec`: `test.yml` job `tests-macos`, `sdks.yml` job `swift`, and `test-boundary.yml` job `lifecycle`
+(`local_allowed = false`), all on `warp-macos-26-arm64-6x`, with `main` and `sudo-main` hosted-only.
+
+```bash
+bin/ci-capacity-fallback dispatch-plan --repo OWNER/REPO --head <40-hex> --branch BRANCH --workflow test.yml \
+  --job tests-macos --runner-label warp-macos-26-arm64-6x --timeout-minutes 20 [--source-sha <40-hex>]
+```
+
+It validates the request and prints the `gh workflow run` argv (`"executes": false`). It checks no spend approval: run the argv
+only after section F's gate (`dispatch_warpbuild_auto`, or the operator's pick) allows the spend. `timeout_minutes` is capped so
+one job cannot exceed `max_single_job_usd`.
+
+### Contract `ade-ci-fallback-dispatch/v1`: location and schema
+
+| Part | Where (repository `djbclark/djbclark-ade`) |
+|---|---|
+| Specification and workflow template | `docs/ci-runners.md` section G (this section) |
+| Version and opt-in rows | `config/ci-capacity.toml` `[dispatch]`, `contract_version = 1` (any other value is refused) |
+| Validator and plan output | `bin/ci_capacity_fallback.py` `plan_trusted_dispatch`, run as `bin/ci-capacity-fallback dispatch-plan` |
+| Rates and labels | `config/ci-capacity.toml` `[[warpbuild.skus]]` |
+
+**Routing** of one `(repo, 40-hex head_sha, job)`; section F decides, this contract only carries out the last row:
+
+| Order | Where it runs | When (`decide` action) | How the commit is pinned |
+|---|---|---|---|
+| 1 | GitHub-hosted | the first two capacity attempts (`retry_hosted`) | rerun of the same run, same `head_sha` |
+| 2 | Local, unless `local_allowed = false` | `run_local_isolated_vm`; the `bgrun` fallback on `local 16` | the caller runs that exact `head_sha`; never a hosted check |
+| 3 | GitHub-hosted, once more after the cooldown | `cooldown_wait`, then `retry_hosted_final` | as row 1 |
+| 4 | WarpBuild, the SKU of the hosted label | `dispatch_warpbuild_auto`, or the operator's pick from `present_options` | `expected_sha` equals `github.sha` |
+
+Attestation, release, publish and signing jobs, jobs with secrets, an `environment` or write permission, and hosted-only
+branches use rows 1 and 3 only.
+
+**Workflow inputs** (all `required: false`, all strings). All empty is an ordinary hosted run. A fallback sets the first four
+together; any partial set fails the guard.
+
+| Input | `dispatch-plan` flag | Value |
+|---|---|---|
+| `expected_sha` | `--head` | `^[0-9a-f]{40}$`, equal to `github.sha` |
+| `runner_label` | `--runner-label` | one of the opt-in row's `runner_labels` |
+| `timeout_minutes` | `--timeout-minutes` | integer, 1 to the cost cap (25 for the 6x macOS runner at the shipped budget) |
+| `fallback_job` | `--job` | one of the row's `fallback_jobs`: `test.yml` `tests-macos`, `sdks.yml` `swift`, `test-boundary.yml` `lifecycle` |
+| `source_sha` (optional) | `--source-sha` | 40 hex: the merge commit to test; its second parent is `expected_sha` and it is that open same-repository PR's `merge_commit_sha`. Empty tests `expected_sha` |
+
+**Opt-in row** (`[[dispatch.opt_in]]`): `repo` (`owner/name`, owner in `[warpbuild] allowed_orgs`), `workflow` (`.yml` or `.yaml`
+file name), `fallback_jobs` (non-empty), `runner_labels` (non-empty, `[[warpbuild.skus]]` names), `hosted_only_branches`
+(optional fnmatch patterns, added to `[dispatch] hosted_only_branches`), `local_allowed` (optional boolean, default `true`).
+A job may appear in one row per repository and workflow; split rows to give jobs different settings.
+
+**Plan output** (JSON on stdout; a refusal exits nonzero and prints no plan): `contract` (`"ade-ci-fallback-dispatch/v1"`),
+`contract_version` (1), `repo`, `head_sha`, `ref` (branch name), `workflow`, `job`, `local_allowed`, `inputs` (as above),
+`argv` (the `gh workflow run` command), `executes` (always `false`).
+
+### The local `bgrun` leg
+
+The repository provides **nothing**: no script path and no fixed command line. The operator-side caller runs, inside a checkout
+of `head_sha`:
+
+```bash
+BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/ops/site-private-djbclark/bin/bgrun <the repo's own local test command>
+```
+
+It takes the local route only for a repository in `load-watch` CI mode, when `load-watch ci route` answers `local 16`. Set
+`BG_CI_JOB` to the `fallback_job` name: `bgrun` otherwise uses the command text.
+
+`local_allowed = false` makes `decide` refuse the local VM (`local-not-allowed`) and `ci route` answer `wait denied`. The job is
+recognised by repository name (any git remote, or the directory) and by a job text naming the job or the workflow (`lifecycle`,
+`test-boundary`). It is not a sandbox: a command whose job text names neither, a command run by hand, and `bgrun`'s own targeted
+or `ci decide local` paths are not blocked by it. Never run such a job locally by any path.
+
+### Workflow template
+
+Keep the repository's own jobs and add these parts (shown for `test.yml`; change the allowed job per workflow):
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha: {type: string, required: false, default: ''}
+      runner_label: {type: string, required: false, default: ''}
+      timeout_minutes: {type: string, required: false, default: ''}
+      fallback_job: {type: string, required: false, default: ''}
+      source_sha: {type: string, required: false, default: ''}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.fallback_job || 'hosted' }}
+  cancel-in-progress: false
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.check.outputs.runner }}
+      job: ${{ steps.check.outputs.job }}
+      checkout: ${{ steps.check.outputs.checkout }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RUNNER: ${{ inputs.runner_label }}
+          MINUTES: ${{ inputs.timeout_minutes }}
+          JOB: ${{ inputs.fallback_job }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$RUNNER$EXPECTED_SHA$MINUTES$JOB$SOURCE_SHA" ] || exit 0
+          for v in "$RUNNER" "$EXPECTED_SHA" "$MINUTES" "$JOB"; do [ -n "$v" ] || exit 1; done
+          [ "$EVENT" = workflow_dispatch ] || exit 1
+          [ "$REF_TYPE" = branch ] || exit 1
+          case "$REF_NAME" in main|sudo-main|release/*|release-*) exit 1 ;; esac
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [ "$EXPECTED_SHA" = "$RUN_SHA" ] || exit 1
+          case "$RUNNER" in warp-macos-26-arm64-6x) ;; *) exit 1 ;; esac
+          case "$JOB" in tests-macos) ;; *) exit 1 ;; esac
+          [[ "$MINUTES" =~ ^[1-9][0-9]?$ ]] || exit 1
+          [ "$MINUTES" -le 25 ] || exit 1
+          if [ -n "$SOURCE_SHA" ]; then
+            [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            parents=$(gh api "repos/$REPO/git/commits/$SOURCE_SHA" --jq '[.parents[].sha] | join(" ")')
+            [[ "$parents" =~ ^[0-9a-f]{40}\ ${EXPECTED_SHA}$ ]] || exit 1
+            found=$(gh api "repos/$REPO/commits/$EXPECTED_SHA/pulls" --jq '[.[] | select(.state == "open"
+              and .head.sha == env.EXPECTED_SHA and .head.repo.full_name == env.REPO
+              and .merge_commit_sha == env.SOURCE_SHA)] | length')
+            [ "$found" -ge 1 ] || exit 1
+          fi
+          {
+            echo "runner=$RUNNER"
+            echo "job=$JOB"
+            echo "checkout=${SOURCE_SHA:-$EXPECTED_SHA}"
+          } >> "$GITHUB_OUTPUT"
+  tests-macos:
+    needs: guard
+    if: needs.guard.outputs.job == '' || needs.guard.outputs.job == 'tests-macos'
+    name: tests-macos (${{ matrix.os }})${{ inputs.runner_label != '' && ' [fallback run]' || '' }}
+    strategy:
+      matrix: {os: [macos-26]}
+    runs-on: ${{ needs.guard.outputs.runner || matrix.os }}
+    timeout-minutes: ${{ fromJSON(needs.guard.outputs.runner && inputs.timeout_minutes || '60') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.checkout || github.sha }}
+          persist-credentials: false
+  tests-linux:
+    needs: guard
+    if: needs.guard.outputs.job == ''
+    name: tests-linux${{ inputs.runner_label != '' && ' [fallback run]' || '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "the repository's own steps"
+```
+
+Rules:
+
+1. **Exact commit.** `workflow_dispatch` runs a branch head; the guard requires it to equal `expected_sha`, so a moved branch, or
+   a fork commit named only by its SHA, never runs. `source_sha` is accepted only as GitHub's own merge commit of that head.
+2. **No untrusted code on paid runners.** Only fallback inputs yield a runner, and only on `workflow_dispatch`; the guard keys on
+   the inputs, so another workflow dispatching or calling this one without them stays hosted. Never add this to
+   `pull_request_target`. The guard is not a sandbox: a fork PR carries its own workflow file, so approval for external
+   contributors and runner-group limits (section E) are still required.
+3. **Only the affected job runs.** Every other job is skipped in a fallback run, so passing and running jobs are untouched; the
+   concurrency group carries `fallback_job`, so fallbacks of different jobs do not cancel each other.
+4. **Inputs reach scripts through `env`**, never `${{ }}` inside `run`. Every allowed label and job is spelled out.
+5. **Hosted-only stays hosted.** Attestation, release, publish, signing and any job with secrets, an `environment` or write
+   permission never reads the runner output. A skipped job reports success to a required check, so check the PR's required
+   checks come from the hosted run, not from a fallback run on the same commit.
+
+Not yet run on GitHub: the guard script is tested locally with a stub `gh`. A private repository may also need
+`pull-requests: read` for the pull-request lookup.
