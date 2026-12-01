@@ -31,8 +31,12 @@ reports, it never overwrites. `REPO` is the repo's shared checkout under `~/src/
   on GitHub. **A fork keeps its upstream's layout** (`~/CLAUDE.md` item 20): steps 1, 2
   and 4 then add nothing to tracked files; local-only state goes in `.git/info/exclude`.
 - Never edit `REPO` itself. `WT` is `~/src/<name>-ade-onboard-wt`. If `WT` already exists
-  and its claim is yours, reuse it. Otherwise `git -C REPO fetch origin`, then
-  `git -C REPO worktree add -b ade-onboard WT origin/<default>`, and claim it:
+  and its claim is yours, reuse it. Otherwise run `git -C REPO fetch origin` and
+  `git -C REPO remote set-head origin --auto`, then
+  `git -C REPO worktree add -b ade-onboard WT refs/remotes/origin/HEAD`. Git resolves the
+  default branch from that symbolic ref itself; never type the branch name into a
+  command, because the remote's owner chooses it and it can hold shell metacharacters.
+  Then claim it:
   `python3 ~/src/djbclark-ade/bin/ade_claims.py new --path WT --purpose "ade onboard"`
   (default TTL 72 h; the owner defaults to `PASEO_AGENT_ID`, and a session outside Paseo
   passes `--owner-session ID`; exit `4` means another owner holds the path: stop and ask).
