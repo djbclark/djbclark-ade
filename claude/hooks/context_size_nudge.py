@@ -834,8 +834,11 @@ def _successor_note(successor, in_paseo=None, mode=None):
     )
 
 
-_SELF_HANDOFF = ("`~/src/djbclark-ade/bin/ade-self-session handoff`, an acknowledged self-handoff; "
-                 "pass `--reason \"one-line motive\"` and add `--thinking LEVEL` to pin the successor's thinking level")
+_SELF_HANDOFF = ("`~/src/djbclark-ade/bin/ade-self-session handoff --checkpoint <abs-tier2-path> --quiesced "
+                 "--reason \"one-line motive\"`, an acknowledged self-handoff; `--checkpoint` is the absolute path of "
+                 "the written Tier 2 doc, `--quiesced` attests other jobs/writes have finished (without it the "
+                 "command blocks), `--thinking LEVEL` is optional; omit `--route-kind` (only for routed Pi "
+                 "successors) to keep your own provider/model")
 
 _HERDR_HANDOFF = (
     "Herdr mode (no `PASEO_AGENT_ID`, `HERDR_ENV=1` + `HERDR_PANE_ID` set): "

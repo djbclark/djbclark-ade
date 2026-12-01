@@ -1104,6 +1104,8 @@ def test_q122_paseo_mode_wins_even_when_herdr_env_is_inherited(hook, tmp_path, m
     out_boundary, _ = hook("s-ph", path)
     assert "never hand the operator a /new" in out_boundary
     assert "ade-self-session handoff" in out_boundary and "ade-herdr-handoff" not in out_boundary
+    assert "--checkpoint" in out_boundary and "--quiesced" in out_boundary
+    assert "--route-kind" in out_boundary and "only for routed Pi" in out_boundary
 
     _append(path, _usage(nudge.ASK_TOTAL))
     out_ask, pings_ask = hook("s-ph", path)

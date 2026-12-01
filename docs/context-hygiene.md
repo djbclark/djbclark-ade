@@ -183,6 +183,10 @@ Claude's existing `autoCompactWindow` stays at 300,000. Measurements that motiva
 its growth and cooldown guards showed substantial summary/cache-write overhead;
 lowering that window indiscriminately can cost more. Those Claude measurements
 must not be presented as (archived) OpenCode Go prices or compaction thresholds.
+A 2026-11-30 review (the Claude lead, Fable, and the djbclark-ADE lead) was
+unanimous to keep 300,000. Raise it only per model or launch, on evidence (for
+example Fable at about 400k after 20+ compactions in one session), never
+globally. See `~/ops/site-private-djbclark/memory/feedback_self_compact.md`.
 
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
