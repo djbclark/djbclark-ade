@@ -2078,9 +2078,14 @@ def ci_route_local_denied(top, job):
         policy = _ccf.load_policy()
         if all(o.local_allowed for o in policy.opt_ins):
             return False
-        r = subprocess.run(["git", "-C", str(top), "config", "--get-regexp", r"^remote\..*\.url$"],
-                           capture_output=True, text=True, timeout=10)
-        urls = [line.split(None, 1)[1] for line in r.stdout.splitlines() if " " in line]
+        if Path(top).is_dir():
+            r = subprocess.run(["git", "-C", str(top), "config", "--get-regexp", r"^remote\..*\.url$"],
+                               capture_output=True, text=True, timeout=10, check=False)
+            if r.returncode not in (0, 1):
+                return True
+            urls = [line.split(None, 1)[1] for line in r.stdout.splitlines() if " " in line]
+        else:
+            urls = []
         return policy.local_denied([*(u.replace(":", "/") for u in urls), Path(top).name], job)
     except Exception:  # noqa: BLE001 - a destructive job must not run because a read failed
         return True

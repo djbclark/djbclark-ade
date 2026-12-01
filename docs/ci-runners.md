@@ -168,7 +168,7 @@ together; any partial set fails the guard.
 |---|---|---|
 | `expected_sha` | `--head` | `^[0-9a-f]{40}$`, equal to `github.sha` |
 | `runner_label` | `--runner-label` | one of the opt-in row's `runner_labels` |
-| `timeout_minutes` | `--timeout-minutes` | integer, 1 to the cost cap (25 for the 6x macOS runner at the shipped budget) |
+| `timeout_minutes` | `--timeout-minutes` | integer, 1 to the cost cap (25 for the 6x macOS runner at the shipped $2.00 cap; WarpBuild rounds runner minutes up, so pass `<= 24` to leave a 1-minute setup margin under $2.00) |
 | `fallback_job` | `--job` | one of the row's `fallback_jobs`: `test.yml` `tests-macos`, `sdks.yml` `swift`, `test-boundary.yml` `lifecycle` |
 | `source_sha` (optional) | `--source-sha` | 40 hex: the merge commit to test; its second parent is `expected_sha` and it is that open same-repository PR's `merge_commit_sha`. Empty tests `expected_sha` |
 
@@ -268,8 +268,9 @@ jobs:
   tests-macos:
     needs: guard
     if: needs.guard.outputs.job == '' || needs.guard.outputs.job == 'tests-macos'
-    name: tests-macos (${{ matrix.os }})${{ inputs.runner_label != '' && ' [fallback run]' || '' }}
+    name: tests-macos (${{ matrix.os }})${{ format('{0}{1}{2}{3}{4}', inputs.expected_sha, inputs.runner_label, inputs.timeout_minutes, inputs.fallback_job, inputs.source_sha) != '' && ' [fallback run]' || '' }}
     strategy:
+      # Keep fallback matrices single-OS (matching the guard's target SKU); multi-OS matrices must split or filter rows.
       matrix: {os: [macos-26]}
     runs-on: ${{ needs.guard.outputs.runner || matrix.os }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.runner && inputs.timeout_minutes || '60') }}
@@ -281,7 +282,7 @@ jobs:
   tests-linux:
     needs: guard
     if: needs.guard.outputs.job == ''
-    name: tests-linux${{ inputs.runner_label != '' && ' [fallback run]' || '' }}
+    name: tests-linux${{ format('{0}{1}{2}{3}{4}', inputs.expected_sha, inputs.runner_label, inputs.timeout_minutes, inputs.fallback_job, inputs.source_sha) != '' && ' [fallback run]' || '' }}
     runs-on: ubuntu-latest
     steps:
       - run: echo "the repository's own steps"

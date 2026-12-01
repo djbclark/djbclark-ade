@@ -43,9 +43,12 @@ def _listing(key, rows):
     return {key: rows, "total_count": len(rows)}
 
 
-def _failed_routes(attempt=1, steps=(), notes=NOTE, extra_jobs=()):
-    run = {"id": 5, "run_attempt": attempt, "status": "completed", "conclusion": "failure", "head_sha": HEAD}
+def _failed_routes(attempt=1, steps=(), notes=NOTE, extra_jobs=(), event="pull_request", job_extra=None):
+    run = {"id": 5, "run_attempt": attempt, "status": "completed", "conclusion": "failure",
+           "head_sha": HEAD, "event": event}
     job = {"id": 50, "name": "macos", "status": "completed", "conclusion": "failure", "steps": list(steps)}
+    if job_extra:
+        job.update(job_extra)
     return {
         f"actions/runs?head_sha={HEAD}&per_page=100": _listing("workflow_runs", [run]),
         "actions/runs/5/jobs?filter=latest&per_page=100": _listing("jobs", [job, *extra_jobs]),
@@ -187,3 +190,70 @@ def test_review_waits_keep_the_plain_timeout():
 def test_the_cli_documents_both_switches():
     parsed = wait._build_wait_parser().parse_args(["frdminc/demo#7", "--no-auto-rerun", "--no-cancel-superseded"])
     assert parsed.no_auto_rerun and parsed.no_cancel_superseded
+
+
+def test_workflow_dispatch_warpbuild_run_is_never_auto_rerun_beside_hosted_run(monkeypatch, tmp_path):
+    """B1 regression: a paid WarpBuild workflow_dispatch run on the same SHA must never be rerun."""
+    hosted_run = {"id": 5, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+                  "head_sha": HEAD, "event": "pull_request"}
+    warp_run = {"id": 6, "run_attempt": 1, "status": "completed", "conclusion": "failure",
+                "head_sha": HEAD, "event": "workflow_dispatch"}
+    routes = {
+        f"actions/runs?head_sha={HEAD}&per_page=100": _listing("workflow_runs", [hosted_run, warp_run]),
+        "actions/runs/5/jobs?filter=latest&per_page=100": _listing(
+            "jobs", [{"id": 50, "name": "macos", "status": "completed", "conclusion": "failure", "steps": [],
+                      "labels": ["macos-26"]}]),
+        "actions/runs/6/jobs?filter=latest&per_page=100": _listing(
+            "jobs", [{"id": 60, "name": "macos [fallback run]", "status": "completed", "conclusion": "failure",
+                      "steps": [], "labels": ["warp-macos-26-arm64-6x"]}]),
+        "check-runs/50/annotations?per_page=50": NOTE,
+        "check-runs/60/annotations?per_page=50": [
+            {"message": "The job was not acquired by Runner of type self-hosted even after multiple attempts"}],
+    }
+    api = Api(routes)
+    assert infra.infra_failed_runs(api, PR, HEAD, ["macos"], 5) == [(5, 1)]
+    state = wait.EvalState(for_mode="checks", auto_rerun=True)
+    dec = _policy(monkeypatch, tmp_path, api, state)
+    assert (dec.done, dec.reason) == (False, "infra_rerun_pending")
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+
+
+@pytest.mark.parametrize("routes", [
+    _failed_routes(event="workflow_dispatch"),
+    _failed_routes(event="push"),
+    _failed_routes(event="schedule"),
+    _failed_routes(job_extra={"labels": ["warp-macos-26-arm64-6x"]}),
+    _failed_routes(job_extra={"labels": ["self-hosted", "macos"]}),
+    _failed_routes(job_extra={"runner_group_name": "WarpBuild"}),
+    _failed_routes(notes=[{"message": "The job was not acquired by Runner of type self-hosted"}]),
+], ids=["workflow-dispatch", "push", "schedule", "warp-label", "self-hosted-label", "custom-group", "self-hosted-note"])
+def test_non_pull_request_or_non_hosted_runs_are_never_classified_for_auto_rerun(routes):
+    assert infra.infra_failed_runs(Api(routes), PR, HEAD, ["macos"], 5) is None
+
+
+def test_concurrent_waiter_treats_fresh_rerun_marker_as_pending_until_settled(monkeypatch, tmp_path):
+    """L1 regression: second waiter sharing state_dir waits while peer's rerun marker is fresh."""
+    api = Api(_failed_routes())
+    waiter1 = wait.EvalState(for_mode="checks", auto_rerun=True)
+    waiter2 = wait.EvalState(for_mode="checks", auto_rerun=True)
+    d1 = _policy(monkeypatch, tmp_path, api, waiter1)
+    assert (d1.done, d1.reason) == (False, "infra_rerun_pending")
+    d2 = _policy(monkeypatch, tmp_path, api, waiter2)
+    assert (d2.done, d2.reason) == (False, "infra_rerun_pending")
+    assert api.posts == ["actions/runs/5/rerun-failed-jobs"]
+    # Once the marker ages past RERUN_SETTLE_S, waiter2 surfaces infra_not_acquired.
+    marker = tmp_path / "infra-rerun" / "frdminc__demo__5"
+    old_t = time.time() - (infra.RERUN_SETTLE_S + 5)
+    import os
+    os.utime(marker, (old_t, old_t))
+    d2_late = _policy(monkeypatch, tmp_path, api, waiter2)
+    assert (d2_late.done, d2_late.reason) == (True, "infra_not_acquired")
+
+
+def test_ghes_host_is_refused_for_auto_rerun_and_cancel(tmp_path):
+    """L2 regression: auto actions require host == github.com even for owned orgs."""
+    ghes_pr = SimpleNamespace(host="ghes.example.com", owner="frdminc", repo="demo", number=7)
+    api, log = Api(_sweep_routes([_run(1, OLD, "queued", 1), _run(4, HEAD, "queued", 10)])), []
+    assert not infra.rerun_once(api, ghes_pr, tmp_path, 5, 1, 5, log.append)
+    assert infra.cancel_superseded(api, ghes_pr, HEAD, 5, log.append) == []
+    assert api.posts == []

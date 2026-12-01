@@ -97,12 +97,11 @@ from pathlib import Path
 from typing import Any
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, _HERE)
-import gh_pr_infra  # noqa: E402
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import deadline_wait  # noqa: E402
+import gh_pr_infra  # noqa: E402
 
 EV_CHECK_SUITE = "com.github.pull_request.check_suite.status.changed.v1"
 EV_REVIEW = "com.github.pull_request.review.submitted.v1"
@@ -1273,12 +1272,22 @@ def _apply_infra_policy(
         return dec
     waiting = EvalDecision(done=False, reason="infra_rerun_pending", checks_summary=dec.checks_summary)
     now = time.monotonic()
-    if all(a == 1 and now - ev_state.infra_rerun_at.get(r, float("-inf")) < gh_pr_infra.RERUN_SETTLE_S for r, a in runs):
+    sdir = state_dir()
+    if all(
+        a == 1
+        and (
+            now - ev_state.infra_rerun_at.get(r, float("-inf")) < gh_pr_infra.RERUN_SETTLE_S
+            or (ev_state.auto_rerun and gh_pr_infra.rerun_pending_elsewhere(sdir, pr_ref, r))
+        )
+        for r, a in runs
+    ):
         return waiting
     if ev_state.auto_rerun and all(a == 1 and r not in ev_state.infra_rerun_at for r, a in runs):
-        accepted = [r for r, a in runs if gh_pr_infra.rerun_once(api, pr_ref, state_dir(), r, a, timeout, log)]
+        accepted = [r for r, a in runs if gh_pr_infra.rerun_once(api, pr_ref, sdir, r, a, timeout, log)]
         ev_state.infra_rerun_at.update({r: now for r in accepted})
-        if len(accepted) == len(runs):
+        if len(accepted) == len(runs) or all(
+            r in ev_state.infra_rerun_at or gh_pr_infra.rerun_pending_elsewhere(sdir, pr_ref, r) for r, _ in runs
+        ):
             return waiting
     log(f"infra_not_acquired: runs {', '.join(str(r) for r, _ in runs)} got no runner (no test ran); "
         f"{gh_pr_infra.FALLBACK_HINT}")

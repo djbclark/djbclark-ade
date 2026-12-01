@@ -24,14 +24,38 @@ import ci_capacity_fallback as ccf  # noqa: E402
 AUTO_ACTION_OWNERS = ("djbclark", "frdminc")
 PASSING = ("success", "skipped", "neutral")
 UNSTARTED = ("queued", "waiting", "pending")
+HOSTED_RUNNER_GROUPS = ("github actions", "default")
+SELF_HOSTED_NOTE_RE = re.compile(r"\bself[- ]hosted\b", re.IGNORECASE)
 RERUN_SETTLE_S = 120.0
 MAX_RUNS = 10          # failed runs examined per verdict, and superseded runs cancelled per sweep
 MAX_JOBS = 40          # non-passing jobs examined per verdict
 FALLBACK_HINT = "surface the fallback: bin/load-watch ci fallback (docs/ci-runners.md sections F and G)"
 
 
-def auto_actions_allowed(owner):
-    return str(owner).lower() in AUTO_ACTION_OWNERS
+def auto_actions_allowed(owner, host="github.com"):
+    return str(host).lower() == "github.com" and str(owner).lower() in AUTO_ACTION_OWNERS
+
+
+def _is_hosted_job(job, notes):
+    """False when a job targets WarpBuild/self-hosted runners or carries a self-hosted annotation."""
+    labels = job.get("labels")
+    if labels is not None:
+        if not isinstance(labels, list):
+            return False
+        for lbl in labels:
+            low = str(lbl or "").strip().lower()
+            if low == "self-hosted" or low.startswith("warp-"):
+                return False
+    group = job.get("runner_group_name")
+    if group is not None and str(group).strip():
+        if str(group).strip().lower() not in HOSTED_RUNNER_GROUPS:
+            return False
+    for note in notes:
+        if isinstance(note, dict):
+            text = " ".join(str(note.get(k) or "") for k in ("title", "message", "raw_details"))
+            if SELF_HOSTED_NOTE_RE.search(text):
+                return False
+    return True
 
 
 def _call(api, pr_ref, path, timeout, method="GET"):
@@ -74,6 +98,7 @@ def infra_failed_runs(api, pr_ref, head_sha, failed_names, timeout):
     if runs is None:
         return None
     bad = [r for r in runs if r.get("status") == "completed" and r.get("conclusion") not in PASSING
+           and r.get("event") == "pull_request"
            and str(r.get("head_sha", "")).lower() == head_sha.lower()]
     if not bad or len(bad) > MAX_RUNS:
         return None
@@ -94,7 +119,7 @@ def infra_failed_runs(api, pr_ref, head_sha, failed_names, timeout):
             if examined > MAX_JOBS or not _is_id(job_id) or not isinstance(steps, list) or steps:
                 return None
             notes = _call(api, pr_ref, f"check-runs/{job_id}/annotations?per_page=50", timeout)
-            if not isinstance(notes, list):
+            if not isinstance(notes, list) or not _is_hosted_job(job, notes):
                 return None
             verdict = ccf.classify_ci_attempt({"status": job.get("status"), "conclusion": job.get("conclusion"),
                                                "steps": steps, "annotations": notes}).classification
@@ -111,15 +136,27 @@ def infra_failed_runs(api, pr_ref, head_sha, failed_names, timeout):
     return found
 
 
+def _rerun_marker(state_dir, pr_ref, run_id):
+    return Path(state_dir) / "infra-rerun" / f"{pr_ref.owner}__{pr_ref.repo}__{int(run_id)}"
+
+
+def rerun_pending_elsewhere(state_dir, pr_ref, run_id, settle_s=RERUN_SETTLE_S):
+    """True when another local waiter created the rerun marker for `run_id` within `settle_s`."""
+    try:
+        st = _rerun_marker(state_dir, pr_ref, run_id).stat()
+    except OSError:
+        return False
+    return (time.time() - st.st_mtime) < settle_s
+
+
 def rerun_once(api, pr_ref, state_dir, run_id, attempt, timeout, log_fn):
     """Request `rerun-failed-jobs` for a first attempt, at most once per run on this machine. True when accepted."""
-    if attempt != 1 or not auto_actions_allowed(pr_ref.owner):
+    if attempt != 1 or not auto_actions_allowed(pr_ref.owner, pr_ref.host):
         return False
-    marker_dir = Path(state_dir) / "infra-rerun"
+    marker = _rerun_marker(state_dir, pr_ref, run_id)
     try:
-        marker_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.close(os.open(marker_dir / f"{pr_ref.owner}__{pr_ref.repo}__{int(run_id)}",
-                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except OSError:
         return False
     ok = _call(api, pr_ref, f"actions/runs/{int(run_id)}/rerun-failed-jobs", timeout, method="POST") is not None
@@ -154,7 +191,7 @@ def cancel_superseded(api, pr_ref, head_sha, timeout, log_fn):
     A run is cancelled only if: same head branch and head repository, event `pull_request`, another head_sha, created
     before the current head's first run, status `queued` with no job started (re-read just before the cancel), and the
     PR head is still `head_sha`. GitHub has no conditional cancel, so a job starting inside that last gap is possible."""
-    if not auto_actions_allowed(pr_ref.owner) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha or ""):
+    if not auto_actions_allowed(pr_ref.owner, pr_ref.host) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha or ""):
         return []
 
     def _head():

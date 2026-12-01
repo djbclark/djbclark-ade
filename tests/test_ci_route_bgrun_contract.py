@@ -134,3 +134,23 @@ def test_the_caller_harness_does_see_a_bypass(tmp_path, mac_route):
     if "local:bypass" not in mac_route:
         pytest.skip("this bgrun no longer accepts bypass at all")
     assert r.stdout.strip() == "local gate=bypass wait_s=0"
+
+
+def test_unreadable_git_config_fails_closed_for_local_denied(tmp_path, mac_route):
+    """B2 regression: git config returning != 0/1 must deny local fallback, not silently allow it."""
+    repo_dir = tmp_path / "neutral-worktree"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True, text=True)
+    (repo_dir / ".git" / "config").write_text("[corrupt\n")
+    r_rec = subprocess.run([str(LW), "ci", "record", str(repo_dir), "--platform", "macos", "--job", "lifecycle",
+                            "--attempt", "run-0", "--result", "failure"],
+                           capture_output=True, text=True, timeout=30, env=environment(repo_dir, {}), check=False)
+    assert r_rec.returncode == 0, r_rec.stderr
+    r = subprocess.run([str(LW), "ci", "route", str(repo_dir), "--job", "lifecycle", "--platform", "macos"],
+                       capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().startswith("wait\tdenied\t")
+    r_bg = subprocess.run(["bash", "-c", CALLER % mac_route, "bgrun", str(LW), str(repo_dir), "lifecycle"],
+                          capture_output=True, text=True, timeout=30, env=environment(repo_dir, CALM), check=False)
+    assert r_bg.returncode == 0, r_bg.stderr
+    assert r_bg.stdout.strip() == "ci-first"
