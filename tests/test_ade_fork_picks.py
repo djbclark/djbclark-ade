@@ -108,7 +108,15 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 37
+    assert len(by_id) == 38
+    b8_ordering = by_id["paseo-shared-ordering-9830-followup"]
+    assert b8_ordering["component"] == "paseo"
+    assert b8_ordering["repo"] == "frdminc/paseo"
+    assert b8_ordering["branch"] == "fix/shared-ordering-9830-followup"
+    assert b8_ordering["expected_head"] == "77366a9e661524166b21f1bf3d09d63f8a1b5fc0"
+    assert b8_ordering["targets"] == ["desktop-build-8", "android-build-8"]
+    assert b8_ordering["status"] == "queued"
+    assert b8_ordering["trial_required"] is False
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
     assert hermes_goal["status"] == "carried"
