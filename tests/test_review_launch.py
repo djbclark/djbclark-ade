@@ -1616,3 +1616,62 @@ def test_killed_caller_does_not_release_lock_while_reviewer_runs(prw):
         if caller.poll() is None:
             caller.kill()
             caller.wait(timeout=5)
+
+
+def test_approve_with_low_findings_stays_advisory_while_medium_high_and_prior_blocks_still_block(prw):
+    """Issue #1136: low-severity notes under APPROVE do not override APPROVE to BLOCK, while high/medium
+    under APPROVE and any finding from a prior BLOCK attempt still block until explicitly resolved."""
+    low_note = {"file": "feature.txt", "line": 1, "severity": "low", "summary": "documented tradeoff"}
+    # Case 1: APPROVE with low-severity findings -> exit 0, advisory_findings populated, unresolved_findings empty.
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head, "findings": [low_note], "note": "ok"})
+    r1 = prw.review("--no-deadline", "--json")
+    assert r1.returncode == 0, r1.stderr
+    rec1 = prw.filed()
+    assert rec1["verdict"] == "APPROVE"
+    assert rec1["unresolved_findings"] == {}
+    assert len(rec1["advisory_findings"]) == 1
+    assert rec1["findings"] == [low_note]
+
+    # Case 2: APPROVE with a medium finding -> fails closed to BLOCK (exit 1) and enters unresolved_findings.
+    med_finding = {"file": "feature.txt", "line": 2, "severity": "medium", "summary": "real bug"}
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head, "findings": [med_finding, low_note], "note": "n"})
+    r2 = prw.review("--no-deadline", "--retry", "--json")
+    assert r2.returncode == 1, r2.stderr
+    rec2 = prw.filed()
+    assert rec2["verdict"] == "BLOCK"
+    assert len(rec2["unresolved_findings"]) == 1
+    med_fid = next(iter(rec2["unresolved_findings"]))
+    assert rec2["unresolved_findings"][med_fid] == med_finding
+
+    # Case 3: Subsequent APPROVE with only low_note STILL blocks because med_finding is unresolved!
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head, "findings": [low_note], "note": "ok"})
+    r3 = prw.review("--no-deadline", "--retry", "--json")
+    assert r3.returncode == 1, r3.stderr
+    assert med_fid in prw.filed()["unresolved_findings"]
+
+    # Case 4: Resolving med_fid lets APPROVE with the same low_note succeed (exit 0)!
+    r4 = prw.review("--no-deadline", "--retry", "--resolve-finding", med_fid, "--json")
+    assert r4.returncode == 0, r4.stderr
+    rec4 = prw.filed()
+    assert rec4["verdict"] == "APPROVE"
+    assert rec4["unresolved_findings"] == {}
+    assert len(rec4["advisory_findings"]) == 1
+
+
+def test_block_with_low_finding_stays_blocking_until_explicitly_resolved(prw):
+    """Issue #1136: a low-severity finding emitted under BLOCK remains blocking across later APPROVE retries."""
+    low_block = {"file": "feature.txt", "line": 1, "severity": "low", "summary": "blocking low"}
+    prw.scenario(output={"verdict": "BLOCK", "head": prw.pr_head, "findings": [low_block], "note": "block"})
+    assert prw.review("--no-deadline").returncode == 1
+    first = prw.filed()
+    assert len(first["unresolved_findings"]) == 1
+    fid = next(iter(first["unresolved_findings"]))
+
+    # Later APPROVE without --resolve-finding cannot erase the prior BLOCK's low finding.
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head, "findings": [], "note": "ok"})
+    assert prw.review("--no-deadline", "--retry").returncode == 1
+    assert fid in prw.filed()["unresolved_findings"]
+
+    # Explicit --resolve-finding clears it.
+    assert prw.review("--no-deadline", "--retry", "--resolve-finding", fid).returncode == 0
+    assert prw.filed()["unresolved_findings"] == {}

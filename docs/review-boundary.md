@@ -553,10 +553,11 @@ A nonblocking per-PR advisory lock refuses concurrent attempts (exit 2), includi
 A completed result for the same head, base, runtime, model and unresolved findings is reused by default;
 `--retry` requests another attempt. Failed attempts remain eligible for another invocation.
 
-Findings from all heads of this PR remain in `unresolved_findings`, keyed by a stable content hash.
-An APPROVE with earlier unresolved findings becomes a local BLOCK. Reviewers cannot clear earlier
+Blocking findings (`high`, `medium`, or any missing/unrecognized severity under any verdict, plus `low` findings under `BLOCK` or a legacy/missing verdict) from all heads of this PR remain in `unresolved_findings`, keyed by a stable content hash.
+`low`-severity findings emitted under an explicit `APPROVE` are recorded in `advisory_findings` (and kept in `findings`) without overriding `APPROVE` to `BLOCK` or entering `unresolved_findings`; `model_verdict` is persisted per attempt so sibling `low` notes alongside a blocking finding are not retroactively promoted.
+An APPROVE with earlier unresolved blocking findings (or any new `high`/`medium`/unrecognized finding) becomes a local BLOCK. Reviewers cannot clear earlier
 findings merely by omitting them. After checking the fix, the caller explicitly passes
-`--retry --resolve-finding ID` (repeatable); an unknown ID refuses. A repeated finding reopens its ID.
+`--retry --resolve-finding ID` (repeatable); an unknown ID refuses. A repeated blocking finding reopens its ID.
 Legacy latest-result records are archived before their compatibility paths are overwritten. Corrupt history refuses rather than approving without it.
 These are local review semantics; GitHub's author trust, marker parser and required merge checks are unchanged.
 
