@@ -1789,7 +1789,7 @@ class SchemaReport:
                               else "missing" if s["missing"] or s["sidecar_missing"] else "ok")
             print(json.dumps({"check_schemas": True, "ok": code == 0, "exit_code": code, "strict_stores": strict,
                               "reasons": reasons, "totals": dict(zip(self.COUNTS, (
-                                  problems, link_problems, missing, unopenable, excluded, side_missing, side_problems), strict=False)),
+                                  problems, link_problems, missing, unopenable, excluded, side_missing, side_problems))),
                               "stores": list(self.stores.values())}, indent=1))
         return code
 

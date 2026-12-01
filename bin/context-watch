@@ -232,7 +232,7 @@ def paseo_agents():
     try:
         r = subprocess.run([cli, "ls", "-g", "--background", "--json"], capture_output=True, text=True,
                            timeout=20, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, subprocess.SubprocessError) as e:  # ValueError: text=True on non-UTF-8 output
         return None, f"paseo ls failed ({e.__class__.__name__})"
     if r.returncode != 0:
         return None, f"paseo ls exited {r.returncode}"
