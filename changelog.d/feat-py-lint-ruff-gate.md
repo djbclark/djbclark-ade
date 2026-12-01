@@ -1,6 +1,6 @@
 ### Added
 
-- Added `bin/py-lint` and a root `ruff.toml`: a correctness-only ruff gate (`E9`, `F`, `B`, `PLE`) over every tracked Python file, including extensionless python-shebang scripts, run by the CI `policy` job with a zero-findings baseline; `bin/post-edit-check` is unchanged. (#1149)
+- Added `bin/py-lint` and a root `ruff.toml`: a correctness-only ruff gate (`E9`, `F`, `B`, `PLE`) over every tracked Python file, including extensionless python-shebang scripts, run by the CI `context-policy` job with a zero-findings baseline; `bin/post-edit-check` is unchanged. (#1149)
 
 ### Fixed
 

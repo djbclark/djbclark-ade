@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
-import os
 import subprocess
 from pathlib import Path
 
@@ -40,14 +39,15 @@ def repo(tmp_path):
     return r
 
 
-def _fake_ruff(tmp_path, monkeypatch, rc):
+def _fake_ruff(tmp_path, monkeypatch, mod, rc):
+    """A stand-in ruff executable, injected by absolute path through `mod.ruff_command` (PATH is never touched)."""
     d = tmp_path / "fakebin"
     d.mkdir()
     out = tmp_path / "ruff-argv.txt"
     exe = d / "ruff"
     exe.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" > "$FAKE_OUT"\nexit "$FAKE_RC"\n')
     exe.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{d}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(mod, "ruff_command", lambda: [str(exe)])
     monkeypatch.setenv("FAKE_OUT", str(out))
     monkeypatch.setenv("FAKE_RC", str(rc))
     return out
@@ -61,7 +61,7 @@ def test_enumeration_keeps_python_and_shebang_scripts_only(repo):
 def test_list_prints_files_and_runs_nothing(repo, monkeypatch, capsys, tmp_path):
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)
-    out = _fake_ruff(tmp_path, monkeypatch, 7)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 7)
     assert mod.main(["--list"]) == 0
     assert capsys.readouterr().out.split() == ["a.py", "bin/tool", "bin/tool2"]
     assert not out.exists()
@@ -71,11 +71,23 @@ def test_args_pass_through_before_files_and_run_from_repo_root(repo, monkeypatch
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)
     monkeypatch.chdir(tmp_path)
-    out = _fake_ruff(tmp_path, monkeypatch, 0)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
     assert mod.main(["--fix", "--select", "F401"]) == 0
     lines = out.read_text().splitlines()
     assert Path(lines[0]).resolve() == repo.resolve()
-    assert lines[1:] == ["check", "--fix", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
+    assert lines[1:] == ["check", "--config", str(repo / "ruff.toml"), "--fix", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
+
+
+def test_a_human_supplied_config_replaces_the_pinned_one(repo, monkeypatch, tmp_path):
+    mod = _load()
+    monkeypatch.setattr(mod, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
+    assert mod.main(["--config", "/h/other.toml", "--select", "F401"]) == 0
+    lines = out.read_text().splitlines()
+    assert lines[1:] == ["check", "--config", "/h/other.toml", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
+    assert mod.main(["--config=/h/o2.toml"]) == 0
+    assert str(repo / "ruff.toml") not in out.read_text()
 
 
 @pytest.mark.parametrize("rc", [0, 1, 2])
@@ -83,7 +95,7 @@ def test_exit_code_is_ruffs_own(repo, monkeypatch, tmp_path, rc):
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)
     monkeypatch.chdir(tmp_path)
-    _fake_ruff(tmp_path, monkeypatch, rc)
+    _fake_ruff(tmp_path, monkeypatch, mod, rc)
     assert mod.main([]) == rc
 
 
@@ -91,6 +103,12 @@ def test_falls_back_to_uvx_ruff(monkeypatch):
     mod = _load()
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/x/uvx" if name == "uvx" else None)
     assert mod.ruff_command() == ["uvx", "ruff"]
+
+
+def test_prefers_ruff_when_found(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.shutil, "which", lambda name: f"/x/{name}")
+    assert mod.ruff_command() == ["ruff"]
 
 
 def test_missing_ruff_and_uvx_exits_3_with_message(repo, monkeypatch, capsys):

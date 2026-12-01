@@ -440,13 +440,21 @@ class DynamicRegistryTests(unittest.TestCase):
                 "PASEO_AGENT_ID": "lead-1",
             }
             pointer = wt / ".git" / "ade-claim"
+            pointer_seen_at_bind: list[bool] = []
+
+            def fake_bind(*_a, **_k):
+                # Observe the pointer at the moment bind fails, i.e. before the rollback runs.
+                pointer_seen_at_bind.append(pointer.exists())
+                raise coord.CoordinationError("CONFLICT")
+
             with (
                 patch.dict(os.environ, env),
                 patch.object(claims, "worktree_defaults", return_value=("feat/x", "a" * 40)),
-                patch.object(coord, "bind_resources", side_effect=coord.CoordinationError("CONFLICT")),
+                patch.object(coord, "bind_resources", side_effect=fake_bind),
                 patch.object(coord, "call", return_value=None),
             ):
                 rc = claims._cli(["new", "--id", "c-pointer", "--path", str(wt), "--bind-role", "lead_paseo", "--owner-agent", "lead-1"])
+            self.assertEqual(pointer_seen_at_bind, [True], "the pointer must exist before the rollback, or the final assert is vacuous")
             self.assertEqual(rc, 2)
             self.assertFalse((ade_state / "claims" / "c-pointer.json").exists())
             self.assertFalse(pointer.exists())

@@ -55,7 +55,7 @@ patch-header parsing was already in the script, so this was a config change only
 ## CI counterpart: `bin/py-lint` (2026-12-01)
 
 `bin/post-edit-check` fires at edit time, for Claude and Codex only, and checks one file. It is unchanged. The CI counterpart is
-`bin/py-lint`, run by the `policy` job in `.github/workflows/test.yml` as `uv run --with ruff python bin/py-lint` (ruff unpinned).
+`bin/py-lint`, run by the `context-policy` job in `.github/workflows/test.yml` as `uv run --with ruff python bin/py-lint` (ruff unpinned).
 It checks the whole repo and blocks a merge, so a bug that slips past a review and the tests still fails the build: `bin/ade_claims.py`
 called an undefined `pointer_file(...)` inside `contextlib.suppress(Exception)`, the `NameError` was swallowed, and a ruff gate would have
 caught it.

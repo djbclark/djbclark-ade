@@ -1,4 +1,4 @@
-# Correctness-only lint gate (bin/py-lint, CI `policy` job). Not style, not formatting, not type checking.
+# Correctness-only lint gate (bin/py-lint, CI `context-policy` job). Not style, not formatting, not type checking.
 # bin/post-edit-check stays the narrow edit-time hook; this file is the CI counterpart. See docs/post-edit-check.md.
 
 [lint]

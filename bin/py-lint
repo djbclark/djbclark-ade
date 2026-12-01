@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bin/py-lint — the CI correctness lint gate: `ruff check` over this repo's tracked Python files.
 
-Solves: lint python scripts, find undefined names, unused imports and syntax errors in bin/ scripts without a .py extension, run ruff with the repo ruff.toml, reproduce the CI policy-job lint step locally.
+Solves: lint python scripts, find undefined names, unused imports and syntax errors in bin/ scripts without a .py extension, run ruff with the repo ruff.toml, reproduce the CI context-policy job lint step locally.
 
 The rule set lives in `ruff.toml` at the repo root (E9, F, B, PLE; a few B rules deferred). This script only
 decides WHICH files ruff sees, because most of `bin/` is extensionless scripts with a python shebang that ruff's
@@ -11,6 +11,7 @@ USAGE
   bin/py-lint                 ruff check on every tracked python file, from the repo root (so ruff.toml applies)
   bin/py-lint --list          print the files that would be checked and run nothing
   bin/py-lint --fix           any other argument goes to `ruff check` unchanged, before the file list
+                              (the repo's `--config ROOT/ruff.toml` is always passed first, unless you pass your own `--config`)
   uv run --with ruff python bin/py-lint     what CI runs (ruff supplied by uv, unpinned)
 
 Files: `git ls-files`, keeping `*.py` plus extensionless files whose first line is a python shebang; symlinks and
@@ -79,7 +80,9 @@ def main(argv: list[str]) -> int:
               "`uv run --with ruff python bin/py-lint`", file=sys.stderr)
         return 3
     os.chdir(ROOT)
-    return subprocess.run([*base, "check", *argv, "--", *files]).returncode
+    # Pin the repo's config so a nested ruff.toml/pyproject.toml cannot narrow the gate; a human's own --config wins.
+    pinned = [] if any(a == "--config" or a.startswith("--config=") for a in argv) else ["--config", str(ROOT / "ruff.toml")]
+    return subprocess.run([*base, "check", *pinned, *argv, "--", *files]).returncode
 
 
 if __name__ == "__main__":
