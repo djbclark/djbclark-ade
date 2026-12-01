@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import ade_self_session as ss  # noqa: E402
 from test_self_session import (  # noqa: F401,E402
     HEAD,
     OTHER,
@@ -32,6 +31,7 @@ from test_self_session import (  # noqa: F401,E402
     isolated_quota,
     isolated_supervisor,
     setup,
+    ss,  # the module the shared fixtures use, so `ss.SessionError` is the class they raise (issue 1163)
     start,
 )
 

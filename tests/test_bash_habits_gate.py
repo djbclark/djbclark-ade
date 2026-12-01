@@ -3,6 +3,7 @@ status read as the command's are denied; `sudo -n` without `-k` gets a warning. 
 2026-10-18 slips plus the forms this machine's agents use every day, which must keep passing."""
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -24,6 +25,52 @@ def run(command, tool="Bash", env=None):
 def denied(command):
     out = run(command)
     return bool(out) and out.get("permissionDecision") == "deny"
+
+
+def _cpu_seconds():
+    """CPU time of this process plus every child it has reaped (the hook, and the checker child the hook forks and reaps)."""
+    usage = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    return sum(u.ru_utime + u.ru_stime for u in usage)
+
+
+def within_cpu(limit, work, attempts=3):
+    """The linearity guards (issue 1163): `work()` must cost under `limit` CPU seconds in one of `attempts` runs; returns its
+    result. CPU time, not wall clock: a busy machine stretches the wall clock many times over while the scan's own cost grows
+    far less (a slower or contended core still inflates it, hence the retries). A superlinear scan costs the CPU on every run,
+    so it still fails; a run over four times the limit is that, not load, and is not repeated."""
+    spent = []
+    while len(spent) < attempts and (not spent or spent[-1] < 4 * limit):
+        before = _cpu_seconds()
+        result = work()
+        spent.append(_cpu_seconds() - before)
+        if spent[-1] < limit:
+            return result
+    raise AssertionError(f"over {limit} CPU seconds in every run: {[round(x, 3) for x in spent]}")
+
+
+UNBUDGETED = 300      # seconds: only ends a hung scan; the budget tests below cover the hook's real wall-clock budget
+
+
+def run_linear(limit, command):
+    """`run`, held to `limit` CPU seconds by `within_cpu`, with the hook's wall-clock budget raised out of the way: under load
+    the 20 s default ends a linear scan early, and a scan cut short would also read as cheap, so a budget deny always fails."""
+    driver = ("import importlib.util\n"
+              f"spec = importlib.util.spec_from_file_location('bhg_linear', {str(HOOK)!r})\n"
+              "mod = importlib.util.module_from_spec(spec)\n"
+              "spec.loader.exec_module(mod)\n"
+              f"mod.BUDGET_MAX = {UNBUDGETED}\n"
+              "mod.main()\n")
+
+    def once():
+        r = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, timeout=UNBUDGETED + 30,
+                           input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
+                           env=dict(os.environ, BASH_HABITS_GATE_BUDGET=str(UNBUDGETED)))
+        assert r.returncode == 0, r.stderr
+        out = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else None
+        assert not out or "time budget" not in out.get("permissionDecisionReason", ""), out
+        return out
+
+    return within_cpu(limit, once)
 
 
 @pytest.mark.parametrize("command", [
@@ -729,13 +776,10 @@ def test_adversary_round1_false_positives_and_documented_forms_pass(command):
 
 
 def test_gh_watch_fixes_for_the_crash_and_the_backtracking_cases():
-    import time
     for cmd in ("gh run watch 9 --interval " + "9" * 5000,            # int() limit: no crash
                 "bash " + "--a " * 60 + "x",                           # SHELL_C must not backtrack
                 "git commit -m \"; bash " + "--no-verify " * 60 + " done\""):
-        t0 = time.monotonic()
-        out = run(cmd)
-        assert time.monotonic() - t0 < 5, cmd[:40]
+        out = run_linear(5, cmd)
         assert not out or out.get("permissionDecision") != "deny" or "gh run watch" in cmd
 
 
@@ -820,9 +864,7 @@ def test_gw02_prose_and_one_shots_pass(command):
     "a\\\n" * 100000,
 ])
 def test_long_newline_runs_stay_fast(command):
-    r = subprocess.run([sys.executable, str(HOOK)], capture_output=True, text=True, timeout=8,
-                       input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}))
-    assert r.returncode == 0, r.stderr
+    run_linear(12, command)                   # exit 0, either verdict; the heaviest case costs about 5 CPU seconds at load 45
 
 
 # gw-03: lead review Lows on #672 (rtk proxy, env/nice options)
@@ -1118,15 +1160,12 @@ def test_gs02_send_lookalikes_pass(command):
 
 
 def test_gs02_unclosed_test_blocks_are_linear():
-    import time
     from importlib import util
     spec = util.spec_from_file_location("bhg", HOOK)
     mod = util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     for blob in ("[[ " * 200000, "(( " * 20000):
-        t0 = time.monotonic()
-        mod.drop_test_blocks(blob + " echo ok")
-        assert time.monotonic() - t0 < 2, blob[:3]
+        within_cpu(2, lambda b=blob: mod.drop_test_blocks(b + " echo ok"))
 
 
 
@@ -1383,9 +1422,7 @@ def test_zsh_modifier_scan_is_linear_on_unbalanced_substitutions_in_quotes():
     the end of the command each time (quadratic: 68 s at 140 KB, past the 60 s hook timeout, so the gate failed open)."""
     command = "echo " + '$(echo "$(" ) ' * 10000      # about 140 KB
     assert len(command) > 130_000
-    started = time.monotonic()
-    run(command)
-    assert time.monotonic() - started < 5, "the zsh modifier scan is no longer linear"
+    run_linear(5, command)                                # the zsh modifier scan must stay linear
 
 
 @pytest.mark.parametrize("command", [
@@ -1402,9 +1439,7 @@ def test_zsh_modifier_scan_is_linear_on_unbalanced_substitutions_in_quotes():
 ], ids=["F<", "F(", "F[", "F{", "W<", "C[", "W.", "F.", "Ff-chain", "Wf-chain"])
 def test_zsh_modifier_regex_is_linear_on_unclosed_delimiters_and_subscripts(command):
     assert len(command) >= 195_000
-    started = time.monotonic()
-    run(command)
-    assert time.monotonic() - started < 5, "the zsh modifier regex is no longer linear"
+    run_linear(5, command)                                # the zsh modifier regex must stay linear
 
 
 @pytest.mark.parametrize("command, denies", [          # an argument or subscript longer than 256 characters is not followed (accepted limit)
@@ -1438,13 +1473,9 @@ def test_deep_unclosed_and_nested_arithmetic_finishes_in_linear_time():
         ("echo " + "$((" * 500 + "$(gh pr checks 1 --watch)", True),
         ("echo " + "$((" * 500 + "$(gh pr checks 1 --watch)" + "))" * 500, True),
     ]:
-        started = time.monotonic()
-        out = run(command, env=_budget_env(5))
-        elapsed = time.monotonic() - started
-        assert elapsed < 1.5, f"too slow ({elapsed:.3f}s) for len={len(command)}"
+        out = run_linear(1.5, command)
         if expect_deny:
             assert out and out["permissionDecision"] == "deny", out
-            assert "time budget" not in out["permissionDecisionReason"], out
         else:
             assert out is None, out
 
