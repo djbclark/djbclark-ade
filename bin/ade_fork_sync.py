@@ -30,6 +30,7 @@ class SyncSpec:
     base_ref: str = "refs/heads/main"
     channel: str = "stable"
     strategy: str = "merge"
+    tag_prefix: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,13 @@ class Sync:
         self.ref(spec.base_ref)
         if not spec.base_ref.startswith("refs/heads/"):
             raise Held("invalid_base_ref")
+        if spec.tag_prefix is not None:
+            if (not isinstance(spec.tag_prefix, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", spec.tag_prefix)
+                    or spec.tag_prefix.endswith("/")
+                    or ".." in spec.tag_prefix
+                    or "//" in spec.tag_prefix):
+                raise Held("invalid_tag_prefix")
 
     def ref(self, ref):
         if not isinstance(ref, str) or not ref.startswith("refs/"):
@@ -119,15 +127,46 @@ class Sync:
         if spec.strategy != "merge":
             raise Held("owner_managed_adapter_required")
         if spec.channel == "stable":
-            r = self.run(["gh", "api", "repos/" + spec.upstream.split("github.com/")[1] + "/releases/latest"])
-            try:
-                release = json.loads(r.stdout)
-                if (release.get("draft") is not False or release.get("prerelease") is not False
-                        or not isinstance(release.get("tag_name"), str)):
-                    raise Held("stable_release_unavailable")
-                ref = "refs/tags/" + release["tag_name"]
-            except (ValueError, AttributeError) as exc:
-                raise Held("stable_release_unavailable") from exc
+            slug = spec.upstream.split("github.com/")[1]
+            if spec.tag_prefix is None:
+                r = self.run(["gh", "api", "repos/" + slug + "/releases/latest"])
+                try:
+                    release = json.loads(r.stdout)
+                    if (not isinstance(release, dict)
+                            or release.get("draft") is not False or release.get("prerelease") is not False
+                            or not isinstance(release.get("tag_name"), str)):
+                        raise Held("stable_release_unavailable")
+                    ref = "refs/tags/" + release["tag_name"]
+                except (ValueError, AttributeError) as exc:
+                    raise Held("stable_release_unavailable") from exc
+            else:
+                r = self.run(["gh", "api", "repos/" + slug + "/releases?per_page=100"])
+                try:
+                    releases = json.loads(r.stdout)
+                    if not isinstance(releases, list):
+                        raise Held("stable_release_unavailable")
+                    tag_re = re.compile(re.escape(spec.tag_prefix) + r"v?\d+(?:[._-][A-Za-z0-9]+)*\Z")
+                    matches = [
+                        rel for rel in releases
+                        if (isinstance(rel, dict)
+                            and rel.get("draft") is False
+                            and rel.get("prerelease") is False
+                            and isinstance(rel.get("tag_name"), str)
+                            and tag_re.fullmatch(rel["tag_name"]))
+                    ]
+                    if not matches:
+                        raise Held("stable_release_unavailable")
+                    best = max(
+                        enumerate(matches),
+                        key=lambda pair: (
+                            str(pair[1].get("created_at") or ""),
+                            str(pair[1].get("published_at") or ""),
+                            -pair[0],
+                        ),
+                    )[1]
+                    ref = "refs/tags/" + best["tag_name"]
+                except (ValueError, AttributeError, TypeError) as exc:
+                    raise Held("stable_release_unavailable") from exc
         elif spec.channel.startswith("branch:"):
             ref = "refs/heads/" + spec.channel.removeprefix("branch:")
         else:
@@ -299,7 +338,8 @@ def main(argv=None):
         raw = sync.run(["gh", "api", "repos/" + row["fork"].split("github.com/")[1]]).stdout
         repo = json.loads(raw)
         spec = SyncSpec(row["id"], row["fork"], row["upstream"],
-                        "refs/heads/" + repo["default_branch"], row["channel"], row["strategy"])
+                        "refs/heads/" + repo["default_branch"], row["channel"], row["strategy"],
+                        tag_prefix=row.get("tag_prefix"))
         print(json.dumps({"status": "planned", "authorized": False, "plan": asdict(sync.discover(spec))}))
         return 0
     except (Held, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:

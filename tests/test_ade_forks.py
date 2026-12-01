@@ -175,3 +175,21 @@ def test_unknown_id_and_malformed_policy_cli_exit_two(policy):
     assert forks.main(["status", "--id", "absent", "--json"]) == 2
     policy.write_text("bad=[")
     assert forks.main(["check", "--json"]) == 2
+
+
+def test_real_forks_policy_pr_radar_has_tag_prefix_and_rejects_bad_tag_prefix(tmp_path):
+    rows = forks.load_policy()
+    pr_radar = next(r for r in rows if r["id"] == "pr-radar")
+    assert pr_radar["tag_prefix"] == "pr-radar-v"
+    assert pr_radar["fork"] == "https://github.com/frdminc/paseo-plugins-omercnet"
+    for bad in ('""', '"../x"', '"a//b"', '"a/"', '123', 'true'):
+        p = tmp_path / "bad.toml"
+        p.write_text(
+            'schema_version = 1\n[[component]]\nid = "x"\nowner = "djbclark-ade"\n'
+            'upstream = "https://github.com/o/r"\nfork = "https://github.com/f/r"\n'
+            f'channel = "stable"\ntag_prefix = {bad}\nstrategy = "merge"\n'
+            'compatibility_group = "g"\ncatalog_ids = []\nrequired_features = ["f"]\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(forks.PolicyError, match="tag_prefix"):
+            forks.load_policy(p)

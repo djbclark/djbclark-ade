@@ -642,12 +642,13 @@ platforms = ["mac", "linux"]
 id = "paseo-plugin-pr-radar"
 class = "offered"
 chosen = true
-summary = "J6: PR radar"
-source = "https://paseo.sh/plugins"
-install = "UNKNOWN"
-update = "UNKNOWN"
+summary = "J6: PR radar (canonical frdminc fork)"
+source = "https://github.com/frdminc/paseo-plugins-omercnet"
+install = "paseo plugin install git:frdminc/paseo-plugins-omercnet:pr-radar"
+update = "Managed via config/forks.toml (id=pr-radar, tag_prefix=pr-radar-v); opted out of paseo-cafe auto-updates"
 probe = "UNKNOWN"
 platforms = ["mac", "linux"]
+notes = "2026-11-30: operator ruled pr-radar runs from canonical fork git:frdminc/paseo-plugins-omercnet:pr-radar and is managed through djbclark-ade config/forks.toml (avoid automatic upstream Cafe updates; track upstream pr-radar-v* releases)."
 
 [[component]]
 id = "paseo-plugin-claude-code-entrypoint-env"

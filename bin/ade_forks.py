@@ -18,9 +18,10 @@ from urllib.parse import urlsplit
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 STRATEGIES = {"merge", "patch-queue", "master-snapshot"}
 FIELDS = {
-    "id", "owner", "upstream", "fork", "channel", "strategy",
+    "id", "owner", "upstream", "fork", "channel", "tag_prefix", "strategy",
     "compatibility_group", "catalog_ids", "required_features", "patch_manifest",
 }
 
@@ -81,6 +82,15 @@ def load_policy(path: Path | None = None) -> list[dict[str, Any]]:
             raise PolicyError(f"patch-queue requires patch_manifest for {row['id']}")
         if manifest is not None and (not isinstance(manifest, str) or not manifest or Path(manifest).is_absolute() or ".." in Path(manifest).parts or "\\" in manifest):
             raise PolicyError("patch_manifest must be a portable repository-relative path")
+        tag_prefix = row.get("tag_prefix")
+        if tag_prefix is not None and (
+            not isinstance(tag_prefix, str)
+            or not TAG_PREFIX.fullmatch(tag_prefix)
+            or tag_prefix.endswith("/")
+            or ".." in tag_prefix
+            or "//" in tag_prefix
+        ):
+            raise PolicyError(f"invalid tag_prefix for {row['id']}")
     return rows
 
 
