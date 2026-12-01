@@ -118,6 +118,7 @@ runs this bounded pass at startup and every 30 seconds, coalescing concurrent
 passes per role. This is machine work, not recurring model prompts. Opt-in wake:true now enables coalesced notifications under the ownership/archive
 fence; it defaults off until pilot approval. Durable inbox remains the truth and
 queued notifications never mean intake or processing. Goal completion still
+requires approved live pilot/controller evidence, not this source alone.
 
 ## Stream-backed dynamic enrollment and worker inbox
 
@@ -138,7 +139,6 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 - `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages (which remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
-requires approved live pilot/controller evidence, not this source alone.
 
 ## Read-only configured agent relationships
 
@@ -200,35 +200,55 @@ reconciliation or observed identity binding resolves SPAWN_UNKNOWN. Birth identi
 excludes mutable scheduling state. Arbitrary commands must follow normal build/
 CI policy; this wrapper does not authorize local builds.
 
-Enrolled legacy `ade-self-session handoff --quiesced` refuses. A boolean or idle
-status cannot retire a writer. Instead an **external machine controller** can
-invoke `bin/ade-coord handoff transfer` with
-`{role_id,next_owner,attempt_id,checkpoint_path,archive_reconciliation?}`.
-It requires `controlled_pilot:true`, an approved successor, persistent old/new
-aliases, a current local host/server and exact bound claim/resource manifest.
-Create the waiting successor outside bound resource directories before enrollment;
-it has no role grant before transfer. This unit does not create successor agents.
+Legacy `ade-self-session appoint` still refuses enrolled custody participants.
+By contrast, `ade-self-session handoff --quiesced` + `finish` is integrated for
+`controlled_pilot:true` enrolled roles (omitting `ade.coord.role` on candidate
+creation so `agent.open.before` does not strand the unpromoted successor, capping
+checkpoints at `8 MiB`, delegating archive/census/upload/`role transfer` with atomic
+`bind_alias:true` to `ade_coord_handoff.transfer`). An **external machine controller**
+can also invoke `bin/ade-coord handoff transfer` with
+`{role_id,next_owner,attempt_id,checkpoint_path,archive_reconciliation?,allowed_identities?}`.
+It requires `controlled_pilot:true`, an explicitly enrolled successor for CLI callers (while `ade-self-session finish` supplies the internal `_authorized_self_handoff=True` keyword),
+persistent prior/next aliases (or `bind_successor_alias:true`), a current local
+host/server and exact bound claim/resource manifest.
 
 The journal persists original owner/epoch/revision, immutable checkpoint bytes
-and attempt before mutations. It records draining revision, all claim-bound
-tracked-job terminal states, shared operation resolution, positive native
-retirement, actual `lsof +D` process-user census for **all** bound directories,
-and checkpoint upload/read-back digest. Unknown host/inspection/census blocks.
-The controller must run outside resource paths so its own cwd is not a user.
-Native archive is allowed only after explicit draining and idle/no permissions;
-it is never a timeout takeover or an instruction to interrupt paid work.
+(`<= 8 MiB` raw) and attempt before mutations. It records draining revision, all
+claim-bound tracked-job terminal states, shared operation resolution, initial `lsof +D`
+`30 s` census (excluding explicitly verified `same_process` `allowed_identities`),
+checkpoint artifact upload and read-back verification **before** archiving the
+predecessor, positive native retirement, post-archive `lsof +D` census across **all**
+bound directories, and handoff provenance. Unknown host/inspection/census blocks.
+The controller must run outside resource paths (or supply verified `allowed_identities`)
+so its own cwd is not an unexpected user. Native archive is allowed only after
+explicit draining and idle/no permissions; it is never a timeout takeover or an
+instruction to interrupt paid work.
 
 For a provider without an audited close contract, `runtime.processes` must contain
 independently captured `{pid,birth,boot,pgid,state}` identities; every identity
-must be gone after retirement. For controlled Codex, the independent manifest
-and `runtime.codex_close_contract` instead carry identical
-`{server,daemon_version,provider:"codex",source_commit,verified:true}`.
+must be gone after retirement. For verified Paseo `0.18.1+` runtimes across
+`antigravity`, `claude`, `codex`, and `pi`, the independent manifest `retirement_contracts`
+(or legacy `retirement_contract` / `runtime.codex_close_contract`) carries
+`{server,daemon_version,provider,verified:true}`.
 The gate calls **`paseo daemon status --json`** and checks top-level
-`daemonVersion`/`serverId`, then checks inspected Provider. CLI version is never
-substituted. Root verified live beta.2 commit
-`23bae61535542a45ade7196a7b3c152705f16de3`: native Codex close awaits transport
-child termination and throws on kill timeout. This is release-specific evidence,
-not a version pin; an upgrade needs current source revalidation.
+`daemonVersion`/`serverId`, then checks inspected Provider and post-archive
+`Status == "closed"`.
+
+## Dead or errored owner recovery (`role recover`)
+
+When an enrolled role owner dies (`Archived == True`) or enters `Status == "error"`
+with `PendingPermissions == []`, invoke `bin/ade-coord role recover`
+(`ade_coord_handoff.recover`, serialized under `handoff.lock` and `admission.lock`):
+- Transitions `active -> draining` and **re-inspects** the owner before and after
+  drain (aborting immediately with `OWNER_RESUMED_DURING_DRAIN` if it became
+  `running` or `idle`, or `OWNER_ALIVE_USE_HANDOFF` if initially live).
+- Archives an `Status == "error"` owner, reconciles prior-epoch `RESERVED`/`UNKNOWN`/
+  `ACCEPTED_UNCONFIRMED` wakes via `ade_coord_wake.reconcile_epoch_for_recovery`,
+  verifies zero `UNKNOWN` shared operations, checks tracked jobs and `lsof` census.
+- Transfers cleanly via `role recover-transfer` (`epoch + 1`, preserving all
+  unprocessed inbox items) or retires via `role retire` (`controller: false, wake: false`;
+  blocks if inbox non-empty unless `abandon_unprocessed: true`, and `message_owner`
+  fails closed with `ROLE_RETIRED`).
 
 Archived is stored before close. Therefore only a positively completed archive
 operation plus archived/closed readback establishes this audited contract.

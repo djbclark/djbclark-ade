@@ -22,6 +22,10 @@ same_process = _sibling("ade_coord_resources").same_process
 admission = _sibling("ade_coord_resources").admission
 mark_admission = _sibling("ade_coord_resources").mark_admission
 
+SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
+MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
+
+
 def native(*args):
     started = time.monotonic()
     try:
@@ -32,14 +36,87 @@ def native(*args):
     except Exception:
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
 
-def census(path):
+
+def census(path, *, timeout=30):
     try:
-        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=15)
+        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=timeout)
         if result.returncode not in (0, 1) or result.stderr.strip():
             raise ValueError()
         return sorted({int(pid) for pid in result.stdout.split()})
     except Exception:
         raise CoordinationError("WORKSPACE_CENSUS_UNKNOWN") from None
+
+
+def _validate_identities(items, code):
+    if not isinstance(items, list):
+        raise CoordinationError(code)
+    for identity in items:
+        if (
+            not isinstance(identity, dict)
+            or type(identity.get("pid")) is not int
+            or identity["pid"] <= 0
+            or type(identity.get("pgid")) is not int
+            or identity["pgid"] <= 0
+            or not isinstance(identity.get("birth"), str)
+            or not identity["birth"]
+            or not isinstance(identity.get("boot"), str)
+            or not identity["boot"]
+        ):
+            raise CoordinationError(code)
+
+
+def _filter_allowed_pids(pids, allowed_identities, inspect_fn):
+    if not pids or not allowed_identities:
+        return list(pids)
+    remaining = []
+    for pid in pids:
+        try:
+            observed = inspect_fn(pid)
+        except Exception:
+            remaining.append(pid)
+            continue
+        if any(same_process(observed, allowed) for allowed in allowed_identities):
+            continue
+        remaining.append(pid)
+    return remaining
+
+
+def _manifest_contracts(manifest):
+    contracts = []
+    single = manifest.get("retirement_contract")
+    if isinstance(single, dict):
+        contracts.append(single)
+    multi = manifest.get("retirement_contracts")
+    if isinstance(multi, dict):
+        for prov, entry in multi.items():
+            if isinstance(entry, dict):
+                contracts.append({"provider": prov, **entry} if "provider" not in entry else entry)
+    elif isinstance(multi, list):
+        for entry in multi:
+            if isinstance(entry, dict):
+                contracts.append(entry)
+    return contracts
+
+
+def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False):
+    manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
+    live = native_call("daemon-status")
+    if live.get("daemonVersion") != contract.get("daemon_version") or live.get("serverId") != contract.get("server"):
+        raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
+    if contract.get("server") != prior["owner"]["server"] or contract.get("verified") is not True:
+        raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
+    prov = contract.get("provider")
+    if legacy_codex:
+        if manifest.get("retirement_contract") != contract or prov != "codex":
+            raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
+    else:
+        if prov not in SUPPORTED_RETIREMENT_PROVIDERS:
+            raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
+        if contract not in _manifest_contracts(manifest):
+            raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
+    if source is not None and source.get("Provider") != prov:
+        raise CoordinationError("UNSUPPORTED_PROVIDER_CLOSE_CONTRACT")
+
 
 def local_role_claims(role):
     module=_sibling("ade_claims");directory=module.claims_dir()
@@ -61,12 +138,50 @@ def local_role_claims(role):
         raise CoordinationError("LOCAL_ROLE_CLAIM_CENSUS_UNKNOWN") from None
 
 
-def transfer(request, *, cfg=None, native_call=native, inspect=process_identity, users=census, protocol=call):
+def _valid_owner(owner):
+    return isinstance(owner, dict) and all(isinstance(owner.get(k), str) and owner[k] for k in ("host", "server", "agent"))
+
+
+def _verify_role_resources(cfg, role, prior, root, bindings_list, resource_free, *, expected_resources=None, check_jobs=True):
+    read_claim = _sibling("ade_claims").read_claim
+    bindings = {claim: binding for claim, binding in cfg["claims"].items() if binding["role_id"] == role}
+    resources = sorted({path for binding in bindings.values() for path in binding["resources"]})
+    if resource_free:
+        marked = local_role_claims(role)
+        if resources or bindings or marked or bindings_list:
+            raise CoordinationError("RESOURCE_FREE_SCOPE_MISMATCH")
+        return
+    target = sorted(bindings_list) if expected_resources is None else expected_resources
+    if resources != target or sorted(bindings_list) != target or not bindings:
+        raise CoordinationError("ALL_BOUND_RESOURCES_REQUIRED")
+    jobs = Resources(root / "jobs") if check_jobs else None
+    try:
+        for claim_id, binding in bindings.items():
+            claim = read_claim(claim_id)
+            if (
+                not claim
+                or claim.get("coordination") != {"role_id": role, "generation": cfg["generation"]}
+                or claim["owner"]["agent"] != prior["owner"]["agent"]
+                or claim["path"] not in binding["resources"]
+            ):
+                raise CoordinationError("CLAIM_PROJECTION_MISMATCH")
+            if jobs is not None and not jobs.quiescence(claim_id, prior)["jobs_stopped"]:
+                raise CoordinationError("TRACKED_JOBS_NOT_QUIESCENT")
+    finally:
+        if jobs is not None:
+            jobs.close()
+
+
+def transfer(request, *, cfg=None, native_call=native, inspect=process_identity, users=census, protocol=call, _authorized_self_handoff=False):
     cfg = cfg or config(); role = request["role_id"]
     settings = cfg["roles"].get(role, {})
     if settings.get("controlled_pilot") is not True:
         raise CoordinationError("CONTROLLED_PILOT_REQUIRED")
     next_owner = request["next_owner"]
+    allowed_identities = request.get("allowed_identities") or []
+    _validate_identities(allowed_identities, "ALLOWED_IDENTITY_INVALID")
+    authorized_self = _authorized_self_handoff is True
+    bind_successor_alias = request.get("bind_successor_alias") is True or authorized_self
     root = Path(cfg["state_dir"]); root.mkdir(parents=True, mode=0o700, exist_ok=True)
     # One machine writer per role. Never hold a SQLite transaction across network.
     lock_fd = os.open(root / "handoff.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -105,9 +220,10 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
         else:
             if db.execute("SELECT attempt FROM handoff_attempts WHERE role=? AND status!='complete'",(role,)).fetchone():
                 raise CoordinationError("UNFINISHED_HANDOFF_MUST_RECONCILE_FIRST")
-            if next_owner not in settings.get("successors",[]):
-                raise CoordinationError("SUCCESSOR_NOT_EXPLICITLY_ENROLLED")
             initial=protocol("role get",{"role_id":role},cfg=cfg)
+            enrolled_successors = settings.get("successors") or initial["record"].get("successors") or []
+            if not authorized_self and next_owner not in enrolled_successors:
+                raise CoordinationError("SUCCESSOR_NOT_EXPLICITLY_ENROLLED")
             if initial["record"]["state"]!="active":
                 raise CoordinationError("UNJOURNALED_LIFECYCLE_UNKNOWN")
             resource_free=settings.get("resource_free") is True
@@ -119,9 +235,18 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             if remote and not resource_free:
                 raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
             with Path(request["checkpoint_path"]).open("rb") as stream:
-                checkpoint=stream.read(12*1024*1024+1);os.fsync(stream.fileno())
-            if len(checkpoint)>12*1024*1024:raise CoordinationError("CHECKPOINT_TOO_LARGE")
-            intent={"initial":initial,"next_owner":next_owner,"attempt_id":attempt,"checkpoint_digest":hashlib.sha256(checkpoint).hexdigest(),"runtime":settings.get("runtime"),"resources":sorted(initial["record"]["bindings"]),"resource_free":resource_free}
+                checkpoint=stream.read(MAX_CHECKPOINT_BYTES + 1);os.fsync(stream.fileno())
+            if len(checkpoint)>MAX_CHECKPOINT_BYTES:raise CoordinationError("CHECKPOINT_TOO_LARGE")
+            static_runtime = settings.get("runtime")
+            if (
+                isinstance(static_runtime, dict)
+                and static_runtime.get("owner") == initial["record"]["owner"]
+                and static_runtime.get("ownership_epoch") == initial["record"]["ownership_epoch"]
+            ):
+                runtime_spec = static_runtime
+            else:
+                runtime_spec = request.get("runtime") or static_runtime
+            intent={"initial":initial,"next_owner":next_owner,"attempt_id":attempt,"checkpoint_digest":hashlib.sha256(checkpoint).hexdigest(),"runtime":runtime_spec,"resources":sorted(initial["record"]["bindings"]),"resource_free":resource_free,"bind_successor_alias":bind_successor_alias,"authorized_self_handoff":authorized_self}
             evidence={}
             with db:
                 db.execute("INSERT INTO handoff_attempts VALUES (?,?,?,?,?,NULL,'pending',NULL)",(role,attempt,initial["record"]["ownership_epoch"],json.dumps(intent,sort_keys=True),checkpoint))
@@ -147,52 +272,73 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
         runtime = intent["runtime"]
         if not runtime or runtime.get("owner") != prior["owner"] or runtime.get("ownership_epoch") != prior["ownership_epoch"]:
             raise CoordinationError("BOUND_PROVIDER_RETIREMENT_CONTRACT_REQUIRED")
-        for identity in runtime.get("processes", []):
-            if type(identity.get("pid")) is not int or identity["pid"] <= 0 or type(identity.get("pgid")) is not int or identity["pgid"] <= 0 or not isinstance(identity.get("birth"),str) or not identity["birth"] or not isinstance(identity.get("boot"),str) or not identity["boot"]:
-                raise CoordinationError("BOUND_PROVIDER_IDENTITY_INVALID")
+        _validate_identities(runtime.get("processes", []), "BOUND_PROVIDER_IDENTITY_INVALID")
         codex_contract = runtime.get("codex_close_contract")
-        if not runtime.get("processes") and not codex_contract:
+        close_contract = runtime.get("close_contract")
+        active_contract = codex_contract or close_contract
+        if not runtime.get("processes") and not active_contract:
             raise CoordinationError("BOUND_PROVIDER_BIRTH_IDENTITIES_OR_AUDITED_CLOSE_REQUIRED")
-        if codex_contract:
-            manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
-            live = native_call("daemon-status")
-            if live.get("daemonVersion") != codex_contract.get("daemon_version") or live.get("serverId") != codex_contract.get("server"):
-                raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
-            if manifest.get("retirement_contract") != codex_contract or codex_contract.get("server") != prior["owner"]["server"] or codex_contract.get("provider") != "codex" or codex_contract.get("verified") is not True:
-                raise CoordinationError("LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED")
+        if active_contract:
+            _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
         resource_free=intent.get("resource_free",False)
         if resource_free != (settings.get("resource_free") is True):
             raise CoordinationError("RESOURCE_SCOPE_CHANGED_DURING_HANDOFF")
         if (next_owner["host"] != prior["owner"]["host"] or next_owner["server"] != prior["owner"]["server"]) and not resource_free:
             raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
-        # Alias/enrollment mapping must already retain both old and new agent IDs.
-        if any(cfg["aliases"].get(agent) != role for agent in (prior["owner"]["agent"],next_owner["agent"])):
+        if cfg["aliases"].get(prior["owner"]["agent"]) != role:
             raise CoordinationError("PERSISTED_ROLE_ALIASES_REQUIRED")
-        if next_owner not in settings.get("successors",[]):
+        need_alias_bind = cfg["aliases"].get(next_owner["agent"]) != role
+        eff_authorized_self = authorized_self or intent.get("authorized_self_handoff") is True
+        eff_bind_alias = bind_successor_alias or intent.get("bind_successor_alias") is True
+        if need_alias_bind and not eff_bind_alias:
+            raise CoordinationError("PERSISTED_ROLE_ALIASES_REQUIRED")
+        enrolled_successors = settings.get("successors") or initial["record"].get("successors") or []
+        if not eff_authorized_self and next_owner not in enrolled_successors:
             raise CoordinationError("SUCCESSOR_NO_LONGER_ENROLLED")
         if current["record"]["owner"] != prior["owner"] or current["record"]["ownership_epoch"] != prior["ownership_epoch"]:
             raise CoordinationError("HANDOFF_AUTHORITY_CHANGED")
         mark_admission(root,role,prior,"draining",attempt)
         def verify_resources():
-            read_claim = _sibling("ade_claims").read_claim
-            bindings = {claim:binding for claim,binding in cfg["claims"].items() if binding["role_id"] == role}
-            resources = sorted({path for binding in bindings.values() for path in binding["resources"]})
-            if resource_free:
-                marked=local_role_claims(role)
-                if resources or bindings or marked or current["record"]["bindings"]:
-                    raise CoordinationError("RESOURCE_FREE_SCOPE_MISMATCH")
-            elif resources != intent["resources"] or sorted(current["record"]["bindings"]) != intent["resources"] or not bindings:
-                raise CoordinationError("ALL_BOUND_RESOURCES_REQUIRED")
-            jobs = Resources(root / "jobs")
-            try:
-                for claim_id,binding in bindings.items():
-                    claim = read_claim(claim_id)
-                    if not claim or claim.get("coordination") != {"role_id":role,"generation":cfg["generation"]} or claim["owner"]["agent"] != prior["owner"]["agent"] or claim["path"] not in binding["resources"]:
-                        raise CoordinationError("CLAIM_PROJECTION_MISMATCH")
-                    if not jobs.quiescence(claim_id, prior)["jobs_stopped"]:
-                        raise CoordinationError("TRACKED_JOBS_NOT_QUIESCENT")
-            finally:
-                jobs.close()
+            _verify_role_resources(
+                cfg,
+                role,
+                prior,
+                root,
+                current["record"]["bindings"],
+                resource_free,
+                expected_resources=intent["resources"],
+                check_jobs=True,
+            )
+        def _upload_and_verify_checkpoint():
+            if not evidence.get("checkpoint"):
+                artifact = protocol("artifact upload", {"base64":base64.b64encode(checkpoint).decode(),"media_type":"text/markdown"},cfg=cfg)
+                if artifact["sha256"] != intent["checkpoint_digest"]:
+                    raise CoordinationError("CHECKPOINT_RETRIEVAL_DIGEST_MISMATCH")
+                readback = protocol("artifact read", {"artifact": artifact}, cfg=cfg)
+                if isinstance(readback, dict) and isinstance(readback.get("base64"), str):
+                    if hashlib.sha256(base64.b64decode(readback["base64"])).hexdigest() != intent["checkpoint_digest"]:
+                        raise CoordinationError("CHECKPOINT_RETRIEVAL_DIGEST_MISMATCH")
+                evidence["checkpoint"] = artifact
+                save()
+            else:
+                protocol("artifact read", {"artifact": evidence["checkpoint"]}, cfg=cfg)
+            return evidence["checkpoint"]
+        def _run_census(allow_predecessor=False):
+            census_map = {}
+            proc_list = list(runtime.get("processes", []))
+            allowed = list(allowed_identities) + (proc_list if allow_predecessor else [])
+            # In close-contract-only mode (processes=[]), predecessor PIDs cannot be known before
+            # archive; still validate path availability and lsof census here, then enforce 0 users
+            # strictly after archive on post_census and resume.
+            strict = (not allow_predecessor) or bool(proc_list)
+            for path in intent["resources"]:
+                if not Path(path).is_absolute() or not Path(path).is_dir():
+                    raise CoordinationError("RESOURCE_PATH_UNAVAILABLE")
+                pids = _filter_allowed_pids(users(path), allowed, inspect)
+                census_map[path] = pids
+                if strict and pids:
+                    raise CoordinationError("WORKSPACE_PROCESS_USERS_REMAIN")
+            return census_map
         if current["record"]["state"] == "active":
             if current != initial:
                 raise CoordinationError("INITIAL_ROLE_REVISION_CHANGED")
@@ -213,8 +359,11 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             if any(op["record"]["state"] == "UNKNOWN" for op in operations):
                 raise CoordinationError("SHARED_OPERATION_UNKNOWN")
             source = native_call("inspect",prior["owner"]["agent"])
-            if codex_contract and source.get("Provider") != "codex":
+            if active_contract and source.get("Provider") != active_contract.get("provider"):
                 raise CoordinationError("UNSUPPORTED_PROVIDER_CLOSE_CONTRACT")
+            # Upload and verify checkpoint + run initial census BEFORE archiving predecessor (#1125).
+            pre_census = _run_census(allow_predecessor=True)
+            artifact = _upload_and_verify_checkpoint()
             if source.get("Archived") is not True:
                 if source.get("Status") != "idle" or source.get("PendingPermissions") != []:
                     raise CoordinationError("PREDECESSOR_NOT_READY_FOR_EXPLICIT_RETIREMENT")
@@ -226,7 +375,7 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             retired = native_call("inspect",prior["owner"]["agent"])
             if retired.get("Archived") is not True:
                 raise CoordinationError("RUNTIME_ARCHIVE_NOT_CONFIRMED")
-            if codex_contract:
+            if active_contract:
                 if retired.get("Status") != "closed":
                     raise CoordinationError("PROVIDER_RUNTIME_NOT_CLOSED")
                 if not evidence.get("archive_completed"):
@@ -237,18 +386,8 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             for identity in runtime.get("processes",[]):
                 if same_process(inspect(identity["pid"]), identity):
                     raise CoordinationError("PROVIDER_PROCESS_STILL_PRESENT")
-            census_evidence = {}
-            resources=intent["resources"]
-            for path in resources:
-                if not Path(path).is_absolute() or not Path(path).is_dir():
-                    raise CoordinationError("RESOURCE_PATH_UNAVAILABLE")
-                census_evidence[path] = users(path)
-                if census_evidence[path]:
-                    raise CoordinationError("WORKSPACE_PROCESS_USERS_REMAIN")
-            artifact = protocol("artifact upload", {"base64":base64.b64encode(checkpoint).decode(),"media_type":"text/markdown"},cfg=cfg)
-            if artifact["sha256"] != intent["checkpoint_digest"]:
-                raise CoordinationError("CHECKPOINT_RETRIEVAL_DIGEST_MISMATCH")
-            evidence.update({"census":census_evidence,"runtime":runtime,"checkpoint":artifact,"resource_manifest_digest":hashlib.sha256(json.dumps(resources,sort_keys=True).encode()).hexdigest()}); save()
+            census_evidence = _run_census(allow_predecessor=False)
+            evidence.update({"pre_archive_census":pre_census,"census":census_evidence,"runtime":runtime,"checkpoint":artifact,"resource_manifest_digest":hashlib.sha256(json.dumps(intent["resources"],sort_keys=True).encode()).hexdigest()}); save()
             proof = {"prior_revision":current["revision"],"prior_epoch":prior["ownership_epoch"],"prior_owner":prior["owner"],"processes_stopped":True,"jobs_stopped":True,"operations_reconciled":True,"resource_manifest_digest":evidence["resource_manifest_digest"],"checkpoint_digest":intent["checkpoint_digest"]}
             current = protocol("role transition", {"snapshot":current,"state":"quiescent","quiescence":proof},cfg=cfg,_retirement_proof=True)
         if current["record"]["state"] in ("quiescent","checkpointed"):
@@ -258,13 +397,12 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             # Recheck evidence at resumption; saved booleans do not hide a new
             # process, restored object, unknown operation or unclosed runtime.
             retired = native_call("inspect",prior["owner"]["agent"])
-            if retired.get("Archived") is not True or (codex_contract and retired.get("Status") != "closed"):
+            if retired.get("Archived") is not True or (active_contract and retired.get("Status") != "closed"):
                 raise CoordinationError("RETIRED_RUNTIME_CHANGED")
             for identity in runtime.get("processes",[]):
                 if same_process(inspect(identity["pid"]),identity):
                     raise CoordinationError("PROVIDER_PROCESS_STILL_PRESENT")
-            if any(users(path) for path in intent["resources"]):
-                raise CoordinationError("WORKSPACE_PROCESS_USERS_REMAIN")
+            _run_census(allow_predecessor=False)
             protocol("artifact read", {"artifact":evidence["checkpoint"]},cfg=cfg)
             if _sibling("ade_coord_wake").blockers(cfg,role,prior["ownership_epoch"]):
                 raise CoordinationError("WAKE_OUTCOME_UNKNOWN")
@@ -273,7 +411,7 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
             if current["record"]["state"] == "quiescent":
                 current = protocol("role transition", {"snapshot":current,"state":"checkpointed","checkpoint_digest":intent["checkpoint_digest"]},cfg=cfg,_retirement_proof=True)
             try:
-                current = protocol("role transfer", {"snapshot":current,"priorOwner":prior["owner"],"priorEpoch":prior["ownership_epoch"],"nextOwner":next_owner,"quiescence":current["record"]["quiescence"],"checkpoint_digest":intent["checkpoint_digest"]},cfg=cfg,_retirement_proof=True)
+                current = protocol("role transfer", {"snapshot":current,"priorOwner":prior["owner"],"priorEpoch":prior["ownership_epoch"],"nextOwner":next_owner,"quiescence":current["record"]["quiescence"],"checkpoint_digest":intent["checkpoint_digest"],"bind_alias":bool(need_alias_bind and eff_bind_alias)},cfg=cfg,_retirement_proof=True)
             except CoordinationError:
                 current = protocol("role get", {"role_id":role},cfg=cfg)
                 if current["record"]["owner"] != next_owner or current["record"]["ownership_epoch"] != prior["ownership_epoch"] + 1 or current["record"].get("handoff",{}).get("checkpoint_digest") != intent["checkpoint_digest"]:
@@ -283,6 +421,257 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
     finally:
         if db is not None: db.close()
         if barrier_entered: barrier.__exit__(None,None,None)
+        os.close(lock_fd)
+
+
+def _owner_is_dead_or_errored(info):
+    if info.get("Archived") is True:
+        return True
+    return info.get("Status") == "error" and info.get("PendingPermissions") == []
+
+
+def recover(request, *, cfg=None, native_call=native, inspect=process_identity, users=census, protocol=call):
+    """Recover a role whose active/draining owner is Archived or in Status=='error' (#1126)."""
+    cfg = cfg or config()
+    if not cfg:
+        raise CoordinationError("ENROLLMENT_REQUIRED")
+    role = request.get("role_id")
+    if not isinstance(role, str) or not role:
+        raise CoordinationError("ROLE_ID_REQUIRED")
+    settings = cfg.get("roles", {}).get(role)
+    if not isinstance(settings, dict) or settings.get("controlled_pilot") is not True:
+        raise CoordinationError("CONTROLLED_PILOT_REQUIRED")
+    retire = request.get("retire") is True
+    abandon_unprocessed = request.get("abandon_unprocessed") is True
+    next_owner = None if retire else request.get("next_owner")
+    if not retire and not _valid_owner(next_owner):
+        raise CoordinationError("INVALID_NEXT_OWNER")
+    attempt = request.get("attempt_id") or ("recover-" + role)
+    if not isinstance(attempt, str) or not attempt:
+        raise CoordinationError("ATTEMPT_ID_REQUIRED")
+    allowed_identities = request.get("allowed_identities") or []
+    _validate_identities(allowed_identities, "ALLOWED_IDENTITY_INVALID")
+    root = Path(cfg["state_dir"]); root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lock_fd = os.open(root / "handoff.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    db = None
+    barrier = None
+    barrier_entered = False
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        barrier = admission(root)
+        barrier.__enter__()
+        barrier_entered = True
+        file = root / "handoff.sqlite"
+        fd = os.open(file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600); os.close(fd)
+        db = sqlite3.connect(file, timeout=10)
+        db.executescript("""PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS recovery_attempts(role TEXT, attempt TEXT, prior_epoch INTEGER NOT NULL, status TEXT NOT NULL, intent TEXT, result TEXT, PRIMARY KEY(role, attempt));""")
+        try:
+            db.execute("ALTER TABLE recovery_attempts ADD COLUMN intent TEXT")
+        except sqlite3.OperationalError:
+            pass
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_recovery ON recovery_attempts(role) WHERE status!='complete'")
+        old = db.execute("SELECT status, intent, result FROM recovery_attempts WHERE role=? AND attempt=?", (role, attempt)).fetchone()
+        if old:
+            if old[1]:
+                intent = json.loads(old[1])
+                if intent.get("retire") != retire or intent.get("next_owner") != next_owner:
+                    raise CoordinationError("EXISTING_RECOVERY_REQUIRES_SAME_ATTEMPT")
+            else:
+                intent = None
+            if old[0] == "complete":
+                live = protocol("role get", {"role_id": role}, cfg=cfg)
+                return {"status": "already-complete", "role": live, "attempt_result": json.loads(old[2]), "historical": True}
+        else:
+            if db.execute("SELECT attempt FROM recovery_attempts WHERE role=? AND status!='complete'", (role,)).fetchone():
+                raise CoordinationError("UNFINISHED_RECOVERY_MUST_RECONCILE_FIRST")
+            initial = protocol("role get", {"role_id": role}, cfg=cfg)
+            if not isinstance(initial, dict) or not isinstance(initial.get("record"), dict):
+                raise CoordinationError("ROLE_NOT_FOUND")
+            prior = initial["record"]
+            if prior["generation"] != cfg["generation"] or prior["owner"]["host"] != cfg["identity"]["host"] or prior["owner"]["server"] != cfg["identity"]["server"]:
+                raise CoordinationError("REMOTE_OR_STALE_GENERATION_RETIREMENT_BLOCKED")
+            if prior["state"] == "retired":
+                if retire:
+                    return {"status": "retired", "role": initial}
+                raise CoordinationError("RECOVERY_REQUIRES_ACTIVE_OR_DRAINING")
+            if prior["state"] not in ("active", "draining"):
+                raise CoordinationError("RECOVERY_REQUIRES_ACTIVE_OR_DRAINING")
+            resource_free = settings.get("resource_free") is True
+            local_bindings = {claim: binding for claim, binding in cfg["claims"].items() if binding["role_id"] == role}
+            marked = local_role_claims(role)
+            if retire and (not resource_free or prior.get("bindings") or local_bindings or marked):
+                raise CoordinationError("BOUND_RESOURCES_BLOCK_RETIRE")
+            if not retire and not resource_free:
+                if any(next_owner[k] != prior["owner"][k] for k in ("host", "server")):
+                    raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
+            _verify_role_resources(cfg, role, prior, root, prior.get("bindings", []), resource_free, expected_resources=sorted(prior.get("bindings", [])), check_jobs=False)
+            pre_inspect = native_call("inspect", prior["owner"]["agent"])
+            if not _owner_is_dead_or_errored(pre_inspect):
+                raise CoordinationError("OWNER_ALIVE_USE_HANDOFF")
+            intent = {
+                "initial": initial,
+                "next_owner": next_owner,
+                "retire": retire,
+                "abandon_unprocessed": abandon_unprocessed,
+                "attempt_id": attempt,
+                "resources": sorted(prior.get("bindings", [])),
+                "resource_free": resource_free,
+            }
+        initial = intent["initial"]
+        prior = initial["record"]
+        if prior["generation"] != cfg["generation"] or prior["owner"]["host"] != cfg["identity"]["host"] or prior["owner"]["server"] != cfg["identity"]["server"]:
+            raise CoordinationError("REMOTE_OR_STALE_GENERATION_RETIREMENT_BLOCKED")
+        resource_free = intent.get("resource_free") is True
+        if resource_free != (settings.get("resource_free") is True):
+            raise CoordinationError("RESOURCE_SCOPE_CHANGED_DURING_HANDOFF")
+        if not intent["retire"] and not resource_free and any(next_owner[k] != prior["owner"][k] for k in ("host", "server")):
+            raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
+
+        def finish_recover(res_role, wake_list):
+            mark_admission(root, role, prior, "retired", attempt)
+            if intent["retire"]:
+                out = {"status": "retired", "role": res_role, "wake_reconciled": wake_list}
+            else:
+                with db:
+                    db.execute("UPDATE recovery_attempts SET status='transferred', result=? WHERE role=? AND attempt=?", (json.dumps(res_role, sort_keys=True), role, attempt))
+                out = {**project(res_role, cfg), "status": "recovered", "wake_reconciled": wake_list}
+            with db:
+                db.execute("UPDATE recovery_attempts SET status='complete', result=? WHERE role=? AND attempt=?", (json.dumps(out, sort_keys=True), role, attempt))
+            return out
+
+        current = protocol("role get", {"role_id": role}, cfg=cfg)
+        if not isinstance(current, dict) or not isinstance(current.get("record"), dict):
+            raise CoordinationError("ROLE_NOT_FOUND")
+        cur_rec = current["record"]
+        if intent["retire"] and cur_rec["state"] == "retired":
+            if cur_rec.get("retirement", {}).get("attempt_id") != attempt:
+                raise CoordinationError("UNKNOWN_RECOVERY_PROVENANCE")
+            return finish_recover(current, [])
+        if not intent["retire"] and cur_rec["owner"] == next_owner and cur_rec["ownership_epoch"] == prior["ownership_epoch"] + 1:
+            if cur_rec.get("recovery", {}).get("attempt_id") != attempt:
+                raise CoordinationError("UNKNOWN_RECOVERY_PROVENANCE")
+            return finish_recover(current, [])
+        if cur_rec["owner"] != prior["owner"] or cur_rec["ownership_epoch"] != prior["ownership_epoch"]:
+            raise CoordinationError("HANDOFF_AUTHORITY_CHANGED")
+        if cur_rec["state"] not in ("active", "draining"):
+            raise CoordinationError("RECOVERY_REQUIRES_ACTIVE_OR_DRAINING")
+        if old is not None:
+            retry_inspect = native_call("inspect", prior["owner"]["agent"])
+            if not _owner_is_dead_or_errored(retry_inspect):
+                raise CoordinationError("OWNER_ALIVE_USE_HANDOFF")
+        mark_admission(root, role, prior, "draining", attempt)
+        if cur_rec["state"] == "active":
+            try:
+                current = protocol("role transition", {"snapshot": current, "state": "draining"}, cfg=cfg)
+            except CoordinationError:
+                current = protocol("role get", {"role_id": role}, cfg=cfg)
+                if not isinstance(current, dict) or current["record"]["state"] != "draining" or current["record"]["owner"] != prior["owner"] or current["record"]["ownership_epoch"] != prior["ownership_epoch"]:
+                    raise
+        # Re-inspect AFTER draining: abort immediately if owner became running or idle.
+        post_inspect = native_call("inspect", prior["owner"]["agent"])
+        if not _owner_is_dead_or_errored(post_inspect):
+            raise CoordinationError("OWNER_RESUMED_DURING_DRAIN")
+        if post_inspect.get("Archived") is not True:
+            native_call("archive", prior["owner"]["agent"])
+            post_inspect = native_call("inspect", prior["owner"]["agent"])
+            if post_inspect.get("Archived") is not True:
+                raise CoordinationError("RUNTIME_ARCHIVE_NOT_CONFIRMED")
+        manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
+        prov = post_inspect.get("Provider")
+        matching_contracts = [c for c in _manifest_contracts(manifest) if c.get("provider") == prov and c.get("server") == prior["owner"]["server"] and c.get("verified") is True]
+        if matching_contracts:
+            live_status = native_call("daemon-status")
+            selected = next(
+                (c for c in matching_contracts if c.get("daemon_version") == live_status.get("daemonVersion")),
+                matching_contracts[0],
+            )
+            _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect)
+            if post_inspect.get("Status") != "closed":
+                raise CoordinationError("PROVIDER_RUNTIME_NOT_CLOSED")
+        static_runtime = settings.get("runtime")
+        if (
+            isinstance(static_runtime, dict)
+            and static_runtime.get("owner") == prior["owner"]
+            and static_runtime.get("ownership_epoch") == prior["ownership_epoch"]
+        ):
+            rt_procs = static_runtime.get("processes") or []
+            _validate_identities(rt_procs, "BOUND_PROVIDER_IDENTITY_INVALID")
+            for identity in rt_procs:
+                if same_process(inspect(identity["pid"]), identity):
+                    raise CoordinationError("PROVIDER_PROCESS_STILL_PRESENT")
+        wake_mod = _sibling("ade_coord_wake")
+        wake_reconciled = wake_mod.reconcile_epoch_for_recovery(
+            cfg, role, prior["ownership_epoch"],
+            {"recovery_attempt": attempt, "reason": "dead_or_errored_owner", "owner_status": post_inspect.get("Status")},
+            protocol=protocol,
+            _under_admission=True,
+        )
+        if wake_mod.blockers(cfg, role, prior["ownership_epoch"]):
+            raise CoordinationError("WAKE_OUTCOME_UNKNOWN")
+        if any(op["record"]["state"] == "UNKNOWN" for op in protocol("shared-operation list", {"role_id": role}, cfg=cfg)):
+            raise CoordinationError("SHARED_OPERATION_UNKNOWN")
+        _verify_role_resources(cfg, role, prior, root, current["record"].get("bindings", []), resource_free, expected_resources=intent["resources"], check_jobs=True)
+        for path in intent["resources"]:
+            if not Path(path).is_absolute() or not Path(path).is_dir():
+                raise CoordinationError("RESOURCE_PATH_UNAVAILABLE")
+            if _filter_allowed_pids(users(path), allowed_identities, inspect):
+                raise CoordinationError("WORKSPACE_PROCESS_USERS_REMAIN")
+        evidence_summary = {
+            "prior_revision": current["revision"],
+            "prior_epoch": prior["ownership_epoch"],
+            "prior_owner": prior["owner"],
+            "owner_archived": True,
+            "owner_status": post_inspect.get("Status"),
+            "wake_reconciled": wake_reconciled.get("reconciled", []),
+            "processes_stopped": True,
+            "jobs_stopped": True,
+            "operations_reconciled": True,
+            "attempt_id": attempt,
+        }
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO recovery_attempts(role, attempt, prior_epoch, status, intent, result) VALUES (?,?,?,'pending',?,NULL)",
+                (role, attempt, prior["ownership_epoch"], json.dumps(intent, sort_keys=True)),
+            )
+        if intent["retire"]:
+            try:
+                res = protocol("role retire", {
+                    "snapshot": current,
+                    "priorOwner": prior["owner"],
+                    "priorEpoch": prior["ownership_epoch"],
+                    "retirement_evidence": evidence_summary,
+                    "abandon_unprocessed": intent["abandon_unprocessed"],
+                }, cfg=cfg, _retirement_proof=True)
+            except CoordinationError:
+                retry_cur = protocol("role get", {"role_id": role}, cfg=cfg)
+                if not isinstance(retry_cur, dict) or retry_cur["record"]["state"] != "retired" or retry_cur["record"].get("retirement", {}).get("attempt_id") != attempt:
+                    with db:
+                        db.execute("DELETE FROM recovery_attempts WHERE role=? AND attempt=? AND status='pending'", (role, attempt))
+                    raise
+                res = retry_cur
+            return finish_recover(res, evidence_summary["wake_reconciled"])
+        need_alias_bind = cfg["aliases"].get(next_owner["agent"]) != role
+        try:
+            res = protocol("role recover-transfer", {
+                "snapshot": current,
+                "priorOwner": prior["owner"],
+                "priorEpoch": prior["ownership_epoch"],
+                "nextOwner": next_owner,
+                "recovery_evidence": evidence_summary,
+                "bind_alias": need_alias_bind,
+            }, cfg=cfg, _retirement_proof=True)
+        except CoordinationError:
+            retry_cur = protocol("role get", {"role_id": role}, cfg=cfg)
+            if not isinstance(retry_cur, dict) or retry_cur["record"]["owner"] != next_owner or retry_cur["record"]["ownership_epoch"] != prior["ownership_epoch"] + 1 or retry_cur["record"].get("recovery", {}).get("attempt_id") != attempt:
+                with db:
+                    db.execute("DELETE FROM recovery_attempts WHERE role=? AND attempt=? AND status='pending'", (role, attempt))
+                raise
+            res = retry_cur
+        return finish_recover(res, evidence_summary["wake_reconciled"])
+    finally:
+        if db is not None: db.close()
+        if barrier_entered: barrier.__exit__(None, None, None)
         os.close(lock_fd)
 
 def project(current,cfg):

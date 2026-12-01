@@ -749,7 +749,11 @@ ADE can report verified completion. No such API is invented or deployed here.
 
 ## Opt-in NATS coordination
 
-For explicitly enrolled NATS roles, `--quiesced` is insufficient and legacy handoff refuses. Legacy operator appointment also refuses if any custody participant is enrolled. Use the external controlled-pilot retirement gate described in [NATS coordination](nats-coordination.md); unknown jobs, runtime retirement, remote access or operations block transfer.
+For explicitly enrolled NATS roles (`controlled_pilot: true` owned locally by the predecessor):
+
+- `bin/ade-self-session handoff --quiesced --checkpoint FILE` requires `--quiesced`, enforces an `8 MiB` checkpoint cap (matching `ade_coord_handoff.MAX_CHECKPOINT_BYTES`), validates active local ownership of `role_for(predecessor)`, omits `ade.coord.role` when launching the candidate successor (so `agent.open.before` never fences an unpromoted successor), and records `coord_role` in the transaction record.
+- `bin/ade-self-session finish` delegates enrolled predecessor retirement (pre-archive `lsof` 30 s census with verified `same_process` `allowed_identities`, `8 MiB` checkpoint artifact upload & read-back before archiving predecessor, multi-provider manifest `retirement_contracts` verification, atomic successor alias binding at `role transfer`, and local `ade_claims` projection) to `ade_coord_handoff.transfer(...)` (blocking non-pilot, non-`--quiesced`, and `appoint()` paths as before).
+- When an enrolled role owner dies (`Archived == True`) or enters `Status == "error"` (`PendingPermissions == []`), external operators/controllers run `bin/ade-coord role recover` (`ade_coord_handoff.recover`), which drains the role, re-inspects the owner before/after drain, archives errored owners, reconciles prior-epoch `UNKNOWN` wake rows, verifies claims/jobs/census, and either transfers cleanly (`role recover-transfer`, `epoch + 1`, preserving all unprocessed inbox items) or retires permanently (`role retire` with `ROLE_RETIRED` send-guard refusal).
 
 
 ## F. Routed first-turn gate and operator appointments (Carried 73)

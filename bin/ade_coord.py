@@ -433,10 +433,10 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
     marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
     if not marker.is_file():
         raise CoordinationError("EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED")
-    if not _retirement_proof and (command == "role transfer" or (command == "role transition" and request.get("state") != "draining")):
+    if not _retirement_proof and (command in ("role transfer", "role recover-transfer", "role retire") or (command == "role transition" and request.get("state") != "draining")):
         raise CoordinationError("RESOURCE_RETIREMENT_PROOF_REQUIRED")
     allowed = {
-        "role get", "role create", "role transition", "role transfer",
+        "role get", "role create", "role transition", "role transfer", "role recover-transfer", "role retire",
         "role enroll", "role update-policy", "role assign-worker", "role bind-resources",
         "alias get", "alias bind", "assignment get", "assignment bind", "claim get", "claim bind",
         "report publish", "report buffer", "report flush", "report status",
@@ -621,14 +621,15 @@ def message_owner(identifier):
     """The owner a message addressed to `identifier` must reach (the send guard's lookup). Like `current_role`, but a
     draining role still has a recorded owner (owner, epoch and bindings survive the drain until its native archive,
     docs/nats-coordination.md), and the lead must be able to tell a drained owner to archive (2026-11-29: the QA-soak
-    drain left the bigmac owner unreachable). Any other state still raises ROLE_NOT_ACTIVE; `current_role` keeps its
-    active-only contract for lead succession and ade-revive. Reaching a draining owner is best-effort; trade-offs in
-    docs/archived-send-guard.md."""
+    drain left the bigmac owner unreachable). A retired role raises ROLE_RETIRED explicitly; any other non-active state
+    raises ROLE_NOT_ACTIVE. Reaching a draining owner is best-effort; trade-offs in docs/archived-send-guard.md."""
     cfg = config()
     role = role_for(identifier, cfg=cfg)
     if role is None:
         return None
     current = snapshot(role, cfg=cfg, active=False)
+    if current["record"]["state"] == "retired":
+        raise CoordinationError("ROLE_RETIRED")
     if current["record"]["state"] not in MESSAGE_STATES:
         raise CoordinationError("ROLE_NOT_ACTIVE")
     return _owner_agent(current)
