@@ -1,0 +1,15 @@
+# Correctness-only lint gate (bin/py-lint, CI `policy` job). Not style, not formatting, not type checking.
+# bin/post-edit-check stays the narrow edit-time hook; this file is the CI counterpart. See docs/post-edit-check.md.
+
+[lint]
+select = ["E9", "F", "B", "PLE"]
+ignore = [
+    "B904",  # raise-without-from-inside-except: deferred (48 existing sites need a case-by-case read), not rejected
+    "B905",  # zip-without-explicit-strict: deferred (18 sites; strict= can change behaviour), not rejected
+    "B023",  # function-uses-loop-variable: deferred (35 closure sites need a case-by-case read), not rejected
+    "B007",  # unused-loop-control-variable: deferred (10 sites, renames touch readability), not rejected
+]
+
+[lint.per-file-ignores]
+# pytest fixture imports (`from conftest import fixture`, then used as a parameter name) look like redefinitions.
+"tests/**" = ["F811"]
