@@ -3381,6 +3381,35 @@ def _cli(argv: Sequence[str]) -> int:
                         raise
                     continue
                 if a.bind_role:
+                    def _remote_binding_cleared():
+                        try:
+                            remote = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
+                        except Exception:
+                            remote = None
+                        else:
+                            if remote is None:
+                                return True
+                            rec = remote.get("record") if isinstance(remote, dict) else None
+                            if isinstance(rec, dict) and rec.get("revoked") is True:
+                                return True
+                        try:
+                            rev_res = coord_mod.bind_resources(
+                                a.bind_role, claim_id, [res_path], cfg=coord_cfg, revoked=True
+                            )
+                            rec = ((rev_res.get("claim") or rev_res) if isinstance(rev_res, dict) else {}).get("record")
+                            if isinstance(rec, dict) and rec.get("revoked") is True:
+                                return True
+                        except Exception:
+                            pass
+                        try:
+                            after = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
+                        except Exception:
+                            return False
+                        if after is None:
+                            return True
+                        rec = after.get("record") if isinstance(after, dict) else None
+                        return isinstance(rec, dict) and rec.get("revoked") is True
+
                     try:
                         coord_mod.bind_resources(a.bind_role, claim_id, [res_path], cfg=coord_cfg)
                         with _claims_lock():
@@ -3390,15 +3419,23 @@ def _cli(argv: Sequence[str]) -> int:
                             latest["coordination"] = {"role_id": a.bind_role, "generation": coord_cfg["generation"]}
                             write_claim(latest)
                     except Exception:
-                        with contextlib.suppress(Exception):
-                            with _claims_lock():
-                                cf = claim_file(claim_id)
-                                if cf.exists():
-                                    cf.unlink()
-                                if not a.no_pointer and ws_new is not None:
-                                    pf = pointer_file(ws_new.gitdir)
-                                    if pf.is_file():
-                                        pf.unlink()
+                        if _remote_binding_cleared():
+                            with contextlib.suppress(Exception):
+                                with _claims_lock():
+                                    cf = claim_file(claim_id)
+                                    if cf.exists():
+                                        cf.unlink()
+                                    if not a.no_pointer and ws_new is not None:
+                                        pf = pointer_file(ws_new.gitdir)
+                                        if pf.is_file():
+                                            pf.unlink()
+                        else:
+                            print(
+                                f"ade_claims: preserving local claim {claim_id!r} for role {a.bind_role!r} because "
+                                f"remote binding outcome is uncertain or still active; "
+                                f"reconcile with 'ade_claims.py reconcile-binding --id {claim_id} --role {a.bind_role}'",
+                                file=sys.stderr,
+                            )
                         raise
                 break
             held = (os.environ.get("ADE_CLAIM_ID") or "").strip()

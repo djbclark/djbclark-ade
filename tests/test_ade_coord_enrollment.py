@@ -388,6 +388,8 @@ class DynamicRegistryTests(unittest.TestCase):
             cfg_file, marker, _state = _make_cfg(root, static_roles={"lead_paseo": {"controller": True}}, static_aliases={"lead-1": "lead_paseo"})
             wt = root / "wt-fail"
             wt.mkdir()
+            wt_uncertain = root / "wt-uncertain"
+            wt_uncertain.mkdir()
             ade_state = root / "ade_state"
             claims_dir = ade_state / "claims"
             env = {
@@ -397,14 +399,28 @@ class DynamicRegistryTests(unittest.TestCase):
                 "ADE_STATE_DIR": str(ade_state),
                 "PASEO_AGENT_ID": "lead-1",
             }
+            # 1. Confirmed no remote binding ("claim get" -> None): rolls back local claim cleanly.
             with (
                 patch.dict(os.environ, env),
                 patch.object(claims, "worktree_defaults", return_value=("feat/x", "a" * 40)),
                 patch.object(coord, "bind_resources", side_effect=coord.CoordinationError("CONFLICT")),
+                patch.object(coord, "call", return_value=None),
             ):
                 rc = claims._cli(["new", "--id", "c-rollback", "--path", str(wt), "--no-pointer", "--bind-role", "lead_paseo", "--owner-agent", "lead-1"])
                 self.assertEqual(rc, 2)
                 self.assertFalse((claims_dir / "c-rollback.json").exists())
+
+            # 2. Uncertain/committed remote binding where revoke fails: preserves local claim for reconcile-binding.
+            with (
+                patch.dict(os.environ, env),
+                patch.object(claims, "worktree_defaults", return_value=("feat/x", "a" * 40)),
+                patch.object(coord, "bind_resources", side_effect=[{"role": {}, "claim": {"record": {"claim_id": "c-uncertain", "revoked": False}}}, coord.CoordinationError("BROKER_DOWN")]),
+                patch.object(claims, "write_claim", side_effect=OSError("disk full")),
+                patch.object(coord, "call", return_value={"record": {"claim_id": "c-uncertain", "revoked": False}, "revision": 5}),
+            ):
+                with self.assertRaises(OSError):
+                    claims._cli(["new", "--id", "c-uncertain", "--path", str(wt_uncertain), "--no-pointer", "--bind-role", "lead_paseo", "--owner-agent", "lead-1"])
+                self.assertTrue((claims_dir / "c-uncertain.json").exists())
 
     def test_ade_worker_run_on_behalf_of_lead_and_post_launch_assign_error_still_exits_zero(self):
         import importlib.machinery
