@@ -84,11 +84,13 @@ Exit status: 0 no errors (warnings are still printed), 1 errors (or any warning 
 prints only the exception class name: its message could carry file text).
 """
 import argparse
+import datetime
 import difflib
 import glob
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -117,9 +119,20 @@ FM_NAME_RE = re.compile(r"^name:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
 # --- #1086: calibrated unresolvable-reference scanner (--check-refs, --since) -----------------
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)([^`\n]+?)\1(?!`)")
 RETIRED_MARKER_RE = re.compile(
-    r"<!--\s*(?:retired|historical)\b|\b(?:retired|deleted|removed|deprecated|superseded|replaced\s+by|no\s+longer\s+exists|was\s+removed|left\s+this\s+repo)\b",
+    r"<!--\s*(?:retired|historical|migration)\b|\b(?:retired|deleted|removed|deprecated|superseded|"
+    r"replaced\s+by|no\s+longer\s+exists|was\s+removed|left\s+this\s+repo|"
+    r"migrat(?:ed|ion)|migrating(?:\s+\S+){0,3}\s+(?:from|off)|formerly|historical)\b",
     re.IGNORECASE,
 )
+ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+RULING_STAMP_RE = re.compile(r"\(\s*(?:operator|ruling|standing\s+order|policy)\b", re.IGNORECASE)
+PROVIDER_CONTEXT_RE = re.compile(
+    r"\b(?:provider|providers|paseo-set-model|set_agent_model|cross-provider)\b",
+    re.IGNORECASE,
+)
+TUI_LAUNCH_RE = re.compile(r"\b(?:tui|cli|launch|install|binary)\b", re.IGNORECASE)
+XDG_DATA_DOT_PREFIXES = (".local/share/", ".local/state/", ".config/", ".cache/")
+RETIRED_EXEC_PARENT_DIRS = frozenset({"bin", "hooks", "libexec"})
 PLACEHOLDER_RE = re.compile(
     r"<[^>\s]+>|\{[^}\s]+\}|\*|(?:\.\.\.|…)|\$[A-Za-z_][A-Za-z0-9_]*|\b(?:YYYY|MM|DD|NNNN|NNN|XXXX|EXAMPLE|REPO|SLUG|NAME|FILE|PATH|DIR|ID|TOKEN)\b"
 )
@@ -308,11 +321,66 @@ def _extract_path_candidate(raw_code, root, retirements_by_name=None):
     return cands
 
 
-def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root):
+def _exists_relative_to_doc(rel, root, doc_dir):
+    """Check whether `rel` exists relative to `doc_dir` or any enclosing subproject dir strictly inside `root`.
+
+    Returns a descriptive resolution reason string, or None when absent. Never walks outside `root`.
+    """
+    if not doc_dir:
+        return None
+    root_real = os.path.realpath(root)
+    cur = os.path.realpath(doc_dir)
+    if cur == root_real or not cur.startswith(root_real + os.sep):
+        return None
+    first = True
+    while cur != root_real and cur.startswith(root_real + os.sep):
+        cand = os.path.join(cur, rel)
+        cand_real = os.path.realpath(cand)
+        if (cand_real == root_real or cand_real.startswith(root_real + os.sep)) and os.path.exists(cand):
+            return "exists relative to document" if first else "exists in enclosing subproject"
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+        first = False
+    return None
+
+
+def _parse_iso_date(text):
+    try:
+        return datetime.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _is_xdg_data_dotpath(ref):
+    """True when `ref` is a home XDG data/config/state/cache path (not an executable/hook path)."""
+    if not ref.startswith("~/"):
+        return False
+    norm_rel = posixpath.normpath(ref[2:])
+    if norm_rel in (".", "..") or norm_rel.startswith("../"):
+        return False
+    if not any(norm_rel.startswith(pref) for pref in XDG_DATA_DOT_PREFIXES):
+        return False
+    segs = [p for p in norm_rel.split("/") if p]
+    if any(seg.lower() in RETIRED_EXEC_PARENT_DIRS for seg in segs[:-1]):
+        return False
+    return True
+
+
+def _classify_retired_toolchain_ref(
+    ref, entry, *, is_retired, root, doc_dir=None, line_dates=(), is_ruling_stamp=False, is_provider_ctx=False
+):
     """Classify a candidate matching a canonical retired toolchain entry.
 
-    Returns (category, reason) or None if `ref` is an existing local path under `root`.
+    Returns (category, reason) or None if `ref` should fall through to normal path classification
+    (e.g. an existing local file under `root`/`doc_dir`, or a normalized XDG data/config/state/cache path).
     """
+    # Home XDG data/config/state/cache paths (e.g. `~/.local/share/opencode`, `~/.config/opencode`) are
+    # external data directories, not invocations of a retired TUI; `~/.local/bin/`, `~/.claude/hooks/`,
+    # `~/.opencode/bin/`, and any `bin/`/`hooks/`/`libexec/` parent still warn.
+    if _is_xdg_data_dotpath(ref):
+        return None
     if ref.startswith("/"):
         root_norm = os.path.abspath(root)
         ref_norm = os.path.abspath(ref)
@@ -320,20 +388,28 @@ def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root):
             return None
     elif "/" in ref and not ref.startswith(("~/", "../")):
         rel = ref[2:] if ref.startswith("./") else ref
-        if os.path.exists(os.path.join(root, rel)):
+        if os.path.exists(os.path.join(root, rel)) or _exists_relative_to_doc(rel, root, doc_dir) is not None:
             return None
+    # `opencode` is retired as a TUI (2026-11-08) but remains a live Paseo provider namespace.
+    if entry["name"].lower() == "opencode" and "/" not in ref and is_provider_ctx:
+        return "external", "live Paseo provider `opencode` (not retired TUI)"
     if is_retired:
         return "retired", f"retired toolchain tool `{entry['name']}` (annotated)"
+    retired_on = entry.get("retired_on") or ""
+    retired_date = _parse_iso_date(retired_on) if retired_on else None
+    valid_dates = [d for d in (_parse_iso_date(x) for x in line_dates) if d is not None]
+    if retired_date is not None and valid_dates and not is_ruling_stamp and max(valid_dates) < retired_date:
+        return "retired", f"dated pre-retirement record for `{entry['name']}` (retired {retired_on})"
     parts = []
-    if entry.get("retired_on"):
-        parts.append("retired %s" % entry["retired_on"])
+    if retired_on:
+        parts.append("retired %s" % retired_on)
     if entry.get("replacement"):
         parts.append("use %s" % entry["replacement"])
     suffix = " (%s)" % "; ".join(parts) if parts else ""
     return "retired-toolchain", f"`{ref}` names retired toolchain tool `{entry['name']}`{suffix}"
 
 
-def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, sibling_roots=()):
+def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, sibling_roots=(), doc_dir=None):
     """Classify one path-like reference into one of REF_CATEGORIES (host-independent against --root)."""
     if PLACEHOLDER_RE.search(ref):
         return "placeholder", "contains template placeholder"
@@ -380,6 +456,12 @@ def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, s
 
     # Parent-relative (`../...`)
     if ref.startswith("../"):
+        if doc_dir:
+            doc_cand = os.path.normpath(os.path.join(doc_dir, ref))
+            root_real = os.path.realpath(root)
+            doc_cand_real = os.path.realpath(doc_cand)
+            if (doc_cand_real == root_real or doc_cand_real.startswith(root_real + os.sep)) and os.path.exists(doc_cand):
+                return "resolved", "exists relative to document"
         cand = os.path.normpath(os.path.join(root, ref))
         if os.path.exists(cand):
             return "resolved", "exists at relative path"
@@ -387,11 +469,14 @@ def _classify_ref(ref, *, is_retired, is_proposed, is_sibling_ctx, root, home, s
             return "retired", "marked retired/historical"
         return "sibling-repo", "parent-relative sibling repo path"
 
-    # Repo-relative (`./...` or `dir/...`) — decided strictly against --root (and explicit --sibling-root).
+    # Repo-relative (`./...` or `dir/...`) — decided strictly against --root (and doc/enclosing subproject inside --root).
     rel = ref[2:] if ref.startswith("./") else ref
     cand = os.path.join(root, rel)
     if os.path.exists(cand):
         return "resolved", "exists under root"
+    doc_reason = _exists_relative_to_doc(rel, root, doc_dir)
+    if doc_reason is not None:
+        return "resolved", doc_reason
     if is_retired:
         return "retired", "marked retired/historical"
     if is_proposed:
@@ -620,8 +705,9 @@ class Linter:
             rec["_spans"] = spans
         self.findings.append(rec)
 
-    def lint_file(self, path, lines):
+    def lint_file(self, path, lines, *, abs_path=None):
         """Per-file checks; returns [(norm text, line, end_line)] of the duplicate candidates."""
+        doc_dir = os.path.dirname(os.path.abspath(abs_path)) if abs_path else None
         segs = segments(lines)
         cands = []
         for start, kind, seg in segs:
@@ -653,6 +739,9 @@ class Linter:
                     is_retired = bool(RETIRED_MARKER_RE.search(prose_only))
                     is_proposed = bool(PROPOSED_MARKER_RE.search(prose_only))
                     is_sibling_ctx = bool(SIBLING_CONTEXT_RE.search(prose_only))
+                    line_dates = tuple(ISO_DATE_RE.findall(prose_only))
+                    is_ruling_stamp = bool(RULING_STAMP_RE.search(prose_only))
+                    is_provider_ctx = bool(PROVIDER_CONTEXT_RE.search(ln)) and not bool(TUI_LAUNCH_RE.search(prose_only))
                     seen_line_refs = set()
                     for cm in INLINE_CODE_RE.finditer(ln):
                         for cand in _extract_path_candidate(cm.group(2), self.root, self.retirements):
@@ -661,7 +750,16 @@ class Linter:
                             seen_line_refs.add(cand)
                             ret_entry = _match_retired_toolchain(cand, self.retirements)
                             ret_res = (
-                                _classify_retired_toolchain_ref(cand, ret_entry, is_retired=is_retired, root=self.root)
+                                _classify_retired_toolchain_ref(
+                                    cand,
+                                    ret_entry,
+                                    is_retired=is_retired,
+                                    root=self.root,
+                                    doc_dir=doc_dir,
+                                    line_dates=line_dates,
+                                    is_ruling_stamp=is_ruling_stamp,
+                                    is_provider_ctx=is_provider_ctx,
+                                )
                                 if ret_entry is not None else None
                             )
                             if ret_res is not None:
@@ -685,6 +783,7 @@ class Linter:
                                 root=self.root,
                                 home=self.home,
                                 sibling_roots=self.sibling_roots,
+                                doc_dir=doc_dir,
                             )
                             self.refs.append({
                                 "path": path,
@@ -968,7 +1067,7 @@ def run(argv):
             continue
         files.append(shown)
         lines = mask_graft(text.replace("\r\n", "\n").split("\n"))
-        per_file.append((shown, linter.lint_file(shown, lines)))
+        per_file.append((shown, linter.lint_file(shown, lines, abs_path=path)))
     if not args.refs_only:
         linter.lint_duplicates(per_file)
 
