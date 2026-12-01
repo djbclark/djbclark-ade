@@ -1468,7 +1468,7 @@ def test_secretspec_linux_stage_with_fakes(monkeypatch, tmp_path):
 def test_secretspec_run_install_opt_in_with_fake_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
     blob, sha_text, _ = _fake_secretspec_media_blobs()
-    urls = aui.secretspec_linux_download_urls("0.21.1-sudo.5")
+    aui.secretspec_linux_download_urls("0.21.1-sudo.5")
 
     def fake_urlopen(url: str) -> bytes:
         if url.endswith(".sha256"):

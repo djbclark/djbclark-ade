@@ -186,6 +186,8 @@ jobs:
           tests/test_instruction_lint.py -q
       - name: Instruction-file lint (errors block, warnings report)
         run: uv run python bin/instruction-lint --root .
+      - name: Python correctness lint (ruff E9,F,B,PLE via ruff.toml; zero-findings baseline)
+        run: uv run --with ruff python bin/py-lint
       - name: Roster generation succeeds (stored rows are published separately)
         run: python3 bin/ade-roster > /dev/null
 

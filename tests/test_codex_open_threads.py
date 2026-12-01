@@ -366,7 +366,7 @@ def test_default_gh_refuses_mutation_argv(cot):
     # MERGED_AT listing query is read-only (no mutation fields):
     cot.assert_read_only_gh_argv(
         ("api", "graphql", "-f", "owner=o", "-f", "name=r", "-F", "first=10",
-         f"-f", f"query={cot.MERGED_PRS_QUERY}")
+         "-f", f"query={cot.MERGED_PRS_QUERY}")
     )
 
 

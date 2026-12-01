@@ -222,7 +222,7 @@ def test_a_lead_that_is_not_the_callers_own_id_is_warned_about():
 def test_placeholders_are_quoted_literals_a_shell_cannot_redirect_or_expand():
     slices, _ = _slices("plan", "--kinds", "code")
     d = slices[0]["dispatch"]
-    assert f"--lead '<lead>' --slice '<slice>' -- " in d, d
+    assert "--lead '<lead>' --slice '<slice>' -- " in d, d
     assert r.LEAD_PLACEHOLDER == "<lead>" and r.SLICE_PLACEHOLDER == "<slice>"
     assert "~" not in d.split(" -- ")[0]
 

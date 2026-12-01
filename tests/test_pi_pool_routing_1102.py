@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import ade_pi_pools as pools  # noqa: E402
 import ade_self_session as ss  # noqa: E402
 import pi_defaults as defaults  # noqa: E402
 import route_agent as r  # noqa: E402

@@ -200,7 +200,7 @@ def test_judged_pool_block_for_the_codex_family_reads_the_pool_remaining():
 @pytest.mark.parametrize("text, ok", [("a" * 9, False), ("a" * 10, True), ("  " + "a" * 200 + "  ", True), ("a" * 201, False),
                                       ("", None), ("   ", None), (None, None), ("ten chars\nmore", False), ("tab\tin the reason", False),
                                       (12345, False), ("ten chars more", False), ("ten chars\u0085more", False),
-                                      ("ten chars\u009bmore", False), ("ten chars‮more", False), ("zero‍width joiner", False)])
+                                      ("ten chars\u009bmore", False), ("ten chars\u202emore", False), ("zero\u200dwidth joiner", False)])
 def test_frontier_reason_form(text, ok):
     reason, problem = g.frontier_reason(text)
     if ok is None:

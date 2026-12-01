@@ -1210,7 +1210,7 @@ def test_under_bg_and_outside_bg(monkeypatch):
 def test_bg_rules_and_lookalikes(monkeypatch):
     lw = load_module()
     monkeypatch.setattr(lw, "HOME", Path("/Users/x"))
-    assert lw.bg_args(f"/bin/bash /Users/x/ops/site-private/bin/bgrun pytest tests/test_x.py") == ["pytest", "tests/test_x.py"]
+    assert lw.bg_args("/bin/bash /Users/x/ops/site-private/bin/bgrun pytest tests/test_x.py") == ["pytest", "tests/test_x.py"]
     assert lw.bg_args("/Users/x/ops/site-private/bin/bgrun just release") == ["just", "release"]
     assert lw.bg_args("cat /Users/x/ops/site-private/bin/bgrun") is None  # reading it is not running it
     assert lw.bg_args("python other/bin/bgrun") is None

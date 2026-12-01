@@ -43,7 +43,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def valid_url(url, public=False):
     try:
         p = urllib.parse.urlsplit(url)
-        p.port
+        _ = p.port  # raises ValueError for a bad port: that is the check
     except ValueError:
         raise Failure('invalid URL') from None
     if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:

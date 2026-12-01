@@ -6,7 +6,6 @@ import ast
 import json
 import os
 import plistlib
-import re
 import shlex
 import shutil
 import signal

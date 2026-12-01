@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from unittest.mock import patch
 

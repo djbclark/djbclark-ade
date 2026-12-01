@@ -1068,10 +1068,10 @@ def test_line_separators_and_format_characters_are_refused_and_scrubbed(reg_work
     """r2 LOW-1: U+2028 would split lines in a naive edit; format characters can hide text."""
     reg = reg_worktree["wt"] / "reg.toml"
     before = reg.read_text()
-    for bad in ("a b", "a b", "a‮b", "a​b", "a﻿b"):
+    for bad in ("a\u2028b", "a\u2029b", "a\u202eb", "a\u200bb", "a\ufeffb"):
         assert run_main(reg, "mark", "second", "--status", "dropped", "--note", bad) == 2
     assert reg.read_text() == before
-    assert fp.scrub("a‮b​c﻿d e") == "a?b?c?d?e"
+    assert fp.scrub("a\u202eb\u200bc\ufeffd\u2028e") == "a?b?c?d?e"
     # a later note edit still works after an earlier one (lines split on newline only)
     assert run_main(reg, "mark", "second", "--status", "carried", "--note", "one") == 0
     assert run_main(reg, "mark", "second", "--status", "dropped", "--note", "two") == 0

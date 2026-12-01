@@ -1104,7 +1104,6 @@ def xargs_parallel(xa: list[str]) -> bool:
 
 
 def gnu_reason(tool: str, flag: str, via_xargs: bool = False) -> str:
-    where = f"xargs {tool}" if via_xargs else tool
     g = "gxargs" if tool == "xargs" else f"g{tool}"
     return (f"`{tool} {flag}` is GNU-only and this Mac's `{tool}` is BSD: it fails with a usage "
             f"error, and whatever follows `;` or `&&` still runs (2026-10-18: `chmod --reference` "

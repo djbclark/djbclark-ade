@@ -58,7 +58,7 @@ PENDING_MAX_RANGE = (1, 240)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 REPO_RE = re.compile(r"^(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}$)[\w.-]+$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩]")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 
 VERDICT = (
     r"(?:fixed|won['’]?t[ -]?fix|wontfix|not an? (?:bug|issue)|by design|deferred)"

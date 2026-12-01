@@ -1460,7 +1460,6 @@ class Service:
         cross_agent = predecessor != requester
         coord_mod = _coord()
         role_for = coord_mod.role_for
-        CoordinationError = coord_mod.CoordinationError
         enrolled_role = role_for(predecessor)
         enrolled_snap = None
         enrolled_cfg = None

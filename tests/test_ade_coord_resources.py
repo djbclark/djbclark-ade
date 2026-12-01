@@ -1,5 +1,4 @@
 """Transfer blockers: durable unknown launch, actual group, identity and races."""
-import importlib.util
 import multiprocessing
 from pathlib import Path
 import subprocess

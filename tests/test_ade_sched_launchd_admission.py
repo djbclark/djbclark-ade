@@ -7,7 +7,6 @@ by `bootout` is two operations), so the tests assert zero bootout/bootstrap/disa
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
 import signal

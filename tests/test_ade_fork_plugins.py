@@ -1,6 +1,5 @@
 """Offline CI fixtures only; never run plugin installs or a daemon."""
 import base64
-import hashlib
 import json
 from pathlib import Path
 import subprocess

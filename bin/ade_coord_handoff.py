@@ -15,7 +15,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import time
-from ade_coord import config, call, snapshot, metric, CoordinationError, _sibling
+from ade_coord import config, call, metric, CoordinationError, _sibling
 Resources = _sibling("ade_coord_resources").Resources
 process_identity = _sibling("ade_coord_resources").process_identity
 same_process = _sibling("ade_coord_resources").same_process

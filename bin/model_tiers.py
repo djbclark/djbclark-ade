@@ -1017,7 +1017,6 @@ def promote(
     if not 1 <= casc <= 4:
         raise TiersError(f"cascade must be 1..4, got {casc}")
     roles = dict(vbody.get("roles") or {})
-    before_roles = dict(roles)
     # cascade N: new → frontier; roles[0..N-2] shift one step down; roles[N..] stay.
     # The role pushed off the cascade window (old roles[N-1]) goes to [former].
     # Example cascade=2: frontier=new, judgment=old frontier; old judgment → former;

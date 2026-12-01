@@ -331,7 +331,7 @@ def test_still_inconclusive_after_the_batch_stays_stored_unverified(catalog, tmp
     def runner(argv, cwd):
         if argv[:2] == ["sudo-secretspec", "check"]:
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
-        name = argv[argv.index("--reason") + 1].split()[-1]
+        _name = argv[argv.index("--reason") + 1].split()[-1]
         return subprocess.CompletedProcess(argv, 1 if sets else 14, stdout="", stderr="")
 
     result = ai.keys_collect(catalog, interactive=True, emit=lambda _l: None, ask=_asker("y", "", ""),

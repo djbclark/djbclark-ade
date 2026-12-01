@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import select
-import signal
 import stat
 import subprocess
 import sys

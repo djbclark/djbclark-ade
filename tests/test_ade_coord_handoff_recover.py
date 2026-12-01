@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -18,7 +17,6 @@ sys.path.insert(0, str(REPO / "bin"))
 import ade_claims
 import ade_coord as coord
 import ade_coord_handoff as handoff_mod
-import ade_coord_resources as res_mod
 import ade_coord_wake as wake_mod
 
 

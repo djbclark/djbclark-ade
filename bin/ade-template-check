@@ -457,7 +457,6 @@ def diff_keys(tmpl_text: str, live_text: str, kind: str, home: str) -> tuple[lis
 
 
 def check_one(path: Path, root: Path, do_diff: bool, out) -> int:
-    rel = path.name
     text = path.read_text()
     findings = 0
     try:

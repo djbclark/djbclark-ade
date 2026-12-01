@@ -181,7 +181,7 @@ class Run:
 
     def __call__(self, capsys, wait=600.0, **ns):
         self.clock[0] = 0.0
-        setattr(self.lw, "now", lambda: self.wall0 + self.clock[0])
+        self.lw.now = lambda: self.wall0 + self.clock[0]
         rc = self.lw.cmd_admit(argparse.Namespace(wait=wait, max_per_core=2.0, json=True, **ns))
         out = capsys.readouterr()
         return rc, json.loads(out.out), out.err

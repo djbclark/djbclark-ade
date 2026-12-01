@@ -238,7 +238,7 @@ def test_several_transcripts_stalled_only_when_all_are(w):
 
 
 def test_session_and_description_link_when_the_prompt_names_no_report(w):
-    report = w.stub("adversary-review-pr-9-report.md")
+    w.stub("adversary-review-pr-9-report.md")
     w.transcript(None, idle_min=60, description="Adversary review: PR 9", prompt="Review PR 9 and be brief.")
     s = ss.scan(w.cfg()).stalled
     assert len(s) == 1 and s[0].link == "session+description"

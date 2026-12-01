@@ -1064,7 +1064,7 @@ def test_paseo_presence_ignores_same_label_host_job(fake, tmp_path):
     catalog = ai.load_catalog(root=root)
     store = tmp_path / "paseo-schedules.json"
     store.write_text("[]", encoding="utf-8")
-    run = _fake_paseo_run(store)
+    _fake_paseo_run(store)
     steps = S.plan_reconcile(
         catalog.jobs,
         catalog.retired_jobs,

@@ -61,7 +61,7 @@ def demo_snapshot(now):
             "rows": [row(1, "Demo Browser", "com.example.demo.browser", 1.84, 1.9, 3170),
                      row(2, "Demo Editor", "com.example.demo.editor", 0.62, 0.4, 1480, hosts_build=True),
                      row(3, "Demo Chat", "com.example.demo.chat", 0.31, 0.2, 960),
-                     row(4, "Demo ‮GnitseT​\x07 Notes", "com.example.demo.notes", 0.08, 0.1, 410, present=False)],
+                     row(4, "Demo \u202eGnitseT\u200b\x07 Notes", "com.example.demo.notes", 0.08, 0.1, 410, present=False)],
             "more": 3, "protected_hidden": 4, "rss_trigger": True}
 
 

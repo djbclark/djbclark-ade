@@ -467,7 +467,7 @@ def test_clean_text_is_its_own_copy_and_strips_what_fleet_py_stripped():
     assert t("a\x1b[31mred\x1b[0m b") == "ared b"                       # CSI
     assert t("x\x1b]52;c;cHduZWQ=\x07y") == "xy"                      # OSC, BEL-terminated
     assert t("x\x1b]0;title\x1b\\y") == "xy"                          # OSC, ST-terminated
-    assert t("a‮b⁦c​d⁩") == "abcd"               # bidi override and isolates, zero-width
+    assert t("a\u202eb\u2066c\u200bd\u2069") == "abcd"               # bidi override and isolates, zero-width
     assert t("a\x00b\x07c\x7fd\x85e") == "abcde"                      # C0, DEL, C1
     assert t("aㅤb⠀c️d\U000e0100e") == "abcde"          # fillers, blank braille, variation selectors
     assert t("  line one\nline\ttwo   ") == "line one\nline\ttwo"  # newline and tab kept; Zl dropped; stripped
@@ -484,7 +484,7 @@ def test_clean_text_matches_fleet_py_while_it_exists():
     fleet = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fleet)
     cw = _module()
-    samples = ["plain", "a\x1b[2Jb", "x\x1b]52;c;cHduZWQ=\x07\x1b[2J\nFAKE", "‮rtl⁩", "z​w️",
+    samples = ["plain", "a\x1b[2Jb", "x\x1b]52;c;cHduZWQ=\x07\x1b[2J\nFAKE", "\u202ertl\u2069", "z\u200bw️",
                "\x00\x1f\x7f\x9f", "  \t pad \n", "\U000e01efᅟᅠ"]
     assert [cw.clean_text(x) for x in samples] == [fleet.clean_text(x) for x in samples]
     assert cw.PASEO_ID.pattern == fleet.PASEO_ID.pattern

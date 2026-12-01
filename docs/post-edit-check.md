@@ -51,3 +51,20 @@ timeout bounds the hook, and the exit-2 passthrough question above stays Claude-
 stderr on exit 2. Applying that template into live `~/.codex/config.toml` needs the operator's yes (order 11); after
 apply, trust the new handlers in `/hooks`. OpenCode wiring is skipped (archived/retired transport). The Codex
 patch-header parsing was already in the script, so this was a config change only.
+
+## CI counterpart: `bin/py-lint` (2026-12-01)
+
+`bin/post-edit-check` fires at edit time, for Claude and Codex only, and checks one file. It is unchanged. The CI counterpart is
+`bin/py-lint`, run by the `context-policy` job in `.github/workflows/test.yml` as `uv run --with ruff python bin/py-lint` (ruff unpinned).
+It checks the whole repo and blocks a merge, so a bug that slips past a review and the tests still fails the build: `bin/ade_claims.py`
+called an undefined `pointer_file(...)` inside `contextlib.suppress(Exception)`, the `NameError` was swallowed, and a ruff gate would have
+caught it.
+
+- **Files:** `git ls-files`, keeping `*.py` and extensionless files whose first line is a python shebang (most of `bin/`); symlinks and
+  missing files are skipped. `bin/py-lint --list` prints them and runs nothing.
+- **Rules:** `ruff.toml` at the repo root, lint only, correctness only: `E9`, `F`, `B`, `PLE`. No formatter, no line length, no type checking.
+  Baseline: zero findings; keep it there, and fix a finding rather than widening `ignore`. A suppression is a `# noqa: RULE` naming its reason.
+- **Deliberately deferred, not rejected:** `B904`, `B905`, `B023`, `B007` (each existing hit needs a case-by-case read), `F811` under `tests/**`
+  (pytest fixture imports), and the families listed in queue item 135 (`PLW1510`, `BLE001`; a type-check gate was evaluated and deferred).
+- **Locally:** `bin/py-lint` (needs `ruff` on PATH, else it runs `uvx ruff`; exit 3 when neither exists). Extra arguments go to `ruff check`,
+  so `bin/py-lint --fix` works. The exit code is ruff's own.

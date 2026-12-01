@@ -1,7 +1,6 @@
 """Zero-network unit and integration tests for bin/firecrawl_oa_fallback.py and Router OA fallback."""
 from __future__ import annotations
 
-import http.client
 import importlib.machinery
 import importlib.util
 import io

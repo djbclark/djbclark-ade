@@ -25,9 +25,6 @@ import shlex
 import stat
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1431,7 +1428,7 @@ class _Scan:
     # ---- one simple command
 
     def stmt(self, st: Stmt, prev: Optional[Stmt], cwd: Optional[str], depth: int) -> Optional[str]:
-        words, home = st.words, self.home
+        words = st.words
         for w in words + st.redirs:
             _tripwire(w, self.found)
         chain, env_split = _chain(words)

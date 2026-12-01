@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 
 import gui_hog as gh  # noqa: E402
-from test_gui_hog import FIXTURE, ME, NOW, SLACK, app, cfg, group, hold, shipped, tbl  # noqa: E402
+from test_gui_hog import ME, NOW, SLACK, cfg, group, hold, shipped, tbl  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
@@ -231,7 +231,7 @@ def test_snooze_exit_and_events_are_private_atomic_json(tmp_path):
     assert gh.write_snooze(tmp_path, NOW, 10 ** 9) == int(NOW + 24 * 3600)   # a huge request is capped
     gh.record_exit(tmp_path, 4, NOW)
     assert gh.read_last_exit(tmp_path) == {"code": 4, "at": int(NOW), "by": "dialog"}
-    gh.events_append(tmp_path, "quit", by="dialog", app="Sl‮ack\x07")
+    gh.events_append(tmp_path, "quit", by="dialog", app="Sl\u202eack\x07")
     [line] = (tmp_path / "gui-hog" / "events.jsonl").read_text().splitlines()
     assert json.loads(line)["app"] == "Slack" and mode(tmp_path / "gui-hog" / "events.jsonl") == 0o600
     assert not [p for p in (tmp_path / "gui-hog").iterdir() if p.name.endswith(".tmp")]
@@ -248,7 +248,7 @@ def test_the_cli_writes_snooze_and_events_into_the_state_dir(tmp_path):
 
 
 def test_the_snapshot_is_data_only_clean_text_no_command_lines(tmp_path):
-    means = [{"id": str(800 + i), "name": gh.clean(f"App‮{i}"), "bundle_id": "b", "bundle_path": f"/Applications/A{i}.app", "cores_5m": 1.0 + i, "cpu_now": 1.0,
+    means = [{"id": str(800 + i), "name": gh.clean(f"App\u202e{i}"), "bundle_id": "b", "bundle_path": f"/Applications/A{i}.app", "cores_5m": 1.0 + i, "cpu_now": 1.0,
               "rss_mb": 500, "present": True, "protected": False, "hosts_build": False, "excluded": None} for i in range(15)]
     means.append({**means[0], "id": "9", "protected": True})
     snap = gh.build_snapshot(means, [hold(240, refused=("pageins", "swapins"))], NOW, shipped(), load=(9.8, 10.4, 11.2), ncpu=10, cpu_5m=7.94, starts={})
@@ -258,7 +258,7 @@ def test_the_snapshot_is_data_only_clean_text_no_command_lines(tmp_path):
     gh.write_snapshot(tmp_path, snap)
     p = tmp_path / "gui-hog" / "snapshot.json"
     assert mode(p) == 0o600 and json.loads(p.read_text())["v"] == 1
-    assert "command" not in p.read_text() and "‮" not in p.read_text()
+    assert "command" not in p.read_text() and "\u202e" not in p.read_text()
 
 
 def test_dialog_running_follows_the_flock(tmp_path):

@@ -715,7 +715,7 @@ class RequestTargetTest(unittest.TestCase):
         port = attacker.base.rsplit(":", 1)[1]
         # base `http://127.0.0.1` + `:PORT/v2/scrape` is a different port; `.x.example` extends the host name;
         # `@x.example` turns the base into userinfo
-        cases = ((f"http://127.0.0.1", f":{port}/v2/scrape"),
+        cases = (("http://127.0.0.1", f":{port}/v2/scrape"),
                  ("http://127.0.0.1", f":{port}/v1/scrape"),
                  (f"http://127.0.0.1:{port}", ".x.example/v2/scrape"),
                  (f"http://127.0.0.1:{port}", "@x.example/v2/scrape"),

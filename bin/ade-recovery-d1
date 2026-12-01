@@ -157,8 +157,8 @@ def probe_paseo_version(exe: str | None) -> dict[str, Any]:
             note = ""
             if ver is not None and ver < NATIVE_INVENTORY_VERSION:
                 note = (
-                    f"; below inventory 0.15.0 (live may still be 0.14.x; "
-                    f"D1 confirms on operator daemon)"
+                    "; below inventory 0.15.0 (live may still be 0.14.x; "
+                    "D1 confirms on operator daemon)"
                 )
             return {
                 "id": "paseo_version",

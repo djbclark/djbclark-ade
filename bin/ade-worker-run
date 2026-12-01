@@ -493,7 +493,6 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
     members = set().union(*labelled.values()).union(reg_ids)
     others = other_leads_windows(mine)
     own_ids = labelled.get(lead, set()) | reg_ids_by_lead.get(lead, set())  # not inherited from a predecessor
-    lead_state = state_file(lead)
     chain_lead_wks = chain_lead_workspaces(mine)
     owned: list[dict] = []
     owned_own: list[dict] = []  # the subset the lead itself placed (or labelled): a typo must not open a second window
@@ -1382,7 +1381,7 @@ def launch(opts, rest: list[str]) -> int:
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     lock = lock_for(lead)  # held to the end: launches and archive-window of one lead serialize (paseo run --no-wait is quick)
     try:
-        rename_to, adopt = None, False
+        rename_to = None
         found_meta: Found | None = None
         if main_place:
             # Operator ruling 2026-11-25: resolve the lead's own window strictly from its agent record and
@@ -1400,7 +1399,6 @@ def launch(opts, rest: list[str]) -> int:
             found = find_window(lead, repo, None, bool(opts.repo), cwd, box=box, pick=opts.window_middle, per_repo=True)
             found_meta = found
             win, rename_to = (found.row, found.rename_to) if found else (None, None)
-            adopt = bool(found and not found.owned)  # an unclaimed, empty window of this exact name: recorded once the launch succeeds
         if win is not None and win.get("cwd"):
             check_path_text(f"window {row_wks(win)}'s cwd", win["cwd"])  # before the launch: a bad path is a refusal, never a traceback after it
         redirected = False  # the window's own cwd is the repo's primary checkout of --cwd: placed there, the brief names the worktree

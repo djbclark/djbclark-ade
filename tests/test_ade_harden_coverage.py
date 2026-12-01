@@ -1,7 +1,6 @@
 """S6 coverage: Forgejo read-back, renewal, notification, gate canary."""
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import subprocess
