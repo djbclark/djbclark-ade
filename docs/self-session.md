@@ -252,11 +252,14 @@ closed. Likewise, when an unacknowledged (`ack: null`) `awaiting-ack` successor 
 (`Archived: true`) or missing (`outcome == "refused"` with exact code `AGENT_NOT_FOUND`,
 corroborated by `agent ls --label ade.handoff=TOKEN` returning no agent), `reconcile` marks the
 record `status: "successor-archived"` (recording
-`abandoned_successor` and restoring any `HANDING OFF ...` title banner), and a subsequent `handoff`
-cleanly replaces the `successor-archived` record (preserving history under `abandoned_attempts` and
-inheriting role/title/worktrees/goal/reason) so the predecessor can launch a fresh successor without
-manual state surgery (keeping `handoff` on an unreconciled `awaiting-ack` record strictly idempotent
-with zero Paseo probes). **Retire last:**
+`abandoned_successor`, restoring any `HANDING OFF ...` title banner on the predecessor, and best-effort
+renaming the unacknowledged successor tab to `ABANDONED <name> (never accepted)` in Paseo when it still
+exists — avoiding double-prefixing and preserving `Archived: true` if already archived; #1118), and a
+subsequent `handoff` cleanly replaces a `successor-archived` or `retry-ready` record (likewise best-effort
+renaming any still-existing unacknowledged successor tab to `ABANDONED <name> (never accepted)`, preserving
+history under `abandoned_attempts` / `attempts` and inheriting role/title/worktrees/goal/reason) so the
+predecessor can launch a fresh successor without manual state surgery (keeping `handoff` on an unreconciled
+`awaiting-ack` record strictly idempotent with zero Paseo probes). **Retire last:**
 neither the successor nor the predecessor may be archived before `accept` (and any required role
 registration) succeed; if `accept` fails, stay live and report so the predecessor can reconcile.
 A cwd that became or
@@ -395,7 +398,7 @@ Creation outcome (`handoff`'s `agent run`; 2026-11-15, ss-49):
 | `awaiting-ack` | Paseo returned an `agentId` | no | keeps working until `finish` | 0 |
 | `creation-refused` | Paseo refused with a code it raises before creating anything (`PRE_CREATE_REFUSAL_CODES`: `INVALID_OPTIONS`, `INVALID_LABEL`, `INVALID_ENV`, `MISSING_PROMPT`, `INVALID_THINKING_OPTION`, `INVALID_TIMEOUT`, `MISSING_PROVIDER`, `INVALID_PROVIDER`, `INVALID_MODEL`, `CONFLICTING_MODEL_OPTIONS`, `WORKSPACE_NOT_FOUND` (see the note below), `INVALID_OUTPUT_SCHEMA`), returned no agent id, and `agent ls --label ade.handoff=TOKEN` lists none: nothing was created | never (`reconcile` returns the record unchanged) | never replaced; keeps working | 3 |
 | `creation-unknown` | anything less certain: timeout, `OSERROR`, no error code, any other code (`AGENT_CREATE_FAILED`, `UNKNOWN_ERROR`, `DAEMON_*`, `INVALID_CODE`: Paseo also raises them after creating the agent, e.g. when the initial prompt fails), a labelled agent present or a failed label probe, unparsable output, a malformed receipt | yes, read `native_error`, then `reconcile` | kept until the outcome is known | 1 |
-| `successor-archived` | `reconcile` observed an unacknowledged (`ack: null`) `awaiting-ack` successor was `Archived: true` or missing (`AGENT_NOT_FOUND` corroborated by empty `ade.handoff=TOKEN` listing) | already reconciled (`reconcile` returns unchanged) | never replaced; keeps working (`HANDING OFF` title restored); re-run `handoff` to supersede | 0 (`reconcile`), 1 (`status`) |
+| `successor-archived` | `reconcile` observed an unacknowledged (`ack: null`) `awaiting-ack` successor was `Archived: true` or missing (`AGENT_NOT_FOUND` corroborated by empty `ade.handoff=TOKEN` listing) | already reconciled (`reconcile` returns unchanged) | never replaced; keeps working (`HANDING OFF` title restored; still-present dead successor renamed `ABANDONED <name> (never accepted)` with `Archived: true` preserved); re-run `handoff` to supersede | 0 (`reconcile`), 1 (`status`) |
 
 Note: `WORKSPACE_NOT_FOUND` stays `creation-unknown` in practice. On the `--workspace` path Paseo prints a text line (`Using workspace ...`) before its multi-line envelope, and `parse_envelope` reads no envelope after a text line (pre-existing; not changed here), so the failure reads as an unknown outcome.
 
