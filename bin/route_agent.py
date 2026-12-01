@@ -3195,7 +3195,7 @@ def repo_floors(repo: str | None) -> dict[str, float]:
 
 def repo_frontier_order(repo: str | None) -> tuple[str, ...]:
     """`[dispatch.repo_overrides.REPO] frontier_order` of `repo` (a repository's declared frontier reviewer order, rt-01
-    2026-11-14: tendcf's standing rule 3, Astra then Fable then Argon), () for any other repo. Names are validated at load
+    2026-11-14; updated 2026-11-30: tendcf's order is Astra, Fable, Neon, Carbon), () for any other repo. Names are validated at load
     (`_check_frontier_orders`)."""
     if not repo:
         return ()
@@ -3402,11 +3402,11 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, repo=repo, avoid=avoid,
                          need_profile=False, scope_repo=scope_repo, role=role)
         return None
-    # A fallback (Argon) sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
-    # a tie of rank + pressure + penalties (Codex review of PR 224, round 6: codex 60% left at pace 1.6 scored 5, tied Argon,
-    # and the name broke the tie). The pool must be in `scored`, i.e. take the kind now. A pool a wave cap or an `exclude` took
-    # out is not short on quota, so it does not admit Argon (`fallback_block` reads quota only); Argon is admitted only while a
-    # pool it sits behind is quota-short (docs/model-routing.md B4a; adversary PR 921 r1 MED-1, r2 LOW-1).
+    # A `fallback_after` pool sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
+    # a tie of rank + pressure + penalties (Codex review of PR 224, round 6). The pool must be in `scored`, i.e. take the kind now.
+    # A pool a wave cap or an `exclude` took out is not short on quota, so it does not admit a `fallback_after` pool
+    # (`fallback_block` reads quota only); it is admitted only while a pool it sits behind is quota-short
+    # (docs/model-routing.md B4a; adversary PR 921 r1 MED-1, r2 LOW-1).
     candidates = {s.name for _, s, _, _ in scored}
     # A repo's declared frontier reviewer order (`frontier_order`) sorts the pools that already passed every gate above:
     # listed pools by their position, unlisted ones after them, the score only inside a position. It never admits a pool a
@@ -3416,7 +3416,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     scored.sort(key=lambda t: (any(n in candidates for n in t[1].fallback_after),
                                kind in t[1].fallback_kinds,   # last-resort kinds sort last, whatever the score
                                position.get(t[1].name, len(position)),
-                               _frontier_tail(t[1], kind),   # frontier: Neon, Argon and cursor-grok sort behind every other frontier_models pool that has room
+                               _frontier_tail(t[1], kind),   # frontier: Neon, Carbon and cursor-grok sort behind every other frontier_models pool that has room
                                t[1].rank_for(kind) if _frontier_tail(t[1], kind) else 0.0,   # the tail is ordered by static rank, not by pressure
                                t[0], t[1].name))
     best_score, best, remaining, tags = scored[0]
