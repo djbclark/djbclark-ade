@@ -76,14 +76,21 @@ the staleness check against real `HEAD`, state a resume plan before
 touching anything, bootstrap a minimal log if none exists — never ask
 the operator for information the file already answers).
 
-**Preserve active `/goal` across handoff and `/baton` (2026-11-29).** If the
+**Preserve active `/goal` across handoff and `/baton` (updated 2026-12-01, #1150/#1172).** If the
 handoff transaction record (`record["goal"]`) or the Tier 1/Tier 2 checkpoint
-YAML frontmatter (`goal:`) carries a standing operator `/goal`, read it
-**verbatim** and assert on startup — before beginning project work — that your
-session's `/goal` (and any project goal ledger) reads `active` with that exact
-wording. Re-activate it via `/goal` if missing; fail loudly if the carried goal
-cannot be verified rather than going quietly idle or rewriting the operator's
-words. Only a new explicit `/goal` from the operator replaces or clears it.
+YAML frontmatter (`goal:`) carries a standing operator `/goal`, honor it
+**verbatim** and check `record["goal_harness"]` / `record["goal_state"]` when a
+transaction record exists. Only when `goal_harness == "native"` and
+`goal_state == "verified_active"` (seeded via Paseo `--goal`) should you assert
+that your session's `/goal` reads `active` with that exact wording and fail
+loudly on mismatch. For text-only or metadata-only carriers (`text_only`,
+`metadata_only`, or manual `/baton` without a seeded harness), do **not** assert
+that `/goal` or `get_goal` reads active and do **not** attempt to self-send
+`/goal` via `paseo send` (wrapped agent messages do not activate `/goal`); honor
+the objective verbatim from `record["goal"]` / checkpoint `goal:`, note clearly
+when operator `/goal` re-creation is needed, and never silently drop or rewrite
+the operator's words. Only a new explicit `/goal` from the operator replaces or
+clears it.
 
 **Which chain, before resolving by directory (2026-10-25).** A `/baton` after a handoff belongs to the chain that
 session just handed off, and the directory can name a different one: a fresh load watcher resumed the repo's `main`
