@@ -21,8 +21,9 @@ provider({registerProvider:(name,config)=>registration.push({name,config})});
 console.log(JSON.stringify(registration));
 """
     data = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT))
-    assert [r["name"] for r in data] == ["clinepass", "clinepass-t-e"]
+    assert [r["name"] for r in data] == ["clinepass", "clinepass-t-e", "clinepass-dclark-us"]
     assert data[1]["config"]["apiKey"] == "!sudo-secretspec get CLINE_PASS_KEY_2_TE --reason pi-clinepass-request"
+    assert data[2]["config"]["apiKey"] == "!sudo-secretspec get CLINE_API_KEY_DCLARKUS --reason pi-clinepass-request"
     config = data[0]["config"]
     assert data[0]["name"] == "clinepass"
     assert config["baseUrl"] == "https://api.cline.bot/api/v1"
@@ -36,7 +37,7 @@ console.log(JSON.stringify(registration));
     assert all(m["compat"]["maxTokensField"] == "max_tokens" for m in config["models"])
 
 
-@pytest.mark.parametrize("provider", ["clinepass", "clinepass-t-e"])
+@pytest.mark.parametrize("provider", ["clinepass", "clinepass-t-e", "clinepass-dclark-us"])
 @pytest.mark.parametrize("failure", ["missing", 401, 402])
 def test_pi_reports_credential_and_provider_failures(tmp_path, failure, provider):
     pi = shutil.which("pi")
