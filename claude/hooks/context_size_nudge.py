@@ -836,8 +836,8 @@ def _successor_note(successor, in_paseo=None, mode=None):
 
 _SELF_HANDOFF = ("`~/src/djbclark-ade/bin/ade-self-session handoff --checkpoint <abs-tier2-path> --quiesced "
                  "--reason \"one-line motive\"`, an acknowledged self-handoff; `--checkpoint` is the absolute path of "
-                 "the written Tier 2 doc, `--quiesced` attests other jobs/writes have finished (without it the "
-                 "command blocks), `--thinking LEVEL` is optional; omit `--route-kind` (only for routed Pi "
+                 "the written Tier 2 doc; pass `--quiesced` only once your other jobs/writes have finished (without it "
+                 "the command refuses); `--thinking LEVEL` is optional; omit `--route-kind` (only for routed Pi "
                  "successors) to keep your own provider/model")
 
 _HERDR_HANDOFF = (
