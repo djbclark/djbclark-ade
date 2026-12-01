@@ -43,7 +43,7 @@ def install(archive: Path, expected: str, root: Path):
         if manifest.get("schema") != 1 or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
             raise ValueError("invalid runtime build provenance")
         for required in ("bin/ade-coord", "bin/ade_coord_flock_exec.py", "bin/ade_coord_wake_once.py",
-                         "lib/ade-coord/cli.js", "lib/ade-coord/daemon.js", "lib/ade-coord/node_modules", "plugins/ade-coord",
+                         "lib/ade-coord/cli.js", "lib/ade-coord/daemon.js", "lib/ade-coord/registry.js", "lib/ade-coord/node_modules", "plugins/ade-coord",
                          "claude/hooks/archived_send_gate.py", "claude/hooks/adversary_marker_gate.py",
                          "libexec/agent-bin/paseo", "libexec/agent-bin/gh", "libexec/git-hooks/pre-push"):
             if not (temporary / required).exists():

@@ -25,11 +25,47 @@ function configuration() {
       throw new Error("ADE enrollment marker unavailable");
     }
   }
+  let cfg;
   try {
-    return { ...JSON.parse(readFileSync(file, "utf8")), _adeConfigPath: file };
+    cfg = { ...JSON.parse(readFileSync(file, "utf8")), _adeConfigPath: file };
   } catch {
     throw new Error("ADE enrollment unavailable");
   }
+  if (!cfg.state_dir) return cfg;
+  const regPath = join(cfg.state_dir, "enrolled_registry.json");
+  let rst;
+  try {
+    rst = lstatSync(regPath);
+  } catch (err) {
+    if (err.code === "ENOENT") return cfg;
+    throw new Error("Enrolled registry unreadable");
+  }
+  const uid = process.getuid?.();
+  if (rst.isSymbolicLink() || !rst.isFile() || (uid !== undefined && rst.uid !== 0 && rst.uid !== uid)) {
+    throw new Error("Untrusted enrolled registry file");
+  }
+  let reg;
+  try {
+    reg = JSON.parse(readFileSync(regPath, "utf8"));
+  } catch {
+    throw new Error("Corrupt enrolled registry");
+  }
+  if (!reg || reg.version !== 1 || reg.generation !== cfg.generation ||
+      !reg.roles || !reg.aliases || !reg.assignments || !reg.claims) {
+    throw new Error("Invalid enrolled registry");
+  }
+  const roles = { ...cfg.roles };
+  for (const [roleId, rMeta] of Object.entries(reg.roles)) {
+    roles[roleId] = roles[roleId] ? { ...roles[roleId], ...rMeta } : { ...rMeta };
+  }
+  const aliases = { ...cfg.aliases };
+  for (const [agentId, roleId] of Object.entries(reg.aliases)) {
+    if (Object.hasOwn(cfg.aliases ?? {}, agentId) && cfg.aliases[agentId] !== roleId) {
+      throw new Error("Conflicting enrolled alias");
+    }
+    aliases[agentId] = roleId;
+  }
+  return { ...cfg, roles, aliases, assignments: { ...cfg.assignments, ...reg.assignments }, claims: { ...cfg.claims, ...reg.claims } };
 }
 
 function admissionMarker(cfg, role) {

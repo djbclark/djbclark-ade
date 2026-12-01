@@ -3303,8 +3303,12 @@ def _cli(argv: Sequence[str]) -> int:
     n.add_argument("--created-by", default="")
     n.add_argument("--inherited-dirt-patch")
     n.add_argument("--no-pointer", action="store_true", help="write the registry file only")
+    n.add_argument("--bind-role", help="bind the claim resource onto an enrolled NATS role before writing coordination metadata")
     n.add_argument("--ttl", type=float, default=DEFAULT_TTL_H, metavar="HOURS",
                    help=f"hours until the claim expires and stops guarding (default {DEFAULT_TTL_H:g}; 0 = never)")
+    rb = sp.add_parser("reconcile-binding", help="bind an existing active claim on an enrolled NATS role and persist coordination metadata")
+    rb.add_argument("--id", required=True)
+    rb.add_argument("--role", required=True)
     ls = sp.add_parser("list", help="every claim the registry holds (what `ade-git-guard claim ls` runs)")
     ls.add_argument("--state", choices=LIST_STATES)
     ls.add_argument("--json", action="store_true")
@@ -3359,6 +3363,14 @@ def _cli(argv: Sequence[str]) -> int:
                                owner_record=owner_record, owner_session=owner_session, owner_agent=owner_agent,
                                owner_model=a.owner_model, lead=a.lead, allow=a.allow, role=a.role, purpose=a.purpose,
                                created_by=a.created_by, inherited_dirt_patch=a.inherited_dirt_patch, ttl_hours=a.ttl)
+                if a.bind_role:
+                    coord_mod = _coord()
+                    cfg_coord = coord_mod.config()
+                    if not cfg_coord:
+                        raise ValueError("NATS coordination enrollment config required for --bind-role")
+                    res_path = str(Path(a.path).resolve())
+                    coord_mod.bind_resources(a.bind_role, claim_id, [res_path], cfg=cfg_coord)
+                    c["coordination"] = {"role_id": a.bind_role, "generation": cfg_coord["generation"]}
                 try:
                     target = create_claim(c, pointer_for=None if a.no_pointer else a.path)
                 except ClaimExists as e:
@@ -3399,6 +3411,20 @@ def _cli(argv: Sequence[str]) -> int:
             if c is None:
                 raise ValueError(f"no claim {a.id!r}")
             print(c.get("id"))
+        elif a.cmd == "reconcile-binding":
+            coord_mod = _coord()
+            cfg_coord = coord_mod.config()
+            if not cfg_coord:
+                raise ValueError("NATS coordination enrollment config required for reconcile-binding")
+            with _claims_lock():
+                c = read_claim(a.id)
+                if c is None or shown_state(c) != "active":
+                    raise ValueError(f"no active claim {a.id!r}")
+                res_path = str(Path(c["path"]).resolve())
+                coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord)
+                c["coordination"] = {"role_id": a.role, "generation": cfg_coord["generation"]}
+                write_claim(c)
+            print(json.dumps({"id": c["id"], "coordination": c["coordination"]}))
         elif a.cmd == "install":
             rc, notes = install_hooks(a.dir)
             for line in notes:
