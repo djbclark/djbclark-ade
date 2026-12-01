@@ -328,7 +328,9 @@ def _exists_relative_to_doc(rel, root, doc_dir):
         return None
     first = True
     while cur != root_real and cur.startswith(root_real + os.sep):
-        if os.path.exists(os.path.join(cur, rel)):
+        cand = os.path.join(cur, rel)
+        cand_real = os.path.realpath(cand)
+        if (cand_real == root_real or cand_real.startswith(root_real + os.sep)) and os.path.exists(cand):
             return "exists relative to document" if first else "exists in enclosing subproject"
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -344,9 +346,9 @@ def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root, doc_dir=Non
     Returns (category, reason) or None if `ref` should fall through to normal path classification
     (e.g. an existing local file under `root`/`doc_dir`, or a home dotfile/XDG data path `~/.`).
     """
-    # Home dotfile/XDG data paths (e.g. `~/.local/share/opencode`, `~/.config/opencode`) are external
-    # data directories, not invocations of a retired TUI.
-    if ref.startswith("~/") and ref[2:].startswith("."):
+    # Home dotfile/XDG data/config paths (e.g. `~/.local/share/opencode`, `~/.config/opencode`) are
+    # external data directories, not invocations of a retired TUI; `~/.local/bin/<retired>` still warns.
+    if ref.startswith("~/") and ref[2:].startswith(".") and not ref[2:].startswith(".local/bin/"):
         return None
     if ref.startswith("/"):
         root_norm = os.path.abspath(root)
