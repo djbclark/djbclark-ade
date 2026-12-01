@@ -4,7 +4,7 @@
 ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
 ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
-ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S]
+ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S] [--archive-reconciliation JSON]
 ade-self-session accept --record FILE --ack-file FILE
 ade-self-session link --predecessor AGENT_ID --successor AGENT_ID --operator-attested [--repo REPO] [--reason TEXT]
 
@@ -26,6 +26,16 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ade_self_session import FINISH_POLL, FINISH_STABLE, FINISH_TIMEOUT, Service, SessionError
+
+
+def _parse_json_object(raw):
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f'invalid JSON object: {exc}') from None
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError('archive reconciliation must be a JSON object')
+    return parsed
 
 
 def main():
@@ -66,6 +76,7 @@ def main():
             q.add_argument('--stable', type=float, default=FINISH_STABLE, metavar='SECONDS', help='predecessor must stay idle (no permission waits) this long before archive (default %(default)g); 0 = one sample')
             q.add_argument('--wait-timeout', type=float, default=FINISH_TIMEOUT, metavar='SECONDS', help='overall bound for the waits and AGENT_RUNNING retries (default %(default)g); with --stable 0, 0 = no waiting: one sample, one archive attempt')
             q.add_argument('--poll', type=float, default=FINISH_POLL, metavar='SECONDS', help='seconds between samples (default %(default)g)')
+            q.add_argument('--archive-reconciliation', type=_parse_json_object, default=None, metavar='JSON', help='verified endpoint archive reconciliation object (agent, draining_revision, completed, endpoint_evidence) for close-contract recovery retries')
     lq = sub.add_parser('link', help='record an operator-attested completed succession link for a hand-replaced lead')
     lq.add_argument('--predecessor', required=True, help='full UUID of the archived predecessor lead')
     lq.add_argument('--successor', required=True, help='full UUID of the live successor lead')
@@ -96,7 +107,8 @@ def main():
         elif a.command == 'accept':
             result = service.accept(a.record, a.ack_file)
         elif a.command == 'finish':
-            result = service.finish(a.record, stable=a.stable, timeout=a.wait_timeout, poll=a.poll)
+            result = service.finish(a.record, stable=a.stable, timeout=a.wait_timeout, poll=a.poll,
+                                    archive_reconciliation=a.archive_reconciliation)
         elif a.command == 'link':
             result = service.link(a.predecessor, a.successor, operator_attested=a.operator_attested,
                                   repo=a.repo, reason=a.reason)

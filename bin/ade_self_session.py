@@ -329,7 +329,7 @@ def _resolve_sibling(name: str) -> str:
         return os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
 
 
-def checkpoint_frontmatter_repo(checkpoint_path):
+def checkpoint_frontmatter_repo(checkpoint_path, *, max_bytes=1024 * 1024):
     """Extract a single validated repo name from top-of-file YAML frontmatter (`repo:`), else None.
 
     Accepts `repo` or `owner/repo` (optional single/double quotes and trailing `#` comment) where each
@@ -342,7 +342,7 @@ def checkpoint_frontmatter_repo(checkpoint_path):
         path = Path(checkpoint_path)
         if not path.is_absolute() or path.is_symlink():
             return None
-        text = read_regular(path, 1024 * 1024).decode('utf-8')
+        text = read_regular(path, max_bytes).decode('utf-8')
     except (OSError, UnicodeDecodeError, SessionError, ValueError):
         return None
     text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
@@ -456,12 +456,12 @@ def reason_ident(value: str) -> str:
     return cleaned
 
 
-def checkpoint_frontmatter_goal(checkpoint_path):
+def checkpoint_frontmatter_goal(checkpoint_path, *, max_bytes=1024 * 1024):
     """Extract a standing `/goal` from top-of-file YAML frontmatter (`goal:`), else None.
 
     Supports single-line quoted/unquoted values and YAML 1.2 block scalars (`|` / `>` with optional chomp/indent
     indicators and trailing `#` comments; literal `|` blocks preserve line breaks, folded `>` blocks fold to spaces).
-    Symlinks, missing/unreadable/oversized (>1 MiB) files, null/empty/placeholder values, YAML collection/alias
+    Symlinks, missing/unreadable/oversized files, null/empty/placeholder values, YAML collection/alias
     indicators, and duplicate `goal:` keys return None. Raises `SessionError` on oversized goal values (> `GOAL_LIMIT`)
     or multi-line unquoted plain scalars so an operator's wording is never silently truncated.
     """
@@ -471,7 +471,7 @@ def checkpoint_frontmatter_goal(checkpoint_path):
         path = Path(checkpoint_path)
         if not path.is_absolute() or path.is_symlink():
             return None
-        text = read_regular(path, 1024 * 1024).decode('utf-8')
+        text = read_regular(path, max_bytes).decode('utf-8')
     except (OSError, UnicodeDecodeError, SessionError, ValueError):
         return None
     text = text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
@@ -610,7 +610,10 @@ def build_rename_lead_command(record, row=None):
     """Build `(command, repo, middle)` for `ade-worker-run rename-lead` using its resolved absolute path."""
     worker_run = _resolve_sibling('ade-worker-run')
     argv = [worker_run, 'rename-lead', '--lead', str(record.get('successor'))]
-    repo = checkpoint_frontmatter_repo(record.get('checkpoint'))
+    repo = checkpoint_frontmatter_repo(
+        record.get('checkpoint'),
+        max_bytes=(8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024),
+    )
     if repo is not None:
         argv.extend(['--repo', repo])
     middle = advise_window_middle(record, repo=repo, row=row)
@@ -1051,11 +1054,11 @@ class Service:
                 f'confirm the repository is private before pushing docs/handoffs/'
             )
 
-    def checkpoint(self, path, *, token):
+    def checkpoint(self, path, *, max_bytes=1024 * 1024, token):  # gitleaks:allow
         # User/agent-authored nonsecret briefing, not harvested credentials/logs.
-        data = read_regular(path, 1024 * 1024)
-        if not data.strip() or len(data) > 1024 * 1024:
-            raise SessionError('checkpoint must be nonempty and at most 1 MiB')
+        data = read_regular(path, max_bytes)
+        if not data.strip() or len(data) > max_bytes:
+            raise SessionError(f'checkpoint must be nonempty and at most {max_bytes // (1024 * 1024)} MiB')
         data.decode('utf-8')
         target = self.state / (token + '.checkpoint.md')
         write_atomic(target, data)
@@ -1455,10 +1458,31 @@ class Service:
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
-        role_for = _coord().role_for
-        CoordinationError = _coord().CoordinationError
-        if role_for(predecessor) is not None:
-            raise SessionError("enrolled handoff blocked: runtime/resource census and shared operation reconciliation required; --quiesced is insufficient")
+        coord_mod = _coord()
+        role_for = coord_mod.role_for
+        CoordinationError = coord_mod.CoordinationError
+        enrolled_role = role_for(predecessor)
+        enrolled_snap = None
+        enrolled_cfg = None
+        if enrolled_role is not None:
+            if not quiesced:
+                raise SessionError("enrolled handoff blocked: runtime/resource census and shared operation reconciliation required; --quiesced is insufficient")
+            try:
+                chk_size = Path(checkpoint).stat().st_size
+            except OSError:
+                chk_size = None
+            if chk_size is not None and chk_size > 8 * 1024 * 1024:
+                raise SessionError("enrolled checkpoint exceeds 8 MiB limit")
+            enrolled_cfg = coord_mod.config()
+            if not enrolled_cfg or enrolled_cfg.get("roles", {}).get(enrolled_role, {}).get("controlled_pilot") is not True:
+                raise SessionError("enrolled handoff blocked: controlled_pilot role required; runtime/resource census and shared operation reconciliation required")
+            enrolled_snap = coord_mod.snapshot(enrolled_role)
+            ident_coord = enrolled_cfg.get("identity") or {}
+            owner_coord = enrolled_snap["record"]["owner"]
+            if (owner_coord.get("agent") != predecessor
+                    or owner_coord.get("host") != ident_coord.get("host")
+                    or owner_coord.get("server") != ident_coord.get("server")):
+                raise SessionError("enrolled handoff blocked: predecessor must own active local enrolled role")
         if requested_provider is not None and route_kind is not None:
             raise SessionError('--provider and --route-kind are mutually exclusive')
         explicit_provider = None if requested_provider is None else provider_model_ident(requested_provider)
@@ -1771,8 +1795,11 @@ class Service:
                     with contextlib.suppress(SessionError):
                         thinking = thinking_ident(inherited)
             identity = self.plan_identity(source, predecessor, explicit_title, explicit_role, retry_title=retry_title)
+            if isinstance(identity.get('labels'), dict):
+                identity['labels'].pop('ade.coord.role', None)
             token = str(uuid.uuid4())
-            preserved, sha = self.checkpoint(checkpoint, token=token)
+            chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
+            preserved, sha = self.checkpoint(checkpoint, token=token, max_bytes=chk_cap)
             record = {'schema_version': 1, 'kind': 'handoff', 'token': token, 'identity': identity,
                       'predecessor': predecessor, 'requested_by': requester, 'cross_agent': cross_agent,
                       'successor': None, 'home': str(self.home),
@@ -1782,6 +1809,11 @@ class Service:
                       'checkpoint': preserved, 'checkpoint_sha256': sha,
                       'reason': explicit_reason or '',
                       'status': 'creation-unknown', 'ack': None, 'record': str(path)}
+            if enrolled_role is not None:
+                record['coord_role'] = enrolled_role
+                if enrolled_snap is not None:
+                    record['coord_prior_epoch'] = enrolled_snap['record']['ownership_epoch']
+                    record['coord_prior_owner'] = enrolled_snap['record']['owner']
             resolved_model = resolve_model_alias(launch_source['Provider'], launch_source['Model'])
             if resolved_model is not None and resolved_model != launch_source['Model']:
                 record['resolved_model'] = resolved_model
@@ -1806,7 +1838,7 @@ class Service:
                 record['abandoned_attempts'] = abandoned_attempts
             if audited_worktrees:
                 record['intended_worktrees'] = audited_worktrees
-            fm_goal = checkpoint_frontmatter_goal(preserved)
+            fm_goal = checkpoint_frontmatter_goal(preserved, max_bytes=chk_cap)
             if explicit_goal is not None and fm_goal is not None and explicit_goal != fm_goal:
                 raise SessionError(
                     'explicit --goal does not match checkpoint frontmatter goal; '
@@ -2197,7 +2229,8 @@ class Service:
             if self.actor() != record.get('successor'):
                 raise SessionError('only exact recorded successor can acknowledge')
             self.verify_successor(record)
-            if digest(read_regular(Path(record['checkpoint']), 1024 * 1024)) != record['checkpoint_sha256']:
+            chk_cap = 8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024
+            if digest(read_regular(Path(record['checkpoint']), chk_cap)) != record['checkpoint_sha256']:
                 raise SessionError('preserved checkpoint changed')
             drift = self.head_drift(record)
             ack = json.loads(read_regular(ack_file, 65536))
@@ -2492,7 +2525,8 @@ class Service:
                     raise SessionError('successor terminal evidence failed after acceptance; preserve predecessor')
             except EvidenceError as error:
                 raise SessionError(str(error)) from None
-        if digest(read_regular(Path(record['checkpoint']), 1024 * 1024)) != record['checkpoint_sha256']:
+        chk_cap = 8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024
+        if digest(read_regular(Path(record['checkpoint']), chk_cap)) != record['checkpoint_sha256']:
             raise SessionError('checkpoint or HEAD changed; preserve predecessor')
         drift = self.head_drift(record)
         if drift:
@@ -2545,7 +2579,9 @@ class Service:
                 raise IdleTimeout('predecessor never stayed idle', row)
             self.sleep(min(poll, deadline - now))
 
-    def finish(self, path, *, stable=FINISH_STABLE, timeout=FINISH_TIMEOUT, poll=FINISH_POLL):
+    def finish(self, path, *, stable=FINISH_STABLE, timeout=FINISH_TIMEOUT, poll=FINISH_POLL, archive_reconciliation=None):
+        if archive_reconciliation is not None and not isinstance(archive_reconciliation, dict):
+            raise SessionError('archive reconciliation must be a JSON object')
         if not (all(math.isfinite(x) for x in (stable, timeout, poll)) and 0 <= stable and MIN_POLL <= poll <= MAX_POLL
                 and timeout <= MAX_TIMEOUT and (stable < timeout or stable == timeout == 0)):
             raise SessionError(f'need finite seconds with 0 <= stable < timeout (or both 0), timeout <= {MAX_TIMEOUT:g} '
@@ -2570,10 +2606,10 @@ class Service:
             refused_running = 0
             self.snapshot_claims(record, target)
 
-            def guarded(call, *args):
+            def guarded(call, *args, **kwargs):
                 """A failure inside the wait or a re-check is recorded as the `native_error` (replacing an AGENT_RUNNING one)."""
                 try:
-                    return call(*args)
+                    return call(*args, **kwargs)
                 except IdleTimeout:
                     raise
                 except (SessionError, OSError, ValueError, KeyError, TypeError) as error:
@@ -2609,28 +2645,161 @@ class Service:
                     predecessor = guarded(self.wait_for_idle, record['predecessor'], deadline, stable, poll)
                 except IdleTimeout as error:
                     raise timed_out(error.last.get('Status')) from None
-                if predecessor.get('Archived') is True:
+                coord_role = record.get('coord_role') or _coord().role_for(record['predecessor'])
+                is_archived = predecessor.get('Archived') is True
+                if is_archived and coord_role is None:
                     break
-                # Capture predecessor transcript BEFORE the final retirement/listing guards so those
-                # checks stay fresh right before `agent archive`. Always refresh on every still-live
-                # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
-                # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
-                self.capture_predecessor_transcript(record, target, refresh=True)
-                guarded(self.check_retirement, record, target)  # time passed since the check above
-                if not guarded(self.listed, record['predecessor']):
-                    # paseo#9668: `agent archive ID` resolves client-side from this listing and, when ID is
-                    # missing (its workspace deleted), falls back to a partial title match: a live worker.
-                    record['native_error'] = {'op': 'agent ls', 'code': 'LISTING_GAP', 'rc': 0, 'stderr_tail': '',
-                                              'message': 'predecessor absent from paseo ls -g --json'}
-                    self.save(target, record)
-                    raise SessionError(
-                        f'predecessor {record["predecessor"]} is absent from `paseo ls -g --json` (its workspace '
-                        'may be deleted or a background workspace; archive resolves ids from that listing and can fall back to a partial title '
-                        'match, getpaseo/paseo#9668); nothing archived; archive by exact id via the Paseo MCP '
-                        'archive_agent, verify with `paseo agent inspect`, then re-run finish')
-                self.snapshot_claims(record, target)  # M2: the last look before the archive the ade-claim plugin may react to
+                if is_archived:
+                    guarded(self.check_retirement, record, target)
+                else:
+                    # Capture predecessor transcript BEFORE the final retirement/listing guards so those
+                    # checks stay fresh right before `agent archive`. Always refresh on every still-live
+                    # archive attempt so any work after a prior guard abort, crash, or AGENT_RUNNING
+                    # refusal is captured (capture_agent returns 'unchanged' cheaply if nothing changed).
+                    self.capture_predecessor_transcript(record, target, refresh=True)
+                    guarded(self.check_retirement, record, target)  # time passed since the check above
+                    if not guarded(self.listed, record['predecessor']):
+                        # paseo#9668: `agent archive ID` resolves client-side from this listing and, when ID is
+                        # missing (its workspace deleted), falls back to a partial title match: a live worker.
+                        record['native_error'] = {'op': 'agent ls', 'code': 'LISTING_GAP', 'rc': 0, 'stderr_tail': '',
+                                                  'message': 'predecessor absent from paseo ls -g --json'}
+                        self.save(target, record)
+                        raise SessionError(
+                            f'predecessor {record["predecessor"]} is absent from `paseo ls -g --json` (its workspace '
+                            'may be deleted or a background workspace; archive resolves ids from that listing and can fall back to a partial title '
+                            'match, getpaseo/paseo#9668); nothing archived; archive by exact id via the Paseo MCP '
+                            'archive_agent, verify with `paseo agent inspect`, then re-run finish')
+                    self.snapshot_claims(record, target)  # M2: the last look before the archive the ade-claim plugin may react to
                 record['status'] = 'archive-unknown'
                 self.save(target, record)
+                if coord_role is not None:
+                    coord_mod = _coord()
+                    cfg_coord = coord_mod.config()
+                    if not cfg_coord:
+                        raise SessionError('enrolled coordination config required for finish')
+                    handoff_mod = coord_mod._sibling('ade_coord_handoff')
+                    res_mod = coord_mod._sibling('ade_coord_resources')
+
+                    def native_bridge(*args):
+                        try:
+                            if args == ('daemon-status',):
+                                return self.native('daemon', 'status')
+                            return self.native('agent', *args)
+                        except SessionError as err:
+                            raise coord_mod.CoordinationError(str(err)) from None
+
+                    dstat = {}
+                    with contextlib.suppress(Exception):
+                        dstat = native_bridge('daemon-status') or {}
+                    daemon_pids = {
+                        p for p in (dstat.get('pid'), dstat.get('workerPid'))
+                        if type(p) is int and p > 1
+                    }
+                    allowed_ids = []
+                    seen_pids = set()
+                    for probe_pid in (os.getpid(), os.getppid()):
+                        if isinstance(probe_pid, int) and probe_pid > 1 and probe_pid not in seen_pids:
+                            seen_pids.add(probe_pid)
+                            with contextlib.suppress(Exception):
+                                pid_info = res_mod.process_identity(probe_pid)
+                                if pid_info is not None:
+                                    allowed_ids.append(pid_info)
+                    if daemon_pids and os.getppid() > 1 and os.getppid() not in daemon_pids:
+                        def _parent_uid(pid_val):
+                            if sys.platform.startswith('linux'):
+                                stat_text = Path(f'/proc/{pid_val}/stat').read_text()
+                                return int(stat_text.rsplit(') ', 1)[1].split()[1]), Path(f'/proc/{pid_val}').stat().st_uid
+                            p_res = subprocess.run(['/bin/ps', '-p', str(pid_val), '-o', 'ppid=,uid='],
+                                                   capture_output=True, text=True, timeout=5)
+                            if p_res.returncode or not p_res.stdout.strip():
+                                return None, None
+                            parts = p_res.stdout.split()
+                            return int(parts[0]), int(parts[1])
+
+                        extra_chain = []
+                        reached_daemon = False
+                        cur_pid = os.getppid()
+                        my_uid = os.getuid()
+                        for _ in range(6):
+                            with contextlib.suppress(Exception):
+                                ppid, puid = _parent_uid(cur_pid)
+                                if not isinstance(ppid, int) or ppid <= 1 or puid != my_uid:
+                                    break
+                                if ppid in daemon_pids:
+                                    reached_daemon = True
+                                    break
+                                if ppid in seen_pids:
+                                    break
+                                seen_pids.add(ppid)
+                                p_info = res_mod.process_identity(ppid)
+                                if p_info is not None:
+                                    extra_chain.append(p_info)
+                                cur_pid = ppid
+                                continue
+                            break
+                        if reached_daemon:
+                            allowed_ids.extend(extra_chain)
+                    prior_owner = record.get('coord_prior_owner')
+                    prior_epoch = record.get('coord_prior_epoch')
+                    if prior_owner is None or prior_epoch is None:
+                        snap_cur = coord_mod.snapshot(coord_role, cfg=cfg_coord, active=False)
+                        prior_owner = snap_cur['record']['owner']
+                        prior_epoch = snap_cur['record']['ownership_epoch']
+                    next_owner = {**cfg_coord['identity'], 'agent': self.actor()}
+                    role_cfg = cfg_coord.get('roles', {}).get(coord_role, {})
+                    role_rt = role_cfg.get('runtime')
+                    has_fresh_static_rt = (
+                        isinstance(role_rt, dict)
+                        and role_rt.get('owner') == prior_owner
+                        and role_rt.get('ownership_epoch') == prior_epoch
+                    )
+                    runtime_arg = None
+                    if not has_fresh_static_rt:
+                        prov = predecessor.get('Provider')
+                        srv = prior_owner.get('server')
+                        close_contract = None
+                        with contextlib.suppress(Exception):
+                            mf = json.loads(Path(cfg_coord['generation_manifest']).read_text())
+                            candidates = [
+                                c for c in handoff_mod._manifest_contracts(mf)
+                                if c.get('provider') == prov
+                                and c.get('verified') is True
+                                and (not srv or c.get('server') == srv)
+                            ]
+                            if candidates:
+                                dv = dstat.get('daemonVersion') if isinstance(dstat, dict) else None
+                                close_contract = next(
+                                    (c for c in candidates if dv and c.get('daemon_version') == dv),
+                                    candidates[0],
+                                )
+                        runtime_arg = {
+                            'owner': prior_owner,
+                            'ownership_epoch': prior_epoch,
+                            'processes': [],
+                            **({'close_contract': close_contract} if close_contract else {}),
+                        }
+
+                    transfer_res = guarded(
+                        handoff_mod.transfer,
+                        {
+                            'role_id': coord_role,
+                            'next_owner': next_owner,
+                            'attempt_id': record['token'],
+                            'checkpoint_path': record['checkpoint'],
+                            'allowed_identities': allowed_ids,
+                            'bind_successor_alias': True,
+                            **({'runtime': runtime_arg} if runtime_arg is not None else {}),
+                            **({'archive_reconciliation': archive_reconciliation} if archive_reconciliation is not None else {}),
+                        },
+                        cfg=cfg_coord,
+                        native_call=native_bridge,
+                        _authorized_self_handoff=True,
+                    )
+                    record['coord_transfer'] = transfer_res
+                    predecessor = self.inspect(record['predecessor'])
+                    if predecessor.get('Archived') is not True:
+                        raise SessionError('enrolled archive unconfirmed after transfer; inspect before retry')
+                    break
                 try:
                     receipt = self.native('agent', 'archive', record['predecessor'])  # never --force/workspace archive
                 except SessionError as error:
@@ -2807,7 +2976,10 @@ class Service:
             elif isinstance(record.get('repo'), str) and record['repo']:
                 repo_name = lead_of.validate_repo(record['repo'])
             else:
-                repo_name = checkpoint_frontmatter_repo(record.get('checkpoint'))
+                repo_name = checkpoint_frontmatter_repo(
+                    record.get('checkpoint'),
+                    max_bytes=(8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024),
+                )
                 if not repo_name and isinstance(agent_row, dict):
                     repo_name = lead_of.infer_repo_from_agent(agent_row, allow_title_fallback=False)
                 if not repo_name:

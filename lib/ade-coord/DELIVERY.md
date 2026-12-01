@@ -28,13 +28,23 @@ reconciled authority evidence. Commands are exactly these two-token pairs:
 |---|---|
 | role get | role_id |
 | role create | record (core schema) |
+| role enroll | role_id, owner, controller?, wake?, controlled_pilot?, resource_free?, bindings?, successors? |
+| role update-policy | snapshot, controller?, wake?, controlled_pilot?, resource_free?, bindings?, successors? |
 | role transition | snapshot, state, quiescence?, checkpoint_digest? |
-| role transfer | snapshot, priorOwner, priorEpoch, nextOwner, quiescence, checkpoint_digest? |
+| role transfer | snapshot, priorOwner, priorEpoch, nextOwner, quiescence, checkpoint_digest?, bind_alias? |
+| role recover-transfer | snapshot, priorOwner, priorEpoch, nextOwner, recovery_evidence, bind_alias? |
+| role retire | snapshot, priorOwner, priorEpoch, retirement_evidence, abandon_unprocessed? |
+| role assign-worker / assignment bind | snapshot, worker_id, message_id, revoked? |
+| role bind-resources / claim bind | snapshot, claim_id, resources, revoked? |
+| alias get / alias bind | agent_id / snapshot, agent_id, revoked? |
+| assignment get / claim get | role_id+worker_id / claim_id |
 | report publish | report, artifacts?: [{base64,media_type}] |
 | report status | role_id, message_id |
 | inbox list | snapshot, authority |
 | inbox read | snapshot, authority, message_id |
 | inbox intake | snapshot, authority, message_id |
+| inbox pull | snapshot, authority, limit?, dry_run? |
+| inbox ack | snapshot, authority, message_id, disposition? |
 | inbox dispose | snapshot, authority, message_id, disposition |
 | outbox status | none (offline) |
 | outbox reconcile | generation |

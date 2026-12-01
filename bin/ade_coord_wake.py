@@ -1,5 +1,6 @@
 """Opt-in, at-most-once machine wakes. A wake never implies ADE/model processing."""
 from __future__ import annotations
+import contextlib
 import hashlib
 import json
 import os
@@ -134,3 +135,49 @@ def reconcile(cfg,request,*,protocol=call):
             with db:db.execute("UPDATE wakes SET status=?,result=? WHERE id=?",(state,json.dumps({"result":request.get("result"),"evidence":request["evidence"]}),row["id"]))
             return {"wake_id":row["id"],"status":state,"processed":False}
         finally:db.close()
+
+
+def reconcile_epoch_for_recovery(cfg, role, prior_epoch, evidence, *, protocol=call, _under_admission=False):
+    """External recovery reconciliation of unresolved wake attempts for a dead/errored owner."""
+    if not evidence:
+        raise CoordinationError("WAKE_ENDPOINT_EVIDENCE_REQUIRED")
+    lock_ctx = contextlib.nullcontext() if _under_admission else _sibling("ade_coord_resources").admission(Path(cfg["state_dir"]))
+    with lock_ctx:
+        db = database(cfg)
+        reconciled = []
+        try:
+            rows = [
+                row for row in _rows(db, role)
+                if row["generation"] == cfg["generation"]
+                and row["epoch"] <= prior_epoch
+                and row["status"] in ("RESERVED", "UNKNOWN", "ACCEPTED_UNCONFIRMED")
+            ]
+            if not rows:
+                return {"reconciled": []}
+            current = protocol("role get", {"role_id": role}, cfg=cfg)
+            for row in rows:
+                target_state = "SUCCEEDED" if row["status"] == "ACCEPTED_UNCONFIRMED" else "NOT_APPLIED"
+                stored_result = json.loads(row["result"]) if row.get("result") else None
+                existing = protocol("shared-operation inspect", {"role_id": role, "id": row["id"]}, cfg=cfg)
+                if existing:
+                    op_state = existing["record"]["state"]
+                    if op_state == "UNKNOWN":
+                        protocol(
+                            "shared-operation reconcile",
+                            {"snapshot": current, "id": row["id"], "state": target_state, "result": stored_result, "evidence": evidence},
+                            cfg=cfg,
+                        )
+                        final_local = "ACCEPTED" if target_state == "SUCCEEDED" else "NOT_APPLIED"
+                        final_payload = {"result": stored_result, "evidence": evidence}
+                    else:
+                        final_local = "ACCEPTED" if op_state == "SUCCEEDED" else "NOT_APPLIED"
+                        final_payload = existing["record"].get("resolution")
+                else:
+                    final_local = "NOT_APPLIED"
+                    final_payload = {"result": None, "evidence": evidence}
+                with db:
+                    db.execute("UPDATE wakes SET status=?,result=? WHERE id=?", (final_local, json.dumps(final_payload), row["id"]))
+                reconciled.append(row["id"])
+            return {"reconciled": reconciled}
+        finally:
+            db.close()

@@ -5762,3 +5762,198 @@ def test_rename_abandoned_successor_skips_missing_and_already_retired_and_never_
     assert record['abandoned_successor_rename']['state'] == 'failed'
     assert record['abandoned_successor_rename']['reason'] == 'native-error'
 
+
+def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import ade_coord as coord_mod
+    import ade_coord_handoff as handoff_mod
+
+    service, native, checkpoint = setup
+    big_chk = tmp_path / 'enrolled-checkpoint.md'
+    big_chk.write_bytes(b'---\nrepo: p\ngoal: Verify enrolled self handoff.\n---\n' + b'z' * (2 * 1024 * 1024))
+    oversized = tmp_path / 'oversized-checkpoint.md'
+    oversized.write_bytes(b'q' * (8 * 1024 * 1024 + 1))
+
+    manifest = tmp_path / 'generation.json'
+    manifest.write_text(json.dumps({
+        'generation': 'g1',
+        'reconciled': True,
+        'retirement_contracts': {'claude': {'daemon_version': '0.14.0', 'server': 's1', 'verified': True}},
+    }))
+    coord_cfg = {
+        'generation': 'g1',
+        'generation_manifest': str(manifest),
+        'state_dir': str(tmp_path / 'coord-state'),
+        'identity': {'host': 'h1', 'server': 's1'},
+        'roles': {'lead_p': {'controller': True, 'controlled_pilot': True, 'resource_free': True, 'successors': []}},
+        'claims': {},
+        'aliases': {PRED: 'lead_p'},
+        'assignments': {},
+    }
+    snap = {'record': {'role_id': 'lead_p', 'owner': {'host': 'h1', 'server': 's1', 'agent': PRED}, 'ownership_epoch': 3, 'state': 'active'}, 'revision': 7}
+
+    monkeypatch.setattr(coord_mod, 'role_for', lambda agent: 'lead_p' if agent == PRED else None)
+    monkeypatch.setattr(coord_mod, 'config', lambda: coord_cfg)
+    monkeypatch.setattr(coord_mod, 'snapshot', lambda role, cfg=None, active=True: snap)
+
+    # Requires --quiesced and blocks > 8 MiB
+    with pytest.raises(ss.SessionError, match='--quiesced is insufficient'):
+        service.handoff(big_chk, quiesced=False)
+    with pytest.raises(ss.SessionError, match='exceeds 8 MiB limit'):
+        service.handoff(oversized, quiesced=True)
+
+    # Inject ade.coord.role into source labels to prove handoff strips it from successor launch
+    native.rows[PRED]['Labels'] = {'ade.coord.role': 'lead_p'}
+    record = service.handoff(big_chk, quiesced=True)
+    path = Path(record['record'])
+    assert record['coord_role'] == 'lead_p'
+    assert record['coord_prior_epoch'] == 3
+    assert record['goal'] == 'Verify enrolled self handoff.'
+    assert 'ade.coord.role' not in (record['identity'].get('labels') or {})
+
+    # Simulate successor accepting and calling finish()
+    native.rows[SUCC]['Status'] = 'idle'
+    accept(service, record, path)
+    native.rows[PRED]['Status'] = 'idle'
+    transfer_calls = []
+
+    def fake_transfer(req, *, cfg=None, native_call=None, _authorized_self_handoff=False, **kw):
+        transfer_calls.append((req, _authorized_self_handoff))
+        assert native_call('daemon-status') == {'daemonVersion': '0.14.0', 'serverId': 's1'}
+        native_call('archive', PRED)
+        return {'status': 'transferred', 'role': {'record': {'role_id': 'lead_p', 'ownership_epoch': 4, 'owner': req['next_owner']}}}
+
+    base_runner = service.runner
+
+    def runner_with_daemon(argv, **kwargs):
+        if len(argv) >= 6 and argv[4:6] == ['daemon', 'status']:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'daemonVersion': '0.14.0', 'serverId': 's1'}), '')
+        return base_runner(argv, **kwargs)
+
+    service.runner = runner_with_daemon
+    monkeypatch.setattr(handoff_mod, 'transfer', fake_transfer)
+    monkeypatch.setattr(ss, '_coord', lambda: SimpleNamespace(
+        role_for=lambda agent: 'lead_p' if agent == PRED else None,
+        config=lambda: coord_cfg,
+        snapshot=lambda r, cfg=None, active=True: snap,
+        _sibling=lambda name: handoff_mod if name == 'ade_coord_handoff' else coord_mod._sibling(name),
+        CoordinationError=coord_mod.CoordinationError,
+    ))
+
+    done = service.finish(path)
+    assert done['status'] == 'archived'
+    assert done['coord_transfer']['status'] == 'transferred'
+    assert len(transfer_calls) == 1
+    assert 'authorized_self_handoff' not in transfer_calls[0][0]
+    assert transfer_calls[0][1] is True
+    assert transfer_calls[0][0]['bind_successor_alias'] is True
+    assert transfer_calls[0][0]['next_owner']['agent'] == SUCC
+
+
+def test_enrolled_finish_retries_prearchived_and_stale_epoch_list_contracts(setup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import ade_coord as coord_mod
+    import ade_coord_handoff as handoff_mod
+    import ade_coord_resources as res_mod
+
+    service, native, checkpoint = setup
+    chk = tmp_path / 'chk-archived.md'
+    chk.write_bytes(b'---\nrepo: p\ngoal: Retry prearchived finish.\n---\nok\n')
+
+    manifest = tmp_path / 'generation.json'
+    manifest.write_text(json.dumps({
+        'generation': 'g1',
+        'reconciled': True,
+        'retirement_contracts': [
+            {'provider': 'claude', 'daemon_version': '0.14.0', 'server': 's1', 'verified': True},
+            {'provider': 'claude', 'daemon_version': '0.18.1', 'server': 's1', 'verified': True},
+        ],
+    }))
+    coord_cfg = {
+        'generation': 'g1',
+        'generation_manifest': str(manifest),
+        'state_dir': str(tmp_path / 'coord-state'),
+        'identity': {'host': 'h1', 'server': 's1'},
+        'roles': {
+            'lead_p': {
+                'controller': True,
+                'controlled_pilot': True,
+                'resource_free': True,
+                'successors': [],
+                'runtime': {'owner': {'host': 'h1', 'server': 's1', 'agent': 'earlier'}, 'ownership_epoch': 1},
+            }
+        },
+        'claims': {},
+        'aliases': {PRED: 'lead_p'},
+        'assignments': {},
+    }
+    snap = {'record': {'role_id': 'lead_p', 'owner': {'host': 'h1', 'server': 's1', 'agent': PRED}, 'ownership_epoch': 2, 'state': 'active'}, 'revision': 9}
+
+    monkeypatch.setattr(coord_mod, 'role_for', lambda agent: 'lead_p' if agent == PRED else None)
+    monkeypatch.setattr(coord_mod, 'config', lambda: coord_cfg)
+    monkeypatch.setattr(coord_mod, 'snapshot', lambda role, cfg=None, active=True: snap)
+
+    record = service.handoff(chk, quiesced=True)
+    path = Path(record['record'])
+    native.rows[SUCC]['Status'] = 'idle'
+    accept(service, record, path)
+
+    # Predecessor is ALREADY Archived:true (simulates crash after native archive OR out-of-band archive)
+    # and absent from ls; process_identity returns None cleanly without failing allowed_identities.
+    native.rows[PRED]['Status'] = 'closed'
+    native.rows[PRED]['Archived'] = True
+    transfer_calls = []
+
+    def fake_transfer(req, *, cfg=None, native_call=None, _authorized_self_handoff=False, **kw):
+        transfer_calls.append((req, _authorized_self_handoff))
+        return {'status': 'transferred', 'role': {'record': {'role_id': 'lead_p', 'ownership_epoch': 3, 'owner': req['next_owner']}}}
+
+    base_runner = service.runner
+
+    def runner_with_daemon(argv, **kwargs):
+        if len(argv) >= 6 and argv[4:6] == ['daemon', 'status']:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'daemonVersion': '0.18.1', 'serverId': 's1'}), '')
+        if len(argv) >= 6 and argv[4:6] == ['agent', 'ls']:
+            return subprocess.CompletedProcess(argv, 0, json.dumps([{'id': SUCC, 'Status': 'idle'}]), '')
+        return base_runner(argv, **kwargs)
+
+    service.runner = runner_with_daemon
+    monkeypatch.setattr(handoff_mod, 'transfer', fake_transfer)
+    monkeypatch.setattr(res_mod, 'process_identity', lambda _pid: None)
+    monkeypatch.setattr(ss, '_coord', lambda: SimpleNamespace(
+        role_for=lambda agent: 'lead_p' if agent == PRED else None,
+        config=lambda: coord_cfg,
+        snapshot=lambda r, cfg=None, active=True: snap,
+        _sibling=lambda name: handoff_mod if name == 'ade_coord_handoff' else (res_mod if name == 'ade_coord_resources' else coord_mod._sibling(name)),
+        CoordinationError=coord_mod.CoordinationError,
+    ))
+
+    done = service.finish(path)
+    assert done['status'] == 'archived'
+    assert len(transfer_calls) == 1
+    req, auth_kw = transfer_calls[0]
+    assert auth_kw is True
+    assert req['allowed_identities'] == []
+    assert req['runtime']['ownership_epoch'] == 2
+    assert req['runtime']['close_contract']['daemon_version'] == '0.18.1'
+
+    # Codex P2 (4751182920): archive_reconciliation forwarded by Service.finish() and CLI --archive-reconciliation
+    reconcile_proof = {'agent': PRED, 'draining_revision': 9, 'completed': True, 'endpoint_evidence': {'source': 'paseo-inspect'}}
+    rec_retry = json.loads(path.read_text())
+    rec_retry['status'] = 'archive-unknown'
+    path.write_text(json.dumps(rec_retry))
+    done_rec = service.finish(path, archive_reconciliation=reconcile_proof)
+    assert done_rec['status'] == 'archived'
+    assert len(transfer_calls) == 2
+    assert transfer_calls[-1][0]['archive_reconciliation'] == reconcile_proof
+
+    import argparse
+    import importlib.machinery
+    import importlib.util
+    cli_loader = importlib.machinery.SourceFileLoader('ade_self_session_cli', str(Path(__file__).resolve().parents[1] / 'bin/ade-self-session'))
+    cli_spec = importlib.util.spec_from_loader(cli_loader.name, cli_loader)
+    cli_mod = importlib.util.module_from_spec(cli_spec)
+    cli_loader.exec_module(cli_mod)
+    assert cli_mod._parse_json_object(json.dumps(reconcile_proof)) == reconcile_proof
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli_mod._parse_json_object('[]')
