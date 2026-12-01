@@ -410,18 +410,35 @@ def _parse_frontmatter(
         return {}, 0
 
     fields: Dict[str, Tuple[int, str]] = {}
-    for idx in range(1, end_idx):
+    idx = 1
+    while idx < end_idx:
         raw_ln = lines[idx]
         if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
+            idx += 1
             continue
         m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw_ln)
         if not m:
+            idx += 1
             continue
         key = m.group(1)
         raw_val = m.group(2).strip()
         lineno = idx + 1
         if key in fields:
             findings.append(Finding("DUPLICATE_FRONTMATTER_KEY", "error", lineno, f"duplicate frontmatter key: {key}", key))
+            idx += 1
+            continue
+        # Support YAML 1.2 block scalars (`|` / `>`) and reject multiline unquoted plain scalars on `goal`
+        # so canonical serialization matches `bin/ade_self_session.py:checkpoint_frontmatter_goal` (#1143).
+        if re.fullmatch(r"[|>][+-]?[1-9]?(?:[ \t]+#.*)?", raw_val):
+            style = raw_val[0]
+            block: List[str] = []
+            idx += 1
+            while idx < end_idx and (lines[idx][:1] in (" ", "\t") or not lines[idx].strip()):
+                if lines[idx].strip():
+                    block.append(lines[idx].strip())
+                idx += 1
+            val = "\n".join(block) if style == "|" else " ".join(block)
+            fields[key] = (lineno, val)
             continue
         val = raw_val
         if raw_val.startswith(('"', "'")):
@@ -437,6 +454,7 @@ def _parse_frontmatter(
                     )
                 )
                 fields[key] = (lineno, raw_val)
+                idx += 1
                 continue
             val = raw_val[1:-1]
         elif raw_val.endswith(('"', "'")) and not raw_val.startswith("["):
@@ -450,8 +468,27 @@ def _parse_frontmatter(
                 )
             )
             fields[key] = (lineno, raw_val)
+            idx += 1
             continue
+        elif key == "goal" and raw_val:
+            nxt = idx + 1
+            while nxt < end_idx and not lines[nxt].strip():
+                nxt += 1
+            if nxt < end_idx and lines[nxt][:1] in (" ", "\t") and not lines[nxt].lstrip().startswith("#"):
+                findings.append(
+                    Finding(
+                        "MALFORMED_FRONTMATTER_VALUE",
+                        "error",
+                        lineno,
+                        "frontmatter goal uses a multi-line unquoted plain scalar; use a single-line quoted string or YAML block scalar (`>` or `|`)",
+                        raw_val[:80],
+                    )
+                )
+                fields[key] = (lineno, raw_val)
+                idx = nxt + 1
+                continue
         fields[key] = (lineno, val)
+        idx += 1
 
     if not fields and require_frontmatter:
         findings.append(Finding("EMPTY_FRONTMATTER", "error", 1, "YAML frontmatter block is empty"))

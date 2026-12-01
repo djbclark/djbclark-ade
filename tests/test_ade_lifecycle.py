@@ -1,0 +1,601 @@
+"""Tests for Issue #1143: automatic /loose & LEAD lifecycle decisions, per-handoff route/floor
+evaluation, Astra step-down, and canonical YAML `goal:` serialization/validation alignment."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "bin"))
+sys.path.insert(0, str(REPO / "claude" / "hooks" / "handoff-tools"))
+
+import ade_handoff_verify as ahv  # noqa: E402
+import ade_lifecycle as alc  # noqa: E402
+import ade_self_session as ass  # noqa: E402
+import session_log  # noqa: E402
+
+
+def _planner_from_map(mapping):
+    """Build a deterministic fake route_planner `(kind, excluded) -> plan_json`."""
+    def _plan(kind, excluded):
+        for candidate in mapping.get(kind, []):
+            svc = candidate.get("service")
+            if svc is None or svc not in excluded:
+                return {
+                    "stale": candidate.get("stale", False),
+                    "slices": [candidate],
+                }
+        return {"stale": False, "slices": [{"service": None, "why": "no eligible pool"}]}
+    return _plan
+
+
+# ------------------------------------------------------------------ 1. Core lifecycle scenarios
+
+
+def test_81pct_external_waits_astra_lead_auto_hands_off_to_cheaper_qualified_lead():
+    """Representative case 1: ~81% context, mostly external waits on Astra high -> auto handoff
+    to cheaper qualified lead (never Astra), with observable cost/route/floor telemetry."""
+    planner = _planner_from_map({
+        "bulk": [
+            {
+                "service": "antigravity-carbon",
+                "agent": "antigravity",
+                "model": "gemini-4-carbon --effort medium",
+                "remaining": 82.0,
+                "why": "cheaper qualified watch/coordination pool",
+            }
+        ],
+    })
+    dec = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=81.0,
+        context_tokens=216_000,
+        context_ceiling=267_000,
+        open_items_count=2,
+        active_claims_count=1,
+        current_provider="codex",
+        current_model="gpt-6.2-astra",
+        current_thinking="high",
+        cwd=REPO,
+        lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
+        route_planner=planner,
+        quota_snapshot={"antigravity-carbon": {"remaining": 82.0}},
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["safety_invariants"]["operator_prompt_required"] is False
+    assert dec["safety_invariants"]["never_auto_astra"] is True
+    assert dec["safety_invariants"]["require_ack_before_archive"] is True
+    assert dec["safety_invariants"]["no_force_archive"] is True
+    assert dec["cost_comparison"]["transfer_cheaper_than_compaction"] is True
+    sel = dec["recommended_route"]
+    assert sel["provider"] == "antigravity"
+    assert sel["model"] == "gemini-4-carbon"
+    assert sel["thinking"] == "low"  # capped from medium -> low for external_waits
+    assert sel["cost_tier"] == "economy"
+    assert sel["effective_floor_pct"] >= 15.0
+    assert sel["floor_source"]
+    assert dec["recommended_handoff_args"] == ["--work-profile", "external_waits", "--quiesced"]
+
+
+def test_fresh_successor_keeps_working_without_redundant_handoff():
+    """Representative case 2: fresh successor with healthy context keeps working."""
+    dec = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=18.0,
+        fresh_successor=True,
+        open_items_count=3,
+        current_provider="claude",
+        current_model="claude-sonnet-5-5",
+        cwd=REPO,
+    )
+    assert dec["decision"] == "keep_working"
+    assert dec["reason_code"] == "fresh-successor-healthy-context"
+    assert dec["recommended_route"] is None
+
+
+def test_complex_inflight_work_at_81pct_keeps_working_not_blind_cutoff():
+    """Representative case 3: ~81% is NOT an unconditional trigger; complex in-flight work
+    preserves working knowledge below the compaction wall, and active transactions never transfer mid-flight."""
+    dec_complex = alc.evaluate_lifecycle(
+        work_profile="complex_code",
+        context_pct=81.0,
+        open_items_count=1,
+        current_provider="claude",
+        current_model="claude-opus-5-5",
+        current_thinking="high",
+        cwd=REPO,
+    )
+    assert dec_complex["decision"] == "keep_working"
+    assert dec_complex["reason_code"] == "preserve-complex-working-knowledge"
+    assert dec_complex["cost_comparison"]["transfer_cheaper_than_compaction"] is False
+
+    dec_tx = alc.evaluate_lifecycle(
+        work_profile="routine_code",
+        context_pct=81.0,
+        active_transactions=True,
+        open_items_count=1,
+        cwd=REPO,
+    )
+    assert dec_tx["decision"] == "keep_working"
+    assert dec_tx["reason_code"] == "active-transactions-in-flight"
+
+    dec_tx_wall = alc.evaluate_lifecycle(
+        work_profile="routine_code",
+        context_pct=90.0,
+        active_transactions=True,
+        open_items_count=1,
+        cwd=REPO,
+    )
+    assert dec_tx_wall["decision"] == "compact"
+    assert dec_tx_wall["reason_code"] == "active-transactions-at-compaction-wall"
+
+
+def test_effective_router_floor_codex_20pct_below_25pct_judgment_floor_and_stale_fail_closed():
+    """Representative case 4 + SecretSpec finding #1: aiuse display floor (5%) vs actual router
+    floor (25% for codex:judgment) is computed and surfaced; unavailable/below-floor/stale pools fail closed."""
+    fl = alc.effective_pool_floor(
+        "codex",
+        "judgment",
+        cwd=REPO,
+        quota_info={"remaining": 20.0, "display_floor": 5.0},
+    )
+    assert fl["effective_floor_pct"] == 25.0
+    assert "estimate_floor" in fl["floor_source"]
+    assert fl["display_floor_pct"] == 5.0
+    assert fl["below_floor"] is True
+    assert fl["eligible"] is False
+
+    # Router only returns codex at 20% on judgment -> rejected for below-effective-router-floor!
+    planner_below = _planner_from_map({
+        "judgment": [
+            {
+                "service": "codex",
+                "agent": "codex",
+                "model": "gpt-6.1-sol --effort high",
+                "remaining": 20.0,
+            }
+        ],
+    })
+    dec_below = alc.evaluate_lifecycle(
+        work_profile="security_review",
+        context_pct=89.0,  # at wall, but no eligible successor -> compact instead of bad launch
+        current_provider="claude",
+        current_model="claude-opus-5-5",
+        cwd=REPO,
+        route_planner=planner_below,
+        quota_snapshot={"codex": {"remaining": 20.0, "display_floor": 5.0}},
+    )
+    assert dec_below["decision"] == "compact"
+    evals = dec_below["route_evaluation"]["candidates_evaluated"]
+    assert any(
+        c.get("service") == "codex"
+        and c.get("effective_floor_pct") == 25.0
+        and "below-effective-router-floor" in (c.get("reject_reason") or "")
+        for c in evals
+    )
+
+    # At 81% with stale snapshot -> fails closed to keep_working (`quota-snapshot-stale`).
+    planner_stale = _planner_from_map({
+        "bulk": [{"stale": True, "service": "antigravity-carbon", "agent": "antigravity", "model": "gemini-4-carbon"}],
+        "code": [{"stale": True, "service": "claude", "agent": "claude", "model": "claude-sonnet-5-5"}],
+        "judgment": [{"stale": True, "service": "claude", "agent": "claude", "model": "claude-opus-5-5"}],
+    })
+    dec_stale = alc.evaluate_lifecycle(
+        work_profile="external_waits",
+        context_pct=81.0,
+        cwd=REPO,
+        route_planner=planner_stale,
+    )
+    assert dec_stale["decision"] == "keep_working"
+    assert dec_stale["reason_code"] == "quota-snapshot-stale"
+
+
+def test_auto_route_rejects_frontier_astra_and_falls_back_to_next_eligible_pool():
+    """Automatic handoff routing MUST NEVER select `astra` or `fable`, skipping them cleanly."""
+    planner = _planner_from_map({
+        "judgment": [
+            {
+                "service": "codex",
+                "agent": "codex",
+                "model": "gpt-6.2-astra --effort high",
+                "remaining": 90.0,
+            },
+            {
+                "service": "claude",
+                "agent": "claude",
+                "model": "claude-opus-5-5 --effort high",
+                "remaining": 60.0,
+            },
+        ],
+    })
+    route_eval = alc.evaluate_handoff_route(
+        "security_review",
+        cwd=REPO,
+        lead_id="da998a19-1776-433d-8ac2-eaefdfa5d6da",
+        route_planner=planner,
+        quota_snapshot={"codex": {"remaining": 90.0}, "claude": {"remaining": 60.0}},
+    )
+    assert route_eval["eligible"] is True
+    assert route_eval["selected"]["service"] == "claude"
+    assert route_eval["selected"]["model"] == "claude-opus-5-5"
+    rejected = [c for c in route_eval["candidates_evaluated"] if not c["accepted"]]
+    assert any(c["reject_reason"] == "frontier-model-disallowed-on-auto-handoff" for c in rejected)
+
+
+def test_standing_watcher_never_finishes_while_clean_non_standing_session_finishes():
+    """Standing roles (`WATCH all`, `load-watcher`) never get `finish_archive`; clean completed sessions do."""
+    dec_watch = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        standing_role="WATCH all",
+        cwd=REPO,
+    )
+    assert dec_watch["decision"] == "keep_working"
+    assert dec_watch["safety_invariants"]["standing_role_preserved"] is True
+
+    dec_done = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        standing_role=None,
+        cwd=REPO,
+    )
+    assert dec_done["decision"] == "finish_archive"
+    assert dec_done["reason_code"] == "work-complete-clean-finish"
+
+    dec_sub = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=92.0,
+        open_items_count=0,
+        active_claims_count=0,
+        is_top_level=False,
+        cwd=REPO,
+    )
+    assert dec_sub["decision"] == "keep_working"
+    assert dec_sub["reason_code"] == "non-top-level-session"
+
+
+# ------------------------------------------------------------------ 2. Actual CLI & Service.handoff entry points
+
+
+def test_cli_ade_self_session_lifecycle_records_0600_jsonl(tmp_path):
+    """Exercise the actual `bin/ade-self-session lifecycle --record-decision` CLI entry point."""
+    state_dir = tmp_path / "self-session-state"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+    }
+    proc = subprocess.run(
+        [
+            str(REPO / "bin" / "ade-self-session"),
+            "--state-dir",
+            str(state_dir),
+            "--paseo-home",
+            str(tmp_path / "paseo"),
+            "lifecycle",
+            "--work-profile",
+            "done",
+            "--context-pct",
+            "25",
+            "--open-items",
+            "0",
+            "--active-claims",
+            "0",
+            "--record-decision",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["decision"] == "finish_archive"
+    log_path = Path(out["decision_log"])
+    assert log_path.exists()
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0]["decision"] == "finish_archive"
+
+
+def test_handoff_work_profile_and_astra_stepdown_preserve_unattended_mode_and_require_ack(tmp_path):
+    """End-to-end `Service.handoff` test:
+    (a) `--work-profile external_waits` steps down Astra high -> cheaper qualified lead with unattended mode,
+        records observable `lifecycle_routing`, and stays `awaiting-ack` (no archive before ack).
+    (b) Plain `handoff()` without `--work-profile` on an Astra predecessor also refuses to inherit Astra
+        automatically and steps down cleanly."""
+    pred_id = "716ecf0f-8dc1-41a4-aa1b-51c013a58a77"
+    succ_id = "691a0507-48ef-4307-aacf-bbbe02257086"
+    ws_id = "wks_303bcdb2c0de6f2c"
+    paseo_home = tmp_path / "paseo"
+    (paseo_home / "agents").mkdir(parents=True)
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    chk = tmp_path / "HANDOFF_test_2026-12-01_a1b2.md"
+    chk.write_text("---\nschema_version: 1\nhandoff_id: a1b2\n---\n\n## The Goal\nKeep CI green.\n", encoding="utf-8")
+
+    created_args = []
+
+    def fake_runner(argv, **kwargs):
+        if len(argv) >= 2 and Path(argv[1]).name == "route_agent.py":
+            plan = {
+                "stale": False,
+                "slices": [
+                    {
+                        "service": "claude",
+                        "agent": "claude",
+                        "model": "claude-sonnet-5-5 --effort high",
+                        "remaining": 75.0,
+                        "why": "cheaper qualified lead for external waits",
+                    }
+                ],
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(plan), stderr="")
+        if argv[0] == "paseo":
+            # Strip leading `--home DIR` and `--json` inserted by Service.native().
+            rest = list(argv[1:])
+            if len(rest) >= 2 and rest[0] == "--home":
+                rest = rest[2:]
+            if rest and rest[0] == "--json":
+                rest = rest[1:]
+            sub = rest[:2]
+            if sub == ["agent", "inspect"]:
+                target = rest[2]
+                if target == pred_id:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "Id": pred_id,
+                            "Provider": "codex",
+                            "Model": "gpt-6.2-astra",
+                            "Thinking": "high",
+                            "Cwd": str(work_dir),
+                            "Title": "LEAD SecretSpec",
+                            "Status": "running",
+                            "Archived": False,
+                            "PendingPermissions": [],
+                            "CurrentModeId": "full-access",
+                            "AvailableModes": [{"id": "full-access"}],
+                            "WorkspaceId": ws_id,
+                            "Labels": {},
+                        }),
+                        stderr="",
+                    )
+                if target == succ_id:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "Id": succ_id,
+                            "Provider": "claude",
+                            "Model": "claude-sonnet-5-5",
+                            "Thinking": "low",
+                            "Cwd": str(work_dir),
+                            "Title": "LEAD SecretSpec",
+                            "Status": "idle",
+                            "Archived": False,
+                            "PendingPermissions": [],
+                            "CurrentModeId": "bypassPermissions",
+                            "AvailableModes": [{"id": "bypassPermissions"}],
+                            "WorkspaceId": ws_id,
+                            "ParentAgentId": None,
+                        }),
+                        stderr="",
+                    )
+            if sub == ["workspace", "ls"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"id": ws_id}]), stderr="")
+            if sub == ["provider", "ls"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([
+                        {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                        {"provider": "codex", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                    ]),
+                    stderr="",
+                )
+            if sub == ["agent", "update"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
+            if sub == ["agent", "run"]:
+                created_args.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"agentId": succ_id}), stderr="")
+        if argv[0] == "git" and "rev-parse" in argv:
+            return SimpleNamespace(returncode=128, stdout="", stderr="fatal: not a git repository (or any of the parent directories): .git")
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    env = {
+        "PASEO_AGENT_ID": pred_id,
+        "PASEO_WORKSPACE_ID": ws_id,
+        "PASEO_HOME": str(paseo_home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    svc = ass.Service(
+        tmp_path / "state1",
+        paseo_home,
+        env=env,
+        runner=fake_runner,
+        planner=lambda provider, _cat, requested=None: {
+            "status": "ready",
+            "provider": provider,
+            "mode_id": "bypassPermissions" if provider == "claude" else "full-access",
+            "mechanism": "mode-id",
+            "evidence": "catalog",
+            "provider_options": {},
+        },
+        verifier=lambda _plan, _row: {"ok": True},
+        quota_checker=lambda p, m, c: {"pool": "codex", "remaining": 80.0, "floor": 25.0, "scarce": False, "window": None},
+    )
+    rec = svc.handoff(chk, quiesced=True, work_profile="external_waits")
+    assert rec["status"] == "awaiting-ack"  # never archived before successor accept
+    assert rec["provider"] == "claude"
+    assert rec["model"] == "claude-sonnet-5-5"
+    assert rec["thinking"] == "low"
+    assert rec["predecessor_provider"] == "codex"
+    assert rec["predecessor_model"] == "gpt-6.2-astra"
+    assert rec["lifecycle_routing"]["work_profile"] == "external_waits"
+    assert rec["lifecycle_routing"]["stepped_down_cost"] is True
+    assert rec["mode_plan"]["mode_id"] == "bypassPermissions"
+
+    # Plain handoff() without --work-profile on Astra predecessor also steps down (never inherits Astra).
+    svc2 = ass.Service(
+        tmp_path / "state2",
+        paseo_home,
+        env=env,
+        runner=fake_runner,
+        planner=lambda provider, _cat, requested=None: {
+            "status": "ready",
+            "provider": provider,
+            "mode_id": "bypassPermissions" if provider == "claude" else "full-access",
+            "mechanism": "mode-id",
+            "evidence": "catalog",
+            "provider_options": {},
+        },
+        verifier=lambda _plan, _row: {"ok": True},
+        quota_checker=lambda p, m, c: {"pool": "codex", "remaining": 80.0, "floor": 25.0, "scarce": False, "window": None},
+    )
+    # Use medium thinking on coordination step-down (fake inspect checks Thinking when set).
+    orig_runner = fake_runner
+    def fake_runner_coord(argv, **kwargs):
+        res = orig_runner(argv, **kwargs)
+        rest = list(argv[1:])
+        if len(rest) >= 2 and rest[0] == "--home":
+            rest = rest[2:]
+        if rest and rest[0] == "--json":
+            rest = rest[1:]
+        if argv[0] == "paseo" and rest[:2] == ["agent", "inspect"] and rest[2] == succ_id:
+            d = json.loads(res.stdout)
+            d["Thinking"] = "medium"
+            return SimpleNamespace(returncode=0, stdout=json.dumps(d), stderr="")
+        return res
+
+    svc2.runner = fake_runner_coord
+    rec2 = svc2.handoff(chk, quiesced=True)
+    assert rec2["provider"] == "claude"
+    assert rec2["model"] == "claude-sonnet-5-5"
+    assert "frontier-model-stepdown" in rec2["lifecycle_routing"]["reason"]
+
+
+# ------------------------------------------------------------------ 3. Canonical YAML goal round-trip (finding #2)
+
+
+def test_canonical_yaml_long_goal_roundtrip_across_session_log_verify_and_self_session(tmp_path):
+    """SecretSpec finding #2 (checkpoint f312): long (>120 char) single-line goal rendered by
+    `session_log.render_frontmatter` must stay single-line and pass BOTH `ade-handoff-verify`
+    and `ade_self_session.checkpoint_frontmatter_goal` verbatim."""
+    long_goal = (
+        "Finish upstream SecretSpec PR 19 CI verification, coordinate shared ADE CI runner capacity "
+        "fallback contract on issue 20, and keep all host security gates fail-closed without regressions."
+    )
+    assert len(long_goal) > 120
+    fm = {
+        "schema_version": 1,
+        "handoff_id": "f312",
+        "lineage": "root",
+        "repo": "sudo-secretspec",
+        "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z",
+        "goal": long_goal,
+    }
+    rendered_fm = session_log.render_frontmatter(fm)
+    # Must NOT wrap `goal:` across multiple lines.
+    goal_lines = [ln for ln in rendered_fm.splitlines() if ln.startswith("goal:")]
+    assert len(goal_lines) == 1
+    assert long_goal in goal_lines[0]
+
+    body = (
+        "\n## The Goal\nKeep SecretSpec green.\n"
+        "\n## Where We Are\nPR 19 green.\n"
+        "\n## What We Tried\nChecked hosted capacity.\n"
+        "\n## Key Decisions\nUse shared ADE fallback.\n"
+        "\n## Where We're Going\nLink issue 20.\n"
+        "\n## Quick Start\nCheck PR 19.\n"
+    )
+    doc_path = tmp_path / "HANDOFF_f312.md"
+    doc_path.write_text(rendered_fm + body, encoding="utf-8")
+
+    # 1. ade-handoff-verify passes with 0 errors.
+    report = ahv.verify_handoff(doc_path, repo_root=tmp_path)
+    errors = [f for f in report["findings"] if f["severity"] == "error"]
+    assert errors == [], errors
+
+    # 2. ade_self_session.checkpoint_frontmatter_goal extracts verbatim.
+    assert ass.checkpoint_frontmatter_goal(str(doc_path)) == long_goal
+
+
+def test_multiline_unquoted_goal_scalar_refused_by_both_verify_and_self_session(tmp_path):
+    """Both `ade-handoff-verify` and `ade_self_session.checkpoint_frontmatter_goal` reject
+    a multiline unquoted plain scalar on `goal:` while accepting a valid YAML `>` block scalar."""
+    bad_doc = tmp_path / "HANDOFF_bad_goal.md"
+    bad_doc.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: f312\n"
+        "lineage: root\n"
+        "repo: sudo-secretspec\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: line one of a wrapped plain scalar\n"
+        "  line two wrapped by default 80-col yaml dump\n"
+        "---\n"
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n",
+        encoding="utf-8",
+    )
+    bad_report = ahv.verify_handoff(bad_doc, repo_root=tmp_path)
+    assert any(
+        f["code"] == "MALFORMED_FRONTMATTER_VALUE" and "plain scalar" in f["message"]
+        for f in bad_report["findings"]
+    )
+    with pytest.raises(ass.SessionError, match="multi-line unquoted plain scalar"):
+        ass.checkpoint_frontmatter_goal(str(bad_doc))
+
+    # Valid YAML folded block scalar `>` passes BOTH!
+    good_block = tmp_path / "HANDOFF_block_goal.md"
+    good_block.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: f312\n"
+        "lineage: root\n"
+        "repo: sudo-secretspec\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: >-\n"
+        "  line one of a folded scalar\n"
+        "  line two preserved cleanly\n"
+        "---\n"
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n",
+        encoding="utf-8",
+    )
+    good_report = ahv.verify_handoff(good_block, repo_root=tmp_path)
+    findings_ok = [f for f in good_report["findings"] if f["severity"] == "error"]
+    assert findings_ok == [], findings_ok
+    assert ass.checkpoint_frontmatter_goal(str(good_block)) == "line one of a folded scalar line two preserved cleanly"
+
+
+# ------------------------------------------------------------------ 4. /loose and /self-handoff entry points
+
+
+def test_loose_and_self_handoff_skills_wire_automatic_lifecycle_and_route_evaluation():
+    loose_text = (REPO / "skills" / "loose" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ade-self-session lifecycle" in loose_text
+    assert "--work-profile" in loose_text
+    assert "--record-decision" in loose_text
+    assert "effective router floor" in loose_text
+    assert "close by asking: handoff and continue" not in loose_text
+
+    handoff_text = (REPO / "skills" / "self-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    assert "--work-profile" in handoff_text
+    assert "effective router floor" in handoff_text
+    assert "lifecycle_routing" in handoff_text

@@ -3,16 +3,20 @@ name: loose
 description: >-
   Audit the current session for loose ends (unfinished work, unverified claims,
   leftover test artifacts, unreported upstream bugs), step the operator through
-  each with /steps, then ask whether to hand off and continue, finish and
-  archive, or keep working. Use for /loose, "any loose ends?", "did we finish
+  genuine open work decisions with /steps, then automatically evaluate and
+  execute the lifecycle decision (keep working, acknowledged self-handoff with
+  best-fit model/effort selection, or clean finish/archive) without routine
+  operator prompting. Use for /loose, "any loose ends?", "did we finish
   everything?", or unprompted before a handoff or at the end of a long session.
 ---
 
 # loose — find what is unfinished, then make it decidable
 
-Two halves, and the second is not optional. **Audit by verification, then prompt
-him to choose.** A prose list of what you remember is the failure mode this skill
-exists to replace.
+Two halves, and the second is not optional. **Audit by verification, step through
+genuine open work decisions with `/steps`, then automatically decide and execute
+the session lifecycle (keep working, acknowledged handoff with best-fit routing,
+or clean finish).** A prose list of what you remember is the failure mode this
+skill exists to replace.
 
 Runs on the Mac's agent TUIs and on Grok Bot (rendered copy `ade-loose` on its
 Linux box, 2026-10-23). Where a step names a Mac-only tool or path, the Grok Bot
@@ -207,82 +211,32 @@ you found. Not for the choosing.
 
 Categories 9 and 10 are **not** questions. Report them and move on.
 
-## Rule 4 — close by asking: handoff and continue, finish and archive, or keep working
+## Rule 4 — automatically decide lifecycle (keep working, acknowledged handoff, or finish)
 
-Once `/steps` has finished (its summary table, and any queued work done), end
-with one more prompt using the **same tool as `/steps`**, every time, even when
-the audit found nothing:
+**Operator requirement (2026-12-01, Issue #1143):** routine **keep working vs acknowledged handoff vs finish** AND successor **provider/model/reasoning effort** selection are decided **automatically** — do **not** repeatedly ask the operator a standalone lifecycle chooser after `/steps`. Only genuine open work decisions go to `/steps` (Rule 3).
 
-1. **Handoff and continue** — the `self-handoff` skill (`/self-handoff`, `skills/self-handoff/SKILL.md`): write a Tier 2 handoff, then
-   (its Step 9) start an acknowledged successor session that resumes from it, so
-   work carries on with nobody typing. Recommend it when the session was long,
-   context is heavy, or it produced active non-durable state that needs a fresh
-   window — **not** solely because external waits (pending upstream reviews,
-   open PRs/CI, or human/peer replies) remain open, and **not** for a fresh
-   successor that just accepted a self-handoff. Anything he must read goes into
-   the handoff document, the Tier 1 pointer and the hermes-ping, not only the
-   final message.
-2. **Finish and archive this session** — write the final results as the last
-   message, then end the session. Recommend it when the audit closed everything
-   and all work is committed and pushed.
-3. **Keep working** — stay in the session; nothing else happens. Recommend it
-   when this session is a fresh successor with healthy context, or when the only
-   remaining open items are external waits and current context has room to keep
-   going.
+Once `/steps` has finished (its summary table, and any queued work done), run the deterministic lifecycle evaluator before auto-compaction:
 
-Put the recommended one first with `(Recommended)` and give the reason in its
-description, e.g. "2 items deferred; a handoff keeps them findable" or
-"fresh successor with low context; only upstream reviews are waiting".
+```bash
+~/src/djbclark-ade/bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|routine_code|complex_code|security_review> --open-items <N> [--fresh-successor] [--active-transactions] [--standing-role <ROLE>] --record-decision
+```
 
-**Fresh successor / external-wait guard (operator, 2026-11-28):** If this
-session is a fresh successor that just accepted a self-handoff (low context, no
-new non-durable context pressure), recommend **Keep working** and **omit**
-**Handoff and continue** from the Rule 4 prompt instead of offering an immediate
-redundant transfer. External waits alone (pending upstream reviews, CI, or
-queued replies) never justify recommending **Handoff and continue** while the
-current session's context is healthy (keep **Handoff and continue** available
-as a non-recommended option when the session is not a fresh successor, and
-recommend **Keep working**). When omitting **Handoff and continue** leaves only
-**Keep working** as a valid action — for example, a fresh, healthy successor
-that also holds a standing watcher role (so **Finish and archive** is omitted
-too) — skip the Rule 4 chooser (which requires 2–4 options per
-`skills/steps/SKILL.md`), state in prose that you are keeping working to
-preserve the standing role, and stay in the session.
+It evaluates actual context utilization and headroom (auto-probed via `bin/context-watch`), expected next-work growth, compaction cost (`~150k`) versus cold-start + checkpoint + working-knowledge transfer cost, active transactions, standing roles, and fresh quota against the **effective router floor** (not merely `aiuse`'s 5% display floor), recording an observable JSONL decision entry under `~/.local/state/djbclark-ade/self-session/lifecycle-decisions.jsonl`:
 
-On Grok Bot the three options are the same but act differently (G6); ask
-with the widget, the recommended option first with `style: "primary"`, the
-reason in the text message before it.
+1. **`handoff`** — invoke the `self-handoff` skill (`/self-handoff`, `skills/self-handoff/SKILL.md`) and pass `--work-profile <PROFILE>` to `bin/ade-self-session handoff` so the successor is routed to the best available eligible provider/model/thinking for the remaining scope (preferring cheaper qualified leads for `external_waits`/`coordination` tails; escalating only for `complex_code`/`security_review`; never inheriting `astra` or `fable` automatically; preserving unattended `yolo` mode and requiring explicit successor `accept` before any archive). `~81%` context is an illustrative usual transfer point for durable external-wait tails, not an unconditional trigger.
+2. **`finish_archive`** — eligible ONLY when `work_profile == "done"`, zero open items and zero active claims remain, no active transactions exist, and this session holds **no standing role**. Run `~/src/djbclark-ade/bin/ade-request-archive --reason "loose finish"`, write the final summary as the last message, and end the turn immediately so the session goes idle cleanly (never `--force`).
+3. **`keep_working`** — state the observable decision, reason, and context/route telemetry in one concise line and stay in the session. Automatically chosen for fresh successors with healthy context (`< 60%`), active in-flight transactions below the compaction wall, deep `complex_code` working knowledge below the compaction wall, healthy context, or when no eligible successor route has fresh quota above its effective router floor (fail-closed).
+4. **`compact`** — chosen automatically only when context is at/above the auto-compaction wall (`>= 88%`) AND active transactions or unavailable successor quota block a clean transfer; write down what the next turn needs and run `bin/ade-self-session compact --checkpoint FILE --request-id TOKEN`, then end the turn.
 
-Then act on the answer. For handoff and continue, invoke the `self-handoff` skill (`/self-handoff`, `skills/self-handoff/SKILL.md`; its Step 9
-runs here). **Lifecycle actions run only in the top-level session** (2026-10-20): a
-sub-agent or a dispatched slice shares or inherits the parent's agent id, so it never runs
-Rule 4's finish or the handoff's Step 9; it treats a handoff as document-only and
-reports.
+Report the recorded `decision`, `reason_code`, `context.pct`, and (on `handoff`) chosen `provider/model/thinking` and `effective_floor_pct` in prose. On Grok Bot (G6), apply the same automatic decision rule without Paseo archive/handoff helpers (write durable state if transferring, finish cleanly if done, or keep working).
 
-**Never offer or run finish for a session that holds a standing watcher role** (the load, CFEngine and Paseo watchers
-are such sessions; 2026-10-25: a /baton-resumed load watcher queued its own archive). The load watcher's holder is
-recorded by `load-watch watcher` (`skills/watch` section 3); for the other roles, check yourself. `bin/ade-request-archive`
-also refuses when called by the registered standing watcher. Offer handoff and continue, or
-keep working; to end it, hand the role over first.
+**Lifecycle actions run only in the top-level session** (2026-10-20): a sub-agent or dispatched slice shares or inherits the parent's agent id, so it passes `--non-top-level`, never runs Rule 4's finish or `self-handoff` Step 9, and reports document-only.
 
-**Finish** (operator, 2026-10-20: "if there is nothing to continue to just clear context but in a way that the human
-can still read the final results"; updated 2026-11-23): finish everything first (commits pushed, no pending reads), run
-`~/src/djbclark-ade/bin/ade-request-archive --reason "loose finish"` as the final action before ending the turn (it
-persists the request and messages the owning lead or standing watch/unstick lead to archive this session without
-`--force` once idle; see `docs/self-session.md` section G), then write the final results as the last message and end
-the turn immediately so the session goes idle (it stays under "Archived agents" and the final results stay readable).
-A running agent cannot archive itself, and `/quit` typed into a Paseo composer reaches Claude as plain text; if
-`bin/ade-request-archive` refuses or no live archiver is reachable, leave a one-line note for the operator
-(`paseo agent archive <this agent's id>` once idle). If the handoff was chosen and it was run document-only, offer the
-finish prompt again once it is written.
+**Never finish or archive a session that holds a standing watcher role** (`WATCH all`, load, CFEngine, or Paseo watchers; 2026-10-25: a `/baton`-resumed load watcher queued its own archive). `ade-self-session lifecycle` probes `load-watch watcher show` and `ade.role` automatically and never emits `finish_archive` for a standing role; `bin/ade-request-archive` also refuses. To replace a standing watcher, hand the role over via acknowledged `self-handoff`.
 
-**Compaction**: when the context prompt's compact tier fires (+140k since the start or last compaction, or 217k total)
-or the operator picks it, write down what the next turn needs and compact without asking, with
-`bin/ade-self-session compact --checkpoint FILE --request-id TOKEN` (docs/self-session.md section B; it preserves the
-checkpoint and intent, then sends itself `/compact`, and `requested` is never completed compaction), or leave it to
-Claude Code's auto-compaction (top-level session only, dispatch footer rule 15; a sub-agent leaves compaction to
-auto-compaction); never because context merely looks large: each compaction costs ~150k+ token-equivalents
-(`memory/feedback_self_compact.md` item 7). Grok Bot: skip (G6).
+**Finish** (operator, 2026-10-20; updated 2026-11-23): finish everything first (commits pushed, no pending reads), run `~/src/djbclark-ade/bin/ade-request-archive --reason "loose finish"` as the final action before ending the turn (it persists the request and messages the owning lead or standing watch/unstick lead to archive this session without `--force` once idle; see `docs/self-session.md` section G), then write the final results as the last message and end the turn immediately so the session goes idle. A running agent cannot archive itself; if `bin/ade-request-archive` refuses or no live archiver is reachable, leave a one-line note (`paseo agent archive <this agent's id>` once idle).
+
+**Compaction**: when `lifecycle` returns `compact` or the context prompt's compact tier fires (+140k since start/last compaction, or 217k total), write down what the next turn needs and compact without asking via `bin/ade-self-session compact --checkpoint FILE --request-id TOKEN` (docs/self-session.md section B; top-level session only, dispatch footer rule 15); never compact merely because context looks large: each compaction costs ~150k+ token-equivalents (`memory/feedback_self_compact.md` item 7). Grok Bot: skip (G6).
 
 ## Silent mode, before a handoff
 

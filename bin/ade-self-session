@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """Explicit native self-session operations (local daemon only).
 
-ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
+ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
+ade-self-session lifecycle --work-profile PROFILE [--context-pct PCT] [--fresh-successor] [--active-transactions] [--open-items N] [--standing-role ROLE] [--record-decision]
 ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
 ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S] [--archive-reconciliation JSON]
@@ -57,6 +58,8 @@ def main():
             q.add_argument('--goal', help='verbatim standing operator /goal text to carry in the handoff record and successor prompt (default: read from checkpoint YAML frontmatter `goal:` if present)')
             q.add_argument('--reason', help='one-line predecessor motive recorded as top-level `reason` on the handoff record (distinct from the successor\'s `ack.next_action`, issue #1105)')
             q.add_argument('--route-kind', choices=('code', 'judgment', 'research', 'bulk', 'mechanical'), help='explicit routed Pi successor; requires post-ack first-real-turn verification')
+            q.add_argument('--work-profile', choices=('external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review'), help='evaluate best available eligible provider/model/thinking for this remaining work profile (never inherits Astra/Fable; mutually exclusive with --provider and --route-kind)')
+            q.add_argument('--auto-route', action='store_true', help='evaluate best available eligible provider/model/thinking for coordination (alias for --work-profile coordination when --work-profile is omitted)')
             q.add_argument('--predecessor', help='re-hand this agent instead of the caller (a cross-agent / supervisor re-handoff); default: the caller')
             q.add_argument('--worktree', action='append', dest='worktrees', default=None, metavar='PATH', help='repeatable absolute path to a git worktree owned by this session (especially when cwd is a non-Git parent); audits ade_claims before handoff and refuses if an active (unexpired) claim is held by another owner (live or archived)')
             q.add_argument('--quiesced', action='store_true', help='attest other jobs/writes finished; successor waits for retirement')
@@ -83,6 +86,24 @@ def main():
     lq.add_argument('--operator-attested', action='store_true', help='required attestation that the operator replaced predecessor with successor')
     lq.add_argument('--repo', default=None, help='optional repository name for repo-keyed lead lookup (default: derived from cwd)')
     lq.add_argument('--reason', default='', help='optional short note recorded on the link')
+    lc = sub.add_parser('lifecycle', help='evaluate automatic /loose and LEAD lifecycle decision (keep_working, handoff, finish_archive, compact) and per-handoff route')
+    lc.add_argument('--work-profile', default='coordination', choices=('done', 'external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review'))
+    lc.add_argument('--context-pct', type=float, default=None, help='current context utilization percentage (0..100); default auto-probed via context-watch')
+    lc.add_argument('--context-tokens', type=int, default=None)
+    lc.add_argument('--context-ceiling', type=int, default=None)
+    lc.add_argument('--headroom-tokens', type=int, default=None)
+    lc.add_argument('--growth-tokens', type=int, default=None)
+    lc.add_argument('--fresh-successor', action='store_true', help='mark this session as a fresh successor that just accepted a handoff')
+    lc.add_argument('--active-transactions', action='store_true', help='mark active unquiesced writes/locks/transactions in flight')
+    lc.add_argument('--open-items', type=int, default=0, help='count of remaining open items/waits')
+    lc.add_argument('--active-claims', type=int, default=None, help='override active ade_claims count (default auto-probed)')
+    lc.add_argument('--standing-role', default=None, help='standing role name (e.g. WATCH all, load-watcher); prevents finish_archive')
+    lc.add_argument('--non-top-level', action='store_true', help='caller is a sub-agent or dispatched slice (never auto-handoffs/finishes)')
+    lc.add_argument('--provider', default=None, metavar='PROVIDER/MODEL', help='override current provider/model')
+    lc.add_argument('--thinking', default=None, help='override current thinking level')
+    lc.add_argument('--role', default=None, help='ade.role label for per-role pool policy')
+    lc.add_argument('--cwd', default=None, help='working directory for repo-scoped pool rules')
+    lc.add_argument('--record-decision', action='store_true', help='append observable decision record to <state-dir>/lifecycle-decisions.jsonl')
     a = p.parse_args()
     service = Service(a.state_dir, a.paseo_home, progress=lambda message: print(message, file=sys.stderr, flush=True))
     try:
@@ -96,7 +117,38 @@ def main():
                                      predecessor=a.predecessor,
                                      worktrees=a.worktrees,
                                      requested_goal=a.goal,
-                                     requested_reason=a.reason)
+                                     requested_reason=a.reason,
+                                     work_profile=a.work_profile,
+                                     auto_route_best=a.auto_route)
+        elif a.command == 'lifecycle':
+            cur_p, cur_m = (None, None)
+            if a.provider:
+                if '/' in a.provider:
+                    cur_p, cur_m = a.provider.split('/', 1)
+                else:
+                    cur_p = a.provider
+            result = service.lifecycle(
+                work_profile=a.work_profile,
+                context_pct=a.context_pct,
+                context_tokens=a.context_tokens,
+                context_ceiling=a.context_ceiling,
+                headroom_tokens=a.headroom_tokens,
+                growth_tokens=a.growth_tokens,
+                fresh_successor=a.fresh_successor,
+                active_transactions=a.active_transactions,
+                open_items_count=a.open_items,
+                active_claims_count=a.active_claims,
+                standing_role=a.standing_role,
+                is_top_level=not a.non_top_level,
+                current_provider=cur_p,
+                current_model=cur_m,
+                current_thinking=a.thinking,
+                cwd=a.cwd,
+                role=a.role,
+                record_decision=a.record_decision,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         elif a.command == 'appoint':
             result = service.appoint(a.record, appointed=a.appointed, pool=a.pool,
                                      operator_appointed=a.operator_appointed, quiesced=a.quiesced)

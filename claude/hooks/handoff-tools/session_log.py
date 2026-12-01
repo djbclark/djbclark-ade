@@ -180,8 +180,10 @@ def sidecar_entries(state_dir: Path) -> tuple[list[HistoryEntry], list[Path]]:
 
 
 def render_frontmatter(frontmatter: dict[str, Any]) -> str:
+    # Keep long single-line scalars (e.g. verbatim `goal:`) on one line so PyYAML never wraps them
+    # into multiline unquoted plain scalars refused by `ade-self-session` and `ade-handoff-verify`.
     dumped = yaml.safe_dump(frontmatter, sort_keys=False, default_flow_style=False,
-                            allow_unicode=True)
+                            allow_unicode=True, width=10_000)
     return "---\n" + dumped + "---\n"
 
 
