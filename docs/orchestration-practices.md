@@ -370,13 +370,16 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    workers and finished sessions, once the final report and `done:` notice are delivered and acknowledged (or when finishing
    cleanly), archive via the non-destructive archive-request path (`bin/ade-request-archive`, PR #954) or let the lead archive
    the session once it is idle; never run `paseo agent archive --force` before final output is delivered and flushed.
-9. **Antigravity passive-wait delivery deadlock & in-memory queue caveat (Paseo `v0.18.1`, 2026-11-29; Carried #129).**
-   While an Antigravity agent holds pending native `schedule()` timers or background tasks (such as `gh-pr-wait`), Paseo's
-   Antigravity adapter keeps `isRunning=true`, so `delivery.ts` (`activeTurnBehavior=queue`) polls every 2 s and never
-   delivers queued `paseo send` messages (nor cancels `TimerCondition=any` early); additionally, `delivery.ts` stores queued
-   messages in an in-memory `Map` that is silently lost on daemon restart. When waiting on peer/worker `paseo send` replies
-   or acks from an Antigravity lead, end the turn with no background tasks or timers so Paseo observes `idle` and delivers
-   queued messages immediately; use `--behavior steer` only when an urgent message must reach an actively working peer.
+9. **Antigravity passive-wait delivery deadlock & in-memory queue caveat (resolved live on `bigmac` in Paseo Fork Build 7, 2026-11-30; Done #52 / former Carried #129).**
+   On unpatched Paseo `<= v0.18.1` daemons (prior to Fork Build 7), while an Antigravity agent held pending native
+   `schedule()` timers or background tasks (such as `gh-pr-wait`), Paseo's Antigravity adapter kept `isRunning=true`,
+   blocking `delivery.ts` (`activeTurnBehavior=queue`) delivery and holding queued messages in an in-memory `Map` lost on
+   restart. **Resolved live on `bigmac` (2026-11-30):** Paseo Fork Build 7 (`v0.18.1`, `"djbclark fork 7"`, `871681d25`,
+   `config/fork-picks.toml` orders 73–79 `landed:7`) ships the Antigravity passive-wait delivery fix (#11339), sourceless
+   non-agent message queue (`features.nonAgentMessageQueue: true`, #11169), durable agent message inbox (#11346), and
+   slash-command envelope neutralization (#11496), lifting the Build 6/7 interim scheduling hold on `bigmac`. Keep the
+   idle-turn workaround only when targeting older unpatched daemons; still reserve `--behavior steer` for urgent messages
+   that must interrupt an actively working peer.
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 

@@ -388,12 +388,12 @@ repo = "frdminc/paseo"
 branch = "fix/antigravity-deferred-queue-deadlock"
 expected_head = "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"
 intent = "fix Antigravity deferred queue deadlock when queued turns wait on passive delivery"
-targets = ["desktop-build-6", "android-build-6"]
-status = "queued"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
 upstream = "https://github.com/getpaseo/paseo/pull/11339"
 trial_required = false
 order = 73
-notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from c95c5b0a739f9603ba8b34d90300df7dd19ff314 to 1fcce9eeb3144835202f2e08e49d66db5d1e81ce, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; Codex-review fixes (P1 session.can_stop_runtime idle-collection veto for >1h one-shot timers, P2 original-turn attribution across PluginAgentSession.translateTimeline(), P2 idle runtime failure/close tool finalization); 331 focused tests + 4/4 mutation checks + Adversary R4 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301312148"
+notes = "operator-approved 2026-11-29 (build6-queue-agy-queue-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from c95c5b0a739f9603ba8b34d90300df7dd19ff314 to 1fcce9eeb3144835202f2e08e49d66db5d1e81ce, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/11325 , upstream PR https://github.com/getpaseo/paseo/pull/11339 ; Codex-review fixes (P1 session.can_stop_runtime idle-collection veto for >1h one-shot timers, P2 original-turn attribution across PluginAgentSession.translateTimeline(), P2 idle runtime failure/close tool finalization); 331 focused tests + 4/4 mutation checks + Adversary R4 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301312148 | Desktop Build 6 skipped in favor of Build 7 (Android Build 6 fork-android-v0.18.1-r2 superseded by r3) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, signing TeamIdentifier=XWZC8G497C CDHash=baf5978a82628d9cf53b7d64e002ac562fa75675 app.asar sha256 ec704813907d7087d810da0d6b6f42bc6af66823575c0adf3b4e65cdd352357a, rev 23 Herdr cutover SMOKE PASS live on bigmac 7865/7865 agents preserved, Opus 5.5 Adversary APPROVE; android release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282, paseo-fork-v0.18.1-r3-arm64-v8a.apk sha256 d0089de72283ce471bd816656987fbf8786d56bc1e7810ca71dbace3b1063fb1; Linux paseo-nix 0.18.1-fork7 pushed; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
 
 [[pick]]
 id = "paseo-non-agent-message-queue"
@@ -401,12 +401,12 @@ component = "paseo"
 repo = "getpaseo/paseo"
 commit = "9933a302bf9a32ad96a960526c33d8840c247c01"
 intent = "support activeTurnBehavior \"queue\" without sourceAgentId (advertises features.nonAgentMessageQueue for external CLI callers like fleet-watch; prerequisite ahead of #11346)"
-targets = ["desktop-build-6", "android-build-6"]
-status = "queued"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
 upstream = "https://github.com/getpaseo/paseo/pull/11169"
 trial_required = false
 order = 74
-notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9933a302bf9a32ad96a960526c33d8840c247c01 (https://github.com/getpaseo/paseo/pull/11169); queued ahead of paseo-durable-agent-message-inbox (#11346, built on top of 9933a302b) per build6-sha-refresh-25dbd7ae (Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9933a302bf9a32ad96a960526c33d8840c247c01 (https://github.com/getpaseo/paseo/pull/11169); queued ahead of paseo-durable-agent-message-inbox (#11346, built on top of 9933a302b) per build6-sha-refresh-25dbd7ae (Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, features.nonAgentMessageQueue: true verified live on bigmac, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, rev 23 Herdr cutover SMOKE PASS; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282; Linux paseo-nix 0.18.1-fork7 pushed)"
 
 [[pick]]
 id = "paseo-durable-agent-message-inbox"
@@ -415,12 +415,65 @@ repo = "frdminc/paseo"
 branch = "fix/durable-agent-message-inbox"
 expected_head = "d54aa8ef811fa36ad8da50344cba0e3e13cefae2"
 intent = "durable agent message inbox so peer messages survive restarts and active-turn handoffs"
-targets = ["desktop-build-6", "android-build-6"]
-status = "queued"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
 upstream = "https://github.com/getpaseo/paseo/pull/11346"
 trial_required = false
 order = 75
-notes = "operator-approved 2026-11-29 (build6-queue-durable-inbox-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from 35023a18ec18b3130f88b313fcbe79a541c5ff7f9 to d54aa8ef811fa36ad8da50344cba0e3e13cefae2, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/8436 , upstream PR https://github.com/getpaseo/paseo/pull/11346 ; built on top of 9933a302b (order 74); Codex-review fixes (P1 steer-time admit() withdrawal/Stop recheck inside runSteerAdmission, P2 finish-subscription gate-removal commit before waking observer + aborted guard, P2 AgentAttachmentSchema ordered before generic text block in pending-inbox-store.ts); 740/740 focused tests + 8/8 mutation checks + Adversary R5 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301532183"
+notes = "operator-approved 2026-11-29 (build6-queue-durable-inbox-25dbd7ae, refreshed build6-sha-refresh-25dbd7ae from 35023a18ec18b3130f88b313fcbe79a541c5ff7f9 to d54aa8ef811fa36ad8da50344cba0e3e13cefae2, Paseo lead 25dbd7ae-e136-4247-aa06-18c861bf3f18); upstream issue https://github.com/getpaseo/paseo/issues/8436 , upstream PR https://github.com/getpaseo/paseo/pull/11346 ; built on top of 9933a302b (order 74); Codex-review fixes (P1 steer-time admit() withdrawal/Stop recheck inside runSteerAdmission, P2 finish-subscription gate-removal commit before waking observer + aborted guard, P2 AgentAttachmentSchema ordered before generic text block in pending-inbox-store.ts); 740/740 focused tests + 8/8 mutation checks + Adversary R5 APPROVE (0 blocking/security findings) + fork CI 22/22 green https://github.com/frdminc/paseo/actions/runs/46301532183 | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, rev 23 Herdr cutover SMOKE PASS live on bigmac, Opus 5.5 Adversary APPROVE; android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3 @ 5893135782d41dbf82a78a3d828101f876aaeba1, run https://github.com/frdminc/paseo/actions/runs/46476817282; Linux paseo-nix 0.18.1-fork7 pushed)"
+
+[[pick]]
+id = "paseo-pi-extension-prompt-crash-guard"
+component = "paseo"
+repo = "getpaseo/paseo"
+commit = "9c9c839bd0e041791b44063e6f578a2c359b16c6"
+intent = "keep the Paseo daemon alive when a Pi extension prompt fails"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
+upstream = "https://github.com/getpaseo/paseo/pull/11329"
+trial_required = false
+order = 76
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 9c9c839bd0e041791b44063e6f578a2c359b16c6 (https://github.com/getpaseo/paseo/pull/11329) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+
+[[pick]]
+id = "paseo-pi-mid-turn-extension-commands"
+component = "paseo"
+repo = "getpaseo/paseo"
+commit = "74f629bee1517e9a5ad6913f4be379964e900648"
+intent = "run Pi extension commands sent mid-turn without aborting the active turn (supports /goal pause)"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
+upstream = "https://github.com/getpaseo/paseo/pull/11341"
+trial_required = false
+order = 77
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 74f629bee1517e9a5ad6913f4be379964e900648 (https://github.com/getpaseo/paseo/pull/11341) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+
+[[pick]]
+id = "paseo-pi-history-unlinked-metadata"
+component = "paseo"
+repo = "getpaseo/paseo"
+commit = "07709a9651ebdd6ae10abf5dcf84c318ed86845f"
+intent = "restore Pi chat history when transcripts contain unlinked metadata"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
+upstream = "https://github.com/getpaseo/paseo/pull/11379"
+trial_required = false
+order = 78
+notes = "upstream merged post-v0.18.1 on getpaseo/paseo:main at 07709a9651ebdd6ae10abf5dcf84c318ed86845f (https://github.com/getpaseo/paseo/pull/11379) | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
+
+[[pick]]
+id = "paseo-antigravity-neutralize-slash-commands"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "fix/antigravity-system-slash-commands"
+expected_head = "3c144b1a7539745eaaaa0461f35c5cdc029b0258"
+intent = "neutralize slash-command mentions inside delivered agent-message envelopes on Antigravity ACP"
+targets = ["desktop-build-7", "android-build-7"]
+status = "landed:7"
+upstream = "https://github.com/getpaseo/paseo/pull/11496"
+trial_required = false
+order = 79
+notes = "upstream issue https://github.com/getpaseo/paseo/issues/11387 , upstream PR https://github.com/getpaseo/paseo/pull/11496 | desktop-build-7 + android-build-7 landed 2026-11-30 (v0.18.1, djbclark fork 7, local/main-desktop-v0181-fork7-20261130 @ 871681d25f660a1a8b7e6c70326c3ccdc407ee77, macos-26 run https://github.com/frdminc/paseo/actions/runs/46364270946, 91 sanitize-prompt tests passing, android https://github.com/frdminc/paseo/releases/tag/fork-android-v0.18.1-r3; reported by 25dbd7ae-e136-4247-aa06-18c861bf3f18)"
 
 [[pick]]
 id = "paseo-bump-wrangler-sharp-0-35"
