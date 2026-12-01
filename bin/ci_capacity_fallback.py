@@ -722,12 +722,29 @@ class CapacityStore:
         except (OSError, ValueError):
             return {}
 
+    def _validate_dispatch_record(self, key: Any, rec: Any) -> bool:
+        if not isinstance(key, str) or not key or not isinstance(rec, dict):
+            return False
+        month = rec.get("month")
+        if not isinstance(month, str) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+            return False
+        cost = _finite(rec.get("estimated_cost_usd"))
+        if cost is None or cost < 0:
+            return False
+        try:
+            expected_key = job_key_str(rec.get("repo", ""), rec.get("head_sha", ""), rec.get("job", ""))
+        except (ValueError, TypeError):
+            return False
+        return expected_key == key
+
     def _read_dispatch_ledger(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Fail-closed dispatch ledger reader.
 
         Returns `(dict, None)` ONLY when the file is missing (`FileNotFoundError` -> empty `{}`) or valid
-        UTF-8 JSON whose top-level object is a dict. Any other OSError, decode error, JSON error, or non-dict
-        payload returns `(None, "dispatch-ledger-unreadable")` so callers block auto-dispatch and preserve file.
+        UTF-8 JSON whose top-level object is a dict whose entries each carry valid identity (`repo`,
+        `head_sha`, `job` matching key) and budget (`month`, non-negative finite `estimated_cost_usd`)
+        fields. Any other OSError, decode error, JSON error, or malformed entry returns
+        `(None, "dispatch-ledger-unreadable")` so callers block auto-dispatch and preserve the file.
         """
         try:
             raw = self.dispatches_path.read_text(encoding="utf-8")
@@ -741,6 +758,9 @@ class CapacityStore:
             return None, "dispatch-ledger-unreadable"
         if not isinstance(data, dict):
             return None, "dispatch-ledger-unreadable"
+        for k, rec in data.items():
+            if not self._validate_dispatch_record(k, rec):
+                return None, "dispatch-ledger-unreadable"
         return data, None
 
     def _write_json_atomic(self, path: Path, data: Dict[str, Any]) -> None:
@@ -802,6 +822,15 @@ class CapacityStore:
                 bucket = {}
             existing = bucket.get(att)
             first_ts = _safe_ts(existing.get("observed_at"), ts) if isinstance(existing, dict) else ts
+            cap_ts: Optional[float] = None
+            if classification == "capacity":
+                if isinstance(existing, dict) and existing.get("classification") == "capacity":
+                    prev_cap = _finite(existing.get("capacity_observed_at"))
+                    if prev_cap is None:
+                        prev_cap = _finite(existing.get("updated_at"))
+                    cap_ts = prev_cap if prev_cap is not None else ts
+                else:
+                    cap_ts = ts
             rec = {
                 "repo": validate_repo(repo),
                 "head_sha": validate_head_sha(head_sha),
@@ -811,6 +840,7 @@ class CapacityStore:
                 "classification": classification,
                 "observed_at": first_ts,
                 "updated_at": ts,
+                "capacity_observed_at": cap_ts,
                 "run_id": _clean(run_id, 64) if run_id else None,
                 "reason": _clean(reason, 200),
                 "evidence_label": _clean(label, 64),
@@ -1061,7 +1091,14 @@ def decide_capacity_fallback(
                 "evidence_label": "local-isolated-vm",
                 "reason": "initial hosted attempts exhausted on capacity; isolated local VM admitted with acceptable UI impact",
             }
-        last_cap_ts = _safe_ts(hosted_cap[-1].get("observed_at"), now_t)
+        def _cap_ts(row: Dict[str, Any]) -> float:
+            for field in ("capacity_observed_at", "updated_at", "observed_at"):
+                v = _finite(row.get(field))
+                if v is not None:
+                    return v
+            return now_t
+
+        last_cap_ts = max(_cap_ts(r) for r in hosted_cap)
         elapsed = max(0.0, now_t - last_cap_ts)
         if elapsed < pol.cooldown_seconds:
             wait_s = int(math.ceil(pol.cooldown_seconds - elapsed))

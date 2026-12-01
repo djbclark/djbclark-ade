@@ -647,3 +647,96 @@ def test_l4_l5_l6_l7_and_n1_n2_n3_regressions(tmp_path, monkeypatch):
     assert r_bad_head.returncode == 2
     assert not (lw_state / "ci-attempts.json").exists()
 
+
+def test_cooldown_starts_when_capacity_failure_is_observed_not_when_queued(tmp_path):
+    """Codex P2 (#4753500456): an attempt first recorded as running and updated to capacity
+    >300s later must wait the full cooldown from the capacity transition timestamp."""
+    pol = ccf.load_policy()
+    store = ccf.CapacityStore(tmp_path / "st")
+    store.record_attempt(
+        repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="macos",
+        attempt_id="a1", source="github_hosted", classification="capacity", observed_at=1000.0,
+    )
+    # Attempt 2 starts running at t=1000 and fails with capacity 400s later at t=1400.
+    store.record_attempt(
+        repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="macos",
+        attempt_id="a2", source="github_hosted", classification="running", observed_at=1000.0,
+    )
+    rec = store.record_attempt(
+        repo="frdminc/sudo-secretspec", head_sha=HEAD_A, job="macos",
+        attempt_id="a2", source="github_hosted", classification="capacity", observed_at=1400.0,
+    )
+    assert rec["observed_at"] == 1000.0
+    assert rec["capacity_observed_at"] == 1400.0
+    # At t=1500 (100s after capacity failure, 500s after queue start), 200s of cooldown must remain.
+    dec_wait = ccf.decide_capacity_fallback(
+        _make_spec(job="macos"), policy=pol, store=store,
+        pressure=_make_pressure(available_mb=2000.0), now=1500.0,
+    )
+    assert dec_wait["action"] == "cooldown_wait"
+    assert dec_wait["wait_seconds"] == 200
+    # At t=1700 (300s after capacity failure), final hosted retry is allowed.
+    dec_ready = ccf.decide_capacity_fallback(
+        _make_spec(job="macos"), policy=pol, store=store,
+        pressure=_make_pressure(available_mb=2000.0), now=1700.0,
+    )
+    assert dec_ready["action"] == "retry_hosted_final"
+
+
+@pytest.mark.parametrize(
+    "bad_ledger",
+    [
+        {"frdminc/sudo-secretspec@" + HEAD_A + "#macos": "not-a-dict"},
+        {
+            "frdminc/sudo-secretspec@" + HEAD_A + "#macos": {
+                "repo": "frdminc/sudo-secretspec",
+                "head_sha": HEAD_A,
+                "job": "macos",
+                "month": "invalid-month",
+                "estimated_cost_usd": 1.0,
+            }
+        },
+        {
+            "frdminc/sudo-secretspec@" + HEAD_A + "#macos": {
+                "repo": "frdminc/sudo-secretspec",
+                "head_sha": HEAD_A,
+                "job": "macos",
+                "month": "2026-12",
+                "estimated_cost_usd": "free",
+            }
+        },
+        {
+            "wrong-key": {
+                "repo": "frdminc/sudo-secretspec",
+                "head_sha": HEAD_A,
+                "job": "macos",
+                "month": "2026-12",
+                "estimated_cost_usd": 1.0,
+            }
+        },
+    ],
+)
+def test_malformed_dispatch_ledger_record_fails_closed_and_is_preserved(tmp_path, bad_ledger):
+    """Codex P2 (#4753500466): valid JSON containing a malformed dispatch record must fail closed
+    as dispatch-ledger-unreadable, refuse auto-dispatch, and leave the file untouched."""
+    pol = ccf.load_policy()
+    store = ccf.CapacityStore(tmp_path / "st")
+    for idx in range(3):
+        store.record_attempt(
+            repo="frdminc/sudo-secretspec", head_sha=HEAD_B, job="macos",
+            attempt_id=f"a{idx}", source="github_hosted", classification="capacity",
+            observed_at=1000.0 + idx * 400.0,
+        )
+    raw = json.dumps(bad_ledger) + "\n"
+    store.dispatches_path.write_text(raw, encoding="utf-8")
+    assert store.monthly_warpbuild_spend(now=2000.0) is None
+    open_token = lambda g, t: ccf.TokenCheck(True, g, "token-active", ttl_s=600, expires_epoch=int(t) + 600)
+    dec = ccf.decide_capacity_fallback(
+        _make_spec(head_sha=HEAD_B, job="macos"), policy=pol, store=store,
+        pressure=_make_pressure(available_mb=2000.0), token_checker=open_token, now=2500.0,
+    )
+    assert dec["action"] == "present_options"
+    assert dec["auto_dispatch_blocked_by"] == "dispatch-ledger-unreadable"
+    assert store.dispatches_path.read_text(encoding="utf-8") == raw
+
+
