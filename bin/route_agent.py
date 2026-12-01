@@ -1074,6 +1074,13 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     return None
 
 
+def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
+    """Curated `SERVICES` plus any non-curated services `discover(quota)` currently surfaces."""
+    curated = {s.name for s in SERVICES}
+    extra = [s for s in discover(quota or {}) if s.name not in curated]
+    return (*SERVICES, *extra) if extra else SERVICES
+
+
 def shared_pool_peers(names: set[str] | frozenset[str],
                       services: list[Service] | tuple[Service, ...] | None = None,
                       *, strict: bool = False) -> set[str]:
@@ -3275,6 +3282,31 @@ def estimate_floor(svc: Service, kind: str, info: dict[str, Any], repo: str | No
     return (base if base is not None else 0.0), None
 
 
+def _rows_have_calibrated_sample(rows: list[dict[str, Any]], labels: list[str]) -> bool:
+    if sum(1 for r in rows if r.get("measured_usage_pct") is not None) >= 3:
+        return True
+    seen: dict[str, int] = {}
+    for row in rows:
+        try:
+            for label, used in (row.get("measured_usage_windows") or {}).items():
+                if label in labels and used is not None:
+                    float(used)
+                    seen[label] = seen.get(label, 0) + 1
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return any(n >= 3 for n in seen.values())
+
+
+def _fits_rows(rows: list[dict[str, Any]], floor: float, cap: float | None,
+               left: float, windows: dict[str, Any]) -> bool:
+    per_window = {k: v for k, v in estimate_windows_from_rows(rows, floor, list(windows), cap).items()
+                  if windows.get(k) is not None}
+    if per_window:
+        return window_fit(per_window, windows)[0] is None
+    pcts = [float(r["measured_usage_pct"]) for r in rows if r.get("measured_usage_pct") is not None]
+    return left >= estimate_from_history(pcts, floor, cap=cap)
+
+
 def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: float = 15.0, repo: str | None = None) -> bool:
     """Would the deleted acp-dispatch have admitted a `kind` slice onto `svc` given its reading `info` (remaining, windows)? The router floor, and
     for EVERY service and kind (floor or none, measured or not) the same fit acp-dispatch applied (history, 2026-11-14): each window's measured
@@ -3295,12 +3327,19 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     floor, cap = estimate_floor(svc, kind, info, repo)
     rows = kind_rows(svc, kind, info)
     windows = {k: v for k, v in (info.get("windows") or {}).items() if v is not None}
-    per_window = {k: v for k, v in estimate_windows_from_rows(rows, floor, list(windows), cap).items()
-                  if windows.get(k) is not None}
-    if per_window:
-        return window_fit(per_window, windows)[0] is None
-    pcts = [float(r["measured_usage_pct"]) for r in rows if r.get("measured_usage_pct") is not None]
-    return left >= estimate_from_history(pcts, floor, cap=cap)
+    if not _fits_rows(rows, floor, cap, left, windows):
+        return False
+    if svc.shares_pool and not _rows_have_calibrated_sample(rows, list(windows)):
+        parent = BY_NAME.get(svc.shares_pool)
+        if parent is not None and parent.models.get(kind):
+            parent_floor, parent_cap = estimate_floor(parent, kind, info, repo)
+            parent_rows = kind_rows(parent, kind, info)
+            if parent_rows and not _fits_rows(
+                parent_rows, max(floor, parent_floor),
+                cap if cap is not None else parent_cap, left, windows,
+            ):
+                return False
+    return True
 
 
 def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom: float = 15.0,
@@ -3567,7 +3606,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     load: dict[str, int] = {}
     canaries: set[str] = set()
     frontier: dict[str, int] = {}
-    full = set(exclude) | shared_pool_peers(exclude_pools, list(discover(quota or {})))
+    full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     out: list[tuple[str, Choice | None]] = []
     for kind in kinds:
         skip = full | {s.name for s in discover(quota or {})
@@ -4312,7 +4351,7 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
     skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
     pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
     try:
-        expanded_pool_skip = shared_pool_peers(pool_skip, strict=True)
+        expanded_pool_skip = shared_pool_peers(pool_skip, _known_services(quota), strict=True)
     except ValueError as e:
         parser.error(str(e))
     skip |= operator_disabled() | expanded_pool_skip
@@ -4541,7 +4580,7 @@ def main(argv: list[str] | None = None) -> int:
         skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
         pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
         try:
-            expanded_pool_skip = shared_pool_peers(pool_skip, strict=True)
+            expanded_pool_skip = shared_pool_peers(pool_skip, _known_services(quota), strict=True)
         except ValueError as e:
             parser.error(str(e))
         skip |= operator_disabled() | expanded_pool_skip

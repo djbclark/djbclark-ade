@@ -1,7 +1,7 @@
 """route_agent.py rt-01 (2026-11-14): `--available` rows of two accounts fold fail-closed (D1), an error row is an unmeasured
 account (D2), and a repository's declared frontier reviewer order (`frontier_order`) decides `plan --kinds frontier --repo R`.
 
-D1/D2 are the Lows of the lw-02 adversary review of PR 698; the order is tendcf's standing rule 3 (Astra, Fable, Argon).
+D1/D2 are the Lows of the lw-02 adversary review of PR 698; the order is tendcf's standing rule 3 (originally Astra, Fable, Argon; updated 2026-11-30 to Astra, Fable, Neon, Carbon).
 """
 from __future__ import annotations
 

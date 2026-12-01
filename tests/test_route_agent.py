@@ -3319,9 +3319,45 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
                     r.main(["plan", "--kinds", "frontier", "--exclude-pool", bad_pool])
                 self.assertEqual(cm.exception.code, 2)
+        disc = r.Service("disc-prov", "disc-prov", {"bulk": 1}, "subscription", models={"bulk": "m"})
+        q_disc = {s.name: {"remaining": 0.0} for s in r.SERVICES}
+        q_disc["disc-prov"] = {"remaining": 90.0}
+        with fake_paseo(), \
+                mock.patch.object(r, "discover", return_value=[*r.SERVICES, disc]), \
+                mock.patch.object(r, "load_snapshot", return_value=(q_disc, 5.0)), \
+                mock.patch.object(r, "operator_disabled", return_value=set()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = r.main(["plan", "--kinds", "bulk", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["slices"][0]["service"], "disc-prov")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = r.main(["plan", "--kinds", "bulk", "--exclude-pool", "disc-prov", "--json"])
+            self.assertEqual(rc2, 0)
+            self.assertIsNone(json.loads(buf2.getvalue())["slices"][0]["service"])
         q.pop("antigravity-neon")
         q.pop("antigravity-carbon")
         self.assertIsNone(r.route("frontier", quota=q))          # no reading fails closed
+
+    def test_unmeasured_carbon_inherits_neon_measured_pool_fits_on_shared_window(self):
+        q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
+             "antigravity-neon": {"remaining": 20.0}, "antigravity-carbon": {"remaining": 20.0}}
+        carbon_rows: list[dict[str, Any]] = []
+        def fake_rows(svc, kind, info=None):
+            if svc.name == "antigravity-neon":
+                return [{"measured_usage_pct": 25.0}] * 3
+            if svc.name == "antigravity-carbon":
+                return list(carbon_rows)
+            return []
+        with mock.patch.object(r, "kind_rows", side_effect=fake_rows):
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-neon"], "frontier", q["antigravity-neon"]))
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+            self.assertIsNone(r.route("frontier", quota=q))
+            carbon_rows.extend([{"measured_usage_pct": 18.0}] * 3)
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+            carbon_rows[:] = [{"measured_usage_pct": 30.0}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
 
     def test_fallback_block_refuses_fallback_after_pool_while_predecessors_usable_and_admits_when_short(self):
         fb = replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))
@@ -3351,7 +3387,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
 
 class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
     """Operator 2026-11-13: "If we are out of Fable use for a time period we should wait, not automatically degrade." A claude
-    frontier slice is Fable or nothing; other frontier families (astra, Argon) are not a degrade and keep their order."""
+    frontier slice is Fable or nothing; other frontier families (astra, Neon, Carbon) are not a degrade and keep their order."""
     RESET = "2026-11-20T10:00:00+00:00"
     SHORT: ClassVar[dict[str, Any]] = {"remaining": 90.0, "sublimits": {"fable": 4.0}, "sublimit_resets": {"fable": RESET}}
     NO_OTHER: ClassVar[dict[str, Any]] = {**IDLE, "codex": {"remaining": 0.0}}

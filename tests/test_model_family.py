@@ -484,7 +484,7 @@ class TestCursorGrokRoute:
         # still reachable by rank when the better frontier pools have no room
         for name in ("codex", "claude"):
             q[name] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
-        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # r3 before r4 before the Argon fallback r5
+        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # tail: Neon r3, Carbon r4, cursor-grok r6
 
     def test_a_hot_astra_pool_still_beats_a_slice_only_frontier_pool(self, catalog):
         """Adversary PR 899 r2 MED-1: the pace penalty (3.0 on frontier) must not carry a frontier slice across the tier line to

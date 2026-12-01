@@ -509,6 +509,14 @@ class TestCli(Base):
                 r.main(["adjust", "--kinds", "code", "--exclude-pool", "typo-nope"])
             self.assertEqual(cm.exception.code, 2)
             self.assertEqual(os.listdir(self.tmp.name), [])
+        # Dynamically discovered services (absent from curated SERVICES) also work with --exclude-pool.
+        with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
+             mock.patch.object(r, "SERVICES", (a, alias)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias}):
+            self.quota = {"w8-a": reading(0), "w8-alias": reading(0), "w8-b": reading(80)}
+            code, out, _ = self.call("adjust", "--kinds", "code", "--exclude-pool", "w8-b", "--dry-run", "--json")
+            self.assertEqual(code, 0)
+            self.assertIsNone(json.loads(out)["slices"][0]["service"])
 
     def test_lock_timeout_plans_read_only(self):
         with mock.patch.object(ra, "locked", side_effect=ra.LockBusy("busy")):
