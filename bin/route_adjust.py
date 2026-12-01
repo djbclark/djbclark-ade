@@ -338,12 +338,6 @@ def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | 
     return None
 
 
-def _same_pool(peer_fn: Any, known_svcs: Any, a: str | None, b: str | None) -> bool:
-    if not a or not b:
-        return False
-    return a == b or bool(peer_fn is not None and b in peer_fn({a}, known_svcs))
-
-
 def _avoided_for_held(held: dict[str, Any], known_map: dict[str, Any],
                       known_svcs: tuple[Any, ...], peer_fn: Any) -> set[str]:
     out = set(held)
@@ -454,7 +448,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
             prev = row.get("last")
             if prev is None:
                 events.append(_event("route", kind, now, to=pool))
-            elif _released(events, kind, pool, peer_fn=peer_fn, known_svcs=known_svcs):
+            elif _released(events, kind, pool):
                 events.append(_event("restore", kind, now, **{"from": prev}, to=pool,
                                      why="recovered above floor + margin"))
             else:
@@ -467,22 +461,13 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
         if key not in changed and pool in new_state["kinds"][key]["held"]:
             kind = next(k for k, v in keys.items() if v == key)
             events.append(_event("hold", kind, now, pool=pool, why=new_state["kinds"][key]["held"][pool]["why"]))
-    restored = [(e["kind"], e.get("to")) for e in events if e["event"] == "restore"]
-    events = [
-        e for e in events
-        if not (e["event"] == "release" and any(
-            e["kind"] == rk and _same_pool(peer_fn, known_svcs, e["pool"], rto) for rk, rto in restored
-        ))
-    ]
+    restored = {(e["kind"], e.get("to")) for e in events if e["event"] == "restore"}
+    events = [e for e in events if not (e["event"] == "release" and (e["kind"], e["pool"]) in restored)]
     if not tracking:
         events = [e for e in events if e["event"] == "refuse"]      # nothing else changed: no state kept
     held = {k: sorted(new_state["kinds"][key]["held"]) for k, key in keys.items() if new_state["kinds"][key]["held"]}
     return {"rows": rows, "state": new_state, "events": events, "held": held, "fresh": fresh}
 
 
-def _released(events: list[dict[str, Any]], kind: str, pool: str, *,
-              peer_fn: Any = None, known_svcs: Any = None) -> bool:
-    return any(
-        e["event"] == "release" and e["kind"] == kind and _same_pool(peer_fn, known_svcs, e["pool"], pool)
-        for e in events
-    )
+def _released(events: list[dict[str, Any]], kind: str, pool: str) -> bool:
+    return any(e["event"] == "release" and e["kind"] == kind and e["pool"] == pool for e in events)

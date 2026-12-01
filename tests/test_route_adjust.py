@@ -207,6 +207,19 @@ class TestHoldAndRestore(Base):
             full = self.run_adjust(["code"], {"w8-a": reading(36), "w8-alias": reading(36), "w8-b": reading(80)},
                                    partial["state"], now=t1 + timedelta(minutes=40))
             self.assertEqual(full["held"], {})
+            self.assertEqual([(e["event"], e["pool"]) for e in full["events"]], [("release", "w8-alias")])
+            # Releasing w8-alias while simultaneously switching from w8-b to never-held w8-a preserves
+            # the release event and logs a score-based switch rather than misreporting a w8-a restore.
+            dip = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
+                                  state, exclude={"w8-a"}, now=t1)
+            self.assertEqual(self.pools(dip), ["w8-b"])
+            rec = self.run_adjust(["code"], {"w8-a": reading(36), "w8-alias": reading(36), "w8-b": reading(80)},
+                                  dip["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(rec), ["w8-a"])
+            self.assertEqual(rec["held"], {})
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in rec["events"]],
+                             [("release", "w8-alias"), ("switch", "w8-a")])
+            self.assertEqual(rec["events"][1]["why"], "better pool by score")
 
     def test_hold_expires(self):
         state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-b": reading(80)})["state"]
