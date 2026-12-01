@@ -108,23 +108,29 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 33
+    assert len(by_id) == 37
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
     assert hermes_goal["status"] == "carried"
     assert hermes_goal["expected_head"] == "885ab7cb4f4295fabed45a7f208e77df59f13c22"
-    for b6_id, sha in (
+    for b7_id, sha in (
         ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"),
         ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2"),
+        ("paseo-antigravity-neutralize-slash-commands", "3c144b1a7539745eaaaa0461f35c5cdc029b0258"),
     ):
-        assert by_id[b6_id]["targets"] == ["desktop-build-6", "android-build-6"]
-        assert by_id[b6_id]["status"] == "queued"
-        assert by_id[b6_id]["expected_head"] == sha
-    naq = by_id["paseo-non-agent-message-queue"]
-    assert naq["commit"] == "9933a302bf9a32ad96a960526c33d8840c247c01"
-    assert naq["targets"] == ["desktop-build-6", "android-build-6"]
-    assert naq["status"] == "queued"
-    assert naq["order"] < by_id["paseo-durable-agent-message-inbox"]["order"]
+        assert by_id[b7_id]["targets"] == ["desktop-build-7", "android-build-7"]
+        assert by_id[b7_id]["status"] == "landed:7"
+        assert by_id[b7_id]["expected_head"] == sha
+    for b7_commit_id, sha in (
+        ("paseo-non-agent-message-queue", "9933a302bf9a32ad96a960526c33d8840c247c01"),
+        ("paseo-pi-extension-prompt-crash-guard", "9c9c839bd0e041791b44063e6f578a2c359b16c6"),
+        ("paseo-pi-mid-turn-extension-commands", "74f629bee1517e9a5ad6913f4be379964e900648"),
+        ("paseo-pi-history-unlinked-metadata", "07709a9651ebdd6ae10abf5dcf84c318ed86845f"),
+    ):
+        assert by_id[b7_commit_id]["targets"] == ["desktop-build-7", "android-build-7"]
+        assert by_id[b7_commit_id]["status"] == "landed:7"
+        assert by_id[b7_commit_id]["commit"] == sha
+    assert by_id["paseo-non-agent-message-queue"]["order"] < by_id["paseo-durable-agent-message-inbox"]["order"]
     assert by_id["paseo-batch-unistyles-web"]["pr"] == 10605
     assert by_id["paseo-batch-unistyles-web"]["status"] == "dropped"
     for pid, pr_num in (
