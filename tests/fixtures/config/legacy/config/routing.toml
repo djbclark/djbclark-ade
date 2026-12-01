@@ -16,15 +16,16 @@
 # Pi uses separately accepted Z.ai and retained Cursor profiles. API credit billing
 # blocks are not subscription exhaustion, and never authorize an archived fallback.
 # Current automatic pools: Claude, Codex, Cursor (vendor Auto, Pi Composer and cloud),
-# Z.ai through Pi, and the gated native Antigravity Argon frontier fallback.
+# Z.ai through Pi, and the native Antigravity Neon/Carbon pool (`google:gemini`).
 # Other named rows preserve historical policy or reserved substrate metadata.
 # `models` is the `--model [--effort L]` suggestion per kind (the model `route_agent.py plan` hands the launcher; `acp-dispatch` is gone), ids as
 # `paseo provider models <agent> --json` lists them (`route_agent.py services --check-models`);
 # `agent` is the Paseo provider when it differs from the pool name.
 
-# Google AI Pro and the separately billed Gemini API are distinct. The native
-# antigravity-argon row is a gated fallback; the Pi community OAuth integration
-# must establish its own account entitlement and fresh shared-pool quota.
+# Google AI Ultra 20x / Pro and the separately billed Gemini API are distinct.
+# `antigravity-neon` and `antigravity-carbon` share the `google:gemini` pool via
+# Paseo's native `antigravity` provider, while the non-Gemini `claude_gpt` pool
+# stays separate and unrouted; the Pi community OAuth integration is off (`accepted = false`).
 
 [routing]
 # Before-refusal blind spots: one canary per pool; lead verifies a successful turn before scaling.
@@ -102,8 +103,10 @@ default_profile = { bulk = 60, mechanical = 60 }
 # `[[service]]` row or discovered (until 2026-11-22 only discovery applied it, so the curated clinepass row still
 # routed: tendcf's wearos-watch-research slice went to clinepass). Retired TUIs whose accounts aiuse still reports or
 # whose providers Paseo still lists (slim-down E9, 2026-11-06; grok 2026-11-07): no curated row drives them, so
-# discovery must not surface them as unprofiled, dispatchable services (`antigravity` here is the provider's other
-# pools, Flash and Claude/GPT; its Argon window is the curated `antigravity-argon` row). grok-bot is the Cursor-billed Chief of
+# discovery must not surface them as unprofiled, dispatchable services (`antigravity` here holds the
+# provider's separate `claude_gpt` pool and unrouted Gemini models: Hydrogen, Flash, Orchestrator,
+# and retired Argon; only Neon and Carbon are routed via `antigravity-neon` and `antigravity-carbon`).
+# grok-bot is the Cursor-billed Chief of
 # Staff's pool, never a slice target. Names the dispatch gate holds for approval ([dispatch].operator_gated) are
 # never discovered either.
 never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "copilot", "pi", "crush", "kiro",
@@ -174,19 +177,18 @@ operator_gated = ["hermes", "venice", "rfab"]
 # instruction, and `policy --md` only prints it. Fable at high is the frontier route_agent.py suggests.
 fable_gated_efforts = ["xhigh", "max"]
 # Substring match on --model (case-insensitive): these only run with --kind frontier
-# (operator 2026-10-18; route-override did not skip this; the `--kind frontier` check left with bin/acp-dispatch, 2026-11-14, so route_agent's planner is the only gate). gemini-4-argon (operator 2026-10-31): FALLBACK ONLY behind
-# gpt-6-astra and Fable, through Paseo's antigravity provider (the `antigravity-argon` service).
+# (operator 2026-10-18; route-override did not skip this; the `--kind frontier` check left with bin/acp-dispatch, 2026-11-14, so route_agent's planner is the only gate).
 # A token with `*` is a family (`gpt-*-astra` matches gpt-6-astra and gpt-6.2-astra alike, 2026-11-21).
-frontier_models = ["gpt-*-astra", "fable", "gemini-*-argon"]
-# Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3); the cursor-grok service's newest Grok likewise.
+frontier_models = ["gpt-*-astra", "fable"]
+# Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3; 2026-11-30: Carbon r4 added on the shared Gemini pool); the cursor-grok service's newest Grok likewise.
 # `route_agent.py adjust` accepts them under its never-downgrade rule; unlike `frontier_models` they carry no frontier
-# estimate floor, and a Neon judgment/code slice is not a frontier model; the per-wave frontier cap still counts a Neon
+# estimate floor, and a Neon/Carbon judgment/code/research slice is not a frontier model; the per-wave frontier cap still counts a Neon/Carbon
 # `frontier` slice, because it is keyed on the kind and the pool, not on the model. `_slice_token_matches` matches the WHOLE
 # model-id token (ignoring separated `--effort` flags, like `is_frontier_model`: `grok-*` is grok-4.7, not grok-4.7-fast or
-# grok-3-mini); both `gemini-*-neon` (separated `--effort`, Paseo `thinkingOptionIds`) and legacy `gemini-*-neon-high` are
-# kept so either id shape matches — legacy `gemini-*-neon-xhigh` stays excluded, while separated-effort specs match on the
-# base model id (`gemini-*-neon`).
-frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "grok-*"]
+# grok-3-mini); both `gemini-*-neon` / `gemini-*-carbon` (separated `--effort`, Paseo `thinkingOptionIds`) and legacy `-high` shapes are
+# kept so either id shape matches — legacy `*-xhigh` stays excluded, while separated-effort specs match on the
+# base model id (`gemini-*-neon`, `gemini-*-carbon`).
+frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon", "gemini-*-carbon-high", "grok-*"]
 # Optional hard cap per service. Empty on purpose (operator 2026-10-18: the in-flight quota reservation replaced
 # `codex = 1`). Since 2026-11-14 nothing enforces this table (`route_agent.py policy` only prints it) and nothing
 # reads `ACP_DISPATCH_INFLIGHT`: the reservation and the cap went with bin/acp-dispatch (docs/slim/log.md, Lost on purpose).
@@ -226,14 +228,14 @@ claude = 8.0
 "codex:frontier" = 20.0
 
 # `frontier_order` (rt-01, 2026-11-14): the repository's declared frontier reviewer order, as [[service]] names. tendcf's
-# standing rule 3 is Astra, then Fable, then Argon. `route_agent.py plan --kinds frontier --repo tendcf` sorts the pools that
+# standing rule 3 originally named Astra, then Fable, then Argon; Argon retired 2026-11-30, so Neon then Carbon stand in behind Astra and Fable. `route_agent.py plan --kinds frontier --repo tendcf` sorts the pools that
 # already passed every gate (open, fit, Fable window, fallback) by this order, unlisted pools after listed ones, and the score
 # only inside a position; it never admits a closed pool (codex at quota is skipped, the next listed pool leads). A name that
 # is no [[service]] fails the policy load (`route_agent.py` and `ade-config check` alike, overlays included). Without it the score
 # decides (a claude burn-first bonus can put Fable ahead of a usable Astra). The order does not apply model-family independence:
-# for a Codex-authored slice pass `plan --exclude codex` (tendcf's rule counts only Fable or Argon then).
+# for a Codex-authored slice pass `plan --exclude codex` (tendcf's rule counts only Fable or Neon/Carbon then).
 [dispatch.repo_overrides.tendcf]
-frontier_order = ["codex", "claude", "antigravity-argon"]
+frontier_order = ["codex", "claude", "antigravity-neon", "antigravity-carbon"]
 
 [dispatch.repo_overrides.nix2cf.estimate_floor]
 "codex:frontier" = 20.0
@@ -477,40 +479,6 @@ shares_pool = "cursor"
 max_parallel = 2
 models = { code = "claude-sonnet-5-5", bulk = "claude-haiku-5-5", mechanical = "claude-haiku-5-5", research = "claude-sonnet-5-5" }
 
-# The Gemini 4 Argon window (Google AI Pro until 2026-11-21; on the Ultra 20x plan every Gemini model, Argon included, draws the one shared
-# `google:gemini` pool and this row has no reading of its own, docs/dated-quota-overrides.md 1.2/1.3): the frontier FALLBACK, and since 2026-11-16 a research
-# pool too (research 24, behind cursor, zai and cursor-cloud as well as behind codex/claude via
-# `fallback_after`). Both roles share one Google plan window, so Argon research competes with Argon
-# frontier. Retired with the
-# agy TUI on 2026-11-06 and restored 2026-11-07 (slim-down E7) on Paseo's antigravity provider, because tendcf and nix2cf
-# review route 3 (written as `acp-dispatch antigravity --model gemini-4-argon --kind frontier` in their AGENTS.md; the
-# shim is gone, 2026-11-14, and those files still need updating) needs a frontier row: without one `route_agent.py plan` refuses it as ineligible. aiuse reports the window as pool family `gemini_argon`
-# (antigravity/gemini_argon). `fallback_after` gates EVERY requested kind, not only `frontier`, and it blocks Argon only
-# while BOTH codex and claude can take the requested kind; if either cannot, Argon enters the candidates. Once admitted,
-# structural sorting places it behind any named predecessor still in the candidate list, and `fallback_kinds` makes
-# it a last resort behind every other research pool as well. Both roles spend the same weekly window; a fallback with
-# no fresh reading is never used. No launcher applies the fallback predicate
-# itself (the acp-dispatch shim that once could is gone): the lead dispatches Argon only when `route_agent.py plan` names it.
-[[service]]
-name = "antigravity-argon"
-cli = "antigravity (Gemini 4 Argon; frontier fallback behind codex's newest astra and Fable; research behind every other research pool)"
-good_at = { frontier = 5, research = 24 }
-billing = "subscription"
-note = "Gemini 4 Argon, Google AI Pro window until 2026-11-21 (Ultra 20x since: one shared google:gemini pool, no Argon reading, so this row fails closed); up to 512K context in Antigravity (1M is the API figure); own weekly window; frontier fallback (blocked while both codex and claude can, operator 2026-10-31) and a last-resort research pool since 2026-11-16, both out of that one window"
-judgment_tier = true
-pool = ["antigravity", "gemini_argon"]
-fallback_after = ["codex", "claude"]
-# research is a structural last resort too: rank 24 orders equal-pressure candidates but
-# cannot beat a usable pool that is merely headroom-penalised (r8 A7).
-fallback_kinds = ["research"]
-window = "Gemini 4 Argon weekly"
-max_parallel = 1
-access = "cli-only"
-agent = "antigravity"
-# Paseo's antigravity provider exposes bare model ids with `thinkingOptionIds` (`paseo provider models antigravity`:
-# `gemini-4-argon` + `thinkingOptionIds: ["low", "medium", "high", "xhigh"]`), so `--effort high` maps to `--thinking high`.
-models = { frontier = "gemini-*-argon --effort high", research = "gemini-*-argon --effort high" }
-
 [[service]]
 name = "antigravity-neon"
 cli = "antigravity (Gemini 4 Neon at high: frontier r3, judgment r2, ui-automation r2, research r11, code r13)"
@@ -519,7 +487,7 @@ cli = "antigravity (Gemini 4 Neon at high: frontier r3, judgment r2, ui-automati
 # research r11 competes on rank). Added 2026-11-19 at argon's ranks.
 good_at = { frontier = 3, judgment = 2, code = 13, research = 11, ui-automation = 2 }
 billing = "subscription"
-note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model. A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21), canary max=1 until a turn succeeds."
+note = "Gemini 4 Neon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); Google AI Ultra 20x since 2026-11-21: one shared google:gemini 5-hour + weekly window for every Gemini model (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). A normal frontier, judgment, code, research and ui-automation pool (operator 2026-11-21), canary max=1 until a turn succeeds."
 judgment_tier = true
 pool = ["antigravity", "gemini"]
 window = "Gemini 5-hour"
@@ -527,6 +495,20 @@ max_parallel = 1
 access = "cli-only"
 agent = "antigravity"
 models = { frontier = "gemini-*-neon --effort high", judgment = "gemini-*-neon --effort high", code = "gemini-*-neon --effort high", research = "gemini-*-neon --effort high", ui-automation = "gemini-*-neon --effort high" }
+
+[[service]]
+name = "antigravity-carbon"
+cli = "antigravity (Gemini 4 Carbon at high: frontier r4, judgment r5, research r15)"
+good_at = { frontier = 4, judgment = 5, research = 15 }
+billing = "subscription"
+note = "Gemini 4 Carbon at high effort, up to 512K context in Antigravity (1M is the Gemini API figure); shares the google:gemini 5-hour + weekly window with antigravity-neon on Google AI Ultra 20x (2026-11-30: only Neon and Carbon remain in Antigravity Gemini pool routing; non-Gemini claude_gpt pool unaffected). Ranked behind Neon for everyday efficiency (~32% higher token cost per task), selectable for deep architecture, security and research slices."
+judgment_tier = true
+shares_pool = "antigravity-neon"
+window = "Gemini 5-hour"
+max_parallel = 1
+access = "cli-only"
+agent = "antigravity"
+models = { frontier = "gemini-*-carbon --effort high", judgment = "gemini-*-carbon --effort high", research = "gemini-*-carbon --effort high" }
 
 [[service]]
 name = "clinepass"

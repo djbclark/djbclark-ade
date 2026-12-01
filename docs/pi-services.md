@@ -49,17 +49,19 @@ subscription balance state, not a login or extension failure.
 
 ## Antigravity through Pi
 
-2026-11-08: `pi-antigravity` was installed normally, Google OAuth completed, and
+2026-11-08 (historical — Pi Antigravity was turned off on 2026-11-21, below):
+`pi-antigravity` was installed normally, Google OAuth completed, and
 `antigravity/gemini-3.8-flash` completed a bounded native Pi read/write task.
-The provider uses its own normal Google sign-in; this does not convert the
-Google subscription into Gemini API-key credits. Do not count the Pi client as
-a second Google AI Pro allowance. Treat its use as sharing subscription capacity
-with the native `antigravity-argon` gated frontier fallback until account and
-model-window quota mapping establish otherwise; manual Pi work can consume
-headroom needed by that fallback. The basic check did not verify separate
-Flash/Argon windows. The check does not establish
-continuation/resume reliability, comparative coding quality, every model's
-entitlement, or a measured subscription debit.
+The provider used its own normal Google sign-in rather than converting the
+Google subscription into Gemini API-key credits, so the Pi client could not be
+counted as a second Google AI Pro allowance. At the time, its use shared
+subscription capacity with Paseo's then-active `antigravity-argon` frontier
+fallback (retired 2026-11-30; current native Antigravity routing uses only
+`antigravity-neon` and `antigravity-carbon`), meaning manual Pi work could
+consume shared Gemini headroom, and that 2026-11-08 check did not verify
+whether Flash and Argon had separate windows, continuation/resume reliability,
+comparative coding quality, every model's entitlement, or a measured
+subscription debit.
 
 The installed package reports a TypeBox dependency warning under Pi 1.5.
 The issue is tracked upstream in
@@ -69,7 +71,7 @@ The provider loaded and the task succeeded despite the warning; it was neither
 suppressed nor fixed by editing the installed package. Keep optional search and
 image resources disabled unless separately chosen.
 
-2026-11-21 (operator): Antigravity is off Pi. "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in paseo." `[pools.antigravity] accepted = false` in `config/pi-pool-acceptance.toml`, `route_agent.provider_models("pi")` drops every `antigravity/*` id (`PI_EXCLUDED_NAMESPACES`), `bin/pi_defaults.py` skips one, and no Pi `[[service]]` names one; all Antigravity routing is the `antigravity-neon` and `antigravity-argon` services on Paseo's native `antigravity` provider (`docs/model-routing.md` B7, B7a). The paragraph below is the 2026-11-19 evidence, kept as history.
+2026-11-21 (operator): Antigravity is off Pi. "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in paseo." `[pools.antigravity] accepted = false` in `config/pi-pool-acceptance.toml`, `route_agent.provider_models("pi")` drops every `antigravity/*` id (`PI_EXCLUDED_NAMESPACES`), `bin/pi_defaults.py` skips one, and no Pi `[[service]]` names one; as of 2026-11-30, all Antigravity routing is the `antigravity-neon` and `antigravity-carbon` services on Paseo's native `antigravity` provider (`docs/model-routing.md` B7, B7a; `antigravity-argon` retired 2026-11-30). The paragraph below is the 2026-11-19 evidence, kept as history.
 
 Grok remains a manual service path. Antigravity was accepted for automatic routing
 since 2026-11-19 (`config/pi-pool-acceptance.toml`), on this evidence: a fresh

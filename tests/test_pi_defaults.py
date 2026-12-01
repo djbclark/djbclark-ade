@@ -175,18 +175,18 @@ def test_pi_dispatch_is_a_native_paseo_launch(service, model, thinking):
 
 def test_no_pi_pool_resolves_to_an_antigravity_model():
     """Operator 2026-11-21: antigravity work goes only through Paseo's native `antigravity` provider, never Pi."""
-    models = [*MODELS, "antigravity/gemini-4-neon", "antigravity/gemini-4-argon"]
-    quota = {"cursor": reading(90), "zai": reading(80), "antigravity-neon": reading(99), "antigravity-argon": reading(99)}
+    models = [*MODELS, "antigravity/gemini-4-neon", "antigravity/gemini-4-carbon"]
+    quota = {"cursor": reading(90), "zai": reading(80), "antigravity-neon": reading(99), "antigravity-carbon": reading(99)}
     for kind in router.KINDS:
         out = defaults.choose(kind, models, quota=quota, age=0)
         assert not str(out.get("model_id") or "").startswith("antigravity/"), (kind, out)
-        assert out.get("service") not in {"antigravity-neon", "antigravity-argon"}, (kind, out)
+        assert out.get("service") not in {"antigravity-neon", "antigravity-carbon"}, (kind, out)
     for svc in router.SERVICES:
         if svc.acp_agent == "pi" and not router.is_never_routed(svc.name):
             for model in svc.models.values():
                 assert not router.pi_excluded(model.split()[0]), (svc.name, model)      # the one case-insensitive check
     # the native provider rows are the antigravity pools
-    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-argon", "antigravity-neon"}
+    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-neon", "antigravity-carbon"}
 
 
 def test_pi_defaults_skips_a_pool_whose_model_is_antigravity_even_when_pi_lists_it(monkeypatch):

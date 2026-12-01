@@ -460,8 +460,9 @@ class Scanner:
         mapped = map_agent_to_provider(provider, model)
         if provider == "antigravity":
             lower = model.lower()
-            family = ("gemini_argon" if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-argon", lower) else
-                      "gemini" if lower.startswith("gemini-") else
+            if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-argon", lower):
+                return None
+            family = ("gemini" if lower.startswith("gemini-") else
                       "claude_gpt" if lower.startswith(("claude-", "gpt-")) else None)
             mapped = (provider, family) if family else None
         if mapped is None:

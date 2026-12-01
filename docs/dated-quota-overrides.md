@@ -51,7 +51,7 @@ No quota was spent by this slice: the per-model calls above were aiuse-79's, and
 |---|---|---|---|
 | Gemini 4 Neon | `google:gemini`: Gemini 5-hour + Gemini weekly (shared) | 1.1 item 2.2 (joint read), item 1, Google's single "Gemini Models" meter | high for "shared pool, no own window"; medium for its share (joint read only) |
 | Gemini 4 Carbon | same shared Gemini pool | same; Ultra-only | high / medium as Neon |
-| Gemini 4 Argon | same shared Gemini pool **on Ultra**. On Pro (12:13Z the same day) it also had its own `Gemini 4 Argon weekly`, now gone | 1.1 items 1, 2.1, 2.2 | high that no Argon window is reported now; whether it comes back is unknown |
+| Gemini 4 Argon | same shared Gemini pool **on Ultra**. On Pro (12:13Z the same day) it also had its own `Gemini 4 Argon weekly`, now gone | 1.1 items 1, 2.1, 2.2 | high; **retired from `agy models` and `antigravity-argon` removed 2026-11-30** |
 | Gemini 4 Hydrogen | same shared Gemini pool | 1.1 item 2.2 | high / medium as Neon |
 | Orchestrator | no window of its own. It draws what its planner and executor draw: Gemini only with the default Neon (or Carbon, Argon) + Hydrogen; **both** pools with an Opus 5.5 planner or a Sonnet 5.5 executor | Google's Orchestrator section only; never called | medium (from the docs) |
 | Gemini 3.8 Flash | shared Gemini pool | 12:13Z call on Pro moved Gemini 5-hour; aiuse `models_hint`; not called on Ultra | medium-high |
@@ -68,12 +68,12 @@ Neither Google pool is Anthropic's. aiuse keeps `google:claude_gpt` apart from `
 (`antigravity-pools.md`, "Two different Claude products"). No measurement here proves that an Opus call through agy
 leaves the Anthropic windows unmoved. Google's billing and aiuse's model say it does.
 
-### 1.3 What that means for the repo today (findings, not fixed here)
+### 1.3 What that meant on 2026-11-21 (historical findings; `antigravity-argon` removed 2026-11-30)
 
 1. `config/ade.toml` `antigravity-argon` (`pool = ["antigravity", "gemini_argon"]`, `window = "Gemini 4 Argon weekly"`)
    has no reading on Ultra. As a fallback with no fresh reading it fails closed. On 2026-11-21
    `route_agent.py show` printed no `antigravity-argon` line at all. Its note and Neon's still say "Google AI Pro
-   plan".
+   plan". *(Resolved 2026-11-30: `antigravity-argon` was removed when Argon retired; `antigravity-neon` and `antigravity-carbon` share `google:gemini` with Ultra 20x / 512K notes.)*
 2. `antigravity-neon` read `unknown (unmeasured/stale)` in the same `show`. aiuse had `google:gemini` at 98% left
    but 11 minutes old, past the 10-minute fresh limit, while the 15-minute query gate allows only 15-minute
    freshness. Worker d4a88209 owns that stale-reading fix.
@@ -322,7 +322,7 @@ step is a config PR.
    rule 1) the convention you want, or Pacific midnight?
 4. The `antigravity-argon` row has no reading on Ultra (no Argon window). Retire it, or repoint it to the shared
    Gemini pool beside Neon? And should the "Google AI Pro" and "1M context" notes on both rows be corrected (Ultra
-   20x; Google says Neon is up to 512K)?
+   20x; Google says Neon is up to 512K)? *(Resolved 2026-11-30: `antigravity-argon` retired and removed; `antigravity-neon` and `antigravity-carbon` route on the shared `google:gemini` pool with Ultra 20x / 512K notes.)*
 5. Should dated `good_at` (rank) changes exist at all, and must every one carry `operator_approved`?
 6. For section 3: is Google's Claude/GPT pool acceptable as a Claude Sonnet/Opus 5.5 relief pool for your own repos
    (`code`, `research`; never judgment or adversary)? And can you confirm that agy's **AI Credit Overages** setting

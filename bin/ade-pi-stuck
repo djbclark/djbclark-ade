@@ -156,7 +156,6 @@ POOL_TO_ACCOUNT = {
     "anthropic:subscription": "anthropic",
     "anthropic:fable": "anthropic",
     "google:gemini": "google",
-    "google:gemini_argon": "google",
     "clinepass:default": "clinepass",
     "venice:default": "venice",
     "rfab:default": "rfab",

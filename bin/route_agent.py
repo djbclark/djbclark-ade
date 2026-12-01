@@ -254,7 +254,7 @@ class Service:
     # Kinds that need a plentiful quota: eligible only while the pool's tightest window holds at
     # least PLENTY_MIN percent ([routing].plenty_min). Codex's everyday kinds (operator 2026-10-25).
     plenty_kinds: tuple[str, ...] = ()
-    # Services this one is a FALLBACK behind (Gemini 4 Argon behind codex and claude, operator 2026-10-31): it is used
+    # Services this one is a FALLBACK behind (formerly Gemini 4 Argon behind codex and claude, 2026-10-31; retired 2026-11-30): it is used
     # only while at least ONE named service is short (not usable: see pool_usable), never while all of them could take
     # the kind, whatever its score. route() applies this predicate (`fallback_block`); acp-dispatch, deleted 2026-11-14, once applied it too, so no launcher re-checks it now. A per-wave
     # cap or an `exclude` does not make a named service short. A fallback with no fresh reading fails closed.
@@ -265,7 +265,7 @@ class Service:
     # rank + headroom pressure + pace penalty, so a "weak" rank still wins against
     # a usable pool that is merely penalised (2026-11-16, r5 A6).
     fallback_kinds: tuple[str, ...] = ()
-    # The aiuse window label that bounds this pool, named in a refusal when its reading is missing ("Gemini 4 Argon weekly").
+    # Optional aiuse window label that bounds this pool, named in a refusal when its reading is missing.
     window: str = ""
 
     @property
@@ -1072,6 +1072,88 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
         if svc.name in off:
             return f"{svc.name}: Pi pool not accepted for automatic routing (config/pi-pool-acceptance.toml)"
     return None
+
+
+def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
+    """Live `discover(quota)` services plus any curated `SERVICES` entries `discover` filtered out (e.g. `never_route` parents)."""
+    live = list(discover(quota or {}))
+    seen = {s.name for s in live}
+    missing = [s for s in SERVICES if s.name not in seen]
+    return (*live, *missing)
+
+
+AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
+    ("google", "gemini"): ("antigravity", "gemini"),
+    ("openai", "codex"): ("codex", "default"),
+    ("anthropic", "subscription"): ("claude", "default"),
+    ("anthropic", "claude_api"): ("omp", None),
+    ("opencode", "go"): ("opencode-go", None),
+}
+
+
+def shared_pool_peers(names: set[str] | frozenset[str],
+                      services: list[Service] | tuple[Service, ...] | None = None,
+                      *, strict: bool = False) -> set[str]:
+    """Expand `names` with every `shares_pool` parent and sibling service sharing the same quota pool.
+
+    Accepted spellings: a service name (`antigravity-neon`, `cursor`), a `<service>:<family>` or
+    `<provider>:<family>` router pool pair (`antigravity:gemini`, `codex:default`, `claude:default`,
+    `cursor:third_party`, `cursor:auto`, or `<service>:default` for single-pool services), a canonical
+    `aiuse` `pool_id` (`google:gemini`, `openai:codex`, `anthropic:subscription`, `anthropic:claude_api`,
+    `opencode:go`), or an unambiguous single-pool provider/agent name (`antigravity`, `claude`, `codex`, `zai`)."""
+    svcs = SERVICES if services is None else tuple(services)
+    by_name = {s.name: s for s in svcs}
+    if not names:
+        return set()
+    seed: set[str] = set()
+    for raw in sorted(names):
+        if raw in by_name:
+            seed.add(raw)
+            continue
+        sep = ":" if ":" in raw else ("/" if "/" in raw else "")
+        if sep:
+            prov, fam = raw.split(sep, 1)
+            prov_norm, fam_norm = AIUSE_POOL_ID_ALIASES.get((prov, fam), (prov, fam))
+            matched = [
+                s.name for s in svcs
+                if (fam_norm is not None and (
+                    s.pool == (prov_norm, fam_norm)
+                    or (s.name == prov_norm and s.pool_family == fam_norm)
+                    or (fam_norm == "default" and s.name == prov_norm and s.pool is None
+                        and not s.pool_family and not s.shares_pool)
+                ))
+                or (fam_norm is None and s.name == prov_norm and s.pool is None
+                    and not s.pool_family and not s.shares_pool)
+            ]
+            if matched:
+                seed.update(matched)
+                continue
+            if strict:
+                raise ValueError(f"--exclude-pool: unknown pool {raw!r}")
+            seed.add(raw)
+            continue
+        prov_svcs = [s for s in svcs if not s.retired and ((s.pool and s.pool[0] == raw) or s.acp_agent == raw)]
+        prov_roots = {(s.shares_pool or s.name) for s in prov_svcs}
+        if len(prov_roots) == 1:
+            seed.update(s.name for s in prov_svcs)
+            continue
+        if strict:
+            if len(prov_roots) > 1:
+                raise ValueError(
+                    f"--exclude-pool: ambiguous provider {raw!r} spans multiple pools "
+                    f"({', '.join(sorted(prov_roots))}); name a service or <provider>:<family>"
+                )
+            raise ValueError(f"--exclude-pool: unknown service or pool {raw!r}")
+        seed.add(raw)
+    roots = set()
+    for n in list(seed):
+        svc = by_name.get(n)
+        roots.add(svc.shares_pool if svc and svc.shares_pool else n)
+    out = set(seed) | {r for r in roots if r in by_name}
+    for s in svcs:
+        if s.shares_pool and (s.shares_pool in out or s.shares_pool in roots):
+            out.add(s.name)
+    return out
 
 
 def operator_disabled(path: Path | None = None) -> set[str]:
@@ -2821,28 +2903,35 @@ def quality_best(kind: str, services: list[Service],
 
 
 def profile_skips(kind: str, quota: dict[str, Any] | None = None,
-                  exclude: frozenset[str] | set[str] = frozenset()) -> list[str]:
+                  exclude: frozenset[str] | set[str] = frozenset(),
+                  exclude_pools: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Pools that can take `kind` but have no model profile for it (what `route` passes over), e.g.
     `herdr-generic skipped: no model profile for bulk`."""
-    return [f"{s.name} skipped: no model profile for {kind}" for s in discover(quota or {})
-            if s.eligible(kind, quota) and s.name not in exclude and not s.models.get(kind)]
+    svcs = list(discover(quota or {}))
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
+    return [f"{s.name} skipped: no model profile for {kind}" for s in svcs
+            if s.eligible(kind, quota) and s.name not in excluded and not s.models.get(kind)]
 
 
 def unrouted_why(kind: str, quota: dict[str, Any] | None = None,
-                 exclude: frozenset[str] | set[str] = frozenset()) -> str:
+                 exclude: frozenset[str] | set[str] = frozenset(),
+                 exclude_pools: frozenset[str] | set[str] = frozenset()) -> str:
     """Why route() found nothing for `kind`, for plan's queued line (naming the pools passed over for lacking a profile)."""
-    text = _unrouted_why(kind, quota, exclude)
-    skips = profile_skips(kind, quota, exclude)
+    text = _unrouted_why(kind, quota, exclude, exclude_pools=exclude_pools)
+    skips = profile_skips(kind, quota, exclude, exclude_pools=exclude_pools)
     return f"{text} ({'; '.join(skips)})" if skips else text
 
 
 def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
-                  exclude: frozenset[str] | set[str] = frozenset()) -> str:
+                  exclude: frozenset[str] | set[str] = frozenset(),
+                  exclude_pools: frozenset[str] | set[str] = frozenset()) -> str:
     gap = QUALITY_MAX_RANK_GAP.get(kind)
     fable = fable_wait_why((quota or {}).get("claude")) if kind == "frontier" else None
     if fable:
         return fable
-    best = quality_best(kind, list(discover(quota or {})), exclude, quota, need_profile=True)
+    svcs = list(discover(quota or {}))
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
+    best = quality_best(kind, svcs, excluded, quota, need_profile=True)
     if gap is None or best is None:
         # "no room" would be a lie when no pool profiles the kind at all: `github` and
         # `realtime-web` lost their only pools with copilot and the Grok CLI (2026-11-06/07),
@@ -3008,8 +3097,8 @@ FRONTIER_HISTORY_TTL = 30.0
 
 
 def frontier_model_tokens() -> list[str]:
-    """Union of [dispatch].frontier_models (untiered extras such as gemini-4-argon) and
-    every spelling/alias of each tiered vendor's frontier role from config/model-tiers.toml."""
+    """Union of [dispatch].frontier_models and every spelling/alias of each tiered
+    vendor's frontier role from config/model-tiers.toml."""
     toks: list[str] = []
     seen: set[str] = set()
     for tok in list((POLICY.get("dispatch") or {}).get("frontier_models") or []) + list(
@@ -3046,10 +3135,10 @@ def is_frontier_slice_model(model: str | None) -> bool:
 
 
 def _frontier_slice_only(svc: Service, kind: str) -> bool:
-    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, cursor-grok), not as a
-    `frontier_models` model (Astra, Fable, Argon)? Only for kind `frontier`. `route` keeps such a pool behind every frontier_models
+    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, Carbon, cursor-grok), not as a
+    `frontier_models` model (Astra, Fable)? Only for kind `frontier`. `route` keeps such a pool behind every frontier_models
     pool with room, whatever the pressure, burn bonus or pace penalty says (adversary PR 899 MED-1 rounds 1 and 2, 2026-11-21: the
-    3-point pace penalty on a hot Astra pool, or the 4-point burn bonus, otherwise carried the hardest slice to an r3/r5/r6 pool)."""
+    3-point pace penalty on a hot Astra pool, or the 4-point burn bonus, otherwise carried the hardest slice to an r3/r4/r6 pool)."""
     if kind != "frontier":
         return False
     model = svc.models.get("frontier", "")
@@ -3057,10 +3146,9 @@ def _frontier_slice_only(svc: Service, kind: str) -> bool:
 
 
 def _frontier_tail(svc: Service, kind: str) -> bool:
-    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, cursor-grok) or the Argon
-    fallback? `route` sorts the tail behind every other frontier pool that has room and orders it by static rank, not pressure:
-    Neon (r3), antigravity-argon (r5), cursor-grok (r6) (operator ruling 2026-11-21 via /steps: after PR 899, with Fable short and
-    codex out, Argon goes BEFORE Grok)."""
+    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, Carbon, cursor-grok) or a
+    `fallback_after` pool? `route` sorts the tail behind every other frontier pool that has room and orders it by static rank,
+    not pressure: Neon (r3), antigravity-carbon (r4), cursor-grok (r6) (2026-11-30: Neon and Carbon only in Antigravity Gemini)."""
     return kind == "frontier" and (_frontier_slice_only(svc, kind) or bool(svc.fallback_after))
 
 
@@ -3196,7 +3284,7 @@ def repo_floors(repo: str | None) -> dict[str, float]:
 
 def repo_frontier_order(repo: str | None) -> tuple[str, ...]:
     """`[dispatch.repo_overrides.REPO] frontier_order` of `repo` (a repository's declared frontier reviewer order, rt-01
-    2026-11-14: tendcf's standing rule 3, Astra then Fable then Argon), () for any other repo. Names are validated at load
+    2026-11-14; updated 2026-11-30: tendcf's order is Astra, Fable, Neon, Carbon), () for any other repo. Names are validated at load
     (`_check_frontier_orders`)."""
     if not repo:
         return ()
@@ -3218,6 +3306,67 @@ def estimate_floor(svc: Service, kind: str, info: dict[str, Any], repo: str | No
     return (base if base is not None else 0.0), None
 
 
+def _window_sample_counts(rows: list[dict[str, Any]], labels: set[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        win = row.get("measured_usage_windows")
+        if not isinstance(win, dict):
+            continue
+        for label, used in win.items():
+            if label in labels and used is not None:
+                try:
+                    float(used)
+                except (TypeError, ValueError):
+                    continue
+                counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _scalar_pcts(rows: list[dict[str, Any]]) -> list[float]:
+    out: list[float] = []
+    for row in rows:
+        val = row.get("measured_usage_pct")
+        if val is not None:
+            try:
+                out.append(float(val))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _fits_rows(rows: list[dict[str, Any]], floor: float, cap: float | None,
+               left: float, windows: dict[str, Any]) -> bool:
+    per_window = {k: v for k, v in estimate_windows_from_rows(rows, floor, list(windows), cap).items()
+                  if windows.get(k) is not None}
+    if per_window:
+        return window_fit(per_window, windows)[0] is None
+    return left >= estimate_from_history(_scalar_pcts(rows), floor, cap=cap)
+
+
+def _parent_uncalibrated_fits(parent_rows: list[dict[str, Any]], rows: list[dict[str, Any]],
+                              floor: float, cap: float | None, left: float, windows: dict[str, Any]) -> bool:
+    if not parent_rows:
+        return True
+    if windows:
+        own_counts = _window_sample_counts(rows, set(windows))
+        uncalibrated = {k: v for k, v in windows.items() if own_counts.get(k, 0) < 3}
+        if not uncalibrated:
+            return True
+        parent_per_window = {
+            k: v for k, v in estimate_windows_from_rows(parent_rows, floor, list(uncalibrated), cap).items()
+            if uncalibrated.get(k) is not None
+        }
+        if parent_per_window:
+            return window_fit(parent_per_window, uncalibrated)[0] is None
+        if len(_scalar_pcts(rows)) >= 3:
+            return True
+        est = estimate_from_history(_scalar_pcts(parent_rows), floor, cap=cap)
+        return all(float(rem) >= est for rem in uncalibrated.values())
+    if len(_scalar_pcts(rows)) >= 3:
+        return True
+    return _fits_rows(parent_rows, floor, cap, left, windows)
+
+
 def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: float = 15.0, repo: str | None = None) -> bool:
     """Would the deleted acp-dispatch have admitted a `kind` slice onto `svc` given its reading `info` (remaining, windows)? The router floor, and
     for EVERY service and kind (floor or none, measured or not) the same fit acp-dispatch applied (history, 2026-11-14): each window's measured
@@ -3229,7 +3378,10 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     sent from a task with 3+ own measured slices can be estimated differently), as was a slice's in-flight reservation (acp-dispatch's, now gone). The
     verdict also assumes the slice is routed with the model and effort `plan` prints (`models.KIND`, `--effort high`): a
     dispatch without `--effort` filters the history on no effort and can read other rows (2026-11-01 live: median 12 and a
-    5-hour estimate of 100, against 2 and 73), so route with the effort `plan` prints."""
+    5-hour estimate of 100, against 2 and 73), so route with the effort `plan` prints. For a same-adapter `shares_pool` peer
+    (e.g. `antigravity-carbon` on `antigravity-neon`'s `google:gemini` window), any window (or scalar reading when no windows
+    are present) with fewer than three comparable measurements of `svc`'s own also inherits the parent's measured history for
+    that kind so an uncalibrated costlier tier cannot bypass the parent's measured window fit."""
     left = info.get("remaining")
     if left is None:
         return True
@@ -3238,12 +3390,19 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     floor, cap = estimate_floor(svc, kind, info, repo)
     rows = kind_rows(svc, kind, info)
     windows = {k: v for k, v in (info.get("windows") or {}).items() if v is not None}
-    per_window = {k: v for k, v in estimate_windows_from_rows(rows, floor, list(windows), cap).items()
-                  if windows.get(k) is not None}
-    if per_window:
-        return window_fit(per_window, windows)[0] is None
-    pcts = [float(r["measured_usage_pct"]) for r in rows if r.get("measured_usage_pct") is not None]
-    return left >= estimate_from_history(pcts, floor, cap=cap)
+    if not _fits_rows(rows, floor, cap, left, windows):
+        return False
+    if svc.shares_pool:
+        parent = BY_NAME.get(svc.shares_pool)
+        if parent is not None and parent.acp_agent == svc.acp_agent and parent.models.get(kind):
+            parent_floor, parent_cap = estimate_floor(parent, kind, info, repo)
+            parent_rows = kind_rows(parent, kind, info)
+            if not _parent_uncalibrated_fits(
+                parent_rows, rows, max(floor, parent_floor),
+                cap if cap is not None else parent_cap, left, windows,
+            ):
+                return False
+    return True
 
 
 def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom: float = 15.0,
@@ -3281,7 +3440,9 @@ def fallback_block(svc: Service, kind: str, quota: dict[str, Any], *, services: 
 
 def route(kind: str, *, quota: dict[str, Any] | None = None,
           min_headroom: float = 15.0,
-          exclude: frozenset[str] | set[str] = frozenset(), repo: str | None = None,
+          exclude: frozenset[str] | set[str] = frozenset(),
+          exclude_pools: frozenset[str] | set[str] = frozenset(),
+          repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
           scope_repo: str | None = None, role: str | None = None) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
@@ -3295,8 +3456,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     static TOML flag when waste is unknown), and a pace_penalty when the
     binding window is burning ahead of schedule.
 
-    `exclude` names services to skip (full for this wave, or just failed). `avoid` (route_adjust holds) skips
-    candidates the same way but, unlike `exclude`, does not move the quality band's anchor.
+    `exclude` names individual services to skip (full for this wave, or an unlaunchable/held slot). `exclude_pools`
+    names services whose entire shared quota pool (parent and `shares_pool` siblings, via `shared_pool_peers`) must be
+    skipped after a shared-quota refusal. `avoid` (route_adjust holds) skips candidates without moving the quality
+    band's anchor.
 
     `scope_repo` is the repository of the slice's --cwd (`repo_of`; never the `repo` name, which only selects
     `[dispatch.repo_overrides]`), which `candidate_block` reads for
@@ -3309,7 +3472,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     services = list(discover(quota))
     role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
-    best = quality_best(kind, services, frozenset(exclude) | barred.keys(), quota,
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
+    best = quality_best(kind, services, frozenset(excluded) | barred.keys(), quota,
                         need_profile=need_profile, role_allowed=role_allowed)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
     by_name = {s.name: s for s in services}
@@ -3326,7 +3490,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             continue
         has_profile = bool(svc.models.get(kind))
         profiled = profiled or has_profile     # counted before exclude/avoid: a full, held or disabled profiled pool still queues
-        if svc.name in exclude or svc.name in avoid:
+        if svc.name in excluded or svc.name in avoid:
             continue
         if need_profile and not has_profile:
             skipped.append(f"{svc.name}: no model profile for {kind}")
@@ -3344,7 +3508,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if remaining is not None and not pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
             continue                       # too tight to hand work to, a reserve at its floor, or (frontier) under the slice estimate acp-dispatch demands
         if remaining is None and (svc.reserve_floor or svc.fallback_after):
-            continue                       # a reserve or a fallback with no fresh reading fails closed (review 2026-10-15; Argon 2026-10-31)
+            continue                       # a reserve or a fallback_after pool with no fresh reading fails closed (review 2026-10-15; 2026-10-31)
         # Lower is better. Rank encodes fitness; headroom pulls idle pools up
         # for bulk work and is only a tie-break for judgment, where capability
         # must dominate cost.
@@ -3359,7 +3523,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             pressure = (100.0 - remaining) * weight / 10.0
         rank = svc.rank_for(kind) + pressure
         tags: list[str] = []
-        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, cursor-grok r6): the
+        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, Carbon r4, cursor-grok r6): the
         # bonus (4.0) would lift it above the Astra/Fable tier the policy calls frontier (adversary PR 899 MED-1, 2026-11-21)
         burn_bonus_ok = not _frontier_slice_only(svc, kind)
         waste = expected_waste(remaining, info.get("pace_ratio"),
@@ -3371,7 +3535,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if waste is not None:
             # Reserves keep their floor gate; never boost them to burn unused
             # quota (2026-10-18 review finding 6c).
-            # A fallback (Argon) never outranks a usable pool it sits behind: no bonus either (adversary N1, 2026-11-01).
+            # A fallback_after pool never outranks a usable pool it sits behind: no bonus either (adversary N1, 2026-11-01).
             if waste >= BURN_FIRST_WASTE_MIN and not svc.reserve_floor and not svc.fallback_after and burn_bonus_ok:
                 rank -= BURN_FIRST_BONUS
                 if grant:
@@ -3400,14 +3564,15 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if need_profile and skipped and not profiled:
             # NO pool that can take the kind has a profile: an unprofiled one stays reachable, placeholder and warning intact.
             # A profiled pool that is merely full queues the slice instead (a placeholder line would only be blocked)
-            return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, repo=repo, avoid=avoid,
+            return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude,
+                         exclude_pools=exclude_pools, repo=repo, avoid=avoid,
                          need_profile=False, scope_repo=scope_repo, role=role)
         return None
-    # A fallback (Argon) sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
-    # a tie of rank + pressure + penalties (Codex review of PR 224, round 6: codex 60% left at pace 1.6 scored 5, tied Argon,
-    # and the name broke the tie). The pool must be in `scored`, i.e. take the kind now. A pool a wave cap or an `exclude` took
-    # out is not short on quota, so it does not admit Argon (`fallback_block` reads quota only); Argon is admitted only while a
-    # pool it sits behind is quota-short (docs/model-routing.md B4a; adversary PR 921 r1 MED-1, r2 LOW-1).
+    # A `fallback_after` pool sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
+    # a tie of rank + pressure + penalties (Codex review of PR 224, round 6). The pool must be in `scored`, i.e. take the kind now.
+    # A pool a wave cap or an `exclude` took out is not short on quota, so it does not admit a `fallback_after` pool
+    # (`fallback_block` reads quota only); it is admitted only while a pool it sits behind is quota-short
+    # (docs/model-routing.md B4a; adversary PR 921 r1 MED-1, r2 LOW-1).
     candidates = {s.name for _, s, _, _ in scored}
     # A repo's declared frontier reviewer order (`frontier_order`) sorts the pools that already passed every gate above:
     # listed pools by their position, unlisted ones after them, the score only inside a position. It never admits a pool a
@@ -3417,7 +3582,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     scored.sort(key=lambda t: (any(n in candidates for n in t[1].fallback_after),
                                kind in t[1].fallback_kinds,   # last-resort kinds sort last, whatever the score
                                position.get(t[1].name, len(position)),
-                               _frontier_tail(t[1], kind),   # frontier: Neon, Argon and cursor-grok sort behind every other frontier_models pool that has room
+                               _frontier_tail(t[1], kind),   # frontier: Neon, Carbon and cursor-grok sort behind every other frontier_models pool that has room
                                t[1].rank_for(kind) if _frontier_tail(t[1], kind) else 0.0,   # the tail is ordered by static rank, not by pressure
                                t[0], t[1].name))
     best_score, best, remaining, tags = scored[0]
@@ -3478,7 +3643,9 @@ def canary_pool(svc: Service) -> str | None:
 
 def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          min_headroom: float = 15.0,
-         exclude: frozenset[str] | set[str] = frozenset(), repo: str | None = None,
+         exclude: frozenset[str] | set[str] = frozenset(),
+         exclude_pools: frozenset[str] | set[str] = frozenset(),
+         repo: str | None = None,
          kind_exclude: dict[str, set[str]] | None = None,
          reject: Callable[[str, Choice], str | None] | None = None,
          refusals: list[str | None] | None = None,
@@ -3492,6 +3659,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     again with them allowed, so a hold never strands a kind. `reject(kind, choice)` returns a refusal
     reason or None; a refused slice comes back None, takes no wave slot, and its reason is appended to
     `refusals` (one entry per slice, None when not refused). `scope_repo`: see `route` (the repo of the slices' --cwd).
+    `exclude` skips named services only; `exclude_pools` expands across `shares_pool` parent and siblings.
 
     Greedy in the given order (put the hardest first), honouring each
     service's `max_parallel` so a wave spreads over pools. Slices that
@@ -3501,7 +3669,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     load: dict[str, int] = {}
     canaries: set[str] = set()
     frontier: dict[str, int] = {}
-    full = set(exclude)
+    full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     out: list[tuple[str, Choice | None]] = []
     for kind in kinds:
         skip = full | {s.name for s in discover(quota or {})
@@ -3510,11 +3678,12 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             gate = frontier_gate()
             skip = skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
         held = (kind_exclude or {}).get(kind) or set()
-        choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, avoid=held,
-                       scope_repo=scope_repo, role=role)
+        choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
+                       repo=repo, avoid=held, scope_repo=scope_repo, role=role)
         reason = reject(kind, choice) if reject and choice is not None else None
         if held and (choice is None or reason):
-            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
+            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
+                          repo=repo, scope_repo=scope_repo, role=role)
             retry_reason = reject(kind, retry) if reject and retry is not None else None
             if retry is not None and (choice is None or not retry_reason):
                 choice, reason = retry, retry_reason
@@ -3851,11 +4020,10 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
         # separate OpenAI API prepaid credits (operator ruling + live proof 2026-11-28).
         return "codex", "default"
     if agent == "antigravity":
-        # the Gemini 4 Argon window is its own aiuse pool family; Neon draws the shared Gemini family; other pools not routed
+        # Only Gemini Neon and Carbon are routed on the shared Gemini family (2026-11-30);
+        # non-Gemini (claude_gpt) and retired/unrouted Gemini models (Argon, Hydrogen, Flash, Orchestrator) stay unmapped here.
         m = (model or "").lower()
-        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-argon", m):
-            return "antigravity", "gemini_argon"
-        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-neon", m):
+        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-(?:neon|carbon)(?:-(?:low|medium|high|xhigh))?(?:$|\s)", m):
             return "antigravity", "gemini"
         return None
     if agent == "opencode":
@@ -3877,6 +4045,12 @@ def dispatch_service_name(agent: str, model: str | None) -> str:
     mapping = map_agent_to_provider(agent, model)
     if mapping is None:
         return "" if agent == "pi" else (agent or "?")
+    if (
+        agent == "antigravity"
+        and re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-carbon(?:-(?:low|medium|high|xhigh))?(?:$|\s)", (model or "").lower())
+        and "antigravity-carbon" in BY_NAME
+    ):
+        return "antigravity-carbon"
     resolved = pool_service(mapping[0], mapping[1])
     if resolved:
         return resolved
@@ -4237,7 +4411,13 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
         parser.error(f"unknown kind(s) {bad}; choose from {KINDS}")
     if args.slices and len(args.slices) != len(kinds):
         parser.error("--slice must be given once per kind, in --kinds order")   # before the locked write below
-    skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()} | operator_disabled()
+    skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
+    pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
+    try:
+        expanded_pool_skip = shared_pool_peers(pool_skip, _known_services(quota), strict=True)
+    except ValueError as e:
+        parser.error(str(e))
+    skip |= operator_disabled() | expanded_pool_skip
     repo = override_repo_of(args)
     scope_repo = scope_repo_of(args)
     write = cfg["enabled"] and not args.dry_run
@@ -4379,8 +4559,13 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--kinds", required=True,
                     help="comma list, hardest first, e.g. code,code,research,bulk")
     pl.add_argument("--exclude", action="append", default=[],
-                    help="comma list of services to skip (just failed or spent); repeatable. "
-                    "aiuse [disabled_services] are always skipped")
+                    help="comma list of services to skip (named services only; use --exclude-pool after a "
+                    "shared-quota refusal); repeatable. aiuse [disabled_services] are always skipped")
+    pl.add_argument("--exclude-pool", action="append", default=[],
+                    help="comma list of services, unambiguous single-pool providers, or <provider>:<family> / canonical "
+                    "aiuse pool_id tokens (e.g. antigravity-neon, antigravity:gemini, google:gemini, openai:codex, "
+                    "anthropic:subscription, cursor:third_party) to skip together with their shares_pool parent and "
+                    "siblings; repeatable")
     pl.add_argument("--min-headroom", type=float, default=15.0)
     pl.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
     pl.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
@@ -4391,7 +4576,14 @@ def main(argv: list[str] | None = None) -> int:
     ad = sub.add_parser("adjust", help="plan a wave like `plan`, but move kinds off a pool that fell below its "
                         "floor and back once it recovers (hysteresis, state and change log; new launches only)")
     ad.add_argument("--kinds", help="comma list, hardest first, e.g. code,code,research,bulk")
-    ad.add_argument("--exclude", action="append", default=[], help="comma list of services to skip; repeatable")
+    ad.add_argument("--exclude", action="append", default=[],
+                    help="comma list of services to skip (named services only; use --exclude-pool after a "
+                    "shared-quota refusal); repeatable")
+    ad.add_argument("--exclude-pool", action="append", default=[],
+                    help="comma list of services, unambiguous single-pool providers, or <provider>:<family> / canonical "
+                    "aiuse pool_id tokens (e.g. antigravity-neon, antigravity:gemini, google:gemini, openai:codex, "
+                    "anthropic:subscription, cursor:third_party) to skip together with their shares_pool parent and "
+                    "siblings; repeatable")
     ad.add_argument("--min-headroom", type=float, default=15.0)
     ad.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
     ad.add_argument("--json", action="store_true")
@@ -4453,7 +4645,12 @@ def main(argv: list[str] | None = None) -> int:
         if bad:
             parser.error(f"unknown kind(s) {bad}; choose from {KINDS}")
         skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
-        skip |= operator_disabled()
+        pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
+        try:
+            expanded_pool_skip = shared_pool_peers(pool_skip, _known_services(quota), strict=True)
+        except ValueError as e:
+            parser.error(str(e))
+        skip |= operator_disabled() | expanded_pool_skip
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
                     repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role)
         if args.brief and len(args.brief) != len(kinds):

@@ -145,6 +145,137 @@ class TestHoldAndRestore(Base):
         self.assertEqual(res["held"], {})
         self.assertEqual(res["events"][0]["why"], "no acceptable alternative pool")
 
+    def test_hold_extends_to_shares_pool_peers_and_restores_early_when_needed(self):
+        a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity")
+        alias = svc("w8-alias", 2, shares_pool="w8-a", agent="antigravity")
+        with mock.patch.object(r, "discover", return_value=[a, alias, self.b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, self.b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
+            state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)})["state"]
+            t1 = NOW + timedelta(minutes=5)
+            dip_res = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
+                                      state, now=t1)
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in dip_res["events"]],
+                             [("switch", "w8-b"), ("hold", "w8-alias")])
+            state = dip_res["state"]
+            self.assertEqual(state["kinds"]["code"]["last"], "w8-b")
+            self.assertEqual(sorted(state["kinds"]["code"]["held"]), ["w8-a", "w8-alias"])
+            # 18% clears floor (15) but stays below floor + margin (25): w8-alias must also stay held off.
+            in_band = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                      state, now=t1 + timedelta(hours=1))
+            self.assertEqual(self.pools(in_band), ["w8-b"])
+            self.assertEqual(in_band["events"], [])
+            # No acceptable alternative left: soft kind_exclude restores early on w8-alias while keeping w8-a held.
+            early = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                    in_band["state"], exclude={"w8-a", "w8-b"}, now=t1 + timedelta(minutes=61))
+            self.assertEqual(self.pools(early), ["w8-alias"])
+            self.assertEqual(early["held"], {"code": ["w8-a"]})
+            self.assertEqual(early["events"][0]["why"], "no acceptable alternative pool")
+            still_held = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                         early["state"], now=t1 + timedelta(minutes=62))
+            self.assertEqual(self.pools(still_held), ["w8-alias"])
+            self.assertEqual(still_held["held"], {"code": ["w8-a"]})  # better-ranked w8-a stays held off without dwell/hysteresis
+            parent_still_blocked = self.run_adjust(
+                ["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                early["state"], exclude={"w8-alias"}, now=t1 + timedelta(minutes=62),
+            )
+            self.assertEqual(self.pools(parent_still_blocked), ["w8-b"])
+            # Above floor + margin after dwell: restored to w8-a and both holds release.
+            restored = self.run_adjust(["code"], {"w8-a": reading(30), "w8-alias": reading(30), "w8-b": reading(80)},
+                                       in_band["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(restored), ["w8-a"])
+            self.assertEqual(restored["held"], {})
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in restored["events"]],
+                             [("release", "w8-alias"), ("restore", "w8-a")])
+
+    def test_service_specific_child_hold_does_not_avoid_usable_parent(self):
+        a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity")
+        alias = svc("w8-alias", 2, shares_pool="w8-a", agent="antigravity", reserve_floor=25.0)
+        with mock.patch.object(r, "discover", return_value=[a, alias, self.b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, self.b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
+            # Seed last = w8-alias (exclude w8-a temporarily), then drop to 22% (short for w8-alias, fits w8-a).
+            state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)},
+                                    exclude={"w8-a"})["state"]
+            t1 = NOW + timedelta(minutes=5)
+            sw = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
+                                 state, now=t1)
+            self.assertEqual(self.pools(sw), ["w8-a"])
+            self.assertEqual(sw["held"], {"code": ["w8-alias"]})
+            # Now dip BOTH below their floors (10%): both w8-a and w8-alias get independent holds.
+            state2 = self.run_adjust(["code"], {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)},
+                                     exclude={"w8-a"})["state"]
+            both = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
+                                   state2, now=t1)
+            self.assertEqual(self.pools(both), ["w8-b"])
+            self.assertEqual(both["held"], {"code": ["w8-a", "w8-alias"]})
+            # Recover to 28% after dwell: w8-a (>= 15+10) releases and restores; w8-alias (< 25+10) stays held.
+            partial = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
+                                      both["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(partial), ["w8-a"])
+            self.assertEqual(partial["held"], {"code": ["w8-alias"]})
+            # Inside restore margin (28% < 35%), excluding w8-a routes to w8-b rather than dropping w8-alias's hold.
+            keep_alias_held = self.run_adjust(
+                ["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
+                partial["state"], exclude={"w8-a"}, now=t1 + timedelta(minutes=21),
+            )
+            self.assertEqual(self.pools(keep_alias_held), ["w8-b"])
+            self.assertEqual(keep_alias_held["held"], {"code": ["w8-alias"]})
+            # Recover to 36%: w8-alias is released cleanly.
+            full = self.run_adjust(["code"], {"w8-a": reading(36), "w8-alias": reading(36), "w8-b": reading(80)},
+                                   partial["state"], now=t1 + timedelta(minutes=40))
+            self.assertEqual(full["held"], {})
+            self.assertEqual([(e["event"], e["pool"]) for e in full["events"]], [("release", "w8-alias")])
+            # Releasing w8-alias while simultaneously switching from w8-b to never-held w8-a preserves
+            # the release event and logs a score-based switch rather than misreporting a w8-a restore.
+            dip = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
+                                  state, exclude={"w8-a"}, now=t1)
+            self.assertEqual(self.pools(dip), ["w8-b"])
+            rec = self.run_adjust(["code"], {"w8-a": reading(36), "w8-alias": reading(36), "w8-b": reading(80)},
+                                  dip["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(rec), ["w8-a"])
+            self.assertEqual(rec["held"], {})
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in rec["events"]],
+                             [("release", "w8-alias"), ("switch", "w8-a")])
+            self.assertEqual(rec["events"][1]["why"], "better pool by score")
+
+    def test_legacy_hold_without_peers_key_checks_shortfall_and_recovery(self):
+        a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity", reserve_floor=25.0)
+        alias = svc("w8-alias", 2, shares_pool="w8-a", agent="antigravity")
+        with mock.patch.object(r, "discover", return_value=[a, alias, self.b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, self.b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
+            # Legacy hold without "peers_checked" when w8-a dipped to 20% (< 25% reserve_floor, >= 15% peer floor):
+            # migration sees w8-alias was not short and must NOT hold or avoid w8-alias.
+            t1 = NOW + timedelta(minutes=5)
+            legacy_specific = ra.empty_state()
+            legacy_specific["kinds"]["code"] = {
+                "last": "w8-b",
+                "held": {"w8-a": {"since": ra._iso(t1), "remaining": 20.0, "why": "remaining 20% left < floor 25%"}},
+                "refused": None,
+            }
+            res1 = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
+                                   legacy_specific, now=t1 + timedelta(minutes=1))
+            self.assertEqual(self.pools(res1), ["w8-alias"])
+            self.assertEqual(res1["held"], {"code": ["w8-a"]})
+            # Legacy hold without "peers_checked" at 10% (short for BOTH w8-a and w8-alias):
+            # at 18% inside dwell, w8-alias gets its own hold entry and is avoided; at 28% after dwell, w8-alias releases.
+            legacy_shared = ra.empty_state()
+            legacy_shared["kinds"]["code"] = {
+                "last": "w8-b",
+                "held": {"w8-a": {"since": ra._iso(t1), "remaining": 10.0, "why": "remaining 10% left < floor 25%"}},
+                "refused": None,
+            }
+            res2 = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                   legacy_shared, now=t1 + timedelta(minutes=1))
+            self.assertEqual(self.pools(res2), ["w8-b"])
+            self.assertEqual(res2["held"], {"code": ["w8-a", "w8-alias"]})
+            self.assertEqual([(e["event"], e["pool"]) for e in res2["events"]], [("hold", "w8-alias")])
+            res3 = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
+                                   res2["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(res3), ["w8-alias"])
+            self.assertEqual(res3["held"], {"code": ["w8-a"]})
+
     def test_hold_expires(self):
         state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-b": reading(80)})["state"]
         state = self.run_adjust(["code"], {"w8-a": reading(10), "w8-b": reading(80)}, state)["state"]
@@ -489,6 +620,34 @@ class TestCli(Base):
             self.assertEqual(names, ["w8-a", "w8-b", "w8-b"])                          # blind pool: one per wave, alias included
             _, text, _ = self.call("adjust", "--kinds", "code", "--dry-run")
             self.assertIn("canary pool w8-a: max=1", text)
+
+    def test_adjust_exclude_pool_skips_shared_peers_and_rejects_unknown_pool(self):
+        a = svc("w8-a", 1, max_parallel=4, pool=("antigravity", "gemini"), agent="antigravity")
+        alias = svc("w8-alias", 2, max_parallel=4, shares_pool="w8-a", agent="antigravity")
+        b = svc("w8-b", 5, max_parallel=4)
+        self.quota = {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)}
+        with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": b}):
+            for token in ("w8-alias", "google:gemini", "antigravity"):
+                code, out, _ = self.call("adjust", "--kinds", "code", "--exclude-pool", token, "--dry-run", "--json")
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["slices"][0]["service"], "w8-b", token)
+            code, out, _ = self.call("adjust", "--kinds", "code", "--exclude", "w8-a", "--dry-run", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["slices"][0]["service"], "w8-alias")
+            with self.assertRaises(SystemExit) as cm, redirect_stderr(io.StringIO()):
+                r.main(["adjust", "--kinds", "code", "--exclude-pool", "typo-nope"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertEqual(os.listdir(self.tmp.name), [])
+        # Dynamically discovered services (absent from curated SERVICES) also work with --exclude-pool.
+        with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
+             mock.patch.object(r, "SERVICES", (a, alias)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias}):
+            self.quota = {"w8-a": reading(0), "w8-alias": reading(0), "w8-b": reading(80)}
+            code, out, _ = self.call("adjust", "--kinds", "code", "--exclude-pool", "w8-b", "--dry-run", "--json")
+            self.assertEqual(code, 0)
+            self.assertIsNone(json.loads(out)["slices"][0]["service"])
 
     def test_lock_timeout_plans_read_only(self):
         with mock.patch.object(ra, "locked", side_effect=ra.LockBusy("busy")):

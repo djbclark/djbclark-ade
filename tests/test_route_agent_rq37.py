@@ -293,4 +293,4 @@ def test_the_live_shaped_rows_one_account_with_a_fable_window_read_as_before():
 def test_a_repo_with_no_frontier_order_gets_the_empty_order():
     """The default is no order (the score decides); only a repository that declares one gets a sort."""
     assert r.repo_frontier_order(None) == () and r.repo_frontier_order("no-such-repo") == ()
-    assert r.repo_frontier_order("tendcf") == ("codex", "claude", "antigravity-argon")
+    assert r.repo_frontier_order("tendcf") == ("codex", "claude", "antigravity-neon", "antigravity-carbon")

@@ -16,10 +16,10 @@ import route_agent as r  # noqa: E402
 AGY = {
     "antigravity": [
         {"id": "gemini-4-neon", "thinkingOptionIds": ["low", "medium", "high", "xhigh"]},
-        {"id": "gemini-4-argon", "thinkingOptionIds": ["low", "medium", "high", "xhigh"]},
+        {"id": "gemini-4-carbon", "thinkingOptionIds": ["low", "medium", "high"]},
     ]
 }
-AGY_LEGACY = {"antigravity": ["gemini-4-neon-high", "gemini-4-argon-high"]}
+AGY_LEGACY = {"antigravity": ["gemini-4-neon-high", "gemini-4-carbon-high"]}
 CODEX = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-5.6-sol",
          "gpt-6-luna"]
 
@@ -170,7 +170,7 @@ class TestRouteAgentResolution:
         assert r.suggest_model(svc("codex"), "code", {}) == "gpt-6.2-sol --effort medium"
         assert r.suggest_model(svc("codex"), "bulk", {}) == "gpt-6-luna --effort low"
         assert r.suggest_model(svc("antigravity-neon"), "frontier", {}) == "gemini-4-neon --effort high"
-        assert r.suggest_model(svc("antigravity-argon"), "frontier", {}) == "gemini-4-argon --effort high"
+        assert r.suggest_model(svc("antigravity-carbon"), "frontier", {}) == "gemini-4-carbon --effort high"
 
     def test_a_release_during_a_wave_needs_no_config_edit(self, catalog):
         catalog({"codex": ["gpt-6-astra", "gpt-6.1-sol"]})
@@ -236,7 +236,8 @@ class TestRouteAgentResolution:
         assert r.is_frontier_model("gpt-6.2-astra")
         assert r.is_frontier_model("gpt-6-astra")
         assert not r.is_frontier_model("gpt-6.2-sol")
-        assert r.is_frontier_model("gemini-4-argon-high")
+        assert not r.is_frontier_model("gemini-4-argon-high")
+        assert not r.is_frontier_model("gemini-4-carbon-high")
     def test_a_newer_frontier_family_token_does_not_match_a_variant_line(self, catalog):
         assert not r.is_frontier_model("gpt-7-mini-astra")
 
@@ -289,9 +290,9 @@ class TestAdjustAcceptsAServiceOwnFrontierModel:
         assert self.refusal("antigravity-neon", "gemini-5-neon-high") is None          # a newer release, still its own model
 
     def test_other_frontier_models_still_pass(self, catalog):
-        catalog({"codex": CODEX})
+        catalog({"codex": CODEX, **AGY})
         assert self.refusal("codex", "gpt-6.2-astra --effort high") is None
-        assert self.refusal("antigravity-argon", "gemini-4-argon-high") is None
+        assert self.refusal("antigravity-carbon", "gemini-4-carbon-high --effort high") is None
 
     def test_a_cheaper_model_on_a_frontier_ranked_pool_is_still_refused(self, catalog):
         catalog({"codex": CODEX})
@@ -305,23 +306,27 @@ class TestAdjustAcceptsAServiceOwnFrontierModel:
 
     def test_is_frontier_slice_model(self, catalog):
         assert r.is_frontier_slice_model("gemini-4.1-neon-high --effort high")
+        assert r.is_frontier_slice_model("gemini-4-carbon-high --effort high")
         assert r.is_frontier_slice_model("gpt-6.2-astra")
         assert not r.is_frontier_slice_model("gemini-4-flash-high")
         assert not r.is_frontier_slice_model("gemini-4.5-flash-lite-neon-high")
         assert not r.is_frontier_slice_model("")
 
     def test_neon_is_not_a_frontier_model_for_floors_and_gates(self, catalog):
-        """Putting it in `frontier_models` would floor and gate every Neon judgment/code slice as a frontier one."""
+        """Putting it in `frontier_models` would floor and gate every Neon/Carbon judgment/code/research slice as a frontier one."""
         assert not r.is_frontier_model("gemini-4-neon-high")
-        assert r.is_frontier_model("gemini-4-argon-high")
+        assert not r.is_frontier_model("gemini-4-carbon-high")
 
 
 class TestLowRepairs:
     def test_provider_map_follows_the_version(self):
-        for model, want in (("gemini-4-argon-high", "gemini_argon"), ("gemini-5-argon-high", "gemini_argon"),
-                            ("gemini-4.1-neon-high", "gemini"), ("gemini-5-neon-high", "gemini")):
-            assert r.map_agent_to_provider("antigravity", model) == ("antigravity", want), model
-        assert r.map_agent_to_provider("antigravity", "gemini-5-flash-high") is None
+        for model in ("gemini-4.1-neon-high", "gemini-5-neon-high",
+                      "gemini-4-carbon-high", "gemini-5-carbon-high",
+                      "gemini-4-carbon --effort high"):
+            assert r.map_agent_to_provider("antigravity", model) == ("antigravity", "gemini"), model
+        for unrouted in ("gemini-4-argon-high", "gemini-4-hydrogen-high", "gemini-5-flash-high",
+                         "gemini-pro-orchestrator-neon", "gemini-4-neon-high-preview", "claude-opus-5-5"):
+            assert r.map_agent_to_provider("antigravity", unrouted) is None, unrouted
 
     def test_unresolved_family_warns_on_a_placement_less_route_too(self, catalog):
         catalog({})
@@ -387,7 +392,8 @@ class TestUnresolvedFamilyStaysFrontier:
 
     def test_unresolved_family_string_is_still_frontier(self, catalog):
         assert r.is_frontier_model("gpt-*-astra --effort high")
-        assert r.is_frontier_model("gemini-*-argon-high")
+        assert not r.is_frontier_model("gemini-*-argon-high")
+        assert r.is_frontier_slice_model("gemini-*-carbon-high")
         assert not r.is_frontier_model("gpt-*-sol --effort high")
         assert not r.is_frontier_model("gemini-*-neon-high")
 
@@ -478,7 +484,7 @@ class TestCursorGrokRoute:
         # still reachable by rank when the better frontier pools have no room
         for name in ("codex", "claude"):
             q[name] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
-        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # r3 before r4 before the Argon fallback r5
+        assert r.route("frontier", quota=q).service.name == "antigravity-neon"       # tail: Neon r3, Carbon r4, cursor-grok r6
 
     def test_a_hot_astra_pool_still_beats_a_slice_only_frontier_pool(self, catalog):
         """Adversary PR 899 r2 MED-1: the pace penalty (3.0 on frontier) must not carry a frontier slice across the tier line to
@@ -517,38 +523,41 @@ class TestCursorGrokRoute:
         assert r.route("frontier", quota=q, repo="x").service.name == "cursor-grok"
         assert r.route("frontier", quota=q, repo="y").service.name == "codex"
 
-    def test_the_frontier_tail_is_neon_then_argon_then_grok(self, catalog):
-        """Operator ruling 2026-11-21 (/steps): with claude Fable-short and codex out, Argon goes BEFORE Grok; Neon stays first.
+    def test_the_frontier_tail_is_neon_then_carbon_then_grok(self, catalog):
+        """2026-11-30: Antigravity Gemini pool routes Neon (r3) then Carbon (r4), ahead of cursor-grok (r6).
         The tail is ordered by static rank, so pressure cannot swap it."""
         catalog({"cursor": self.CURSOR, "codex": CODEX, **AGY})
 
         def reading(pct):
             return {"remaining": pct, "age_s": 0, "windows": {"weekly": pct}}
         q = {s.name: reading(0.0) for s in r.SERVICES}
-        q.update({"antigravity-neon": reading(100.0), "antigravity-argon": reading(100.0), "cursor-grok": reading(100.0)})
+        q.update({"antigravity-neon": reading(100.0), "antigravity-carbon": reading(100.0), "cursor-grok": reading(100.0)})
         assert r.route("frontier", quota=q).service.name == "antigravity-neon"
         q["antigravity-neon"] = reading(0.0)
-        assert r.route("frontier", quota=q).service.name == "antigravity-argon"
-        q["antigravity-argon"] = reading(0.0)
+        assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
+        q["antigravity-carbon"] = reading(0.0)
         assert r.route("frontier", quota=q).service.name == "cursor-grok"
-        # a thin Argon and a full Grok: pressure does not reorder the tail (Argon still above the 15% floor)
-        q["antigravity-argon"] = reading(20.0)
-        assert r.route("frontier", quota=q).service.name == "antigravity-argon"
+        # a thin Carbon and a full Grok: pressure does not reorder the tail (Carbon still above the 15% floor)
+        q["antigravity-carbon"] = reading(20.0)
+        assert r.route("frontier", quota=q).service.name == "antigravity-carbon"
         q["antigravity-neon"] = reading(20.0)
         assert r.route("frontier", quota=q).service.name == "antigravity-neon"
-        q["antigravity-argon"] = reading(100.0)
+        q["antigravity-carbon"] = reading(100.0)
         assert [r.plan(["frontier"], quota=q)[0][1].service.name] == ["antigravity-neon"]
 
-    def test_a_repo_frontier_order_does_not_lift_the_argon_fallback(self, catalog, monkeypatch):
-        """Adversary PR 911 LOW-1: `fallback_after` sorts ahead of the repo position, so Argon listed first is still behind a codex
-        that has room."""
+    def test_a_repo_frontier_order_does_not_lift_a_fallback_after_service(self, catalog, monkeypatch):
+        """Adversary PR 911 LOW-1: `fallback_after` sorts ahead of the repo position, so a fallback listed first is still behind
+        a codex that has room."""
+        import dataclasses
         catalog({"cursor": self.CURSOR, "codex": CODEX, **AGY})
+        fb = dataclasses.replace(svc("antigravity-carbon"), fallback_after=("codex", "claude"))
+        monkeypatch.setattr(r, "SERVICES", tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES))
         q = {s.name: {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}} for s in r.SERVICES}
-        q["codex"] = q["antigravity-argon"] = {"remaining": 80.0, "age_s": 0, "windows": {"weekly": 80.0}}
-        monkeypatch.setattr(r, "repo_frontier_order", lambda repo: ("antigravity-argon", "codex"))
+        q["codex"] = q["antigravity-carbon"] = {"remaining": 80.0, "age_s": 0, "windows": {"weekly": 80.0}}
+        monkeypatch.setattr(r, "repo_frontier_order", lambda repo: ("antigravity-carbon", "codex"))
         assert r.route("frontier", quota=q, repo="x").service.name == "codex"
         q["codex"] = {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}}
-        assert r.route("frontier", quota=q, repo="x").service.name == "antigravity-argon"
+        assert r.route("frontier", quota=q, repo="x").service.name == "antigravity-carbon"
 
     def test_a_lapsed_login_falls_back_to_the_last_resolved_grok_from_state(self, catalog):
         """A5: an unreadable catalog or one with no match keeps the last good id from state (docs B4a said `unresolved`)."""
@@ -594,12 +603,12 @@ class TestThinkingOptionIdsCatalog:
         parsed = mf.parse_catalog([
             "gpt-6-astra",
             {"id": "gemini-4-neon", "model": "Gemini 4 Neon", "thinkingOptionIds": ["low", "medium", "high", "xhigh"]},
-            {"id": "gemini-4-argon", "thinkingOptionIds": []},
+            {"id": "gemini-4-carbon", "thinkingOptionIds": []},
             {"model": "fallback-name-only", "thinkingOptionIds": ["high", "high"]},
         ])
         assert parsed is not None
         ids, thinking = parsed
-        assert ids == ["gpt-6-astra", "gemini-4-neon", "gemini-4-argon", "fallback-name-only"]
+        assert ids == ["gpt-6-astra", "gemini-4-neon", "gemini-4-carbon", "fallback-name-only"]
         assert thinking == {
             "gemini-4-neon": ("low", "medium", "high", "xhigh"),
             "fallback-name-only": ("high",),
@@ -624,9 +633,9 @@ class TestThinkingOptionIdsCatalog:
         c = r.Choice(svc("antigravity-neon"), 50.0, 0.0, model=spec, kind="frontier")
         assert "--provider antigravity/gemini-4-neon --thinking high" in c.dispatch
         # works for other thinking options like -low too
-        spec_low, res_low = r.resolve_spec("antigravity", "gemini-*-argon-low")
+        spec_low, res_low = r.resolve_spec("antigravity", "gemini-*-carbon-low")
         assert (spec_low, res_low.model, res_low.thinking, res_low.source) == (
-            "gemini-4-argon --effort low", "gemini-4-argon", "low", "catalog"
+            "gemini-4-carbon --effort low", "gemini-4-carbon", "low", "catalog"
         )
         # state fallback after a catalog outage preserves inferred thinking
         catalog({})
@@ -645,11 +654,11 @@ class TestThinkingOptionIdsCatalog:
     def test_suffix_not_in_thinking_options_does_not_falsely_strip_or_match(self):
         ids, thinking = mf.parse_catalog([
             {"id": "gemini-4-neon", "thinkingOptionIds": ["low", "medium", "high"]},
-            {"id": "gemini-4-argon", "thinkingOptionIds": []},
+            {"id": "gemini-4-carbon", "thinkingOptionIds": []},
         ])
         assert mf.newest_with_thinking("gemini-*-neon-preview", ids, thinking) == (None, None)
         assert mf.newest_with_thinking("gemini-*-neon-xhigh", ids, thinking) == (None, None)
-        assert mf.newest_with_thinking("gemini-*-argon-high", ids, thinking) == (None, None)
+        assert mf.newest_with_thinking("gemini-*-carbon-high", ids, thinking) == (None, None)
         res = mf.resolve("gemini-*-neon-preview", ids, thinking_options=thinking)
         assert res.source == "unresolved" and res.model == "gemini-*-neon-preview" and res.thinking is None
 
@@ -689,20 +698,25 @@ class TestThinkingOptionIdsCatalog:
         assert r.is_frontier_slice_model("gemini-4-neon --effort high")
         assert r.is_frontier_slice_model("gemini-4.5-neon --effort high")
         assert r.is_frontier_slice_model("gemini-4-neon-high")
+        assert r.is_frontier_slice_model("gemini-*-carbon --effort high")
+        assert r.is_frontier_slice_model("gemini-4-carbon --effort high")
+        assert r.is_frontier_slice_model("gemini-4-carbon-high")
         assert not r.is_frontier_slice_model("gemini-4-neon-xhigh")
         assert not r.is_frontier_slice_model("gemini-4-neon-preview")
         assert not r.is_frontier_model("gemini-*-neon --effort high")
         assert not r.is_frontier_model("gemini-4-neon --effort high")
-        assert r.is_frontier_model("gemini-*-argon --effort high")
-        assert r.is_frontier_model("gemini-4-argon --effort high")
-        assert r.is_frontier_model("gemini-4-argon-high")
+        assert not r.is_frontier_model("gemini-*-carbon --effort high")
+        assert not r.is_frontier_model("gemini-4-carbon --effort high")
+        assert not r.is_frontier_model("gemini-*-argon --effort high")
+        assert not r.is_frontier_model("gemini-4-argon --effort high")
+        assert not r.is_frontier_model("gemini-4-argon-high")
 
     def test_models_and_show_stay_quiet_against_new_antigravity_catalog(self, catalog, capsys):
         catalog({"codex": CODEX, "cursor": ["grok-4.7"], **AGY})
         assert r.main(["models"]) == 0
         out = capsys.readouterr().out
         assert "gemini-*-neon" in out and "gemini-4-neon" in out and "[catalog, antigravity]" in out
-        assert "gemini-*-argon" in out and "gemini-4-argon" in out
+        assert "gemini-*-carbon" in out and "gemini-4-carbon" in out
         assert "state" not in out and "unresolved" not in out
         assert r.model_family_lines(changed_only=True) == []
 

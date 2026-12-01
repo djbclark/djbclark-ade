@@ -12,8 +12,8 @@
       "thinkingOptionIds": ["low", "medium", "high", "xhigh"]
     },
     {
-      "id": "gemini-4-argon",
-      "thinkingOptionIds": ["low", "medium", "high", "xhigh"]
+      "id": "gemini-4-carbon",
+      "thinkingOptionIds": ["low", "medium", "high"]
     },
     {
       "id": "gemini-3.8-flash",

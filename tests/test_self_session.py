@@ -5423,6 +5423,43 @@ def test_scarce_pi_predecessor_auto_routes_to_alternate_pi_pool(setup):
     assert service.finish(path)['status'] == 'archived'
 
 
+def test_scarce_antigravity_carbon_excludes_parent_neon_and_siblings(setup, tmp_path, monkeypatch):
+    """Scarce antigravity-carbon excludes both itself and its shares_pool parent antigravity-neon (and vice versa)."""
+    canned = _canned_aiuse(tmp_path, [
+        {'provider': 'antigravity', 'pool_family': 'gemini', 'age_seconds': 30,
+         'usable_now': True, 'headroom_percent': 5.0, 'binding_window': '5h',
+         'windows': [{'id': '5h', 'remaining_percent': 5.0, 'used_percent': 95.0}]},
+    ])
+    monkeypatch.setenv('ROUTE_AGENT_AIUSE_JSON', str(canned))
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='antigravity',
+        pred_model='gemini-4-carbon',
+        pred_mode='full-access',
+        pred_modes=[{'id': 'default'}, {'id': 'plan'}, {'id': 'full-access'}],
+        succ_modes=[{'id': 'default'}, {'id': 'bypassPermissions'}],
+    )
+    native.route_choice = {'service': 'claude', 'agent': 'claude', 'model': 'opus', 'remaining': 80.0}
+
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['provider'] == 'claude' and record['model'] == 'opus'
+    assert record['quota_reroute']['source_pool'] == 'antigravity-carbon'
+    assert record['quota_reroute']['target_service'] == 'claude'
+
+    plan_calls = [a for a, _ in native.calls if len(a) > 1 and 'route_agent.py' in a[1]]
+    assert plan_calls
+    excludes = {plan_calls[0][i + 1] for i, a in enumerate(plan_calls[0]) if a == '--exclude'}
+    assert {'antigravity-carbon', 'antigravity-neon'} <= excludes
+
+    native.calls.clear()
+    reroute_from_neon = service.auto_route_scarce(native.rows[PRED], 'antigravity-neon', None, native.rows[PRED]['Cwd'])
+    assert reroute_from_neon is not None and reroute_from_neon['service'] == 'claude'
+    neon_plan_calls = [a for a, _ in native.calls if len(a) > 1 and 'route_agent.py' in a[1]]
+    assert neon_plan_calls
+    neon_excludes = {neon_plan_calls[0][i + 1] for i, a in enumerate(neon_plan_calls[0]) if a == '--exclude'}
+    assert {'antigravity-neon', 'antigravity-carbon'} <= neon_excludes
+
+
 # --- #1095: advise_lead_window skips non-lead successors and shared windows ---------------------------------
 
 def test_advise_lead_window_skips_when_not_repo_lead(setup, tmp_path):

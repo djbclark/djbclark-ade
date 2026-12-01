@@ -109,8 +109,11 @@ def test_multiple_windows_veto_surplus_and_preserve_conservation(inputs):
 
 def test_missing_pool_is_explicit(inputs):
     pools = qs.evaluate(*inputs[:2], NOW, START, inputs[2])['pools']
-    argon = next(p for p in pools if p['pool'] == 'antigravity/gemini_argon')
-    assert not argon['routable'] and argon['reason'] == 'missing_or_ambiguous_pool'
+    pool_names = {p['pool'] for p in pools}
+    assert 'antigravity/gemini_argon' not in pool_names
+    assert 'antigravity/gemini' in pool_names
+    claude_gpt = next(p for p in pools if p['pool'] == 'antigravity/claude_gpt')
+    assert not claude_gpt['routable'] and claude_gpt['reason'] == 'missing_or_ambiguous_pool'
 
 
 def test_ambiguous_accounts_fail_closed(inputs):

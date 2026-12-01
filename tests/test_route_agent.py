@@ -425,7 +425,7 @@ class TestDiscoverySources(unittest.TestCase):
                 for model in svc.models.values():
                     self.assertNotEqual(model.split()[0].partition("/")[0], "antigravity", (svc.name, model))
         self.assertEqual({s.name for s in r.SERVICES if s.acp_agent == "antigravity"},
-                         {"antigravity-argon", "antigravity-neon"})
+                         {"antigravity-neon", "antigravity-carbon"})
 
     def test_pi_models_do_not_touch_other_providers(self):
         with fake_paseo(FAKE_PASEO_MODELS=json.dumps({"codex": ["gpt-6-luna"]}), FAKE_PI_LIST=self.PI_TABLE):
@@ -435,16 +435,16 @@ class TestDiscoverySources(unittest.TestCase):
         agy = [
             {"model": "Gemini 4 Neon", "id": "gemini-4-neon",
              "thinkingOptionIds": ["low", "medium", "high", "xhigh"], "defaultThinkingOptionId": "high"},
-            {"model": "Gemini 4 Argon", "id": "gemini-4-argon",
-             "thinkingOptionIds": ["low", "medium", "high", "xhigh"], "defaultThinkingOptionId": "high"},
+            {"model": "Gemini 4 Carbon", "id": "gemini-4-carbon",
+             "thinkingOptionIds": ["low", "medium", "high"], "defaultThinkingOptionId": "high"},
         ]
         with fake_paseo(FAKE_PASEO_MODELS=json.dumps({"antigravity": agy})):
-            self.assertEqual(r.provider_models("antigravity"), ["gemini-4-neon", "gemini-4-argon"])
+            self.assertEqual(r.provider_models("antigravity"), ["gemini-4-neon", "gemini-4-carbon"])
             self.assertEqual(
                 r.provider_thinking_options("antigravity"),
                 {
                     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
-                    "gemini-4-argon": ("low", "medium", "high", "xhigh"),
+                    "gemini-4-carbon": ("low", "medium", "high"),
                 },
             )
 
@@ -472,7 +472,7 @@ class TestDiscoverySources(unittest.TestCase):
         bad_thinking = dict(listed)
         bad_thinking["antigravity"] = [
             {"id": "gemini-4-neon", "model": "Gemini 4 Neon", "thinkingOptionIds": ["low", "medium"]},
-            {"id": "gemini-4-argon", "model": "Gemini 4 Argon", "thinkingOptionIds": ["low", "medium", "high"]},
+            {"id": "gemini-4-carbon", "model": "Gemini 4 Carbon", "thinkingOptionIds": ["low", "medium", "high"]},
         ]
         out = io.StringIO()
         with fake_paseo(FAKE_PASEO_MODELS=json.dumps(bad_thinking)), contextlib.redirect_stdout(out):
@@ -511,7 +511,7 @@ class TestDispatchUnattendedModes(unittest.TestCase):
         for service, model, mode in (
             ("claude", "sonnet --effort high", "bypassPermissions"),
             ("codex", "gpt-6.1-sol --effort high", "full-access"),
-            ("antigravity-argon", "gemini-4-argon-high", "full-access"),
+            ("antigravity-neon", "gemini-4-neon --effort high", "full-access"),
             ("zai", "zai/glm-5.3-flash --effort high", None),
             ("cursor-auto", "default", None),
         ):
@@ -585,9 +585,13 @@ class TestQuotaFamilyIsolation(unittest.TestCase):
         self.assertEqual(r.map_agent_to_provider("codex", "gpt-6-luna"), ("codex", "default"))
         self.assertEqual(r.map_agent_to_provider("codex", "gpt-6.1-sol"), ("codex", "default"))
         self.assertEqual(r.map_agent_to_provider("codex", "gpt-6-astra"), ("codex", "default"))
-        self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-argon-high"), ("antigravity", "gemini_argon"))
         self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-neon-high"), ("antigravity", "gemini"))
-        self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-4-hydrogen-high"))
+        self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-carbon-high"), ("antigravity", "gemini"))
+        self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-neon-high"), "antigravity-neon")
+        self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-carbon-high"), "antigravity-carbon")
+        for unrouted in ("gemini-4-argon-high", "gemini-4-hydrogen-high", "gemini-3.8-flash",
+                         "gemini-pro-orchestrator-neon", "claude-opus-5-5"):
+            self.assertIsNone(r.map_agent_to_provider("antigravity", unrouted), unrouted)
         self.assertEqual(r.dispatch_service_name("codex", "gpt-6-luna"), "codex")
         self.assertEqual(r.dispatch_service_name("codex", "gpt-6.1-sol"), "codex")
 
@@ -651,19 +655,38 @@ class TestQuotaFamilyIsolation(unittest.TestCase):
         unavailable = dict(row, report={"status": "unavailable"})
         self.assertIsNone(r.usage_from_paseo([unavailable], now=now)["claude"]["remaining"])
 
-    def test_argon_never_borrows_gemini_or_claude_gpt(self):
+    def test_antigravity_gemini_services_never_borrow_claude_gpt_or_argon(self):
         for fold in (r._providers_from_available, r._providers_from_accounts):
-            for family in ("gemini", "claude_gpt", None, "unknown"):
+            for family in ("claude_gpt", "gemini_argon", None, "unknown"):
                 with self.subTest(fold=fold.__name__, family=family):
                     q = fold([self.row("antigravity", family, 80)], 60)
-                    self.assertNotIn("antigravity-argon", q)
-                    self.assertFalse(r.BY_NAME["antigravity-argon"].eligible("frontier", q))
+                    self.assertNotIn("antigravity-neon", q)
+                    self.assertNotIn("antigravity-carbon", q)
+                    self.assertFalse(r.BY_NAME["antigravity-neon"].eligible("frontier", q))
+                    self.assertFalse(r.BY_NAME["antigravity-carbon"].eligible("frontier", q))
             q = fold([self.row("antigravity", "gemini", 57),
-                      self.row("antigravity", "gemini_argon", 0),
-                      self.row("antigravity", "claude_gpt", 24)], 60)
-            self.assertEqual(q["antigravity-argon"]["remaining"], 0)
-            self.assertEqual(fold([self.row("antigravity", "gemini_argon", 32)], 60)
-                             ["antigravity-argon"]["remaining"], 32)
+                      self.row("antigravity", "claude_gpt", 0)], 60)
+            self.assertEqual(q["antigravity-neon"]["remaining"], 57)
+            q_zero = fold([self.row("antigravity", "gemini", 0),
+                           self.row("antigravity", "claude_gpt", 80)], 60)
+            self.assertEqual(q_zero["antigravity-neon"]["remaining"], 0)
+        # load_snapshot propagates antigravity-neon's google:gemini reading to antigravity-carbon via shares_pool.
+        path = Path(self._write_temp_snapshot([self.row("antigravity", "gemini", 57),
+                                               self.row("antigravity", "claude_gpt", 0)]))
+        try:
+            with mock.patch.dict(os.environ, {"ROUTE_AGENT_AIUSE_JSON": str(path), "ROUTE_AGENT_PASEO": "off"}):
+                q_snap, _ = r.load_snapshot()
+            self.assertEqual(q_snap["antigravity-neon"]["remaining"], 57)
+            self.assertEqual(q_snap["antigravity-carbon"]["remaining"], 57)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _write_temp_snapshot(self, available: list[dict[str, Any]]) -> str:
+        import tempfile
+        fd, name = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        Path(name).write_text(json.dumps({"schema_version": "1.5", "fresh": True, "age_seconds": 5, "available": available}))
+        return name
 
     def test_claude_default_and_fable_cap_are_not_interchangeable(self):
         default = self.row("claude", "default", 23)
@@ -1604,19 +1627,11 @@ class TestQualityBand(unittest.TestCase):
         self.assertNotEqual(nxt.name, best.name)
 
 
-class TestArgonResearchRank(unittest.TestCase):
-    """Argon research is a structural last resort (r7 Low, r8 A7, 2026-11-16).
-
-    Rank 24 only orders equal-pressure candidates; a usable pool that is merely
-    headroom-penalised could still lose to it (22 + 8 = 30 > 24), so the intent is
-    expressed with `fallback_kinds`, the same structural rule as Claude's
-    bulk/mechanical. The winner assertions here stay on pools that need no provider
-    probe, because a Pi-agent pool's readiness depends on the live `paseo` CLI.
-    """
+class TestAntigravityGeminiNeonAndCarbonOnly(unittest.TestCase):
+    """2026-11-30: only Gemini 4 Neon and Gemini 4 Carbon remain in Antigravity Gemini pool routing."""
 
     @staticmethod
     def reading(left):
-        # A pooled service needs a complete per-window reading, or it is ineligible.
         return {"remaining": left, "age_s": 0, "windows": {"weekly": left}}
 
     def quota(self, **left):
@@ -1624,24 +1639,21 @@ class TestArgonResearchRank(unittest.TestCase):
         q.update({name: self.reading(value) for name, value in left.items()})
         return q
 
-    def test_research_is_a_declared_last_resort(self):
-        argon = r.BY_NAME["antigravity-argon"]
-        self.assertIn("research", argon.fallback_kinds)
-        self.assertNotIn("frontier", argon.fallback_kinds)   # frontier keeps its named gate
+    def test_only_neon_and_carbon_exist_for_antigravity(self):
+        self.assertEqual({s.name for s in r.SERVICES if s.acp_agent == "antigravity"},
+                         {"antigravity-neon", "antigravity-carbon"})
 
-    def test_the_rank_sits_behind_the_pools_it_names(self):
-        argon = r.BY_NAME["antigravity-argon"].rank_for("research")
-        for name in ("cursor", "zai", "cursor-cloud"):
-            self.assertGreater(argon, r.BY_NAME[name].rank_for("research"), name)
+    def test_neon_ranks_ahead_of_carbon_for_research(self):
+        neon = r.BY_NAME["antigravity-neon"].rank_for("research")
+        carbon = r.BY_NAME["antigravity-carbon"].rank_for("research")
+        self.assertLess(neon, carbon)
 
-    def test_argon_takes_research_only_when_nothing_else_can(self):
-        q = self.quota(**{"antigravity-argon": 100.0})
-        self.assertEqual(r.route("research", quota=q).service.name, "antigravity-argon")
-
-    def test_fallback_after_still_gates_research_behind_claude(self):
-        # Blocked only while BOTH named peers can take the kind; claude here can.
-        q = self.quota(**{"antigravity-argon": 100.0, "claude": 100.0})
-        self.assertEqual(r.route("research", quota=q).service.name, "claude")
+    def test_neon_takes_research_over_carbon_and_exclude_pools_blocks_both(self):
+        q = self.quota(**{"antigravity-neon": 100.0, "antigravity-carbon": 100.0})
+        self.assertEqual(r.route("research", quota=q).service.name, "antigravity-neon")
+        self.assertEqual(r.route("research", quota=q, exclude={"antigravity-neon"}).service.name, "antigravity-carbon")
+        self.assertIsNone(r.route("research", quota=q, exclude_pools={"antigravity-neon"}))
+        self.assertIsNone(r.route("research", quota=q, exclude_pools={"antigravity-carbon"}))
 
 
 class TestLastResortKinds(unittest.TestCase):
@@ -2505,21 +2517,21 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         return {"provider": "codex", "pool_family": "default", "usable_now": True, "headroom_percent": 55.0}
 
     @staticmethod
-    def argon_row():
-        return {"provider": "antigravity", "pool_family": "gemini_argon", "usable_now": True,
+    def gemini_row():
+        return {"provider": "antigravity", "pool_family": "gemini", "usable_now": True,
                 "headroom_percent": 80.0, "age_seconds": 1424.6}
 
     def test_one_stale_pool_leaves_the_others_usable(self):
-        stale = [{"provider": "antigravity", "account": None, "pool_family": "gemini_argon",
+        stale = [{"provider": "antigravity", "account": None, "pool_family": "gemini",
                   "age_seconds": 1424.6, "stale_reason": "reading is 24 minutes old"}]
         path = self.write("sp.json", self.payload(
             [dict(self.GOOD_ROW, age_seconds=20), dict(self.codex_row(), age_seconds=20),
-             self.argon_row()], fresh=False, age_seconds=830.0,
+             self.gemini_row()], fresh=False, age_seconds=830.0,
             stale_pools=stale))
         quota, age, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
         self.assertEqual(quota["omp"]["remaining"], 70.0)
         self.assertEqual(quota["codex"]["remaining"], 55.0)
-        self.assertIsNone(quota["antigravity-argon"]["remaining"])    # the listed pool reads unknown
+        self.assertIsNone(quota["antigravity-neon"]["remaining"])     # the listed pool reads unknown
         self.assertEqual(age, 830.0)                                 # the payload's own age, not forced stale
         self.assertNotIn("read as stale", r.quota_source_info()["detail"])
         self.assertIn("stale_pools", r.quota_source_info()["detail"])
@@ -2527,12 +2539,12 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
     # -- a reused reading inside the pool's own query gate keeps its value (2026-11-21) --------
     # Only for the gated provider, only with no agent on it live or created since the reading (adversary M1, PR 864).
 
-    def stale_argon_quota(self, agents=(), provider="antigravity", pool_family="gemini_argon", ls_env=None, **row_extra):
+    def stale_gemini_quota(self, agents=(), provider="antigravity", pool_family="gemini", ls_env=None, **row_extra):
         """Load a payload whose only stale pool is one antigravity row (aiuse's 600 s limit, 900 s gate);
         `agents` is the canned `paseo ls -a -g --json` list."""
         stale = [{"provider": provider, "account": None, "pool_family": pool_family,
                   "age_seconds": row_extra.get("age_seconds", 700.0)}]
-        row = {**self.argon_row(), "provider": provider, "pool_family": pool_family, "headroom_percent": 100.0, "age_seconds": 700.0, **row_extra}
+        row = {**self.gemini_row(), "provider": provider, "pool_family": pool_family, "headroom_percent": 100.0, "age_seconds": 700.0, **row_extra}
         path = self.write("reuse.json", self.payload(
             [dict(self.GOOD_ROW, age_seconds=20), row], fresh=False, age_seconds=700.0, stale_pools=stale))
         ls = self.write("ls.json", list(agents))
@@ -2542,47 +2554,47 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         return quota
 
     @staticmethod
-    def agent(provider="antigravity/gemini-4-argon-high", created="3 hours ago", status="closed", **extra):
+    def agent(provider="antigravity/gemini-4-neon", created="3 hours ago", status="closed", **extra):
         return {"id": "a1", "provider": provider, "created": created, "status": status, **extra}
 
     def test_a_stale_pool_inside_the_query_gate_keeps_its_reading(self):
-        quota = self.stale_argon_quota(age_seconds=700.0)
-        self.assertEqual(quota["antigravity-argon"]["remaining"], 100.0)
-        self.assertEqual(quota["antigravity-argon"]["age_s"], 700.0)
+        quota = self.stale_gemini_quota(age_seconds=700.0)
+        self.assertEqual(quota["antigravity-neon"]["remaining"], 100.0)
+        self.assertEqual(quota["antigravity-neon"]["age_s"], 700.0)
         self.assertEqual(quota["omp"]["remaining"], 70.0)
-        self.assertIn("reused reading kept for antigravity/gemini_argon", r.quota_source_info()["detail"])
+        self.assertIn("reused reading kept for antigravity/gemini", r.quota_source_info()["detail"])
 
     def test_a_reused_reading_opens_research_when_nothing_else_has_room(self):
-        quota = self.stale_argon_quota(age_seconds=700.0)
+        quota = self.stale_gemini_quota(age_seconds=700.0)
         spent = {s.name: {"remaining": 0.0, "age_s": 0, "windows": {"weekly": 0.0}} for s in r.SERVICES}
-        spent["antigravity-argon"] = quota["antigravity-argon"]
-        self.assertEqual(r.route("research", quota=spent).service.name, "antigravity-argon")
+        spent["antigravity-neon"] = quota["antigravity-neon"]
+        self.assertEqual(r.route("research", quota=spent).service.name, "antigravity-neon")
 
     def test_the_reuse_bounds_are_inclusive(self):
         for extra in ({"age_seconds": r.STALE_REUSE_MAX_AGE}, {"headroom_percent": r.STALE_REUSE_MIN_LEFT}):
-            quota = self.stale_argon_quota(**extra)
-            self.assertIsNotNone(quota["antigravity-argon"]["remaining"], extra)
+            quota = self.stale_gemini_quota(**extra)
+            self.assertIsNotNone(quota["antigravity-neon"]["remaining"], extra)
 
     def test_a_stale_pool_past_the_reuse_age_stays_unknown(self):
-        quota = self.stale_argon_quota(age_seconds=r.STALE_REUSE_MAX_AGE + 1)
-        self.assertIsNone(quota["antigravity-argon"]["remaining"])
+        quota = self.stale_gemini_quota(age_seconds=r.STALE_REUSE_MAX_AGE + 1)
+        self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_a_stale_pool_below_the_reuse_floor_stays_unknown(self):
-        quota = self.stale_argon_quota(age_seconds=700.0, headroom_percent=r.STALE_REUSE_MIN_LEFT - 0.1)
-        self.assertIsNone(quota["antigravity-argon"]["remaining"])
+        quota = self.stale_gemini_quota(age_seconds=700.0, headroom_percent=r.STALE_REUSE_MIN_LEFT - 0.1)
+        self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_a_stale_pool_with_an_expired_or_unmeasured_or_errored_reading_stays_unknown(self):
         for extra in ({"reading_expired": True}, {"headroom_percent": None}):
-            quota = self.stale_argon_quota(age_seconds=700.0, **extra)
-            self.assertIsNone(quota["antigravity-argon"]["remaining"], extra)
-        quota = self.stale_argon_quota(age_seconds=700.0, error="agy failed")
+            quota = self.stale_gemini_quota(age_seconds=700.0, **extra)
+            self.assertIsNone(quota["antigravity-neon"]["remaining"], extra)
+        quota = self.stale_gemini_quota(age_seconds=700.0, error="agy failed")
         self.assertNotIn("reused reading kept", r.quota_source_info()["detail"])      # N1: no false claim
-        quota = self.stale_argon_quota(age_seconds=700.0, state="blocked")
+        quota = self.stale_gemini_quota(age_seconds=700.0, state="blocked")
         self.assertNotIn("reused reading kept", r.quota_source_info()["detail"])
-        self.assertEqual(quota["antigravity-argon"]["remaining"], 0.0)
+        self.assertEqual(quota["antigravity-neon"]["remaining"], 0.0)
 
     def test_only_the_gated_provider_reuses_a_stale_reading(self):
-        quota = self.stale_argon_quota(provider="codex", pool_family="default")
+        quota = self.stale_gemini_quota(provider="codex", pool_family="default")
         self.assertIsNone(quota["codex"]["remaining"])
 
     def test_a_live_or_just_created_agent_on_the_provider_blocks_the_reuse(self):
@@ -2591,13 +2603,13 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                 "initializing": [self.agent(status="initializing", created="2 days ago")],
                 "closed-5-min-ago": [self.agent(created="5 minutes ago")],
                 "idle-just-created": [self.agent(status="idle", created="just now")],
-                "pi-route": [self.agent(provider="pi/antigravity/gemini-4-argon", created="2 minutes ago")],
+                "pi-route": [self.agent(provider="pi/antigravity/gemini-4-neon", created="2 minutes ago")],
                 "floor-is-inside-the-reading": [self.agent(created="11 minutes ago")]}.items():    # 660 s <= 700 s
-            quota = self.stale_argon_quota(age_seconds=700.0, agents=agents)
-            self.assertIsNone(quota["antigravity-argon"]["remaining"], name)
+            quota = self.stale_gemini_quota(age_seconds=700.0, agents=agents)
+            self.assertIsNone(quota["antigravity-neon"]["remaining"], name)
         # the floor equal to the reading's age still counts (12 minutes = 720 s)
-        quota = self.stale_argon_quota(age_seconds=720.0, agents=[self.agent(created="12 minutes ago")])
-        self.assertIsNone(quota["antigravity-argon"]["remaining"])
+        quota = self.stale_gemini_quota(age_seconds=720.0, agents=[self.agent(created="12 minutes ago")])
+        self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_agents_that_cannot_have_spent_the_reading_do_not_block_the_reuse(self):
         old_iso = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2606,8 +2618,8 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                   self.agent(provider="pi/ade/auto", created="3 hours ago", status="closed"),
                   self.agent(provider="codex/gpt-6-astra", status="running", created="just now"),
                   self.agent(provider="cursor/composer-2.5", created="1 minute ago")]
-        quota = self.stale_argon_quota(age_seconds=700.0, agents=agents)
-        self.assertEqual(quota["antigravity-argon"]["remaining"], 100.0)
+        quota = self.stale_gemini_quota(age_seconds=700.0, agents=agents)
+        self.assertEqual(quota["antigravity-neon"]["remaining"], 100.0)
 
     def test_pi_ade_auto_and_retasked_idle_agents_block_antigravity_stale_reuse(self):
         """Carried #101 (PR 864 re-review lows): pi/ade/auto counts as an antigravity user, and an idle agent
@@ -2624,8 +2636,8 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
                 "idle-unparseable-activity-fails-closed": [self.agent(status="idle", created="3 days ago", lastActivityAt="bogus")],
                 "closed-recent-activity": [self.agent(status="closed", created="3 days ago", lastActivityAt=recent_iso)],
         }.items():
-            quota = self.stale_argon_quota(age_seconds=700.0, agents=agents)
-            self.assertIsNone(quota["antigravity-argon"]["remaining"], name)
+            quota = self.stale_gemini_quota(age_seconds=700.0, agents=agents)
+            self.assertIsNone(quota["antigravity-neon"]["remaining"], name)
         # On-disk Paseo agent state file ($PASEO_HOME/agents/<proj>/<id>.json) resolves idle agents cleanly.
         paseo_home = self.tmp / "paseo-home-101"
         proj = paseo_home / "agents" / "Users-djbclark-src-djbclark-ade"
@@ -2633,25 +2645,25 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         (proj / "idle-old.json").write_text(json.dumps({"id": "idle-old", "lastActivityAt": old_iso}))
         (proj / "idle-new.json").write_text(json.dumps({"id": "idle-new", "lastActivityAt": recent_iso}))
         (proj / "idle-bad.json").write_text("{not-json")
-        quota_old = self.stale_argon_quota(
+        quota_old = self.stale_gemini_quota(
             age_seconds=700.0,
             agents=[{"id": "idle-old", "provider": "antigravity/gemini-4-neon", "status": "idle", "created": "3 days ago"}],
             ls_env={"PASEO_HOME": str(paseo_home)},
         )
-        self.assertEqual(quota_old["antigravity-argon"]["remaining"], 100.0)
+        self.assertEqual(quota_old["antigravity-neon"]["remaining"], 100.0)
         for bad_id in ("idle-new", "idle-bad", "idle-missing"):
-            quota_bad = self.stale_argon_quota(
+            quota_bad = self.stale_gemini_quota(
                 age_seconds=700.0,
                 agents=[{"id": bad_id, "provider": "antigravity/gemini-4-neon", "status": "idle", "created": "3 days ago"}],
                 ls_env={"PASEO_HOME": str(paseo_home)},
             )
-            self.assertIsNone(quota_bad["antigravity-argon"]["remaining"], bad_id)
+            self.assertIsNone(quota_bad["antigravity-neon"]["remaining"], bad_id)
 
     def test_an_unreadable_agent_list_fails_closed(self):
         for env in ({"ROUTE_AGENT_PASEO_LS_JSON": "/nonexistent/ls.json"}, {"ROUTE_AGENT_PASEO_LS_JSON": ""}):
             with mock.patch.dict(os.environ, {"ROUTE_AGENT_PASEO": "off"}):
-                quota = self.stale_argon_quota(age_seconds=700.0, ls_env=env)
-            self.assertIsNone(quota["antigravity-argon"]["remaining"], env)
+                quota = self.stale_gemini_quota(age_seconds=700.0, ls_env=env)
+            self.assertIsNone(quota["antigravity-neon"]["remaining"], env)
 
     def test_a_listed_pool_is_unknown_and_a_pool_absent_from_a_young_payload_still_reads_spent(self):
         stale = [{"provider": "omp", "pool_family": None}]
@@ -2662,14 +2674,16 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
         self.assertEqual(quota["codex"]["remaining"], 0.0)            # absent from a young payload: spent
 
     def test_stale_pools_does_not_stale_a_family_it_does_not_name(self):
-        stale = [{"provider": "antigravity", "pool_family": "gemini"}]
-        argon = dict(self.argon_row(), age_seconds=5)
-        gemini = {"provider": "antigravity", "pool_family": "gemini", "usable_now": True,
-                  "headroom_percent": 60.0, "age_seconds": 1424.6}
+        stale = [{"provider": "cursor", "pool_family": "auto"}]
+        cursor_auto = {"provider": "cursor", "pool_family": "auto", "usable_now": True,
+                       "headroom_percent": 60.0, "age_seconds": 1424.6}
+        cursor_tp = {"provider": "cursor", "pool_family": "third_party", "usable_now": True,
+                     "headroom_percent": 80.0, "age_seconds": 5}
         path = self.write("sp.json", self.payload(
-            [argon, gemini], fresh=False, age_seconds=5, stale_pools=stale))
+            [cursor_auto, cursor_tp], fresh=False, age_seconds=5, stale_pools=stale))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-        self.assertEqual(quota["antigravity-argon"]["remaining"], 80.0)   # only gemini was named
+        self.assertEqual(quota["cursor"]["remaining"], 80.0)         # only cursor/auto was named
+        self.assertIsNone(quota["cursor-auto"]["remaining"])
 
     def test_fresh_false_without_a_usable_stale_pools_list_stays_fully_stale(self):
         good = {"provider": "antigravity", "pool_family": "gemini"}
@@ -2702,46 +2716,46 @@ class TestQuotaFromAiuseAvailable(unittest.TestCase):
 
     def test_a_malformed_available_row_takes_the_fallback_with_a_stale_pools_list(self):
         """Adversary 2026-11-13 F6: an unhashable provider/pool_family raised out of load_snapshot."""
-        stale = [{"provider": "antigravity", "pool_family": "gemini_argon"}]
+        stale = [{"provider": "antigravity", "pool_family": "gemini"}]
         for name, bad in (("list-provider", {"provider": ["x"], "usable_now": True}),
                           ("dict-family", {"provider": "codex", "pool_family": {"a": 1}}),
                           ("list-family", {"provider": "codex", "pool_family": ["a"]}),
                           ("non-dict-row", "junk")):
             with self.subTest(name):
                 path = self.write("bad.json", self.payload(
-                    [bad, dict(self.argon_row(), age_seconds=700)], fresh=False, age_seconds=30.0,
+                    [bad, dict(self.gemini_row(), age_seconds=700)], fresh=False, age_seconds=30.0,
                     stale_pools=stale))
                 quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
                 self.assertEqual(r.QuotaSource.kind, "snapshot")
                 self.assertIn("invalid row", r.quota_source_info()["fallback_reason"])
-                self.assertNotIn("antigravity-argon", quota)
+                self.assertNotIn("antigravity-neon", quota)
 
-    def test_a_stale_argon_row_never_reads_available_when_its_entry_misnames_it(self):
-        """Adversary 2026-11-13 F1: an entry that matches no row marked nothing and left a 700 s Argon reading fresh."""
+    def test_a_stale_gemini_row_never_reads_available_when_its_entry_misnames_it(self):
+        """Adversary 2026-11-13 F1: an entry that matches no row marked nothing and left a stale reading fresh."""
         # older than STALE_REUSE_MAX_AGE: a named row inside the query gate keeps its reading (2026-11-21)
-        argon = dict(self.argon_row(), age_seconds=r.STALE_REUSE_MAX_AGE + 100)
-        entries = {"contract-shaped": {"provider": "antigravity", "pool_family": "gemini_argon"},
+        gem = dict(self.gemini_row(), age_seconds=r.STALE_REUSE_MAX_AGE + 100)
+        entries = {"contract-shaped": {"provider": "antigravity", "pool_family": "gemini"},
                    "family-key-missing": {"provider": "antigravity"},
-                   "family-misspelled": {"provider": "antigravity", "pool_family": "gemini-argon"},
+                   "family-misspelled": {"provider": "antigravity", "pool_family": "gemini-bad"},
                    "family-null": {"provider": "antigravity", "pool_family": None}}
         for name, entry in entries.items():
             with self.subTest(name):
-                path = self.write("argon.json", self.payload(
-                    [argon, self.codex_row()], fresh=False, age_seconds=30.0, stale_pools=[entry]))
+                path = self.write("gemini.json", self.payload(
+                    [gem, self.codex_row()], fresh=False, age_seconds=30.0, stale_pools=[entry]))
                 quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
-                self.assertIsNone(quota["antigravity-argon"]["remaining"])
+                self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_an_ageless_unlisted_row_reads_stale_in_per_pool_mode(self):
         """Adversary 2026-11-13 F3: it must not borrow the young snapshot's age."""
-        stale = [{"provider": "antigravity", "pool_family": "gemini_argon"}]
+        stale = [{"provider": "antigravity", "pool_family": "gemini"}]
         ageless = {"provider": "omp", "usable_now": True, "headroom_percent": 70.0}
         path = self.write("ageless.json", self.payload(
-            [ageless, dict(self.codex_row(), age_seconds=20), dict(self.argon_row(), age_seconds=r.STALE_REUSE_MAX_AGE + 100)],
+            [ageless, dict(self.codex_row(), age_seconds=20), dict(self.gemini_row(), age_seconds=r.STALE_REUSE_MAX_AGE + 100)],
             fresh=False, age_seconds=30.0, stale_pools=stale))
         quota, _, _ = self.load({"ROUTE_AGENT_AIUSE_JSON": str(path)})
         self.assertIsNone(quota["omp"]["remaining"])
         self.assertEqual(quota["codex"]["remaining"], 55.0)   # a row with its own age keeps it
-        self.assertIsNone(quota["antigravity-argon"]["remaining"])
+        self.assertIsNone(quota["antigravity-neon"]["remaining"])
 
     def test_fresh_true_with_young_age_behaves_as_before(self):
         path = self.write("f.json", self.payload([self.GOOD_ROW], fresh=True, age_seconds=5))
@@ -3240,35 +3254,185 @@ class TestQuotaFromPaseoUsage(unittest.TestCase):
         self.assertEqual(again, rows)                     # memoised for PASEO_MEMO_TTL
 
 
-class TestArgonFrontierFallback(unittest.TestCase):
-    """Gemini 4 Argon, through Paseo's antigravity provider, is the frontier FALLBACK behind codex and claude (operator
-    2026-10-31; restored 2026-11-07 for tendcf/nix2cf's review route 3)."""
+class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
+    """Gemini 4 Neon and Gemini 4 Carbon sit behind codex and claude on frontier (2026-11-30)."""
 
-    def test_the_argon_model_maps_to_its_own_pool_and_other_antigravity_models_to_none(self):
-        self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-argon"), ("antigravity", "gemini_argon"))
-        self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-argon"), "antigravity-argon")
+    def test_neon_and_carbon_map_to_gemini_and_other_antigravity_models_to_none(self):
+        self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-neon"), ("antigravity", "gemini"))
+        self.assertEqual(r.map_agent_to_provider("antigravity", "gemini-4-carbon"), ("antigravity", "gemini"))
+        self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-neon"), "antigravity-neon")
+        self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-carbon"), "antigravity-carbon")
+        self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-4-argon"))
+        self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-4-hydrogen"))
         self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-3.8-flash"))
-        self.assertIn("gemini-*-argon", r.POLICY["dispatch"]["frontier_models"])
+        self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-pro-orchestrator-neon"))
+        self.assertIsNone(r.map_agent_to_provider("antigravity", "claude-opus-5-5"))
+        self.assertNotIn("gemini-*-argon", r.POLICY["dispatch"]["frontier_models"])
         self.assertNotIn("antigravity", {s.name for s in r.discover(IDLE)})      # the provider's other pools stay unrouted
 
-    def test_argon_takes_frontier_only_while_codex_or_claude_is_short(self):
-        q = {**IDLE, "antigravity-argon": {"remaining": 90.0}}
-        self.assertNotEqual(r.route("frontier", quota=q).service.name, "antigravity-argon")
+    def test_neon_then_carbon_take_frontier_behind_codex_and_claude(self):
+        q = {**IDLE, "antigravity-neon": {"remaining": 90.0}, "antigravity-carbon": {"remaining": 90.0}}
+        self.assertNotIn(r.route("frontier", quota=q).service.name, ("antigravity-neon", "antigravity-carbon"))
         q.update(codex={"remaining": 0.0}, claude={"remaining": 0.0})
-        c = r.route("frontier", quota=q)
+        c_neon = r.route("frontier", quota=q)
         self.assertEqual(
-            (c.service.name, c.dispatch),
-            ("antigravity-argon",
-             ("paseo run --provider antigravity/gemini-4-argon --thinking high --mode full-access "
+            (c_neon.service.name, c_neon.dispatch),
+            ("antigravity-neon",
+             ("paseo run --provider antigravity/gemini-4-neon --thinking high --mode full-access "
               "--label ade.kind=frontier --no-wait")),
         )
-        q.pop("antigravity-argon")
-        self.assertIsNone(r.route("frontier", quota=q))          # a fallback with no reading fails closed
+        c_carbon = r.route("frontier", quota=q, exclude={"antigravity-neon"})
+        self.assertEqual(
+            (c_carbon.service.name, c_carbon.dispatch),
+            ("antigravity-carbon",
+             ("paseo run --provider antigravity/gemini-4-carbon --thinking high --mode full-access "
+              "--label ade.kind=frontier --no-wait")),
+        )
+        # Pool-level exclude_pools propagates across shares_pool (Neon <-> Carbon on google:gemini),
+        # while per-service exclude keeps sibling/parent slots routable.
+        q_with_grok = {**q, "cursor-grok": {"remaining": 56.0}}
+        for excluded in ("antigravity-neon", "antigravity-carbon"):
+            picked = r.route("frontier", quota=q_with_grok, exclude_pools={excluded})
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.service.name, "cursor-grok")
+        q_no_grok = {**q, "cursor": {"remaining": 0.0}, "cursor-grok": {"remaining": 0.0}}
+        for excluded in ("antigravity-neon", "antigravity-carbon"):
+            self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}))
+            self.assertEqual(r.plan(["frontier"], quota=q_no_grok, exclude_pools={excluded}), [("frontier", None)])
+        # Even if an overlay never-routes antigravity-neon (dropping it from discover()), route() still expands
+        # exclude_pools over _known_services() so google:gemini / antigravity-neon still excludes Carbon.
+        with mock.patch.object(r, "NEVER_ROUTE", r.NEVER_ROUTE | {"antigravity-neon"}):
+            self.assertNotIn("antigravity-neon", [s.name for s in r.discover(q_no_grok)])
+            self.assertEqual(r.route("frontier", quota=q_no_grok).service.name, "antigravity-carbon")
+            for excluded in ("google:gemini", "antigravity-neon"):
+                self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}), excluded)
+        self.assertEqual(r.shared_pool_peers({"cursor-cloud"}), {"cursor", "cursor-cloud", "cursor-grok"})
+        q_cursor = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
+                    "cursor": {"remaining": 80.0}, "cursor-grok": {"remaining": 80.0}, "cursor-cloud": {"remaining": 80.0}}
+        self.assertEqual(r.plan(["frontier"], quota=q_cursor, exclude={"cursor-cloud"})[0][1].service.name, "cursor-grok")
+        with fake_paseo(), \
+                mock.patch.object(r, "load_snapshot", return_value=(q_no_grok, 5.0)), \
+                mock.patch.object(r, "operator_disabled", return_value=set()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = r.main(["plan", "--kinds", "frontier", "--exclude-pool", "antigravity-neon", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertIsNone(json.loads(buf.getvalue())["slices"][0]["service"])
+            self.assertEqual(r.shared_pool_peers({"google:gemini"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"antigravity:gemini"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"antigravity"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"openai:codex"}, strict=True), {"codex"})
+            self.assertEqual(r.shared_pool_peers({"codex:default"}, strict=True), {"codex"})
+            self.assertEqual(r.shared_pool_peers({"anthropic:subscription"}, strict=True), {"claude"})
+            self.assertEqual(r.shared_pool_peers({"claude:default"}, strict=True), {"claude"})
+            self.assertEqual(r.shared_pool_peers({"cursor:third_party"}, strict=True),
+                             {"cursor", "cursor-grok", "cursor-cloud"})
+            self.assertEqual(r.shared_pool_peers({"opencode:go"}, strict=True), {"opencode-go", "go"})
+            self.assertEqual(r.shared_pool_peers({"zai:default"}, strict=True), {"zai"})
+            for bad_pool in ("typo-nope", "pi", "google:claude_gpt", "anthropic:fable", "cursor:grok_bot"):
+                with self.assertRaises(ValueError, msg=bad_pool):
+                    r.shared_pool_peers({bad_pool}, strict=True)
+            for bad_pool in ("typo-nope", "pi"):
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+                    r.main(["plan", "--kinds", "frontier", "--exclude-pool", bad_pool])
+                self.assertEqual(cm.exception.code, 2)
+        disc = r.Service("disc-prov", "disc-prov", {"bulk": 1}, "subscription", models={"bulk": "m"})
+        q_disc = {s.name: {"remaining": 0.0} for s in r.SERVICES}
+        q_disc["disc-prov"] = {"remaining": 90.0}
+        with fake_paseo(), \
+                mock.patch.object(r, "discover", return_value=[*r.SERVICES, disc]), \
+                mock.patch.object(r, "load_snapshot", return_value=(q_disc, 5.0)), \
+                mock.patch.object(r, "operator_disabled", return_value=set()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = r.main(["plan", "--kinds", "bulk", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["slices"][0]["service"], "disc-prov")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = r.main(["plan", "--kinds", "bulk", "--exclude-pool", "disc-prov", "--json"])
+            self.assertEqual(rc2, 0)
+            self.assertIsNone(json.loads(buf2.getvalue())["slices"][0]["service"])
+        q.pop("antigravity-neon")
+        q.pop("antigravity-carbon")
+        self.assertIsNone(r.route("frontier", quota=q))          # no reading fails closed
+
+    def test_unmeasured_carbon_inherits_neon_measured_pool_fits_on_shared_window(self):
+        q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
+             "antigravity-neon": {"remaining": 20.0}, "antigravity-carbon": {"remaining": 20.0}}
+        neon_rows: list[dict[str, Any]] = [{"measured_usage_pct": 25.0}] * 3
+        carbon_rows: list[dict[str, Any]] = []
+        def fake_rows(svc, kind, info=None):
+            if svc.name == "antigravity-neon":
+                return list(neon_rows)
+            if svc.name == "cursor":
+                return [{"measured_usage_pct": 25.0}] * 3
+            if svc.name == "antigravity-carbon":
+                return list(carbon_rows)
+            return []
+        with mock.patch.object(r, "kind_rows", side_effect=fake_rows):
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-neon"], "frontier", q["antigravity-neon"]))
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+            self.assertIsNone(r.route("frontier", quota=q))
+            # Cross-adapter shares_pool peers (cursor-grok / cursor-cloud) do not inherit cursor's Pi Composer history.
+            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-grok"], "research", {"remaining": 20.0}))
+            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-cloud"], "research", {"remaining": 20.0}))
+            carbon_rows.extend([{"measured_usage_pct": 18.0}] * 3)
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+            carbon_rows[:] = [{"measured_usage_pct": 30.0}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+
+            # Multi-window readings: 3 scalar rows or 3 samples of one window ("5h") do not drop Neon's
+            # bound on another shared window ("weekly") where Carbon still has fewer than 3 samples.
+            win_info = {"remaining": 20.0, "windows": {"5h": 40.0, "weekly": 20.0}}
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 15.0, "weekly": 25.0}}] * 3
+            carbon_rows[:] = [{"measured_usage_pct": 10.0}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            carbon_rows[:] = [{"measured_usage_windows": {"5h": 10.0}}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Carbon's calibrated "5h" (10%) overrides Neon's over-budget "5h" (45%) while Neon's "weekly" (15%) fits.
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 45.0, "weekly": 15.0}}] * 3
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Uncalibrated on "5h": Neon's 45% still blocks Carbon.
+            carbon_rows[:] = []
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Calibrated on all shared windows: Carbon's own weekly (18%) governs even when Neon weekly is 25%.
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 15.0, "weekly": 25.0}}] * 3
+            carbon_rows[:] = [{"measured_usage_windows": {"5h": 10.0, "weekly": 18.0}}] * 3
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+
+    def test_fallback_block_refuses_fallback_after_pool_while_predecessors_usable_and_admits_when_short(self):
+        fb = replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))
+        services = tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES)
+        with mock.patch.object(r, "SERVICES", services), \
+                mock.patch.dict(r.BY_NAME, {"antigravity-carbon": fb}):
+            q = {**IDLE, "antigravity-carbon": {"remaining": 90.0}}
+            reason = r.fallback_block(fb, "frontier", q)
+            self.assertIsNotNone(reason)
+            self.assertIn("is a fallback behind codex, claude", reason)
+            self.assertIsNone(
+                r.route("frontier", quota=q, exclude={"codex", "claude", "antigravity-neon", "cursor-grok"})
+            )
+
+            q_short = {**q, "codex": {"remaining": 0.0}}
+            self.assertIsNone(r.fallback_block(fb, "frontier", q_short))
+            chosen = r.route("frontier", quota=q_short, exclude={"claude", "antigravity-neon", "cursor-grok"})
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.service.name, "antigravity-carbon")
+
+            q_missing = dict(q_short)
+            q_missing.pop("antigravity-carbon")
+            self.assertIsNone(
+                r.route("frontier", quota=q_missing, exclude={"claude", "antigravity-neon", "cursor-grok"})
+            )
 
 
 class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
     """Operator 2026-11-13: "If we are out of Fable use for a time period we should wait, not automatically degrade." A claude
-    frontier slice is Fable or nothing; other frontier families (astra, Argon) are not a degrade and keep their order."""
+    frontier slice is Fable or nothing; other frontier families (astra, Neon, Carbon) are not a degrade and keep their order."""
     RESET = "2026-11-20T10:00:00+00:00"
     SHORT: ClassVar[dict[str, Any]] = {"remaining": 90.0, "sublimits": {"fable": 4.0}, "sublimit_resets": {"fable": RESET}}
     NO_OTHER: ClassVar[dict[str, Any]] = {**IDLE, "codex": {"remaining": 0.0}}

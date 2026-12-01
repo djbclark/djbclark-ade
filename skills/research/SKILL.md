@@ -221,10 +221,9 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    a dispatch with an unlisted Fable id failed; or an Agent-tool sub-agent),
    and the Cursor grok model. Antigravity reaches research only
    through two rows (`config/ade.toml`; current ranks: `route_agent.py policy --md`):
-   `antigravity-argon` is a last-resort research pool behind every other one and
-   only while codex or claude cannot take the kind (`fallback_kinds`,
-   `fallback_after`); `antigravity-neon` is a normal pool that competes on its
-   research rank (promoted 2026-11-21). Its Flash and Claude/GPT pools are `never_route`. The lead merges
+   `antigravity-neon` (r11, promoted 2026-11-21) and `antigravity-carbon` (r15, added 2026-11-30,
+   sharing the `google:gemini` pool via `shares_pool = "antigravity-neon"`). Retired Argon,
+   Hydrogen, Flash, Orchestrator, and the separate Claude/GPT pool (`claude_gpt`) are unrouted / `never_route`. The lead merges
    the three evidence files for a slice (dedupe by source and quote, keep
    every family's unique rows) and the lead picks among the three
    writer drafts or merges them into one `report.md`; the counter files

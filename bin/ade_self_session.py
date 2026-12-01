@@ -1229,7 +1229,7 @@ class Service:
         """Find an eligible alternative pool verified through `mode_plan` via `route_agent.py plan --json`.
 
         Tries `judgment` first, then `code` (and `bulk` when a per-role substrate constraint is active),
-        always excluding `source_pool` (plus any service sharing `source_pool`), honouring `[roles.<role>]`
+        always excluding `source_pool` (plus its `shares_pool` parent and sibling services), honouring `[roles.<role>]`
         allowed-pool constraints from `config/pi-pool-acceptance.toml` (#1102), and rejecting any candidate
         whose provider/model lacks a verified concrete identifier or eligible mode plan.
         """
@@ -1241,8 +1241,12 @@ class Service:
         try:
             import route_agent
             if isinstance(source_pool, str) and source_pool:
+                source_svc = route_agent.BY_NAME.get(source_pool)
+                root_pool = source_svc.shares_pool if source_svc and source_svc.shares_pool else source_pool
+                if re.fullmatch(r'[a-zA-Z0-9_.-]+', root_pool):
+                    base_excluded.add(root_pool)
                 for svc in route_agent.SERVICES:
-                    if svc.shares_pool == source_pool:
+                    if svc.shares_pool in (source_pool, root_pool) and re.fullmatch(r'[a-zA-Z0-9_.-]+', svc.name):
                         base_excluded.add(svc.name)
             if role:
                 role_allowed = route_agent.role_allowed_pools(role)

@@ -383,7 +383,7 @@ def test_a_plan_row_with_no_pool_names_the_barred_pools(accept, tmp_path):
 
 # -- [dispatch.repo_overrides] keys on the --cwd repo too, an explicit --repo overriding it -----------------------------------
 
-OPEN = {"codex": {"remaining": 90.0, "pace_ratio": 2.0}, "claude": {"remaining": 90.0}, "antigravity-argon": {"remaining": 90.0}}
+OPEN = {"codex": {"remaining": 90.0, "pace_ratio": 2.0}, "claude": {"remaining": 90.0}, "antigravity-neon": {"remaining": 90.0}, "antigravity-carbon": {"remaining": 90.0}}
 
 
 def test_repo_overrides_follow_cwd_and_an_explicit_repo_wins(accept, tmp_path, monkeypatch):
@@ -392,7 +392,7 @@ def test_repo_overrides_follow_cwd_and_an_explicit_repo_wins(accept, tmp_path, m
     monkeypatch.chdir(other)                                  # the lead plans from another repository
     first = lambda *extra: plan_cli("plan", "--kinds", "frontier", "--json", *extra, quota=OPEN)[0]["service"]
     assert first() == "claude"                                # no tendcf override: the score decides
-    assert first("--cwd", str(tendcf)) == "codex"             # tendcf's frontier_order (astra, fable, argon)
+    assert first("--cwd", str(tendcf)) == "codex"             # tendcf's frontier_order (astra, fable, neon, carbon)
     assert first("--cwd", str(other), "--repo", "tendcf") == "codex"      # an explicit --repo selects the overrides
     assert first("--cwd", str(tendcf), "--repo", "nix2cf") == "claude"    # and replaces the cwd's
     code, answer = route_cli("--kind", "frontier", "--cwd", str(tendcf), quota=OPEN)

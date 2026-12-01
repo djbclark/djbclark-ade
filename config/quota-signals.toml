@@ -18,9 +18,6 @@ provider = "antigravity"
 family = "gemini"
 [[pools]]
 provider = "antigravity"
-family = "gemini_argon"
-[[pools]]
-provider = "antigravity"
 family = "claude_gpt"
 
 # Cursor included usage and Grok Bot are independent. Composer draws third_party.

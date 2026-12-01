@@ -226,7 +226,7 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     c_judg_fb = r.route("judgment", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_judg_fb is not None and c_judg_fb.service.name == "clinepass"
     assert c_judg_fb.model == "clinepass/cline-pass/glm-5.3"
-    only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-argon": _reading(0)}
+    only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-carbon": _reading(0)}
     assert r.route("judgment", quota=only_open_quota, scope_repo="techno-euphora") is None
     # Non-vacuous check (PR #1107 LOW-1, kills M1): even if go/clinepass are globally accepted AND every
     # judgment_tier anchor is excluded, a non-role judgment caller still cannot reach go/clinepass.
