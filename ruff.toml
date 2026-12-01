@@ -6,7 +6,8 @@ select = ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
 
 [lint.per-file-ignores]
 # pytest fixture imports (`from conftest import fixture`, then used as a parameter name) look like redefinitions.
-"tests/**" = [
+# Every directory named `tests`, nested ones too (claude/hooks/handoff-tools/tests/).
+"**/tests/**" = [
     "F811",
     # PLW1510 (subprocess.run without check=): 400 findings under tests/ (measured 2026-12-01). Test helpers run the tool
     # under test and assert on `returncode` or its output, so a nonzero exit is the thing being checked; non-test code

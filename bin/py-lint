@@ -11,7 +11,8 @@ USAGE
   bin/py-lint                 ruff check on every tracked python file, from the repo root (so ruff.toml applies)
   bin/py-lint --list          print the files that would be checked and run nothing
   bin/py-lint --fix           any other argument goes to `ruff check` unchanged, before the file list
-                              (the repo's `--config ROOT/ruff.toml` is always passed first, unless you pass your own `--config`)
+                              (the repo's `--config ROOT/ruff.toml` is always passed first, unless you pass your own
+                              config FILE with `--config PATH`; an inline `--config KEY=VALUE` override keeps the pin)
   uv run --with ruff python bin/py-lint     what CI runs (ruff supplied by uv, unpinned)
 
 Files: `git ls-files`, keeping `*.py` plus extensionless files whose first line is a python shebang; symlinks and
@@ -64,6 +65,21 @@ def ruff_command() -> list[str] | None:
     return None
 
 
+def passes_config_file(argv: list[str]) -> bool:
+    """True when argv gives `--config` a file. Ruff also takes an inline `KEY = VALUE` override there, and tells the
+    two apart the same way: an existing file (`~` and variables expanded) is a config file, anything else is TOML."""
+    for i, arg in enumerate(argv):
+        if arg == "--config" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith("--config="):
+            value = arg[len("--config="):]
+        else:
+            continue
+        if os.path.isfile(os.path.expandvars(os.path.expanduser(value))):
+            return True
+    return False
+
+
 def main(argv: list[str]) -> int:
     try:
         files = tracked_python_files(ROOT)
@@ -80,8 +96,9 @@ def main(argv: list[str]) -> int:
               "`uv run --with ruff python bin/py-lint`", file=sys.stderr)
         return 3
     os.chdir(ROOT)
-    # Pin the repo's config so a nested ruff.toml/pyproject.toml cannot narrow the gate; a human's own --config wins.
-    pinned = [] if any(a == "--config" or a.startswith("--config=") for a in argv) else ["--config", str(ROOT / "ruff.toml")]
+    # Pin the repo's config so a nested ruff.toml/pyproject.toml cannot narrow the gate; a human's own config file wins.
+    # After the chdir: a relative path means to this check what it means to ruff.
+    pinned = [] if passes_config_file(argv) else ["--config", str(ROOT / "ruff.toml")]
     return subprocess.run([*base, "check", *pinned, *argv, "--", *files], check=False).returncode
 
 

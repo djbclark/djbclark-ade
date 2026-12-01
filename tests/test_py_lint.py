@@ -78,16 +78,36 @@ def test_args_pass_through_before_files_and_run_from_repo_root(repo, monkeypatch
     assert lines[1:] == ["check", "--config", str(repo / "ruff.toml"), "--fix", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
 
 
-def test_a_human_supplied_config_replaces_the_pinned_one(repo, monkeypatch, tmp_path):
+def test_a_human_supplied_config_file_replaces_the_pinned_one(repo, monkeypatch, tmp_path):
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)
     monkeypatch.chdir(tmp_path)
     out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
-    assert mod.main(["--config", "/h/other.toml", "--select", "F401"]) == 0
+    other = tmp_path / "other.toml"
+    other.write_text("")
+    assert mod.main(["--config", str(other), "--select", "F401"]) == 0
     lines = out.read_text().splitlines()
-    assert lines[1:] == ["check", "--config", "/h/other.toml", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
-    assert mod.main(["--config=/h/o2.toml"]) == 0
+    assert lines[1:] == ["check", "--config", str(other), "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
+    (repo / "rel.toml").write_text("")  # relative to the repo root, where ruff runs
+    assert mod.main(["--config=rel.toml"]) == 0
     assert str(repo / "ruff.toml") not in out.read_text()
+
+
+@pytest.mark.parametrize("override", [["--config", "line-length = 100"], ["--config=lint.select=['E9']"]])
+def test_an_inline_config_override_keeps_the_pin(repo, monkeypatch, tmp_path, override):
+    mod = _load()
+    monkeypatch.setattr(mod, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
+    assert mod.main(override) == 0
+    lines = out.read_text().splitlines()
+    assert lines[1:] == ["check", "--config", str(repo / "ruff.toml"), *override, "--", "a.py", "bin/tool", "bin/tool2"]
+
+
+def test_the_tests_ignore_covers_nested_test_directories():
+    tomllib = pytest.importorskip("tomllib")
+    ignores = tomllib.loads((ROOT / "ruff.toml").read_text())["lint"]["per-file-ignores"]
+    assert ignores["**/" "tests/**"] == ["F811", "PLW1510"]
 
 
 @pytest.mark.parametrize("rc", [0, 1, 2])

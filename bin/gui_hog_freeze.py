@@ -97,14 +97,16 @@ class Ops:
 
     def table(self, timeout=20):
         """(table, rss_kb, ttys, states): {pid: (ppid, uid, cores, command)}, {pid: KB}, {pid with a tty}, {pid: ps state}; as load-watch's
-        ps_table. Raises OSError when ps fails or times out."""
+        ps_table. Raises OSError when ps fails (a nonzero exit: an empty table is not "no processes") or times out."""
         try:
-            out = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True, text=True,
-                                 timeout=timeout, env=dict(os.environ, LC_ALL="C"), check=False).stdout
+            r = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True, text=True,
+                               timeout=timeout, env=dict(os.environ, LC_ALL="C"), check=False)
         except subprocess.TimeoutExpired as e:
             raise OSError("ps timed out") from e
+        if r.returncode != 0:
+            raise OSError(f"ps failed (exit {r.returncode})")
         table, rss, ttys, states = {}, {}, set(), {}
-        for line in out.splitlines():
+        for line in r.stdout.splitlines():
             parts = line.split(None, 8)
             if len(parts) < 8 or not parts[0].isdigit():
                 continue

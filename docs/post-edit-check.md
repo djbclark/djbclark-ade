@@ -66,8 +66,10 @@ caught it.
   `BLE001` (no blind `except Exception` without a stated reason). No formatter, no line length, no type checking, and no global `ignore`.
   Baseline: zero findings; keep it there, and fix a finding rather than widening the config. A suppression is a `# noqa: RULE - reason`
   (a blind catch at a hook, secret, approval, review-gate, git-guard or coordination boundary keeps its catch and names why in the noqa).
-- **Per-file ignores (`ruff.toml`):** `F811` and `PLW1510` under `tests/**` (pytest fixture imports; tests assert on `returncode`), and `B905`
+- **Per-file ignores (`ruff.toml`):** `F811` and `PLW1510` under every `tests/` directory, nested ones included (pytest fixture imports; tests assert on `returncode`), and `B905`
   in four files that must run on Apple's Python 3.9 (`strict=` needs 3.10). Everything else in the repo requires Python 3.11 or newer.
-- **Still deferred:** type checking (evaluated, see queue item 135), and the `PLW1510` sites that probably want `check=True` (queue item 135).
+- **Still deferred:** type checking (evaluated, see queue item 135). The `check=False` sites that never read `returncode` were triaged on
+  2026-12-01 (issue 1148): a new one needs a reason why an empty answer from a failed command is safe, or a `returncode` branch.
 - **Locally:** `bin/py-lint` (needs `ruff` on PATH, else it runs `uvx ruff`; exit 3 when neither exists). Extra arguments go to `ruff check`,
-  so `bin/py-lint --fix` works. The exit code is ruff's own.
+  so `bin/py-lint --fix` works. The repo's `ruff.toml` stays pinned unless `--config` names a config file; an inline
+  `--config KEY=VALUE` override is added on top of it. The exit code is ruff's own.

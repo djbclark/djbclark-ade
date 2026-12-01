@@ -82,18 +82,23 @@ def _same_vendor_pairs(hops: list[tuple[str, str]]) -> list[str]:
     return bad
 
 
-def _launchd_loaded(label: str) -> bool:
+def _launchd_loaded(label: str) -> bool | None:
+    """Whether `launchctl list` names LABEL. False on a host with no launchctl; None when it could not answer."""
     try:
-        out = subprocess.run(
+        r = subprocess.run(
             ["launchctl", "list"],
             check=False,
             capture_output=True,
             text=True,
             timeout=15,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
+        )
+    except FileNotFoundError:
         return False
-    return any(line.split()[-1:] == [label] for line in out.splitlines())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return any(line.split()[-1:] == [label] for line in r.stdout.splitlines())
 
 
 def _switch_refuses() -> bool:
@@ -193,10 +198,12 @@ def main() -> int:
     loaded = _launchd_loaded("com.djbclark.ai-model-switch")
     refuses = _switch_refuses()
     print("f. Second writer")
-    print(f"  ai-model-switch loaded: {loaded}")
+    print(f"  ai-model-switch loaded: {'unknown' if loaded is None else loaded}")
     print(f"  write_config refuses: {refuses}")
     if loaded:
         violations.append("ai-model-switch is loaded in launchd")
+    elif loaded is None:
+        violations.append("`launchctl list` failed: whether ai-model-switch is loaded is unknown")
     if not refuses:
         violations.append("ai-model-switch write_config can still write the Hermes chain")
 
