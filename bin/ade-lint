@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""bin/ade-lint — one correctness-only lint gate for any git repo: run each language's linter on its tracked files.
+
+Solves: lint another repository the way this one is linted, run the CI lint gate from any checkout before a PR, find
+undefined names and syntax errors across a project without copying lint scripts or ruff rules into it.
+
+USAGE
+  ade-lint                    lint the git repo that holds the current directory
+  ade-lint --repo DIR         lint the git repo that holds DIR
+  ade-lint --list             print "<language><TAB><file>" for every file that would be checked; run no linter
+  ade-lint --lang python      only that language (repeatable)
+
+A language runs only when the repo has tracked files for it. Languages today: python (ruff; the repo's own ruff
+config where it has one, else config/lint/ruff-default.toml). The linter never fixes anything, and no program from
+the target repo is run. Each language is one file, lib/ade_lint/lang_<name>.py. Details: docs/lint-gate.md.
+
+EXIT CODES (the highest one that applies)
+  0  clean, or the repo has no file of any language checked
+  1  findings
+  2  a check could not run (usage, not a git repo, git or linter failure, unreadable input)
+  3  a tool the repo's files need is not available
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import sys
+import traceback
+from pathlib import Path
+
+LIB = Path(os.path.realpath(__file__)).parent.parent / "lib"
+sys.dont_write_bytecode = True  # never leave __pycache__ in the checkout the ~/.local/bin link points into
+sys.path.insert(0, str(LIB))
+
+from ade_lint import core  # noqa: E402 - needs the sys.path line above
+
+
+def language_names() -> list[str]:
+    return sorted(p.stem.removeprefix("lang_") for p in (LIB / "ade_lint").glob("lang_*.py"))
+
+
+def run_language(name: str, root: Path, tracked: list[str], list_only: bool) -> int:
+    try:
+        module = importlib.import_module(f"ade_lint.lang_{name}")
+        files = module.select(root, tracked)
+        if list_only:
+            for rel in files:
+                print(f"{name}\t{rel}")
+            return core.CLEAN
+        if not files:
+            print(f"ade-lint: {name}: no files", file=sys.stderr, flush=True)
+            return core.CLEAN
+        result = module.check(root, files)
+    except core.LintError as e:
+        print(f"ade-lint: {name}: {e}", file=sys.stderr, flush=True)
+        return e.code
+    except Exception:  # noqa: BLE001 - a broken module must fail the gate and let the other languages still run
+        traceback.print_exc()
+        print(f"ade-lint: {name}: the check crashed", file=sys.stderr, flush=True)
+        return core.FAILED
+    if result not in (core.CLEAN, core.FINDINGS, core.FAILED, core.NO_TOOL):
+        print(f"ade-lint: {name}: the check returned {result!r}, not a result code", file=sys.stderr, flush=True)
+        return core.FAILED
+    word = {core.CLEAN: "clean", core.FINDINGS: "findings"}.get(result, "could not run")
+    print(f"ade-lint: {name}: {len(files)} file(s), {word}", file=sys.stderr, flush=True)
+    return result
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="ade-lint", description="correctness-only lint gate for a git repo",
+                                     epilog="exit: 0 clean, 1 findings, 2 could not run, 3 tool missing",
+                                     allow_abbrev=False)
+    parser.add_argument("--repo", metavar="DIR", help="a directory in the target repo (default: the current one)")
+    parser.add_argument("--lang", action="append", metavar="NAME", help="check only this language (repeatable)")
+    parser.add_argument("--list", action="store_true", help="print the files per language and run no linter")
+    args = parser.parse_args(argv)
+    known = language_names()
+    if not known:
+        print(f"ade-lint: no language module in {LIB / 'ade_lint'}", file=sys.stderr)
+        return core.FAILED
+    wanted = args.lang or known
+    unknown = sorted(set(wanted) - set(known))
+    if unknown:
+        print(f"ade-lint: unknown language: {', '.join(unknown)} (known: {', '.join(known)})", file=sys.stderr)
+        return core.FAILED
+    try:
+        if args.repo == "":
+            raise core.LintError("--repo is empty")
+        root = core.repo_root(Path(args.repo or os.getcwd()))
+        tracked = core.tracked_files(root)
+    except core.LintError as e:
+        print(f"ade-lint: {e}", file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print(f"ade-lint: cannot use the target directory: {e}", file=sys.stderr)
+        return core.FAILED
+    if not args.list:
+        print(f"ade-lint: {root}", file=sys.stderr, flush=True)
+    return max(run_language(name, root, tracked, args.list) for name in known if name in wanted)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
