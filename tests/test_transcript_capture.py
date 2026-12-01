@@ -4,9 +4,9 @@ and ade_self_session pre-archive transcript capture."""
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
@@ -19,21 +19,20 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
+sys.path.insert(0, str(BIN))
+
+# Plain imports: one module object per name for the whole run. This file used to load fresh copies into sys.modules, so a
+# test file imported after it got another SessionError class than the one the shared self-session fixtures raise (issue 1163).
+import ade_paseo_client as pc  # noqa: E402
+import ade_self_session as ss  # noqa: E402
+import ade_transcript_capture as cap  # noqa: E402
 
 
-def _load(name: str):
-    path = BIN / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-cap = _load("ade_transcript_capture")
-pc = _load("ade_paseo_client")
-ss = _load("ade_self_session")
+def test_importing_this_file_keeps_the_modules_already_imported():
+    names = ("ade_paseo_client", "ade_self_session", "ade_transcript_capture")
+    before = [sys.modules[name] for name in names]
+    runpy.run_path(__file__, run_name="reimport_probe")
+    assert all(sys.modules[name] is module for name, module in zip(names, before, strict=True))
 
 
 class FakeClient:

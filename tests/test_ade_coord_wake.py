@@ -1,14 +1,22 @@
 """Synthetic native wake transport; real broker fencing is covered in Node CI."""
 import copy
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bin"))
 from ade_coord import CoordinationError
 from ade_coord_wake import wake,reconcile,status,blockers
 
 class WakeTests(unittest.TestCase):
+    def setUp(self):
+        # `reconcile` refuses a caller whose PASEO_AGENT_ID is not the role owner. Every Paseo agent session exports one,
+        # CI none (issue 1163): drop it, so the result never depends on who runs the suite. The owner check has its own test.
+        env=mock.patch.dict(os.environ);env.start();self.addCleanup(env.stop)
+        os.environ.pop("PASEO_AGENT_ID",None)
+
     def fixture(self,root):
         cfg={"generation":"g","state_dir":str(root),"identity":{"host":"h","server":"s"},"roles":{"r":{"wake":True}}}
         state={"role":{"revision":1,"record":{"role_id":"r","generation":"g","state":"active","owner":{"host":"h","server":"s","agent":"a"},"ownership_epoch":1}},"pending":[{"revision":10,"record":{"report":{"message_id":"one"}}}],"ops":{},"mode":"busy","calls":0,"delivered":0,"gets":0}
@@ -65,6 +73,17 @@ class WakeTests(unittest.TestCase):
             reconcile(cfg,{"wake_id":first["wake_id"],"state":"NOT_APPLIED","result":None,"evidence":{"endpoint":"verified no enqueue"},"rearm":True},protocol=protocol)
             state["mode"]="idle";second=wake(cfg,"r",protocol=protocol,native_call=native)
             self.assertNotEqual(first["wake_id"],second["wake_id"]);self.assertEqual(state["delivered"],1);self.assertEqual(len(status(cfg,"r")),2)
+
+    def test_reconcile_inside_an_agent_session_requires_the_current_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp));state["mode"]="unknown"
+            first=wake(cfg,"r",protocol=protocol,native_call=native)
+            request={"wake_id":first["wake_id"],"state":"SUCCEEDED","result":{"native_status":"queued"},"evidence":{"endpoint":"confirmed enqueue"}}
+            os.environ["PASEO_AGENT_ID"]="someone-else"
+            with self.assertRaisesRegex(CoordinationError,"CURRENT_WAKE_RECONCILIATION_OWNER_REQUIRED"):reconcile(cfg,request,protocol=protocol)
+            self.assertEqual(blockers(cfg,"r",1),[first["wake_id"]])
+            os.environ["PASEO_AGENT_ID"]=state["role"]["record"]["owner"]["agent"]
+            reconcile(cfg,request,protocol=protocol);self.assertEqual(blockers(cfg,"r",1),[])
 
     def test_replaced_owner_before_send_is_fenced_without_notification(self):
         with tempfile.TemporaryDirectory() as tmp:

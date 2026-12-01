@@ -11,12 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import ade_self_session as ss  # noqa: E402
 from test_self_session import (  # noqa: E402
     PRED,
     accept,
     run_args,
     setup as self_session_setup,  # noqa: F401
+    ss,  # the module the shared fixtures use, so `ss.SessionError` is the class they raise (issue 1163)
 )
 
 OPERATOR_GOAL = (
