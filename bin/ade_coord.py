@@ -128,6 +128,31 @@ def pinned_credential_boundary(cfg):
         path = Path(explicit)
         if not path.is_absolute():
             raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
+        uid = os.geteuid()
+        try:
+            pst = path.parent.stat()
+        except OSError:
+            raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE") from None
+        sticky_temp = bool(pst.st_mode & stat.S_ISVTX)
+        if not sticky_temp and ((pst.st_mode & 0o022) != 0 or pst.st_uid not in (0, uid)):
+            raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
+        if path.exists() or path.is_symlink():
+            try:
+                real = path.resolve(strict=True)
+                st = real.stat()
+                rpst = real.parent.stat()
+            except OSError:
+                raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE") from None
+            rsticky = bool(rpst.st_mode & stat.S_ISVTX)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or (st.st_mode & 0o022) != 0
+                or (st.st_mode & 0o111) == 0
+                or st.st_uid not in (0, uid)
+                or (not rsticky and ((rpst.st_mode & 0o022) != 0 or rpst.st_uid not in (0, uid)))
+            ):
+                raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
+            return str(real)
         return str(path)
     for candidate in PINNED_BOUNDARIES:
         p = Path(candidate)
@@ -135,14 +160,18 @@ def pinned_credential_boundary(cfg):
             try:
                 real = p.resolve(strict=True)
                 st = real.stat()
-                if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.mode & 0o022) == 0:
+                pst = real.parent.stat()
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and st.st_uid == 0
+                    and (st.st_mode & 0o022) == 0
+                    and (st.st_mode & 0o111) != 0
+                    and (pst.st_mode & 0o022) == 0
+                ):
                     return str(real)
             except OSError:
                 continue
-    found = shutil.which("sudo-secretspec")
-    if not found or not Path(found).is_absolute():
-        raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
-    return found
+    raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
 
 
 def _socket_call(state_dir, command, body, *, cfg, timeout_s):

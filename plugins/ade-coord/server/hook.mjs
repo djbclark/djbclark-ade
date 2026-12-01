@@ -66,8 +66,23 @@ function resolveNodeInterpreter(cfg) {
   const real = realpathSync(candidate);
   const st = statSync(real);
   const uid = process.getuid?.();
-  if (!st.isFile() || (st.mode & 0o022) !== 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
     throw new Error("Pinned Node interpreter untrusted");
+  }
+  return real;
+}
+
+function resolvePythonInterpreter(cfg) {
+  const candidate = cfg?.python_binary;
+  if (!candidate) return "python3";
+  if (typeof candidate !== "string" || !isAbsolute(candidate)) {
+    throw new Error("Pinned Python interpreter path required");
+  }
+  const real = realpathSync(candidate);
+  const st = statSync(real);
+  const uid = process.getuid?.();
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+    throw new Error("Pinned Python interpreter untrusted");
   }
   return real;
 }
@@ -113,9 +128,10 @@ export function execute(argv, input, { signal, timeoutMs = 30000, killGraceMs = 
   });
 }
 
-function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
+export function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve, reject) => {
-    if (!stateDir) { reject(new Error("Enrolled state directory required")); return; }
+    const makeUnavailable = msg => Object.assign(new Error(msg), { code: "SOCKET_UNAVAILABLE" });
+    if (!stateDir) { reject(makeUnavailable("Enrolled state directory required")); return; }
     const sockPath = join(stateDir, "coord.sock");
     try {
       const dst = lstatSync(stateDir), sst = lstatSync(sockPath);
@@ -126,11 +142,11 @@ function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
         return;
       }
     } catch {
-      reject(new Error("Coordination daemon socket unavailable"));
+      reject(makeUnavailable("Coordination daemon socket unavailable"));
       return;
     }
     const conn = net.createConnection(sockPath);
-    let text = "", done = false;
+    let text = "", done = false, wrote = false;
     const finish = (err, val) => {
       if (done) return;
       done = true;
@@ -140,7 +156,13 @@ function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
       else resolve(val);
     };
     const timer = setTimeout(() => finish(new Error("Coordination daemon socket timed out")), timeoutMs);
-    conn.on("error", err => finish(err));
+    conn.on("error", err => {
+      if (!wrote || err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+        finish(makeUnavailable("Coordination daemon socket unavailable"));
+      } else {
+        finish(err);
+      }
+    });
     conn.on("data", chunk => {
       text += chunk.toString("utf8");
       if (text.length > 4 * 1024 * 1024) { finish(new Error("Coordination daemon reply too large")); return; }
@@ -148,7 +170,7 @@ function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
       if (nl !== -1) {
         try {
           const parsed = JSON.parse(text.slice(0, nl));
-          if (!parsed?.ok) finish(new Error(parsed?.error?.code ?? "Coordination daemon refused request"));
+          if (!parsed?.ok) finish(Object.assign(new Error(parsed?.error?.code ?? "Coordination daemon refused request"), { daemonCode: parsed?.error?.code }));
           else finish(null, parsed.result);
         } catch {
           finish(new Error("Malformed coordination daemon reply"));
@@ -156,7 +178,8 @@ function socketRequest(stateDir, command, input, { timeoutMs = 5000 } = {}) {
       }
     });
     conn.once("end", () => finish(new Error("Coordination daemon closed connection prematurely")));
-    conn.end(JSON.stringify({ command, input: input ?? {} }) + "\n");
+    wrote = true;
+    conn.write(JSON.stringify({ command, input: input ?? {} }) + "\n");
   });
 }
 
@@ -221,6 +244,7 @@ export function contribute(server, deps = {}) {
   if (useLegacy) return contributeLegacy(server, paths, deps);
 
   let stopped = false, child = null, childExitPromise = null, respawnTimer = null, crashCount = 0;
+  const abort = new AbortController();
   const spawner = deps.spawn ?? spawn;
   const sockCall = deps.socketCall ?? socketRequest;
 
@@ -229,11 +253,13 @@ export function contribute(server, deps = {}) {
     let cfg;
     try { cfg = read(); } catch { cfg = null; }
     if (!cfg?.state_dir) return;
-    let nodeBin;
-    try { nodeBin = resolveNodeInterpreter(cfg); } catch { return; }
+    let nodeBin, py;
+    try {
+      nodeBin = resolveNodeInterpreter(cfg);
+      py = resolvePythonInterpreter(cfg);
+    } catch { return; }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
-    const py = cfg.python_binary ?? "python3";
     const daemonScript = deps.daemonPath ?? paths.daemon;
     const launched = spawner(
       py,
@@ -252,8 +278,9 @@ export function contribute(server, deps = {}) {
         if (child === launched) child = null;
         resolveExit();
         if (stopped || code === 75) return;
-        const delay = BACKOFF_MS[Math.min(crashCount, BACKOFF_MS.length - 1)];
-        crashCount = Math.min(crashCount + 1, BACKOFF_MS.length - 1);
+        const upgradeExit = code === 76;
+        const delay = upgradeExit ? 100 : BACKOFF_MS[Math.min(crashCount, BACKOFF_MS.length - 1)];
+        crashCount = upgradeExit ? 0 : Math.min(crashCount + 1, BACKOFF_MS.length - 1);
         respawnTimer = setTimeout(() => { respawnTimer = null; ensureDaemon(); }, delay);
         respawnTimer.unref?.();
       });
@@ -264,6 +291,18 @@ export function contribute(server, deps = {}) {
 
   ensureDaemon();
 
+  const callWithWarmup = async (stateDir, command, payload, opts) => {
+    const deadline = Date.now() + (deps.startupGraceMs ?? 2000);
+    while (true) {
+      try {
+        return await sockCall(stateDir, command, payload, opts);
+      } catch (err) {
+        if (err?.code !== "SOCKET_UNAVAILABLE" || stopped || Date.now() >= deadline) throw err;
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+  };
+
   const offOpen = server.addHook("agent.open.before", async ({ request }) => {
     const cfg = read();
     const enrolled = request.labels?.["ade.coord.role"];
@@ -272,23 +311,38 @@ export function contribute(server, deps = {}) {
     if (!cfg?.roles?.[roleHint] && roleHint) throw new Error("Enrolled role configuration missing");
     ensureDaemon();
     const before = roleHint ? admissionMarker(cfg, roleHint) : null;
-    const check = await sockCall(cfg.state_dir, "hook open-before", {
-      agentId: request.agentId,
-      purpose: request.purpose,
-      labels: request.labels ?? {},
-      generation: cfg.generation,
-    }, { timeoutMs: 5000 });
-    if (!check?.enrolled) return;
-    const role = check.role;
-    const after = admissionMarker(cfg, role);
-    if (before && before.state) {
-      // Double check local admission markers even if socket returned ok.
-      const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
-      assertAdmission(before, cur);
-      assertAdmission(after, cur);
-    } else if (after && after.state) {
-      const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
-      assertAdmission(after, cur);
+    let role, configPath = cfg._adeConfigPath;
+    try {
+      const check = await callWithWarmup(cfg.state_dir, "hook open-before", {
+        agentId: request.agentId,
+        purpose: request.purpose,
+        labels: request.labels ?? {},
+        generation: cfg.generation,
+      }, { timeoutMs: 5000 });
+      if (!check?.enrolled) return;
+      role = check.role;
+      configPath = check.configPath ?? configPath;
+      const after = admissionMarker(cfg, role);
+      if (before && before.state) {
+        // Double check local admission markers even if socket returned ok.
+        const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
+        assertAdmission(before, cur);
+        assertAdmission(after, cur);
+      } else if (after && after.state) {
+        const cur = await sockCall(cfg.state_dir, "role get", { role_id: role, generation: cfg.generation }, { timeoutMs: 5000 });
+        assertAdmission(after, cur);
+      }
+    } catch (err) {
+      if (err?.code !== "SOCKET_UNAVAILABLE" || cfg?.aliases_dynamic || !roleHint) throw err;
+      const run = deps.fallbackExecute ?? execute;
+      const current = await run([paths.driver, "role", "get"], { role_id: roleHint }, { signal: abort.signal });
+      if (current?.record?.state !== "active" || current.record.owner.agent !== request.agentId ||
+          current.record.owner.host !== cfg.identity?.host || current.record.owner.server !== cfg.identity?.server) {
+        throw new Error("Current active local enrolled role authority required");
+      }
+      assertAdmission(before, current);
+      assertAdmission(admissionMarker(cfg, roleHint), current);
+      role = roleHint;
     }
     if (request.purpose === "history") return;
     return {
@@ -296,7 +350,7 @@ export function contribute(server, deps = {}) {
       env: {
         ...request.env,
         ADE_COORD_ROLE: role,
-        ADE_COORD_CONFIG: check.configPath ?? cfg._adeConfigPath ?? request.env.ADE_COORD_CONFIG ?? process.env.ADE_COORD_CONFIG ?? "",
+        ADE_COORD_CONFIG: configPath ?? request.env.ADE_COORD_CONFIG ?? process.env.ADE_COORD_CONFIG ?? "",
         PATH: paths.agentBin + delimiter + (request.env.PATH ?? process.env.PATH ?? ""),
         ADE_COORD_INSTRUCTIONS: paths.instructions,
       },
@@ -321,6 +375,7 @@ export function contribute(server, deps = {}) {
 
   return async () => {
     stopped = true;
+    abort.abort();
     if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
     offOpen();
     offTurn();

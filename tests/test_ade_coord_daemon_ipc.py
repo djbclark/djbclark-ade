@@ -150,6 +150,14 @@ class FlockExecTests(unittest.TestCase):
                 if p1.stderr:
                     p1.stderr.close()
 
+    def test_pinned_credential_boundary_rejects_world_writable_explicit_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "writable-boundary"
+            bad.write_text("#!/bin/sh\nprintf M\n", encoding="utf-8")
+            bad.chmod(0o777)
+            with self.assertRaisesRegex(coord.CoordinationError, "MANAGED_BOUNDARY_UNAVAILABLE"):
+                coord.pinned_credential_boundary({"credential_boundary": str(bad)})
+
 
 if __name__ == "__main__":
     unittest.main()
