@@ -105,9 +105,9 @@ GH_VALUE_LONG = frozenset({
     "--author", "--search", "--limit", "--owner", "--discussion-category", "--subject", "--ref", "--branch",
     "--commit-message", "--subject-line", "--match-head-commit", "--description", "--homepage", "--name",
     "--color", "--template-file", "--app", "--org", "--env", "--visibility", "--remote", "--source", "--reason",
-    "--app", "--user", "--found-in", "--env-file", "--title", "--editor", "--add-label", "--remove-label",
+    "--user", "--found-in", "--env-file", "--editor", "--add-label", "--remove-label",
     "--add-assignee", "--remove-assignee", "--add-reviewer", "--remove-reviewer", "--add-project",
-    "--remove-project", "--add-milestone", "--remove-milestone", "--format", "--field", "--preview",
+    "--remove-project", "--add-milestone", "--remove-milestone", "--format", "--preview",
 })
 GH_VALUE_SHORT = frozenset("RbtBHFfXq")   # the rest are booleans in some verbs (`pr merge -s URL`)
 

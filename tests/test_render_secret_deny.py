@@ -175,7 +175,7 @@ def test_hand_added_sandbox_deny_read_is_replaced_other_sandbox_keys_kept(fx):
     t = fx / "settings.json.tmpl"
     data = masked(t)
     # seed a sandbox with enabled + a foreign denyRead path, then re-render
-    seeded = {
+    _seeded = {
         **{k: v for k, v in data.items() if k != "sandbox"},
         "sandbox": {
             "enabled": True,

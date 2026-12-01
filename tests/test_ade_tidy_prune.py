@@ -822,7 +822,7 @@ def test_main_agent_with_a_baton_label_is_never_selected(env):
 
 
 def test_human_output_strips_control_characters(env):
-    p = env.parent(1, archived=True)
+    env.parent(1, archived=True)
     env.agent(uid(10), "[Handoff writer]", labels={"baton-writer": "1", "paseo.parent-agent-id": "\x1b[2J\x1b[Hevil"})
     env.data_path.write_text(json.dumps(env.data))
     r = subprocess.run([sys.executable, str(SCRIPT), "prune"], capture_output=True, text=True)
@@ -945,7 +945,7 @@ def test_caller_changed_or_parent_changed_before_the_signal_is_not_killed(env, m
     env.data["ps_recheck"] = {str(PROV): psl(PROV, DAEMON, provider_cmd(SESS, uid(99))),
                               str(KID): psl(KID, PROV, "node /Users/x/.local/bin/graft mcp", T0, 3904)}
     env.data_path.write_text(json.dumps(env.data))
-    s = mod.prune(True, 300)
+    mod.prune(True, 300)
     assert kills == [] and "caller-changed" in [x.get("skipped") for x in env.log_lines()]   # the child too: provider checks come first
     env.data["ps_recheck"] = {str(PROV): psl(PROV, 777, provider_cmd(SESS, uid(70)))}
     env.data_path.write_text(json.dumps(env.data))
@@ -1054,7 +1054,7 @@ def test_unreadable_record_is_an_error_in_observe_mode_too(env):
 
 
 def test_other_children_print_only_the_basename_of_argv0(env):
-    aid = orphan_world(env)
+    orphan_world(env)
     env.data["ps"].append(psl(9_040_103, PROV, "/usr/bin/curl -H Authorization: Bearer s3cr3t https://x"))
     s = env.go()
     (o,) = s["orphans"]

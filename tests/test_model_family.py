@@ -346,7 +346,6 @@ class TestLowRepairs:
 class TestStateLock:
     def test_record_waits_for_the_lock_then_keeps_both_rows(self, tmp_path):
         import threading
-        import time
         path = tmp_path / "state.json"
         assert mf.record("codex", "a-*", "a-1", path=path) is False
         done = threading.Event()

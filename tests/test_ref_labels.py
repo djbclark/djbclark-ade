@@ -1,7 +1,6 @@
 """bin/ref and bin/ref-append: global base-36 counter, issued.log, refusal."""
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

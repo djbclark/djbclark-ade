@@ -2630,7 +2630,7 @@ def test_wrong_provider_error_is_not_valid_retry_evidence(setup):
 def test_completed_custody_continues_chain_and_rebinds_claim_once(setup, tmp_path):
     import ade_claims
     service, native, original_path = finished_up_to_archive(setup)
-    original = service.finish(original_path)
+    service.finish(original_path)
     _claim('c-incumbent', SUCC, tmp_path)
     native.rows[SUCC]['Status'] = 'idle'
     native.rows[OTHER] = {**native.rows[SUCC], 'Id': OTHER, 'Provider': 'pi',
@@ -5721,7 +5721,7 @@ def test_rename_abandoned_successor_skips_missing_and_already_retired_and_never_
     """#1118: AGENT_NOT_FOUND skips cleanly, RETIRED tabs are not clobbered, and update failures never raise."""
     service, native, checkpoint = setup
     record = service.handoff(checkpoint, quiesced=True)
-    path = Path(record['record'])
+    _path = Path(record['record'])
 
     # Already RETIRED tab is skipped without overwriting.
     native.rows[SUCC]['Name'] = 'RETIRED Old Lead (-> other)'

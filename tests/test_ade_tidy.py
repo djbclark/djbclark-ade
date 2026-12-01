@@ -439,7 +439,7 @@ def test_blocked_report_with_done_and_ack_is_not_finished(env):
 
 
 def test_retasked_worker_is_not_archived(env):
-    rp = env.report("s1", ack=True)
+    env.report("s1", ack=True)
     env.worker(1, text="finished", last_user="2099-01-01T00:00:00.000Z")   # a message newer than .done
     env.worker(2, text="finished")
     env.report("s2", ack=True)

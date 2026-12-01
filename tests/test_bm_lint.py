@@ -4,7 +4,6 @@ Every test builds its own small FIXTURE store under tmp_path: no real notes, no 
 no basic-memory binary, no SQLite index (bm-lint reads only the files). The default
 --config is always overridden so the real ~/.basic-memory/config.json is never read.
 """
-import hashlib
 import json
 import os
 import subprocess

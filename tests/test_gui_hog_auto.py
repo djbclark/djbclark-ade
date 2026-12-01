@@ -199,7 +199,7 @@ def test_without_the_rule_the_helper_is_stopped_with_the_app(w):
 
 def test_a_kept_entry_field_is_validated_data_and_never_signals(w):
     e = {"id": "f-1", "state": "frozen", "app": {}, "root": {"pid": 100, "start": "s", "uid": ME, "exe": "/x"}, "members": [], "mode": "indefinite",
-         "frozen_at": T0, "kept": ["ok", 7, "x‮y", *["n"] * 40]}
+         "frozen_at": T0, "kept": ["ok", 7, "x\u202ey", *["n"] * 40]}
     n = gf.norm_entry(e)
     assert n["kept"][0] == "ok" and "xy" in n["kept"] and len(n["kept"]) <= 20
     assert "kept" not in gf.norm_entry({**e, "kept": "not-a-list"}) and "kept" not in gf.norm_entry({**e, "kept": [1, 2]})

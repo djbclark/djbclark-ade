@@ -789,7 +789,7 @@ def test_apply_yes_deletes_extra_branch_policies(tmp_path):
     """apply --yes must DELETE leftover policies, not skip on membership."""
     root = _fixture_root(tmp_path, app_id=4242)
     cfg = ags.load_config(root=root)
-    env = cfg.github["environment"]
+    _env = cfg.github["environment"]
     deleted: list[str] = []
     base = _apply_runner_ok(cfg)
     extras = [

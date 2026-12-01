@@ -30,9 +30,9 @@ def _pools(**headroom):
     which becomes the aiuse `account` field. Without one, no account is set.
     """
     pools = []
-    for key, (headroom, usable, stale) in headroom.items():
+    for key, (pct, usable, stale) in headroom.items():
         pool_id, _, account = key.partition("#")
-        entry = {"pool_id": pool_id, "headroom_percent": headroom, "usable_now": usable, "stale": stale}
+        entry = {"pool_id": pool_id, "headroom_percent": pct, "usable_now": usable, "stale": stale}
         if account:
             entry["account"] = account
         pools.append(entry)

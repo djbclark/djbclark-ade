@@ -296,7 +296,7 @@ def test_herdr_bind_uses_herdr_generic_for_claude_and_refuses_plain_shells(tmp_p
 
     try:
         mod.bind_herdr_agent(tab="shell-tab")
-        assert False, "plain shell pane must be refused"
+        raise AssertionError("plain shell pane must be refused")
     except RuntimeError as exc:
         assert "no detected agent" in str(exc)
 

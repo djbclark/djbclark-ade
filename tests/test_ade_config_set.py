@@ -102,7 +102,7 @@ def test_local_set_creates_file_preserves_comments_and_quotes(home, tmp_path):
         'kinds = ["code"]\n'
     )
     before = path.read_text()
-    mtime = path.stat().st_mtime_ns
+    _mtime = path.stat().st_mtime_ns
     time.sleep(0.02)
     result = ace.set_scalar("lead.fable_lead", False, target="local", root=REPO, home=home)
     assert result.changed is True

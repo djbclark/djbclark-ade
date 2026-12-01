@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
 import ade_send_guard as guard  # noqa: E402
-from test_ade_lead_succession import A, B, C, D, STRANGER, write_link  # noqa: E402
+from test_ade_lead_succession import A, B, C, STRANGER, write_link  # noqa: E402
 from test_archived_send_guard import stamp  # noqa: E402
 
 SCRIPT = ROOT / "bin" / "ade-revive"

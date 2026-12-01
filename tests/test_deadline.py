@@ -826,7 +826,7 @@ def test_agent_alerts_run_off_the_enforcement_pass(env):
     (env.paseo_dir / "aaaaaaaa-0000.json").write_text(json.dumps({"UpdatedAt": iso(T0 - 7200)}))
     Path(env.base["DL_RELAY_SLEEP"]).write_text("3")
     t = time.monotonic()
-    r = env.run("sweep", "--agents-now", now=T0, DEADLINE_INLINE_WORKER="0")
+    env.run("sweep", "--agents-now", now=T0, DEADLINE_INLINE_WORKER="0")
     assert time.monotonic() - t < 2.5, "the sweep must not wait for the 3 s relay"
     for _ in range(60):
         time.sleep(0.25)

@@ -419,7 +419,7 @@ def test_atomic_write_does_not_append_a_newline(tmp_path):
 
 
 def test_env_override_and_explicit_path_ignore_unified(tmp_path, monkeypatch):
-    root = _unified_root(tmp_path, monkeypatch)
+    _unified_root(tmp_path, monkeypatch)
     monkeypatch.setenv("MODEL_TIERS_TOML", str(tmp_path / "missing.toml"))
     assert mt.unified_source() is None
     assert mt.load(tmp_path / "missing.toml", use_cache=False).source == "code"

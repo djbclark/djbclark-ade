@@ -466,8 +466,8 @@ def test_bot_body_is_never_echoed_beyond_the_title() -> None:
 
 
 def test_title_is_first_line_stripped_of_control_characters_and_truncated() -> None:
-    t = rb.title_of("\n\n  \x1b[31mred\x1b[0m ‮text\n" + INJECTION)
-    assert "\x1b" not in t and "‮" not in t and "SECRET_PAYLOAD" not in t
+    t = rb.title_of("\n\n  \x1b[31mred\x1b[0m \u202etext\n" + INJECTION)
+    assert "\x1b" not in t and "\u202e" not in t and "SECRET_PAYLOAD" not in t
     assert len(rb.title_of("x" * 5000)) == rb.TITLE_MAX
 
 

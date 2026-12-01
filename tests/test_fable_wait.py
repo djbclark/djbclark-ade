@@ -600,8 +600,8 @@ def test_fire_delivers_to_the_successor_of_a_handed_off_lead(fw, tmp_path):
 
 def test_fire_refuses_a_lead_that_is_archived_and_sends_to_the_live_one(fw):
     """ls-02: a send would un-archive the archived lead; its items stay open and the live lead still gets its own."""
-    a = fw.add("alpha", LEAD)
-    b = fw.add("beta", LEAD2)
+    fw.add("alpha", LEAD)
+    fw.add("beta", LEAD2)
     (fw.dir / f"inspect_{LEAD}.json").write_text(json.dumps({"Id": LEAD, "Archived": True}))
     (fw.dir / f"inspect_{LEAD2}.json").write_text(json.dumps({"Id": LEAD2, "Archived": False}))
     due = datetime.fromisoformat(arm(fw)["fire_at"]).timestamp()

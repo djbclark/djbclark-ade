@@ -229,7 +229,7 @@ def test_grokbot_copy_rewrites_sibling_skill_references_for_ade_prefix(catalog):
 def test_chrome_root_is_a_fourth_root_after_site(catalog):
     home, public, _, env = catalog
     chrome = Path(env["SKILL_EVERYWHERE_CHROME"])
-    moved = skill(chrome, "real-chrome")
+    skill(chrome, "real-chrome")
     source = skill(public, "real-chrome")
     applied = run(catalog, "--all")
     assert applied.returncode == 0, applied.stderr + applied.stdout
@@ -552,7 +552,7 @@ def test_paseo_missing_source_makes_no_dangling_link(catalog, tmp_path):
 
 def test_check_fails_loudly_when_paseo_is_missing_from_a_live_target(catalog, tmp_path):
     home, public, _, _ = catalog
-    hermes = hermes_env(catalog, tmp_path)
+    hermes_env(catalog, tmp_path)
     skill(public, "steps")
     failed = run(catalog, "--check", "steps")
     assert failed.returncode == 1

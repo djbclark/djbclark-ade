@@ -14,7 +14,6 @@ import re
 import socket
 import stat
 import subprocess
-import shutil
 import sys
 import tempfile
 import time

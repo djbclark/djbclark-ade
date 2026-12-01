@@ -1,6 +1,5 @@
 """Real local ZIP/Git/filesystem fixtures; fake ports are NOT qualification."""
 import base64
-from contextlib import contextmanager
 from dataclasses import asdict
 import io
 import os

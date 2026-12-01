@@ -572,7 +572,7 @@ def test_the_hook_judges_an_mcp_agent_even_with_a_server_id(world):
     (f"echo 'paseo send {A} hi' | \"/bin/bash\"", [A]),
     (f"echo 'paseo send {A} hi' | '/bin/sh'", [A]),
     (f"awk 'BEGIN {{ system(\"paseo send {A} hi\") }}'", [A]),  # r4 B2: awk and the GNU stream editor can run a command themselves
-    (f"s" + f"ed -e '1e paseo send {A} hi' f", [A]),
+    ("s" + f"ed -e '1e paseo send {A} hi' f", [A]),
     (f'printf -e "old: paseo send {A}"; paseo send -- {B} hi', []),  # r4 B6: NO_RUN holds printf and grep
     (f'grep -e "paseo send {A}" log; paseo send -- {B} hi', []),
     (f". <(echo 'paseo send {A} hi')", [A]),
