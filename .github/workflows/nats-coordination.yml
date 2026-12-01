@@ -59,7 +59,7 @@ jobs:
       - name: Resource ledger conformance
         run: |
           python3 -m unittest discover -s ../../tests -p 'test_ade_coord*.py' -v
-          timeout 180 python3 -m unittest ../../tests/test_nats_synthetic_scale_qa.py -v
+          timeout 180 python3 -m unittest discover -s ../../tests -p 'test_nats_synthetic_scale_qa.py' -v
       - name: Mount bounded disposable filesystem for actual ENOSPC proof
         run: |
           set -eu
