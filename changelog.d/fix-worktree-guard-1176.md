@@ -1,0 +1,4 @@
+### Added
+- `bin/git-commit-own`: add pre-flight checkout-health and worktree-isolation guard (`--doctor` read-only mode, `--allow-shared-primary` / `GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY=1` / `commit-own.allowSharedPrimary` opt-out) that aborts loudly on `core.bare=true`, `core.worktree` toplevel mismatches, or agent commits in a shared primary checkout while linked worktrees exist, and scrub `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_OBJECT_DIRECTORY` around `pre-commit` runs (issue #1176) (#PR)
+### Fixed
+- `bin/ade_claims.py`: unset `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and `GIT_OBJECT_DIRECTORY` in generated `pre-push` hook stubs before chaining to `pre-push.pre-ade` so linked-worktree pushes cannot hijack nested `git` subprocesses in repo test suites (issue #1176) (#PR)

@@ -3127,6 +3127,14 @@ def _stub_text(name: str) -> str:
         "  printf '%s\\n' \"$input\" | \"$hook\" \"$@\"",
         '  [ $? -eq 77 ] && exit 77',
         "fi",
+        *(
+            [
+                "# Linked-worktree pushes export these GIT_* vars, hijacking git subprocesses inside repo test suites (#1176).",
+                "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY",
+            ]
+            if name == "pre-push"
+            else []
+        ),
         "printf '%s\\n' \"$input\" | \"$pre\" \"$@\"",
         "exit $?",
     ]

@@ -528,3 +528,13 @@ Checklist for a later live run (copy into the pilot PR or a run log; do not flip
 ## Opt-in NATS coordination
 
 Enrolled NATS claims are broker-checked projections. Missing config, stale authority and unavailable broker fail closed, including private-index writes. See [NATS coordination](nats-coordination.md). Legacy unenrolled checks are unchanged.
+
+## Checkout health & worktree isolation (`git-commit-own`, 2026-12-01, `#1176`)
+
+Before running `pre-commit` or mutating the repository, `bin/git-commit-own` runs a pre-flight check (also available read-only as `git-commit-own --doctor`) that aborts with exit 1 on any of:
+
+1. **`[bare-repository]` / `[not-a-worktree]`:** `git rev-parse --is-bare-repository` is not `false` (catches `core.bare=true` corruption in a working checkout).
+2. **`[toplevel-mismatch]`:** the resolved `cwd` is outside `git rev-parse --show-toplevel` (catches a stray `core.worktree` pointing at a sibling worktree).
+3. **`[shared-primary-checkout]`:** an agent commits in a primary non-worktree checkout (`--git-dir == --git-common-dir`) while linked worktrees exist. Use a dedicated claimed worktree per seat (`git worktree add` + `ade_claims.py new`); pass `--allow-shared-primary` (or `GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY=1` / `git config commit-own.allowSharedPrimary true`) only when there is an explicit reason.
+
+**Linked-worktree hook env hygiene:** `bin/git-commit-own` scrubs `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and `GIT_OBJECT_DIRECTORY` around `pre-commit`, and `ade-git-guard install`'s generated `pre-push` stub unsets those four variables before chaining to `pre-push.pre-ade` so test suites invoked from a linked-worktree push cannot be hijacked by the parent worktree's git environment.
