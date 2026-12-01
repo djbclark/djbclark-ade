@@ -145,21 +145,22 @@ class Sync:
                     releases = json.loads(r.stdout)
                     if not isinstance(releases, list):
                         raise Held("stable_release_unavailable")
+                    tag_re = re.compile(re.escape(spec.tag_prefix) + r"v?\d+(?:[._-][A-Za-z0-9]+)*\Z")
                     matches = [
                         rel for rel in releases
                         if (isinstance(rel, dict)
                             and rel.get("draft") is False
                             and rel.get("prerelease") is False
                             and isinstance(rel.get("tag_name"), str)
-                            and rel["tag_name"].startswith(spec.tag_prefix))
+                            and tag_re.fullmatch(rel["tag_name"]))
                     ]
                     if not matches:
                         raise Held("stable_release_unavailable")
                     best = max(
                         enumerate(matches),
                         key=lambda pair: (
-                            str(pair[1].get("published_at") or ""),
                             str(pair[1].get("created_at") or ""),
+                            str(pair[1].get("published_at") or ""),
                             -pair[0],
                         ),
                     )[1]

@@ -36,7 +36,12 @@ injection returns subprocess.CompletedProcess with integer status and string
 stdout/stderr; malformed responses hold. No candidate hooks are run by merge.
 
 Stable channels use GitHub `/releases/latest`, reject draft/prerelease metadata,
-and hold without a release; branch channels explicitly use `branch:NAME`.
+and hold without a release; when a monorepo component sets `tag_prefix` (e.g.
+`pr-radar-v` in `config/forks.toml`), stable discovery inspects
+`/releases?per_page=100`, keeps non-draft/non-prerelease entries matching
+`tag_prefix` followed by a version boundary (`v?\d+...`), selects the newest by
+`created_at` (matching `/releases/latest`, with `published_at` tie-break), and
+holds if none matches. Branch channels explicitly use `branch:NAME`.
 No semver interpretation, downgrade inference, or release-to-branch fallback.
 Tags record both tag object and peeled commit: moved tags invalidate plans.
 Branches changing after planning also hold. Patch queues and master snapshots

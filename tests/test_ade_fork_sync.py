@@ -298,10 +298,12 @@ def test_monorepo_tag_prefix_selects_newest_matching_stable_release(setup):
 
     releases = [
         {'draft': False, 'prerelease': False, 'tag_name': 'top-v2.0.1', 'published_at': '2026-11-30T06:06:04Z', 'created_at': '2026-11-30T06:06:04Z'},
+        # Sibling prefix without version boundary must NOT match `pr-radar-v`.
+        {'draft': False, 'prerelease': False, 'tag_name': 'pr-radar-viewer-v9.0.0', 'published_at': '2026-11-30T06:06:05Z', 'created_at': '2026-11-30T06:06:05Z'},
         {'draft': False, 'prerelease': True, 'tag_name': 'pr-radar-v3.6.0-rc1', 'published_at': '2026-11-30T06:06:03Z', 'created_at': '2026-11-30T06:06:03Z'},
         {'draft': True, 'prerelease': False, 'tag_name': 'pr-radar-v3.6.0', 'published_at': '2026-11-30T06:06:02Z', 'created_at': '2026-11-30T06:06:02Z'},
-        {'draft': False, 'prerelease': False, 'tag_name': 'pr-radar-v3.5.0', 'published_at': '2026-11-29T06:06:00Z', 'created_at': '2026-11-29T06:06:00Z'},
-        {'draft': False, 'prerelease': False, 'tag_name': 'pr-radar-v3.5.1', 'published_at': '2026-11-30T06:06:00Z', 'created_at': '2026-11-30T06:06:00Z'},
+        {'draft': False, 'prerelease': False, 'tag_name': 'pr-radar-v3.5.0', 'published_at': None, 'created_at': '2026-11-29T06:06:00Z'},
+        {'draft': False, 'prerelease': False, 'tag_name': 'pr-radar-v3.5.1', 'published_at': None, 'created_at': '2026-11-30T06:06:00Z'},
     ]
 
     def runner(argv, cwd=None):
@@ -323,3 +325,32 @@ def test_monorepo_tag_prefix_selects_newest_matching_stable_release(setup):
     for bad in ('', '../x', 'a//b', 'a/', 'bad prefix', 123):
         with pytest.raises(Held, match='invalid_tag_prefix'):
             Sync(runner, Permit()).discover(SyncSpec('pr-radar', base_spec.fork, base_spec.upstream, tag_prefix=bad))
+
+
+def test_main_plan_passes_tag_prefix_from_policy(monkeypatch, capsys):
+    import ade_fork_sync as mod
+    captured = []
+    fake_policy = [{
+        'id': 'pr-radar',
+        'fork': 'https://github.com/frdminc/paseo-plugins-omercnet',
+        'upstream': 'https://github.com/omercnet/paseo-plugins',
+        'channel': 'stable',
+        'strategy': 'merge',
+        'tag_prefix': 'pr-radar-v',
+    }]
+
+    class FakeSync:
+        def run(self, argv, cwd=None, allowed=(0,)):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'default_branch': 'main'}), '')
+
+        def discover(self, spec):
+            captured.append(spec)
+            return mod.Plan(spec, 'a' * 40, 'refs/tags/pr-radar-v3.5.1', 'b' * 40, 'b' * 40, 'ade-sync/pr-radar/' + '0' * 24)
+
+    monkeypatch.setattr(mod, 'load_policy', lambda: fake_policy)
+    monkeypatch.setattr(mod, 'Sync', FakeSync)
+    rc = mod.main(['plan', '--id', 'pr-radar'])
+    assert rc == 0
+    assert len(captured) == 1 and captured[0].tag_prefix == 'pr-radar-v'
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['plan']['spec']['tag_prefix'] == 'pr-radar-v'
