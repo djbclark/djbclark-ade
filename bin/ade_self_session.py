@@ -4030,6 +4030,39 @@ class Service:
             self.save(path, record)
             return record
 
+    def _read_watcher_json_nofollow(self, path: Path) -> dict | None:
+        """Read a regular non-symlink JSON object from `path`, else None (fail-closed)."""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        try:
+            fd = os.open(os.fspath(path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+                return None
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 262144:
+                    return None
+                chunks.append(chunk)
+            parsed = json.loads(b''.join(chunks).decode('utf-8'))
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(fd)
+
     def _probe_standing_watcher(self, actor_id: str) -> str | None:
         """Return `'load-watcher'` if `actor_id` holds (or succeeded) the standing load-watcher role,
         `'watcher-state-unverified'` when watcher state exists/fails in a way that cannot be verified
@@ -4058,14 +4091,11 @@ class Service:
                 data = parsed
             elif res.returncode == 1:
                 # load-watch exits 1 for missing, retired relay, OR corrupt/unreadable watcher.json.
-                # Verify disk state so corrupt/symlinked/malformed watcher.json fails closed.
+                # Verify disk state without following symlinks so corrupt/symlinked/malformed watcher.json fails closed.
                 if not os.path.lexists(watcher_file):
                     return None
-                try:
-                    disk = json.loads(read_regular(watcher_file, 262144).decode('utf-8'))
-                except (OSError, ValueError, SessionError):
-                    return 'watcher-state-unverified'
-                if not isinstance(disk, dict):
+                disk = self._read_watcher_json_nofollow(watcher_file)
+                if disk is None:
                     return 'watcher-state-unverified'
                 if disk.get('channel') != 'paseo':
                     return None
@@ -4075,13 +4105,9 @@ class Service:
         else:
             if not os.path.lexists(watcher_file):
                 return None
-            try:
-                parsed = json.loads(read_regular(watcher_file, 262144).decode('utf-8'))
-            except (OSError, ValueError, SessionError):
+            data = self._read_watcher_json_nofollow(watcher_file)
+            if data is None:
                 return 'watcher-state-unverified'
-            if not isinstance(parsed, dict):
-                return 'watcher-state-unverified'
-            data = parsed
 
         if data.get('channel') != 'paseo':
             return None
@@ -4183,7 +4209,12 @@ class Service:
             source.get('Labels') if isinstance(source, dict) and isinstance(source.get('Labels'), dict) else {}
         )
         chain_id = self.chain_identity(actor_id) if actor_id else None
-        chain_role = (chain_id.get('role') if isinstance(chain_id, dict) else None) or None
+        chain_labels = (
+            chain_id.get('labels')
+            if isinstance(chain_id, dict) and isinstance(chain_id.get('labels'), dict)
+            else {}
+        )
+        chain_role = chain_labels.get('ade.role') or (chain_id.get('role') if isinstance(chain_id, dict) else None)
         effective_ade_role = src_labels.get('ade.role') or chain_role
         role = role or effective_ade_role
         if standing_role is None:

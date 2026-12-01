@@ -457,7 +457,14 @@ def _parse_frontmatter(
                 idx += 1
                 continue
             val = raw_val[1:-1]
-        elif raw_val.endswith(('"', "'")) and not raw_val.startswith("[") and raw_val.count(raw_val[-1]) % 2 == 1:
+        elif (
+            raw_val.endswith(('"', "'"))
+            and not raw_val.startswith("[")
+            and (
+                (raw_val.endswith('"') and raw_val.count('"') % 2 == 1)
+                or (raw_val.endswith("'") and len(re.findall(r"(?<!\w)'|'(?!\w)", raw_val)) % 2 == 1)
+            )
+        ):
             findings.append(
                 Finding(
                     "MALFORMED_FRONTMATTER_VALUE",

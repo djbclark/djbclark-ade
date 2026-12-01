@@ -99,8 +99,10 @@ MAX_DECISION_LOG_BYTES = 1024 * 1024
 
 _SAFE_POOL_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$")
-_THINKING_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
+_MODEL_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
+_THINKING_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_MAX_PI_MODEL_SEGMENTS = 4
+_MAX_PI_MODEL_LEN = 256
 _RETIRED_PROVIDERS = frozenset({"opencode", "omp", "kiro", "crush", "cline", "goose", "qwen", "aider"})
 _QUOTA_ENV_KEYS = (
     "ROUTE_AGENT_AIUSE_JSON",
@@ -120,6 +122,14 @@ def _finite(val: Any) -> float | None:
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
+
+
+def _require_int(val: Any, name: str, *, allow_none: bool = False) -> int | None:
+    if val is None and allow_none:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    return val
 
 
 def _require_nonneg_int(val: Any, name: str, *, allow_none: bool = False, min_value: int = 0) -> int | None:
@@ -301,14 +311,20 @@ def _parse_routed_model_spec(agent: str, raw_model: str) -> tuple[str, str, str 
         return None
     model = spec[0].strip()
     effort = spec[2].strip() if len(spec) == 3 else None
-    if (
-        not model
-        or model.lower() in ("default", "auto", "-")
-        or "*" in model
-        or "?" in model
-        or not _MODEL_RE.fullmatch(model)
-    ):
+    if not model or model.lower() in ("default", "auto", "-") or "*" in model or "?" in model:
         return None
+    if provider == "pi":
+        segs = model.split("/")
+        if (
+            len(model) > _MAX_PI_MODEL_LEN
+            or not (1 <= len(segs) <= _MAX_PI_MODEL_SEGMENTS)
+            or any(not _MODEL_SEG_RE.fullmatch(seg) for seg in segs)
+            or segs[-1].lower() in ("default", "auto", "-")
+        ):
+            return None
+    else:
+        if "/" in model or not _MODEL_SEG_RE.fullmatch(model):
+            return None
     if effort is not None and not _THINKING_RE.fullmatch(effort):
         return None
     return provider, model, effort
@@ -671,10 +687,11 @@ def evaluate_lifecycle(
     if work_profile not in VALID_WORK_PROFILES:
         raise ValueError(f"unsupported work_profile: {work_profile!r}")
 
-    pct = _require_finite_float(context_pct, "context_pct", allow_none=True, min_value=0.0, max_value=100.0)
+    pct = _require_finite_float(context_pct, "context_pct", allow_none=True, min_value=0.0)
     toks = _require_nonneg_int(context_tokens, "context_tokens", allow_none=True, min_value=0)
     ceil = _require_nonneg_int(context_ceiling, "context_ceiling", allow_none=True, min_value=1)
-    headroom = _require_nonneg_int(headroom_tokens, "headroom_tokens", allow_none=True, min_value=0)
+    # Over-ceiling sessions from `context-watch --json` legitimately report `pct > 100.0` and `headroom < 0`.
+    headroom = _require_int(headroom_tokens, "headroom_tokens", allow_none=True)
     growth = _require_nonneg_int(growth_tokens, "growth_tokens", allow_none=True, min_value=0)
     open_items = _require_nonneg_int(open_items_count, "open_items_count", min_value=0)
     active_claims = _require_nonneg_int(active_claims_count, "active_claims_count", min_value=0)
@@ -688,9 +705,9 @@ def evaluate_lifecycle(
     assert comp_cost is not None and cold_cost is not None and chk_cost is not None and wall_pct is not None
 
     if pct is None and toks is not None and ceil is not None:
-        pct = round(min(100.0, (toks / ceil) * 100.0), 1)
+        pct = round((toks / ceil) * 100.0, 1)
     if headroom is None and toks is not None and ceil is not None:
-        headroom = max(0, ceil - toks)
+        headroom = ceil - toks
 
     growth_est_pct = WORK_PROFILE_GROWTH_PCT[work_profile]
     projected_pct = round(pct + growth_est_pct, 1) if pct is not None else None
@@ -968,7 +985,12 @@ def evaluate_lifecycle(
 
 def _read_regular_tail_lines(path: Path, max_bytes: int) -> list[bytes]:
     """Read existing regular file without following symlinks, returning bounded complete tail lines."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         fd = os.open(os.fspath(path), flags)
     except FileNotFoundError:
@@ -1007,7 +1029,13 @@ def record_lifecycle_decision(state_dir: Path, decision: Mapping[str, Any]) -> P
     lock_path = state_dir / "lifecycle-decisions.lock"
     line_bytes = (json.dumps(dict(decision), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
-    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lock_flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     lock_fd = os.open(os.fspath(lock_path), lock_flags, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(lock_fd).st_mode):

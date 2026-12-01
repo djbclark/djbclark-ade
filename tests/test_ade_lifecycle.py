@@ -996,3 +996,190 @@ def test_cli_lifecycle_rejects_invalid_provider_flag(tmp_path):
         payload = json.loads(proc.stdout)
         assert payload["status"] == "blocked"
 
+
+def test_over_ceiling_context_watch_payload_does_not_crash_lifecycle(tmp_path):
+    """R2-H1: `context-watch --json` legitimately reports `pct > 100.0` and `headroom < 0` on
+    over-ceiling sessions; `Service.lifecycle` must hand off (or compact), never crash with `SessionError`."""
+    actor = "55555555-5555-4555-8555-555555555555"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "context-watch" in cmd:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([{
+                    "id": actor, "status": "ok",
+                    "pct": 105.0, "tokens": 210000, "ceiling": 200000,
+                    "headroom": -10000, "nudge_growth": 50000,
+                }]),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    planner = _planner_from_map({
+        "code": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+    })
+    dec = svc.lifecycle(
+        work_profile="coordination",
+        open_items_count=1,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot={"antigravity": {"remaining": 80.0, "window": "5h"}},
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["context"]["pct"] == 105.0
+    assert dec["context"]["headroom_tokens"] == -10000
+    assert dec["context"]["compaction_risk"] == "high"
+
+
+def test_chain_identity_labels_ade_role_blocks_finish_archive_without_disk_labels(tmp_path):
+    """R2-M1: handed-off standing watcher (`identity.labels['ade.role'] = 'WATCH all'` in `handoff-*.json`)
+    is detected even when Paseo disk JSON has no labels."""
+    pred = "66666666-6666-4666-8666-666666666666"
+    actor = "77777777-7777-4777-8777-777777777777"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    (state_dir / f"handoff-{pred}.json").write_text(
+        json.dumps({
+            "kind": "handoff",
+            "home": str(paseo_home),
+            "predecessor": pred,
+            "successor": actor,
+            "status": "archived",
+            "identity": {
+                "title": "WATCH all",
+                "labels": {"ade.role": "WATCH all", "ade.predecessor": pred},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=35.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "WATCH all"
+    assert dec["decision"] == "keep_working"
+
+
+def test_symlinked_watcher_json_fails_closed(tmp_path):
+    """R2-L1: symlinked `watcher.json` pointing to a non-paseo relay file must still fail closed."""
+    actor = "88888888-8888-4888-8888-888888888888"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    target = tmp_path / "relay.json"
+    target.write_text(json.dumps({"channel": "relay"}), encoding="utf-8")
+    (lw_state / "watcher.json").symlink_to(target)
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "watcher-state-unverified"
+    assert dec["decision"] == "keep_working"
+
+
+def test_r2_l2_model_spec_strictness_and_contraction_quote_goal(tmp_path):
+    """R2-L2: reject slash in non-Pi model and leading hyphen in thinking; accept apostrophe + single-quoted goal."""
+    assert alc._parse_routed_model_spec("claude", "foo/bar") is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort -high") is None
+    assert alc._parse_routed_model_spec("pi", "a/b/c/d/e") is None
+
+    body = (
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n"
+    )
+    goal_text = "Don't touch 'x'"
+    fm = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c104", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": goal_text,
+    })
+    doc = tmp_path / "HANDOFF_contraction.md"
+    doc.write_text(fm + body, encoding="utf-8")
+    rep = ahv.verify_handoff(doc, repo_root=tmp_path)
+    assert [f for f in rep["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc)) == goal_text
+
+
