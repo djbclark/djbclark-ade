@@ -145,11 +145,18 @@ def shebang_line(path: Path) -> bytes:
     return first if first.startswith(b"#!") else b""
 
 
+def file_argument(name: str) -> str:
+    """A repo file name as a linter argument. ruff up to 0.16 reads `@name` as a file of more arguments, even after
+    `--` and when `@name` exists, so a repo could have any file of the machine linted, and quoted."""
+    return f"./{name}" if name.startswith("@") else name
+
+
 def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str]]:
-    """`files` in order, cut so that one command line never grows past `limit` characters of file names."""
+    """`files` in order as linter arguments (`file_argument`), cut so that one command line never grows past `limit`
+    characters of them."""
     batch: list[str] = []
     size = 0
-    for name in files:
+    for name in map(file_argument, files):
         if batch and size + len(name) + 1 > limit:
             yield batch
             batch, size = [], 0

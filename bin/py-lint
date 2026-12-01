@@ -75,7 +75,7 @@ def main(argv: list[str]) -> int:
     # Pin the repo's config so a nested ruff.toml/pyproject.toml cannot narrow the gate; a human's own config file wins.
     # After the chdir: a relative path means to this check what it means to ruff.
     pinned = [] if passes_config_file(argv) else ["--config", str(ROOT / "ruff.toml")]
-    return subprocess.run([*base, "check", *pinned, *argv, "--", *files], check=False).returncode
+    return subprocess.run([*base, "check", *pinned, *argv, "--", *map(core.file_argument, files)], check=False).returncode
 
 
 if __name__ == "__main__":

@@ -81,6 +81,18 @@ def test_args_pass_through_before_files_and_run_from_repo_root(repo, monkeypatch
     assert lines[1:] == ["check", "--config", str(repo / "ruff.toml"), "--fix", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
 
 
+def test_a_file_named_like_an_argument_file_is_passed_as_a_path(repo, monkeypatch, tmp_path):
+    (repo / "@x.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "--", "@x.py"], check=True)
+    mod = _load()
+    monkeypatch.setattr(mod, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
+    assert mod.main([]) == 0
+    lines = out.read_text().splitlines()
+    assert lines[lines.index("--") + 1:] == ["./@x.py", "a.py", "bin/tool", "bin/tool2"]
+
+
 def test_a_human_supplied_config_file_replaces_the_pinned_one(repo, monkeypatch, tmp_path):
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)

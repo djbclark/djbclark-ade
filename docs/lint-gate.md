@@ -72,7 +72,8 @@ is tracked here, because it would narrow the CI gate for its subtree.
 `ade-lint` runs no program from the target repo: tools come only from absolute PATH entries outside it (the linter gets
 that same trimmed PATH), git runs with `core.fsmonitor` off (`git ls-files` would otherwise run the command the repo's
 git config names), and ruff has no plugins. It writes nothing there: ruff runs with `--no-cache --no-fix --no-fix-only`,
-whatever the config says.
+whatever the config says. A file whose name starts with `@` is passed as `./@name`: ruff up to 0.16 reads `@name` as a
+file of arguments (even after `--`), which would lint, and quote, any file it lists.
 
 The target repo can still influence the result and the output:
 
@@ -142,8 +143,9 @@ def check(root, files):
 `check` is called only when `select` returned something. Rules for a module:
 
 - Get programs from `core.find_tool(name, root)`, run them with `core.run_tool(argv, root)` (`core.read_tool` to keep
-  the output), cut long file lists with `core.batches`, and put `--` before file names where the tool takes it. Read
-  scripts' first lines with `core.shebang_line`. A tool that cannot answer `--version` is `core.NO_TOOL`.
+  the output), pass file names through `core.batches` (it cuts long lists and defuses `@name`), and put `--` before
+  them where the tool takes it. Read scripts' first lines with `core.shebang_line`. A tool that cannot answer
+  `--version` is `core.NO_TOOL`.
 - Raise `core.LintError` when something cannot be read or run. A tool exit status that is neither "clean" nor "findings"
   is `core.FAILED`.
 - Never run anything from the target repo and never write to it. Check whether the linter's config can load code

@@ -236,6 +236,17 @@ def test_batches_keep_every_file_in_order():
     assert list(core.batches([])) == []
 
 
+@pytest.mark.parametrize("config", [{}, {"ruff.toml": ""}], ids=["default", "own"])
+def test_a_file_named_like_an_argument_file_is_passed_as_a_path(tmp_path, tools, config):
+    # ruff up to 0.16 expands `@list` into the lines of `list`, after `--` too: any file could be linted and quoted.
+    files = {"@list": "#!/usr/bin/env python3\n", "@d/a.py": "", "list": "/outside/the/repo\n", **config}
+    repo = make_repo(tmp_path / "repo", files)
+    assert _lint(["--repo", str(repo)]) == core.CLEAN
+    runs = [argv for _, argv in tools.all_calls() if "--" in argv]  # the check and, under a repo config, the count
+    assert len(runs) == 1 + len(config)
+    assert all(_files(argv) == ["./@d/a.py", "./@list"] for argv in runs)
+
+
 # --- config selection ------------------------------------------------------------------------------
 
 def test_a_repo_without_a_ruff_config_gets_the_shipped_default(tmp_path, tools):
