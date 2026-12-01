@@ -314,3 +314,23 @@ Workspace catalogs are separate: refresh only the affected workspace with
 `refreshProvidersSnapshot({cwd, providers: ['pi']})`, then compare its entries
 with a fresh Pi catalog. Recurring catalog staleness is tracked upstream in
 [getpaseo/paseo PR 7733](https://github.com/getpaseo/paseo/pull/7733).
+
+## `pi-goal` continuation pacing defaults & upgrade guard (2026-12-01, #1157)
+
+Upstream `pi-goal` originally scheduled active-goal continuations on a microtask
+with no delay or idle ceiling, causing idle Pi seats to re-read full session
+context every few seconds. The fleet cost-driver fix
+([Michaelliv/pi-goal#19](https://github.com/Michaelliv/pi-goal/pull/19), fork
+`djbclark/pi-goal` branch `pace-continuations`, enrolled in `config/forks.toml`
+and `config/fork-picks.toml` as `pi-goal-pace-continuations`) adds pacing and
+idle backoff:
+
+- **`PI_GOAL_MIN_INTERVAL_MS=30000`** — 30 s floor between continuations (`0` disables pacing).
+- **`PI_GOAL_MAX_INTERVAL_MS=1800000`** — 30 min cap on exponential idle backoff (doubles per no-tool turn; resets on tool use).
+- **`PI_GOAL_MAX_IDLE_CONTINUATIONS=5`** — self-pause after 5 consecutive idle continuations instead of spinning forever.
+
+`bin/ade-worker-run` injects these three defaults via `--env` on every `pi`
+launch unless the caller passes an explicit `--env`/`-e` override, and
+`libexec/ade-updates.d/20-pi-extensions` skips `npm:pi-goal` (protected via
+`config/forks.toml`) while verifying that `continuation-pacing.ts` remains
+present and imported by `index.ts` so upgrades never silently remove pacing.
