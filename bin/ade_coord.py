@@ -122,19 +122,28 @@ def _release_id():
         return None
 
 
+def _writable_bad(st, *, uid: int, gid: int, allow_uid: bool) -> bool:
+    if (st.st_mode & 0o002) != 0:
+        return True
+    if st.st_uid != 0 and (not allow_uid or st.st_uid != uid):
+        return True
+    same_own_group = allow_uid and uid != 0 and st.st_uid == uid and st.st_gid == gid
+    return (st.st_mode & 0o020) != 0 and not same_own_group
+
+
 def pinned_credential_boundary(cfg):
     explicit = cfg.get("credential_boundary") if isinstance(cfg, dict) else None
     if explicit:
         path = Path(explicit)
         if not path.is_absolute():
             raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
-        uid = os.geteuid()
+        uid, gid = os.geteuid(), os.getegid()
         try:
             pst = path.parent.stat()
         except OSError:
             raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE") from None
         sticky_temp = bool(pst.st_mode & stat.S_ISVTX)
-        if not sticky_temp and ((pst.st_mode & 0o022) != 0 or pst.st_uid not in (0, uid)):
+        if not sticky_temp and _writable_bad(pst, uid=uid, gid=gid, allow_uid=True):
             raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
         if path.exists() or path.is_symlink():
             try:
@@ -146,10 +155,9 @@ def pinned_credential_boundary(cfg):
             rsticky = bool(rpst.st_mode & stat.S_ISVTX)
             if (
                 not stat.S_ISREG(st.st_mode)
-                or (st.st_mode & 0o022) != 0
                 or (st.st_mode & 0o111) == 0
-                or st.st_uid not in (0, uid)
-                or (not rsticky and ((rpst.st_mode & 0o022) != 0 or rpst.st_uid not in (0, uid)))
+                or _writable_bad(st, uid=uid, gid=gid, allow_uid=True)
+                or (not rsticky and _writable_bad(rpst, uid=uid, gid=gid, allow_uid=True))
             ):
                 raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
             return str(real)

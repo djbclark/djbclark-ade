@@ -4,8 +4,10 @@ import { dirname, join, resolve, isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function trusted(path, directory = false) {
-  const stat = statSync(path), uid = process.getuid?.();
-  if ((directory ? !stat.isDirectory() : !stat.isFile()) || (stat.mode & 0o022) ||
+  const stat = statSync(path), uid = process.getuid?.(), gid = process.getgid?.();
+  const sameOwnGroup = uid !== undefined && uid !== 0 && stat.uid === uid && gid !== undefined && stat.gid === gid;
+  const badWrite = (stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && !sameOwnGroup);
+  if ((directory ? !stat.isDirectory() : !stat.isFile()) || badWrite ||
       (uid !== undefined && stat.uid !== uid && stat.uid !== 0)) throw new Error("ADE runtime path is not trusted");
 }
 function inside(root, path) {

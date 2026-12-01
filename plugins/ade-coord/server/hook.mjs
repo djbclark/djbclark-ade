@@ -58,6 +58,14 @@ function assertAdmission(marker, current) {
   }
 }
 
+function writableUntrusted(st) {
+  const uid = process.getuid?.(), gid = process.getgid?.();
+  if ((st.mode & 0o002) !== 0) return true;
+  if (uid !== undefined && st.uid !== 0 && st.uid !== uid) return true;
+  const sameOwnGroup = uid !== undefined && uid !== 0 && st.uid === uid && gid !== undefined && st.gid === gid;
+  return (st.mode & 0o020) !== 0 && !sameOwnGroup;
+}
+
 function resolveNodeInterpreter(cfg) {
   const candidate = cfg?.node_binary ?? process.env.ADE_COORD_NODE ?? process.execPath;
   if (typeof candidate !== "string" || !isAbsolute(candidate)) {
@@ -65,8 +73,7 @@ function resolveNodeInterpreter(cfg) {
   }
   const real = realpathSync(candidate);
   const st = statSync(real);
-  const uid = process.getuid?.();
-  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+  if (!st.isFile() || (st.mode & 0o111) === 0 || writableUntrusted(st)) {
     throw new Error("Pinned Node interpreter untrusted");
   }
   return real;
@@ -80,8 +87,7 @@ function resolvePythonInterpreter(cfg) {
   }
   const real = realpathSync(candidate);
   const st = statSync(real);
-  const uid = process.getuid?.();
-  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
+  if (!st.isFile() || (st.mode & 0o111) === 0 || writableUntrusted(st)) {
     throw new Error("Pinned Python interpreter untrusted");
   }
   return real;
