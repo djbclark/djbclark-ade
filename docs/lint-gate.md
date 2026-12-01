@@ -106,6 +106,6 @@ def check(root, files):
   (plugins, config files written in a programming language) or turn on fixing, and switch that off.
 - The repo's own config wins; ship a correctness-only default under `config/lint/`, under a file name the tool does not
   pick up by itself.
-- Add tests to `tests/test_ade_lint.py`, a paragraph under "What is checked" and "Running it on a repo you do not trust",
-  and make sure the CI step in `test.yml` has the tool.
+- Add the tests as `tests/test_ade_lint_<name>.py` (a file of your own, so parallel changes do not collide), a paragraph
+  under "What is checked" and "Running it on a repo you do not trust", and make sure the CI step in `test.yml` has the tool.
 - This repo's baseline is zero findings: fix them in the same PR.
