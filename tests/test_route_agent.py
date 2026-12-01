@@ -3299,6 +3299,13 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         for excluded in ("antigravity-neon", "antigravity-carbon"):
             self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}))
             self.assertEqual(r.plan(["frontier"], quota=q_no_grok, exclude_pools={excluded}), [("frontier", None)])
+        # Even if an overlay never-routes antigravity-neon (dropping it from discover()), route() still expands
+        # exclude_pools over _known_services() so google:gemini / antigravity-neon still excludes Carbon.
+        with mock.patch.object(r, "NEVER_ROUTE", r.NEVER_ROUTE | {"antigravity-neon"}):
+            self.assertNotIn("antigravity-neon", [s.name for s in r.discover(q_no_grok)])
+            self.assertEqual(r.route("frontier", quota=q_no_grok).service.name, "antigravity-carbon")
+            for excluded in ("google:gemini", "antigravity-neon"):
+                self.assertIsNone(r.route("frontier", quota=q_no_grok, exclude_pools={excluded}), excluded)
         self.assertEqual(r.shared_pool_peers({"cursor-cloud"}), {"cursor", "cursor-cloud", "cursor-grok"})
         q_cursor = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
                     "cursor": {"remaining": 80.0}, "cursor-grok": {"remaining": 80.0}, "cursor-cloud": {"remaining": 80.0}}

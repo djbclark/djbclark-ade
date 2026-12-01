@@ -1075,10 +1075,11 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
 
 
 def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
-    """Curated `SERVICES` plus any non-curated services `discover(quota)` currently surfaces."""
-    curated = {s.name for s in SERVICES}
-    extra = [s for s in discover(quota or {}) if s.name not in curated]
-    return (*SERVICES, *extra) if extra else SERVICES
+    """Live `discover(quota)` services plus any curated `SERVICES` entries `discover` filtered out (e.g. `never_route` parents)."""
+    live = list(discover(quota or {}))
+    seen = {s.name for s in live}
+    missing = [s for s in SERVICES if s.name not in seen]
+    return (*live, *missing)
 
 
 AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
@@ -2907,7 +2908,7 @@ def profile_skips(kind: str, quota: dict[str, Any] | None = None,
     """Pools that can take `kind` but have no model profile for it (what `route` passes over), e.g.
     `herdr-generic skipped: no model profile for bulk`."""
     svcs = list(discover(quota or {}))
-    excluded = set(exclude) | shared_pool_peers(exclude_pools, svcs)
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     return [f"{s.name} skipped: no model profile for {kind}" for s in svcs
             if s.eligible(kind, quota) and s.name not in excluded and not s.models.get(kind)]
 
@@ -2929,7 +2930,7 @@ def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
     if fable:
         return fable
     svcs = list(discover(quota or {}))
-    excluded = set(exclude) | shared_pool_peers(exclude_pools, svcs)
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     best = quality_best(kind, svcs, excluded, quota, need_profile=True)
     if gap is None or best is None:
         # "no room" would be a lie when no pool profiles the kind at all: `github` and
@@ -3471,7 +3472,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     services = list(discover(quota))
     role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
-    excluded = set(exclude) | shared_pool_peers(exclude_pools, services)
+    excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     best = quality_best(kind, services, frozenset(excluded) | barred.keys(), quota,
                         need_profile=need_profile, role_allowed=role_allowed)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
