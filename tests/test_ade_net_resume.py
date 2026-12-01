@@ -1668,13 +1668,16 @@ def test_r4_earliest_unbound_request_held(quota,monkeypatch,tmp_path,healthy,suc
 
 
 def test_billing_identity_follows_the_gemini_version(fake):
-    """PR 881 r2 LOW-3: a resolved gemini-5-argon-high is still the Argon family, not the shared gemini one."""
+    """Retired gemini-*-argon fails closed (None); active Neon/Carbon map to gemini and Claude/GPT to claude_gpt."""
     _, _, _, state = fake
     scanner = Scanner(LEAD, state)
-    for model, want in (("gemini-4-argon-high", "gemini_argon"), ("gemini-5-argon-high", "gemini_argon"),
-                        ("gemini-4.1-neon-high", "gemini"), ("gemini-5-neon-high", "gemini")):
+    for model, want in (("gemini-4-argon-high", None), ("gemini-5-argon-high", None),
+                        ("gemini-4.1-neon-high", ("antigravity", "gemini", None)),
+                        ("gemini-5-neon-high", ("antigravity", "gemini", None)),
+                        ("gemini-4-carbon-high", ("antigravity", "gemini", None)),
+                        ("claude-sonnet-5-5", ("antigravity", "claude_gpt", None))):
         got = scanner.billing_identity({"Provider": "antigravity", "Model": model})
-        assert got == ("antigravity", want, None), model
+        assert got == want, model
 
 
 # --- 2026-11-23: --lead-file per-tick lead tracking ------------------------------------------------------------------

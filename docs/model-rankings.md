@@ -47,15 +47,16 @@ they are the judgment/code/frontier-fallback workhorses.
 1. **Claude Opus 5.5** — coding tied with Fable (58) but ~half the cost; the judgment workhorse, not a
    spend-the-allowance model.
 2. **GPT-6.x Sol** — value frontier-adjacent everyday code.
-3. **Gemini 4 Argon / Hydrogen** — retired/unrouted (`2026-11-30`: Argon retired from `agy models` and dropped from routing; only Neon and Carbon are routed on `antigravity`).
-4. **Claude Sonnet 5.5** — everyday code.
+3. **Claude Sonnet 5.5** — everyday code.
+
+*Pruned 2026-11-30 (section C): Gemini 4 Argon (retired from `agy models`) and Gemini 4 Hydrogen (unrouted; only Neon and Carbon are routed on `antigravity`).*
 
 ### Why Opus stays near-frontier, not frontier
 
 Opus 5.5 scores 58 on the coding-agent index (tied with Fable) but is materially cheaper and faster, so
 it is the *default judgment* tier, not a gated "spend the allowance" apex. Frontier is not "highest score,
 period" — it is "apex model you save for the rare hardest call", which on current boards is the *fixed-cost
-flagship* (Fable/Astra/Neon/Carbon), while the near-frontier band is the *value apex* (Opus, Sol, Argon).
+flagship* (Fable/Astra/Neon/Carbon), while the near-frontier band is the *value apex* (Opus, Sol, Sonnet).
 
 ## C. Pruning rule
 

@@ -254,7 +254,7 @@ class Service:
     # Kinds that need a plentiful quota: eligible only while the pool's tightest window holds at
     # least PLENTY_MIN percent ([routing].plenty_min). Codex's everyday kinds (operator 2026-10-25).
     plenty_kinds: tuple[str, ...] = ()
-    # Services this one is a FALLBACK behind (Gemini 4 Argon behind codex and claude, operator 2026-10-31): it is used
+    # Services this one is a FALLBACK behind (formerly Gemini 4 Argon behind codex and claude, 2026-10-31; retired 2026-11-30): it is used
     # only while at least ONE named service is short (not usable: see pool_usable), never while all of them could take
     # the kind, whatever its score. route() applies this predicate (`fallback_block`); acp-dispatch, deleted 2026-11-14, once applied it too, so no launcher re-checks it now. A per-wave
     # cap or an `exclude` does not make a named service short. A fallback with no fresh reading fails closed.
@@ -265,7 +265,7 @@ class Service:
     # rank + headroom pressure + pace penalty, so a "weak" rank still wins against
     # a usable pool that is merely penalised (2026-11-16, r5 A6).
     fallback_kinds: tuple[str, ...] = ()
-    # The aiuse window label that bounds this pool, named in a refusal when its reading is missing ("Gemini 4 Argon weekly").
+    # Optional aiuse window label that bounds this pool, named in a refusal when its reading is missing.
     window: str = ""
 
     @property
@@ -3343,7 +3343,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if remaining is not None and not pool_fits(svc, kind, info, min_headroom=min_headroom, repo=repo):
             continue                       # too tight to hand work to, a reserve at its floor, or (frontier) under the slice estimate acp-dispatch demands
         if remaining is None and (svc.reserve_floor or svc.fallback_after):
-            continue                       # a reserve or a fallback with no fresh reading fails closed (review 2026-10-15; Argon 2026-10-31)
+            continue                       # a reserve or a fallback_after pool with no fresh reading fails closed (review 2026-10-15; 2026-10-31)
         # Lower is better. Rank encodes fitness; headroom pulls idle pools up
         # for bulk work and is only a tie-break for judgment, where capability
         # must dominate cost.
@@ -3358,7 +3358,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             pressure = (100.0 - remaining) * weight / 10.0
         rank = svc.rank_for(kind) + pressure
         tags: list[str] = []
-        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, cursor-grok r6): the
+        # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, Carbon r4, cursor-grok r6): the
         # bonus (4.0) would lift it above the Astra/Fable tier the policy calls frontier (adversary PR 899 MED-1, 2026-11-21)
         burn_bonus_ok = not _frontier_slice_only(svc, kind)
         waste = expected_waste(remaining, info.get("pace_ratio"),
@@ -3370,7 +3370,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if waste is not None:
             # Reserves keep their floor gate; never boost them to burn unused
             # quota (2026-10-18 review finding 6c).
-            # A fallback (Argon) never outranks a usable pool it sits behind: no bonus either (adversary N1, 2026-11-01).
+            # A fallback_after pool never outranks a usable pool it sits behind: no bonus either (adversary N1, 2026-11-01).
             if waste >= BURN_FIRST_WASTE_MIN and not svc.reserve_floor and not svc.fallback_after and burn_bonus_ok:
                 rank -= BURN_FIRST_BONUS
                 if grant:
