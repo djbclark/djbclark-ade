@@ -412,5 +412,145 @@ def test_real_repo_check_refs_has_zero_unresolved(tmp_path, monkeypatch):
     assert rc == 0, err
     d = json.loads(out)
     assert d["refs"]["counts"]["unresolved"] == 0, [f for f in d["findings"] if f["check"] == "unresolved-ref"]
+    assert d["refs"]["counts"]["retired-toolchain"] == 0, [f for f in d["findings"] if f["check"] == "retired-toolchain-ref"]
     assert d["refs"]["counts"]["resolved"] >= 50
+
+
+# --- #1111: canonical toolchain retirements, cross-repo check-refs, --scan-dir, --refs-only ---
+
+def test_list_retirements_json_text_and_validation(tmp_path):
+    rc, out, err = run("--list-retirements", "--json")
+    assert rc == 0, err
+    data = json.loads(out)
+    assert data["tool"] == "instruction-lint"
+    assert data["mode"] == "retirements"
+    assert data["schema_version"] == 1
+    names = {e["name"] for e in data["retirements"]}
+    for expected in ("acp-run", "acp-dispatch", "relay.py", "fleet.py", "web-get", "self-slash", "agy", "omp", "crush", "opencode"):
+        assert expected in names
+    assert data["count"] == len(data["retirements"])
+
+    rc_txt, out_txt, err_txt = run("--list-retirements")
+    assert rc_txt == 0 and err_txt == ""
+    assert "acp-dispatch" in out_txt and "web-get" in out_txt
+
+    # Bad flag combos and malformed/missing/duplicate catalogs fail closed with exit 2.
+    assert run("--list-retirements", "--check-refs")[0] == 2
+    assert run("--refs-only")[0] == 2
+    assert run("--retirements-file", tmp_path / "x.toml")[0] == 2
+    assert run("--list-retirements", "--retirements-file", tmp_path / "missing.toml")[0] == 2
+
+    bad_toml = write(tmp_path, "bad.toml", "schema_version = [\n")
+    assert run("--list-retirements", "--retirements-file", bad_toml)[0] == 2
+    bad_ver = write(tmp_path, "bad_ver.toml", "schema_version = 99\nretirements = []\n")
+    assert run("--list-retirements", "--retirements-file", bad_ver)[0] == 2
+    dup_toml = write(
+        tmp_path,
+        "dup.toml",
+        'schema_version = 1\n[[retirements]]\nname = "agy"\n[[retirements]]\nname = "AGY"\n',
+    )
+    assert run("--list-retirements", "--retirements-file", dup_toml)[0] == 2
+
+
+def test_check_refs_flags_retired_toolchain_across_consumer_repos_without_false_positives(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    consumer = tmp_path / "consumer-repo"
+    write(consumer, "bin/crush", "#!/bin/sh\n")  # repo's own local file -> resolved, not retired!
+    write(consumer, "docs/opencode-plugin-v2.md", "# Doc\n")
+    write(
+        consumer,
+        "AGENTS.md",
+        "\n".join([
+            "# Consumer Instructions",
+            # Unannotated retired toolchain refs (bare commands, home paths absent on CI, sibling paths, tools/<retired>/):
+            "Run `acp-dispatch --kind code` or `web-get https://example.com` or `self-slash`.",
+            "Call `~/src/djbclark-ade/bin/relay.py` and `djbclark-ade/bin/acp-run` and `tools/acp-run/README.md`.",
+            "Try `agy`, `omp`, `crush`, `opencode`, and `fleet.py`.",
+            # Properly annotated retired references -> classified as `retired`, zero warnings:
+            "Old `acp-dispatch` <!-- retired: 2026-11-14 --> and `web-get` was retired 2026-11-06.",
+            "Historical `~/src/djbclark-ade/bin/relay.py` was replaced by `paseo send --json`.",
+            # Non-matching / active lookalikes & local files -> zero retired-toolchain warnings:
+            "Use `paseo run --provider pi/opencode-go/deepseek-v4.1-flash`, `opencode-go`, `docs/opencode-plugin-v2.md`, `herdr4paseo`, `paseo4herdr`, and local `bin/crush`.",
+            "Prose mentioning crush, opencode, or agy without backticks is not a code ref.",
+            "```bash",
+            "acp-dispatch --inside-fence-ignored",
+            "```",
+            "",
+        ]),
+    )
+
+    rc, d = lint(consumer, "--check-refs", "--refs-only")
+    assert rc == 0
+    ret_findings = checks(d, "retired-toolchain-ref")
+    unres_findings = checks(d, "unresolved-ref")
+    assert unres_findings == []
+    flagged_refs = [r["ref"] for r in d["refs"]["items"] if r["category"] == "retired-toolchain"]
+    assert flagged_refs == [
+        "acp-dispatch",
+        "web-get",
+        "self-slash",
+        "~/src/djbclark-ade/bin/relay.py",
+        "djbclark-ade/bin/acp-run",
+        "tools/acp-run/README.md",
+        "agy",
+        "omp",
+        "crush",
+        "opencode",
+        "fleet.py",
+    ]
+    assert len(ret_findings) == len(flagged_refs)
+    assert d["refs"]["counts"]["retired-toolchain"] == len(flagged_refs)
+    assert d["refs"]["counts"]["retired"] == 3  # annotated acp-dispatch, web-get, relay.py
+    # Local `bin/crush` and `docs/opencode-plugin-v2.md` resolved cleanly.
+    resolved_refs = {r["ref"] for r in d["refs"]["items"] if r["category"] == "resolved"}
+    assert "bin/crush" in resolved_refs and "docs/opencode-plugin-v2.md" in resolved_refs
+
+    # --strict turns retired-toolchain-ref into exit 1.
+    rc_strict, _ = lint(consumer, "--check-refs", "--refs-only", "--strict")
+    assert rc_strict == 1
+
+
+def test_scan_dir_and_refs_only_for_spec_docs_and_symlink_escape(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    outside = write(tmp_path, "outside-secret.md", "Run `acp-run`.\n")
+    repo = tmp_path / "repo"
+    write(repo, "AGENTS.md", "Run `agy`.\n")
+    write(repo, "skills/retro/SKILL.md", "---\nname: retro\n---\n")
+    # Spec doc has a directory tree, a skill-matching heading, and a retired tool ref:
+    write(
+        repo,
+        "docs/specs/plan.md",
+        "# Retro\n\n```\nsrc/\n├── a.py\n└── b.py\n```\n\nRun `web-get` and `bin/missing.sh`.\n",
+    )
+    write(repo, "docs/specs/sub/clean.md", "Old `acp-run` was retired 2026-11-14.\n")
+    write(repo, "docs/specs/.hidden/ignored.md", "Run `acp-dispatch`.\n")
+    # Symlink escaping scan dir must be skipped fail-closed (never read).
+    os.symlink(outside, repo / "docs" / "specs" / "escape.md")
+    # Symlink to twin inside scan dir is deduplicated.
+    os.symlink(repo / "docs" / "specs" / "sub" / "clean.md", repo / "docs" / "specs" / "twin.md")
+
+    rc, d = lint(repo, "--check-refs", "--refs-only", "--scan-dir", "docs/specs")
+    assert rc == 0
+    assert d["files"] == ["docs/specs/plan.md", "docs/specs/sub/clean.md"]
+    assert any("escape.md: symlink escapes scan dir" in s for s in d["skipped"])
+    assert any("twin.md: same file as" in s for s in d["skipped"])
+    # --refs-only skips tree, heading-skill, duplicate, and D7 retired-term.
+    assert checks(d, "tree") == []
+    assert checks(d, "heading-skill") == []
+    assert checks(d, "retired-term") == []
+    # Only the spec's retired-toolchain-ref and unresolved-ref are reported (AGENTS.md not scanned).
+    assert len(checks(d, "retired-toolchain-ref")) == 1
+    assert "web-get" in checks(d, "retired-toolchain-ref")[0]["detail"]
+    assert len(checks(d, "unresolved-ref")) == 1
+    assert "bin/missing.sh" in checks(d, "unresolved-ref")[0]["detail"]
+
+    # Missing or non-dir --scan-dir fails closed with exit 2.
+    assert run("--root", repo, "--check-refs", "--scan-dir", "docs/nope")[0] == 2
+    assert run("--root", repo, "--check-refs", "--scan-dir", "AGENTS.md")[0] == 2
 

@@ -1,0 +1,209 @@
+# Canonical catalog of retired ADE / Paseo toolchain binaries, scripts, and TUIs (Issue #1111).
+# Single source of truth consumed by `bin/instruction-lint --check-refs` (across any repo) and
+# exported via `bin/instruction-lint --list-retirements [--json]`.
+#
+# Matching rules in `bin/instruction-lint`:
+# - Exact basename / standalone token match (case-insensitive) inside backticked inline code spans
+#   outside fenced blocks and graft blocks — never substring matching (`opencode-go`,
+#   `opencode-plugins/`, `docs/opencode-plugin-v2.md`, `herdr4paseo`, `paseo4herdr` never hit).
+# - Lines carrying `<!-- retired: ... -->` / `<!-- historical: ... -->` or explicit historical
+#   wording (`retired`, `deleted`, `removed`, `deprecated`, `superseded`, `replaced by`, etc.)
+#   classify as `retired` with zero warnings.
+# - Local paths that actually exist under `--root` classify as `resolved`.
+
+schema_version = 1
+
+# --- Wave 6 deleted shims & gate tools (2026-11-14) ------------------------------------------
+
+[[retirements]]
+name = "acp-run"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "paseo run"
+source = "docs/slim/wave6-follow-up.md"
+
+[[retirements]]
+name = "acp-dispatch"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "paseo run / bin/ade-worker-run"
+source = "docs/slim/wave6-follow-up.md"
+
+[[retirements]]
+name = "acp-dispatch-wait"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "paseo / bin/ade-worker-run"
+source = "docs/slim/wave6-follow-up.md"
+
+[[retirements]]
+name = "relay.py"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "paseo send --json"
+source = "docs/slim/wave6-follow-up.md"
+
+[[retirements]]
+name = "wave6-delete-check"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "none (Wave 6 gate complete)"
+source = "docs/slim/wave6-follow-up.md"
+
+[[retirements]]
+name = "wave6-mac-proof-capture"
+kind = "script"
+retired_on = "2026-11-14"
+replacement = "none (Wave 6 gate complete)"
+source = "docs/slim/wave6-follow-up.md"
+
+# --- Wave 2-5 slim-down deleted ADE scripts & hooks (2026-11-06..2026-11-10) ------------------
+
+[[retirements]]
+name = "fleet.py"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "paseo ls -g --json"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "where.py"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "paseo ls / bin/ade-tidy"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "prompt_line.py"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "paseo inspect"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "web-get"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "shared mcp__firecrawl__*"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "web-digest"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "shared mcp__firecrawl__*"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "self-slash"
+kind = "script"
+retired_on = "2026-11-06"
+replacement = "bin/ade-self-session"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "claude-fleet-governor"
+kind = "script"
+retired_on = "2026-11-07"
+replacement = "Paseo session-guard plugin"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "claude-quota-guard"
+kind = "script"
+retired_on = "2026-11-07"
+replacement = "Paseo usage-auto-resume plugin"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "gate-profile"
+kind = "script"
+retired_on = "2026-11-07"
+replacement = "config/ade.toml [gates.frontier]"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "claude-cost-whatif"
+kind = "script"
+retired_on = "2026-11-07"
+replacement = "bin/route_agent.py"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "skillopt-sleep"
+kind = "script"
+retired_on = "2026-11-07"
+replacement = "none (retired in Wave 3 E10)"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "quota_nudge.py"
+kind = "hook"
+retired_on = "2026-11-10"
+replacement = "Paseo session-guard / usage-auto-resume"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "cswap_quota_context.sh"
+kind = "hook"
+retired_on = "2026-11-10"
+replacement = "Paseo session-guard / usage-auto-resume"
+source = "docs/slim/log.md"
+
+# --- Retired TUIs & harnesses (2026-10-31..2026-11-08) ----------------------------------------
+
+[[retirements]]
+name = "agy"
+kind = "tui"
+retired_on = "2026-11-06"
+replacement = "paseo run --provider antigravity"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "omp"
+kind = "tui"
+retired_on = "2026-11-08"
+replacement = "pi (sole third-party TUI)"
+source = "AGENTS.md"
+
+[[retirements]]
+name = "crush"
+kind = "tui"
+retired_on = "2026-11-08"
+replacement = "pi (sole third-party TUI)"
+source = "AGENTS.md"
+
+[[retirements]]
+name = "opencode"
+kind = "tui"
+retired_on = "2026-11-08"
+replacement = "pi (sole third-party TUI)"
+source = "AGENTS.md"
+
+[[retirements]]
+name = "zcode"
+kind = "tui"
+retired_on = "2026-11-06"
+replacement = "pi / Paseo providers"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "glm-acp-agent"
+kind = "harness"
+retired_on = "2026-11-06"
+replacement = "Paseo providers"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "herdr"
+kind = "harness"
+retired_on = "2026-10-31"
+replacement = "Paseo"
+source = "docs/slim/log.md"
+
+[[retirements]]
+name = "orca"
+kind = "harness"
+retired_on = "2026-10-31"
+replacement = "Paseo"
+source = "docs/slim/log.md"
