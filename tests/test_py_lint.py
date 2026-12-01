@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -117,6 +120,19 @@ def test_exit_code_is_ruffs_own(repo, monkeypatch, tmp_path, rc):
     monkeypatch.chdir(tmp_path)
     _fake_ruff(tmp_path, monkeypatch, mod, rc)
     assert mod.main([]) == rc
+
+
+def test_it_leaves_no_bytecode_in_the_checkout(tmp_path):
+    home = tmp_path / "copy"
+    shutil.copytree(ROOT / "lib" / "ade_lint", home / "lib" / "ade_lint", ignore=shutil.ignore_patterns("__pycache__"))
+    (home / "bin").mkdir()
+    shutil.copy(ROOT / "bin" / "py-lint", home / "bin" / "py-lint")
+    subprocess.run(["git", "init", "-q", str(home)], check=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+    p = subprocess.run([sys.executable, str(home / "bin" / "py-lint"), "--list"], env=env, capture_output=True,
+                       text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    assert not list(home.rglob("__pycache__"))
 
 
 def test_falls_back_to_uvx_ruff(monkeypatch):

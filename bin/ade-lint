@@ -17,8 +17,9 @@ the target repo is run. Each language is one file, lib/ade_lint/lang_<name>.py. 
 EXIT CODES (the highest one that applies)
   0  clean, or the repo has no file of any language checked
   1  findings
-  2  a check could not run (usage, not a git repo, git or linter failure, unreadable input)
-  3  a tool the repo's files need is not available
+  2  a check could not run (usage, not a git repo, git or linter failure, unreadable input, a refused linter
+     config, a tracked file reached through a symlinked directory)
+  3  a tool the repo's files need is not available (also: it does not answer `--version`)
 """
 from __future__ import annotations
 
@@ -52,6 +53,9 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool) -> 
             print(f"ade-lint: {name}: no files", file=sys.stderr, flush=True)
             return core.CLEAN
         result = module.check(root, files)
+        checked: int | None = len(files)
+        if isinstance(result, core.Checked):
+            result, checked = result
     except core.LintError as e:
         print(f"ade-lint: {name}: {e}", file=sys.stderr, flush=True)
         return e.code
@@ -63,7 +67,13 @@ def run_language(name: str, root: Path, tracked: list[str], list_only: bool) -> 
         print(f"ade-lint: {name}: the check returned {result!r}, not a result code", file=sys.stderr, flush=True)
         return core.FAILED
     word = {core.CLEAN: "clean", core.FINDINGS: "findings"}.get(result, "could not run")
-    print(f"ade-lint: {name}: {len(files)} file(s), {word}", file=sys.stderr, flush=True)
+    if checked == len(files):
+        count = f"{len(files)} file(s)"
+    elif checked is None:
+        count = f"{len(files)} file(s) selected, number checked not known"
+    else:
+        count = f"{checked} of {len(files)} file(s) checked"
+    print(f"ade-lint: {name}: {count}, {word}", file=sys.stderr, flush=True)
     return result
 
 

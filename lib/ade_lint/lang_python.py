@@ -3,6 +3,9 @@
 A file with a ruff config of its own in the repo (`.ruff.toml`, `ruff.toml`, or a `pyproject.toml` with a
 `[tool.ruff]` table, in its directory or above, up to the repo root) is checked with ruff's native discovery, so the
 repo's rules and excludes apply. Every other file is checked with `config/lint/ruff-default.toml`.
+
+Ruff quotes a config it cannot parse, and a config can `extend` any path, so every config ruff could read under the
+repo is vetted (`read_config`) before ruff runs; one that leads outside the repo's tracked files stops the check.
 """
 from __future__ import annotations
 
@@ -10,7 +13,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from ade_lint import core
@@ -18,6 +21,11 @@ from ade_lint import core
 DEFAULT_CONFIG = Path(os.path.realpath(__file__)).parents[2] / "config" / "lint" / "ruff-default.toml"
 RUFF_CHOICES = (("ruff",), ("uvx", "ruff"))
 OWN_CONFIG_NAMES = (".ruff.toml", "ruff.toml")
+CONFIG_NAMES = (*OWN_CONFIG_NAMES, "pyproject.toml")
+EXTEND_LIMIT = 16  # configs in one `extend` chain
+# ruff's verbose log; the only place it says how many files it linted (`--show-files` misses `lint.exclude`).
+CHECKED_LINE = re.compile(r"^[^\n]*\[ruff::commands::check\]\[DEBUG\] Checked (\d+) files? in", re.MULTILINE)
+NOTHING_TO_CHECK = "No Python files found under the given path(s)"
 
 
 def select(root: Path, tracked: Sequence[str]) -> list[str]:
@@ -41,16 +49,19 @@ def ruff_command(find: Callable[[str], str | None] | None = None) -> list[str] |
     return None
 
 
-def _pyproject(path: Path) -> dict:
+def _parse(path: Path, shown: str) -> dict:
+    """One TOML file. The parser's message is dropped, because it quotes the file."""
     try:
         import tomllib
     except ImportError as e:  # pragma: no cover - Python 3.10 or older
-        raise core.LintError(f"reading {path} needs Python 3.11 or newer") from e
+        raise core.LintError(f"reading {shown} needs Python 3.11 or newer") from e
     try:
-        with path.open("rb") as fh:
-            return tomllib.load(fh)
-    except (OSError, ValueError) as e:
-        raise core.LintError(f"cannot read {path}: {e}") from e
+        return tomllib.loads(path.read_bytes().decode("utf-8-sig"))
+    except OSError as e:
+        raise core.LintError(f"cannot read {shown}: {e.strerror}") from None
+    except (ValueError, RecursionError):
+        raise core.LintError(f"cannot parse {shown} as TOML; ruff was not run (the parser's message is withheld, "
+                             "it quotes the file)") from None
 
 
 def _table(data: object, key: str) -> dict:
@@ -58,16 +69,74 @@ def _table(data: object, key: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _directory_facts(directory: Path) -> tuple[bool, str | None]:
-    """(this directory holds a ruff config, the `requires-python` of its pyproject.toml or None)."""
-    own = any((directory / name).is_file() for name in OWN_CONFIG_NAMES)
-    pyproject = directory / "pyproject.toml"
-    if not pyproject.is_file():
-        return own, None
-    data = _pyproject(pyproject)
-    requires = _table(data, "project").get("requires-python")
-    own = own or "ruff" in _table(data, "tool")
-    return own, requires if isinstance(requires, str) else None
+def _tracked(root: Path, tracked: Collection[str], path: str) -> bool:
+    """True when `path`, with symlinks followed, is a git-tracked regular file of the repo at `root` (a real path)."""
+    try:
+        real = os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        return False
+    return os.path.relpath(real, root) in tracked
+
+
+def read_config(root: Path, tracked: Collection[str], path: Path) -> dict:
+    """The parsed `.ruff.toml`, `ruff.toml` or `pyproject.toml` at `path`, which ruff finds under `root`.
+
+    Raises LintError, so that ruff never runs, unless all of this holds: a symlinked config resolves to a tracked file;
+    every `extend` in its chain is a string without `~` or `$` (ruff expands both) that names a tracked file; the chain
+    ends within EXTEND_LIMIT files; in a pyproject.toml, `tool` and `tool.ruff` are tables (ruff also reads an array
+    there, field by field, which would hide an `extend`). No message quotes anything read from a file.
+    """
+    shown = path.relative_to(root).as_posix()
+
+    def refused(why: str) -> core.LintError:
+        return core.LintError(f"refused the ruff config {shown}: {why}; ruff was not run (docs/lint-gate.md)")
+
+    current = str(path)
+    if os.path.realpath(current) != current and not _tracked(root, tracked, current):
+        raise refused("it is a symlink to something that is not a git-tracked file of this repo")
+    first = data = _parse(path, shown)
+    chain = [current]
+    while True:
+        settings = data
+        if os.path.basename(current) == "pyproject.toml":
+            tool = data.get("tool", {})
+            settings = tool.get("ruff", {}) if isinstance(tool, dict) else None
+            if not isinstance(settings, dict):
+                raise refused("`tool` or `tool.ruff` in a pyproject.toml of its chain is not a table")
+        extend = settings.get("extend")
+        if extend is None:
+            return first
+        if not isinstance(extend, str) or "~" in extend or "$" in extend:
+            raise refused("an `extend` in its chain is not a plain path (`~` and `$` are not allowed)")
+        joined = os.path.join(os.path.dirname(current), extend)
+        current = os.path.normpath(joined)  # ruff collapses `..` before it opens the file
+        if not (_tracked(root, tracked, current) and _tracked(root, tracked, joined)):
+            raise refused("an `extend` in its chain does not name a git-tracked file of this repo")
+        if current in chain:
+            raise refused("its `extend` chain is a cycle")
+        if len(chain) >= EXTEND_LIMIT:
+            raise refused(f"its `extend` chain is longer than {EXTEND_LIMIT} files")
+        chain.append(current)
+        data = _parse(Path(current), f"a file in the `extend` chain of {shown}")
+
+
+def _directory_facts(root: Path, tracked: Collection[str], directory: Path) -> tuple[bool, str | None]:
+    """(this directory holds a ruff config, the `requires-python` of its pyproject.toml or None). Each config file
+    in it goes through `read_config`, tracked or not."""
+    own = False
+    requires = None
+    for name in CONFIG_NAMES:
+        path = directory / name
+        if not path.is_file():
+            continue
+        data = read_config(root, tracked, path)
+        if name != "pyproject.toml":
+            own = True
+            continue
+        own = own or "ruff" in _table(data, "tool")
+        value = _table(data, "project").get("requires-python")
+        requires = value if isinstance(value, str) else None
+    return own, requires
 
 
 def target_version(requires_python: str) -> str | None:
@@ -81,7 +150,12 @@ def plan(root: Path, files: Sequence[str]) -> tuple[list[str], dict[str | None, 
 
     `--config FILE` turns off ruff's reading of `requires-python`, so the default group passes it on: without it a
     repo on a newer Python gets false "undefined name" findings for builtins its version has.
+
+    This reads, and so vets, every config in the directories of `files` and above them up to the root: everything
+    ruff can find for these files there. It raises before ruff runs if one is refused.
     """
+    root = Path(os.path.realpath(root))
+    tracked = frozenset(core.tracked_files(root))
     cache: dict[Path, tuple[bool, str | None]] = {}
     own: list[str] = []
     default: dict[str | None, list[str]] = {}
@@ -89,7 +163,7 @@ def plan(root: Path, files: Sequence[str]) -> tuple[list[str], dict[str | None, 
         parents = [root / p for p in Path(rel).parents]  # nearest first, the repo root last
         for directory in parents:
             if directory not in cache:
-                cache[directory] = _directory_facts(directory)
+                cache[directory] = _directory_facts(root, tracked, directory)
         if any(cache[d][0] for d in parents):
             own.append(rel)
             continue
@@ -98,19 +172,38 @@ def plan(root: Path, files: Sequence[str]) -> tuple[list[str], dict[str | None, 
     return own, default
 
 
-def check(root: Path, files: Sequence[str]) -> int:
+def checked_count(root: Path, argv: Sequence[str], files: Sequence[str]) -> int | None:
+    """How many of `files` ruff lints under the repo's own excludes, from a second, verbose run whose output is
+    otherwise dropped. None when ruff does not say."""
+    total = 0
+    for batch in core.batches(files):
+        p = core.read_tool([*argv, "--verbose", "--exit-zero", "--", *batch], root)
+        log = p.stderr.decode("utf-8", "replace")
+        found = CHECKED_LINE.findall(log)
+        if p.returncode != 0 or not (found or NOTHING_TO_CHECK in log):
+            return None
+        total += int(found[-1]) if found else 0
+    return total
+
+
+def check(root: Path, files: Sequence[str]) -> int | core.Checked:
     ruff = ruff_command(lambda name: core.find_tool(name, root))
     if ruff is None:
         print("ade-lint: python: neither `ruff` nor `uvx` is on PATH (outside the target repo); install ruff "
               "(`uv tool install ruff`) or run through `uv run --no-project --with ruff python`", file=sys.stderr)
         return core.NO_TOOL
-    own, default = plan(root, files)
+    own, default = plan(root, files)  # first: it refuses unsafe configs before anything runs in the repo
+    probe = core.read_tool([*ruff, "--version"], root)
+    if probe.returncode != 0:  # `uvx` exits 1 when it cannot fetch ruff, which a check run would read as findings
+        detail = probe.stderr.decode("utf-8", "replace").strip()[-2000:]
+        print(f"ade-lint: python: `{' '.join(ruff)} --version` failed (exit {probe.returncode}), so ruff is not "
+              f"available\n{detail}", file=sys.stderr, flush=True)
+        return core.NO_TOOL
     # A gate reads: no cache (a repo's config can point `cache-dir` anywhere) and no fixes (it can set `fix = true`).
     base = [*ruff, "check", "--no-cache", "--no-fix", "--no-fix-only"]
-    runs = []
-    if own:
-        # `--force-exclude`: the repo's excludes apply to the files named on the command line too.
-        runs.append(([*base, "--force-exclude"], own))
+    # `--force-exclude`: the repo's excludes apply to the files named on the command line too.
+    own_argv = [*base, "--force-exclude"]
+    runs = [(own_argv, own)] if own else []
     for version, group in sorted(default.items(), key=lambda item: item[0] or ""):
         pinned = ["--target-version", version] if version else []
         runs.append(([*base, "--config", str(DEFAULT_CONFIG), *pinned], group))
@@ -125,4 +218,14 @@ def check(root: Path, files: Sequence[str]) -> int:
             elif rc != 0:
                 print(f"ade-lint: python: ruff could not check (exit {rc})", file=sys.stderr, flush=True)
                 result = max(result, core.FAILED)
-    return result
+    if result == core.FAILED:
+        return core.Checked(result, None)
+    seen = checked_count(root, own_argv, own) if own else 0
+    if seen is None:
+        print("ade-lint: python: warning: ruff did not say how many files it checked under the repo's own config",
+              file=sys.stderr, flush=True)
+        return core.Checked(result, None)
+    if seen < len(own):
+        print(f"ade-lint: python: warning: ruff checked {seen} of {len(own)} file(s) under the repo's own config; "
+              f"its excludes (or ruff's default ones) skip {len(own) - seen}", file=sys.stderr, flush=True)
+    return core.Checked(result, len(files) - len(own) + seen)

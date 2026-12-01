@@ -11,6 +11,7 @@ import stat
 import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 # Result of one language check, and the dispatcher's exit status (the highest one wins).
 CLEAN = 0
@@ -24,6 +25,13 @@ BATCH_CHARS = 100_000  # file names per tool invocation, well under ARG_MAX
 # Repository-location variables that would make git answer about another repo than the target (git hooks set them).
 GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
                      "GIT_NAMESPACE")
+
+
+class Checked(NamedTuple):
+    """A `check` result that also says how many of the selected files the linter really read (None: not known)."""
+
+    code: int
+    files: int | None
 
 
 class LintError(Exception):
@@ -47,9 +55,14 @@ def inside(path: str, root: Path) -> bool:
     return False
 
 
+def search_path() -> str:
+    """The PATH tools are looked up on. Tests replace this instead of changing the process's PATH."""
+    return os.environ.get("PATH", os.defpath)
+
+
 def safe_path_entries(avoid: Path) -> list[str]:
     """PATH entries a tool may come from: absolute, and not inside `avoid` (a relative entry means "the cwd")."""
-    entries = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    entries = search_path().split(os.pathsep)
     return [e for e in entries if os.path.isabs(e) and not inside(e, avoid)]
 
 
@@ -90,20 +103,35 @@ def repo_root(directory: Path) -> Path:
 
 
 def tracked_files(root: Path) -> list[str]:
-    """Repo-relative paths of tracked regular files on disk. Symlinks, submodules and deleted files are left out."""
+    """Repo-relative paths of tracked regular files on disk. Symlinks, submodules and deleted files are left out.
+
+    A file reached through a symlinked directory (it may be any file on the machine), or listed under a path git never
+    checks out (`..`, `.git`, absolute), refuses the whole run."""
     files: set[str] = set()
+    plain: set[str] = set()  # directories under the root already seen not to be symlinks
     for raw in _git(root, "ls-files", "-z").split(b"\0"):
         if not raw:
             continue
         rel = os.fsdecode(raw)
+        parts = rel.split("/")
+        if os.path.isabs(rel) or any(part == ".." or part.casefold() == ".git" for part in parts):
+            raise LintError(f"the index of {root} lists {rel!r}, a path git never checks out; refusing")
         try:
             mode = os.lstat(root / rel).st_mode
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as e:
             raise LintError(f"cannot stat tracked file {rel}: {e}") from e
-        if stat.S_ISREG(mode):
-            files.add(rel)
+        if not stat.S_ISREG(mode):
+            continue
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            if parent not in plain:
+                if os.path.islink(root / parent):
+                    raise LintError(f"tracked file {rel!r} is reached through the symlinked directory {parent!r}; "
+                                    "refusing to read it")
+                plain.add(parent)
+        files.add(rel)
     return sorted(files)
 
 
@@ -131,11 +159,21 @@ def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str
         yield batch
 
 
-def run_tool(argv: Sequence[str], root: Path) -> int:
-    """Run a linter at the repo root, its output going straight to ours. The child's PATH is the safe one, so a tool
-    that starts a helper (by name) cannot pick one up from the repo either. Returns the tool's exit status."""
+def _tool(argv: Sequence[str], root: Path, capture: bool) -> subprocess.CompletedProcess[bytes]:
+    """Run a linter at the repo root. The child's PATH is the safe one, so a tool that starts a helper (by name)
+    cannot pick one up from the repo either."""
     env = {**os.environ, "PATH": os.pathsep.join(safe_path_entries(root))}
     try:
-        return subprocess.run(list(argv), cwd=root, env=env, timeout=TOOL_TIMEOUT, check=False).returncode
+        return subprocess.run(list(argv), cwd=root, env=env, capture_output=capture, timeout=TOOL_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise LintError(f"{argv[0]} did not run: {e}") from e
+
+
+def run_tool(argv: Sequence[str], root: Path) -> int:
+    """Run a linter, its output going straight to ours. Returns its exit status."""
+    return _tool(argv, root, capture=False).returncode
+
+
+def read_tool(argv: Sequence[str], root: Path) -> subprocess.CompletedProcess[bytes]:
+    """Run a linter and keep its output, which is not shown unless the caller shows it."""
+    return _tool(argv, root, capture=True)

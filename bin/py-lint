@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(os.path.realpath(__file__)).parent.parent
+sys.dont_write_bytecode = True  # never leave __pycache__ under lib/ in the checkout
 sys.path.insert(0, str(ROOT / "lib"))
 
 from ade_lint import core, lang_python  # noqa: E402 - needs the sys.path line above
