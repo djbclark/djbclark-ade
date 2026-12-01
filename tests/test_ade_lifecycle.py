@@ -599,3 +599,400 @@ def test_loose_and_self_handoff_skills_wire_automatic_lifecycle_and_route_evalua
     assert "--work-profile" in handoff_text
     assert "effective router floor" in handoff_text
     assert "lifecycle_routing" in handoff_text
+
+
+# ------------------------------------------------------------------ 5. R2 Adversary Hardening Tests
+
+
+def test_standing_watcher_real_schema_blocks_finish_and_maps_done_to_external_waits(tmp_path):
+    """H1 + H4: `load-watch watcher show --json` uses `{"channel":"paseo","target":...,"paseo_home":...}`
+    (not `holder`); standing watcher at 85% with `work_profile='done'` must hand off via `external_waits`,
+    never `finish_archive` and never emit invalid `--work-profile done`."""
+    actor = "11111111-1111-4111-8111-111111111111"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "running",
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "load-watch" in cmd and "watcher" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "channel": "paseo",
+                    "target": actor,
+                    "paseo_home": str(paseo_home),
+                }),
+                stderr="",
+            )
+        if "context-watch" in cmd:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([{
+                    "id": actor, "status": "ok",
+                    "pct": 85.0, "tokens": 170000, "ceiling": 200000,
+                    "headroom": 30000, "nudge_growth": 40000,
+                }]),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected command: {argv}")
+
+    env = {
+        "PASEO_AGENT_ID": actor,
+        "PASEO_HOME": str(paseo_home),
+        "LW_STATE_DIR": str(lw_state),
+    }
+    svc = ass.Service(state_dir, paseo_home, runner=runner, env=env)
+    planner = _planner_from_map({
+        "bulk": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-carbon", "remaining": 80.0}],
+        "coordination": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+    })
+    snap = {"antigravity": {"remaining": 80.0, "window": "5h"}}
+    dec = svc.lifecycle(
+        work_profile="done",
+        open_items_count=0,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot=snap,
+    )
+    assert dec["state"]["standing_role"] == "load-watcher"
+    assert dec["decision"] == "handoff"
+    assert dec["context"]["pct"] == 85.0
+    assert dec["recommended_handoff_args"] == ["--work-profile", "external_waits", "--quiesced"]
+    assert dec["recommended_route"]["provider"] == "antigravity"
+    assert dec["recommended_route"]["model"] == "gemini-4-carbon"
+
+
+def test_standing_watcher_corrupt_disk_state_fails_closed_against_finish_archive(tmp_path):
+    """H1: when `load-watch watcher show` exits 1 and disk `watcher.json` is corrupt, fail closed."""
+    actor = "22222222-2222-4222-8222-222222222222"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+    (lw_state / "watcher.json").write_text("{corrupt json", encoding="utf-8")
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "running",
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="corrupt watcher")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+    )
+    assert dec["state"]["standing_role"] == "watcher-state-unverified"
+    assert dec["decision"] == "keep_working"
+
+
+def test_disk_agent_state_ade_role_blocks_finish_archive(tmp_path):
+    """H1: `ade.role: WATCH all` stored in Paseo's disk JSON (not returned by `agent inspect`)
+    blocks `finish_archive` even when caller passes explicit `--provider` and `--cwd`."""
+    actor = "33333333-3333-4333-8333-333333333333"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    agent_dir = paseo_home / "agents" / "wks_test"
+    state_dir.mkdir()
+    agent_dir.mkdir(parents=True)
+    lw_state.mkdir()
+    (agent_dir / f"{actor}.json").write_text(
+        json.dumps({"id": actor, "labels": {"ade.role": "WATCH all"}}),
+        encoding="utf-8",
+    )
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(
+        work_profile="done",
+        context_pct=40.0,
+        open_items_count=0,
+        active_claims_count=0,
+        current_provider="claude",
+        current_model="opus",
+        cwd=str(tmp_path),
+    )
+    assert dec["state"]["standing_role"] == "WATCH all"
+    assert dec["decision"] == "keep_working"
+
+
+def test_claims_unreadable_blocks_finish_archive():
+    """H1 + M2: unreadable `ade_claims` must never fail open to `finish_archive`."""
+    dec = alc.evaluate_lifecycle(
+        work_profile="done",
+        context_pct=30.0,
+        open_items_count=0,
+        active_claims_count=0,
+        claims_unreadable=True,
+    )
+    assert dec["decision"] == "keep_working"
+    assert "claims" in dec["reason"].lower()
+
+
+def test_automatic_lifecycle_routing_rejects_non_pi_to_pi_modeless_handoff(tmp_path):
+    """H2: automatic routing must omit `explicit_pi_model` so non-Pi -> Pi cross-provider handoffs stay blocked."""
+    actor = "44444444-4444-4444-8444-444444444444"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    lw_state.mkdir()
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "claude", "Model": "opus",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path),
+                }),
+                stderr="",
+            )
+        if "provider" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps([
+                    {"provider": "claude", "status": "available", "enabled": True, "modes": [{"id": "bypassPermissions"}]},
+                    {"provider": "pi", "status": "available", "enabled": True, "modes": []},
+                    {"provider": "antigravity", "status": "available", "enabled": True, "modes": [{"id": "full-access"}]},
+                ]),
+                stderr="",
+            )
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    # Planner first proposes Pi (must be rejected by mode_verifier!), then falls back to Antigravity.
+    def planner(kind, excluded):
+        if "pi-openrouter" not in excluded:
+            return {
+                "stale": False,
+                "slices": [{"service": "pi-openrouter", "agent": "pi", "model": "openrouter/kimi-k2.5", "remaining": 90.0}],
+            }
+        if "antigravity" not in excluded:
+            return {
+                "stale": False,
+                "slices": [{"service": "antigravity", "agent": "antigravity", "model": "gemini-4-neon", "remaining": 80.0}],
+            }
+        return {"stale": False, "slices": []}
+
+    snap = {"pi-openrouter": {"remaining": 90.0, "window": "5h"}, "antigravity": {"remaining": 80.0, "window": "5h"}}
+    dec = svc.lifecycle(
+        work_profile="external_waits",
+        context_pct=83.0,
+        open_items_count=1,
+        active_claims_count=0,
+        route_planner=planner,
+        quota_snapshot=snap,
+    )
+    assert dec["decision"] == "handoff"
+    assert dec["recommended_route"]["provider"] == "antigravity"
+    pi_rejected = [c for c in dec["route_evaluation"]["candidates_evaluated"] if c.get("service") == "pi-openrouter"]
+    assert pi_rejected and (pi_rejected[0].get("reject_reason") or "").startswith("mode-verification-failed:")
+
+
+def test_cap_thinking_none_stays_none_and_auto_route_does_not_leak_predecessor_thinking():
+    """M1 + L4: `cap_thinking_for_profile(None, ...)` returns `None`, never fabricates effort."""
+    for prof in alc.VALID_WORK_PROFILES:
+        assert alc.cap_thinking_for_profile(None, prof) is None
+    assert alc.cap_thinking_for_profile("high", "external_waits") == "low"
+    assert alc.cap_thinking_for_profile("low", "complex_code") == "low"
+
+
+def test_parse_routed_model_spec_rejects_default_wildcards_and_retired():
+    """M1: `_parse_routed_model_spec` enforces concrete provider/model/thinking validation."""
+    assert alc._parse_routed_model_spec("cursor-auto", "default") is None
+    assert alc._parse_routed_model_spec("xai", "grok-*") is None
+    assert alc._parse_routed_model_spec("Claude", "sonnet") is None
+    assert alc._parse_routed_model_spec("opencode", "sonnet") is None
+    assert alc._parse_routed_model_spec("omp", "sonnet") is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort " + "a" * 33) is None
+    assert alc._parse_routed_model_spec("claude", "sonnet --effort medium") == ("claude", "sonnet", "medium")
+    assert alc._parse_routed_model_spec("pi", "openrouter/kimi-k2.5") == ("pi", "openrouter/kimi-k2.5", None)
+
+
+def test_evaluate_lifecycle_rejects_bool_negative_and_non_finite_inputs():
+    """M2: reject `bool`, negative, and non-finite numeric inputs cleanly with `ValueError`."""
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_tokens=True, context_ceiling=True)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", headroom_tokens=False)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=-5.0)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=float("nan"))
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=float("inf"))
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", open_items_count=-1)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", active_claims_count=-1)
+    with pytest.raises(ValueError):
+        alc.evaluate_lifecycle(work_profile="coordination", context_pct=50.0, auto_compact_wall_pct=float("nan"))
+
+
+def test_record_lifecycle_decision_refuses_symlinks(tmp_path):
+    """M3: `record_lifecycle_decision` refuses symlinks on log and lock paths."""
+    target = tmp_path / "sensitive.txt"
+    target.write_text("do-not-touch", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "lifecycle-decisions.jsonl").symlink_to(target)
+    with pytest.raises(OSError):
+        alc.record_lifecycle_decision(state_dir, {"decision": "keep_working"})
+    assert target.read_text(encoding="utf-8") == "do-not-touch"
+
+
+def test_yaml_goal_alignment_indent_before_chomp_quotes_and_multiline(tmp_path):
+    """M4: `ade-handoff-verify`, `session_log.render_frontmatter`, and `checkpoint_frontmatter_goal`
+    agree on indent-before-chomp (`>2-`), internal quotes (`Fix the bug in "ade_lifecycle.py"`),
+    and multiline `/goal` values."""
+    body = (
+        "\n## The Goal\nX\n\n## Where We Are\nX\n\n## What We Tried\nX\n"
+        "\n## Key Decisions\nX\n\n## Where We're Going\nX\n\n## Quick Start\nX\n"
+    )
+    # 1. Indent-before-chomp header `>2-`
+    doc_chomp = tmp_path / "HANDOFF_chomp.md"
+    doc_chomp.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "handoff_id: c101\n"
+        "lineage: root\n"
+        "repo: djbclark-ade\n"
+        "branch: main\n"
+        "head_sha: 3a37b5ad0123456789abcdef0123456789abcdef\n"
+        "created_at: 2026-12-01T11:50:00Z\n"
+        "goal: >2-\n"
+        "  folded indent\n"
+        "  before chomp\n"
+        "---\n" + body,
+        encoding="utf-8",
+    )
+    rep1 = ahv.verify_handoff(doc_chomp, repo_root=tmp_path)
+    assert [f for f in rep1["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_chomp)) == "folded indent before chomp"
+
+    # 2. Quote-terminated plain scalar emitted by session_log
+    quoted_goal = 'Fix the bug in "ade_lifecycle.py"'
+    fm_q = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c102", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": quoted_goal,
+    })
+    doc_q = tmp_path / "HANDOFF_q.md"
+    doc_q.write_text(fm_q + body, encoding="utf-8")
+    rep2 = ahv.verify_handoff(doc_q, repo_root=tmp_path)
+    assert [f for f in rep2["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_q)) == quoted_goal
+
+    # 3. Multiline goal serialized via YAML `|` block scalar
+    ml_goal = "Line 1: keep CI green\nLine 2: ship Issue #1143"
+    fm_ml = session_log.render_frontmatter({
+        "schema_version": 1, "handoff_id": "c103", "lineage": "root",
+        "repo": "djbclark-ade", "branch": "main",
+        "head_sha": "3a37b5ad0123456789abcdef0123456789abcdef",
+        "created_at": "2026-12-01T11:50:00Z", "goal": ml_goal,
+    })
+    doc_ml = tmp_path / "HANDOFF_ml.md"
+    doc_ml.write_text(fm_ml + body, encoding="utf-8")
+    rep3 = ahv.verify_handoff(doc_ml, repo_root=tmp_path)
+    assert [f for f in rep3["findings"] if f["severity"] == "error"] == []
+    assert ass.checkpoint_frontmatter_goal(str(doc_ml)) == ml_goal
+
+
+def test_effective_pool_floor_marks_unmeasured_fail_closed_pool_ineligible():
+    """M5: unmeasured (`remaining is None`) pools with `reserve_floor`/`plenty_kinds`/`fallback_after`
+    must be marked `eligible=False`."""
+    info = alc.effective_pool_floor("codex", "judgment", cwd=REPO, quota_info={})
+    assert info["eligible"] is False
+    assert info["unmeasured_fail_closed"] is True
+
+
+def test_model_cost_tier_economy_before_codex_high():
+    """N1: economy tokens (`luna`, `mini`, `carbon`) stay `economy` even on `codex` with `high` thinking."""
+    assert alc.model_cost_tier("codex", "gpt-5.4-mini", "high") == "economy"
+    assert alc.model_cost_tier("codex", "gpt-5.4-luna", "high") == "economy"
+    assert alc.model_cost_tier("codex", "gpt-5.4", "high") == "high"
+
+
+def test_cli_lifecycle_rejects_invalid_provider_flag(tmp_path):
+    """L2: `bin/ade-self-session lifecycle --provider` validates concrete provider/model identifiers."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)}
+    for bad in ("cursor-auto/default", "opencode/sonnet", "BadUpper/model", "opencode"):
+        proc = subprocess.run(
+            [
+                str(REPO / "bin" / "ade-self-session"),
+                "--state-dir", str(tmp_path / "state"),
+                "--paseo-home", str(tmp_path / "paseo"),
+                "lifecycle", "--work-profile", "done", "--context-pct", "25",
+                "--provider", bad,
+            ],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        assert proc.returncode == 1, f"expected refusal for --provider {bad!r}: {proc.stdout}"
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "blocked"
+

@@ -3939,6 +3939,8 @@ def test_quota_guard_auto_reroutes_scarce_predecessor_via_route_agent(setup, tmp
         'source_pool': 'claude',
         'source_remaining_pct': 9.0,
         'floor_pct': 15.0,
+        'effective_floor_pct': 15.0,
+        'floor_source': 'default_floor(15%)',
         'routed_to': 'antigravity/gemini-4-neon',
         'target_service': 'antigravity-neon',
         'route_kind': 'judgment',

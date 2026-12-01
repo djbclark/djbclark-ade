@@ -274,6 +274,15 @@ def provider_model_ident(value: str) -> tuple[str, str]:
     return provider, model
 
 
+def provider_ident(value: str) -> str:
+    if (not isinstance(value, str) or not value or any(c.isspace() or not c.isprintable() for c in value)
+            or PROVIDER_RE.fullmatch(value) is None):
+        raise SessionError('a concrete lowercase provider name is required')
+    if value.lower() in _paseo_yolo().RETIRED_PROVIDERS:
+        raise SessionError(f'retired provider {value!r} is not supported')
+    return value
+
+
 def thinking_ident(value: str) -> str:
     # A Paseo thinking option ID (observed 2026-11-14: low, medium, high, auto, ultracode);
     # a conservative identifier shape, since the native catalog decides what exists.
@@ -1338,6 +1347,12 @@ class Service:
                     if not spec or len(spec) not in (1, 3) or (len(spec) == 3 and spec[1] != '--effort'):
                         raise SessionError('invalid routed model spec')
                     target_provider, target_model = provider_model_ident(f'{agent}/{spec[0]}')
+                    try:
+                        import ade_lifecycle as _lc_scarce
+                        if _lc_scarce.is_frontier_model(target_model):
+                            raise SessionError('frontier model not eligible for automatic scarce reroute')
+                    except ImportError:
+                        pass
                     effort = thinking_ident(spec[2]) if len(spec) == 3 else None
                     if target_provider == source.get('Provider') and target_model == source.get('Model'):
                         raise SessionError('candidate matches scarce predecessor')
@@ -1776,10 +1791,7 @@ class Service:
                 profile = work_profile or 'coordination'
 
                 def _verify_candidate_mode(tp, tm):
-                    return self.mode_plan(
-                        source, requested_mode, target_provider=tp,
-                        explicit_pi_model=tm if tp == 'pi' else None,
-                    )
+                    return self.mode_plan(source, requested_mode, target_provider=tp)
 
                 route_eval = ade_lifecycle.evaluate_handoff_route(
                     profile,
@@ -1863,19 +1875,16 @@ class Service:
                         )
                 else:
                     # Never inherit a frontier model (`astra` / `fable`) automatically on handoff unless
-                    # explicitly authorized via `--provider` or `--allow-scarce-pool` (#1143).
+                    # explicitly authorized via `--provider PROVIDER/MODEL` (#1143).
                     try:
                         import ade_lifecycle as _lc
                         frontier_pred = _lc.is_frontier_model(source.get('Model'))
                     except Exception:  # noqa: BLE001
                         _lc = None
                         frontier_pred = False
-                    if frontier_pred and not allow_scarce_pool and _lc is not None:
+                    if frontier_pred and _lc is not None:
                         def _verify_stepdown_mode(tp, tm):
-                            return self.mode_plan(
-                                source, requested_mode, target_provider=tp,
-                                explicit_pi_model=tm if tp == 'pi' else None,
-                            )
+                            return self.mode_plan(source, requested_mode, target_provider=tp)
 
                         route_eval = _lc.evaluate_handoff_route(
                             'coordination',
@@ -1893,7 +1902,7 @@ class Service:
                             raise SessionError(
                                 f'automatic handoff will not inherit frontier model {source.get("Model")!r} '
                                 f'and no eligible non-frontier route is available ({route_eval.get("reason")}); '
-                                'pass explicit --provider PROVIDER/MODEL or --allow-scarce-pool to override'
+                                'pass explicit --provider PROVIDER/MODEL to override'
                             )
                         sel = route_eval['selected']
                         plan = sel.pop('mode_plan')
@@ -1921,9 +1930,9 @@ class Service:
                 or (route.get('thinking') if route else None)
                 or (auto_route.get('thinking') if auto_route else None)
             )
-            if thinking is None:
+            if thinking is None and auto_route is None:
                 # Inherit the predecessor's own level (2026-11-14: a lead at `high` handed off to
-                # a successor at `auto`). Unknown, unusable or `auto` source: launch as before.
+                # a successor at `auto`). Skip when auto_route switched provider/model (#1143).
                 inherited = source.get('Thinking')
                 if isinstance(inherited, str) and inherited not in NO_INHERITED_THINKING:
                     with contextlib.suppress(SessionError):
@@ -4021,6 +4030,112 @@ class Service:
             self.save(path, record)
             return record
 
+    def _probe_standing_watcher(self, actor_id: str) -> str | None:
+        """Return `'load-watcher'` if `actor_id` holds (or succeeded) the standing load-watcher role,
+        `'watcher-state-unverified'` when watcher state exists/fails in a way that cannot be verified
+        (fail-closed against `finish_archive`), or `None` when confirmed not the watcher."""
+        lw_state_dir = Path(self.env.get('LW_STATE_DIR') or Path.home() / '.local/state/load-watch')
+        watcher_file = lw_state_dir / 'watcher.json'
+        lw_env = dict(self.env)
+        lw_env['LW_STATE_DIR'] = str(lw_state_dir)
+        lw_script = _resolve_sibling('load-watch')
+        data = None
+        if Path(lw_script).exists():
+            try:
+                res = self.runner(
+                    [sys.executable, lw_script, 'watcher', 'show', '--json'],
+                    env=lw_env, capture_output=True, text=True, timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return 'watcher-state-unverified'
+            if res.returncode == 0:
+                try:
+                    parsed = json.loads(res.stdout or '')
+                except ValueError:
+                    return 'watcher-state-unverified'
+                if not isinstance(parsed, dict):
+                    return 'watcher-state-unverified'
+                data = parsed
+            elif res.returncode == 1:
+                # load-watch exits 1 for missing, retired relay, OR corrupt/unreadable watcher.json.
+                # Verify disk state so corrupt/symlinked/malformed watcher.json fails closed.
+                if not os.path.lexists(watcher_file):
+                    return None
+                try:
+                    disk = json.loads(read_regular(watcher_file, 262144).decode('utf-8'))
+                except (OSError, ValueError, SessionError):
+                    return 'watcher-state-unverified'
+                if not isinstance(disk, dict):
+                    return 'watcher-state-unverified'
+                if disk.get('channel') != 'paseo':
+                    return None
+                return 'watcher-state-unverified'
+            else:
+                return 'watcher-state-unverified'
+        else:
+            if not os.path.lexists(watcher_file):
+                return None
+            try:
+                parsed = json.loads(read_regular(watcher_file, 262144).decode('utf-8'))
+            except (OSError, ValueError, SessionError):
+                return 'watcher-state-unverified'
+            if not isinstance(parsed, dict):
+                return 'watcher-state-unverified'
+            data = parsed
+
+        if data.get('channel') != 'paseo':
+            return None
+        target = data.get('target')
+        if not isinstance(target, str) or not target.strip():
+            return 'watcher-state-unverified'
+        try:
+            target_norm = str(uuid.UUID(target.strip()))
+        except ValueError:
+            return 'watcher-state-unverified'
+        w_home = data.get('paseo_home')
+        if w_home is not None:
+            if not isinstance(w_home, str):
+                return 'watcher-state-unverified'
+            if w_home.strip():
+                try:
+                    resolved_w_home = Path(w_home).expanduser().resolve()
+                    resolved_self_home = self.home.expanduser().resolve()
+                except (OSError, RuntimeError, ValueError):
+                    return 'watcher-state-unverified'
+                if resolved_w_home != resolved_self_home:
+                    return None
+        if actor_id.strip().lower() == target_norm.lower():
+            return 'load-watcher'
+        # Follow lead succession chain (completed + fresh acknowledged handoffs) matching ade_request_archive.
+        seen = {target_norm.lower()}
+        try:
+            import ade_lead_succession as succ
+            current = target_norm
+            while True:
+                for hop in succ.chain(current, state_dir=self.state, home=self.home):
+                    seen.add(hop.lower())
+                    current = hop
+                eff = succ.effective_lead(current, state_dir=self.state, home=self.home)
+                if eff and eff.lower() not in seen:
+                    seen.add(eff.lower())
+                    current = eff
+                nxt = succ.successor_of(
+                    current, state_dir=self.state, home=self.home, statuses=succ.ACKNOWLEDGED,
+                )
+                if not nxt:
+                    break
+                if nxt.lower() in seen:
+                    return 'watcher-state-unverified'
+                seen.add(nxt.lower())
+                current = nxt
+        except ImportError:
+            pass
+        except Exception:  # noqa: BLE001 - cyclic or corrupt succession ledger fails closed
+            return 'watcher-state-unverified'
+        if actor_id.strip().lower() in seen:
+            return 'load-watcher'
+        return None
+
     def lifecycle(
         self,
         *,
@@ -4054,7 +4169,8 @@ class Service:
             actor_id = self.actor()
         except SessionError:
             actor_id = ''
-        if actor_id and (current_provider is None or current_model is None or cwd is None or role is None):
+        # Always inspect when actor_id is known so unattended mode_verifier and labels are populated.
+        if actor_id:
             with contextlib.suppress(SessionError):
                 source = self.inspect(actor_id)
         if isinstance(source, dict):
@@ -4062,12 +4178,18 @@ class Service:
             current_model = current_model or source.get('Model')
             current_thinking = current_thinking or source.get('Thinking')
             cwd = cwd or source.get('Cwd')
-            src_labels = source.get('Labels') if isinstance(source.get('Labels'), dict) else {}
-            role = role or src_labels.get('ade.role')
-            if standing_role is None:
-                raw_role = str(src_labels.get('ade.role') or '').strip()
-                if raw_role and ('watch' in raw_role.lower() or raw_role.lower() == 'standing'):
-                    standing_role = raw_role
+        # Read merged disk + inspect labels and succession chain identity (`paseo agent inspect` omits labels).
+        src_labels = self._merged_labels(actor_id, source) if actor_id else (
+            source.get('Labels') if isinstance(source, dict) and isinstance(source.get('Labels'), dict) else {}
+        )
+        chain_id = self.chain_identity(actor_id) if actor_id else None
+        chain_role = (chain_id.get('role') if isinstance(chain_id, dict) else None) or None
+        effective_ade_role = src_labels.get('ade.role') or chain_role
+        role = role or effective_ade_role
+        if standing_role is None:
+            raw_role = str(effective_ade_role or '').strip()
+            if raw_role and ('watch' in raw_role.lower() or raw_role.lower() == 'standing'):
+                standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
         # Best-effort live context probe via `bin/context-watch --json` when context metrics were omitted.
@@ -4091,7 +4213,8 @@ class Service:
                                     growth_tokens = row.get('nudge_growth')
                                     break
 
-        # Best-effort active claims count when omitted.
+        # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
+        claims_unreadable = False
         if active_claims_count is None:
             if actor_id:
                 try:
@@ -4099,30 +4222,18 @@ class Service:
                     active_claims_count = len(ade_claims.active_claim_ids_of(actor_id))
                 except Exception:  # noqa: BLE001
                     active_claims_count = 0
+                    claims_unreadable = True
             else:
                 active_claims_count = 0
 
-        # Best-effort standing watcher role probe via `load-watch watcher show` when omitted.
+        # Standing watcher role probe via `load-watch watcher show --json` + disk verification + succession chain.
         if standing_role is None and actor_id:
-            lw_script = _resolve_sibling('load-watch')
-            if Path(lw_script).exists():
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-                    res = self.runner(
-                        [sys.executable, lw_script, 'watcher', 'show', '--json'],
-                        env=self.env, capture_output=True, text=True, timeout=15,
-                    )
-                    if res.returncode == 0:
-                        wdata = json.loads(res.stdout)
-                        if isinstance(wdata, dict) and wdata.get('holder') == actor_id:
-                            standing_role = 'load-watcher'
+            standing_role = self._probe_standing_watcher(actor_id)
 
         mode_verifier = None
         if isinstance(source, dict):
             def _mv(tp, tm):
-                return self.mode_plan(
-                    source, None, target_provider=tp,
-                    explicit_pi_model=tm if tp == 'pi' else None,
-                )
+                return self.mode_plan(source, None, target_provider=tp)
             mode_verifier = _mv
 
         try:
@@ -4137,6 +4248,7 @@ class Service:
                 active_transactions=active_transactions,
                 open_items_count=open_items_count,
                 active_claims_count=active_claims_count,
+                claims_unreadable=claims_unreadable,
                 standing_role=standing_role,
                 is_top_level=is_top_level,
                 current_provider=current_provider,

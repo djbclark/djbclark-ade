@@ -427,9 +427,9 @@ def _parse_frontmatter(
             findings.append(Finding("DUPLICATE_FRONTMATTER_KEY", "error", lineno, f"duplicate frontmatter key: {key}", key))
             idx += 1
             continue
-        # Support YAML 1.2 block scalars (`|` / `>`) and reject multiline unquoted plain scalars on `goal`
-        # so canonical serialization matches `bin/ade_self_session.py:checkpoint_frontmatter_goal` (#1143).
-        if re.fullmatch(r"[|>][+-]?[1-9]?(?:[ \t]+#.*)?", raw_val):
+        # Support YAML 1.2 block scalars (`|` / `>`, including indent-before-chomp like `>2-` / `|2-`)
+        # and reject multiline unquoted plain scalars on `goal` to match `bin/ade_self_session.py` (#1143).
+        if re.fullmatch(r"([|>])(?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?", raw_val):
             style = raw_val[0]
             block: List[str] = []
             idx += 1
@@ -457,7 +457,7 @@ def _parse_frontmatter(
                 idx += 1
                 continue
             val = raw_val[1:-1]
-        elif raw_val.endswith(('"', "'")) and not raw_val.startswith("["):
+        elif raw_val.endswith(('"', "'")) and not raw_val.startswith("[") and raw_val.count(raw_val[-1]) % 2 == 1:
             findings.append(
                 Finding(
                     "MALFORMED_FRONTMATTER_VALUE",

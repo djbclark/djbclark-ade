@@ -13,7 +13,7 @@ Implements operator requirements (2026-12-01, Issue #1143):
    `astra` or `fable` automatically.
 4. Safety invariants: preserve unattended (`yolo`) mode, standing watcher roles, and never force
    or archive before explicit successor acknowledgement.
-5. Observable structured decision records persisted atomically (`0600`) when requested.
+5. Observable structured decision records persisted atomically (`0600`, `O_NOFOLLOW`, bounded size).
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,16 +93,62 @@ DEFAULT_PRECOMPACT_ZONE_PCT = 78.0
 DEFAULT_MODERATE_ZONE_PCT = 65.0
 DEFAULT_FRESH_SUCCESSOR_MAX_PCT = 60.0
 DEFAULT_LOW_HEADROOM_TOKENS = 60_000
+DEFAULT_HIGH_GROWTH_TOKENS = 140_000  # aligns with feedback_self_compact compact tier
 MAX_ROUTE_CANDIDATE_ATTEMPTS = 6
+MAX_DECISION_LOG_BYTES = 1024 * 1024
+
 _SAFE_POOL_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
-_THINKING_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$")
+_THINKING_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
+_RETIRED_PROVIDERS = frozenset({"opencode", "omp", "kiro", "crush", "cline", "goose", "qwen", "aider"})
+_QUOTA_ENV_KEYS = (
+    "ROUTE_AGENT_AIUSE_JSON",
+    "ROUTE_AGENT_AIUSE",
+    "ROUTE_AGENT_PASEO_USAGE",
+    "AIUSE_SNAPSHOT",
+    "AIUSE_BIN",
+    "PASEO_HOME",
+)
 
 
 def _finite(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
+
+
+def _require_nonneg_int(val: Any, name: str, *, allow_none: bool = False, min_value: int = 0) -> int | None:
+    if val is None and allow_none:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {val!r}")
+    return val
+
+
+def _require_finite_float(
+    val: Any,
+    name: str,
+    *,
+    allow_none: bool = False,
+    min_value: float = 0.0,
+    max_value: float | None = None,
+    strict_min: bool = False,
+) -> float | None:
+    if val is None and allow_none:
+        return None
+    f = _finite(val)
+    if f is None:
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    if (f <= min_value if strict_min else f < min_value) or (max_value is not None and f > max_value):
+        bound = f">{min_value}" if strict_min else f">={min_value}"
+        hi = f" and <={max_value}" if max_value is not None else ""
+        raise ValueError(f"{name} must be {bound}{hi}, got {val!r}")
+    return f
 
 
 def is_frontier_model(model: str | None) -> bool:
@@ -121,10 +168,10 @@ def model_cost_tier(provider: str | None, model: str | None, thinking: str | Non
         return "unknown"
     if is_frontier_model(low_m):
         return "frontier"
+    if any(tok in low_m for tok in ("carbon", "haiku", "flash", "mini", "nano", "lite", "small", "luna")):
+        return "economy"
     if "opus" in low_m or ("neon" in low_m and low_t == "high") or (low_p == "codex" and low_t == "high"):
         return "high"
-    if any(tok in low_m for tok in ("carbon", "haiku", "flash", "mini", "nano", "lite", "small")):
-        return "economy"
     return "standard"
 
 
@@ -138,10 +185,10 @@ COST_TIER_RANK: dict[str, int] = {
 
 
 def cap_thinking_for_profile(thinking: str | None, work_profile: str) -> str | None:
-    """Right-size reasoning effort for the remaining work profile (never escalates past router output)."""
+    """Cap an explicit router reasoning effort for `work_profile`; never fabricates effort when omitted."""
+    if thinking is None or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
+        return None
     max_eff = WORK_PROFILE_MAX_EFFORT.get(work_profile)
-    if not thinking or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
-        return max_eff
     if not max_eff:
         return thinking
     cur_r = EFFORT_RANK.get(thinking.lower())
@@ -163,12 +210,14 @@ def effective_pool_floor(
     """Compute the binding effective router floor for `(pool, kind, cwd)` and explain its source.
 
     Surfaces why a pool may appear above `aiuse`'s 5% display floor yet be ineligible under the
-    handoff router (e.g. `codex` at 20% remaining vs `estimate_floor(codex:judgment)=25%`).
+    handoff router (e.g. `codex` at 20% remaining vs `estimate_floor(codex:judgment)=25%`), and
+    fails closed (`eligible=False`) when a pool requiring a measurement has `remaining is None`.
     """
     info = dict(quota_info) if isinstance(quota_info, Mapping) else {}
     components: dict[str, float] = {"default_floor": float(default_floor)}
     floor = float(default_floor)
     source = f"default_floor({default_floor:g}%)"
+    requires_measurement = False
 
     if route_mod is None:
         try:
@@ -184,15 +233,19 @@ def effective_pool_floor(
         if svc is not None:
             res = _finite(getattr(svc, "reserve_floor", 0.0)) or 0.0
             if res > 0:
+                requires_measurement = True
                 components["reserve_floor"] = res
                 if res > floor:
                     floor, source = res, f"reserve_floor({pool})={res:g}%"
             plenty_kinds = getattr(svc, "plenty_kinds", ()) or ()
             if kind in plenty_kinds:
+                requires_measurement = True
                 plenty = _finite(getattr(route_mod, "PLENTY_MIN", 20.0)) or 20.0
                 components["plenty_min"] = plenty
                 if plenty > floor:
                     floor, source = plenty, f"plenty_min({pool}:{kind})={plenty:g}%"
+            if getattr(svc, "fallback_after", ()):
+                requires_measurement = True
             try:
                 repo = route_mod.repo_of(str(cwd))
                 est_floor, _cap = route_mod.estimate_floor(svc, kind, info, repo)
@@ -206,6 +259,7 @@ def effective_pool_floor(
         repo_scoped = getattr(route_mod, "REPO_SCOPED", {}) or {}
         scope = repo_scoped.get(pool)
         if scope is not None:
+            requires_measurement = True
             sc_floor = _finite(getattr(scope, "min_headroom", 0.0)) or 0.0
             if sc_floor > 0:
                 components["repo_scope_floor"] = sc_floor
@@ -215,6 +269,7 @@ def effective_pool_floor(
     remaining = _finite(info.get("remaining"))
     display_floor = _finite(info.get("display_floor"))
     below_floor = remaining is not None and remaining < floor
+    unmeasured_fail_closed = remaining is None and requires_measurement
     return {
         "pool": pool,
         "kind": kind,
@@ -224,12 +279,17 @@ def effective_pool_floor(
         "floor_components": components,
         "display_floor_pct": display_floor,
         "below_floor": below_floor,
-        "eligible": (remaining is None or not below_floor),
+        "unmeasured_fail_closed": unmeasured_fail_closed,
+        "eligible": (not below_floor and not unmeasured_fail_closed),
     }
 
 
 def _parse_routed_model_spec(agent: str, raw_model: str) -> tuple[str, str, str | None] | None:
+    """Validate routed `(agent, model [--effort LEVEL])` with concrete provider/model/thinking rules."""
     if not isinstance(agent, str) or not agent.strip() or not isinstance(raw_model, str) or not raw_model.strip():
+        return None
+    provider = agent.strip()
+    if not _PROVIDER_RE.fullmatch(provider) or provider in _RETIRED_PROVIDERS:
         return None
     try:
         spec = shlex.split(raw_model)
@@ -239,14 +299,42 @@ def _parse_routed_model_spec(agent: str, raw_model: str) -> tuple[str, str, str 
         return None
     if len(spec) == 3 and spec[1] != "--effort":
         return None
-    provider = agent.strip()
     model = spec[0].strip()
     effort = spec[2].strip() if len(spec) == 3 else None
-    if not provider or not model or any(c.isspace() for c in model) or model.startswith("-"):
+    if (
+        not model
+        or model.lower() in ("default", "auto", "-")
+        or "*" in model
+        or "?" in model
+        or not _MODEL_RE.fullmatch(model)
+    ):
         return None
     if effort is not None and not _THINKING_RE.fullmatch(effort):
         return None
     return provider, model, effort
+
+
+def _load_snapshot_with_env(route_mod: Any, run_env: Mapping[str, str]) -> dict[str, Any]:
+    saved: dict[str, str | None] = {}
+    try:
+        for key in _QUOTA_ENV_KEYS:
+            if key in run_env:
+                if os.environ.get(key) != run_env[key]:
+                    saved[key] = os.environ.get(key)
+                    os.environ[key] = run_env[key]
+            elif key in os.environ:
+                saved[key] = os.environ[key]
+                os.environ.pop(key, None)
+        loaded, _age = route_mod.load_snapshot(bypass_memo=True)
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        for key, old in saved.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
 
 
 def evaluate_handoff_route(
@@ -278,6 +366,7 @@ def evaluate_handoff_route(
             "work_profile": work_profile,
             "eligible": False,
             "selected": None,
+            "stepped_down_cost": False,
             "candidates_evaluated": [],
             "reason": "no-route-needed-for-done-profile",
         }
@@ -296,9 +385,7 @@ def evaluate_handoff_route(
             sys.path.insert(0, here)
         import route_agent as route_mod  # type: ignore[no-redef]
         if not snapshot and route_planner is None:
-            loaded, _age = route_mod.load_snapshot(bypass_memo=True)
-            if isinstance(loaded, dict):
-                snapshot = loaded
+            snapshot = _load_snapshot_with_env(route_mod, run_env)
         if role:
             role_allowed = route_mod.role_allowed_pools(role)
     except Exception:  # noqa: BLE001
@@ -311,6 +398,7 @@ def evaluate_handoff_route(
             "work_profile": work_profile,
             "eligible": False,
             "selected": None,
+            "stepped_down_cost": False,
             "candidates_evaluated": [],
             "reason": f"role-{role}-has-no-accepted-pools",
         }
@@ -393,13 +481,9 @@ def evaluate_handoff_route(
 
             q_info = dict(snapshot.get(svc_name) or {}) if isinstance(snapshot.get(svc_name), Mapping) else {}
             row_rem = _finite(row.get("remaining"))
-            if row_rem is not None and "remaining" not in q_info:
+            if row_rem is not None:
                 q_info["remaining"] = row_rem
             floor_info = effective_pool_floor(svc_name, kind, cwd=cwd, quota_info=q_info, route_mod=route_mod)
-            if row_rem is not None:
-                floor_info["remaining_pct"] = row_rem
-                floor_info["below_floor"] = row_rem < floor_info["effective_floor_pct"]
-                floor_info["eligible"] = not floor_info["below_floor"]
 
             parsed = _parse_routed_model_spec(str(row.get("agent") or ""), str(row.get("model") or ""))
             if parsed is None:
@@ -441,18 +525,22 @@ def evaluate_handoff_route(
                 excluded.add(svc_name)
                 continue
 
-            if floor_info["below_floor"]:
+            if floor_info["below_floor"] or floor_info["unmeasured_fail_closed"]:
+                if floor_info["below_floor"]:
+                    rej = (
+                        f"below-effective-router-floor("
+                        f"{floor_info['remaining_pct']:.0f}%<{floor_info['effective_floor_pct']:.0f}% "
+                        f"via {floor_info['floor_source']})"
+                    )
+                else:
+                    rej = f"unmeasured-pool-fail-closed({floor_info['floor_source']})"
                 evaluated.append({
                     "kind": kind,
                     "service": svc_name,
                     "provider": target_provider,
                     "model": target_model,
                     "accepted": False,
-                    "reject_reason": (
-                        f"below-effective-router-floor("
-                        f"{floor_info['remaining_pct']:.0f}%<{floor_info['effective_floor_pct']:.0f}% "
-                        f"via {floor_info['floor_source']})"
-                    ),
+                    "reject_reason": rej,
                     **floor_info,
                 })
                 excluded.add(svc_name)
@@ -554,6 +642,7 @@ def evaluate_lifecycle(
     active_transactions: bool = False,
     open_items_count: int = 0,
     active_claims_count: int = 0,
+    claims_unreadable: bool = False,
     standing_role: str | None = None,
     is_top_level: bool = True,
     current_provider: str | None = None,
@@ -582,38 +671,56 @@ def evaluate_lifecycle(
     if work_profile not in VALID_WORK_PROFILES:
         raise ValueError(f"unsupported work_profile: {work_profile!r}")
 
-    pct = _finite(context_pct)
-    if pct is None and isinstance(context_tokens, int) and isinstance(context_ceiling, int) and context_ceiling > 0:
-        pct = round((context_tokens / context_ceiling) * 100.0, 1)
-    if headroom_tokens is None and isinstance(context_tokens, int) and isinstance(context_ceiling, int):
-        headroom_tokens = max(0, context_ceiling - context_tokens)
+    pct = _require_finite_float(context_pct, "context_pct", allow_none=True, min_value=0.0, max_value=100.0)
+    toks = _require_nonneg_int(context_tokens, "context_tokens", allow_none=True, min_value=0)
+    ceil = _require_nonneg_int(context_ceiling, "context_ceiling", allow_none=True, min_value=1)
+    headroom = _require_nonneg_int(headroom_tokens, "headroom_tokens", allow_none=True, min_value=0)
+    growth = _require_nonneg_int(growth_tokens, "growth_tokens", allow_none=True, min_value=0)
+    open_items = _require_nonneg_int(open_items_count, "open_items_count", min_value=0)
+    active_claims = _require_nonneg_int(active_claims_count, "active_claims_count", min_value=0)
+    comp_cost = _require_nonneg_int(compaction_cost_tokens, "compaction_cost_tokens", min_value=0)
+    cold_cost = _require_nonneg_int(cold_start_cost_tokens, "cold_start_cost_tokens", min_value=0)
+    chk_cost = _require_nonneg_int(checkpoint_overhead_tokens, "checkpoint_overhead_tokens", min_value=0)
+    wall_pct = _require_finite_float(
+        auto_compact_wall_pct, "auto_compact_wall_pct", min_value=0.0, max_value=100.0, strict_min=True
+    )
+    assert open_items is not None and active_claims is not None
+    assert comp_cost is not None and cold_cost is not None and chk_cost is not None and wall_pct is not None
+
+    if pct is None and toks is not None and ceil is not None:
+        pct = round(min(100.0, (toks / ceil) * 100.0), 1)
+    if headroom is None and toks is not None and ceil is not None:
+        headroom = max(0, ceil - toks)
 
     growth_est_pct = WORK_PROFILE_GROWTH_PCT[work_profile]
     projected_pct = round(pct + growth_est_pct, 1) if pct is not None else None
+    high_growth = growth is not None and growth >= DEFAULT_HIGH_GROWTH_TOKENS
 
     if pct is None:
-        compaction_risk = "unknown"
-    elif pct >= DEFAULT_PRECOMPACT_ZONE_PCT or (projected_pct is not None and projected_pct >= auto_compact_wall_pct) or (
-        headroom_tokens is not None and headroom_tokens <= DEFAULT_LOW_HEADROOM_TOKENS
+        compaction_risk = "moderate" if high_growth else "unknown"
+    elif (
+        pct >= DEFAULT_PRECOMPACT_ZONE_PCT
+        or (projected_pct is not None and projected_pct >= wall_pct)
+        or (headroom is not None and headroom <= DEFAULT_LOW_HEADROOM_TOKENS)
     ):
         compaction_risk = "high"
-    elif pct >= DEFAULT_MODERATE_ZONE_PCT or (projected_pct is not None and projected_pct >= DEFAULT_PRECOMPACT_ZONE_PCT):
+    elif pct >= DEFAULT_MODERATE_ZONE_PCT or (projected_pct is not None and projected_pct >= DEFAULT_PRECOMPACT_ZONE_PCT) or high_growth:
         compaction_risk = "moderate"
     else:
         compaction_risk = "low"
 
     knowledge_loss = WORK_PROFILE_KNOWLEDGE_LOSS_TOKENS[work_profile]
-    transfer_cost = cold_start_cost_tokens + checkpoint_overhead_tokens + knowledge_loss
+    transfer_cost = cold_cost + chk_cost + knowledge_loss
     current_tier = model_cost_tier(current_provider, current_model, current_thinking)
     expensive_lead = current_tier in ("frontier", "high")
 
     cost_comparison = {
-        "compaction_cost_tokens": compaction_cost_tokens,
-        "cold_start_cost_tokens": cold_start_cost_tokens,
-        "checkpoint_overhead_tokens": checkpoint_overhead_tokens,
+        "compaction_cost_tokens": comp_cost,
+        "cold_start_cost_tokens": cold_cost,
+        "checkpoint_overhead_tokens": chk_cost,
         "working_knowledge_loss_tokens": knowledge_loss,
         "transfer_total_tokens": transfer_cost,
-        "transfer_cheaper_than_compaction": transfer_cost < compaction_cost_tokens,
+        "transfer_cheaper_than_compaction": transfer_cost < comp_cost,
         "current_cost_tier": current_tier,
         "projected_context_pct": projected_pct,
         "compaction_risk": compaction_risk,
@@ -625,6 +732,7 @@ def evaluate_lifecycle(
         "require_ack_before_archive": True,
         "no_force_archive": True,
         "standing_role_preserved": standing is not None,
+        "claims_verified": not claims_unreadable,
         "never_auto_astra": True,
         "operator_prompt_required": False,
     }
@@ -635,19 +743,20 @@ def evaluate_lifecycle(
         "work_profile": work_profile,
         "context": {
             "pct": pct,
-            "tokens": context_tokens,
-            "ceiling": context_ceiling,
-            "headroom_tokens": headroom_tokens,
-            "growth_tokens": growth_tokens,
+            "tokens": toks,
+            "ceiling": ceil,
+            "headroom_tokens": headroom,
+            "growth_tokens": growth,
             "projected_pct": projected_pct,
-            "auto_compact_wall_pct": auto_compact_wall_pct,
+            "auto_compact_wall_pct": wall_pct,
             "compaction_risk": compaction_risk,
         },
         "state": {
             "fresh_successor": bool(fresh_successor),
             "active_transactions": bool(active_transactions),
-            "open_items_count": int(open_items_count),
-            "active_claims_count": int(active_claims_count),
+            "open_items_count": open_items,
+            "active_claims_count": active_claims,
+            "claims_unreadable": bool(claims_unreadable),
             "standing_role": standing,
             "is_top_level": bool(is_top_level),
             "current_provider": current_provider,
@@ -661,34 +770,6 @@ def evaluate_lifecycle(
         "route_evaluation": None,
     }
 
-    def _eval_route() -> dict[str, Any]:
-        if route_evaluator is not None:
-            return route_evaluator(
-                work_profile,
-                cwd=cwd,
-                lead_id=lead_id,
-                current_provider=current_provider,
-                current_model=current_model,
-                current_thinking=current_thinking,
-                role=role,
-                excluded_pools=excluded_pools,
-            )
-        return evaluate_handoff_route(
-            work_profile,
-            cwd=cwd,
-            lead_id=lead_id,
-            current_provider=current_provider,
-            current_model=current_model,
-            current_thinking=current_thinking,
-            role=role,
-            excluded_pools=excluded_pools,
-            runner=runner,
-            env=env,
-            route_planner=route_planner,
-            mode_verifier=mode_verifier,
-            quota_snapshot=quota_snapshot,
-        )
-
     # 1. Sub-agents / non-top-level slices never perform whole-session handoff or finish.
     if not is_top_level:
         return {
@@ -698,11 +779,13 @@ def evaluate_lifecycle(
             "reason": "sub-agent or dispatched slice stays document-only; never auto-handoffs or archives parent",
         }
 
-    # 2. Eligible finish when work is genuinely done, claims/items clear, and no standing role.
+    # 2. Eligible finish when work is genuinely done, claims verified empty, no active transactions,
+    #    and no standing role.
     if (
         work_profile == "done"
-        and open_items_count == 0
-        and active_claims_count == 0
+        and open_items == 0
+        and active_claims == 0
+        and not claims_unreadable
         and not active_transactions
         and standing is None
     ):
@@ -724,13 +807,13 @@ def evaluate_lifecycle(
 
     # 4. Active transaction protection: never transfer mid-transaction; compact only if at wall.
     if active_transactions:
-        if pct is not None and pct >= auto_compact_wall_pct:
+        if pct is not None and pct >= wall_pct:
             return {
                 **base,
                 "decision": "compact",
                 "reason_code": "active-transactions-at-compaction-wall",
                 "reason": (
-                    f"context at {pct:.1f}% (>= {auto_compact_wall_pct:.0f}% wall) with active in-flight transactions; "
+                    f"context at {pct:.1f}% (>= {wall_pct:.0f}% wall) with active in-flight transactions; "
                     "compact safely instead of transferring mid-transaction"
                 ),
             }
@@ -741,23 +824,54 @@ def evaluate_lifecycle(
             "reason": "active transactions/unquiesced writes in flight; finish current transaction before transferring",
         }
 
+    # Effective transfer profile when `work_profile == "done"` cannot finish (standing role, claims, or open items).
+    route_profile = work_profile
+    if route_profile == "done":
+        route_profile = "external_waits" if (standing is not None and open_items == 0) else "coordination"
+
+    def _eval_route() -> dict[str, Any]:
+        if route_evaluator is not None:
+            return route_evaluator(
+                route_profile,
+                cwd=cwd,
+                lead_id=lead_id,
+                current_provider=current_provider,
+                current_model=current_model,
+                current_thinking=current_thinking,
+                role=role,
+                excluded_pools=excluded_pools,
+            )
+        return evaluate_handoff_route(
+            route_profile,
+            cwd=cwd,
+            lead_id=lead_id,
+            current_provider=current_provider,
+            current_model=current_model,
+            current_thinking=current_thinking,
+            role=role,
+            excluded_pools=excluded_pools,
+            runner=runner,
+            env=env,
+            route_planner=route_planner,
+            mode_verifier=mode_verifier,
+            quota_snapshot=quota_snapshot,
+        )
+
     # 5. Evaluate whether a pre-compaction or cost-downsizing transfer is warranted.
-    #    Notice: ~81% is NOT an unconditional cliff — complex_code with deep working knowledge
-    #    stays in-session until either the milestone closes or context reaches the compaction wall.
     want_transfer = False
     transfer_trigger = ""
 
     if compaction_risk == "high":
-        if transfer_cost < compaction_cost_tokens:
+        if transfer_cost < comp_cost:
             want_transfer = True
             transfer_trigger = (
                 f"pre-compaction transfer favored (context={pct:.1f}%, risk=high, "
-                f"transfer_cost={transfer_cost} < compaction_cost={compaction_cost_tokens})"
+                f"transfer_cost={transfer_cost} < compaction_cost={comp_cost})"
             )
-        elif pct is not None and pct >= auto_compact_wall_pct:
+        elif pct is not None and pct >= wall_pct:
             want_transfer = True
             transfer_trigger = (
-                f"context at compaction wall ({pct:.1f}% >= {auto_compact_wall_pct:.0f}%) with quiesced state; "
+                f"context at compaction wall ({pct:.1f}% >= {wall_pct:.0f}%) with quiesced state; "
                 "clean transfer beats unplanned auto-compaction"
             )
         else:
@@ -767,29 +881,35 @@ def evaluate_lifecycle(
                 "reason_code": "preserve-complex-working-knowledge",
                 "reason": (
                     f"context at {pct:.1f}% for {work_profile} (working-knowledge transfer cost {transfer_cost} "
-                    f">= compaction cost {compaction_cost_tokens} and below {auto_compact_wall_pct:.0f}% wall); "
+                    f">= compaction cost {comp_cost} and below {wall_pct:.0f}% wall); "
                     "keep working to finish the current milestone before handing off"
                 ),
             }
     elif (
         compaction_risk == "moderate"
         and expensive_lead
-        and work_profile in ("external_waits", "coordination")
+        and route_profile in ("external_waits", "coordination")
     ):
         want_transfer = True
+        pct_str = "unknown" if pct is None else f"{pct:.1f}%"
         transfer_trigger = (
-            f"costly {current_tier} lead ({current_provider}/{current_model}) on {work_profile} "
-            f"at {pct:.1f}% context; evaluate step-down to cheaper qualified lead"
+            f"costly {current_tier} lead ({current_provider}/{current_model}) on {route_profile} "
+            f"at {pct_str} context; evaluate step-down to cheaper qualified lead"
         )
 
     if not want_transfer:
+        extra = ""
+        if work_profile == "done" and claims_unreadable:
+            extra = " (finish_archive blocked: ade_claims unreadable)"
+        elif work_profile == "done" and standing is not None:
+            extra = f" (finish_archive blocked: standing role {standing!r})"
         return {
             **base,
             "decision": "keep_working",
             "reason_code": "healthy-context-keep-working",
             "reason": (
                 f"context healthy ({'unknown' if pct is None else f'{pct:.1f}%'}, risk={compaction_risk}) "
-                f"for {work_profile}; keep working"
+                f"for {work_profile}{extra}; keep working"
             ),
         }
 
@@ -800,7 +920,7 @@ def evaluate_lifecycle(
     base["recommended_route"] = selected
 
     if not selected:
-        if pct is not None and pct >= auto_compact_wall_pct:
+        if pct is not None and pct >= wall_pct:
             return {
                 **base,
                 "decision": "compact",
@@ -822,12 +942,13 @@ def evaluate_lifecycle(
 
     # For moderate-risk cost step-down only transfer if the chosen route is actually cheaper.
     if compaction_risk == "moderate" and not route_eval.get("stepped_down_cost"):
+        pct_str = "unknown" if pct is None else f"{pct:.1f}%"
         return {
             **base,
             "decision": "keep_working",
             "reason_code": "no-cheaper-qualified-successor",
             "reason": (
-                f"moderate context ({pct:.1f}%) and best available successor ({selected['provider']}/{selected['model']}, "
+                f"moderate context ({pct_str}) and best available successor ({selected['provider']}/{selected['model']}, "
                 f"tier={selected['cost_tier']}) is not cheaper than current {current_tier} lead; keep working"
             ),
         }
@@ -839,28 +960,74 @@ def evaluate_lifecycle(
         "reason": f"{transfer_trigger}; {route_eval['reason']}",
         "recommended_handoff_args": [
             "--work-profile",
-            work_profile,
+            route_profile,
             "--quiesced",
         ],
     }
 
 
+def _read_regular_tail_lines(path: Path, max_bytes: int) -> list[bytes]:
+    """Read existing regular file without following symlinks, returning bounded complete tail lines."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"lifecycle decision log is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            raw = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                raw += chunk
+            # Drop potentially partial first line after seek.
+            nl = raw.find(b"\n")
+            raw = raw[nl + 1 :] if nl != -1 else b""
+        else:
+            raw = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                raw += chunk
+    finally:
+        os.close(fd)
+    return [ln + b"\n" for ln in raw.splitlines() if ln.strip()]
+
+
 def record_lifecycle_decision(state_dir: Path, decision: Mapping[str, Any]) -> Path:
-    """Append one observable lifecycle decision JSONL line atomically under `flock` (mode `0600`)."""
+    """Append one observable lifecycle decision JSONL line atomically under `flock` (`0600`, `O_NOFOLLOW`, bounded)."""
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     log_path = state_dir / "lifecycle-decisions.jsonl"
     lock_path = state_dir / "lifecycle-decisions.lock"
-    line = json.dumps(dict(decision), sort_keys=True, separators=(",", ":")) + "\n"
-    with lock_path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    line_bytes = (json.dumps(dict(decision), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lock_fd = os.open(os.fspath(lock_path), lock_flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise OSError(f"lifecycle decision lock is not a regular file: {lock_path}")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
-            existing = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+            keep_budget = max(0, MAX_DECISION_LOG_BYTES - len(line_bytes))
+            tail_lines = _read_regular_tail_lines(log_path, keep_budget) if keep_budget > 0 else []
+            # Trim oldest lines if total exceeds budget.
+            total = sum(len(x) for x in tail_lines)
+            while tail_lines and total > keep_budget:
+                total -= len(tail_lines.pop(0))
             fd, tmp = tempfile.mkstemp(prefix=".lifecycle-decisions.", dir=str(state_dir))
             try:
                 os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(existing)
-                    handle.write(line)
+                with os.fdopen(fd, "wb") as handle:
+                    for existing_ln in tail_lines:
+                        handle.write(existing_ln)
+                    handle.write(line_bytes)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp, log_path)
@@ -871,5 +1038,7 @@ def record_lifecycle_decision(state_dir: Path, decision: Mapping[str, Any]) -> P
                     pass
                 raise
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
     return log_path

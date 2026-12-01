@@ -1,8 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """Explicit native self-session operations (local daemon only).
 
-ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL] [--work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
-ade-self-session lifecycle --work-profile PROFILE [--context-pct PCT] [--fresh-successor] [--active-transactions] [--open-items N] [--standing-role ROLE] [--record-decision]
+ade-self-session handoff --checkpoint FILE --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --route-kind KIND | --work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...]
+ade-self-session lifecycle --work-profile PROFILE [--context-pct PCT] [--context-tokens N] [--context-ceiling N] [--headroom-tokens N] [--growth-tokens N] [--fresh-successor] [--active-transactions] [--open-items N] [--active-claims N] [--standing-role ROLE] [--non-top-level] [--provider PROVIDER[/MODEL]] [--thinking LEVEL] [--role ROLE] [--cwd DIR] [--record-decision]
 ade-self-session compact --checkpoint FILE --request-id TOKEN
 ade-self-session status|reconcile --record FILE
 ade-self-session finish --record FILE [--stable S] [--wait-timeout S] [--poll S] [--archive-reconciliation JSON]
@@ -26,7 +26,10 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ade_self_session import FINISH_POLL, FINISH_STABLE, FINISH_TIMEOUT, Service, SessionError
+from ade_self_session import (
+    FINISH_POLL, FINISH_STABLE, FINISH_TIMEOUT, Service, SessionError,
+    provider_ident, provider_model_ident,
+)
 
 
 def _parse_json_object(raw):
@@ -49,7 +52,7 @@ def main():
         q.add_argument('--checkpoint', required=True, type=Path)
         if command == 'handoff':
             q.add_argument('--mode', choices=('plan', 'read-only', 'dontAsk'), help='explicit operator-requested restrictive successor mode; must exist in native catalog')
-            q.add_argument('--provider', metavar='PROVIDER/MODEL', help='operator-authorized target provider/model (for example antigravity/gemini-4-neon); default: keep the predecessor\'s own provider/model (subject to the quota-floor guard); mutually exclusive with --route-kind')
+            q.add_argument('--provider', metavar='PROVIDER/MODEL', help='operator-authorized target provider/model (for example antigravity/gemini-4-neon); default: keep the predecessor\'s own provider/model (subject to the quota-floor and frontier-model guards); mutually exclusive with --route-kind, --work-profile, and --auto-route')
             q.add_argument('--allow-scarce-pool', action='store_true', help='explicitly allow cloning the predecessor\'s provider/model even when its pool headroom is below the router quota floor')
             q.add_argument('--allow-public-checkpoint', action='store_true', help='explicitly allow a checkpoint file under docs/handoffs/ of a PUBLIC GitHub repository (default refuses to prevent leaking local paths/IDs)')
             q.add_argument('--thinking', metavar='LEVEL', help='successor thinking option ID (for example high); default: the predecessor\'s own level when it has an explicit one')
@@ -124,9 +127,9 @@ def main():
             cur_p, cur_m = (None, None)
             if a.provider:
                 if '/' in a.provider:
-                    cur_p, cur_m = a.provider.split('/', 1)
+                    cur_p, cur_m = provider_model_ident(a.provider)
                 else:
-                    cur_p = a.provider
+                    cur_p = provider_ident(a.provider)
             result = service.lifecycle(
                 work_profile=a.work_profile,
                 context_pct=a.context_pct,
