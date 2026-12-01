@@ -77,10 +77,10 @@ Keep going through the plan. Stop for exactly four things and nothing else:
 
 1. An irreversible or destructive operation.
 2. A security-sensitive action.
-3. A side effect that is **outward or irreversible beyond what standing rules already allow** (never a blanket list of git verbs: `AGENTS.md` order 2 and global item 21 already authorize opportune commits and pushes).
+3. A side effect that is **outward or irreversible beyond what standing rules already allow** — including actions that other standing orders still reserve for explicit operator approval (such as `AGENTS.md` order 11 changes outside this repo or order 12 live-boundary swaps), never a blanket list of git verbs (`AGENTS.md` order 2 and global item 21 already authorize opportune commits and pushes).
 4. A plan so broken that every path forward is a guess — tied to a concrete open-items/blockers ledger entry rather than a feeling, or it becomes an escape hatch.
 
-**Ruling-ledger discipline:** if a question has a reversible default, pick it, act, and name the pick in the next report or commit; if it does not, that is a stop. Commits already carry reversible rulings and irreversible choices are stops anyway, so a separate "cost if wrong" ledger line is only worth writing when a ruling is expensive either way. A wrong reversible pick costs rework a human can see and undo; a session parked on a question costs the day and buys nothing.
+**Ruling-ledger discipline:** if a question has a reversible default, pick it, act, and name the pick in the next report or commit; a choice with no safe reversible default falls under (1) or (3) as a stop (only (4) requires a broken-plan ledger entry). Commits already carry reversible rulings and irreversible choices are stops anyway, so a separate "cost if wrong" ledger line is only worth writing when a ruling is expensive either way. A wrong reversible pick costs rework a human can see and undo; a session parked on a question costs the day and buys nothing.
 
 ## 2. Context: give each worker only what it needs
 

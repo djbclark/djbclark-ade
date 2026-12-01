@@ -120,14 +120,18 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    itself is the state. Keep going through the plan; stop for exactly four
    things and nothing else: (a) an irreversible or destructive operation;
    (b) a security-sensitive action; (c) a side effect that is outward or
-   irreversible beyond what standing rules already allow (never a blanket
-   list of git verbs — order 2 and global item 21 already authorize opportune
-   commits and pushes); (d) a plan so broken that every path forward is a
-   guess, tied to a concrete open-items/blockers ledger entry rather than a
-   feeling. For anything else with a reversible default, pick it, act, and
-   name the pick in the next report or commit; if it has no reversible
-   default, that is a stop. A wrong reversible pick costs rework a human can
-   see and undo; a session parked on a question costs the day and buys nothing
+   irreversible beyond what standing rules already allow — including actions
+   that other standing orders still reserve for explicit operator approval
+   (such as order 11 changes outside this repo or order 12 live-boundary
+   swaps), never a blanket list of git verbs (order 2 and global item 21
+   already authorize opportune commits and pushes); (d) a plan so broken that
+   every path forward is a guess, tied to a concrete open-items/blockers
+   ledger entry rather than a feeling. For anything else with a reversible
+   default, pick it, act, and name the pick in the next report or commit; a
+   choice with no safe reversible default falls under (a) or (c) as a stop
+   (only (d) requires a broken-plan ledger entry). A wrong reversible pick
+   costs rework a human can see and undo; a session parked on a question costs
+   the day and buys nothing
    (see [docs/orchestration-practices.md](docs/orchestration-practices.md) section 1).
 2. **Commit AND push at opportune moments**, after each coherent unit of
    work; on a sweep, also catch artifacts outside any repo that should be
