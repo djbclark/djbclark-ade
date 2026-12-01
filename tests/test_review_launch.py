@@ -1656,6 +1656,12 @@ def test_approve_with_low_findings_stays_advisory_while_medium_high_and_prior_bl
     assert rec4["verdict"] == "APPROVE"
     assert rec4["unresolved_findings"] == {}
     assert len(rec4["advisory_findings"]) == 1
+    adv_fid = next(iter(rec4["advisory_findings"]))
+
+    # Advisory IDs are not unresolved and cannot be passed to --resolve-finding (exit 2).
+    r5 = prw.review("--no-deadline", "--retry", "--resolve-finding", adv_fid)
+    assert r5.returncode == 2
+    assert "unknown unresolved finding" in r5.stderr
 
 
 def test_block_with_low_finding_stays_blocking_until_explicitly_resolved(prw):
@@ -1675,3 +1681,57 @@ def test_block_with_low_finding_stays_blocking_until_explicitly_resolved(prw):
     # Explicit --resolve-finding clears it.
     assert prw.review("--no-deadline", "--retry", "--resolve-finding", fid).returncode == 0
     assert prw.filed()["unresolved_findings"] == {}
+
+
+def test_legacy_pre590_approve_record_with_low_finding_stays_blocking(tmp_path):
+    """MEDIUM-1 regression (#1142): pre-#590 records stored verdict='APPROVE' without model_verdict;
+    fail closed so their low findings stay in unresolved_findings until explicitly resolved."""
+    mod = load_launcher(REVIEW_PR)
+    sd = tmp_path / "state"
+    (sd / "attempts").mkdir(parents=True)
+    low_legacy = {"file": "a.py", "line": 3, "severity": "low", "summary": "legacy low"}
+    prefix = "owner__repo-pr42-"
+    (sd / f"{prefix}{'a' * 40}.json").write_text(json.dumps({
+        "verdict": "APPROVE",
+        "result": "approve",
+        "started": "2026-11-01T00:00:00Z",
+        "findings": [low_legacy],
+    }) + "\n")
+    unresolved = mod.unresolved_findings(sd, prefix)
+    fid = mod.finding_id(low_legacy)
+    assert unresolved == {fid: low_legacy}
+
+
+@pytest.mark.parametrize(
+    ("finding", "verdict", "expected"),
+    [
+        ({"file": "a.py", "severity": "high", "summary": "s"}, "APPROVE", True),
+        ({"file": "a.py", "severity": "medium", "summary": "s"}, "APPROVE", True),
+        ({"file": "a.py", "summary": "missing severity"}, "APPROVE", True),
+        ({"file": "a.py", "severity": None, "summary": "none"}, "APPROVE", True),
+        ({"file": "a.py", "severity": ["low"], "summary": "list"}, "APPROVE", True),
+        ({"file": "a.py", "severity": "info", "summary": "unknown"}, "APPROVE", True),
+        ({"file": "a.py", "severity": " LOW\n", "summary": "normalized"}, "APPROVE", False),
+        ({"file": "a.py", "severity": "low", "summary": "block low"}, "BLOCK", True),
+        ({"file": "a.py", "severity": "low", "summary": "missing verdict"}, None, True),
+    ],
+)
+def test_is_blocking_finding_fails_closed_on_high_missing_and_unrecognized_severity(
+    tmp_path, finding, verdict, expected
+):
+    """LOW-1 regression (#1142): is_blocking_finding and unresolved_findings fail closed on any
+    severity other than normalized 'low' under explicit model_verdict='APPROVE'."""
+    mod = load_launcher(REVIEW_PR)
+    assert mod.is_blocking_finding(finding, verdict) is expected
+    sd = tmp_path / "state"
+    (sd / "attempts").mkdir(parents=True)
+    prefix = "owner__repo-pr99-"
+    rec = {"attempt_id": "a1", "started": "2026-12-01T00:00:00Z", "findings": [finding]}
+    if verdict is not None:
+        rec["model_verdict"] = verdict
+    (sd / "attempts" / f"{prefix}a1.json").write_text(json.dumps(rec) + "\n")
+    unresolved = mod.unresolved_findings(sd, prefix)
+    if expected:
+        assert unresolved == {mod.finding_id(finding): finding}
+    else:
+        assert unresolved == {}

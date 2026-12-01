@@ -32,7 +32,8 @@ Run it from a checkout of the repository, after the push has landed. It
      bin/adversary_marker.py reads it back as the same verdict, and files
      $REVIEW_PR_STATE_DIR (default ~/.local/state/review-launch)/attempts/<owner>__<name>-pr<N>-<head>-<attempt>.json (atomic, 0600);
      the old path remains a latest-result record. Completed matching results are reused unless --retry. Earlier
-     findings stay unresolved until --retry --resolve-finding ID. Only timeouts trigger --replacement-model;
+     blocking findings stay unresolved until --retry --resolve-finding ID; low-severity findings under APPROVE
+     are recorded in advisory_findings. Only timeouts trigger --replacement-model;
      partial evidence is preserved per attempt (docs/review-boundary.md).
   7. removes the worktree. It never posts anything to GitHub. Under owner-trust policy (PR #484,
      docs/review-boundary.md), owner-authored PRs whose head the operator pushed succeed the adversary-marker check
@@ -286,7 +287,9 @@ def unresolved_findings(sd: Path, prefix: str) -> dict:
     for doc in sorted(unique.values(), key=lambda d: (d.get("started", ""), d.get("attempt_id", ""))):
         for fid in doc.get("resolved_findings", []):
             unresolved.pop(fid, None)
-        doc_verdict = doc.get("model_verdict") or doc.get("verdict") or doc.get("result")
+        # Fail closed on pre-#1136 legacy records (including pre-#590 raw APPROVE records that had no
+        # `model_verdict` field): only an explicit recorded `model_verdict == "APPROVE"` treats `low` as advisory.
+        doc_verdict = doc.get("model_verdict")
         for f in doc.get("findings", []):
             if isinstance(f, dict) and is_blocking_finding(f, doc_verdict):
                 unresolved[finding_id(f)] = f
