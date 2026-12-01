@@ -1506,3 +1506,66 @@ def test_pi_collision_step_detects_identical_and_divergent_duplicates_and_ignore
     assert (pi_skills / "chrome-use" / "SKILL.md").exists()
     assert (agents_skills / "chrome-use" / "SKILL.md").exists()
 
+
+def test_global_hygiene_flags_and_migrates_collie_materialize_and_dangling_bg(catalog):
+    """`--check --all` flags collie-materialize instruction copies and dangling ~/.local/bin/bg;
+    `--adopt-legacy-links --all` atomically replaces them without touching user-authored files."""
+    home, public, _private, env = catalog
+    bindir = Path(env["SKILL_EVERYWHERE_BIN_DIR"])
+    gemini_bin = bindir / "gemini"
+    gemini_bin.write_text("#!/bin/sh\nexit 0\n")
+    gemini_bin.chmod(0o755)
+    skill(public, "alpha")
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,gemini"
+
+    home_agents = home / "ops" / "site-public-djbclark" / "home-agents.md"
+    home_agents.parent.mkdir(parents=True)
+    home_agents.write_text("# Home Agents\n")
+    bgrun_bin = home / "ops" / "site-public-djbclark" / "bin" / "bgrun"
+    bgrun_bin.parent.mkdir(parents=True)
+    bgrun_bin.write_text("#!/bin/sh\nexit 0\n")
+    bgrun_bin.chmod(0o755)
+
+    codex_file = home / ".codex" / "AGENTS.md"
+    codex_file.parent.mkdir(parents=True)
+    codex_file.write_text("<!-- collie-materialize: stale -->\nstale ~/ops/site-private-djbclark/bin/bg\n")
+    gemini_file = home / ".gemini" / "GEMINI.md"
+    gemini_file.parent.mkdir(parents=True)
+    gemini_file.write_text("<!-- collie-materialize: stale -->\nstale ~/ops/site-private-djbclark/bin/bg\n")
+
+    # Respect SKILL_EVERYWHERE_ONLY target selection: claude-only leaves codex/gemini instruction files alone.
+    env["SKILL_EVERYWHERE_ONLY"] = "claude"
+    r_claude_check = run(catalog, "--check", "--all")
+    assert r_claude_check.returncode == 0
+    assert "stale collie-materialize copy still present" not in r_claude_check.stderr
+    assert run(catalog, "--adopt-legacy-links", "--all").returncode == 0
+    assert not codex_file.is_symlink() and not gemini_file.is_symlink()
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,gemini"
+
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    bg_link = local_bin / "bg"
+    bg_link.symlink_to(home / "ops" / "site-public-djbclark" / "bin" / "bg")
+
+    assert run(catalog, "--all").returncode == 0
+    r_check = run(catalog, "--check", "--all")
+    assert r_check.returncode == 1
+    assert "stale collie-materialize copy still present" in r_check.stderr
+    assert "dangling legacy wrapper symlink" in r_check.stderr
+
+    r_adopt = run(catalog, "--adopt-legacy-links", "--all")
+    assert r_adopt.returncode == 0, r_adopt.stdout + r_adopt.stderr
+    assert codex_file.is_symlink() and codex_file.resolve() == home_agents.resolve()
+    assert gemini_file.is_symlink() and gemini_file.resolve() == home_agents.resolve()
+    assert not bg_link.exists() and not bg_link.is_symlink()
+    bgrun_link = local_bin / "bgrun"
+    assert bgrun_link.is_symlink() and bgrun_link.resolve() == bgrun_bin.resolve()
+
+    # Non-collie-materialize custom files are left untouched.
+    gemini_file.unlink()
+    gemini_file.write_text("# custom user rules\n")
+    r_custom = run(catalog, "--adopt-legacy-links", "--all")
+    assert r_custom.returncode == 0
+    assert not gemini_file.is_symlink() and gemini_file.read_text() == "# custom user rules\n"
+    assert run(catalog, "--check", "--all").returncode == 0
+

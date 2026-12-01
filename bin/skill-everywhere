@@ -920,6 +920,75 @@ pi_collision_step() {
   done
 }
 pi_collision_step
+
+# Flag/migrate stale collie-materialize instruction copies and dangling ~/.local/bin/bg symlinks during --all runs.
+global_hygiene_step() {
+  ((paseo_only)) && return 0
+  ((all)) || return 0
+  [[ $mode == check || $mode == link ]] || return 0
+  local home_agents="" cand firstline="" f tmp bgrun_src=""
+  for cand in \
+    "${SKILL_EVERYWHERE_HOME_AGENTS:-}" \
+    "$HOME/ops/site-public-djbclark/home-agents.md" \
+    "$HOME/ops/site-djbclark/home-agents.md"
+  do
+    [[ -n $cand && -f $cand ]] && { home_agents=$cand; break; }
+  done
+  local pair target
+  for pair in "codex:${CODEX_HOME:-$HOME/.codex}/AGENTS.md" "gemini:$HOME/.gemini/GEMINI.md"; do
+    target="${pair%%:*}"
+    f="${pair#*:}"
+    wanted "$target" || continue
+    [[ ! -L $f && -f $f ]] || continue
+    firstline="$(ghead -1 -- "$f" 2>/dev/null || true)"
+    [[ $firstline == *"<!-- collie-materialize:"* ]] || continue
+    if [[ $mode == check ]]; then
+      printf 'warning: stale collie-materialize copy still present (should symlink home-agents.md): %s\n' "$f" >&2
+      rc=1
+    elif ((adopt_legacy)) && [[ -n $home_agents ]]; then
+      if ((!dry)); then
+        tmp="$(mktemp "${f}.XXXXXX")"
+        ln -sfn "$home_agents" "$tmp"
+        mv -f "$tmp" "$f"
+        printf '  %-13s linked global instructions %s -> %s\n' "hygiene" "$f" "$home_agents"
+      else
+        printf '  [dry-run] link %s -> %s\n' "$f" "$home_agents"
+      fi
+    else
+      printf 'note: stale collie-materialize copy preserved: %s (re-run with --adopt-legacy-links --all)\n' "$f" >&2
+    fi
+  done
+  local bg_link="$HOME/.local/bin/bg" bgrun_link="$HOME/.local/bin/bgrun"
+  if [[ -L $bg_link && ! -e $bg_link ]]; then
+    for cand in \
+      "${SKILL_EVERYWHERE_BGRUN:-}" \
+      "$HOME/ops/site-public-djbclark/bin/bgrun" \
+      "$HOME/ops/site-private-djbclark/bin/bgrun"
+    do
+      [[ -n $cand && -x $cand ]] && { bgrun_src=$cand; break; }
+    done
+    if [[ $mode == check ]]; then
+      printf 'warning: dangling legacy wrapper symlink: %s -> %s\n' "$bg_link" "$(greadlink -- "$bg_link" 2>/dev/null || true)" >&2
+      rc=1
+    elif ((adopt_legacy)) && [[ -n $bgrun_src ]]; then
+      if ((!dry)); then
+        mkdir -p "$HOME/.local/bin"
+        if [[ ! -e $bgrun_link ]]; then
+          tmp="$(mktemp "$HOME/.local/bin/.bgrun.XXXXXX")"
+          ln -sfn "$bgrun_src" "$tmp"
+          mv -f "$tmp" "$bgrun_link"
+        fi
+        rm -f "$bg_link"
+        printf '  %-13s replaced dangling %s with %s -> %s\n' "hygiene" "$bg_link" "$bgrun_link" "$bgrun_src"
+      else
+        printf '  [dry-run] replace dangling %s with %s -> %s\n' "$bg_link" "$bgrun_link" "$bgrun_src"
+      fi
+    else
+      printf 'warning: dangling legacy wrapper symlink: %s (re-run with --adopt-legacy-links --all)\n' "$bg_link" >&2
+    fi
+  fi
+}
+global_hygiene_step
 _save_ledger
 # --check ends with a sentinel so a caller (bin/ade-update) can tell a complete report from one cut short by a crash
 if [[ $mode == check ]]; then echo "== end"; fi
