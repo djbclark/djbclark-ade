@@ -23,6 +23,11 @@ Triaged, mechanically (never inferred from bot text):
              carrying a line `triage <id|all>: <verdict> <reason>`.
 Pending: a listed bot's check run on the exact head that is not completed and started under `pending_max_minutes` ago
 blocks (`pending`); a stalled one (older) or one that never started is a note, never a block.
+No review (Issue #1152): a finished check that is not a review of this head reads `quota_skipped` (its output, status
+description or the bot's latest comment says a usage / rate / quota limit was hit) or `no_review` (skipped, neutral,
+cancelled, ...), never `completed`. Both are listed in `no_review` and `notes`; neither blocks the gate (operator
+2026-11-22: route out a reviewer whose quota is out), and neither is ever a passing review. A `neutral` check whose bot
+left a review or an inline finding on this exact head did review (Cursor Bugbot reports findings as `neutral`).
 """
 from __future__ import annotations
 
@@ -59,6 +64,27 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 REPO_RE = re.compile(r"^(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}$)[\w.-]+$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+# "No review" detection (Issue #1152). The text is bot data: it is only matched, never echoed or followed, and a match
+# can only demote a finished check to "no review" (it never blocks, unblocks or triages anything).
+NO_REVIEW_STATES = ("no_review", "quota_skipped")
+NO_REVIEW_CONCLUSIONS = frozenset(
+    {"skipped", "neutral", "cancelled", "timed_out", "stale", "action_required", "startup_failure"}
+)
+QUOTA_SCAN_MAX = 2000        # characters of a check output field / status description read for a quota phrase
+QUOTA_COMMENT_SCAN_MAX = 600  # a quota notice leads its comment; HTML comments are stripped first
+_LIMIT = r"(?:usage|rate|spend(?:ing)?|review|quota|credit)[ -]limits?"
+QUOTA_RE = re.compile(
+    rf"\b{_LIMIT}\s+(?:(?:has|have)\s+been\s+|was\s+|is\s+)?(?:reached|exceeded|hit)\b"
+    rf"|\b(?:reached|exceeded|hit)\s+(?:your|the|its|our|their|a)\s+(?:[\w'’-]+\s+){{0,3}}?{_LIMIT}\b"
+    r"|\breview\s+rate[ -]limited\b"
+    r"|\b(?:quota|credits?)\s+(?:(?:has|have)\s+been\s+|is\s+|are\s+)?(?:exceeded|exhausted|depleted)\b"
+    r"|\bout\s+of\s+(?:usage|quota|credits)\b"
+    r"|\binsufficient\s+(?:quota|credits)\b",
+    re.IGNORECASE,
+)
+_SKIPPED_RE = re.compile(r"\bskipped\b", re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 VERDICT = (
     r"(?:fixed|won['’]?t[ -]?fix|wontfix|not an? (?:bug|issue)|by design|deferred)"
@@ -639,7 +665,7 @@ def _top_findings(
     return found
 
 
-_RANK = {"completed": 0, "not_started": 1, "stalled": 2, "pending": 3}
+_RANK = {"completed": 0, "no_review": 1, "quota_skipped": 2, "not_started": 3, "stalled": 4, "pending": 5}
 
 
 def _running_state(started: Any, label: str, max_minutes: int, now: dt.datetime) -> str:
@@ -650,11 +676,66 @@ def _running_state(started: Any, label: str, max_minutes: int, now: dt.datetime)
     return "pending" if age < dt.timedelta(minutes=max_minutes) else "stalled"
 
 
+def is_quota_text(*texts: Any) -> bool:
+    """True when any of these bot-written strings says a usage, rate or quota limit stopped the reviewer."""
+    return any(isinstance(t, str) and QUOTA_RE.search(clean(t[:QUOTA_SCAN_MAX])) for t in texts)
+
+
+def _is_quota_notice(body: Any) -> bool:
+    if not isinstance(body, str):
+        return False
+    lead = _HTML_COMMENT_RE.sub(" ", body[:BODY_SCAN_MAX]).strip()[:QUOTA_COMMENT_SCAN_MAX]
+    return is_quota_text(lead)
+
+
+def _check_run_outcome(run: dict[str, Any], reviewed_head: bool) -> str:
+    """A COMPLETED check run: completed | no_review | quota_skipped. A `success` run is read for a quota title only
+    (CodeRabbit reports a rate limit as a passing "Review rate limited" check; a real review's summary may well
+    discuss rate limits)."""
+    conclusion = str(run.get("conclusion") or "").lower()
+    output = run.get("output")
+    output = output if isinstance(output, dict) else {}
+    fields = ("title",) if conclusion == "success" else ("title", "summary", "text")
+    if is_quota_text(*(output.get(k) for k in fields)):
+        return "quota_skipped"
+    if conclusion == "neutral" and reviewed_head:
+        return "completed"     # findings on this head: it reviewed (the findings are gated separately)
+    return "no_review" if conclusion in NO_REVIEW_CONCLUSIONS else "completed"
+
+
+def _status_outcome(status: dict[str, Any]) -> str:
+    """A finished commit status: completed | no_review | quota_skipped, from its description."""
+    description = status.get("description")
+    if is_quota_text(description):
+        return "quota_skipped"
+    if isinstance(description, str) and _SKIPPED_RE.search(description[:QUOTA_SCAN_MAX]):
+        return "no_review"
+    return "completed"
+
+
+def _notice_is_current(notice: dt.datetime, begun: list[Any]) -> bool:
+    """A quota notice applies unless every finished run/status on this head began AFTER it (a later real run)."""
+    if not begun:
+        return True
+    for value in begun:
+        try:
+            if _ts(value, "check start") <= notice:
+                return True
+        except GhError:
+            return True        # cannot date it: never assume a review happened
+    return False
+
+
 def bot_check_states(
     runs: list[dict[str, Any]], bots: tuple[Bot, ...], max_minutes: int, now: dt.datetime,
     statuses: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    *,
+    reviewed_head: set[str] | frozenset[str] = frozenset(),
+    quota_notices: dict[str, dt.datetime] | None = None,
 ) -> dict[str, str]:
-    """Per bot: not_started | pending | stalled | completed, from check runs and commit statuses on the exact head."""
+    """Per bot: not_started | pending | stalled | completed | no_review | quota_skipped, from check runs and commit
+    statuses on the exact head. `reviewed_head` names the bots that left a review or inline finding on that head;
+    `quota_notices` maps a bot whose LATEST review/comment is a quota notice to that notice's time."""
     states: dict[str, str] = {}
     for b in bots:
         mine = [
@@ -664,24 +745,69 @@ def bot_check_states(
             or (r.get("name"), (r.get("app") or {}).get("slug")) in b.check_runs
         ]
         mine_st = [s for s in statuses if b.status_contexts and s.get("context") in b.status_contexts]
-        if not mine and not mine_st:
-            states[b.id] = "not_started"
-            continue
         parts: list[str] = []
+        begun: list[Any] = []     # start times of the finished runs / statuses on this head
         for r in mine:
             if r.get("status") == "completed":
-                parts.append("completed")
+                parts.append(_check_run_outcome(r, b.id in reviewed_head))
+                begun.append(r.get("started_at") or r.get("created_at"))
             else:
                 parts.append(_running_state(
                     r.get("started_at") or r.get("created_at"), f"check run {r.get('name')}", max_minutes, now))
         for st in mine_st:
             if st.get("state") != "pending":
-                parts.append("completed")
+                parts.append(_status_outcome(st))
+                begun.append(st.get("created_at") or st.get("updated_at"))
             else:
                 parts.append(_running_state(
                     st.get("updated_at") or st.get("created_at"), f"status {st.get('context')}", max_minutes, now))
-        states[b.id] = max(parts, key=lambda x: _RANK[x])
+        state = max(parts, key=lambda x: _RANK[x]) if parts else "not_started"
+        notice = (quota_notices or {}).get(b.id)
+        if (
+            notice is not None and b.id not in reviewed_head
+            and state in ("completed", "no_review", "not_started") and _notice_is_current(notice, begun)
+        ):
+            state = "quota_skipped"
+        states[b.id] = state
     return states
+
+
+def head_review_signals(
+    threads: list[dict[str, Any]], reviews: list[dict[str, Any]], comments: list[dict[str, Any]],
+    bots: tuple[Bot, ...], head: str,
+) -> tuple[set[str], dict[str, dt.datetime]]:
+    """(bots with a real review or inline comment on this exact head, bot -> time of its latest word when that word is
+    a quota notice). Read-only on data already fetched for the findings; no extra API call."""
+    reviewed: set[str] = set()
+    notices: dict[str, dt.datetime] = {}
+    for b in bots:
+        for t in threads:
+            for c in (t.get("comments") or {}).get("nodes") or []:
+                if (
+                    isinstance(c, dict) and actor_bot(c.get("author"), [b])
+                    and (c.get("originalCommit") or {}).get("oid") == head
+                ):
+                    reviewed.add(b.id)
+        said: list[tuple[dt.datetime, bool]] = []
+        for item in [*reviews, *comments]:
+            if not actor_bot(item.get("author"), [b]) or item.get("state") == "PENDING":
+                continue
+            quota = _is_quota_notice(item.get("body"))
+            if not quota and (item.get("commit") or {}).get("oid") == head:
+                reviewed.add(b.id)
+            said.append((_edited(item, f"{b.id} comment"), quota))
+        if said:
+            at, quota = max(said, key=lambda x: x[0])
+            if quota:
+                notices[b.id] = at
+    return reviewed, notices
+
+
+_NO_REVIEW_NOTE = {
+    "quota_skipped": "no review (quota_skipped: a usage, rate or quota limit stopped it); NOT a passing review",
+    "no_review": "no review (no_review: its check was skipped, neutral or cancelled with no review of this head); "
+                 "NOT a passing review",
+}
 
 
 def evaluate(
@@ -701,6 +827,9 @@ def evaluate(
     cfg = config or effective_config(gh, repo, config_path, use_override=use_override)
     bots = cfg.bots
     findings: list[dict[str, Any]] = []
+    threads: list[dict[str, Any]] = []
+    reviews: list[dict[str, Any]] = []
+    comments: list[dict[str, Any]] = []
     if bots:
         threads = fetch_connection(gh, repo, pr, "reviewThreads", THREAD_FIELDS)
         reviews = fetch_connection(gh, repo, pr, "reviews", REVIEW_FIELDS)
@@ -712,15 +841,21 @@ def evaluate(
     if bots and meta["state"] == "OPEN":
         runs = fetch_check_runs(gh, repo, meta["head"])
         stat = fetch_statuses(gh, repo, meta["head"]) if any(b.status_contexts for b in bots) else []
-        checks = bot_check_states(runs, bots, cfg.pending_max_minutes, now or dt.datetime.now(dt.timezone.utc), stat)
+        reviewed, notices = head_review_signals(threads, reviews, comments, bots, meta["head"])
+        checks = bot_check_states(
+            runs, bots, cfg.pending_max_minutes, now or dt.datetime.now(dt.timezone.utc), stat,
+            reviewed_head=reviewed, quota_notices=notices,
+        )
     untriaged = [f for f in findings if f["status"] == "untriaged"]
     pending = sorted(b for b, s in checks.items() if s == "pending")
     state = "untriaged" if untriaged else ("pending" if pending else "clear")
+    no_review = sorted(b for b, s in checks.items() if s in NO_REVIEW_STATES)
     notes = [f"{b}: check {s}" for b, s in sorted(checks.items()) if s in ("stalled",)]
+    notes += [f"{b}: {_NO_REVIEW_NOTE[checks[b]]}" for b in no_review]
     return {
         "tool": "review-bot-findings", "repo": repo, "pr": pr, "title": meta["title"], "state": state,
         "pr_state": meta["state"], "merged": meta["merged"], "head": meta["head"], "url": meta["url"],
-        "bots": [b.id for b in bots], "checks": checks, "pending": pending, "notes": notes,
+        "bots": [b.id for b in bots], "checks": checks, "pending": pending, "no_review": no_review, "notes": notes,
         "findings": findings,
         "summary": {
             "untriaged": len(untriaged),
@@ -734,6 +869,7 @@ def gate_summary(verdict: dict[str, Any]) -> dict[str, Any]:
     """The compact form ade-merge-ready puts in a row (titles only, never bodies)."""
     return {
         "state": verdict["state"], "head": verdict["head"], "pending": verdict["pending"], "notes": verdict["notes"],
+        "no_review": verdict["no_review"],
         "untriaged": [
             {k: f[k] for k in ("bot", "kind", "id", "title", "url")} for f in verdict["findings"]
             if f["status"] == "untriaged"
