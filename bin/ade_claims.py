@@ -1043,12 +1043,34 @@ def _origin_matches(claim_origin: str, urls: Iterable[str]) -> bool:
     return not want or not co or co in want
 
 
+def _claim_origin(claim: dict[str, Any]) -> str:
+    """Effective repository origin URL for a claim: stored `repo_origin`, else the on-disk workspace's
+    configured `remote.origin.url` when `claim['path']` resolves to a git repository (Issue #1114).
+    Returns '' when unknown or unreadable so `_origin_matches` fails closed."""
+    stored = str(claim.get("repo_origin") or "").strip()
+    if stored:
+        return stored
+    raw_path = str(claim.get("path") or "").strip()
+    if not raw_path:
+        return ""
+    try:
+        p = Path(raw_path)
+        if not p.exists():
+            return ""
+        cws = find_workspace(p)
+        if cws is None:
+            return ""
+        return _config_origin(_common_dir(cws.gitdir))
+    except OSError:
+        return ""
+
+
 def claims_for_branch(branch: str, origin: str | Iterable[str] = "") -> list[dict[str, Any]]:
     """Active claims on `branch`; with `origin` (one URL or several), only claims of that repository (or of
     unknown origin)."""
     urls = [origin] if isinstance(origin, str) else list(origin)
     return [c for c in list_claims("active")
-            if c.get("branch") == branch and _origin_matches(str(c.get("repo_origin") or ""), urls)]
+            if c.get("branch") == branch and _origin_matches(_claim_origin(c), urls)]
 
 
 def repo_worktrees(ws: Workspace) -> list[tuple[Path, Path]]:
@@ -3249,7 +3271,8 @@ def _cli(argv: Sequence[str]) -> int:
     n.add_argument("--path", required=True)
     n.add_argument("--branch", help="default: the branch checked out in --path (git symbolic-ref HEAD, without refs/heads/)")
     n.add_argument("--base-sha", help="default: the commit checked out in --path (git rev-parse HEAD)")
-    n.add_argument("--repo-origin", default="")
+    n.add_argument("--repo-origin", default="",
+                   help="default: remote.origin.url of --path's git repository when available")
     n.add_argument("--owner-record", help="default: --owner-agent when that is a Paseo agent id")
     n.add_argument("--owner-session")
     n.add_argument("--owner-agent", default="", help="default when no owner flag is given: PASEO_AGENT_ID if it is a Paseo agent id, "
@@ -3308,11 +3331,15 @@ def _cli(argv: Sequence[str]) -> int:
                 print(f"ade_claims: no owner given: owner.agent is PASEO_AGENT_ID {env_agent}", file=sys.stderr)
             if owner_record is None and is_paseo_agent_id(owner_agent):
                 owner_record = owner_agent    # the bind-owner shape (owner.agent == owner.record)
-            if not a.no_pointer and find_workspace(a.path) is None:
+            ws_new = find_workspace(a.path)
+            if not a.no_pointer and ws_new is None:
                 raise ValueError(f"{a.path} is not inside a git workspace")
+            repo_origin = a.repo_origin.strip()
+            if not repo_origin and ws_new is not None:
+                repo_origin = _config_origin(_common_dir(ws_new.gitdir))
             for attempt in range(4):
                 claim_id = a.id if a.id is not None else generate_claim_id(a.path)
-                c = make_claim(id=claim_id, path=a.path, branch=branch, base_sha=base_sha, repo_origin=a.repo_origin,
+                c = make_claim(id=claim_id, path=a.path, branch=branch, base_sha=base_sha, repo_origin=repo_origin,
                                owner_record=owner_record, owner_session=owner_session, owner_agent=owner_agent,
                                owner_model=a.owner_model, lead=a.lead, allow=a.allow, role=a.role, purpose=a.purpose,
                                created_by=a.created_by, inherited_dirt_patch=a.inherited_dirt_patch, ttl_hours=a.ttl)
