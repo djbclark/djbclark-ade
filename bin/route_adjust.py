@@ -255,6 +255,19 @@ def _known_catalog(router: Any, quota: dict[str, Any] | None) -> tuple[tuple[Any
     return svcs, {s.name: s for s in svcs}
 
 
+def _short_peers(router: Any, pool: str, kind: str, quota: dict[str, Any],
+                 min_headroom: float, repo: str | None,
+                 known_svcs: tuple[Any, ...], known_map: dict[str, Any], peer_fn: Any) -> list[str]:
+    if peer_fn is None:
+        return []
+    return sorted(
+        p for p in peer_fn({pool}, known_svcs)
+        if p != pool and p in known_map
+        and known_map[p].good_at.get(kind) is not None
+        and short_reason(router, known_map[p], kind, quota, min_headroom, repo)
+    )
+
+
 def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quota: dict[str, Any],
                 fresh: bool, now: datetime, cfg: dict[str, Any], min_headroom: float,
                 repo: str | None) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
@@ -288,7 +301,19 @@ def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quo
                                                      cfg["restore_margin"], repo)):
                 del held[pool]
                 events.append({"event": "release", "kind": kind, "pool": pool, "at": _iso(now)})
-            elif dwelled and isinstance(held[pool].get("peers"), list):
+                continue
+            if "peers" not in held[pool]:
+                held_rem = held[pool].get("remaining")
+                if isinstance(held_rem, (int, float)) and not isinstance(held_rem, bool) and peer_fn is not None:
+                    hold_quota = {
+                        **quota,
+                        **{p: {**(quota.get(p) or {}), "remaining": float(held_rem)} for p in peer_fn({pool}, known_svcs)},
+                    }
+                else:
+                    hold_quota = quota
+                held[pool]["peers"] = _short_peers(router, pool, kind, hold_quota, min_headroom, repo,
+                                                   known_svcs, known_map, peer_fn)
+            if dwelled:
                 kept_peers: list[str] = []
                 for p in held[pool]["peers"]:
                     p_svc = known_map.get(p) or by_name.get(p)
@@ -302,12 +327,8 @@ def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quo
             why = short_reason(router, svc, kind, quota, min_headroom, repo)
             if why:
                 info = quota.get(last) or {}
-                peers = sorted(
-                    p for p in (peer_fn({last}, known_svcs) if peer_fn is not None else set())
-                    if p != last and p in known_map
-                    and known_map[p].good_at.get(kind) is not None
-                    and short_reason(router, known_map[p], kind, quota, min_headroom, repo)
-                )
+                peers = _short_peers(router, last, kind, quota, min_headroom, repo,
+                                     known_svcs, known_map, peer_fn)
                 held[last] = {"since": _iso(now), "remaining": info.get("remaining"), "why": why, "peers": peers}
                 placed[key] = last
     return out, events, placed
@@ -338,32 +359,20 @@ def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | 
     return None
 
 
-def _avoided_for_held(held: dict[str, Any], known_map: dict[str, Any],
-                      known_svcs: tuple[Any, ...], peer_fn: Any) -> set[str]:
+def _avoided_for_held(held: dict[str, Any]) -> set[str]:
     out = set(held)
-    for pool, info in held.items():
+    for info in held.values():
         peers = info.get("peers")
         if isinstance(peers, list):
             out.update(p for p in peers if isinstance(p, str))
-        elif peer_fn is not None:
-            svc = known_map.get(pool)
-            why = str(info.get("why") or "")
-            if svc is not None and not svc.shares_pool and why.startswith("remaining "):
-                out.update(peer_fn({pool}, known_svcs))
     return out
 
 
-def _held_entry_matches(held_pool: str, info: dict[str, Any], pool: str,
-                        known_map: dict[str, Any], known_svcs: tuple[Any, ...], peer_fn: Any) -> bool:
+def _held_entry_matches(held_pool: str, info: dict[str, Any], pool: str) -> bool:
     if pool == held_pool:
         return True
     peers = info.get("peers")
-    if isinstance(peers, list):
-        return pool in peers
-    svc = known_map.get(held_pool)
-    why = str(info.get("why") or "")
-    return bool(peer_fn is not None and svc is not None and not svc.shares_pool
-                and why.startswith("remaining ") and pool in peer_fn({held_pool}, known_svcs))
+    return isinstance(peers, list) and pool in peers
 
 
 def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float | None,
@@ -395,10 +404,8 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
         new_state, events, placed = empty_state(), [], {}
         for key in keys.values():
             new_state["kinds"][key] = {"last": None, "held": {}, "refused": None}
-    peer_fn = getattr(router, "shared_pool_peers", None)
-    known_svcs, known_map = _known_catalog(router, quota)
     kind_exclude = {
-        k: _avoided_for_held(new_state["kinds"][key]["held"], known_map, known_svcs, peer_fn)
+        k: _avoided_for_held(new_state["kinds"][key]["held"])
         for k, key in keys.items()
     }
     never = set(cfg["never_target"])
@@ -432,7 +439,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
         pool = choice.service.name
         held_matches = [
             h for h, info in list(row["held"].items())
-            if _held_entry_matches(h, info, pool, known_map, known_svcs, peer_fn)
+            if _held_entry_matches(h, info, pool)
         ]
         if held_matches:
             # held, but nothing acceptable could take the kind: restore early rather than strand it

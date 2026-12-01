@@ -221,6 +221,43 @@ class TestHoldAndRestore(Base):
                              [("release", "w8-alias"), ("switch", "w8-a")])
             self.assertEqual(rec["events"][1]["why"], "better pool by score")
 
+    def test_legacy_hold_without_peers_key_checks_shortfall_and_recovery(self):
+        a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity", reserve_floor=25.0)
+        alias = svc("w8-alias", 2, shares_pool="w8-a", agent="antigravity")
+        with mock.patch.object(r, "discover", return_value=[a, alias, self.b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, self.b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
+            # Legacy hold without "peers" key when w8-a dipped to 20% (< 25% reserve_floor, >= 15% peer floor):
+            # backfill sees w8-alias was not short and must NOT avoid w8-alias.
+            t1 = NOW + timedelta(minutes=5)
+            legacy_specific = ra.empty_state()
+            legacy_specific["kinds"]["code"] = {
+                "last": "w8-b",
+                "held": {"w8-a": {"since": ra._iso(t1), "remaining": 20.0, "why": "remaining 20% left < floor 25%"}},
+                "refused": None,
+            }
+            res1 = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
+                                   legacy_specific, now=t1 + timedelta(minutes=1))
+            self.assertEqual(self.pools(res1), ["w8-alias"])
+            self.assertEqual(res1["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], [])
+            # Legacy hold without "peers" key at 10% (short for BOTH w8-a and w8-alias):
+            # at 18% inside dwell, w8-alias is backfilled into peers and avoided; at 28% after dwell, w8-alias is pruned.
+            legacy_shared = ra.empty_state()
+            legacy_shared["kinds"]["code"] = {
+                "last": "w8-b",
+                "held": {"w8-a": {"since": ra._iso(t1), "remaining": 10.0, "why": "remaining 10% left < floor 25%"}},
+                "refused": None,
+            }
+            res2 = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                   legacy_shared, now=t1 + timedelta(minutes=1))
+            self.assertEqual(self.pools(res2), ["w8-b"])
+            self.assertEqual(res2["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], ["w8-alias"])
+            res3 = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
+                                   res2["state"], now=t1 + timedelta(minutes=20))
+            self.assertEqual(self.pools(res3), ["w8-alias"])
+            self.assertEqual(res3["held"], {"code": ["w8-a"]})
+            self.assertEqual(res3["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], [])
+
     def test_hold_expires(self):
         state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-b": reading(80)})["state"]
         state = self.run_adjust(["code"], {"w8-a": reading(10), "w8-b": reading(80)}, state)["state"]
