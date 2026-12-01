@@ -153,8 +153,11 @@ class TestHoldAndRestore(Base):
              mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
             state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)})["state"]
             t1 = NOW + timedelta(minutes=5)
-            state = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
-                                    state, now=t1)["state"]
+            dip_res = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
+                                      state, now=t1)
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in dip_res["events"]],
+                             [("switch", "w8-b"), ("hold", "w8-alias")])
+            state = dip_res["state"]
             self.assertEqual(state["kinds"]["code"]["last"], "w8-b")
             self.assertEqual(sorted(state["kinds"]["code"]["held"]), ["w8-a", "w8-alias"])
             # 18% clears floor (15) but stays below floor + margin (25): w8-alias must also stay held off.
@@ -267,6 +270,7 @@ class TestHoldAndRestore(Base):
                                    legacy_shared, now=t1 + timedelta(minutes=1))
             self.assertEqual(self.pools(res2), ["w8-b"])
             self.assertEqual(res2["held"], {"code": ["w8-a", "w8-alias"]})
+            self.assertEqual([(e["event"], e["pool"]) for e in res2["events"]], [("hold", "w8-alias")])
             res3 = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
                                    res2["state"], now=t1 + timedelta(minutes=20))
             self.assertEqual(self.pools(res3), ["w8-alias"])

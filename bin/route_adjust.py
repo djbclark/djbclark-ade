@@ -270,14 +270,14 @@ def _short_peer_reasons(router: Any, pool: str, kind: str, quota: dict[str, Any]
 
 def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quota: dict[str, Any],
                 fresh: bool, now: datetime, cfg: dict[str, Any], min_headroom: float,
-                repo: str | None) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
+                repo: str | None) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, list[str]]]:
     """Expire, hold and release per kind. `keys` maps kind -> state key. Returns (state, events, placed)
-    where `placed` maps state key -> pool held this call. Without a fresh reading nothing is held or
+    where `placed` maps state key -> pools held this call. Without a fresh reading nothing is held or
     released (a stale number is neither a dip nor a recovery); expiry still applies, and a timestamp
     in the future counts as expired (a clock stepped back would otherwise pin the hold)."""
     out = json.loads(json.dumps(state))              # deep copy of plain JSON
     events: list[dict[str, Any]] = []
-    placed: dict[str, str] = {}
+    placed: dict[str, list[str]] = {}
     by_name = router.BY_NAME
     peer_fn = getattr(router, "shared_pool_peers", None)
     known_svcs, known_map = _known_catalog(router, quota)
@@ -321,6 +321,7 @@ def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quo
                 ):
                     continue
                 held[p] = {"since": since_raw, "remaining": held_rem, "why": p_why, "peers_checked": True}
+                placed.setdefault(key, []).append(p)
         for pool in list(held):
             svc = known_map.get(pool) or by_name.get(pool)
             since = _parse(held[pool].get("since"))
@@ -337,13 +338,14 @@ def transitions(router: Any, keys: dict[str, str], state: dict[str, Any], *, quo
                 info = quota.get(last) or {}
                 held[last] = {"since": _iso(now), "remaining": info.get("remaining"),
                               "why": why, "peers_checked": True}
-                placed[key] = last
+                placed.setdefault(key, []).append(last)
                 for p, p_why in _short_peer_reasons(router, last, kind, quota, min_headroom, repo,
                                                     known_svcs, known_map, peer_fn).items():
                     if p not in held:
                         p_info = quota.get(p) or info
                         held[p] = {"since": _iso(now), "remaining": p_info.get("remaining"),
                                    "why": p_why, "peers_checked": True}
+                        placed[key].append(p)
     return out, events, placed
 
 
@@ -413,7 +415,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
                           refusals=refusals, scope_repo=scope_repo)
     rows: list[tuple[str, Any, str | None]] = []
     seen: set[str] = set()
-    changed: set[str] = set()                                   # state keys with a change line this call
+    switched_from: dict[str, str] = {}                          # state keys whose switch event carries `from`
     for (kind, choice), refusal in zip(planned, refusals):
         key = keys[kind]
         row = new_state["kinds"][key]
@@ -436,7 +438,6 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
             was = row["held"].pop(pool)
             events.append(_event("restore", kind, now, to=pool, why="no acceptable alternative pool",
                                  was=was.get("why")))
-            changed.add(key)
         elif row.get("last") != pool:
             prev = row.get("last")
             if prev is None:
@@ -446,14 +447,16 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
                                      why="recovered above floor + margin"))
             else:
                 held_why = (row["held"].get(prev) or {}).get("why")
+                if prev and prev in row["held"]:
+                    switched_from[key] = prev
                 events.append(_event("switch", kind, now, **{"from": prev}, to=pool,
                                      why=held_why or "better pool by score"))
-            changed.add(key)
         row["last"] = pool
-    for key, pool in placed.items():                            # a hold with no route line to carry it
-        if key not in changed and pool in new_state["kinds"][key]["held"]:
-            kind = next(k for k, v in keys.items() if v == key)
-            events.append(_event("hold", kind, now, pool=pool, why=new_state["kinds"][key]["held"][pool]["why"]))
+    for key, pools in placed.items():                           # holds not already carried by a switch(from=...) line
+        kind = next(k for k, v in keys.items() if v == key)
+        for p in pools:
+            if p != switched_from.get(key) and p in new_state["kinds"][key]["held"]:
+                events.append(_event("hold", kind, now, pool=p, why=new_state["kinds"][key]["held"][p]["why"]))
     restored = {(e["kind"], e.get("to")) for e in events if e["event"] == "restore"}
     events = [e for e in events if not (e["event"] == "release" and (e["kind"], e["pool"]) in restored)]
     if not tracking:

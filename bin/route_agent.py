@@ -1081,11 +1081,25 @@ def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
     return (*SERVICES, *extra) if extra else SERVICES
 
 
+AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
+    ("google", "gemini"): ("antigravity", "gemini"),
+    ("openai", "codex"): ("codex", "default"),
+    ("anthropic", "subscription"): ("claude", "default"),
+    ("anthropic", "claude_api"): ("omp", None),
+    ("opencode", "go"): ("opencode-go", None),
+}
+
+
 def shared_pool_peers(names: set[str] | frozenset[str],
                       services: list[Service] | tuple[Service, ...] | None = None,
                       *, strict: bool = False) -> set[str]:
-    """Expand `names` (service names, `<provider>:<family>` pool ids, or unambiguous single-pool providers)
-    with every `shares_pool` parent and sibling service sharing the same quota pool."""
+    """Expand `names` with every `shares_pool` parent and sibling service sharing the same quota pool.
+
+    Accepted spellings: a service name (`antigravity-neon`, `cursor`), a `<service>:<family>` or
+    `<provider>:<family>` router pool pair (`antigravity:gemini`, `codex:default`, `claude:default`,
+    `cursor:third_party`, `cursor:auto`, or `<service>:default` for single-pool services), a canonical
+    `aiuse` `pool_id` (`google:gemini`, `openai:codex`, `anthropic:subscription`, `anthropic:claude_api`,
+    `opencode:go`), or an unambiguous single-pool provider/agent name (`antigravity`, `claude`, `codex`, `zai`)."""
     svcs = SERVICES if services is None else tuple(services)
     by_name = {s.name: s for s in svcs}
     if not names:
@@ -1098,9 +1112,18 @@ def shared_pool_peers(names: set[str] | frozenset[str],
         sep = ":" if ":" in raw else ("/" if "/" in raw else "")
         if sep:
             prov, fam = raw.split(sep, 1)
-            prov_norm = "antigravity" if prov == "google" and fam == "gemini" else prov
-            matched = [s.name for s in svcs if s.pool == (prov_norm, fam)
-                       or (s.name == prov_norm and s.pool_family == fam)]
+            prov_norm, fam_norm = AIUSE_POOL_ID_ALIASES.get((prov, fam), (prov, fam))
+            matched = [
+                s.name for s in svcs
+                if (fam_norm is not None and (
+                    s.pool == (prov_norm, fam_norm)
+                    or (s.name == prov_norm and s.pool_family == fam_norm)
+                    or (fam_norm == "default" and s.name == prov_norm and s.pool is None
+                        and not s.pool_family and not s.shares_pool)
+                ))
+                or (fam_norm is None and s.name == prov_norm and s.pool is None
+                    and not s.pool_family and not s.shares_pool)
+            ]
             if matched:
                 seed.update(matched)
                 continue
@@ -4538,8 +4561,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="comma list of services to skip (named services only; use --exclude-pool after a "
                     "shared-quota refusal); repeatable. aiuse [disabled_services] are always skipped")
     pl.add_argument("--exclude-pool", action="append", default=[],
-                    help="comma list of services/pools to skip together with their shares_pool parent and "
-                    "siblings (e.g. after a shared-quota refusal); repeatable")
+                    help="comma list of services, unambiguous single-pool providers, or <provider>:<family> / canonical "
+                    "aiuse pool_id tokens (e.g. antigravity-neon, antigravity:gemini, google:gemini, openai:codex, "
+                    "anthropic:subscription, cursor:third_party) to skip together with their shares_pool parent and "
+                    "siblings; repeatable")
     pl.add_argument("--min-headroom", type=float, default=15.0)
     pl.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
     pl.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
@@ -4554,7 +4579,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="comma list of services to skip (named services only; use --exclude-pool after a "
                     "shared-quota refusal); repeatable")
     ad.add_argument("--exclude-pool", action="append", default=[],
-                    help="comma list of services/pools to skip together with their shares_pool parent and "
+                    help="comma list of services, unambiguous single-pool providers, or <provider>:<family> / canonical "
+                    "aiuse pool_id tokens (e.g. antigravity-neon, antigravity:gemini, google:gemini, openai:codex, "
+                    "anthropic:subscription, cursor:third_party) to skip together with their shares_pool parent and "
                     "siblings; repeatable")
     ad.add_argument("--min-headroom", type=float, default=15.0)
     ad.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")

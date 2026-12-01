@@ -3313,8 +3313,21 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertIsNone(json.loads(buf.getvalue())["slices"][0]["service"])
             self.assertEqual(r.shared_pool_peers({"google:gemini"}, strict=True),
                              {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"antigravity:gemini"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
             self.assertEqual(r.shared_pool_peers({"antigravity"}, strict=True),
                              {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"openai:codex"}, strict=True), {"codex"})
+            self.assertEqual(r.shared_pool_peers({"codex:default"}, strict=True), {"codex"})
+            self.assertEqual(r.shared_pool_peers({"anthropic:subscription"}, strict=True), {"claude"})
+            self.assertEqual(r.shared_pool_peers({"claude:default"}, strict=True), {"claude"})
+            self.assertEqual(r.shared_pool_peers({"cursor:third_party"}, strict=True),
+                             {"cursor", "cursor-grok", "cursor-cloud"})
+            self.assertEqual(r.shared_pool_peers({"opencode:go"}, strict=True), {"opencode-go", "go"})
+            self.assertEqual(r.shared_pool_peers({"zai:default"}, strict=True), {"zai"})
+            for bad_pool in ("typo-nope", "pi", "google:claude_gpt", "anthropic:fable", "cursor:grok_bot"):
+                with self.assertRaises(ValueError, msg=bad_pool):
+                    r.shared_pool_peers({bad_pool}, strict=True)
             for bad_pool in ("typo-nope", "pi"):
                 with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
                     r.main(["plan", "--kinds", "frontier", "--exclude-pool", bad_pool])
