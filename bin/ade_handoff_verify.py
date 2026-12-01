@@ -143,6 +143,25 @@ _WAKE_QUOTED_RE = re.compile(r'"([^"\n]+)"')
 # firing on ordinary prose like `Note: the phrase "example" is prose`.
 _WAKE_FIELD_LINE_RE = re.compile(r'^ {0,3}(?:[-*+]\s+|>\s*)?[A-Za-z_][A-Za-z0-9_-]{2,}:\s+"')
 
+# Interactive operator-question tool calls in native `paseo logs --json`.
+# Only the operator's answer text (never assistant-written prompts/options) enters `user_turns`.
+_QUESTION_TOOL_NAMES = frozenset({
+    "AskUserQuestion",
+    "ask_question",
+    "request_user_input",
+    "clarify",
+})
+_ASK_USER_PREFIXES = (
+    "The user answered: ",
+    "User has answered your questions: ",
+)
+_ASK_USER_TRAILER_RE = re.compile(
+    r'"\.\s+(?:Read the answers carefully|You can now continue)[^"]*$'
+)
+_ANTIGRAVITY_ANSWER_LINE_RE = re.compile(r"^A([1-9]\d*):\s*(.+)$")
+_NESTED_CANCEL_BOOL_KEYS = ("is_error", "isError", "cancelled", "canceled", "declined")
+_NESTED_OK_STATUSES = frozenset({"ok", "completed", "complete", "success", "succeeded", "accepted"})
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -287,11 +306,192 @@ def _parse_structured_records(records: Sequence[Any]) -> Tuple[List[str], List[s
     return all_parts, user_parts, has_roles, count
 
 
+def _extract_structured_answers(raw_out: Dict[str, Any]) -> List[str]:
+    """Extract operator answer strings from a structured `{answers: ...}` tool output."""
+    if "answers" not in raw_out:
+        return []
+    answers_val = raw_out["answers"]
+    extracted: List[str] = []
+    if isinstance(answers_val, dict):
+        for val in answers_val.values():
+            if isinstance(val, str):
+                if val.strip():
+                    extracted.append(val)
+            elif isinstance(val, dict):
+                nested = val.get("answers")
+                if isinstance(nested, list):
+                    for entry in nested:
+                        if isinstance(entry, str) and entry.strip():
+                            extracted.append(entry)
+                elif isinstance(val.get("answer"), str) and val["answer"].strip():
+                    extracted.append(val["answer"])
+            elif isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, str) and entry.strip():
+                        extracted.append(entry)
+    elif isinstance(answers_val, list):
+        for entry in answers_val:
+            if isinstance(entry, str) and entry.strip():
+                extracted.append(entry)
+            elif isinstance(entry, dict) and isinstance(entry.get("answer"), str) and entry["answer"].strip():
+                extracted.append(entry["answer"])
+    return extracted
+
+
+def _has_error_or_cancel(obj: Any) -> bool:
+    """Return True if a dict carries any error, cancellation, decline, or non-accept marker."""
+    if not isinstance(obj, dict):
+        return False
+    if "error" in obj and obj["error"] not in (None, False, ""):
+        return True
+    for key in _NESTED_CANCEL_BOOL_KEYS:
+        if obj.get(key):
+            return True
+    status = obj.get("status")
+    if status is not None:
+        if not isinstance(status, str) or status.strip().lower() not in _NESTED_OK_STATUSES:
+            return True
+    action = obj.get("action")
+    if action is not None:
+        if not isinstance(action, str) or action.strip().lower() != "accept":
+            return True
+    return False
+
+
+def _extract_input_questions(detail: Dict[str, Any]) -> Optional[List[str]]:
+    """Return non-empty question prompt strings from `detail.input.questions`, or None."""
+    inp = detail.get("input")
+    raw_questions = inp.get("questions") if isinstance(inp, dict) else None
+    if not isinstance(raw_questions, list) or not raw_questions:
+        return None
+    questions: List[str] = []
+    for entry in raw_questions:
+        if not isinstance(entry, dict):
+            return None
+        q_text = entry.get("question")
+        if not isinstance(q_text, str) or not q_text:
+            return None
+        questions.append(q_text)
+    return questions
+
+
+def _extract_ask_question_answers(detail: Dict[str, Any], out_text: str) -> List[str]:
+    """Extract strict sequential `A1:`..`A{N}:` answers from Antigravity `ask_question`.
+
+    Requires `detail.input.questions` and fails closed if any non-empty line is
+    indented, unanchored, duplicated, out of sequence, or exceeds `len(questions)`.
+    """
+    questions = _extract_input_questions(detail)
+    if questions is None:
+        return []
+    lines = [line for line in out_text.splitlines() if line != ""]
+    if len(lines) != len(questions):
+        return []
+    answers: List[str] = []
+    for expected_idx, line in enumerate(lines, start=1):
+        m = _ANTIGRAVITY_ANSWER_LINE_RE.match(line)
+        if m is None:
+            return []
+        if m.group(1) != str(expected_idx):
+            return []
+        ans = m.group(2).strip()
+        if not ans:
+            return []
+        answers.append(ans)
+    return answers
+
+
+def _extract_ask_user_question_answers(detail: Dict[str, Any], out_text: str) -> List[str]:
+    """Extract only operator answer spans from Claude `AskUserQuestion` output.
+
+    Anchors sequentially on each exact `detail.input.questions[i].question` string
+    so assistant-written question text (even containing `"="`) can never leak into
+    `user_turns`. Fails closed on any structural mismatch.
+    """
+    body: Optional[str] = None
+    for prefix in _ASK_USER_PREFIXES:
+        if out_text.startswith(prefix):
+            body = out_text[len(prefix) :]
+            break
+    if body is None:
+        return []
+
+    trailer = _ASK_USER_TRAILER_RE.search(body)
+    if trailer is not None:
+        body = body[: trailer.start() + 1]
+    elif not body.endswith('"'):
+        return []
+
+    questions = _extract_input_questions(detail)
+    if questions is None:
+        return []
+
+    lead = f'"{questions[0]}"="'
+    if not body.startswith(lead):
+        return []
+    pos = len(lead)
+    extracted: List[str] = []
+    for idx in range(len(questions)):
+        if idx + 1 < len(questions):
+            sep = f'", "{questions[idx + 1]}"="'
+            nxt = body.find(sep, pos)
+            if nxt == -1:
+                return []
+            ans = body[pos:nxt]
+            pos = nxt + len(sep)
+        else:
+            if not body.endswith('"') or len(body) - 1 < pos:
+                return []
+            ans = body[pos : len(body) - 1]
+        if ans.strip():
+            extracted.append(ans)
+    return extracted
+
+
+def _extract_question_tool_answers(item: Dict[str, Any]) -> List[str]:
+    """Extract operator answer strings from a completed interactive question `tool_call`.
+
+    Non-question tools, incomplete/errored/cancelled calls, and assistant-authored
+    question prompts never enter `user_turns`.
+    """
+    if item.get("type") != "tool_call":
+        return []
+    name = item.get("name")
+    if not isinstance(name, str) or name not in _QUESTION_TOOL_NAMES:
+        return []
+    if item.get("status") != "completed" or item.get("error") not in (None, False, ""):
+        return []
+    detail = item.get("detail")
+    if not isinstance(detail, dict) or _has_error_or_cancel(detail):
+        return []
+    raw_out = detail.get("output")
+    if isinstance(raw_out, dict):
+        if _has_error_or_cancel(raw_out):
+            return []
+        structured = _extract_structured_answers(raw_out)
+        if structured:
+            return structured
+    out_text = (
+        raw_out
+        if isinstance(raw_out, str)
+        else (raw_out.get("output") if isinstance(raw_out, dict) and isinstance(raw_out.get("output"), str) else "")
+    )
+    if not out_text:
+        return []
+    if name == "AskUserQuestion":
+        return _extract_ask_user_question_answers(detail, out_text)
+    if name == "ask_question":
+        return _extract_ask_question_answers(detail, out_text)
+    return []
+
+
 def _parse_paseo_logs_items(items: Sequence[Any]) -> Tuple[List[str], List[str], bool, int]:
     """Parse native `paseo logs <agent-id> --json` `items` array.
 
-    Only `type == "user_message"` string `text` entries enter `user_turns` so
-    assistant messages and tool call payloads can never establish operator rulings.
+    `type == "user_message"` string `text` entries and verified operator answer
+    spans from completed interactive question tool calls (`AskUserQuestion`,
+    `ask_question`, `request_user_input`, `clarify`) enter `user_turns`. Assistant
+    messages, question prompts, and ordinary tool payloads never establish rulings.
     """
     all_parts: List[str] = []
     user_parts: List[str] = []
@@ -314,6 +514,12 @@ def _parse_paseo_logs_items(items: Sequence[Any]) -> Tuple[List[str], List[str],
             saw_typed_msg = True
             if isinstance(text, str) and text:
                 all_parts.append(text)
+        elif itype == "tool_call":
+            q_answers = _extract_question_tool_answers(item)
+            if q_answers:
+                saw_typed_msg = True
+                all_parts.extend(q_answers)
+                user_parts.extend(q_answers)
     return all_parts, user_parts, saw_typed_msg, count
 
 
