@@ -1,5 +1,5 @@
 ### Added
-- `bin/ade-lint`: a correctness-only lint gate for any git repo (`--repo DIR`, `--list`, `--lang`), with one file per language under `lib/ade_lint/` (python today: the repo's own ruff config, else `config/lint/ruff-default.toml`). `ade-update` links it into `~/.local/bin`; see `docs/lint-gate.md`. Queued the all-languages plan and four defects in `docs/queue.md` (#PR).
+- `bin/ade-lint`: a correctness-only lint gate for any git repo (`--repo DIR`, `--list`, `--lang`), with one file per language under `lib/ade_lint/` (python today: the repo's own ruff config, else `config/lint/ruff-default.toml`). `ade-update` links it into `~/.local/bin`; see `docs/lint-gate.md`. Queued the all-languages plan and reported follow-ups in `docs/queue.md` (#PR).
 
 ### Changed
 - The CI lint step runs `bin/ade-lint` instead of `bin/py-lint`; `bin/py-lint` stays as the alias for this repo with the same flags, sharing the file discovery. A test now keeps `ruff.toml` the only ruff config tracked here (#PR).
