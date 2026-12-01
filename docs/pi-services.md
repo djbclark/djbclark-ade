@@ -173,9 +173,13 @@ The operator authorized manual Pi selection of the primary ClinePass account.
 built-in OpenAI Chat Completions streamer against `https://api.cline.bot/api/v1`.
 It resolves `CLINE_API_KEY` through `sudo-secretspec` at request time. No key is
 stored in settings or source. The operator subsequently authorized the second
-account: provider `clinepass-t-e` resolves only `CLINE_PASS_KEY_2_TE`. Select
-`clinepass-t-e/cline-pass/deepseek-v4.1-flash` for that account. Both provider
-identities persist in session history; neither switches accounts automatically.
+account: provider `clinepass-t-e` resolves only `CLINE_PASS_KEY_2_TE`, and the
+third account (`2026-12-01`, `#1159`) adds provider `clinepass-dclark-us`
+resolving only `CLINE_API_KEY_DCLARKUS` (all mapped to the `clinepass` pool by
+`route_agent.py`'s `clinepass-*` prefix check). Select
+`clinepass-t-e/cline-pass/deepseek-v4.1-flash` or
+`clinepass-dclark-us/cline-pass/deepseek-v4.1-flash` for those accounts. All three provider
+identities persist in session history; none switches accounts automatically.
 The t-e account also passed native read/write tools and a saved-session
 continuation using DeepSeek V4.1 Flash.
 Missing credentials, authentication failures and exhausted balance are visible
