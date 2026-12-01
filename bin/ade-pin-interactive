@@ -92,7 +92,7 @@ def _load_succession():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module
@@ -105,7 +105,7 @@ def has_completed_handoff(aid: str) -> bool:
         return False
     try:
         return mod.successor_of(aid) is not None
-    except Exception:
+    except Exception:  # noqa: BLE001 - any successor-lookup failure answers True, unchanged
         # Fail safe: an unreadable/cyclic succession ledger should not cause us to pin a possibly-retired lead.
         return True
 
@@ -217,7 +217,7 @@ def _load_paseo_client():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module

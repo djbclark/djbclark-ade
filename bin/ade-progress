@@ -131,7 +131,7 @@ def ny(ts: float | None) -> str:
         from zoneinfo import ZoneInfo
         d = datetime.fromtimestamp(ts, ZoneInfo("America/New_York"))
         return f"{d:%a %b %d %I:%M %p}".replace(" 0", " ")
-    except Exception:
+    except (ImportError, KeyError, ValueError, OverflowError, OSError, TypeError):
         return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 

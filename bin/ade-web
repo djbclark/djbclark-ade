@@ -62,7 +62,7 @@ def public_addresses(host, port):
         return rows
     except Failure:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails closed: any resolver or address failure, including the guard's own Failure, is the one opaque refusal
         raise Failure('target resolution failed') from None
 
 
@@ -195,7 +195,7 @@ class Web:
             raise Failure('HTTP ' + str(exc.code)) from None
         except Failure:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - fails closed: any transport, decode or size-limit failure is the one opaque 'request failed'
             raise Failure('request failed') from None
 
     def structured(self, url, data=None, key=None):
@@ -291,7 +291,7 @@ class Web:
                 elif selected is None:
                     selected = copy
                     if not check: break
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - provider boundary: any provider failure is recorded and the next provider is tried
                 # Never surface provider bodies, URLs, keys, or subprocess stderr.
                 error = str(exc) if isinstance(exc, Failure) else 'provider failed'
                 self.attempts.append({'provider': provider, 'status': 'failed', 'error': error})

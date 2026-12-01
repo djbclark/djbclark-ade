@@ -79,7 +79,7 @@ def load_fold():
         mod = types.ModuleType("changelog_fold_for_release_ready")
         mod.__file__ = str(cand)
         exec(compile(cand.read_text(encoding="utf-8"), str(cand), "exec"), mod.__dict__)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the optional changelog-fold helper is exec'd from disk: any failure means unavailable
         return None
     if not callable(getattr(mod, "parse_fragment", None)) or not callable(getattr(mod, "merge", None)):
         return None

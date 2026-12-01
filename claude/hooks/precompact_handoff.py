@@ -70,13 +70,13 @@ def _read_pending_hard_handoff(session_id):
             if _is_int(v) and v >= 0
         ]
         return True, (max(candidates) if candidates else 0)
-    except Exception:
+    except Exception:  # noqa: BLE001 - hook fails open: unreadable nudge state means no nudge
         return False, None
     finally:
         if fd is not None:
             try:
                 os.close(fd)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort close inside a hook
                 pass
 
 
@@ -89,7 +89,7 @@ def _safe_slug(value):
             digest = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:8]
             slug = f"{slug[:80]}-{digest}"
         return slug
-    except Exception:
+    except Exception:  # noqa: BLE001 - a value that cannot be slugged falls back to 'root'
         return "root"
 
 
@@ -107,7 +107,7 @@ def _git_root(directory):
             if parent == current:
                 break
             current = parent
-        except Exception:
+        except Exception:  # noqa: BLE001 - the repo-root walk stops at any filesystem error
             break
     return None
 
@@ -121,7 +121,7 @@ def _load_ops_paths():
                     sys.path.insert(0, str(cand))
                 import ade_ops_paths  # noqa: PLC0415
                 return ade_ops_paths
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional helper import: any failure means the default paths
         return None
     return None
 
@@ -155,7 +155,7 @@ def resolve_workspace(directory):
             task_path = "root" if d == root else str(d.relative_to(root))
             return _safe_slug(root.name), _safe_slug(task_path)
         return "no-git", _safe_slug(str(d))
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unresolvable directory falls back to no-git/root
         return "no-git", "root"
 
 
@@ -164,18 +164,18 @@ def run_git(args, cwd):
         out = subprocess.run(["git", *args], cwd=cwd,
                              capture_output=True, text=True, timeout=10, check=False)
         return out.stdout.strip() if out.returncode == 0 else ""
-    except Exception:
+    except Exception:  # noqa: BLE001 - a git probe that fails for any reason reads as empty output
         return ""
 
 
 def hook_main():
     try:
         raw = sys.stdin.read()
-    except Exception:
+    except Exception:  # noqa: BLE001 - unreadable stdin reads as empty
         raw = ""
     try:
         data = json.loads(raw) if raw.strip() else {}
-    except Exception:
+    except Exception:  # noqa: BLE001 - unparsable hook input reads as empty
         data = {}
 
     resolved = resolve_workspace(os.getcwd())
@@ -190,7 +190,7 @@ def hook_main():
     state_dir = STATE_ROOT / repo / task
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - state dir unavailable: skip the sidecar; a hook must never block compaction
         return
 
     session_id = data.get("session_id", "unknown")
@@ -242,11 +242,11 @@ def hook_main():
         with os.fdopen(fd, "w") as f:
             f.write(body)
         os.replace(tmp, sidecar)
-    except Exception:
+    except Exception:  # noqa: BLE001 - sidecar write failed: drop the temp file; a hook must never block compaction
         if tmp:
             try:
                 os.unlink(tmp)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort temp-file cleanup
                 pass
         return
 
@@ -264,7 +264,7 @@ def hook_main():
                 subprocess.Popen(
                     [str(venv_py), str(enricher), str(sidecar), transcript],
                     stdout=log, stderr=log, start_new_session=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - the enricher launch is best effort; a hook must never block compaction
             pass
 
 
@@ -279,6 +279,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception:  # noqa: BLE001 - top-level guard: a precompact hook failure must never block compaction
         pass
     sys.exit(0)

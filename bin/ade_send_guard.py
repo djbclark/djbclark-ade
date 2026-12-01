@@ -415,7 +415,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             if record.get("Archived") is not False:
                 return Decision(REFUSE, target, "enrolled owner is archived or unavailable")
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
         return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback")
     sender = (env.get(SENDER_ENV) or "").strip()

@@ -3209,7 +3209,7 @@ def admit_caller():
             if not inline and _CALLER_OK.match(script):
                 name = script
         return name if _CALLER_OK.match(name) else ""
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort caller detection: any failure logs no caller name
         return ""
 
 
@@ -3233,7 +3233,7 @@ def admit_log(rec, lim, caller, wait):
     """Log one admit result; never raises (the entry is built inside the try too)."""
     try:
         admit_log_append(admit_log_entry(rec, lim, caller, wait))
-    except Exception:
+    except Exception:  # noqa: BLE001 - the admit log is best effort and must never fail an admit
         pass
 
 
@@ -3266,7 +3266,7 @@ def admit_log_append(entry):
                     data = data[os.write(fd, data):]
         finally:
             os.close(fd)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the admit log append is best effort: a lock or disk problem must not fail an admit
         pass
 
 

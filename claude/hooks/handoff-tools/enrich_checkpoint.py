@@ -39,7 +39,7 @@ def transcript_text(path):
         for line in Path(path).read_text(errors="replace").splitlines():
             try:
                 obj = json.loads(line)
-            except Exception:
+            except Exception:  # noqa: BLE001 - skip any unparsable transcript line (a deeply nested one raises RecursionError, not ValueError)
                 continue
             msg = obj.get("message") or {}
             role = msg.get("role") or obj.get("type") or "?"
@@ -50,7 +50,7 @@ def transcript_text(path):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "text":
                         pieces.append(f"[{role}] {b.get('text', '')}")
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort enrichment: any failure returns an empty summary and the handoff proceeds without it
         return ""
     return "\n".join(pieces)[-MAX_CHARS:]
 

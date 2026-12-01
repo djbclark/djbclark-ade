@@ -1081,5 +1081,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:  # fail open: a gate bug must never wedge an agent
+    except Exception:  # noqa: BLE001 - fail open: a gate bug must never wedge an agent
         sys.exit(0)

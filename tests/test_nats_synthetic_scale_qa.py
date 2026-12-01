@@ -89,7 +89,7 @@ class _MockDaemonIPC:
                 inp = req.get("input") or {}
                 res = self._dispatch(cmd, inp)
                 conn.sendall((json.dumps({"ok": True, "result": res}) + "\n").encode())
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fake coordination server: map any dispatch failure to an error code, as the real one does
                 code = exc.args[0] if exc.args else "UNKNOWN"
                 conn.sendall((json.dumps({"ok": False, "error": {"code": str(code)}}) + "\n").encode())
 

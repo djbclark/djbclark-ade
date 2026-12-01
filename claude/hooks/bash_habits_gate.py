@@ -1767,7 +1767,7 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
             while data:
                 data = data[os.write(wfd, data):]
             status = 0
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - forked checker child: report any failure, even SystemExit, then os._exit so the parent never hangs (it denies on a dead child)
             import traceback
             traceback.print_exc()
         finally:

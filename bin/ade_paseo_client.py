@@ -1007,7 +1007,7 @@ class _StdlibWebSocket:
             try:
                 self._sock.settimeout(min(1.0, self.timeout))
                 self._send_frame(0x8, struct.pack("!H", 1000))
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort close frame on a socket that may already be dead
                 pass
             try:
                 self._sock.close()

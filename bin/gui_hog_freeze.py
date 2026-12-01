@@ -52,7 +52,7 @@ def clock_text(ts, now, zone=CLOCK_ZONE):
     try:
         from zoneinfo import ZoneInfo
         tz, mark = ZoneInfo(zone), ""
-    except Exception:   # no tz database, or a bad name: say so rather than lie about the zone
+    except (ImportError, KeyError, ValueError, OSError, TypeError):   # no tz database, or a bad name: say so rather than lie about the zone
         tz, mark = timezone.utc, " UTC"
     try:
         if abs(float(ts) - float(now)) > CLOCK_SPAN_S:   # a timed freeze is at most 24 h; anything far off is a hand-edited file: show no time

@@ -118,7 +118,7 @@ def _registry_lock(state_dir):
                         meta = json.loads(lock_path.read_text(encoding="utf-8"))
                         if not _pid_alive(meta.get("pid")):
                             dead = True
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - unreadable or corrupt lock metadata reads as a dead holder, unchanged
                         dead = True
                 if dead:
                     with contextlib.suppress(OSError):
@@ -168,7 +168,7 @@ def _merge_enrolled_registry(value):
             reg = json.load(fh)
     except CoordinationError:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - coordination boundary: any failure is the opaque INVALID_ENROLLMENT_OR_GENERATION
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
     if (
         not isinstance(reg, dict)
@@ -246,7 +246,7 @@ def config(*, include_registry=True):
         if marker.exists():
             try:
                 path = json.loads(marker.read_text())["config"]
-            except Exception:
+            except Exception:  # noqa: BLE001 - coordination boundary: any failure is the opaque ENROLLMENT_MARKER_INVALID
                 raise CoordinationError("ENROLLMENT_MARKER_INVALID") from None
         else:
             return None
@@ -265,7 +265,7 @@ def config(*, include_registry=True):
             if binding["role_id"] not in value["roles"] or not binding["resources"] or not all(isinstance(path,str) and Path(path).is_absolute() for path in binding["resources"]):
                 raise ValueError()
         return value
-    except Exception:
+    except Exception:  # noqa: BLE001 - coordination boundary: any failure is the opaque INVALID_ENROLLMENT_OR_GENERATION
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
 
 def metric(command, elapsed, request_bytes, response_bytes, **counts):
@@ -297,7 +297,7 @@ def _release_id():
         build = json.loads((runtime_root() / "ade-runtime-build.json").read_text())
         val = build.get("source_head")
         return val if isinstance(val, str) and val else None
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unreadable build record means an unknown source head
         return None
 
 
@@ -417,7 +417,7 @@ def _socket_call(state_dir, command, body, *, cfg, timeout_s):
         return data.get("result")
     except (_SocketUnavailable, CoordinationError):
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - coordination boundary: any socket failure is the opaque UNKNOWN_COORDINATION_OUTCOME (UNKNOWN before the send)
         raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME" if sent else "UNKNOWN") from None
     finally:
         sock.close()
@@ -487,7 +487,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
             return data.get("result")
         except CoordinationError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - coordination boundary: any helper failure is the opaque UNKNOWN_COORDINATION_OUTCOME
             raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME") from None
     if command == "daemon stats":
         try:
@@ -927,7 +927,7 @@ def queue_pending_assignment(cfg, role_id, worker_id, message_id):
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, list):
                     items = raw
-            except Exception:
+            except Exception:  # noqa: BLE001 - an unreadable or malformed ledger reads as empty
                 items = []
         if not any(
             isinstance(e, dict)
@@ -955,7 +955,7 @@ def flush_pending_assignments(cfg):
             return 0
         try:
             items = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unreadable or malformed ledger counts as zero entries
             return 0
         if not isinstance(items, list) or not items:
             return 0
@@ -981,7 +981,7 @@ def flush_pending_assignments(cfg):
         with _registry_lock(cfg["state_dir"]):
             try:
                 latest = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except Exception:  # noqa: BLE001 - an unreadable or malformed record reads as absent
                 latest = None
             if isinstance(latest, list):
                 next_items = [

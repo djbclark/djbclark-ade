@@ -1020,7 +1020,7 @@ def rg_live_types() -> dict:
                     return {}       # an rg that floods its answer is ignored whole: the static map stands alone
                 out[name.strip()] = globs
         return out
-    except Exception:
+    except Exception:  # noqa: BLE001 - the live rg type list is optional: any failure leaves the static map alone
         return {}
 
 
@@ -2001,7 +2001,7 @@ def check(payload: dict, policy: Policy):
 def notice(msg: str) -> None:
     try:
         sys.stderr.write("secret-read-gate: %s; allowing (fail open)\n" % msg)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the fail-open notice itself is best effort
         pass
 
 
@@ -2018,12 +2018,12 @@ def main() -> int:
         payload = json.loads(sys.stdin.read())
         if not isinstance(payload, dict):
             raise ValueError("not an object")
-    except Exception:
+    except Exception:  # noqa: BLE001 - documented fail open: unreadable hook input is allowed with a notice
         notice("unreadable hook input")
         return 0
     try:
         policy = load_policy()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - documented fail open: an unusable policy is allowed with a notice
         notice("policy %s unusable (%s)" % (policy_path(), type(e).__name__))
         return 0
     _DEADLINE[0] = time.monotonic() + BUDGET_S
@@ -2039,7 +2039,7 @@ def main() -> int:
             % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if isinstance(cmd, str) and "<<" in cmd
                else "", DOC))
         return 2
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - documented fail open: an internal checker error is allowed with a notice and never wedges an agent
         notice("internal error (%s: %s)" % (type(e).__name__, str(e)[:120]))
         return 0
     if not hit:
@@ -2055,6 +2055,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         code = main()
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - top-level fail open: even SystemExit or KeyboardInterrupt out of main() allows the call
         code = 0
     sys.exit(code)

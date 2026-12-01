@@ -89,7 +89,7 @@ def load_fold():
         if not callable(getattr(mod, "parse_fragment_text", None)):
             return None
         return mod
-    except Exception:
+    except Exception:  # noqa: BLE001 - the optional changelog-fold helper is exec'd from disk: any failure means unavailable
         return None
 
 
@@ -117,7 +117,7 @@ def parse_fragment(fold, label, text):
         try:
             sections, _problems = fold.parse_fragment_text(label, text)
             return sections
-        except Exception:
+        except Exception:  # noqa: BLE001 - a fragment the helper cannot parse is skipped
             pass
     return local_sections(text)
 

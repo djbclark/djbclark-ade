@@ -108,7 +108,7 @@ def parse_timestamp(s: str) -> float | None:
         return None
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except Exception:
+    except (ValueError, OverflowError, OSError):
         return None
 
 

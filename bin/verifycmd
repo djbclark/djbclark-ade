@@ -241,7 +241,7 @@ def bg_bin() -> str | None:
         found_path = ade_ops_paths.find_bgrun(include_bg=True)
         if found_path is not None:
             return str(found_path)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional helper: any failure falls through to the default lookup
         pass
     for name in ("bgrun", "bg"):
         found = shutil.which(name)

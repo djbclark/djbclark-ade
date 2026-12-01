@@ -1127,7 +1127,7 @@ def main(argv=None):
         return run(argv)
     except SystemExit:
         raise
-    except Exception as e:  # exit 1 means "errors found"; a broken run must never look like it
+    except Exception as e:  # noqa: BLE001 - exit 1 means errors found; a broken run must never look like it
         print("%s: internal error: %s" % (TOOL, type(e).__name__), file=sys.stderr)
         return 2
 

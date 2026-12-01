@@ -18,7 +18,7 @@ def native(argv):
         data=json.loads(result.stdout)
         if result.returncode not in (0,5):raise ValueError()
         return data
-    except Exception:
+    except Exception:  # noqa: BLE001 - coordination boundary: any native failure is the opaque WAKE_NATIVE_OUTCOME_UNKNOWN
         raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN") from None
 
 def database(cfg):
@@ -95,14 +95,14 @@ def wake(cfg,role,*,protocol=call,native_call=native):
             try:
                 answer=native_call(["send","--json","--no-wait",target,"--prompt",prompt])
                 if answer.get("status") not in ("queued","sent","completed"):raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN")
-            except Exception:
+            except Exception:  # noqa: BLE001 - an unconfirmed wake send is reported unknown-no-retry and never retried
                 return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False}
             receipt={"native_status":answer["status"]}
             with db:db.execute("UPDATE wakes SET status='ACCEPTED_UNCONFIRMED',result=? WHERE id=?",(json.dumps(receipt),wake_id))
             metric("inbox wake",time.monotonic()-started,len(prompt.encode()),0,wake_calls=1)
             try:
                 protocol("shared-operation reconcile",{"snapshot":current,"id":wake_id,"state":"SUCCEEDED","result":receipt,"evidence":{"native_acceptance":answer["status"],"wake_id":wake_id}},cfg=cfg)
-            except Exception:return {"status":"accepted-ledger-unknown","wake_id":wake_id,"processed":False}
+            except Exception:return {"status":"accepted-ledger-unknown","wake_id":wake_id,"processed":False}  # noqa: BLE001 - an unconfirmed ledger write after an accepted send is reported accepted-ledger-unknown
             with db:db.execute("UPDATE wakes SET status='ACCEPTED' WHERE id=?",(wake_id,))
             return {"status":"accepted","wake_id":wake_id,"native_status":answer["status"],"processed":False}
         finally:db.close()

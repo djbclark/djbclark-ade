@@ -218,7 +218,7 @@ class FakeUnixPaseoDaemon:
                 buf.extend(c)
             body = bytes(buf[:clen])
             self._handle_http(conn, method, path, headers, body)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fake server thread: a client dropping the connection in any way just ends the handler
             pass
         finally:
             try:

@@ -389,7 +389,7 @@ class Journal:
             result = adapters.reserve(context, intent)
             if type(result) is not BeginResult or result.status not in {'held', 'busy'}:
                 raise ContractError('native begin uncertain')
-        except Exception:
+        except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure journals reservation_unknown (fails closed)
             row['state'] = 'reservation_unknown'
             self.write(row)
             return None
@@ -444,7 +444,7 @@ class Journal:
             outcome = adapters.reuse(context, intent, original_context, original_intent)
             if type(outcome) is not BeginResult or outcome.status != 'held':
                 raise ContractError('same held owner unconfirmed')
-        except Exception:
+        except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure journals reservation_unknown (fails closed)
             row['state'] = 'reservation_unknown'
             self.write(row)
             return None
@@ -466,7 +466,7 @@ class Journal:
                 raise ContractError('release acknowledgement uncertain')
             settled = dict(row, state='runtime_verified', candidate=None, transaction=None)
             self.write(settled)
-        except Exception:
+        except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure journals release_uncertain (fails closed)
             row['state'] = 'release_uncertain'
             self.write(row)
             return Result('release_uncertain', 'release_not_acknowledged', row['generation'])
@@ -509,7 +509,7 @@ class Journal:
             try:
                 # Initial authority checks happen inside _begin's read-only prepare binding.
                 started = self._begin(row, adapters, context, policy)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - adapter or journal failure holds with a bounded reason (fails closed)
                 return result('hold' if row['state'] == 'runtime_verified' else 'recovery_required', str(error) if isinstance(error, ContractError) else 'reservation_prepare_failed')
             if started is None: return result('recovery_required', 'reservation_unknown')
             if started is False: return result('hold', 'busy')
@@ -536,7 +536,7 @@ class Journal:
                     raise ContractError('runtime or retained artifact mismatch')
                 committed = dict(row, state='verified_held', verified=target, baseline=previous)
                 self.write(committed)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - adapter or journal failure journals recovery_required with a bounded reason (fails closed)
                 row['state'] = 'reservation_unknown' if native_started else 'recovery_required'
                 self.write(row)
                 return result('recovery_required', str(error) if isinstance(error, ContractError) else 'callback_or_journal_failure')
@@ -568,7 +568,7 @@ class Journal:
                 return result('hold', 'same_held_outcome_not_confirmed')
             try:
                 started = self._reuse(row, adapters, context) if same_held else self._begin(row, adapters, context)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - adapter or journal failure holds with a bounded reason (fails closed)
                 return result('hold', str(error) if isinstance(error, ContractError) else 'reservation_prepare_failed')
             if started is None: return result('recovery_required', 'reservation_unknown')
             if started is False: return result('hold', 'busy')
@@ -587,7 +587,7 @@ class Journal:
                                  baseline=None if kind == 'verified-rollback' else row['baseline'],
                                  promotion_hold=row['promotion_hold'] or kind == 'verified-rollback')
                 self.write(committed)
-            except Exception:
+            except Exception:  # noqa: BLE001 - adapter or journal failure journals reservation_unknown (fails closed)
                 row['state'] = 'reservation_unknown'
                 self.write(row)
                 return result('recovery_required', 'recovery_failed')
@@ -608,7 +608,7 @@ class Journal:
                     raise ContractError('resume not authorized')
                 if any(adapters.authority(op, c.target) is not True for op in ('resume', 'verify')) or adapters.retained(c.target) is not True or adapters.observe() != c.target:
                     raise ContractError('resume revoked')
-            except Exception:
+            except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure denies the resume (fails closed)
                 return Result('hold', 'resume_not_authorized', row['generation'])
             row.update(generation=c.generation, promotion_hold=False)
             self.write(row)
@@ -637,7 +637,7 @@ class Journal:
                     raise ContractError('matched authorized idle not proven')
                 if any(adapters.authority(op, c.target) is not True for op in ('reconcile-release', 'verify')) or adapters.retained(c.target) is not True or adapters.observe() != c.target or adapters.verify(c.target) is not True:
                     raise ContractError('release reconciliation revoked')
-            except Exception:
+            except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure keeps release reconciliation required (fails closed)
                 return result('hold', 'release_reconciliation_required')
             row.update(state='runtime_verified', candidate=None, transaction=None, generation=c.generation)
             self.write(row)

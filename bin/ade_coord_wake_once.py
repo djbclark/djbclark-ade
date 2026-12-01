@@ -43,11 +43,11 @@ def main() -> int:
             try:
                 cur = coord.call("role get", {"role_id": args.role}, cfg=cfg)
                 res = {**res, "owner_agent": cur["record"]["owner"]["agent"]}
-            except Exception:
+            except Exception:  # noqa: BLE001 - the owner lookup is an optional annotation of the result
                 pass
         print(json.dumps({"ok": True, "result": res}))
         return 0
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes an opaque JSON error code, never a traceback
         code = str(error) if isinstance(error, coord.CoordinationError) else "UNKNOWN"
         print(json.dumps({"ok": False, "error": {"code": code}}))
         return 1

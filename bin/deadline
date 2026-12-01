@@ -1280,7 +1280,7 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
                     results.append({"name": name, "action": "ok (gone since the scan)"})
                     continue
                 results.append({"name": name, "action": step(fresh, dry), "state": fresh.get("state")})
-        except Exception as e:   # one bad record never stops the pass
+        except Exception as e:  # noqa: BLE001 - one bad record never stops the pass
             results.append({"name": name, "action": f"error: {type(e).__name__}: {e}"})
     if not dry:
         try:
@@ -1291,7 +1291,7 @@ def sweep_once(dry: bool, agents: bool, agents_now: bool) -> list[dict]:
         try:
             for line in agent_dispatch(agents_now, dry):
                 results.append({"name": "(agents)", "action": line})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - a failing agent-dispatch pass is reported in the results, not raised
             results.append({"name": "(agents)", "action": f"error: {type(e).__name__}: {e}"})
     return results
 

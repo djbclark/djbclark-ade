@@ -409,7 +409,7 @@ class PtySession:
                 for signum in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these; exec would pass that on
                     signal.signal(signum, signal.SIG_DFL)
                 os.execve(self.argv[0], self.argv, env)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - forked child before exec: report any failure, even SystemExit, then exit
                 os.write(2, f"{PROG}: exec failed: {exc}\n".encode())
             os._exit(127)
 
@@ -924,7 +924,7 @@ def run(args):
         result["status"], result["error"] = "timeout", str(exc)
     except (WorkerError, Interrupted, OSError) as exc:
         result["error"] = str(exc)
-    except Exception as exc:  # still clean up and leave a result for the waiting caller
+    except Exception as exc:  # noqa: BLE001 - still clean up and leave a result for the waiting caller
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         for signum in previous:  # cleanup is bounded; a second signal must not leave the child behind
@@ -936,7 +936,7 @@ def run(args):
                     result["screen_tail"] = tail
             try:
                 session.close(graceful=find_transcript(session_id) is not None)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a cleanup failure is recorded in the result, never raised
                 session.cleanup_error = f"{type(exc).__name__}: {exc}"
             result["terminal_id"] = session.terminal_id
             if session.cleanup_error:

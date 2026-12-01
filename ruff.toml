@@ -2,7 +2,7 @@
 # bin/post-edit-check stays the narrow edit-time hook; this file is the CI counterpart. See docs/post-edit-check.md.
 
 [lint]
-select = ["E9", "F", "B", "PLE", "PLW1510"]
+select = ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
 
 [lint.per-file-ignores]
 # pytest fixture imports (`from conftest import fixture`, then used as a parameter name) look like redefinitions.

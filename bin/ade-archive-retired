@@ -106,7 +106,7 @@ def _load_succession():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module
@@ -121,7 +121,7 @@ def handoff_successor(aid: str) -> str | None:
         return None
     try:
         succ = mod.successor_of(aid)
-    except Exception:
+    except Exception:  # noqa: BLE001 - any successor-lookup failure returns None, unchanged
         return None
     return succ if isinstance(succ, str) and UUID_RE.fullmatch(succ) else None
 
@@ -417,7 +417,7 @@ def _load_paseo_client():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module

@@ -8,7 +8,7 @@ import json, os, sys
 
 try:
     data = json.load(sys.stdin)
-except Exception:
+except Exception:  # noqa: BLE001 - hook fails open: unreadable stdin means do nothing
     sys.exit(0)
 
 root = data.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
@@ -18,7 +18,7 @@ if not os.path.isfile(path):
 try:
     with open(path) as f:
         doc = json.load(f)
-except Exception:
+except Exception:  # noqa: BLE001 - hook fails open: an unreadable or malformed config means do nothing
     sys.exit(0)
 servers = doc.get("mcpServers") if isinstance(doc, dict) else None
 entry = servers.get("graft") if isinstance(servers, dict) else None

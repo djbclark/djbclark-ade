@@ -282,7 +282,7 @@ def main(argv):
             problems.extend(check_file(f, budget))
     except OutOfBudget:
         return 0
-    except Exception:  # a checker bug must never block an edit
+    except Exception:  # noqa: BLE001 - a checker bug must never block an edit
         return 0
     if not problems:
         return 0

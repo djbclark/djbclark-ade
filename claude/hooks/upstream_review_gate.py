@@ -959,7 +959,7 @@ def main() -> None:
             check_mcp(tool, tin)
     except Finding as f:
         deny(str(f))
-    except Exception as exc:                            # a bug must never block an unrelated command
+    except Exception as exc:  # noqa: BLE001 - a bug must never block an unrelated command (fail open, reported on stderr)
         print("upstream_review_gate: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
     sys.exit(0)
 

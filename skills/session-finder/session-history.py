@@ -233,7 +233,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             enumerate_entries = reader.sessions
         try:
             entries = iter(enumerate_entries())
-        except Exception:
+        except Exception:  # noqa: BLE001 - reader boundary: a reader that cannot enumerate is counted skipped and the others continue
             stats[reader.AGENT] = dict(seen=0, updated=0, skipped=1)
             continue
         while True:
@@ -241,7 +241,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                 entry = next(entries)
             except StopIteration:
                 break
-            except Exception:
+            except Exception:  # noqa: BLE001 - a malformed source can end a reader's generator: keep existing records and continue
                 # A malformed source can end a reader's generator. Keep every
                 # existing record and continue with the other client readers.
                 skipped += 1
@@ -265,7 +265,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
                         value.encode("utf-8")
                     for _, text in messages:
                         text.encode("utf-8")
-            except Exception:
+            except Exception:  # noqa: BLE001 - a session that fails to load or encode is counted skipped
                 skipped += 1
                 continue
             if not messages:

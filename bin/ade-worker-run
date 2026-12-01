@@ -1307,7 +1307,7 @@ def launch(opts, rest: list[str]) -> int:
     try:
         coord_mod = _coord()
         lead_role = coord_mod.role_for(lead)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - NATS enrollment is optional: only a CoordinationError refuses the launch, any other failure means not enrolled
         if coord_mod is not None and isinstance(exc, coord_mod.CoordinationError):
             raise Refused(f"NATS coordination lookup failed for {lead}: {exc}") from None
     if lead_role:
@@ -1548,7 +1548,7 @@ def launch(opts, rest: list[str]) -> int:
                 expected_owner=lead,
             )
             out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignment": assign_res})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - post-launch NATS assignment is best effort: warn and keep the launch result
             # Never hide or drop a live paid worker after `paseo run` succeeded.
             sys.stderr.write(f"ade-worker-run: warning: NATS worker assignment deferred/failed for {agent_id} ({lead_role}): {exc}\n")
             out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignmentError": str(exc)})

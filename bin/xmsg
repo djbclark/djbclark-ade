@@ -308,7 +308,7 @@ def cmd_herdr_bind(args: argparse.Namespace) -> int:
             title=args.title,
             fresh=bool(args.fresh),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a herdr bind failure of any kind is reported and exits EXIT_FAILED
         print(f"xmsg: herdr-bind failed: {exc}", file=sys.stderr)
         return EXIT_FAILED
     if args.as_json:
@@ -331,7 +331,7 @@ def to_paseo(
     if not my_id and from_herdr:
         try:
             bound = bind_herdr_agent(self_pane=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a herdr bind failure of any kind is reported and exits EXIT_FAILED
             print(f"xmsg: --from-herdr bind failed: {exc}", file=sys.stderr)
             return EXIT_FAILED
         my_id = str(bound["agentId"])

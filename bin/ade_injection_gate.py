@@ -167,7 +167,7 @@ def network_worker() -> int:
             return 3
         sys.stdout.buffer.write(data)
         return 0
-    except Exception:
+    except Exception:  # noqa: BLE001 - any transport or parse failure is exit 3 (classifier unavailable)
         return 3
 
 

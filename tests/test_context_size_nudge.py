@@ -397,7 +397,7 @@ def test_interleaved_runs_preserve_other_session_flags(box, monkeypatch):
     def run():
         try:
             box.hook.main()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - worker thread: collect any BaseException for the main thread to assert on
             failures.append(exc)
         finally:
             if threading.current_thread().name == "writer-a":
@@ -461,7 +461,7 @@ def test_concurrent_state_writers_never_share_temporary_file(box, monkeypatch):
     def save(value):
         try:
             box.hook._save_state(value)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - worker thread: collect any BaseException for the main thread to assert on
             failures.append(exc)
 
     long_state, short_state = {"long": "x" * 1000}, {"short": True}

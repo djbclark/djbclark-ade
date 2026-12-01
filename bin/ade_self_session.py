@@ -2923,7 +2923,7 @@ class Service:
                         'content_sha256': res.get('content_sha256'),
                         'captured_at': res.get('captured_at'),
                     }
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - optional transcript capture: any failure is recorded as status=error and the handoff continues
                 info = {'status': 'error', 'error': bounded(f'{type(error).__name__}: {error}', 240)}
             if info.get('status') == 'error':
                 cmd_parts = []
