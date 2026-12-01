@@ -1,0 +1,2 @@
+### Added
+- Support dynamic stream-backed role, alias, worker assignment, and claim resource enrollment on `ADE_COORD_V1` (`ade.v1.{alias,assignment,claim}`), cooperative `<state_dir>/enrolled_registry.json` fail-closed projection merge, `bin/ade-coord role enroll|update-policy|assign-worker|bind-resources`, `bin/ade-coord inbox pull|ack`, `bin/ade-worker-run` automatic `assign-worker` with offline queueing, and `bin/ade_claims.py new --bind-role` / `reconcile-binding` (#1135).

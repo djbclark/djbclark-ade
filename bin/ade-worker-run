@@ -79,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import uuid
 from typing import NamedTuple
 
 import ade_claims
@@ -88,6 +89,24 @@ import ade_ws_names as wsn
 
 ROOT = Path(__file__).resolve().parents[1]
 FOOTER = ROOT / "docs/dispatch-footer.md"
+
+
+def _coord():
+    import importlib.util
+    path = Path(__file__).resolve().with_name("ade_coord.py")
+    name = "ade_coord"
+    found = sys.modules.get(name)
+    if found is not None and Path(found.__file__).resolve() == path:
+        return found
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
 # `paseo run` flags that take a value, and boolean ones: the brief is the last argument only when what precedes it shows so.
 VALUE_FLAGS = ("--provider", "--model", "-m", "--mode", "--title", "--thinking", "--label", "--image", "--wait-timeout", "--base",
                "--branch", "--new-branch", "--worktree-mode", "--worktree-slug", "--pr-number", "--forge", "--env", "-e",
@@ -1082,13 +1101,14 @@ def reserve_report(values: dict[str, str]) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-def add_footer_values(rest: list[str], values: dict[str, str], created: bool = False) -> list[str]:
+def add_footer_values(rest: list[str], values: dict[str, str], created: bool = False, msg_id: str | None = None) -> list[str]:
     """Append the `Footer values:` line after the footer pointer, so the worker never meets an unfilled {report} / {done} / {lead}.
     `created`: ade-worker-run reserves the report file (`STATUS: working`), so the line says to Read it before overwriting it (Claude
     Code refuses a Write to an existing file the worker has not read)."""
     line = (f"{VALUES_MARK} " + "; ".join(f"{{{k}}} = {v}" for k, v in values.items())
             + ". Use these wherever the footer says {report}, {done}, {lead}, {inbox} or {replies}."
-            + (" The {report} file already exists with `STATUS: working`: Read it, then overwrite it (footer item 1)." if created else ""))
+            + (" The {report} file already exists with `STATUS: working`: Read it, then overwrite it (footer item 1)." if created else "")
+            + (f" Wait-free NATS assignment: pass --msg-id {msg_id} to completion-notice --send." if msg_id else ""))
     return [*rest[:-1], f"{rest[-1]}\n\n{line}"]
 
 
@@ -1282,6 +1302,30 @@ def launch(opts, rest: list[str]) -> int:
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
     check_caller(lead, opts.on_behalf_of_lead)
+    coord_mod = None
+    lead_role = None
+    coord_msg_id = None
+    try:
+        coord_mod = _coord()
+        lead_role = coord_mod.role_for(lead)
+    except Exception as exc:
+        if coord_mod is not None and isinstance(exc, coord_mod.CoordinationError):
+            raise Refused(f"NATS coordination lookup failed for {lead}: {exc}") from None
+    if lead_role:
+        # Preflight ownership/state before launching a paid worker. Transient broker unavailability
+        # is allowed because post-launch assignment can queue locally into pending_assignments.json.
+        try:
+            snap = coord_mod.snapshot(lead_role)
+            cfg_coord = coord_mod.config() or {}
+            ident = cfg_coord.get("identity") or {}
+            owner = snap["record"]["owner"]
+            if owner.get("host") != ident.get("host") or owner.get("server") != ident.get("server") or owner.get("agent") != lead:
+                raise Refused(f"NATS role {lead_role} is owned by {owner.get('agent')}, not {lead}")
+        except coord_mod.CoordinationError as exc:
+            transient = {"UNKNOWN", "UNKNOWN_COORDINATION_OUTCOME", "MANAGED_BOUNDARY_UNAVAILABLE", "CREDENTIAL_MISSING"}
+            if str(exc) not in transient:
+                raise Refused(f"NATS preflight failed for {lead} ({lead_role}): {exc}") from None
+        coord_msg_id = str(uuid.uuid4())
     passthrough_check(rest)
     brief_files = opts.brief_file or []
     if len(brief_files) > 1:
@@ -1324,7 +1368,7 @@ def launch(opts, rest: list[str]) -> int:
                 sys.stderr.write(f"ade-worker-run: warning: no labelled report path in the brief, so {{report}} is the generated "
                                  f"{report_info['report']}, but the brief names {', '.join(mentioned[:3])}; if that is the report, "
                                  "label it (`Report: <path>`) and launch again\n")
-        rest = add_footer_values(rest, report_info, created=report_generated)
+        rest = add_footer_values(rest, report_info, created=report_generated, msg_id=coord_msg_id)
     rest = preflight_mode(rest)
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
@@ -1496,6 +1540,20 @@ def launch(opts, rest: list[str]) -> int:
         if lock is not None:
             lock.close()
     out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab}
+    if lead_role and coord_mod is not None and coord_msg_id:
+        try:
+            assign_res = coord_mod.assign_worker(
+                lead_role,
+                agent_id,
+                coord_msg_id,
+                allow_queue=True,
+                expected_owner=lead,
+            )
+            out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignment": assign_res})
+        except Exception as exc:
+            # Never hide or drop a live paid worker after `paseo run` succeeded.
+            sys.stderr.write(f"ade-worker-run: warning: NATS worker assignment deferred/failed for {agent_id} ({lead_role}): {exc}\n")
+            out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignmentError": str(exc)})
     if report_info:
         out.update({"reportPath": report_info["report"], "donePath": report_info["done"]})
     if moved and requested:  # the caller asked for another directory (or stood in one): say where the worker started

@@ -3303,8 +3303,12 @@ def _cli(argv: Sequence[str]) -> int:
     n.add_argument("--created-by", default="")
     n.add_argument("--inherited-dirt-patch")
     n.add_argument("--no-pointer", action="store_true", help="write the registry file only")
+    n.add_argument("--bind-role", help="bind the claim resource onto an enrolled NATS role before writing coordination metadata")
     n.add_argument("--ttl", type=float, default=DEFAULT_TTL_H, metavar="HOURS",
                    help=f"hours until the claim expires and stops guarding (default {DEFAULT_TTL_H:g}; 0 = never)")
+    rb = sp.add_parser("reconcile-binding", help="bind an existing active claim on an enrolled NATS role and persist coordination metadata")
+    rb.add_argument("--id", required=True)
+    rb.add_argument("--role", required=True)
     ls = sp.add_parser("list", help="every claim the registry holds (what `ade-git-guard claim ls` runs)")
     ls.add_argument("--state", choices=LIST_STATES)
     ls.add_argument("--json", action="store_true")
@@ -3353,6 +3357,15 @@ def _cli(argv: Sequence[str]) -> int:
             repo_origin = a.repo_origin.strip()
             if not repo_origin and ws_new is not None and _same_path(ws_new.root, a.path):
                 repo_origin = _config_origin(_common_dir(ws_new.gitdir))
+            coord_cfg = None
+            coord_mod = None
+            res_path = None
+            if a.bind_role:
+                coord_mod = _coord()
+                coord_cfg = coord_mod.config()
+                if not coord_cfg:
+                    raise ValueError("NATS coordination enrollment config required for --bind-role")
+                res_path = str(Path(a.path).resolve())
             for attempt in range(4):
                 claim_id = a.id if a.id is not None else generate_claim_id(a.path)
                 c = make_claim(id=claim_id, path=a.path, branch=branch, base_sha=base_sha, repo_origin=repo_origin,
@@ -3367,6 +3380,63 @@ def _cli(argv: Sequence[str]) -> int:
                     if attempt == 3:
                         raise
                     continue
+                if a.bind_role:
+                    def _remote_binding_cleared():
+                        try:
+                            remote = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
+                        except Exception:
+                            remote = None
+                        else:
+                            if remote is None:
+                                return True
+                            rec = remote.get("record") if isinstance(remote, dict) else None
+                            if isinstance(rec, dict) and rec.get("revoked") is True:
+                                return True
+                        try:
+                            rev_res = coord_mod.bind_resources(
+                                a.bind_role, claim_id, [res_path], cfg=coord_cfg, revoked=True
+                            )
+                            rec = ((rev_res.get("claim") or rev_res) if isinstance(rev_res, dict) else {}).get("record")
+                            if isinstance(rec, dict) and rec.get("revoked") is True:
+                                return True
+                        except Exception:
+                            pass
+                        try:
+                            after = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
+                        except Exception:
+                            return False
+                        if after is None:
+                            return True
+                        rec = after.get("record") if isinstance(after, dict) else None
+                        return isinstance(rec, dict) and rec.get("revoked") is True
+
+                    try:
+                        coord_mod.bind_resources(a.bind_role, claim_id, [res_path], cfg=coord_cfg)
+                        with _claims_lock():
+                            latest = read_claim(claim_id)
+                            if latest is None:
+                                raise ValueError(f"claim {claim_id!r} vanished during binding")
+                            latest["coordination"] = {"role_id": a.bind_role, "generation": coord_cfg["generation"]}
+                            write_claim(latest)
+                    except Exception:
+                        if _remote_binding_cleared():
+                            with contextlib.suppress(Exception):
+                                with _claims_lock():
+                                    cf = claim_file(claim_id)
+                                    if cf.exists():
+                                        cf.unlink()
+                                    if not a.no_pointer and ws_new is not None:
+                                        pf = pointer_file(ws_new.gitdir)
+                                        if pf.is_file():
+                                            pf.unlink()
+                        else:
+                            print(
+                                f"ade_claims: preserving local claim {claim_id!r} for role {a.bind_role!r} because "
+                                f"remote binding outcome is uncertain or still active; "
+                                f"reconcile with 'ade_claims.py reconcile-binding --id {claim_id} --role {a.bind_role}'",
+                                file=sys.stderr,
+                            )
+                        raise
                 break
             held = (os.environ.get("ADE_CLAIM_ID") or "").strip()
             if held and held != c["id"]:
@@ -3399,6 +3469,26 @@ def _cli(argv: Sequence[str]) -> int:
             if c is None:
                 raise ValueError(f"no claim {a.id!r}")
             print(c.get("id"))
+        elif a.cmd == "reconcile-binding":
+            coord_mod = _coord()
+            cfg_coord = coord_mod.config()
+            if not cfg_coord:
+                raise ValueError("NATS coordination enrollment config required for reconcile-binding")
+            with _claims_lock():
+                c_init = read_claim(a.id)
+                if c_init is None or shown_state(c_init) != "active":
+                    raise ValueError(f"no active claim {a.id!r}")
+                res_path = str(Path(c_init["path"]).resolve())
+            coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord)
+            with _claims_lock():
+                c = read_claim(a.id)
+                if c is None or shown_state(c) != "active" or str(Path(c["path"]).resolve()) != res_path:
+                    with contextlib.suppress(Exception):
+                        coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord, revoked=True)
+                    raise ValueError(f"claim {a.id!r} changed or became inactive during binding")
+                c["coordination"] = {"role_id": a.role, "generation": cfg_coord["generation"]}
+                write_claim(c)
+            print(json.dumps({"id": c["id"], "coordination": c["coordination"]}))
         elif a.cmd == "install":
             rc, notes = install_hooks(a.dir)
             for line in notes:

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import { join, delimiter, isAbsolute } from "node:path";
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { resolveRuntimePaths } from "./runtime-paths.mjs";
@@ -14,6 +14,7 @@ const ALLOWED_ENV = new Set([
   "ADE_COORD_NODE", "ADE_COORD_ENROLLMENT_MARKER", "ADE_STATE_DIR",
   "ADE_COORD_METRICS", "PASEO_HOME", "PASEO_DAEMON_HOME",
 ]);
+const HOOK_SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function configuration() {
   let file = process.env.ADE_COORD_CONFIG;
@@ -25,11 +26,93 @@ function configuration() {
       throw new Error("ADE enrollment marker unavailable");
     }
   }
+  let cfg;
   try {
-    return { ...JSON.parse(readFileSync(file, "utf8")), _adeConfigPath: file };
+    cfg = { ...JSON.parse(readFileSync(file, "utf8")), _adeConfigPath: file };
   } catch {
     throw new Error("ADE enrollment unavailable");
   }
+  if (!cfg.state_dir) return cfg;
+  const uid = process.getuid?.();
+  try {
+    const dst = lstatSync(cfg.state_dir);
+    if (dst.isSymbolicLink() || !dst.isDirectory() || (dst.mode & 0o022) !== 0 || (uid !== undefined && dst.uid !== uid)) {
+      throw new Error("Untrusted state directory");
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err instanceof Error ? err : new Error("Untrusted state directory");
+  }
+  const regPath = join(cfg.state_dir, "enrolled_registry.json");
+  let reg;
+  try {
+    const fd = openSync(regPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const fst = fstatSync(fd);
+      if (!fst.isFile() || (fst.mode & 0o022) !== 0 || (uid !== undefined && fst.uid !== 0 && fst.uid !== uid)) {
+        throw new Error("Untrusted enrolled registry file");
+      }
+      reg = JSON.parse(readFileSync(fd, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT") return cfg;
+    throw err?.message?.startsWith("Untrusted") ? err : new Error("Invalid enrolled registry");
+  }
+  const isPlain = v => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  if (!isPlain(reg) || reg.version !== 1 || reg.generation !== cfg.generation ||
+      !isPlain(reg.roles) || !isPlain(reg.aliases) || !isPlain(reg.assignments) || !isPlain(reg.claims)) {
+    throw new Error("Invalid enrolled registry");
+  }
+  const roles = { ...cfg.roles };
+  for (const [roleId, rMeta] of Object.entries(reg.roles)) {
+    if (!HOOK_SAFE_TOKEN_RE.test(roleId) || !isPlain(rMeta)) throw new Error("Invalid enrolled registry role");
+    if (Object.hasOwn(cfg.roles ?? {}, roleId)) {
+      const stRole = cfg.roles[roleId];
+      const mergedRole = { ...rMeta, ...stRole };
+      if (rMeta.owner) mergedRole.owner = rMeta.owner;
+      if (typeof rMeta.state === "string") mergedRole.state = rMeta.state;
+      if (rMeta.ownership_epoch !== undefined) mergedRole.ownership_epoch = rMeta.ownership_epoch;
+      roles[roleId] = mergedRole;
+    } else {
+      roles[roleId] = { ...rMeta };
+    }
+  }
+  const aliases = { ...cfg.aliases };
+  for (const [agentId, roleId] of Object.entries(reg.aliases)) {
+    if (!HOOK_SAFE_TOKEN_RE.test(agentId) || !HOOK_SAFE_TOKEN_RE.test(String(roleId))) throw new Error("Invalid enrolled alias");
+    if (Object.hasOwn(cfg.aliases ?? {}, agentId) && cfg.aliases[agentId] !== roleId) {
+      throw new Error("Conflicting enrolled alias");
+    }
+    aliases[agentId] = roleId;
+  }
+  const assignments = { ...cfg.assignments };
+  for (const [workerId, aMeta] of Object.entries(reg.assignments)) {
+    if (!HOOK_SAFE_TOKEN_RE.test(workerId) || !isPlain(aMeta) || !HOOK_SAFE_TOKEN_RE.test(String(aMeta.recipient_role)) || !HOOK_SAFE_TOKEN_RE.test(String(aMeta.message_id))) {
+      throw new Error("Invalid enrolled assignment");
+    }
+    const stA = cfg.assignments?.[workerId];
+    if (stA && (stA.recipient_role !== aMeta.recipient_role || (stA.message_id && stA.message_id !== aMeta.message_id))) {
+      throw new Error("Conflicting enrolled assignment");
+    }
+    assignments[workerId] = { ...aMeta };
+  }
+  const claims = { ...cfg.claims };
+  for (const [claimId, cMeta] of Object.entries(reg.claims)) {
+    if (!HOOK_SAFE_TOKEN_RE.test(claimId) || !isPlain(cMeta) || !HOOK_SAFE_TOKEN_RE.test(String(cMeta.role_id)) ||
+        !Array.isArray(cMeta.resources) || !cMeta.resources.every(p => typeof p === "string" && isAbsolute(p) && !p.includes("\0"))) {
+      throw new Error("Invalid enrolled claim");
+    }
+    if (Object.hasOwn(cfg.claims ?? {}, claimId) && cfg.claims[claimId].role_id !== cMeta.role_id) {
+      throw new Error("Conflicting enrolled claim");
+    }
+    const claimOwner = cMeta.owner ?? roles[cMeta.role_id]?.owner;
+    if (claimOwner && cfg.identity && (claimOwner.host !== cfg.identity.host || claimOwner.server !== cfg.identity.server)) {
+      continue;
+    }
+    claims[claimId] = { ...cMeta };
+  }
+  return { ...cfg, roles, aliases, assignments, claims };
 }
 
 function admissionMarker(cfg, role) {

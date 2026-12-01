@@ -57,6 +57,28 @@ try:
             raise CoordinationError("AUTHORITY_REQUIRED")
     if command == "agent relationships":
         result = _coord().agent_relationships(request)
+    elif command == "role enroll":
+        result = _coord().enroll_role(request)
+    elif command == "role update-policy":
+        result = _coord().update_role_policy(request)
+    elif command == "role assign-worker":
+        result = _coord().assign_worker(
+            request.get("role_id"),
+            request.get("worker_id"),
+            request.get("message_id"),
+            allow_queue=bool(request.get("allow_queue")),
+        )
+    elif command == "role bind-resources":
+        result = _coord().bind_resources(
+            request.get("role_id"),
+            request.get("claim_id"),
+            request.get("resources", []),
+            revoked=bool(request.get("revoked")),
+        )
+    elif command == "inbox pull":
+        result = _coord().inbox_pull(request)
+    elif command == "inbox ack":
+        result = _coord().inbox_ack(request)
     elif command == "handoff transfer":
         transfer = _coord()._sibling("ade_coord_handoff").transfer
         result = transfer(request)
