@@ -24,4 +24,4 @@ and the later one is rebased (a conflict is a signal that someone else already s
 
 ## Entries
 
-No entries yet. Running total: US$0.00 of US$100.
+2026-11-28T19:39Z | https://github.com/frdminc/tendcf/pull/125 | reconciliation (30 automatic PR runs in Nov 2026 before manual-only lock) | n/a | auto | >=US$100.00 | US$100.00 of US$100 (prepaid balance exhausted; manual-only + monthly cap set 2026-12-01)
