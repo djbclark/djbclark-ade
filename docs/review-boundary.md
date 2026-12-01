@@ -518,15 +518,26 @@ CodeRabbit, Greptile, Copilot, Codex) that is still running: it is routed out of
 already does this for a listed bot: a running check younger than `pending_max_minutes` (15) blocks as `review_bot_pending`, one
 older is a `stalled` note and never blocks (a running check whose start time cannot be read stays `pending`: fail closed), and `merge_now` itself reads only `pytest-linux` and the `adversary-marker`, so an unlisted vendor check never gates it. A hand-rolled
 merge script or wait (site PRs, a lead's loop) applies the same cap and never polls such a check past it; when a vendor is known
-to be out of quota, the status post says so and the wait is skipped from the start. What this does and does not gate, as the code stands: `bin/ade-merge-ready` and `bin/review_bots.py` **do not read a check's
-conclusion**. A listed bot's completed check run, whatever its conclusion, and any completed commit status (`failure` and `error`
-too) read as `completed`; only an unresolved or untriaged finding and a still-running young check block. An unlisted vendor
-check never gates. So a finished check with a failing conclusion blocks nothing mechanically, and a bot that fails for its own
-reason (Codex's "usage limit reached" review reads `failed`) must not block either: the merging agent reads a finished failing
-check and judges it like a finding before `merge-now`. What still blocks mechanically: an untriaged listed-bot finding
-(above), a young running listed-bot check, `pytest-linux` and the `adversary-marker`. The adversary review, the tests and the
-listed-bot triage are the real gates, not a vendor check that cannot run. (Making a failed listed-bot check block would need a
-`failed` state in `bot_check_states`, a `BOT_CLASS` entry and tests, and would have to exempt quota failures; not done.)
+to be out of quota, the status post says so and the wait is skipped from the start. What this does and does not gate, as the code stands (Issue #1152, 2026-12-01):
+`bin/review_bots.py` reads a finished listed bot's check conclusion, output, status description and latest comment only
+to **label** it; the only blockers stay an untriaged listed-bot finding (above), a young running listed-bot check,
+`pytest-linux` and the `adversary-marker`. An unlisted vendor check never gates. A finished check with a `failure`
+conclusion reads `completed` and blocks nothing mechanically: the merging agent reads it and judges it like a finding
+before `merge-now`. The adversary review, the tests and the listed-bot triage are the real gates, not a vendor check
+that cannot run.
+
+**"No review" is not a pass (Issue #1152).** Per bot, `checks` reads:
+
+| State | When |
+|---|---|
+| `quota_skipped` | a usage, rate, spend or quota limit phrase in the finished check's title (any conclusion), its summary or text (non-`success` only), a commit status description, or the lead of the bot's LATEST review or issue comment (unless it left a review or inline finding on this head, or every finished check on the head started after that notice and none says quota itself). CodeRabbit reports a rate limit as a passing check titled "Review rate limited"; Cursor Bugbot posts "usage limit reached" |
+| `no_review` | the check concluded `skipped`, `neutral`, `cancelled`, `timed_out`, `stale`, `action_required` or `startup_failure`, or a status says "skipped". Exception: `neutral` with a review or inline finding by that bot on the exact head is `completed` (Cursor documents `neutral` for findings, a cancelled run or an internal error, [cursor.com/docs/bugbot](https://cursor.com/docs/bugbot), read 2026-12-01) |
+
+Both appear in the JSON `no_review` list and `notes`, as `NO REVIEW from:` in the text report, and as a
+`NO REVIEW (not a passing review)` line from `ade-merge-ready classify` and `merge-now` (for rows that run the gate).
+They change neither `state` nor an exit code (an out-of-quota reviewer is routed out), so `clear` means "nothing
+blocks", **not** "every bot reviewed". Open PRs only. The phrase match is a heuristic over bot text: a false match only
+adds a "no review" label.
 
 ```sh
 review-bot-findings --repo OWNER/NAME --pr N [--pr M] [--json] [--check]   # --check: exit 3 untriaged, 4 pending

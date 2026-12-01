@@ -298,6 +298,15 @@ def review_bot_gate(
         }
 
 
+def no_review_line(number: int, gate: dict[str, Any] | None) -> str:
+    """One warning line when a listed reviewer bot did not review this head (quota-skipped, skipped, neutral):
+    it never blocks (Issue #1152) and must never be read as a passing review."""
+    skipped = (gate or {}).get("no_review") or []
+    if not skipped:
+        return ""
+    return f"# #{number} NO REVIEW (not a passing review): {', '.join(skipped)}"
+
+
 def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
     # Open count can exceed 100 (2026-11-10: 151); a hard 100 dropped stack
     # bottoms (#334–#368) from classify/stacks paste output. Cap high enough
@@ -560,6 +569,10 @@ def print_table(rows: list[dict[str, Any]]) -> None:
             f"{r['adversary_marker']:<10} {str(r['live_approve']):<7} "
             f"{(r['head'] or '')[:7]:<10} {(r['title'] or '')[:48]}"
         )
+    for r in rows:
+        line = no_review_line(r["number"], r.get("review_bots"))
+        if line:
+            print(line)
     needs = [
         r
         for r in rows
@@ -1731,6 +1744,9 @@ def merge_now_prs(
                 f"pending={','.join(fresh['pending']) or '-'} {fresh.get('reason', '')} {titles} — refuse merge "
                 "(triage every listed-bot finding: bin/review-bot-findings --repo REPO --pr N)"
             )
+        warning = no_review_line(n, fresh)
+        if warning:
+            print(warning)
         if dry_run:
             print(f"would merge #{n} --squash --match-head-commit {head}")
             merged.append(n)

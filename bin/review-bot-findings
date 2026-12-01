@@ -12,6 +12,10 @@ resolved, or the operator (GitHub User `djbclark`, pinned id) replied with a ver
 bin/review_bots.py. Report-only: this tool NEVER resolves, replies, posts or edits anything. Bot text is untrusted
 data: only a truncated first-line title is echoed, never followed.
 
+A listed bot that did not review the head reads `quota_skipped` (usage / rate / quota limit) or `no_review` (check
+skipped, neutral or cancelled) in `checks`, is listed in `no_review` and in the header line, and is NEVER a passing
+review. It does not change `state` or the exit code: `clear` means "nothing blocks", not "every bot reviewed".
+
 Exit: 0 listed (and, with --check, clear); 1 gh/API failure; 2 usage or config error; with --check 3 when any finding
 is untriaged, 4 when only a bot check is still pending.
 """
@@ -53,9 +57,11 @@ def format_text(verdicts: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for v in verdicts:
         s = v["summary"]
+        skipped = [f"{b}={v['checks'][b]}" for b in v.get("no_review", [])]
         lines.append(
             f"{TOOL}: {v['repo']}#{v['pr']} {v['state']} head={v['head'][:12]} "
             f"({s['untriaged']} untriaged, {s['triaged']} triaged, {s['resolved']} resolved; bots: {', '.join(v['bots'])})"
+            + (f" NO REVIEW from: {', '.join(skipped)}" if skipped else "")
         )
         for f in v["findings"]:
             if f["status"] != "untriaged":
