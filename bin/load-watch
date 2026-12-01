@@ -304,7 +304,7 @@ def hermes_ping(msg):
     if not HERMES_PING.exists():
         return True
     try:
-        r = subprocess.run([str(HERMES_PING), msg], capture_output=True, timeout=60)
+        r = subprocess.run([str(HERMES_PING), msg], capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         log(f"hermes ping failed: {e!r}")
         return False
@@ -335,7 +335,7 @@ def ps_table():
     not fold exited children into the parent: checked 2026-10-18)."""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True,
-                             text=True, timeout=20).stdout
+                             text=True, timeout=20, check=False).stdout
     except subprocess.TimeoutExpired:  # the machine is stalling (2026-10-18, load 77): skip this sample
         return None
     table = {}
@@ -381,7 +381,7 @@ def ppids(st, table):
 def git_top(path):
     try:
         r = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                           timeout=5)
+                           timeout=5, check=False)
         return r.stdout.strip() if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -466,7 +466,7 @@ def paseo_agents():
         return _parse_paseo_agent_rows(rows), None
     cli = paseo_cli()
     try:
-        r = subprocess.run([cli, *PASEO_LS], capture_output=True, text=True, timeout=30, env=paseo_env())
+        r = subprocess.run([cli, *PASEO_LS], capture_output=True, text=True, timeout=30, env=paseo_env(), check=False)
     except FileNotFoundError:
         return None, f"no `{cli}` on PATH"
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -578,7 +578,7 @@ def attribute(use, span, parent, cmds=None):
 
 def forgejo_remote(top):
     try:
-        r = subprocess.run(["git", "-C", top, "remote", "-v"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["git", "-C", top, "remote", "-v"], capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return next((ln.split()[1] for ln in r.stdout.splitlines() if "forgejo" in ln), "")
@@ -611,7 +611,7 @@ def proc_cwds(pids):
         return out
     try:
         r = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(pids)], capture_output=True,
-                           text=True, timeout=20)
+                           text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out, cur = {}, None
@@ -803,7 +803,7 @@ def main_worktree(top):
     """The main checkout of a linked git worktree, else ''."""
     try:
         r = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     common = r.stdout.strip()
@@ -1049,7 +1049,7 @@ def paseo_send(w, text):
     for attempt in range(retries + 1):
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
         except (OSError, subprocess.TimeoutExpired):
             break
         if r.returncode == 0:
@@ -1111,7 +1111,7 @@ def _mark_watcher_retiring(old_w):
     try:
         ins = subprocess.run(
             [cli, "agent", "inspect", old_w["target"], "--json"],
-            capture_output=True, text=True, timeout=10, env=env,
+            capture_output=True, text=True, timeout=10, env=env, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return "skipped", None
@@ -1132,7 +1132,7 @@ def _mark_watcher_retiring(old_w):
     try:
         upd = subprocess.run(
             [cli, "agent", "update", old_w["target"], "--name=" + new_name],
-            capture_output=True, text=True, timeout=10, env=env,
+            capture_output=True, text=True, timeout=10, env=env, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return "failed", None
@@ -1257,7 +1257,7 @@ def write_guard_rows(rows):
 def launchd_jobs():
     """label -> (pid or None, last exit status string), one `launchctl list`."""
     try:
-        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=20, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     jobs = {}
@@ -1272,7 +1272,7 @@ def job_info(label):
     """(runs, plist path) from `launchctl print`."""
     try:
         out = subprocess.run(["launchctl", "print", f"gui/{MY_UID}/{label}"], capture_output=True, text=True,
-                             timeout=20).stdout
+                             timeout=20, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
     runs = re.search(r"^\s*runs = (\d+)", out, re.M)
@@ -1318,13 +1318,13 @@ def guard_stop(label, reason, s, pids, table, t, dry):
     else:
         s.update(state="cooldown", until=t + GUARD_COOLDOWN_S)
     if not dry:
-        subprocess.run(["launchctl", "bootout", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30)
+        subprocess.run(["launchctl", "bootout", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30, check=False)
         if final:
-            subprocess.run(["launchctl", "disable", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30)
+            subprocess.run(["launchctl", "disable", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30, check=False)
         for sig in ("-TERM", "-KILL"):
             alive = [p for p in pids if p in table]
             if alive:
-                subprocess.run(["kill", sig] + alive, capture_output=True, timeout=10)
+                subprocess.run(["kill", sig] + alive, capture_output=True, timeout=10, check=False)
                 time.sleep(2)
     if final:
         gevent(label, "stopped-for-good", f"{reason}; round {len(rounds)} in 24 h")
@@ -1350,7 +1350,7 @@ def guard_restart(label, s, jobs, t, dry):
         return
     if not dry:
         r = subprocess.run(["launchctl", "bootstrap", f"gui/{MY_UID}", plist], capture_output=True, text=True,
-                           timeout=30)
+                           timeout=30, check=False)
         if r.returncode != 0:
             s.update(state="released", until=None)
             gevent(label, "released", f"bootstrap failed ({(r.stderr or r.stdout).strip()[:120]}); left off")
@@ -1464,9 +1464,9 @@ def cmd_guard(a):
     elif a.op == "reset":  # bring a stopped job back now and forget its rounds
         s = g.pop(a.label, {})
         plist = s.get("plist") or job_info(a.label)[1]
-        subprocess.run(["launchctl", "enable", f"gui/{MY_UID}/{a.label}"], capture_output=True, timeout=30)
+        subprocess.run(["launchctl", "enable", f"gui/{MY_UID}/{a.label}"], capture_output=True, timeout=30, check=False)
         if plist and Path(plist).exists():
-            subprocess.run(["launchctl", "bootstrap", f"gui/{MY_UID}", plist], capture_output=True, timeout=30)
+            subprocess.run(["launchctl", "bootstrap", f"gui/{MY_UID}", plist], capture_output=True, timeout=30, check=False)
         save_state(st)
         gevent(a.label, "reset", f"by hand; loaded from {plist or '?'}")
     print(f"{a.op} {a.label}")
@@ -1649,7 +1649,7 @@ def mds_peers():
     if not os.path.exists(MDS_HELPER):
         return None
     try:
-        r = subprocess.run(["sudo", "-n", MDS_HELPER], capture_output=True, text=True, timeout=20)
+        r = subprocess.run(["sudo", "-n", MDS_HELPER], capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -1937,7 +1937,7 @@ def not_cpu(use, span, ncpu):
     """One line on what the load is when no session's CPU explains it: sampled CPU, swap, stuck processes."""
     cpu = sum(r[0] for r in use.values()) / span if span else 0
     try:
-        swap = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=5).stdout
+        swap = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=5, check=False).stdout
         swap = " ".join(swap.split()[:6]).replace(" = ", "=")
     except (OSError, subprocess.TimeoutExpired):
         swap = "?"
@@ -2108,7 +2108,7 @@ def live_bgrun_ticket(top):
         if not (bgrun_bin.is_file() and os.access(bgrun_bin, os.X_OK)):
             return None
         r = subprocess.run([str(bgrun_bin), "approve-local", "check", top], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=TICKET_CHECK_TIMEOUT_S, env=helper_env(home_override=ACCOUNT_HOME))
+                           timeout=TICKET_CHECK_TIMEOUT_S, env=helper_env(home_override=ACCOUNT_HOME), check=False)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if r.returncode != 0:
@@ -2130,7 +2130,7 @@ def approval_gate_covers(gate_name=APPROVAL_GATE_NAME):
         if not (gate_bin.is_absolute() and gate_bin.is_file() and os.access(gate_bin, os.X_OK)):
             return None
         r = subprocess.run([str(gate_bin), "check", "--gate", gate_name], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=APPROVAL_GATE_TIMEOUT_S, env=helper_env())
+                           timeout=APPROVAL_GATE_TIMEOUT_S, env=helper_env(), check=False)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if r.returncode != 0:
@@ -2187,7 +2187,7 @@ def approve_local_decision(top, text, mode="local"):
     print(f"load-watch: asking djbclark to approve a `{mode}` decision for {top}", file=sys.stderr)
     try:
         r = subprocess.run([str(SUDO_ASK), "--no-window", "-k", "/usr/bin/printf", "%s\\n", msg], stdout=subprocess.DEVNULL, timeout=SUDO_ASK_TIMEOUT_S,
-                           env=helper_env())
+                           env=helper_env(), check=False)
         ok = r.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         ok = False
@@ -2470,7 +2470,7 @@ def physical_ram_mb():
     except (OSError, ValueError):
         pass
     try:
-        r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5, check=False)
         if r.returncode == 0:
             return int(r.stdout.strip()) / 1048576
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -2576,7 +2576,7 @@ def _vm_stat_snapshot():
     prints none: that gate is then off, never a refusal). None when there is no `vm_stat` binary; ReadFailed when it
     exists and fails."""
     try:
-        r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5, check=False)
     except FileNotFoundError:
         return None
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -2659,7 +2659,7 @@ def count_agents():
     else:
         cli = paseo_cli()
         try:
-            r = subprocess.run([cli, *PASEO_LS], capture_output=True, text=True, timeout=30, env=paseo_env())
+            r = subprocess.run([cli, *PASEO_LS], capture_output=True, text=True, timeout=30, env=paseo_env(), check=False)
         except FileNotFoundError:
             return None
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -3190,7 +3190,7 @@ def admit_caller():
         try:
             words = Path(f"/proc/{ppid}/cmdline").read_bytes().decode(errors="replace").split("\0")
         except OSError:
-            r = subprocess.run(["ps", "-o", "args=", "-p", str(ppid)], capture_output=True, text=True, timeout=2)
+            r = subprocess.run(["ps", "-o", "args=", "-p", str(ppid)], capture_output=True, text=True, timeout=2, check=False)
             words = r.stdout.split() if r.returncode == 0 else []
         words = [w for w in words if w]
         if not words:
@@ -3209,7 +3209,7 @@ def admit_caller():
             if not inline and _CALLER_OK.match(script):
                 name = script
         return name if _CALLER_OK.match(name) else ""
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort caller detection: any failure logs no caller name
         return ""
 
 
@@ -3233,7 +3233,7 @@ def admit_log(rec, lim, caller, wait):
     """Log one admit result; never raises (the entry is built inside the try too)."""
     try:
         admit_log_append(admit_log_entry(rec, lim, caller, wait))
-    except Exception:
+    except Exception:  # noqa: BLE001 - the admit log is best effort and must never fail an admit
         pass
 
 
@@ -3266,7 +3266,7 @@ def admit_log_append(entry):
                     data = data[os.write(fd, data):]
         finally:
             os.close(fd)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the admit log append is best effort: a lock or disk problem must not fail an admit
         pass
 
 
@@ -3528,7 +3528,7 @@ def _cmd_admit(a):
             if used_since is None and since_epoch is not None and polls == 1:
                 used_since = since_epoch
         hold_note(refused, refused_since, waited, poll, a.wait, caller)
-        def reserve_forced():   # the forced admit still counts as one agent, like any admission under the cap; a failure refuses (hard)
+        def reserve_forced(m=m):   # the forced admit still counts as one agent, like any admission under the cap; a failure refuses (hard)
             if not reserve_on:
                 return True
             why, rid = agent_reserve(lim["max_agents"], 0, ADMIT_RESERVE_S, force=True)
@@ -3539,7 +3539,7 @@ def _cmd_admit(a):
             return True
         if (refused and a.wait > 0 and STARVE_SOFT_S > 0 and waited - refused_since >= STARVE_SOFT_S
                 and not hard_refusals(refused, per_core, m, lim, hard_load) and starve_claim(STARVE_MIN_GAP_S, reserve_forced,
-                                 lambda: drop_reservation(m.pop("reservation", None)))):
+                                 lambda m=m: drop_reservation(m.pop("reservation", None)))):
             forced = list(refused)
             break
         if not refused or waited >= a.wait:

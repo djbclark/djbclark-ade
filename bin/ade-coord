@@ -95,6 +95,6 @@ try:
     else:
         result = run_managed(request) if command == "job run" else call(command, request)
     print(json.dumps({"ok": True, "result": result}))
-except Exception as error:
+except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes an opaque JSON error code, never a traceback
     print(json.dumps({"ok": False, "error": {"code": str(error) if isinstance(error, CoordinationError) else "UNKNOWN"}}))
     sys.exit(1)

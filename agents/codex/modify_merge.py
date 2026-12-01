@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"modify_merge: {e}", file=sys.stderr)
         return 1
-    except Exception as e:  # tomllib.TOMLDecodeError and friends
+    except Exception as e:  # noqa: BLE001 - tomllib.TOMLDecodeError and friends: print only the exception name so a traceback never echoes the config text
         print(f"modify_merge: {type(e).__name__}: parse failed (text withheld)", file=sys.stderr)
         return 1
 

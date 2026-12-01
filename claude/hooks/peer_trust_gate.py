@@ -268,7 +268,7 @@ def live_agents():
     try:
         r = subprocess.run(
             [paseo, "ls", "-g", "--json"],
-            capture_output=True, text=True, timeout=PASEO_TIMEOUT, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=PASEO_TIMEOUT, stdin=subprocess.DEVNULL, check=False,
         )
         if r.returncode != 0:
             return None
@@ -313,7 +313,7 @@ def sensitive_config():
                     ids = {str(i).strip().lower() for i in got_ids[:MAX_PATTERNS] if isinstance(i, str)}
                 if isinstance(got_patterns, list):
                     patterns = [p for p in got_patterns[:MAX_PATTERNS] if isinstance(p, str) and p]
-        except Exception:  # unreadable, invalid or absurdly nested (RecursionError): defaults apply
+        except Exception:  # noqa: BLE001 - unreadable, invalid or absurdly nested (RecursionError) config: the defaults apply
             ids, patterns = set(DEFAULT_SENSITIVE_IDS), list(DEFAULT_SENSITIVE_PATTERNS)
     compiled = []
     for pattern in patterns:
@@ -536,5 +536,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:  # fail open: a gate bug must never wedge an agent
+    except Exception:  # noqa: BLE001 - fail open: a gate bug must never wedge an agent
         sys.exit(0)

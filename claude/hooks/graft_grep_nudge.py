@@ -6,7 +6,7 @@ import json, os, re, sys, tempfile
 
 try:
     data = json.load(sys.stdin)
-except Exception:
+except Exception:  # noqa: BLE001 - hook fails open: unreadable stdin means no nudge
     sys.exit(0)
 
 root = data.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
@@ -44,7 +44,7 @@ if os.path.exists(marker):
     sys.exit(0)
 try:
     open(marker, "w").close()
-except Exception:
+except Exception:  # noqa: BLE001 - the nudge marker is best effort; a nudge hook must never fail
     pass
 
 print(json.dumps({"hookSpecificOutput": {

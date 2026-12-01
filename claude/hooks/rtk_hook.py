@@ -25,7 +25,7 @@ def main() -> int:
     if WORKTREE_MARK in cwd + "/":
         return 0
     try:
-        done = subprocess.run(["rtk", "hook", "claude"], input=raw, capture_output=True, text=True, timeout=10)
+        done = subprocess.run(["rtk", "hook", "claude"], input=raw, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return 0
     sys.stdout.write(done.stdout)

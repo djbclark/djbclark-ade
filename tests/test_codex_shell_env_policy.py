@@ -207,7 +207,7 @@ class InstalledCodex(unittest.TestCase):
             tool_env(cls.old_toml, base_env(cls.home))
         except (TimeoutError, OSError, KeyError, ValueError) as e:
             cls.tmp.cleanup()
-            raise unittest.SkipTest(f"this codex has no usable app-server shell probe: {e!r}")
+            raise unittest.SkipTest(f"this codex has no usable app-server shell probe: {e!r}") from e
 
     @classmethod
     def tearDownClass(cls) -> None:

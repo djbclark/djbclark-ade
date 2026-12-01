@@ -33,17 +33,17 @@ def native(*args):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
         metric("native " + args[0], time.monotonic() - started, len(json.dumps(args)), len(result.stdout))
         return json.loads(result.stdout)
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails closed: any native failure is the opaque NATIVE_RETIREMENT_UNKNOWN
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
 
 
 def census(path, *, timeout=30):
     try:
-        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(["lsof", "-t", "+D", path], capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode not in (0, 1) or result.stderr.strip():
             raise ValueError()
         return sorted({int(pid) for pid in result.stdout.split()})
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails closed: any census failure is the opaque WORKSPACE_CENSUS_UNKNOWN
         raise CoordinationError("WORKSPACE_CENSUS_UNKNOWN") from None
 
 
@@ -72,7 +72,7 @@ def _filter_allowed_pids(pids, allowed_identities, inspect_fn):
     for pid in pids:
         try:
             observed = inspect_fn(pid)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fails closed: a pid whose identity probe fails stays in the remaining set
             remaining.append(pid)
             continue
         if any(same_process(observed, allowed) for allowed in allowed_identities):
@@ -134,7 +134,7 @@ def local_role_claims(role):
             if not isinstance(marker,dict) or not isinstance(marker.get("role_id"),str) or not isinstance(marker.get("generation"),str):raise ValueError()
             if marker.get("role_id")==role and claim.get("state")=="active":rows.append(claim)
         return rows
-    except Exception:
+    except Exception:  # noqa: BLE001 - fails closed: any failure is the opaque LOCAL_ROLE_CLAIM_CENSUS_UNKNOWN
         raise CoordinationError("LOCAL_ROLE_CLAIM_CENSUS_UNKNOWN") from None
 
 

@@ -537,7 +537,7 @@ def _parent_pid(pid: int) -> int | None:
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            timeout=5,
+            timeout=5, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

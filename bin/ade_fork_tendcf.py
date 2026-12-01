@@ -45,7 +45,7 @@ def assess(*, contract: dict | None, bindings: dict, policy: dict,
     def authorized(callback, value):
         try:
             return callback(value) is True
-        except Exception:
+        except Exception:  # noqa: BLE001 - an untrusted callback that raises counts as not True (fails closed)
             return False
 
     if not isinstance(contract, dict):

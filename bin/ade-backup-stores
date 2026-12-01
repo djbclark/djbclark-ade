@@ -377,7 +377,7 @@ def schema_hits(con):
     """(table, column) pairs whose names look like credentials; column None = the table's own name.
     COUNTER_RE exempts credential-looking column names that are token counters only, never a table name."""
     hits = []
-    for table, kind in con.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view')").fetchall():
+    for table, _kind in con.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view')").fetchall():
         if CRED_RE.search(table):
             hits.append((table, None))
         for col in con.execute(f'PRAGMA table_info("{table}")'):
@@ -1485,7 +1485,7 @@ def hermes_session_counts(db_path):
 def hermes_run(hermes, args, cwd, env):
     proc = subprocess.run(
         [hermes, "sessions", "export", *args], capture_output=True, text=True, errors="replace",
-        timeout=HERMES_TIMEOUT, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
+        timeout=HERMES_TIMEOUT, cwd=cwd, env=env, stdin=subprocess.DEVNULL, check=False)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 

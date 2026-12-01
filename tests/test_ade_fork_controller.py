@@ -1129,7 +1129,7 @@ def test_actual_builtin_manifest_profile_mapping_uses_adapted_factory(builtin_ma
     manifest,config,policy=builtin_manifest_fixture
     identities=c.builtin_manifest_identities(manifest,config,policy)
     assert set(identities)==set(c.BUILTIN_IDS)
-    for plugin,artifact in zip(c.BUILTIN_IDS,manifest['builtinArtifacts']):
+    for plugin,artifact in zip(c.BUILTIN_IDS,manifest['builtinArtifacts'], strict=False):
         assert identities[plugin]['sourcePath']==config['distributionRoot']+'/builtin-plugins/'+plugin
         assert identities[plugin]['serverBundleSha256']==artifact['serverBundleSha256']!=artifact['originalServerBundleSha256']
         assert identities[plugin]['moduleTableSha256']==manifest['moduleTableSha256']

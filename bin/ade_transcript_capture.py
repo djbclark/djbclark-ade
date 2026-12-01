@@ -441,7 +441,7 @@ def capture_agent(
     if sid is None:
         try:
             inspect_row = c.inspect_agent(aid, cli_shape=False)
-        except Exception:
+        except Exception:  # noqa: BLE001 - an inspect failure of any kind reads as no record
             inspect_row = None
 
     content_bytes = content.encode("utf-8")
@@ -638,7 +638,7 @@ def batch_capture(
             results.append(
                 capture_agent(aid, client=c, store_dir=store_dir, limit=limit, force=force)
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - per-agent isolation: a failed capture is recorded and the batch continues
             errors.append({"agent_id": aid, "error": f"{type(exc).__name__}: {exc}"})
     return {
         "total": len(results) + sum(1 for e in errors if e["agent_id"] != "*"),

@@ -416,7 +416,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
     rows: list[tuple[str, Any, str | None]] = []
     seen: set[str] = set()
     switched_from: dict[str, str] = {}                          # state keys whose switch event carries `from`
-    for (kind, choice), refusal in zip(planned, refusals):
+    for (kind, choice), refusal in zip(planned, refusals, strict=False):
         key = keys[kind]
         row = new_state["kinds"][key]
         first = key not in seen

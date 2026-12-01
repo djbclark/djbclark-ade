@@ -76,7 +76,7 @@ def read_secret(name: str) -> str:
     exe = os.environ.get("PR_POLICY_SECRETSPEC") or "sudo-secretspec"
     try:
         p = subprocess.run([exe, "get", name, "--reason", REASON], stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ApiError(f"sudo-secretspec get {name}: {type(e).__name__}") from None
     val = p.stdout.rstrip("\r\n")
@@ -367,7 +367,7 @@ def save_state(st: dict) -> None:
 def notify(text: str) -> bool:
     exe = os.environ.get("PR_POLICY_PING") or shutil.which("hermes-ping") or str(HOME / ".local/bin/hermes-ping")
     try:
-        p = subprocess.run([exe, text], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        p = subprocess.run([exe, text], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
         if p.returncode == 0:
             return True
     except (OSError, subprocess.TimeoutExpired):
@@ -441,7 +441,7 @@ def cmd_run(a, write: bool) -> int:
 def is_linked_worktree(path: Path) -> bool:
     def rev(arg: str) -> str:
         p = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", arg],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30, check=False)
         return p.stdout.strip() if p.returncode == 0 else ""
     gd, cd = rev("--git-dir"), rev("--git-common-dir")
     return bool(gd and cd) and gd != cd

@@ -447,7 +447,7 @@ def test_real_repo_routing_copy_preserves_complex_bytes(home, tmp_path):
     before_lines = before.decode().splitlines()
     after_lines = after.decode().splitlines()
     diffs = [
-        (a, b) for a, b in zip(before_lines, after_lines) if a != b
+        (a, b) for a, b in zip(before_lines, after_lines, strict=False) if a != b
     ]
     assert len(before_lines) == len(after_lines)
     assert len(diffs) == 1

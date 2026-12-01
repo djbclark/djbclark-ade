@@ -96,7 +96,7 @@ def _agents(root):
             if any(not isinstance(value, str) for value in fields):
                 continue
             if any(len(value.encode("utf-8")) > limit
-                   for value, limit in zip(fields, (64, 512, 4096))):
+                   for value, limit in zip(fields, (64, 512, 4096), strict=False)):
                 continue
             updated, title, cwd = fields
             candidate = (updated, agent_id, title, cwd)

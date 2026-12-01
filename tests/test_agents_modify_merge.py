@@ -204,7 +204,7 @@ class WrapperCollectionsTest(unittest.TestCase):
                 originals = copy.deepcopy((live, desired))
                 target = Path(tmp) / "desired.json"
                 target.write_text(json.dumps(desired))
-                def run(value):
+                def run(value, target=target):
                     proc = subprocess.run([sys.executable, str(CLAUDE), "--desired", str(target)],
                                           input=json.dumps(value), text=True, capture_output=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -236,7 +236,7 @@ class WrapperCollectionsTest(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as tmp:
                             target = Path(tmp) / ("desired." + suffix)
                             target.write_text(encode(desired))
-                            def run(value):
+                            def run(value, wrapper=wrapper, target=target, encode=encode, decode=decode):
                                 proc = subprocess.run([sys.executable, str(wrapper), "--desired", str(target)],
                                                       input=encode(value), text=True, capture_output=True)
                                 self.assertEqual(proc.returncode, 0, proc.stderr)

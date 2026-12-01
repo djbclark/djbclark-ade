@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             rc = run_step(command, step_env, args.json)
         except subprocess.TimeoutExpired:
             result.update(status="timeout", error=f"timed out after {STEP_TIMEOUT}s")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - one failing sweep step is recorded as an error and never stops the others
             result.update(status="error", error=f"{type(exc).__name__}: {exc}")
         else:
             result.update(status="ok" if rc == 0 else "failed", returncode=rc)

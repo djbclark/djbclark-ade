@@ -208,7 +208,7 @@ class HandoffRecoverTests(unittest.TestCase):
                 proto = _FakeProtocol(role_record=rec)
                 with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}), patch.object(
                     coord, "config", return_value=cfg
-                ), patch.object(coord, "snapshot", side_effect=lambda *a, **kw: proto.current_snap()):
+                ), patch.object(coord, "snapshot", side_effect=lambda *a, proto=proto, **kw: proto.current_snap()):
                     claim = ade_claims.make_claim(
                         id="c1",
                         path=wt,
@@ -223,7 +223,7 @@ class HandoffRecoverTests(unittest.TestCase):
                     events = []
                     archived = {"done": False}
 
-                    def fake_native(*args):
+                    def fake_native(*args, events=events, archived=archived, prior_owner=prior_owner, prov=prov, proto=proto):
                         events.append(("native",) + args)
                         if args == ("daemon-status",):
                             return {"daemonVersion": "0.14.0", "serverId": "s1"}
@@ -243,13 +243,13 @@ class HandoffRecoverTests(unittest.TestCase):
                             return {"status": "archived"}
                         raise AssertionError(args)
 
-                    def fake_users(path):
+                    def fake_users(path, events=events, archived=archived):
                         events.append(("users", archived["done"]))
                         # Before archive: predecessor pid (1111) + allowed helper pid (2222) present.
                         # After archive: only allowed helper pid (2222) remains -> filtered!
                         return [2222] if archived["done"] else [1111, 2222]
 
-                    def fake_inspect(pid):
+                    def fake_inspect(pid, archived=archived):
                         if pid == 1111:
                             return {
                                 "pid": 1111,

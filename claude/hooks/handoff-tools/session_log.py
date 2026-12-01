@@ -285,7 +285,7 @@ def read_command(state_root: Path, dir_: Path) -> None:
             try:
                 actual_head = run_git(Path(ws["dir"]), "rev-parse", "HEAD")
                 stale = actual_head != ws.get("head_sha")
-            except Exception:
+            except Exception:  # noqa: BLE001 - a git probe that fails for any reason marks the workspace head stale, never aborts the log
                 actual_head, stale = None, True
             staleness.append({"repo": ws.get("repo"), "task": ws.get("task"),
                               "actual_head": actual_head, "stale": stale,
@@ -411,4 +411,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as error:
         print(f"session_log.py: {error}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from error

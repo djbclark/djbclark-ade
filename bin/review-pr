@@ -122,12 +122,12 @@ def note(msg: str) -> None:
 def run(argv: list[str], cwd: str | None = None, timeout: float = GIT_TIMEOUT) -> subprocess.CompletedProcess:
     """Text output with undecodable bytes replaced (a message is never worth a crash)."""
     return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, check=False)
 
 
 def run_bytes(argv: list[str], cwd: str | None = None, timeout: float = GIT_TIMEOUT) -> subprocess.CompletedProcess:
     """Bytes output: a PR's diff need not be UTF-8 (E8 review, 2026-11-07: a latin-1 file crashed the text read)."""
-    return subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
 
 
 def state_dir() -> Path:
@@ -234,11 +234,11 @@ def _run_review_launch(launch: list[str], pr: int, head: str, timeout: float, no
     """Run review-launch, under `deadline run` when bin/deadline is usable (docs/deadline.md Known gaps)."""
     if no_deadline or "DEADLINE_NAME" in os.environ:
         return subprocess.run(launch, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                              pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=timeout + 600)
+                              pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=timeout + 600, check=False)
     tool = HERE / "deadline"
     if not os.access(tool, os.X_OK):
         return subprocess.run(launch, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                              pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=timeout + 600)
+                              pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=timeout + 600, check=False)
     budget = max(1, math.ceil(timeout + 600 + 60))
     owner = os.environ.get("PASEO_AGENT_ID") or "-"
     # Budget-only: review-launch does not emit deadline beats, so --heartbeat would
@@ -246,7 +246,7 @@ def _run_review_launch(launch: list[str], pr: int, head: str, timeout: float, no
     argv = [str(tool), "run", "--name", _deadline_name(pr, head), "--budget", str(budget),
             "--owner", owner, "--", *launch]
     return subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                          pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=budget + 120)
+                          pass_fds=(() if ACTIVE_LOCK is None else (ACTIVE_LOCK,)), timeout=budget + 120, check=False)
 
 
 def finding_id(finding: dict) -> str:

@@ -576,7 +576,7 @@ def descendants(pid: int, timeout: float = 20.0) -> dict[int, str]:
     """{pid: start time} of every live descendant of PID, from one `ps` snapshot (macOS and Linux procps).
     The start time lets the kill skip a pid that was reused meanwhile."""
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=timeout).stdout
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=timeout, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     kids: dict[int, list[tuple[int, str]]] = {}
@@ -596,7 +596,7 @@ def descendants(pid: int, timeout: float = 20.0) -> dict[int, str]:
 
 def _alive_with_start(pid: int, started: str) -> bool:
     try:
-        out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=20, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return False
     return out.strip() == started
@@ -679,7 +679,7 @@ def escaping_links(worktree: str) -> list[tuple[str, str]]:
     cannot list it either."""
     names: set[str] = set()
     try:
-        ls = subprocess.run(["git", "-C", worktree, "ls-files", "-s", "-z"], capture_output=True, timeout=120)
+        ls = subprocess.run(["git", "-C", worktree, "ls-files", "-s", "-z"], capture_output=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError):
         ls = None
     if ls is not None and ls.returncode == 0:      # not a git worktree: the walk alone
@@ -1299,7 +1299,7 @@ def judge_check(run: Run, targets: list[dict], control_name: str, canary: str) -
 
 def check_key(binary: str, mode: str, model: str | None = None) -> tuple[str | None, str]:
     try:
-        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60, env=child_env())
+        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60, env=child_env(), check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"`claude --version` failed: {e}"
     if v.returncode != 0 or not v.stdout.strip():
@@ -1427,9 +1427,9 @@ def worktree_problem(wt: str, head: str | None) -> str | None:
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         return f"--head is not a 40-hex sha: {head!r}"
     try:
-        rev = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
+        rev = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60, check=False)
         st = subprocess.run(["git", "-C", wt, "status", "--porcelain", "--untracked-files=all"],
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         return f"cannot ask git about {wt}: {e}"
     if rev.returncode != 0 or rev.stdout.strip() != head:
@@ -1473,7 +1473,7 @@ def bypass_flag(argv: list[str], p: argparse.ArgumentParser) -> str | None:
 
 def proc_start(pid: int) -> str:
     try:
-        return subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=20).stdout.strip()
+        return subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=20, check=False).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
 

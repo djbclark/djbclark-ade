@@ -399,7 +399,7 @@ def proc_start(pid):
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
             return "proc:" + fields[19]
         env = dict(os.environ, LC_ALL="C", TZ="UTC")
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=2, env=env)
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=2, env=env, check=False)
         out = " ".join(r.stdout.split())
         return out if r.returncode == 0 and out else None
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
@@ -499,7 +499,7 @@ def proc_starts(pids):
         return {p: s for p in pids if (s := proc_start(p))}
     try:
         env = dict(os.environ, LC_ALL="C", TZ="UTC")
-        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)], capture_output=True, text=True, timeout=5, env=env)
+        r = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)], capture_output=True, text=True, timeout=5, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out = {}
@@ -640,7 +640,7 @@ def collect_lsappinfo(timeout=5):
     """`lsappinfo list` parsed, or [] when it is missing, fails, times out or prints nothing parseable."""
     try:
         r = subprocess.run(["lsappinfo", "list"], capture_output=True, text=True, timeout=timeout,
-                           env=dict(os.environ, LC_ALL="C"))
+                           env=dict(os.environ, LC_ALL="C"), check=False)
         return parse_lsappinfo(r.stdout) if r.returncode == 0 else []
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -796,7 +796,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
         roots[pid] = {"name": e.get("name") or os.path.basename(bp), "bundle_id": e.get("bundle_id"), "bundle_path": bp}
     if not lsapps:   # lsappinfo gave nothing: the kernel's executable path decides
         cand = {}
-        for pid, (ppid, uid, _c, cmd) in table.items():
+        for pid, (_ppid, uid, _c, cmd) in table.items():
             if uid != my_uid or ".app/" not in cmd:
                 continue
             ex = exe(pid)
@@ -810,7 +810,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
             if cand.get(anc) == bp and anc != pid:
                 continue   # a helper inside an app we already have a root for
             roots[pid] = {"name": os.path.basename(bp)[:-4], "bundle_id": _plist_id(bp), "bundle_path": bp}
-    for pid, r in roots.items():
+    for _pid, r in roots.items():
         r["real"] = _real(r["bundle_path"])
     # a helper app nested in another root's bundle (Chrome's, Electron's) belongs to the outer app
     for pid in sorted(roots, key=lambda p: len(roots[p]["real"])):
@@ -868,7 +868,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
             a, hops = str(table[a][0]), hops + 1
         return False
 
-    for pid, (ppid, uid, _c, cmd) in table.items():   # helpers launchd started: their executable sits inside a bundle
+    for pid, (_ppid, uid, _c, cmd) in table.items():   # helpers launchd started: their executable sits inside a bundle
         if pid in owner or pid in seen_build or uid != my_uid or ".app/" not in cmd:
             continue
         ex = exe(pid)
@@ -1353,7 +1353,7 @@ def collect_table(timeout=15):
     """(table, rss_kb, ttys) from one `ps` call, in the shape `group_apps` takes ({pid str: (ppid int, uid int, cores, command)}), or None when ps fails or times out."""
     try:
         r = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,rss=,tty=,command="], capture_output=True, text=True, timeout=timeout,
-                           env=dict(os.environ, LC_ALL="C"))
+                           env=dict(os.environ, LC_ALL="C"), check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:

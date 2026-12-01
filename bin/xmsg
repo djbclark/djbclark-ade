@@ -91,7 +91,7 @@ def _herdr_json(subcmd: list[str]) -> dict[str, Any]:
             [herdr_bin, *subcmd],
             capture_output=True,
             text=True,
-            timeout=HERDR_SUBPROCESS_TIMEOUT_S,
+            timeout=HERDR_SUBPROCESS_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"herdr {' '.join(subcmd)} failed: {exc}") from exc
@@ -308,7 +308,7 @@ def cmd_herdr_bind(args: argparse.Namespace) -> int:
             title=args.title,
             fresh=bool(args.fresh),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a herdr bind failure of any kind is reported and exits EXIT_FAILED
         print(f"xmsg: herdr-bind failed: {exc}", file=sys.stderr)
         return EXIT_FAILED
     if args.as_json:
@@ -331,7 +331,7 @@ def to_paseo(
     if not my_id and from_herdr:
         try:
             bound = bind_herdr_agent(self_pane=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a herdr bind failure of any kind is reported and exits EXIT_FAILED
             print(f"xmsg: --from-herdr bind failed: {exc}", file=sys.stderr)
             return EXIT_FAILED
         my_id = str(bound["agentId"])
@@ -349,7 +349,7 @@ def to_paseo(
     body_text = text.rstrip("\n") + "\n\n" + reply_instructions(my_id, reply_file, reply_name)
     paseo_bin = os.environ.get("ADE_PASEO_BIN") or "paseo"
     argv = [paseo_bin, "send", "--json", "--no-wait", "--prompt", body_text, "--", agent_id]
-    r = subprocess.run(argv, capture_output=True, text=True, env=send_env)
+    r = subprocess.run(argv, capture_output=True, text=True, env=send_env, check=False)
     try:
         body = json.loads(r.stdout)
     except ValueError:

@@ -241,7 +241,7 @@ def bg_bin() -> str | None:
         found_path = ade_ops_paths.find_bgrun(include_bg=True)
         if found_path is not None:
             return str(found_path)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional helper: any failure falls through to the default lookup
         pass
     for name in ("bgrun", "bg"):
         found = shutil.which(name)
@@ -300,7 +300,7 @@ def run_argv(argv: list[str], cwd: Path, budget: str, owner: str, agent_id: str,
         fh.write(f"# verifycmd attempt={attempt} cwd={cwd}\n# cmd={shlex.join(cmd)}\n")
         fh.flush()
         try:
-            proc = subprocess.run(cmd, cwd=str(cwd), env=env, stdout=fh, stderr=subprocess.STDOUT)
+            proc = subprocess.run(cmd, cwd=str(cwd), env=env, stdout=fh, stderr=subprocess.STDOUT, check=False)
             rc = proc.returncode
         except OSError as e:
             fh.write(f"\n# spawn failed: {e}\n")

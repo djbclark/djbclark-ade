@@ -1008,7 +1008,7 @@ def rg_live_types() -> dict:
         if not rg or left <= 0.05:
             return {}
         r = subprocess.run([rg, "--type-list"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=min(RG_LIST_S, left))
+                           stderr=subprocess.DEVNULL, timeout=min(RG_LIST_S, left), check=False)
         if r.returncode != 0 or len(r.stdout) > RG_LIST_MAX_BYTES:
             return {}
         out = {}
@@ -1020,7 +1020,7 @@ def rg_live_types() -> dict:
                     return {}       # an rg that floods its answer is ignored whole: the static map stands alone
                 out[name.strip()] = globs
         return out
-    except Exception:
+    except Exception:  # noqa: BLE001 - the live rg type list is optional: any failure leaves the static map alone
         return {}
 
 
@@ -1861,8 +1861,8 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
     if shell_tool and "<<" in shell:
         try:
             full_text, literal_only_bodies = split_quoted_heredocs(shell)
-        except OutOfTime:
-            raise GlobBudgetExceeded("heredoc")
+        except OutOfTime as exc:
+            raise GlobBudgetExceeded("heredoc") from exc
     else:
         full_text, literal_only_bodies = shell, []
     words = shell_words(full_text)
@@ -1895,8 +1895,8 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
             found = ck.glob_pattern_only(w)
             if found:
                 return found
-    except OutOfTime:
-        raise GlobBudgetExceeded(w)
+    except OutOfTime as exc:
+        raise GlobBudgetExceeded(w) from exc
     globs.sort(key=lambda w: "**" in w)   # stable: cheap glob words first, in command order
     first_until = time.monotonic() + FIRST_PASS_S
     try:
@@ -1940,9 +1940,9 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
             if ck._glob_budget_hit:
                 raise GlobBudgetExceeded(w)
             # Else the walk completed with no hit (verified miss).
-    except OutOfTime:
+    except OutOfTime as exc:
         # Overall budget ended with Bash glob words still unresolved: fail closed (secret paths may remain).
-        raise GlobBudgetExceeded(ck.deferred[0] if ck.deferred else (globs[-1] if globs else ""))
+        raise GlobBudgetExceeded(ck.deferred[0] if ck.deferred else (globs[-1] if globs else "")) from exc
     return None
 
 
@@ -2001,7 +2001,7 @@ def check(payload: dict, policy: Policy):
 def notice(msg: str) -> None:
     try:
         sys.stderr.write("secret-read-gate: %s; allowing (fail open)\n" % msg)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the fail-open notice itself is best effort
         pass
 
 
@@ -2018,12 +2018,12 @@ def main() -> int:
         payload = json.loads(sys.stdin.read())
         if not isinstance(payload, dict):
             raise ValueError("not an object")
-    except Exception:
+    except Exception:  # noqa: BLE001 - documented fail open: unreadable hook input is allowed with a notice
         notice("unreadable hook input")
         return 0
     try:
         policy = load_policy()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - documented fail open: an unusable policy is allowed with a notice
         notice("policy %s unusable (%s)" % (policy_path(), type(e).__name__))
         return 0
     _DEADLINE[0] = time.monotonic() + BUDGET_S
@@ -2039,7 +2039,7 @@ def main() -> int:
             % (tool, shown.replace("\n", " ") or "(glob)", HEREDOC_HINT if isinstance(cmd, str) and "<<" in cmd
                else "", DOC))
         return 2
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - documented fail open: an internal checker error is allowed with a notice and never wedges an agent
         notice("internal error (%s: %s)" % (type(e).__name__, str(e)[:120]))
         return 0
     if not hit:
@@ -2055,6 +2055,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         code = main()
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - top-level fail open: even SystemExit or KeyboardInterrupt out of main() allows the call
         code = 0
     sys.exit(code)

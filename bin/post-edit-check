@@ -77,9 +77,9 @@ def run(budget, argv):
     """Run argv under the remaining budget; returns (rc, combined output)."""
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=budget.left())
-    except subprocess.TimeoutExpired:
-        raise OutOfBudget()
+                           stderr=subprocess.STDOUT, timeout=budget.left(), check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise OutOfBudget() from exc
     except OSError:
         return None, ""
     return r.returncode, r.stdout.decode("utf-8", "replace")
@@ -282,7 +282,7 @@ def main(argv):
             problems.extend(check_file(f, budget))
     except OutOfBudget:
         return 0
-    except Exception:  # a checker bug must never block an edit
+    except Exception:  # noqa: BLE001 - a checker bug must never block an edit
         return 0
     if not problems:
         return 0

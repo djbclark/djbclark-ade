@@ -277,8 +277,8 @@ def immutable(path, content):
         with os.fdopen(fd, 'wb') as f:
             f.write(content); f.flush(); os.fchmod(f.fileno(), 0o444); os.fsync(f.fileno())
         try: os.link(name, path)
-        except FileExistsError:
-            if read_regular(path) != content: raise ContractError('retained identity corruption')
+        except FileExistsError as exc:
+            if read_regular(path) != content: raise ContractError('retained identity corruption') from exc
         sync_dir(path.parent)
     finally: os.unlink(name)
 
@@ -399,7 +399,7 @@ def finite_git_profile(value):
         if type(item) is not list or len(item)>maximum:raise ContractError('finiteGit list bound')
         return item
     def ordered_unique(items):
-        return all(before.encode('utf8')<after.encode('utf8') for before,after in zip(items,items[1:]))
+        return all(before.encode('utf8')<after.encode('utf8') for before,after in zip(items,items[1:], strict=False))
     profile=exact(value,('schemaVersion','recipeSha256','recipe'))
     if type(profile['schemaVersion']) is not int or profile['schemaVersion']!=1:raise ContractError('unsupported finiteGit schema')
     sha(profile['recipeSha256'])
@@ -483,7 +483,7 @@ def builtin_manifest_identities(manifest,config,host_policy):
     result={}
     keys={'moduleTableSha256','sourceIdentityPath','id','sourceSha256','serverBundleSha256',
           'originalServerBundleSha256','factoryPath','manifestPath','metafilePath','moduleImports'}
-    for plugin,artifact in zip(BUILTIN_IDS,manifest['builtinArtifacts']):
+    for plugin,artifact in zip(BUILTIN_IDS,manifest['builtinArtifacts'], strict=False):
         prefix='builtin-compiled/'+plugin
         profile=by_id[plugin]
         if 'finiteGit' in profile:

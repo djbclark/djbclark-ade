@@ -147,13 +147,13 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         try:
             rc = subprocess.run([paseo_bin, *args], env=child_env(), stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=err, timeout=timeout).returncode
-        except FileNotFoundError:
-            raise PreExecRefused(f"{paseo_bin} is not on PATH")
+                                stderr=err, timeout=timeout, check=False).returncode
+        except FileNotFoundError as cause:
+            raise PreExecRefused(f"{paseo_bin} is not on PATH") from cause
         except OSError as exc:
-            raise PreExecRefused(f"could not start {paseo_bin}: {exc}")
-        except subprocess.TimeoutExpired:
-            raise Refused(f"paseo {' '.join(args[:2])} timed out after {timeout}s")
+            raise PreExecRefused(f"could not start {paseo_bin}: {exc}") from exc
+        except subprocess.TimeoutExpired as cause:
+            raise Refused(f"paseo {' '.join(args[:2])} timed out after {timeout}s") from cause
         out.seek(0)
         err.seek(0)
         return rc, out.read(), err.read()
@@ -165,15 +165,15 @@ def paseo_json(args: list[str]):
         raise Refused(f"paseo {' '.join(args[:2])} failed (rc {rc}): {err.strip() or out.strip()}")
     try:
         return json.loads(out)
-    except ValueError:
-        raise Refused(f"paseo {' '.join(args[:2])} did not print JSON")
+    except ValueError as exc:
+        raise Refused(f"paseo {' '.join(args[:2])} did not print JSON") from exc
 
 
 def build_name(kind: str, repo: str, work: str) -> str:
     try:
         return wsn.build(kind, repo, work)
     except ValueError as e:
-        raise Refused(str(e))
+        raise Refused(str(e)) from e
 
 
 def check_names(lead: str, slice_name: str | None) -> None:
@@ -236,7 +236,7 @@ def ack_adoption(lead: str) -> tuple[set[str], dict[str, str]]:
         try:
             chain_ids = succ.lineage(pred)
         except succ.SuccessionError as e:
-            raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand")
+            raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand") from e
         if lead in chain_ids:
             raise Refused(f"lead succession from {pred} reaches {lead} again: the ledger is cyclic")
         adopted |= chain_ids
@@ -251,7 +251,7 @@ def lineage(lead: str) -> set[str]:
     try:
         base = succ.lineage(lead)
     except succ.SuccessionError as e:
-        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand")
+        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand") from e
     return base | ack_adoption(lead)[0]
 
 
@@ -261,14 +261,14 @@ def label_queries(lead: str) -> list[str]:
     try:
         ids = succ.recent_lineage(lead)
     except succ.SuccessionError as e:
-        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand")
+        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand") from e
     adopted = ack_adoption(lead)[0]
     try:
         for pred in succ.acknowledged_predecessors(lead):  # bounded like the base path: each adopted predecessor's nearest ones
             if pred in adopted:
                 ids += [x for x in succ.recent_lineage(pred) if x not in ids]
     except succ.SuccessionError as e:
-        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand")
+        raise Refused(f"{e}; fix or remove the handoff records in {succ.default_state_dir()} by hand") from e
     return ids
 
 
@@ -457,7 +457,7 @@ def legacy_target(row: dict, legacy, repo: str | None, explicit: bool) -> str:
     try:
         return wsn.migrated_name(legacy, r)
     except ValueError as e:
-        raise Refused(f"legacy window {row['name']!r} cannot be renamed: {e}")
+        raise Refused(f"legacy window {row['name']!r} cannot be renamed: {e}") from e
 
 
 class Found(NamedTuple):
@@ -669,7 +669,7 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
         try:
             new = wsn.build(resolved_box, win_repo or cur_hit.repo, win_work or cur_hit.work)
         except ValueError as e:
-            raise Refused(f"window {wks} ({row['name']!r}) cannot be renamed to its current kind: {e}; rename it by hand")
+            raise Refused(f"window {wks} ({row['name']!r}) cannot be renamed to its current kind: {e}; rename it by hand") from e
     return Found(row, new, owned_here, resolved_box, win_repo, win_work)
 
 
@@ -728,9 +728,9 @@ def registry_path(lead: str) -> Path:
 def read_registry_entries(path: Path) -> tuple[set[str], dict[str, dict]]:
     try:
         return wsn.read_window_registry(path, anchor_dir=state_dir())
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise Refused(f"the window ownership record {path} is unreadable; ownership of windows is unknown, so nothing is "
-                      "placed, renamed or archived (fix or remove that file by hand)")
+                      "placed, renamed or archived (fix or remove that file by hand)") from exc
 
 
 def check_lead_window(lead: str, win: dict, what: str) -> None:
@@ -885,7 +885,7 @@ def main_target(row: dict, repo: str | None, explicit: bool, work: str | None, c
         try:
             return build_name("LEAD", new_repo, new_work) if correct else wsn.current_name(cur)
         except (ValueError, Refused) as e:
-            raise Refused(f"the lead's own window {row['workspaceId']} ({name!r}) cannot be renamed to its current kind: {e}; rename it by hand")
+            raise Refused(f"the lead's own window {row['workspaceId']} ({name!r}) cannot be renamed to its current kind: {e}; rename it by hand") from e
     legacy = wsn.parse_legacy(name)
     if legacy and legacy.kind == "WORKERS":
         raise Refused(f"the lead's own window {row['workspaceId']} is named {name!r}, a workers window; rename it by hand")
@@ -1090,10 +1090,10 @@ def reserve_report(values: dict[str, str]) -> tuple[int, int]:
         if st.st_mode & 0o077:
             d.chmod(0o700)
         fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise Refused(f"{report} appeared while the launch was prepared; launch again")
+    except FileExistsError as exc:
+        raise Refused(f"{report} appeared while the launch was prepared; launch again") from exc
     except OSError as e:
-        raise Refused(f"cannot prepare the report {report}: {e}")
+        raise Refused(f"cannot prepare the report {report}: {e}") from e
     with os.fdopen(fd, "w") as f:
         f.write(STUB_TEXT)
         st = os.fstat(f.fileno())
@@ -1154,8 +1154,8 @@ def check_path_text(label: str, p: object) -> str:
     try:
         p.encode()
         os.fsencode(p)
-    except (UnicodeEncodeError, ValueError):
-        raise Refused(f"{label} is not a usable path (embedded NUL or an unencodable character): {p!r}")
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise Refused(f"{label} is not a usable path (embedded NUL or an unencodable character): {p!r}") from exc
     if "\0" in p:
         raise Refused(f"{label} is not a usable path (embedded NUL): {p!r}")
     return p
@@ -1247,7 +1247,7 @@ def load_brief_file(path_arg: str) -> str:
         try:
             raw = sys.stdin.buffer.read(MAX_BRIEF_BYTES + 1)
         except OSError as exc:
-            raise Refused(f"--brief-file -: could not read stdin: {exc}")
+            raise Refused(f"--brief-file -: could not read stdin: {exc}") from exc
     else:
         checked = os.path.expanduser(check_path_text("--brief-file", path_arg))
         fd = -1
@@ -1262,7 +1262,7 @@ def load_brief_file(path_arg: str) -> str:
                 fd = -1
                 raw = fh.read(MAX_BRIEF_BYTES + 1)
         except OSError as exc:
-            raise Refused(f"--brief-file {checked!r} could not be read: {exc}")
+            raise Refused(f"--brief-file {checked!r} could not be read: {exc}") from exc
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -1273,7 +1273,7 @@ def load_brief_file(path_arg: str) -> str:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise Refused(f"--brief-file {path_arg!r} is not valid UTF-8: {exc}")
+        raise Refused(f"--brief-file {path_arg!r} is not valid UTF-8: {exc}") from exc
     if not text.strip():
         raise Refused(f"--brief-file {path_arg!r} is empty")
     if text.startswith("-"):
@@ -1307,7 +1307,7 @@ def launch(opts, rest: list[str]) -> int:
     try:
         coord_mod = _coord()
         lead_role = coord_mod.role_for(lead)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - NATS enrollment is optional: only a CoordinationError refuses the launch, any other failure means not enrolled
         if coord_mod is not None and isinstance(exc, coord_mod.CoordinationError):
             raise Refused(f"NATS coordination lookup failed for {lead}: {exc}") from None
     if lead_role:
@@ -1338,7 +1338,7 @@ def launch(opts, rest: list[str]) -> int:
     try:
         rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
     except mcpod.McpError as e:
-        raise Refused(str(e))
+        raise Refused(str(e)) from e
     bi = brief_index(rest)  # before the footer line: the footer names paths of its own
     brief = rest[bi] if bi is not None else ""  # no identifiable brief names no worktree (a moved launch is then refused)
     report_info: dict[str, str] | None = None
@@ -1508,8 +1508,8 @@ def launch(opts, rest: list[str]) -> int:
         try:
             result = json.loads(out)
             agent_id = result["agentId"]
-        except (ValueError, KeyError, TypeError):  # rc 0: an agent may exist and hold the stub's path, so the stub stays
-            raise Refused("paseo run printed no agentId; check `paseo ls -g --json` for the new agent")
+        except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist and hold the stub's path, so the stub stays
+            raise Refused("paseo run printed no agentId; check `paseo ls -g --json` for the new agent") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
             raise Refused("paseo run printed an unusable agentId (expected a UUID)")
         try:
@@ -1533,7 +1533,7 @@ def launch(opts, rest: list[str]) -> int:
                     raise Refused(f"the worker started in {esc(got)}, not {esc(want)} (paseo ignored --cwd); it was "
                                   f"{'stopped (interrupted, not archived)' if stopped else 'NOT stopped: stop or archive it now'}; {again}")
         except (Refused, OSError) as e:
-            raise Refused(f"{e} (agent {agent_id} was launched; fix its placement by hand)")
+            raise Refused(f"{e} (agent {agent_id} was launched; fix its placement by hand)") from e
     finally:
         if lock is not None:
             lock.close()
@@ -1548,7 +1548,7 @@ def launch(opts, rest: list[str]) -> int:
                 expected_owner=lead,
             )
             out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignment": assign_res})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - post-launch NATS assignment is best effort: warn and keep the launch result
             # Never hide or drop a live paid worker after `paseo run` succeeded.
             sys.stderr.write(f"ade-worker-run: warning: NATS worker assignment deferred/failed for {agent_id} ({lead_role}): {exc}\n")
             out.update({"coordRole": lead_role, "coordMsgId": coord_msg_id, "coordAssignmentError": str(exc)})

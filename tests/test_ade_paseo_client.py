@@ -218,7 +218,7 @@ class FakeUnixPaseoDaemon:
                 buf.extend(c)
             body = bytes(buf[:clen])
             self._handle_http(conn, method, path, headers, body)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fake server thread: a client dropping the connection in any way just ends the handler
             pass
         finally:
             try:
@@ -994,14 +994,17 @@ def test_high1_loopback_opener_blocks_redirects_and_restricts_handlers(monkeypat
         followed: List[str] = []
 
         class _RedirectingHTTPHandler(urllib.request.BaseHandler):
+            _followed = followed  # bound when the class is defined, not read from the loop later
+            _code = code
+
             def http_open(self, req):
-                followed.append(req.full_url)
+                self._followed.append(req.full_url)
                 import io
                 from http.client import HTTPMessage
 
                 hdrs = HTTPMessage()
                 hdrs["Location"] = "http://evil.example.com/steal"
-                resp = urllib.request.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code)
+                resp = urllib.request.addinfourl(io.BytesIO(b""), hdrs, req.full_url, self._code)
                 resp.msg = "Redirect"
                 return resp
 

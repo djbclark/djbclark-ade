@@ -2,14 +2,24 @@
 # bin/post-edit-check stays the narrow edit-time hook; this file is the CI counterpart. See docs/post-edit-check.md.
 
 [lint]
-select = ["E9", "F", "B", "PLE"]
-ignore = [
-    "B904",  # raise-without-from-inside-except: deferred (48 existing sites need a case-by-case read), not rejected
-    "B905",  # zip-without-explicit-strict: deferred (18 sites; strict= can change behaviour), not rejected
-    "B023",  # function-uses-loop-variable: deferred (35 closure sites need a case-by-case read), not rejected
-    "B007",  # unused-loop-control-variable: deferred (10 sites, renames touch readability), not rejected
-]
+select = ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
 
 [lint.per-file-ignores]
 # pytest fixture imports (`from conftest import fixture`, then used as a parameter name) look like redefinitions.
-"tests/**" = ["F811"]
+"tests/**" = [
+    "F811",
+    # PLW1510 (subprocess.run without check=): 400 findings under tests/ (measured 2026-12-01). Test helpers run the tool
+    # under test and assert on `returncode` or its output, so a nonzero exit is the thing being checked; non-test code
+    # carries an explicit `check=` on every call.
+    "PLW1510",
+]
+# B905 (zip without strict=) needs Python 3.10. The toolchain minimum is 3.11 (bin/ade-install and bin/ade-bootstrap refuse
+# older; CI uses 3.12+; config/launchd/com.djbclark.ade-backup-stores.plist puts Homebrew python ahead of Apple's 3.9).
+# These four files are written to run on Apple's /usr/bin/python3 (3.9.6), where `strict=` would crash them:
+# the hook that runs under it (docs/secret-deny.md), the edit-time hook (it guards on sys.version_info), the stdlib-only
+# 3.9+ Paseo client (docs/ram-relief-p3.md), and the backup tool (no version guard; its docstring says a run under Apple's
+# python3 mostly works, and its one zip() pairs two fixed 7-item tuples). No zip() in the first three today.
+"claude/hooks/secret_read_gate.py" = ["B905"]
+"bin/post-edit-check" = ["B905"]
+"bin/ade_paseo_client.py" = ["B905"]
+"bin/ade-backup-stores" = ["B905"]

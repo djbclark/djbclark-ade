@@ -585,7 +585,7 @@ def build_index(
                 continue
             try:
                 meta = _parse_tool_metadata(entry, raw, executable)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a tool whose metadata cannot be parsed is listed as unreadable and the index continues
                 unreadable.append({"path": str(entry), "error": f"parse error: {type(exc).__name__}"})
                 continue
             if meta["kind"] == "file":

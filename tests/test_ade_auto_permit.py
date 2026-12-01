@@ -571,7 +571,7 @@ def test_label_queries_are_bounded_on_a_long_chain_and_a_cycle_is_audited(tmp_pa
     ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(1, 31)]
     ledger, home = tmp_path / "self-session", tmp_path / "paseo-home"
     ledger.mkdir()
-    for pred, nxt in zip(ids, ids[1:]):
+    for pred, nxt in zip(ids, ids[1:], strict=False):
         (ledger / f"handoff-{pred}.json").write_text(json.dumps(
             {"kind": "handoff", "predecessor": pred, "successor": nxt, "home": str(home.resolve()), "status": "archived",
              "ack": {"agent_id": nxt}}))
@@ -597,7 +597,7 @@ def test_the_sweep_asks_for_at_most_ten_labels_on_a_long_chain(tmp_path, monkeyp
     ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(1, 31)]
     ledger, home = tmp_path / "self-session", tmp_path / "paseo-home"
     ledger.mkdir()
-    for pred, nxt in zip(ids, ids[1:]):
+    for pred, nxt in zip(ids, ids[1:], strict=False):
         (ledger / f"handoff-{pred}.json").write_text(json.dumps(
             {"kind": "handoff", "predecessor": pred, "successor": nxt, "home": str(home.resolve()), "status": "archived",
              "ack": {"agent_id": nxt}}))

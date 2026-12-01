@@ -299,7 +299,7 @@ def cmd_fetch(source_id: str, url: str, run: Path, via_proxy: bool = False) -> i
             pdf.write_bytes(body)
             txt = Path(td) / "out.txt"
             proc = subprocess.run([tool, "-layout", "-enc", "UTF-8", str(pdf), str(txt)],
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 die(f"pdftotext failed: {proc.stderr.strip()}")
             text = txt.read_text(encoding="utf-8", errors="replace")

@@ -52,7 +52,7 @@ def target():
 
 
 def run(argv, timeout):
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     return r.returncode, (r.stdout + r.stderr).strip()
 
 

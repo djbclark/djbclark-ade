@@ -634,7 +634,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         return 2
     if args.to_clipboard:
         env = dict(os.environ, LC_CTYPE="UTF-8")
-        proc = subprocess.run(_clip_argv(), input=data, env=env, capture_output=True, timeout=15)
+        proc = subprocess.run(_clip_argv(), input=data, env=env, capture_output=True, timeout=15, check=False)
         if proc.returncode != 0:
             print(f"error: clipboard restore command exited {proc.returncode}", file=sys.stderr)
             return 2

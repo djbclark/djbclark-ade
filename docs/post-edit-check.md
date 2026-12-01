@@ -62,9 +62,12 @@ caught it.
 
 - **Files:** `git ls-files`, keeping `*.py` and extensionless files whose first line is a python shebang (most of `bin/`); symlinks and
   missing files are skipped. `bin/py-lint --list` prints them and runs nothing.
-- **Rules:** `ruff.toml` at the repo root, lint only, correctness only: `E9`, `F`, `B`, `PLE`. No formatter, no line length, no type checking.
-  Baseline: zero findings; keep it there, and fix a finding rather than widening `ignore`. A suppression is a `# noqa: RULE` naming its reason.
-- **Deliberately deferred, not rejected:** `B904`, `B905`, `B023`, `B007` (each existing hit needs a case-by-case read), `F811` under `tests/**`
-  (pytest fixture imports), and the families listed in queue item 135 (`PLW1510`, `BLE001`; a type-check gate was evaluated and deferred).
+- **Rules:** `ruff.toml` at the repo root, lint only, correctness only: `E9`, `F`, `B` (including `B007`, `B904`, `B905`, `B023`), `PLE`, `PLW1510` (every `subprocess.run` says `check=`) and
+  `BLE001` (no blind `except Exception` without a stated reason). No formatter, no line length, no type checking, and no global `ignore`.
+  Baseline: zero findings; keep it there, and fix a finding rather than widening the config. A suppression is a `# noqa: RULE - reason`
+  (a blind catch at a hook, secret, approval, review-gate, git-guard or coordination boundary keeps its catch and names why in the noqa).
+- **Per-file ignores (`ruff.toml`):** `F811` and `PLW1510` under `tests/**` (pytest fixture imports; tests assert on `returncode`), and `B905`
+  in four files that must run on Apple's Python 3.9 (`strict=` needs 3.10). Everything else in the repo requires Python 3.11 or newer.
+- **Still deferred:** type checking (evaluated, see queue item 135), and the `PLW1510` sites that probably want `check=True` (queue item 135).
 - **Locally:** `bin/py-lint` (needs `ruff` on PATH, else it runs `uvx ruff`; exit 3 when neither exists). Extra arguments go to `ruff check`,
   so `bin/py-lint --fix` works. The exit code is ruff's own.

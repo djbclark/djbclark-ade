@@ -474,7 +474,7 @@ def test_mark_edits_only_the_status_line(reg_worktree, capsys):
     before = reg.read_text().splitlines()
     assert run_main(reg, "mark", "first", "--status", "landed:2") == 0
     after = reg.read_text().splitlines()
-    changed = [(a, b) for a, b in zip(before, after) if a != b]
+    changed = [(a, b) for a, b in zip(before, after, strict=False) if a != b]
     assert len(before) == len(after) and len(changed) == 1
     assert changed[0][1] == 'status = "landed:2"  # trailing'
     assert fp.load_registry(reg, FORKS)[0]["status"] == "landed:2"

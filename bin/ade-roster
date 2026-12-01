@@ -81,7 +81,7 @@ def tracked(root: Path, top: str) -> set[str] | None:
         out = subprocess.run(
             ["git", *_GIT_SAFE, "-C", str(root), "ls-files", "-z", "--", top],
             capture_output=True,
-            timeout=30,
+            timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

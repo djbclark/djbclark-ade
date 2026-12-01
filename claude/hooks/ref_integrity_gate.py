@@ -246,7 +246,7 @@ def mint_ref(bot: str, session: str, exclude: str | None = None) -> str | None:
             argv,
             env=env,
             capture_output=True,
-            timeout=REF_MINT_TIMEOUT,
+            timeout=REF_MINT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1081,5 +1081,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:  # fail open: a gate bug must never wedge an agent
+    except Exception:  # noqa: BLE001 - fail open: a gate bug must never wedge an agent
         sys.exit(0)

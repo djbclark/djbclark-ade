@@ -72,7 +72,7 @@ def _custom_tendcf_ops_root() -> str | None:
         import ade_ops_paths  # noqa: PLC0415
         root = ade_ops_paths.tendcf_ops_root()
         return str(root) if root is not None else None
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional helper import: any failure means no ops root
         return None
 
 
@@ -305,7 +305,7 @@ class Guard:
         """Bytes to forward to the server, or None to drop the message. Any guard error forwards the original."""
         try:
             return self._from_client(raw, msg)
-        except Exception as e:  # the guard must never stop a server from starting
+        except Exception as e:  # noqa: BLE001 - the guard must never stop a server from starting
             sys.stderr.write(f"lsp-root-guard: passing a message through unchanged ({type(e).__name__})\n")
             return raw
 

@@ -2196,7 +2196,7 @@ def _own_pids() -> Optional[set[int]]:
     for exe in ("/bin/ps", "ps"):
         try:
             r = subprocess.run([exe, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10,
-                               stdin=subprocess.DEVNULL, cwd="/")
+                               stdin=subprocess.DEVNULL, cwd="/", check=False)
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode == 0 and r.stdout.strip():
@@ -3381,10 +3381,10 @@ def _cli(argv: Sequence[str]) -> int:
                         raise
                     continue
                 if a.bind_role:
-                    def _remote_binding_cleared():
+                    def _remote_binding_cleared(claim_id=claim_id):
                         try:
                             remote = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - remote cleanup probe is best effort: any failure reads as unknown (the claim is kept)
                             remote = None
                         else:
                             if remote is None:
@@ -3399,11 +3399,11 @@ def _cli(argv: Sequence[str]) -> int:
                             rec = ((rev_res.get("claim") or rev_res) if isinstance(rev_res, dict) else {}).get("record")
                             if isinstance(rec, dict) and rec.get("revoked") is True:
                                 return True
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - best-effort revoke: any failure falls through to the confirming lookup
                             pass
                         try:
                             after = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - an unreachable remote reads as not cleared (the local claim is kept)
                             return False
                         if after is None:
                             return True

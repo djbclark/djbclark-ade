@@ -162,7 +162,7 @@ def run(argv, cwd=None, env=None, timeout=LOCAL_TIMEOUT):
     crash the process with an uncaught UnicodeDecodeError (rc 1, outside the documented exit set)."""
     try:
         p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", check=False)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", f"timed out after {timeout}s: {shlex.join(argv)}"
@@ -561,7 +561,7 @@ def install_graft_helper(repo, check, can_install, revision, authorized):
     tmp = None
     try:
         blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid],
-                              capture_output=True, timeout=LOCAL_TIMEOUT, env=git_env())
+                              capture_output=True, timeout=LOCAL_TIMEOUT, env=git_env(), check=False)
         if blob.returncode:
             raise OSError(f"cannot read committed helper (rc={blob.returncode}): "
                           + blob.stderr.decode("utf-8", errors="replace").strip())
@@ -579,7 +579,7 @@ def install_graft_helper(repo, check, can_install, revision, authorized):
                 # Parse only: never run the hook, and suppress inherited Node preload options.
                 node_env = {k: v for k, v in os.environ.items() if k not in ("NODE_OPTIONS", "NODE_PATH", "NODE_V8_COVERAGE")}
                 parsed = subprocess.run(["node", "--check", "--input-type=commonjs"], input=wanted,
-                                        capture_output=True, timeout=LOCAL_TIMEOUT, env=node_env)
+                                        capture_output=True, timeout=LOCAL_TIMEOUT, env=node_env, check=False)
                 diagnostic = parsed.stderr.decode("utf-8", errors="replace").strip()
                 if parsed.returncode == 1 and re.search(r"(?m)^SyntaxError: .+", diagnostic):
                     reason = "committed helper fails Node syntax validation: " + diagnostic
@@ -655,7 +655,7 @@ def install_libexec_copy(repo, name, rel, check, can_install, revision, authoriz
     tmp = None
     try:
         blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", oid],
-                              capture_output=True, timeout=LOCAL_TIMEOUT, env=git_env())
+                              capture_output=True, timeout=LOCAL_TIMEOUT, env=git_env(), check=False)
         if blob.returncode:
             raise OSError(f"cannot read committed {rel} (rc={blob.returncode}): "
                           + blob.stderr.decode("utf-8", errors="replace").strip())
@@ -1263,7 +1263,7 @@ def update(rep, args, repo):
             rep.say("GUI-hog dialog: would run: " + shlex.join([sys.executable, str(gui_build), "--if-stale"]))
         else:
             try:
-                r = subprocess.run([sys.executable, str(gui_build), "--if-stale"], capture_output=True, text=True, timeout=900)
+                r = subprocess.run([sys.executable, str(gui_build), "--if-stale"], capture_output=True, text=True, timeout=900, check=False)
                 tail = ((r.stdout + r.stderr).strip().splitlines() or ["no output"])[-1][:300]
                 rep.say(f"GUI-hog dialog: {tail}" + ("" if r.returncode == 0 else f" (rc={r.returncode}; not a problem, the sampler shows no dialog without a fresh bundle)"))
                 d["gui_bundle"] = {"rc": r.returncode, "note": tail}
@@ -1276,18 +1276,18 @@ def update(rep, args, repo):
     # is a note, never an exit code (the live file is untouched).
     sa = Path(__file__).resolve().parent / "ade-settings-apply"
     live_settings = Path.home() / ".claude" / "settings.json"
-    if can_link and sa.exists() and live_settings.is_file() and subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{target}:agents/claude/settings.json.tmpl"], capture_output=True, timeout=30, env=git_env()).returncode == 0:
+    if can_link and sa.exists() and live_settings.is_file() and subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{target}:agents/claude/settings.json.tmpl"], capture_output=True, timeout=30, env=git_env(), check=False).returncode == 0:
         # The template is read from the committed revision (`target`), never the working tree: an uncommitted edit in the shared checkout must not
         # reach every Claude session (adversary A2).
         try:
-            shown = subprocess.run(["git", "-C", str(repo), "show", f"{target}:agents/claude/settings.json.tmpl"], capture_output=True, text=True, timeout=30, env=git_env())
+            shown = subprocess.run(["git", "-C", str(repo), "show", f"{target}:agents/claude/settings.json.tmpl"], capture_output=True, text=True, timeout=30, env=git_env(), check=False)
             if shown.returncode != 0:
                 raise OSError("template not in " + short(target))
             with tempfile.TemporaryDirectory(prefix="ade-settings-") as td:
                 tp = Path(td) / "settings.json.tmpl"
                 tp.write_text(shown.stdout)
                 argv = [sys.executable, str(sa), "--template", str(tp)] + ([] if check else ["--apply"])
-                r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
             lines = (r.stderr + r.stdout).strip().splitlines() or ["no output"]  # a REFUSED line (stderr) first
             rep.say("Claude settings: " + lines[0][:300] + ("" if r.returncode == 0 else f" (rc={r.returncode}; live file untouched)"))
             for ln in lines[1:80]:
@@ -1352,7 +1352,7 @@ def update(rep, args, repo):
             write_state(state_path, new_head, fragments=fold is not None)
         except OSError as e:
             d["state_written"] = False
-            raise Stop(EXIT_ERROR, f"cannot write the state file {state_path}: {e}")
+            raise Stop(EXIT_ERROR, f"cannot write the state file {state_path}: {e}") from e
         rep.say(f"{state_note}: recorded {short(new_head)}")
         d["state_written"] = True
 

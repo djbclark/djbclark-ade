@@ -43,4 +43,4 @@ try:
     print(json.dumps({"ok":True,"result":result}))
 except Exception as error:
     print(json.dumps({"ok":False,"error":{"code":str(error) if isinstance(error,CoordinationError) else "UNKNOWN"}}))
-    raise SystemExit(1)
+    raise SystemExit(1) from error

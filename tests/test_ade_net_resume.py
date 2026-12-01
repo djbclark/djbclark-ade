@@ -324,7 +324,7 @@ def test_health_curl_policy(monkeypatch, tmp_path):
     assert "--insecure" not in argv
     assert kwargs["timeout"] <= 5
     for code in ("429", "500", "000", "invalid"):
-        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, code, ""))
+        monkeypatch.setattr(subprocess, "run", lambda *a, code=code, **kw: subprocess.CompletedProcess(a, 0, code, ""))
         assert not original(scanner, "https://api.github.com/")
 
 

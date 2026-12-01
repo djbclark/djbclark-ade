@@ -258,7 +258,7 @@ class Scanner:
     def cli(self, *args, accepted=False):
         try:
             result = subprocess.run(["paseo", *args], capture_output=True, text=True,
-                                    timeout=min(CLI_TIMEOUT, self.remaining()))
+                                    timeout=min(CLI_TIMEOUT, self.remaining()), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ScanError("Paseo unavailable or timed out") from exc
         if result.returncode not in ((0, 5) if accepted else (0,)):
@@ -355,7 +355,7 @@ class Scanner:
                 ["curl", "-q", "--silent", "--head", "--output", os.devnull,
                  "--write-out", "%{http_code}", "--proto", "=https",
                  "--max-time", str(budget), url],
-                capture_output=True, text=True, timeout=budget)
+                capture_output=True, text=True, timeout=budget, check=False)
             code = int(result.stdout.strip())
             return result.returncode == 0 and 200 <= code < 500 and code != 429
         except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -679,7 +679,7 @@ class Scanner:
                             and e.get("action") == "transition-requested"]
                 identity = hashlib.sha256(json.dumps([self.billing_identity(record),
                     self.account_for(record).get("account")], sort_keys=True).encode()).hexdigest()
-                def unresolved(request):
+                def unresolved(request, aid=aid):
                     return not any(e.get("agent") == aid and e.get("action") == "transition-recovered"
                                    and e.get("key") == request.get("episode") for e in events)
                 pending = [r for r in requests if unresolved(r)]
@@ -745,7 +745,7 @@ class Scanner:
             accounts = False
             try:
                 result = subprocess.run(["aiuse", "--json"], capture_output=True, text=True,
-                                        timeout=min(AIUSE_TIMEOUT, self.remaining()))
+                                        timeout=min(AIUSE_TIMEOUT, self.remaining()), check=False)
                 snapshot = json.loads(result.stdout).get("snapshot") if result.returncode == 0 else None
                 self._aiuse_snapshot = snapshot
                 found = snapshot.get("accounts") if isinstance(snapshot, dict) else None

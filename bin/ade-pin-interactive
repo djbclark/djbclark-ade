@@ -92,7 +92,7 @@ def _load_succession():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module
@@ -105,7 +105,7 @@ def has_completed_handoff(aid: str) -> bool:
         return False
     try:
         return mod.successor_of(aid) is not None
-    except Exception:
+    except Exception:  # noqa: BLE001 - any successor-lookup failure answers True, unchanged
         # Fail safe: an unreadable/cyclic succession ledger should not cause us to pin a possibly-retired lead.
         return True
 
@@ -119,7 +119,7 @@ def resolve_paseo_bin(cli_value: str | None = None) -> str:
 
 def paseo_json(*argv: str, paseo_bin: str = "paseo"):
     try:
-        proc = subprocess.run([paseo_bin, *argv, "--json"], capture_output=True, text=True, timeout=120)
+        proc = subprocess.run([paseo_bin, *argv, "--json"], capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"paseo {' '.join(argv)} failed: {exc}") from exc
     if proc.returncode != 0:
@@ -217,7 +217,7 @@ def _load_paseo_client():
     sys.modules[key] = module
     try:
         spec.loader.exec_module(module)
-    except Exception:
+    except Exception:  # noqa: BLE001 - executing the sibling module runs arbitrary code: any failure means unavailable (None)
         sys.modules.pop(key, None)
         return None
     return module

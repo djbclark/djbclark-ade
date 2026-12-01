@@ -68,7 +68,7 @@ SECTION_ORDER = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security
 def run(argv, cwd=None):
     """(rc, stdout, stderr) of an argv list; a missing binary or a timeout is rc 127 / 124, never an exception."""
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT, check=False)
     except FileNotFoundError:
         return 127, "", "%s: not found" % argv[0]
     except subprocess.TimeoutExpired:
@@ -89,7 +89,7 @@ def load_fold():
         if not callable(getattr(mod, "parse_fragment_text", None)):
             return None
         return mod
-    except Exception:
+    except Exception:  # noqa: BLE001 - the optional changelog-fold helper is exec'd from disk: any failure means unavailable
         return None
 
 
@@ -117,7 +117,7 @@ def parse_fragment(fold, label, text):
         try:
             sections, _problems = fold.parse_fragment_text(label, text)
             return sections
-        except Exception:
+        except Exception:  # noqa: BLE001 - a fragment the helper cannot parse is skipped
             pass
     return local_sections(text)
 

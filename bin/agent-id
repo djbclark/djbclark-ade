@@ -55,7 +55,7 @@ def valid_agent_id(agent_id: str) -> bool:
 def _run(argv: list[str]) -> str | None:
     """stdout of argv, or None on a missing binary, a timeout or a non-zero exit."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None

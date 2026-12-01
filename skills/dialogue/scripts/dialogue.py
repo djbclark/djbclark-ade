@@ -587,7 +587,7 @@ def git_changed(root: Path, baseline: str) -> tuple[set[Path], list[str]]:
     now (git status --porcelain, untracked files included). -> (paths, problems)."""
     def git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str] | None:
         try:
-            return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=60)
+            return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=60, check=False)
         except (subprocess.SubprocessError, OSError):
             return None
 
@@ -771,7 +771,7 @@ def paseo_call(args: list[str], timeout: float) -> tuple[dict[str, Any], str]:
     cut = args.index("--") if "--" in args else len(args)
     try:
         r = subprocess.run([os.environ.get("DIALOGUE_PASEO") or "paseo", *args[:cut], "--json", *args[cut:]],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
         return {}, f"cannot run paseo {args[0]}: {e}"
     try:
@@ -800,7 +800,7 @@ def run_paseo_route(run: Run, route: dict[str, Any], prompt_file: Path, timeout:
     # Unattended YOLO (2026-11-10): not the provider's defaultMode (Always Ask / auto).
     try:
         registry = subprocess.run([os.environ.get("DIALOGUE_PASEO") or "paseo", "provider", "ls", "--json"],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, timeout=60, check=False)
         rows = json.loads(registry.stdout or "[]") if registry.returncode == 0 else []
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         rows = []
@@ -853,9 +853,9 @@ def run_route(run: Run, route: dict[str, Any], prompt_file: Path, timeout: int) 
     try:
         if stdin:
             with prompt_file.open("rb") as fh:
-                r = subprocess.run(cmd, cwd=run.cwd, env=env, stdin=fh, capture_output=True, timeout=timeout + 120)
+                r = subprocess.run(cmd, cwd=run.cwd, env=env, stdin=fh, capture_output=True, timeout=timeout + 120, check=False)
         else:
-            r = subprocess.run(cmd, cwd=run.cwd, env=env, capture_output=True, timeout=timeout + 120)
+            r = subprocess.run(cmd, cwd=run.cwd, env=env, capture_output=True, timeout=timeout + 120, check=False)
     except subprocess.TimeoutExpired:
         return "", f"timeout after {timeout}s"
     except OSError as e:
@@ -872,7 +872,7 @@ def run_route(run: Run, route: dict[str, Any], prompt_file: Path, timeout: int) 
 def quota_wait_seconds(run: Run, model: str) -> int:
     """Seconds until the model's pool resets, from `aiuse --json` (all pools); DEFAULT_WAIT if unknown."""
     try:
-        r = subprocess.run(["aiuse", "--json"], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["aiuse", "--json"], capture_output=True, text=True, timeout=120, check=False)
         data = json.loads(r.stdout) if r.stdout.strip() else {}
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
         return DEFAULT_WAIT

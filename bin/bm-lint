@@ -113,7 +113,7 @@ def default_store(env=None):
     try:
         import ade_ops_paths  # noqa: PLC0415
         return str(ade_ops_paths.resolve_default_bm_store(env))
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional ade_ops_paths helper: any failure falls back to the default store
         return DEFAULT_STORE
 READ_FLOOR = 1 << 20  # read at most max(--max-bytes, this) bytes of one note
 SKIP_LIST_CAP = 50
@@ -312,7 +312,7 @@ class Store:
                 parsed = st.st_size <= max_bytes
                 try:
                     note = self._parse(rel, path, text, st, parsed)
-                except Exception:
+                except Exception:  # noqa: BLE001 - a note the parser chokes on is reported as not read and the lint continues
                     # One note's parse failure is that note's, never the run's: list it
                     # (path only, never the exception text, which can carry note text).
                     self._not_read.append((rel, "not parsed"))
@@ -541,7 +541,7 @@ class Linter:
                 elif m is None:
                     u = unresolved.setdefault(target, [0, line])
                     u[0] += 1
-            for target, line in n["mdlinks"]:
+            for target, _line in n["mdlinks"]:
                 m = resolve_md(rel, target)
                 if m is not None and m["rel"] != rel:
                     out.add(m["rel"])
@@ -754,7 +754,7 @@ def main(argv=None):
         pass
     try:
         return run_lint(argv)
-    except Exception as e:  # exit 1 means "findings"; a broken run must never look like it
+    except Exception as e:  # noqa: BLE001 - exit 1 means findings; a broken run must never look like it
         # The class name only: the message can carry note text, and this tool prints paths,
         # line numbers and counts, never what a note says.
         print("bm-lint: internal error: %s" % type(e).__name__, file=sys.stderr)

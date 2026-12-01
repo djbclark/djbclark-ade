@@ -13,7 +13,7 @@ TOOL = Path(__file__).resolve().parent.parent / "session_log.py"
 
 def run(args, stdin=None):
     return subprocess.run([sys.executable, str(TOOL), *args],
-                          input=stdin, capture_output=True, text=True)
+                          input=stdin, capture_output=True, text=True, check=False)
 
 
 def make_repo(path):
@@ -49,7 +49,7 @@ def payload(repo_dir, repo="repo", task="main", **kw):
 
 def head(repo):
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True, check=False).stdout.strip()
 
 
 def pointer_dir(state, repo="repo", task="main"):

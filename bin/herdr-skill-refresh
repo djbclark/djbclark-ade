@@ -86,7 +86,7 @@ def is_linked_worktree(root: Path) -> bool:
     """True when ROOT is a linked git worktree (git-dir differs from the common dir)."""
     def rev(flag: str) -> str | None:
         r = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", flag],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, check=False)
         return r.stdout.strip() if r.returncode == 0 else None
     gd, cd = rev("--git-dir"), rev("--git-common-dir")
     return bool(gd and cd and gd != cd)
@@ -99,7 +99,7 @@ def main(argv: list[str]) -> int:
         return 2
     skill = Path(__file__).resolve().parent.parent / "skills" / "herdr" / "SKILL.md"
     try:
-        r = subprocess.run(["herdr", "--skill"], capture_output=True, text=True)
+        r = subprocess.run(["herdr", "--skill"], capture_output=True, text=True, check=False)
     except FileNotFoundError:
         print("herdr-skill-refresh: herdr is not installed (not on PATH)", file=sys.stderr)
         return 1

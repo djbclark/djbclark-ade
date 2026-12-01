@@ -561,7 +561,7 @@ class Extractor:
         if expect_json:
             body["response_format"] = ({"type": "json_schema", "json_schema": {"name": "extract", "strict": True, "schema": schema}}
                                        if isinstance(schema, dict) else {"type": "json_object"})
-        for attempt in (1, 2):  # SIPB now and then returns an empty reply (2026-10-18): ask once more
+        for _attempt in (1, 2):  # SIPB now and then returns an empty reply (2026-10-18): ask once more
             d = self._post(rung, body)
             if d is None and expect_json:  # server refused response_format: ask in the prompt alone
                 body.pop("response_format")

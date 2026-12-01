@@ -173,7 +173,7 @@ class ResourceTests(unittest.TestCase):
                 try:
                     run_job(state,job="late",claim="c",authority=AUTH,authorize=authorize,
                             argv=[sys.executable,"-c","import pathlib,sys,time;p=pathlib.Path(sys.argv[1]);\nwhile not p.exists():time.sleep(.02)",str(finish)])
-                except Exception as error:errors.append(error)
+                except Exception as error:errors.append(error)  # noqa: BLE001 - test thread: collect any failure for the main thread to assert on
                 finally:state.close()
             def drainer():
                 with admission(root):
