@@ -157,6 +157,9 @@ class FlockExecTests(unittest.TestCase):
             bad.chmod(0o777)
             with self.assertRaisesRegex(coord.CoordinationError, "MANAGED_BOUNDARY_UNAVAILABLE"):
                 coord.pinned_credential_boundary({"credential_boundary": str(bad)})
+            bad.chmod(0o775)
+            with self.assertRaisesRegex(coord.CoordinationError, "MANAGED_BOUNDARY_UNAVAILABLE"):
+                coord.pinned_credential_boundary({"credential_boundary": str(bad)})
 
 
 if __name__ == "__main__":

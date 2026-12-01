@@ -58,28 +58,24 @@ function assertAdmission(marker, current) {
   }
 }
 
-function writableUntrusted(st) {
-  const uid = process.getuid?.(), gid = process.getgid?.();
-  if ((st.mode & 0o002) !== 0) return true;
-  if (uid !== undefined && st.uid !== 0 && st.uid !== uid) return true;
-  const sameOwnGroup = uid !== undefined && uid !== 0 && st.uid === uid && gid !== undefined && st.gid === gid;
-  return (st.mode & 0o020) !== 0 && !sameOwnGroup;
-}
-
-function resolveNodeInterpreter(cfg) {
-  const candidate = cfg?.node_binary ?? process.env.ADE_COORD_NODE ?? process.execPath;
+export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env } = {}) {
+  const explicit = cfg?.node_binary ?? env.ADE_COORD_NODE;
+  const candidate = explicit ?? execPath;
   if (typeof candidate !== "string" || !isAbsolute(candidate)) {
     throw new Error("Pinned Node interpreter path required");
   }
   const real = realpathSync(candidate);
   const st = statSync(real);
-  if (!st.isFile() || (st.mode & 0o111) === 0 || writableUntrusted(st)) {
+  const uid = process.getuid?.();
+  const badOwner = uid !== undefined && st.uid !== 0 && st.uid !== uid;
+  const badMode = explicit ? (st.mode & 0o022) !== 0 : (st.mode & 0o002) !== 0;
+  if (!st.isFile() || (st.mode & 0o111) === 0 || badOwner || badMode) {
     throw new Error("Pinned Node interpreter untrusted");
   }
   return real;
 }
 
-function resolvePythonInterpreter(cfg) {
+export function resolvePythonInterpreter(cfg) {
   const candidate = cfg?.python_binary;
   if (!candidate) return "python3";
   if (typeof candidate !== "string" || !isAbsolute(candidate)) {
@@ -87,7 +83,8 @@ function resolvePythonInterpreter(cfg) {
   }
   const real = realpathSync(candidate);
   const st = statSync(real);
-  if (!st.isFile() || (st.mode & 0o111) === 0 || writableUntrusted(st)) {
+  const uid = process.getuid?.();
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
     throw new Error("Pinned Python interpreter untrusted");
   }
   return real;
@@ -261,7 +258,7 @@ export function contribute(server, deps = {}) {
     if (!cfg?.state_dir) return;
     let nodeBin, py, currentPaths;
     try {
-      currentPaths = resolveRuntimePaths({ metaUrl: import.meta?.url });
+      try { currentPaths = resolveRuntimePaths({}); } catch { currentPaths = resolveRuntimePaths({ metaUrl: import.meta?.url }); }
       nodeBin = resolveNodeInterpreter(cfg);
       py = resolvePythonInterpreter(cfg);
     } catch { return; }
