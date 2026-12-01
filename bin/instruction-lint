@@ -84,11 +84,13 @@ Exit status: 0 no errors (warnings are still printed), 1 errors (or any warning 
 prints only the exception class name: its message could carry file text).
 """
 import argparse
+import datetime
 import difflib
 import glob
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -119,14 +121,18 @@ INLINE_CODE_RE = re.compile(r"(?<!`)(`+)([^`\n]+?)\1(?!`)")
 RETIRED_MARKER_RE = re.compile(
     r"<!--\s*(?:retired|historical|migration)\b|\b(?:retired|deleted|removed|deprecated|superseded|"
     r"replaced\s+by|no\s+longer\s+exists|was\s+removed|left\s+this\s+repo|"
-    r"migrat(?:e|ed|es|ing|ion)|formerly|previously|used\s+to|historical)\b",
+    r"migrat(?:ed|ion)|migrating(?:\s+\S+){0,3}\s+(?:from|off)|formerly|historical)\b",
     re.IGNORECASE,
 )
 ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+RULING_STAMP_RE = re.compile(r"\(\s*(?:operator|ruling|standing\s+order|policy)\b", re.IGNORECASE)
 PROVIDER_CONTEXT_RE = re.compile(
     r"\b(?:provider|providers|paseo-set-model|set_agent_model|cross-provider)\b",
     re.IGNORECASE,
 )
+TUI_LAUNCH_RE = re.compile(r"\b(?:tui|cli|launch|install|binary)\b", re.IGNORECASE)
+XDG_DATA_DOT_PREFIXES = (".local/share/", ".local/state/", ".config/", ".cache/")
+RETIRED_EXEC_PARENT_DIRS = frozenset({"bin", "hooks", "libexec"})
 PLACEHOLDER_RE = re.compile(
     r"<[^>\s]+>|\{[^}\s]+\}|\*|(?:\.\.\.|…)|\$[A-Za-z_][A-Za-z0-9_]*|\b(?:YYYY|MM|DD|NNNN|NNN|XXXX|EXAMPLE|REPO|SLUG|NAME|FILE|PATH|DIR|ID|TOKEN)\b"
 )
@@ -340,15 +346,40 @@ def _exists_relative_to_doc(rel, root, doc_dir):
     return None
 
 
-def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root, doc_dir=None, line_dates=(), is_provider_ctx=False):
+def _parse_iso_date(text):
+    try:
+        return datetime.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _is_xdg_data_dotpath(ref):
+    """True when `ref` is a home XDG data/config/state/cache path (not an executable/hook path)."""
+    if not ref.startswith("~/"):
+        return False
+    norm_rel = posixpath.normpath(ref[2:])
+    if norm_rel in (".", "..") or norm_rel.startswith("../"):
+        return False
+    if not any(norm_rel.startswith(pref) for pref in XDG_DATA_DOT_PREFIXES):
+        return False
+    segs = [p for p in norm_rel.split("/") if p]
+    if any(seg.lower() in RETIRED_EXEC_PARENT_DIRS for seg in segs[:-1]):
+        return False
+    return True
+
+
+def _classify_retired_toolchain_ref(
+    ref, entry, *, is_retired, root, doc_dir=None, line_dates=(), is_ruling_stamp=False, is_provider_ctx=False
+):
     """Classify a candidate matching a canonical retired toolchain entry.
 
     Returns (category, reason) or None if `ref` should fall through to normal path classification
-    (e.g. an existing local file under `root`/`doc_dir`, or a home dotfile/XDG data path `~/.`).
+    (e.g. an existing local file under `root`/`doc_dir`, or a normalized XDG data/config/state/cache path).
     """
-    # Home dotfile/XDG data/config paths (e.g. `~/.local/share/opencode`, `~/.config/opencode`) are
-    # external data directories, not invocations of a retired TUI; `~/.local/bin/<retired>` still warns.
-    if ref.startswith("~/") and ref[2:].startswith(".") and not ref[2:].startswith(".local/bin/"):
+    # Home XDG data/config/state/cache paths (e.g. `~/.local/share/opencode`, `~/.config/opencode`) are
+    # external data directories, not invocations of a retired TUI; `~/.local/bin/`, `~/.claude/hooks/`,
+    # `~/.opencode/bin/`, and any `bin/`/`hooks/`/`libexec/` parent still warn.
+    if _is_xdg_data_dotpath(ref):
         return None
     if ref.startswith("/"):
         root_norm = os.path.abspath(root)
@@ -365,7 +396,9 @@ def _classify_retired_toolchain_ref(ref, entry, *, is_retired, root, doc_dir=Non
     if is_retired:
         return "retired", f"retired toolchain tool `{entry['name']}` (annotated)"
     retired_on = entry.get("retired_on") or ""
-    if retired_on and any(d < retired_on for d in line_dates):
+    retired_date = _parse_iso_date(retired_on) if retired_on else None
+    valid_dates = [d for d in (_parse_iso_date(x) for x in line_dates) if d is not None]
+    if retired_date is not None and valid_dates and not is_ruling_stamp and max(valid_dates) < retired_date:
         return "retired", f"dated pre-retirement record for `{entry['name']}` (retired {retired_on})"
     parts = []
     if retired_on:
@@ -707,7 +740,8 @@ class Linter:
                     is_proposed = bool(PROPOSED_MARKER_RE.search(prose_only))
                     is_sibling_ctx = bool(SIBLING_CONTEXT_RE.search(prose_only))
                     line_dates = tuple(ISO_DATE_RE.findall(prose_only))
-                    is_provider_ctx = bool(PROVIDER_CONTEXT_RE.search(ln))
+                    is_ruling_stamp = bool(RULING_STAMP_RE.search(prose_only))
+                    is_provider_ctx = bool(PROVIDER_CONTEXT_RE.search(ln)) and not bool(TUI_LAUNCH_RE.search(prose_only))
                     seen_line_refs = set()
                     for cm in INLINE_CODE_RE.finditer(ln):
                         for cand in _extract_path_candidate(cm.group(2), self.root, self.retirements):
@@ -723,6 +757,7 @@ class Linter:
                                     root=self.root,
                                     doc_dir=doc_dir,
                                     line_dates=line_dates,
+                                    is_ruling_stamp=is_ruling_stamp,
                                     is_provider_ctx=is_provider_ctx,
                                 )
                                 if ret_entry is not None else None

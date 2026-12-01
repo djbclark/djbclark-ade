@@ -666,3 +666,72 @@ def test_false_positive_classes_migration_data_path_provider_and_doc_relative(tm
     assert by_ref[(9, "bin/peer-link")] == "resolved"
     assert by_ref[(9, "../../shared/guide.md")] == "resolved"
 
+
+def test_pr1129_r2_adversary_regressions_and_containment_mutation_guards(tmp_path, monkeypatch):
+    """PR #1129 Round-1 adversary findings F1-F5: no FN regressions and realpath containment is exercised."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    # Real existing file strictly OUTSIDE --root for F4 realpath containment mutation-killing checks.
+    outside = tmp_path / "outside"
+    write(outside, "secret.md", "# outside root\n")
+
+    repo = tmp_path / "repo"
+    write(repo, "docs/sub/local.md", "# ok\n")
+    (repo / "docs" / "sub").mkdir(parents=True, exist_ok=True)
+    os.symlink(outside, repo / "docs" / "sub" / "esc")
+
+    doc = write(
+        repo,
+        "docs/sub/audit.md",
+        "\n".join([
+            "# Adversary F1-F5",
+            # F1: non-XDG dotdirs, hooks, double-slash .local//bin, and bin/ inside XDG MUST STILL warn.
+            "Hook `~/.claude/hooks/quota_nudge.py` and `~/.opencode/bin/opencode` and `~/.local//bin/acp-run`.",
+            "Nested bin `~/.local/share/tool/bin/opencode` still warns while `~/.cache/opencode` is external.",
+            # F2: present-tense imperatives with "is used to", "to migrate", "previously-unknown" MUST STILL warn.
+            "The `acp-run` script is used to dispatch work.",
+            "Run `acp-run` to migrate the queue.",
+            "Previously-unknown issue: run `herdr` now.",
+            # F3: mixed old+new dates, invalid calendar date 2026-00-00, and dated operator rulings MUST STILL warn.
+            "Updated 2026-11-21 (from 2026-10-31): use `agy` for routing.",
+            "Since 2026-00-00 run `acp-run`.",
+            "(operator, 2026-10-24): run `acp-run` for every slice.",
+            # F5: TUI/launch wording with `providers` on the same line MUST STILL warn.
+            "Launch the `opencode` TUI; it supports many providers.",
+            # F4: symlink escaping root and `../` escaping root via doc_dir to an EXISTING file MUST NOT resolve.
+            "Escapes: `esc/secret.md` and `../../../outside/secret.md`.",
+            "",
+        ]),
+    )
+
+    rc, d = lint(repo, "--check-refs", "--refs-only", doc)
+    assert rc == 0
+    by_ref = {(r["line"], r["ref"]): r["category"] for r in d["refs"]["items"]}
+
+    # F1 assertions
+    assert by_ref[(2, "~/.claude/hooks/quota_nudge.py")] == "retired-toolchain"
+    assert by_ref[(2, "~/.opencode/bin/opencode")] == "retired-toolchain"
+    assert by_ref[(2, "~/.local//bin/acp-run")] == "retired-toolchain"
+    assert by_ref[(3, "~/.local/share/tool/bin/opencode")] == "retired-toolchain"
+    assert by_ref[(3, "~/.cache/opencode")] == "external"
+
+    # F2 assertions
+    assert by_ref[(4, "acp-run")] == "retired-toolchain"
+    assert by_ref[(5, "acp-run")] == "retired-toolchain"
+    assert by_ref[(6, "herdr")] == "retired-toolchain"
+
+    # F3 assertions
+    assert by_ref[(7, "agy")] == "retired-toolchain"
+    assert by_ref[(8, "acp-run")] == "retired-toolchain"
+    assert by_ref[(9, "acp-run")] == "retired-toolchain"
+
+    # F5 assertion
+    assert by_ref[(10, "opencode")] == "retired-toolchain"
+
+    # F4 containment assertions: neither symlink escape nor doc-relative `../` escape may resolve!
+    assert by_ref[(11, "esc/secret.md")] != "resolved"
+    assert by_ref[(11, "../../../outside/secret.md")] != "resolved"
+
+
