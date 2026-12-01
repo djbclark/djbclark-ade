@@ -3426,7 +3426,7 @@ def _cli(argv: Sequence[str]) -> int:
                                     if cf.exists():
                                         cf.unlink()
                                     if not a.no_pointer and ws_new is not None:
-                                        pf = pointer_file(ws_new.gitdir)
+                                        pf = ws_new.pointer
                                         if pf.is_file():
                                             pf.unlink()
                         else:
