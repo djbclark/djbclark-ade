@@ -1,0 +1,2 @@
+### Fixed
+- Fixed `bin/review-pr` overriding an explicit model `APPROVE` verdict to `BLOCK` when only `low`-severity advisory notes are present: `high`, `medium`, and unknown-severity findings always block, `low` findings under `BLOCK` or legacy records remain blocking until `--resolve-finding`, and `low` findings under `APPROVE` are persisted in `advisory_findings` alongside `model_verdict` without entering `unresolved_findings` (#1142).
