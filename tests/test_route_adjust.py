@@ -490,6 +490,26 @@ class TestCli(Base):
             _, text, _ = self.call("adjust", "--kinds", "code", "--dry-run")
             self.assertIn("canary pool w8-a: max=1", text)
 
+    def test_adjust_exclude_pool_skips_shared_peers_and_rejects_unknown_pool(self):
+        a = svc("w8-a", 1, max_parallel=4, pool=("antigravity", "gemini"), agent="antigravity")
+        alias = svc("w8-alias", 2, max_parallel=4, shares_pool="w8-a", agent="antigravity")
+        b = svc("w8-b", 5, max_parallel=4)
+        self.quota = {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)}
+        with mock.patch.object(r, "discover", return_value=[a, alias, b]), \
+             mock.patch.object(r, "SERVICES", (a, alias, b)), \
+             mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": b}):
+            for token in ("w8-alias", "google:gemini", "antigravity"):
+                code, out, _ = self.call("adjust", "--kinds", "code", "--exclude-pool", token, "--dry-run", "--json")
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["slices"][0]["service"], "w8-b", token)
+            code, out, _ = self.call("adjust", "--kinds", "code", "--exclude", "w8-a", "--dry-run", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["slices"][0]["service"], "w8-alias")
+            with self.assertRaises(SystemExit) as cm, redirect_stderr(io.StringIO()):
+                r.main(["adjust", "--kinds", "code", "--exclude-pool", "typo-nope"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertEqual(os.listdir(self.tmp.name), [])
+
     def test_lock_timeout_plans_read_only(self):
         with mock.patch.object(ra, "locked", side_effect=ra.LockBusy("busy")):
             code, out, err = self.call("adjust", "--kinds", "code")

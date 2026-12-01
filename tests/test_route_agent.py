@@ -3311,6 +3311,14 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
                 rc = r.main(["plan", "--kinds", "frontier", "--exclude-pool", "antigravity-neon", "--json"])
             self.assertEqual(rc, 0)
             self.assertIsNone(json.loads(buf.getvalue())["slices"][0]["service"])
+            self.assertEqual(r.shared_pool_peers({"google:gemini"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
+            self.assertEqual(r.shared_pool_peers({"antigravity"}, strict=True),
+                             {"antigravity-neon", "antigravity-carbon"})
+            for bad_pool in ("typo-nope", "pi"):
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+                    r.main(["plan", "--kinds", "frontier", "--exclude-pool", bad_pool])
+                self.assertEqual(cm.exception.code, 2)
         q.pop("antigravity-neon")
         q.pop("antigravity-carbon")
         self.assertIsNone(r.route("frontier", quota=q))          # no reading fails closed

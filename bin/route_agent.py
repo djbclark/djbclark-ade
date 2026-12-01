@@ -1075,18 +1075,50 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
 
 
 def shared_pool_peers(names: set[str] | frozenset[str],
-                      services: list[Service] | tuple[Service, ...] | None = None) -> set[str]:
-    """Expand `names` with every `shares_pool` parent and sibling service sharing the same quota pool."""
+                      services: list[Service] | tuple[Service, ...] | None = None,
+                      *, strict: bool = False) -> set[str]:
+    """Expand `names` (service names, `<provider>:<family>` pool ids, or unambiguous single-pool providers)
+    with every `shares_pool` parent and sibling service sharing the same quota pool."""
     svcs = SERVICES if services is None else tuple(services)
     by_name = {s.name: s for s in svcs}
-    out = set(names)
-    if not out:
-        return out
+    if not names:
+        return set()
+    seed: set[str] = set()
+    for raw in sorted(names):
+        if raw in by_name:
+            seed.add(raw)
+            continue
+        sep = ":" if ":" in raw else ("/" if "/" in raw else "")
+        if sep:
+            prov, fam = raw.split(sep, 1)
+            prov_norm = "antigravity" if prov == "google" and fam == "gemini" else prov
+            matched = [s.name for s in svcs if s.pool == (prov_norm, fam)
+                       or (s.name == prov_norm and s.pool_family == fam)]
+            if matched:
+                seed.update(matched)
+                continue
+            if strict:
+                raise ValueError(f"--exclude-pool: unknown pool {raw!r}")
+            seed.add(raw)
+            continue
+        prov_svcs = [s for s in svcs if not s.retired and ((s.pool and s.pool[0] == raw) or s.acp_agent == raw)]
+        prov_roots = {(s.shares_pool or s.name) for s in prov_svcs}
+        if len(prov_roots) == 1:
+            seed.update(s.name for s in prov_svcs)
+            continue
+        if strict:
+            if len(prov_roots) > 1:
+                raise ValueError(
+                    f"--exclude-pool: ambiguous provider {raw!r} spans multiple pools "
+                    f"({', '.join(sorted(prov_roots))}); name a service or <provider>:<family>"
+                )
+            raise ValueError(f"--exclude-pool: unknown service or pool {raw!r}")
+        seed.add(raw)
     roots = set()
-    for n in list(out):
+    for n in list(seed):
         svc = by_name.get(n)
         roots.add(svc.shares_pool if svc and svc.shares_pool else n)
-    out |= {r for r in roots if r in by_name}
+    out = set(seed) | {r for r in roots if r in by_name}
     for s in svcs:
         if s.shares_pool and (s.shares_pool in out or s.shares_pool in roots):
             out.add(s.name)
@@ -4279,7 +4311,11 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
         parser.error("--slice must be given once per kind, in --kinds order")   # before the locked write below
     skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
     pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
-    skip |= operator_disabled() | shared_pool_peers(pool_skip)
+    try:
+        expanded_pool_skip = shared_pool_peers(pool_skip, strict=True)
+    except ValueError as e:
+        parser.error(str(e))
+    skip |= operator_disabled() | expanded_pool_skip
     repo = override_repo_of(args)
     scope_repo = scope_repo_of(args)
     write = cfg["enabled"] and not args.dry_run
@@ -4504,7 +4540,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown kind(s) {bad}; choose from {KINDS}")
         skip = {x.strip() for arg in args.exclude for x in arg.split(",") if x.strip()}
         pool_skip = {x.strip() for arg in args.exclude_pool for x in arg.split(",") if x.strip()}
-        skip |= operator_disabled() | shared_pool_peers(pool_skip)
+        try:
+            expanded_pool_skip = shared_pool_peers(pool_skip, strict=True)
+        except ValueError as e:
+            parser.error(str(e))
+        skip |= operator_disabled() | expanded_pool_skip
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
                     repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role)
         if args.brief and len(args.brief) != len(kinds):
