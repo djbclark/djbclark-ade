@@ -1,0 +1,9 @@
+{
+  "id": "ade-retired-guard",
+  "name": "ADE retired-agent open guard",
+  "description": "Blocks interactive opens of agents carrying a positive ade.retired label on agent.open.before so MCP/codemode/WS/CLI sends cannot resurrect retired predecessors and Paseo rolls back archivedAt.",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.14.0"
+  }
+}
