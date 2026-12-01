@@ -3318,7 +3318,10 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     sent from a task with 3+ own measured slices can be estimated differently), as was a slice's in-flight reservation (acp-dispatch's, now gone). The
     verdict also assumes the slice is routed with the model and effort `plan` prints (`models.KIND`, `--effort high`): a
     dispatch without `--effort` filters the history on no effort and can read other rows (2026-11-01 live: median 12 and a
-    5-hour estimate of 100, against 2 and 73), so route with the effort `plan` prints."""
+    5-hour estimate of 100, against 2 and 73), so route with the effort `plan` prints. For a same-adapter `shares_pool` peer
+    (e.g. `antigravity-carbon` on `antigravity-neon`'s `google:gemini` window) with fewer than three comparable measurements
+    of its own, `pool_fits` also applies the parent's measured history for that kind so an uncalibrated costlier tier cannot
+    bypass the parent's measured window fit."""
     left = info.get("remaining")
     if left is None:
         return True
@@ -3331,7 +3334,7 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
         return False
     if svc.shares_pool and not _rows_have_calibrated_sample(rows, list(windows)):
         parent = BY_NAME.get(svc.shares_pool)
-        if parent is not None and parent.models.get(kind):
+        if parent is not None and parent.acp_agent == svc.acp_agent and parent.models.get(kind):
             parent_floor, parent_cap = estimate_floor(parent, kind, info, repo)
             parent_rows = kind_rows(parent, kind, info)
             if parent_rows and not _fits_rows(

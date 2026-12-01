@@ -3345,7 +3345,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
              "antigravity-neon": {"remaining": 20.0}, "antigravity-carbon": {"remaining": 20.0}}
         carbon_rows: list[dict[str, Any]] = []
         def fake_rows(svc, kind, info=None):
-            if svc.name == "antigravity-neon":
+            if svc.name in ("antigravity-neon", "cursor"):
                 return [{"measured_usage_pct": 25.0}] * 3
             if svc.name == "antigravity-carbon":
                 return list(carbon_rows)
@@ -3354,6 +3354,9 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-neon"], "frontier", q["antigravity-neon"]))
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             self.assertIsNone(r.route("frontier", quota=q))
+            # Cross-adapter shares_pool peers (cursor-grok / cursor-cloud) do not inherit cursor's Pi Composer history.
+            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-grok"], "research", {"remaining": 20.0}))
+            self.assertTrue(r.pool_fits(r.BY_NAME["cursor-cloud"], "research", {"remaining": 20.0}))
             carbon_rows.extend([{"measured_usage_pct": 18.0}] * 3)
             self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             carbon_rows[:] = [{"measured_usage_pct": 30.0}] * 3
