@@ -10,6 +10,9 @@ lexing. The shim reads the real thing instead.
 A. `libexec/agent-bin/gh` (POSIX `sh`, marker `# ade-gh-shim:`) and its helper `bin/ade-gh-guard` (python3), modelled on the `paseo` shim
 ([archived-send-guard.md](archived-send-guard.md) section 2). The shim finds the real `gh` (`ADE_REAL_GH`, else the first executable `gh` on
 `PATH` that is no copy of the shim), runs it untouched when no argument is `pr`, `issue` or `api`, and otherwise hands the call to the helper.
+The gate applies uniformly across **all** GitHub repositories (including `frdminc/*` and external repos, not only `djbclark-ade`): agents always
+record prose adversary verdicts in PR bodies (and fenced examples in local reports) and never post a live APPROVE marker to GitHub; only the
+operator (or operator-directed `bin/ade-merge-ready approve-post`) posts a live marker.
 
 B. The helper sees the real argv, the real cwd, the real operand files and the real stdin. It finds the write with the hook's own
 `gh_invocation`/`is_write` (`pr`/`issue` `create`, `new`, `edit`, `comment`, `review`, `close`, `reopen`; `api` with a body flag) and judges it with

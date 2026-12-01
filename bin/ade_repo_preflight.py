@@ -517,7 +517,7 @@ def check_workflow(report: Report, rel: str, text: str, own: str | None) -> None
     keys = parsed["keys"]
     if not any(column == 0 and key == "permissions" for _, column, key, _ in keys):
         report.add("workflow-permissions", "medium", "no explicit top-level `permissions:` block", rel, 1)
-    for line, column, key, value in keys:
+    for line, _column, key, value in keys:
         bare = value.strip("'\"")
         if key == "permissions" and bare == "write-all":
             report.add("workflow-permissions", "high", "`permissions: write-all` grants every scope", rel, line)
