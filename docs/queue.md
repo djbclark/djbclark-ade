@@ -204,6 +204,8 @@ under **Carried**, newest first, one line each; an item leaves when it ships (in
 
 121. **Research "All Code Is Slop (Except Mine)" (Lauren Tan, SpaceXSI / AI Engineer) and similar high-scale agentic coding workflows** (operator, 2026-11-24; priority: at/towards the END of the queue, after the other Carried items; queued only, not researched): inspect [https://www.youtube.com/watch?v=O_zcc6Xl12g](https://www.youtube.com/watch?v=O_zcc6Xl12g) ("All Code Is Slop (Except Mine) — Lauren Tan, SpaceXSI", AI Engineer, 2026-11-14: how SpaceXSI's Grok Bot team scaled to ~11,000 PRs/month at ~0.5% revert rate) and comparable high-volume AI-agent engineering talks/writeups (automated review/CI gates, merge queues, revert tracking, context/harness discipline, multi-agent throughput patterns), and report concrete practices or tools we could profitably add to `djbclark-ade`.
 
+122. **Research merging `djbclark-ade` as a host-native `tendcf` module** (operator, 2026-12-01; tracked in [Issue #1177](https://github.com/djbclark/djbclark-ade/issues/1177); research queue): survey prior art for declarative host-native environment/module systems without VM/container overhead (NixOS/Home Manager/nix-darwin, CFEngine/`tendcf` promise bundles, Ansible roles, Devbox/devenv/flox/mise, chezmoi, systemd-sysext) and evaluate whether and how `djbclark-ade`'s layout, path assumptions, manifests, and lifecycle should evolve if becoming a `tendcf` module is a target goal.
+
 ## Closed by the slim-down (2026-11-06/07; the slice that closed it)
 
 1. relay: card-blocked records fail fast (2026-10-31): the outbox is gone; the shim fails closed on a target with a pending permission (E3).
