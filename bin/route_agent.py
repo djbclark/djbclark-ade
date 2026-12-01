@@ -3008,8 +3008,8 @@ FRONTIER_HISTORY_TTL = 30.0
 
 
 def frontier_model_tokens() -> list[str]:
-    """Union of [dispatch].frontier_models (untiered extras such as gemini-4-argon) and
-    every spelling/alias of each tiered vendor's frontier role from config/model-tiers.toml."""
+    """Union of [dispatch].frontier_models and every spelling/alias of each tiered
+    vendor's frontier role from config/model-tiers.toml."""
     toks: list[str] = []
     seen: set[str] = set()
     for tok in list((POLICY.get("dispatch") or {}).get("frontier_models") or []) + list(
@@ -3046,10 +3046,10 @@ def is_frontier_slice_model(model: str | None) -> bool:
 
 
 def _frontier_slice_only(svc: Service, kind: str) -> bool:
-    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, cursor-grok), not as a
-    `frontier_models` model (Astra, Fable, Argon)? Only for kind `frontier`. `route` keeps such a pool behind every frontier_models
+    """Is `svc` a pool that takes a `frontier` slice only as a slice model (`frontier_slice_models`: Neon, Carbon, cursor-grok), not as a
+    `frontier_models` model (Astra, Fable)? Only for kind `frontier`. `route` keeps such a pool behind every frontier_models
     pool with room, whatever the pressure, burn bonus or pace penalty says (adversary PR 899 MED-1 rounds 1 and 2, 2026-11-21: the
-    3-point pace penalty on a hot Astra pool, or the 4-point burn bonus, otherwise carried the hardest slice to an r3/r5/r6 pool)."""
+    3-point pace penalty on a hot Astra pool, or the 4-point burn bonus, otherwise carried the hardest slice to an r3/r4/r6 pool)."""
     if kind != "frontier":
         return False
     model = svc.models.get("frontier", "")
@@ -3057,10 +3057,9 @@ def _frontier_slice_only(svc: Service, kind: str) -> bool:
 
 
 def _frontier_tail(svc: Service, kind: str) -> bool:
-    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, cursor-grok) or the Argon
-    fallback? `route` sorts the tail behind every other frontier pool that has room and orders it by static rank, not pressure:
-    Neon (r3), antigravity-argon (r5), cursor-grok (r6) (operator ruling 2026-11-21 via /steps: after PR 899, with Fable short and
-    codex out, Argon goes BEFORE Grok)."""
+    """Is `svc` in the tail of the `frontier` order: a slice-only pool (`_frontier_slice_only`: Neon, Carbon, cursor-grok) or a
+    `fallback_after` pool? `route` sorts the tail behind every other frontier pool that has room and orders it by static rank,
+    not pressure: Neon (r3), antigravity-carbon (r4), cursor-grok (r6) (2026-11-30: Neon and Carbon only in Antigravity Gemini)."""
     return kind == "frontier" and (_frontier_slice_only(svc, kind) or bool(svc.fallback_after))
 
 
@@ -3851,11 +3850,10 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
         # separate OpenAI API prepaid credits (operator ruling + live proof 2026-11-28).
         return "codex", "default"
     if agent == "antigravity":
-        # the Gemini 4 Argon window is its own aiuse pool family; Neon draws the shared Gemini family; other pools not routed
+        # Only Gemini Neon and Carbon are routed on the shared Gemini family (2026-11-30);
+        # non-Gemini (claude_gpt) and retired/unrouted Gemini models (Argon, Hydrogen, Flash, Orchestrator) stay unmapped here.
         m = (model or "").lower()
-        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-argon", m):
-            return "antigravity", "gemini_argon"
-        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-neon", m):
+        if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-(?:neon|carbon)(?:-(?:low|medium|high|xhigh))?(?:$|\s)", m):
             return "antigravity", "gemini"
         return None
     if agent == "opencode":
@@ -3877,6 +3875,12 @@ def dispatch_service_name(agent: str, model: str | None) -> str:
     mapping = map_agent_to_provider(agent, model)
     if mapping is None:
         return "" if agent == "pi" else (agent or "?")
+    if (
+        agent == "antigravity"
+        and re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-carbon(?:-(?:low|medium|high|xhigh))?(?:$|\s)", (model or "").lower())
+        and "antigravity-carbon" in BY_NAME
+    ):
+        return "antigravity-carbon"
     resolved = pool_service(mapping[0], mapping[1])
     if resolved:
         return resolved

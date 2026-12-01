@@ -31,7 +31,7 @@ note = "xAI subscription via Pi; manual only until accepted"
 accepted = false
 # 2026-11-21 (operator): "I think we need to keep the antigravity paseo provider/agy, Pi only seems to work with agy API
 # pre-paid money or something. For now we should remove antigravity from pi and route to the native antigravity adapter in
-# paseo." Antigravity work goes through Paseo's native `antigravity` provider (the antigravity-neon and antigravity-argon
+# paseo." Antigravity work goes through Paseo's native `antigravity` provider (the antigravity-neon and antigravity-carbon
 # services); no Pi pool carries an antigravity/* model (route_agent.PI_EXCLUDED_NAMESPACES). Accepted 2026-11-19 before this.
 note = "Google OAuth via Pi; switched off 2026-11-21: route Antigravity through Paseo's native antigravity provider"
 

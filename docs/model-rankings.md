@@ -35,12 +35,11 @@ vendor's top/flagship model**, i.e. the model its vendor puts out as the apex, n
 1. **Claude Fable 5.2** — frontier-1 (claude). Intelligence #1, coding tied #1-2.
 2. **GPT-6 Astra family (6 → 6.1 → 6.2)** — frontier-2 (codex). Intelligence #2, coding 53.
 3. **Gemini 4 Neon** — *new* frontier on antigravity. Coding-agent #1, near-top Intelligence, near-half Fable's cost.
-   Wired 2026-11-19 (`antigravity-neon` in `config/ade.toml`): `good_at frontier = 5`, the same rank as Argon and
-   ordered after it, plus `fallback_after = ["codex", "claude"]`, so Argon always wins the tie and Neon is the
-   last antigravity resort. Rationale: a Neon probe on 2026-11-19 returned `Resource has been exhausted` while the
-   shared Gemini 5-hour window read 4.8 % used, so Neon appears to be quota-walled per model — a route may fail on
-   quota, never on rank. Re-check the tie once Neon serves reliably.
-4. **Gemini 4 Carbon** — *new* frontier on antigravity. Top Gemini tier (leads some indices).
+   Promoted 2026-11-21 to `antigravity-neon` (`good_at frontier = 3`, `judgment = 2`, `code = 13`, `research = 11`,
+   `ui-automation = 2`). Note: an earlier Neon probe on 2026-11-19 returned `Resource has been exhausted` at 4.8 % use,
+   and `antigravity` remains a canary pool.
+4. **Gemini 4 Carbon** — *new* frontier on antigravity. Top Gemini tier (leads some indices); routed as
+   `antigravity-carbon` (2026-11-30, sharing `google:gemini` with `antigravity-neon`, ranked behind Neon for cost).
 
 **Near-frontier** = the band right below: strong, cheaper, the everyday high-effort picks. Not gated;
 they are the judgment/code/frontier-fallback workhorses.
@@ -48,7 +47,7 @@ they are the judgment/code/frontier-fallback workhorses.
 1. **Claude Opus 5.5** — coding tied with Fable (58) but ~half the cost; the judgment workhorse, not a
    spend-the-allowance model.
 2. **GPT-6.x Sol** — value frontier-adjacent everyday code.
-3. **Gemini 4 Argon / Hydrogen** — mid Gemini; today's `antigravity-argon` frontier *fallback* and research pool.
+3. **Gemini 4 Argon / Hydrogen** — retired/unrouted (`2026-11-30`: Argon retired from `agy models` and dropped from routing; only Neon and Carbon are routed on `antigravity`).
 4. **Claude Sonnet 5.5** — everyday code.
 
 ### Why Opus stays near-frontier, not frontier

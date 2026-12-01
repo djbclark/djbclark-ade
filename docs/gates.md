@@ -76,9 +76,10 @@ C1. `route_agent.py plan` puts at most `frontier1_per_wave` frontier slices on c
 pool in a wave, and the cap above the closed 1 holds only while `judged_pool_block` passes (B2); otherwise the closed 1.
 C2. Unchanged by the allowance, as standing instructions (**not enforced by code since 2026-11-14**: those checks were `bin/acp-dispatch`'s `gate_policy`, which left with the shim): a frontier slice is advise-only (an exec role needed `ACP_OPERATOR_APPROVED=frontier-exec`), Fable at `xhigh`/`max` needs the operator's approval (it was `fable-xhigh`; `config/ade.toml [dispatch].fable_gated_efforts` still lists the efforts), and a frontier model is launched with `ade.kind=frontier` / through the Agent-tool hook; the stop signal (a short, stale or unknown Claude reading keeps the closed rules) is still enforced by `route_agent.py` and the hook.
 Only the Agent-tool hook asks for a reason (the `acp-dispatch` grant path left with the shim, 2026-11-14).
-C3. **Gemini 4 Argon** (`antigravity-argon`, the frontier fallback behind codex and claude, restored 2026-11-07) has no
-allowance of its own: it is a `frontier` model (`--kind frontier` only), counts as family 2 in the planner's per-wave cap,
-and the fallback-only rule is the planner's (`fallback_after`).
+C3. **Antigravity Gemini frontier slices (`antigravity-neon`, `antigravity-carbon`):** `antigravity-argon` retired on
+2026-11-30 and was removed from `[dispatch].frontier_models`; `antigravity-neon` and `antigravity-carbon` are listed in
+`[dispatch].frontier_slice_models` (`gemini-*-neon`, `gemini-*-carbon`) and count under `frontier2_per_wave` when used
+for `--kind frontier`.
 C4. The hook, once a call is identified as a frontier call, asks on any error in its own state (state directory, lock,
 log append, counter); the lock is polled for 5 s. The log, lock and counter are opened `O_NOFOLLOW|O_NONBLOCK` and checked
 with `fstat` on the opened fd; the counter is written before the log row. Its settings entry carries `"timeout": 15` and

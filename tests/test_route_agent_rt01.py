@@ -136,7 +136,7 @@ def test_account_folds_mark_an_account_with_unknown_remaining_even_when_it_lists
 
 # codex paces ahead (penalty 3) so the plain score puts claude first: the tendcf lead's case.
 OPEN = {"codex": {"remaining": 90.0, "pace_ratio": 2.0}, "claude": {"remaining": 90.0},
-        "antigravity-argon": {"remaining": 90.0}}
+        "antigravity-neon": {"remaining": 90.0}, "antigravity-carbon": {"remaining": 90.0}}
 
 
 def _first(quota, repo):
@@ -157,24 +157,27 @@ def test_the_plan_honours_the_order_and_still_fills_the_next_pool_in_order():
 
 
 def test_a_listed_but_closed_pool_is_still_skipped():
-    """The order only sorts pools that passed every gate: codex out of quota never leads, and Argon stays last."""
+    """The order only sorts pools that passed every gate: codex out of quota never leads, and Neon then Carbon follow."""
     closed = {**OPEN, "codex": {"remaining": 0.0}}
     assert _first(closed, "tendcf") == "claude"
     no_fable = {**OPEN, "claude": {"remaining": 90.0, "sublimits": {"fable": 4.0}}}
-    assert _first({**no_fable, "codex": {"remaining": 0.0}}, "tendcf") == "antigravity-argon"
-    assert _first({**no_fable, "codex": {"remaining": 0.0}, "antigravity-argon": {"remaining": 0.0}}, "tendcf") is None
+    assert _first({**no_fable, "codex": {"remaining": 0.0}}, "tendcf") == "antigravity-neon"
+    assert _first({**no_fable, "codex": {"remaining": 0.0}, "antigravity-neon": {"remaining": 0.0}}, "tendcf") == "antigravity-carbon"
+    assert _first({**no_fable, "codex": {"remaining": 0.0}, "antigravity-neon": {"remaining": 0.0}, "antigravity-carbon": {"remaining": 0.0}}, "tendcf") is None
 
 
-def test_argon_never_outranks_a_usable_pool_it_sits_behind_even_when_the_order_lists_it_first():
-    """Fable short: Argon (a fallback behind codex and claude) is a candidate beside open codex. Listed first, it still
-    sorts behind codex."""
+def test_a_fallback_after_pool_never_outranks_a_usable_pool_it_sits_behind_even_when_listed_first(monkeypatch):
+    """A service with `fallback_after` listed first in `frontier_order` still sorts behind open codex."""
+    import dataclasses
+    fb = dataclasses.replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))
+    monkeypatch.setattr(r, "SERVICES", tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES))
     quota = {**OPEN, "claude": {"remaining": 90.0, "sublimits": {"fable": 4.0}}}
     table = r.POLICY["dispatch"]["repo_overrides"]["tendcf"]
     saved = table["frontier_order"]
-    table["frontier_order"] = ["antigravity-argon", "claude", "codex"]
+    table["frontier_order"] = ["antigravity-carbon", "claude", "codex"]
     try:
         assert _first(quota, "tendcf") == "codex"
-        assert _first({**quota, "codex": {"remaining": 0.0}}, "tendcf") == "antigravity-argon"
+        assert _first({**quota, "codex": {"remaining": 0.0}}, "tendcf") == "antigravity-carbon"
     finally:
         table["frontier_order"] = saved
 
@@ -210,8 +213,8 @@ def test_the_order_is_for_frontier_only():
     assert r.route("code", quota=code_quota, repo="tendcf").service.name == r.route("code", quota=code_quota).service.name
 
 
-def test_the_shipped_tendcf_order_is_astra_fable_argon():
-    assert r.repo_frontier_order("tendcf") == ("codex", "claude", "antigravity-argon")
+def test_the_shipped_tendcf_order_is_astra_fable_neon_carbon():
+    assert r.repo_frontier_order("tendcf") == ("codex", "claude", "antigravity-neon", "antigravity-carbon")
     assert r.repo_frontier_order("nix2cf") == () and r.repo_frontier_order(None) == ()
 
 
@@ -225,11 +228,11 @@ def _policy_with(tmp_path, order_line):
 
 
 def test_the_shipped_policy_loads(tmp_path):
-    r.load_policy(_policy_with(tmp_path, 'frontier_order = ["codex", "claude", "antigravity-argon"]'))
+    r.load_policy(_policy_with(tmp_path, 'frontier_order = ["codex", "claude", "antigravity-neon", "antigravity-carbon"]'))
 
 
 @pytest.mark.parametrize("line, message", [
-    ('frontier_order = ["codex", "claud", "antigravity-argon"]', "names no known service: ['claud']"),
+    ('frontier_order = ["codex", "claud", "antigravity-neon"]', "names no known service: ['claud']"),
     ('frontier_order = ["codex", "codex"]', "repeats a service"),
     ('frontier_order = []', "non-empty array"),
     ('frontier_order = "codex"', "non-empty array"),
