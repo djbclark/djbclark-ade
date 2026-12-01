@@ -99,7 +99,11 @@ def test_handoff_carries_frontmatter_goal_into_record_prompt_and_finish(self_ses
     prompt = call[-1]
     assert json.dumps(OPERATOR_GOAL, ensure_ascii=False) in prompt
     assert 'record["goal"]' in prompt
-    assert "assert" in prompt.lower() and "/goal" in prompt
+    assert "TEXT-ONLY" in prompt
+    assert "Do NOT assert that your session /goal or get_goal reads active" in prompt
+    assert "--goal" not in call
+    assert record["goal_harness"] == "text_only"
+    assert record["goal_state"] == "unverified_text_only"
 
     path = Path(record["record"])
     assert service.status(path)["goal"] == OPERATOR_GOAL
@@ -109,6 +113,82 @@ def test_handoff_carries_frontmatter_goal_into_record_prompt_and_finish(self_ses
     assert finished["status"] == "archived"
     assert finished["goal"] == OPERATOR_GOAL
     assert finished["goal_source"] == "checkpoint"
+    assert finished["goal_harness"] == "text_only"
+    assert finished["goal_state"] == "unverified_text_only"
+
+
+def test_handoff_native_goal_seeding_readback_verified_active_and_mismatch(self_session_setup):
+    """Issue #1150: when Paseo advertises initialGoal capability, pass `--goal`, read back
+    `Metadata['paseo.goal']`, and record `goal_harness` / `goal_state` (`verified_active`,
+    `metadata_only`, or `mismatch`)."""
+    service, native, checkpoint = self_session_setup
+    checkpoint.write_text(f'---\ngoal: "{OPERATOR_GOAL}"\n---\nBody.\n', encoding="utf-8")
+
+    # 1. Native seeding via provider capabilities + matching readback -> verified_active
+    service.env["ADE_PASEO_GOAL_FLAG"] = "1"
+    orig_inspect = service.inspect
+
+    def inspect_native(agent_id):
+        row = dict(orig_inspect(agent_id))
+        if agent_id != PRED:
+            row["Metadata"] = {
+                "paseo.goal": {
+                    "objective": OPERATOR_GOAL,
+                    "harness": "native",
+                    "seededAt": "2026-12-01T15:00:00Z",
+                }
+            }
+        return row
+
+    service.inspect = inspect_native
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert "--goal" in call and call[call.index("--goal") + 1] == OPERATOR_GOAL
+    assert "seeded via Paseo --goal" in call[-1]
+    assert record["goal_harness"] == "native"
+    assert record["goal_state"] == "verified_active"
+    assert record["goal_seeded_at"] == "2026-12-01T15:00:00Z"
+
+    # 2. Mismatch detected on inspect_goal_carry readback
+    mismatch_row = {
+        "Metadata": {
+            "paseo.goal": {
+                "objective": "different objective",
+                "harness": "native",
+            }
+        }
+    }
+    res_mm = service.inspect_goal_carry(dict(record), mismatch_row)
+    assert res_mm == {"goal_harness": "native", "goal_state": "mismatch"}
+
+    # 3. metadata_only (e.g. Antigravity preserving #11387) stays unverified_text_only
+    meta_row = {
+        "Metadata": {
+            "paseo.goal": {
+                "objective": OPERATOR_GOAL,
+                "harness": "metadata_only",
+            }
+        }
+    }
+    res_meta = service.inspect_goal_carry(dict(record), meta_row)
+    assert res_meta == {"goal_harness": "metadata_only", "goal_state": "unverified_text_only"}
+
+
+def test_handoff_pi_successor_injects_pi_goal_pacing_env(self_session_setup):
+    """Issue #1150 + #1157: Pi self-handoffs inject default PI_GOAL_* continuation pacing env flags."""
+    service, native, checkpoint = self_session_setup
+    native.rows[PRED]["Provider"] = "pi"
+    native.rows[PRED]["Model"] = "clinepass/cline-pass/deepseek-v4.1-flash"
+    native.rows[PRED]["AvailableModes"] = []
+    native.providers = [{"provider": "pi", "status": "available", "enabled": True, "modes": []}]
+    checkpoint.write_text(f'---\ngoal: "{OPERATOR_GOAL}"\n---\nBody.\n', encoding="utf-8")
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert "PI_GOAL_MIN_INTERVAL_MS=30000" in call
+    assert "PI_GOAL_MAX_INTERVAL_MS=1800000" in call
+    assert "PI_GOAL_MAX_IDLE_CONTINUATIONS=5" in call
+    assert record["goal_harness"] == "text_only"
+    assert record["goal_state"] == "unverified_text_only"
 
 
 def test_handoff_explicit_goal_asserts_equality_with_frontmatter_and_guards_replay(self_session_setup):

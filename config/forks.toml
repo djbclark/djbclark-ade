@@ -82,3 +82,14 @@ strategy = "merge"
 compatibility_group = "hermes-runtime"
 catalog_ids = []
 required_features = ["acp-goal-parity"]
+
+[[component]]
+id = "pi-goal"
+owner = "djbclark-ade"
+upstream = "https://github.com/Michaelliv/pi-goal"
+fork = "https://github.com/djbclark/pi-goal"
+channel = "main"
+strategy = "merge"
+compatibility_group = "pi-runtime"
+catalog_ids = ["pi-goal"]
+required_features = ["continuation-pacing"]

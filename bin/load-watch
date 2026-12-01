@@ -332,14 +332,17 @@ def ps_table():
     """pid -> (ppid, uid, cores now, command), one ps call. `%cpu` is the kernel's decayed recent share, so a
     snapshot every 20 s averages to an unbiased per-process estimate, short-lived compilers included (a
     `time` difference misses every process that starts and exits between samples, and macOS `ps -S` does
-    not fold exited children into the parent: checked 2026-10-18)."""
+    not fold exited children into the parent: checked 2026-10-18). None when ps times out or exits nonzero: the
+    sample has no process data, which is not the same as an empty process table."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True,
-                             text=True, timeout=20, check=False).stdout
+        r = subprocess.run(["ps", "-axo", "pid=,ppid=,uid=,%cpu=,state=,pri=,rss=,tty=,command="], capture_output=True,
+                           text=True, timeout=20, check=False)
     except subprocess.TimeoutExpired:  # the machine is stalling (2026-10-18, load 77): skip this sample
         return None
+    if r.returncode != 0:
+        return None
     table = {}
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         parts = line.split(None, 8)
         if len(parts) < 8 or not parts[0].isdigit():
             continue
@@ -1255,13 +1258,15 @@ def write_guard_rows(rows):
 
 
 def launchd_jobs():
-    """label -> (pid or None, last exit status string), one `launchctl list`."""
+    """label -> (pid or None, last exit status string), one `launchctl list`; None when it cannot be read."""
     try:
-        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=20, check=False).stdout
+        r = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if r.returncode != 0:  # not "no jobs": a restart would then bootstrap a job that is already loaded and release it
+        return None
     jobs = {}
-    for ln in out.splitlines()[1:]:
+    for ln in r.stdout.splitlines()[1:]:
         p = ln.split("\t")
         if len(p) == 3:
             jobs[p[2]] = (int(p[0]) if p[0].isdigit() else None, p[1])
@@ -1306,6 +1311,12 @@ def gping(msg, dry):
     tell_watcher(f"job guard: {msg}.", dry)
 
 
+def launchctl_error(verb, r):
+    """One line on a `launchctl VERB` that exited nonzero."""
+    said = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()[:120]
+    return f"`launchctl {verb}` exited {r.returncode}" + (f" ({said})" if said else "")
+
+
 def guard_stop(label, reason, s, pids, table, t, dry):
     """Boot the job out, kill its processes, start a cooldown round (or stop it for good)."""
     if not s.get("plist"):
@@ -1317,24 +1328,29 @@ def guard_stop(label, reason, s, pids, table, t, dry):
         s.update(state="permanent", until=None)
     else:
         s.update(state="cooldown", until=t + GUARD_COOLDOWN_S)
+    failed = {}  # launchctl verb -> what it said: the report must not claim a stop that launchctl refused
     if not dry:
-        subprocess.run(["launchctl", "bootout", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30, check=False)
-        if final:
-            subprocess.run(["launchctl", "disable", f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30, check=False)
+        for verb in ("bootout", "disable") if final else ("bootout",):
+            r = subprocess.run(["launchctl", verb, f"gui/{MY_UID}/{label}"], capture_output=True, timeout=30, check=False)
+            if r.returncode != 0:
+                failed[verb] = launchctl_error(verb, r)
         for sig in ("-TERM", "-KILL"):
             alive = [p for p in pids if p in table]
             if alive:
                 subprocess.run(["kill", sig] + alive, capture_output=True, timeout=10, check=False)
                 time.sleep(2)
+    did = "tried to stop" if failed else "stopped"
+    warn = f"; {'; '.join(failed.values())}: check that it is really stopped" if failed else ""
     if final:
-        gevent(label, "stopped-for-good", f"{reason}; round {len(rounds)} in 24 h")
-        gping(f"stopped {label} for good after {len(rounds)} rounds today ({reason}); launchctl-disabled. "
+        gevent(label, "stopped-for-good", f"{reason}; round {len(rounds)} in 24 h{warn}")
+        disabled = "NOT launchctl-disabled" if "disable" in failed else "launchctl-disabled"
+        gping(f"{did} {label} for good after {len(rounds)} rounds today ({reason}); {disabled}{warn}. "
               f"Bring it back: ~/src/djbclark-ade/bin/load-watch guard reset {label}", dry)
     else:
         back = time.strftime("%H:%M", time.localtime(s["until"]))
-        gevent(label, "cooldown", f"{reason}; round {len(rounds)}/{GUARD_MAX_ROUNDS - 1} today, re-test at {back}")
-        gping(f"stopped {label} ({reason}); cooldown round {len(rounds)} of {GUARD_MAX_ROUNDS - 1} allowed today, "
-              f"re-test at {back}", dry)
+        gevent(label, "cooldown", f"{reason}; round {len(rounds)}/{GUARD_MAX_ROUNDS - 1} today, re-test at {back}{warn}")
+        gping(f"{did} {label} ({reason}); cooldown round {len(rounds)} of {GUARD_MAX_ROUNDS - 1} allowed today, "
+              f"re-test at {back}{warn}", dry)
 
 
 def guard_restart(label, s, jobs, t, dry):
@@ -1464,9 +1480,20 @@ def cmd_guard(a):
     elif a.op == "reset":  # bring a stopped job back now and forget its rounds
         s = g.pop(a.label, {})
         plist = s.get("plist") or job_info(a.label)[1]
-        subprocess.run(["launchctl", "enable", f"gui/{MY_UID}/{a.label}"], capture_output=True, timeout=30, check=False)
+        failed = []
+        r = subprocess.run(["launchctl", "enable", f"gui/{MY_UID}/{a.label}"], capture_output=True, timeout=30, check=False)
+        if r.returncode != 0:
+            failed.append(launchctl_error("enable", r))
         if plist and Path(plist).exists():
-            subprocess.run(["launchctl", "bootstrap", f"gui/{MY_UID}", plist], capture_output=True, timeout=30, check=False)
+            r = subprocess.run(["launchctl", "bootstrap", f"gui/{MY_UID}", plist], capture_output=True, timeout=30,
+                               check=False)
+            # bootstrap also exits nonzero for a job that is already loaded, which is what a reset wants
+            if r.returncode != 0 and a.label not in (launchd_jobs() or {}):
+                failed.append(launchctl_error("bootstrap", r))
+        if failed:  # no save_state: the guard keeps the job's state, plist path included, so a second reset can work
+            gevent(a.label, "reset-failed", f"by hand; {'; '.join(failed)}")
+            print(f"load-watch guard reset {a.label}: {'; '.join(failed)}; its guard state is kept", file=sys.stderr)
+            return 1
         save_state(st)
         gevent(a.label, "reset", f"by hand; loaded from {plist or '?'}")
     print(f"{a.op} {a.label}")
@@ -1727,7 +1754,7 @@ def cmd_sample(a):
         log(f"gui-hog thaw error: {e!r}")
     table = ps_table()
     if table is None:  # a stall this bad is itself a hot sample: keep the streak going, add no CPU data
-        log(f"ps timed out at load {load1:.0f}; sample counted, no CPU data")
+        log(f"ps timed out or failed at load {load1:.0f}; sample counted, no CPU data")
         st["streak"] = st.get("streak", 0) + hot
         save_state(st)
         return 0

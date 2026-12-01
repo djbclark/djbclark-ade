@@ -131,11 +131,19 @@ def follow_up(number, label, branch, root, fragment, rel, message, existing):
             sys.stderr.write(check.stdout + check.stderr)
             return fail(EXIT_FOLLOWUP, f"{label} is open but changelog-fold --check exited {check.returncode} "
                         f"(fragment {'filled but not committed' if count else 'unchanged'}); fix {rel}, then {repair}")
-        pending = bool(run(["git", "-C", str(root), "status", "--porcelain", "--", rel], root).stdout.strip())
+        status = run(["git", "-C", str(root), "status", "--porcelain", "--", rel], root)
+        if status.returncode and not count:    # empty output from a failed status is not "clean"
+            return fail(EXIT_FOLLOWUP, f"{label}: cannot tell whether {rel} is committed: git status exited "
+                        f"{status.returncode}: {status.stderr.strip()[:200]}; {repair}")
+        pending = bool(status.stdout.strip())
         if not count and not pending:
             if existing:
                 # A rerun after a failed push: the fill commit may exist only locally.
-                head = run(["git", "-C", str(root), "rev-parse", "HEAD"], root).stdout.strip()
+                tip = run(["git", "-C", str(root), "rev-parse", "HEAD"], root)
+                if tip.returncode:    # an empty HEAD would equal the empty sha of a branch origin does not have
+                    return fail(EXIT_FOLLOWUP, f"{label}: cannot read HEAD: git rev-parse exited {tip.returncode}: "
+                                f"{tip.stderr.strip()[:200]}; {repair}")
+                head = tip.stdout.strip()
                 ref = f"refs/heads/{branch}"
                 remote = run(["git", "-C", str(root), "ls-remote", "--heads", "--", "origin", ref], root, timeout=300)
                 if remote.returncode:
@@ -195,11 +203,37 @@ def main(argv):
         branch, fragment = fragment_for(root)
     except ValueError as exc:
         return fail(EXIT_USAGE, str(exc))
+    has_changelog = (root / "changelog.d").is_dir()
     rel = fragment.relative_to(root).as_posix()
+    if not has_changelog:
+        print(f"ade-pr-open: warning: no changelog.d/ directory in {root}; skipping changelog fragment check/fill",
+              file=sys.stderr)
+        if existing is not None:
+            print(f"ade-pr-open: PR #{existing}: no changelog.d/ directory, nothing to fill")
+            return EXIT_OK
+        try:
+            gh = run([GH, "pr", "create", *gh_args], root, timeout=GH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return fail(EXIT_FOLLOWUP, f"gh pr create timed out; the PR may exist: check `gh pr list --head {branch}`")
+        sys.stderr.write(gh.stderr)
+        sys.stdout.write(gh.stdout)
+        found = PR_URL.findall(gh.stdout)
+        if gh.returncode and not found:
+            return fail(EXIT_GH, f"gh pr create exited {gh.returncode}")
+        if not found:
+            return fail(EXIT_FOLLOWUP, "gh pr create printed no PR URL line I can read")
+        if gh.returncode:
+            return fail(EXIT_FOLLOWUP, f"PR #{int(found[0])} was created, but gh pr create exited {gh.returncode} "
+                        "after creating it (labels, reviewers, assignees or an upload?): check the PR page")
+        return EXIT_OK
     if not fragment.is_file():
         return fail(EXIT_USAGE, f"no fragment {rel} for branch {branch}: write it (with `(#PR)` on each "
                     "bullet) and push it before opening the PR; nothing was created")
-    dirty = run(["git", "-C", str(root), "status", "--porcelain", "--", rel], root).stdout.strip()
+    status = run(["git", "-C", str(root), "status", "--porcelain", "--", rel], root)
+    if status.returncode and existing is None:
+        return fail(EXIT_USAGE, f"cannot tell whether {rel} is committed: git status exited {status.returncode}: "
+                    f"{status.stderr.strip()[:200]}; nothing was created")
+    dirty = status.stdout.strip()
     if dirty and existing is None:
         return fail(EXIT_USAGE, f"{rel} has uncommitted changes ({dirty[:2].strip()}); commit and push it "
                     "first; nothing was created")

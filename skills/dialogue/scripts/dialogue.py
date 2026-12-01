@@ -616,6 +616,9 @@ def git_changed(root: Path, baseline: str) -> tuple[set[Path], list[str]]:
             out.add(top / e[3:])
             if e[0] in "RC":  # a rename or copy entry is followed by its original path
                 k += 1
+    else:
+        problems.append(f"git status failed under {top}, so uncommitted files are not marked: "
+                        f"{(st.stderr.strip()[:200] if st else 'git did not run')}")
     return out, problems
 
 

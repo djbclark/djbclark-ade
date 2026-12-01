@@ -7,6 +7,7 @@ export default function clinepass(pi) {
   for (const [provider, label, secret] of [
     ["clinepass", "primary", "CLINE_API_KEY"],
     ["clinepass-t-e", "t-e", "CLINE_PASS_KEY_2_TE"],
+    ["clinepass-dclark-us", "dclark-us", "CLINE_API_KEY_DCLARKUS"],
   ]) pi.registerProvider(provider, {
     name: `ClinePass (${label}, manual)`,
     baseUrl: "https://api.cline.bot/api/v1",

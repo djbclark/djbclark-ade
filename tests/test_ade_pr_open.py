@@ -344,3 +344,26 @@ def test_a_message_that_looks_like_a_flag_is_a_message(env):
     assert r.returncode == 0, r.stderr
     assert git(repo, "log", "-1", "--format=%s") == "--no-push"
     assert git(remote, "rev-parse", BRANCH) == head(repo)  # --no-push was not taken as the flag
+
+
+def test_repo_without_changelog_dir_warns_and_opens_pr_via_shim(env):
+    """Issue #1158: repos without changelog.d/ skip fragment checks/fills while keeping the gh shim."""
+    repo, remote, log, e = env
+    shutil.rmtree(repo / "changelog.d")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--no-verify", "-m", "drop changelog.d")
+    before = head(repo)
+
+    r = open_pr(repo, e, "--title", "External PR", "--body", "No changelog dir here")
+
+    assert r.returncode == 0, r.stderr
+    assert "warning: no changelog.d/ directory" in r.stderr
+    assert "pull/901" in r.stdout
+    assert "pr create --title External PR --body No changelog dir here" in log.read_text()
+    assert head(repo) == before  # no extra commit created
+
+    # --existing in a repo without changelog.d/ is a clean no-op with warning
+    r2 = open_pr(repo, e, "--existing", "901")
+    assert r2.returncode == 0, r2.stderr
+    assert "warning: no changelog.d/ directory" in r2.stderr
+    assert "nothing to fill" in r2.stdout

@@ -108,7 +108,16 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 39
+    assert len(by_id) == 40
+    pi_goal_pace = by_id["pi-goal-pace-continuations"]
+    assert pi_goal_pace["component"] == "pi-goal"
+    assert pi_goal_pace["repo"] == "djbclark/pi-goal"
+    assert pi_goal_pace["branch"] == "pace-continuations"
+    assert pi_goal_pace["expected_head"] == "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+    assert pi_goal_pace["targets"] == ["pigoal-build-1"]
+    assert pi_goal_pace["status"] == "carried"
+    assert pi_goal_pace["upstream"] == "https://github.com/Michaelliv/pi-goal/pull/19"
+    assert pi_goal_pace["trial_required"] is False
     pr_radar_gitlink = by_id["pr-radar-gitlink-casefold"]
     assert pr_radar_gitlink["component"] == "pr-radar"
     assert pr_radar_gitlink["repo"] == "frdminc/paseo-plugins-omercnet"
