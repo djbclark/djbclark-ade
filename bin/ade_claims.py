@@ -164,6 +164,11 @@ generic `set-state` had no caller and are gone (the library functions `read_clai
                                             plugin, after it proved OLD archived or gone); exit 2 and nothing
                                             changed when the claim is missing, inactive, no longer names OLD, or its owner is not
                                             the bind-owner shape (record == agent, no session); plugin use only
+    ade_claims.py delegate --id ID --owner-agent NEW [--from-agent OLD] [--reason TEXT]
+                                            compare-and-swap owner.agent OLD -> NEW on an active claim owned by
+                                            a live lead handing a pre-created worktree to its worker (used by
+                                            ade-worker-run --rebind-claim); --from-agent defaults to $PASEO_AGENT_ID;
+                                            requires bind-owner shape (record == agent == OLD, no session); exit 2 on mismatch
     ade_claims.py successor-of PRED --record handoff-<uuid>.json [--self-session-state DIR]
                                             self-handoff takeover: rebind PRED's active claims to the caller
                                             (PASEO_AGENT_ID); exit 2 and nothing changed unless the record is
@@ -558,6 +563,40 @@ def rebind_owner(claim_id: str, *, from_agent: str, to_agent: str, owner_state: 
 
 
 REBIND_OWNER_STATES = ("archived", "gone")
+
+
+def delegate_claim(claim_id: str, *, from_agent: str, to_agent: str,
+                   reason: str = "delegated by lead") -> dict[str, Any]:
+    """Compare-and-swap handover of an ACTIVE bind-owner-shaped claim from a live lead (`from_agent`)
+    to a spawned worker (`to_agent`). Unlike `rebind_owner`, `from_agent` is live (not archived/gone);
+    both ids must be Paseo agent UUIDs, and the claim must still have `owner.agent == owner.record == from_agent`
+    with no `owner.session`. Records an audit line in `history` under `_claims_lock()`."""
+    if not is_paseo_agent_id(from_agent) or not is_paseo_agent_id(to_agent):
+        raise ValueError("delegate needs Paseo agent UUIDs for --from-agent and --owner-agent")
+    if from_agent == to_agent:
+        raise ValueError("delegate: from-agent and owner-agent are the same")
+    note = (reason or "delegated by lead").strip().replace("\n", " ")[:120]
+    with _claims_lock():
+        c = read_claim(claim_id)
+        if c is None:
+            raise ValueError(f"no claim {claim_id!r}")
+        if not claim_state_active(c):
+            raise ValueError(f"claim {claim_id!r} is not active ({shown_state(c)})")
+        owner = dict(c.get("owner") if isinstance(c.get("owner"), dict) else {})
+        if owner.get("agent") != from_agent:
+            raise ValueError(f"claim {claim_id!r} owner is {owner.get('agent')!r}, not {from_agent!r}; refusing delegate")
+        if owner.get("record") != from_agent or owner.get("session"):
+            raise ValueError(f"claim {claim_id!r} owner {from_agent!r} is not a bind-owner-shaped Paseo agent "
+                             "(record must equal agent, no session); refusing delegate")
+        owner["agent"] = to_agent
+        owner["record"] = to_agent
+        owner["session"] = None
+        hist = c.get("history") if isinstance(c.get("history"), list) else []
+        hist = [h for h in hist if isinstance(h, str)][-49:]
+        hist.append(f"{utc_now()} delegated from {from_agent} to {to_agent} ({note})")
+        updated = _update_unlocked(claim_id, owner=owner, history=hist)
+        assert updated is not None
+        return updated
 
 
 HANDOFF_RECORD_RE = re.compile(r"handoff-[0-9a-f-]{36}\.json")
@@ -3338,6 +3377,11 @@ def _cli(argv: Sequence[str]) -> int:
     ro.add_argument("--owner-agent", required=True)
     ro.add_argument("--owner-state", required=True, choices=REBIND_OWNER_STATES,
                     help="what the caller proved about --from-agent (recorded in history)")
+    dg = sp.add_parser("delegate", help="hand an active lead-owned claim (bind-owner shape) to a spawned worker UUID")
+    dg.add_argument("--id", required=True)
+    dg.add_argument("--from-agent", help="current owning lead UUID (defaults to $PASEO_AGENT_ID)")
+    dg.add_argument("--owner-agent", required=True, help="worker Paseo agent UUID")
+    dg.add_argument("--reason", default="delegated by lead")
     so = sp.add_parser("successor-of", help="self-handoff takeover: rebind every active claim of PREDECESSOR to the "
                        "caller (PASEO_AGENT_ID), verified against its archived handoff record")
     so.add_argument("predecessor")
@@ -3473,6 +3517,10 @@ def _cli(argv: Sequence[str]) -> int:
             print(c.get("id"))
         elif a.cmd == "rebind-owner":
             c = rebind_owner(a.id, from_agent=a.from_agent, to_agent=a.owner_agent, owner_state=a.owner_state)
+            print(c.get("id"))
+        elif a.cmd == "delegate":
+            from_agent = a.from_agent or _own_paseo_agent_id(os.environ) or ""
+            c = delegate_claim(a.id, from_agent=from_agent, to_agent=a.owner_agent, reason=a.reason)
             print(c.get("id"))
         elif a.cmd == "successor-of":
             ids = rebind_successor(a.predecessor, caller=_own_paseo_agent_id(os.environ) or "", record_path=a.record,

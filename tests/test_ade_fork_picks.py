@@ -139,14 +139,15 @@ def test_shipped_registry_is_valid():
     assert hermes_goal["component"] == "hermes-agent"
     assert hermes_goal["status"] == "carried"
     assert hermes_goal["expected_head"] == "885ab7cb4f4295fabed45a7f208e77df59f13c22"
-    for b7_id, sha in (
-        ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce"),
-        ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2"),
-        ("paseo-antigravity-neutralize-slash-commands", "3c144b1a7539745eaaaa0461f35c5cdc029b0258"),
+    for b7_id, sha, expected_status in (
+        ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce", "landed:7"),
+        ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2", "upstreamed"),
+        ("paseo-antigravity-neutralize-slash-commands", "3c144b1a7539745eaaaa0461f35c5cdc029b0258", "landed:7"),
     ):
         assert by_id[b7_id]["targets"] == ["desktop-build-7", "android-build-7"]
-        assert by_id[b7_id]["status"] == "landed:7"
+        assert by_id[b7_id]["status"] == expected_status
         assert by_id[b7_id]["expected_head"] == sha
+    assert "getpaseo/paseo/pull/11424" in by_id["paseo-durable-agent-message-inbox"]["notes"]
     for b7_commit_id, sha in (
         ("paseo-non-agent-message-queue", "9933a302bf9a32ad96a960526c33d8840c247c01"),
         ("paseo-pi-extension-prompt-crash-guard", "9c9c839bd0e041791b44063e6f578a2c359b16c6"),

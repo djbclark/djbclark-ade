@@ -115,6 +115,7 @@ class Env:
         monkeypatch.setenv("FAKE_CALLS", str(self.calls_path))
         monkeypatch.setenv("PASEO_HOME", str(self.home))
         monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "state"))
+        monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
         monkeypatch.setenv("AGENT_FOOTER_REPORT_DIR", str(tmp_path / "reports"))
         monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(tmp_path / "self-session"))
         monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
@@ -3306,6 +3307,7 @@ class NoPathEnv:
         monkeypatch.setenv("FAKE_CALLS", str(self.calls_path))
         monkeypatch.setenv("PASEO_HOME", str(self.home))
         monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "state"))
+        monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
         monkeypatch.setenv("AGENT_FOOTER_REPORT_DIR", str(tmp_path / "reports"))
         monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(tmp_path / "self-session"))
         monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
@@ -3720,4 +3722,104 @@ def test_pi_launch_injects_pi_goal_pacing_defaults_and_preserves_overrides(env):
     assert r3.returncode == 0, r3.stderr
     run_argv3 = [c["argv"] for c in env.calls() if c["argv"][0] == "run"][-1]
     assert not any("PI_GOAL_" in str(a) for a in run_argv3)
+
+
+def _new_claim(env, claim_id, wt, *, owner_agent=None, owner_session=None, ownerless=False):
+    if not (wt / ".git").exists():
+        subprocess.run(["git", "init", "-q", "-b", "feat/x", str(wt)], check=True, capture_output=True)
+    args = [sys.executable, str(ROOT / "bin/ade_claims.py"), "new", "--id", claim_id,
+            "--path", str(wt), "--branch", "feat/x", "--base-sha", "0" * 40]
+    if ownerless:
+        args.append("--ownerless")
+    else:
+        if owner_agent:
+            args += ["--owner-agent", owner_agent]
+        if owner_session:
+            args += ["--owner-session", owner_session]
+    r = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    return json.loads((env.tmp / "ade-state" / "claims" / f"{claim_id}.json").read_text())
+
+
+def test_worker_run_auto_binds_ownerless_claim_and_rebinds_lead_claim(env):
+    """Issue #1182: ownerless pre-created claims bind automatically; lead-owned claims delegate with --rebind-claim."""
+    wt1 = env.tmp / "wt-ownerless"
+    wt1.mkdir()
+    _new_claim(env, "c-ownerless", wt1, ownerless=True)
+    r = env.run("--lead", LEAD, "--slice", "bind-wt", "--cwd", "/repo", "--worktree", str(wt1),
+                "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Work in {wt1}")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["claimId"] == "c-ownerless" and out["claimAction"] == "bound"
+    c1 = json.loads((env.tmp / "ade-state/claims/c-ownerless.json").read_text())
+    assert c1["owner"]["agent"] == AGENT and c1["owner"]["record"] == AGENT and not c1["owner"].get("session")
+
+    # Lead-owned claim WITHOUT --rebind-claim stays lead-owned (never steals from a read-only launch) and prints hint
+    wt2 = env.tmp / "wt-lead-keep"
+    wt2.mkdir()
+    _new_claim(env, "c-lead-keep", wt2, owner_agent=LEAD)
+    r2 = env.run("--lead", LEAD, "--slice", "keep-wt", "--cwd", "/repo", "--worktree", str(wt2),
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Review {wt2}")
+    assert r2.returncode == 0, r2.stderr
+    out2 = json.loads(r2.stdout)
+    assert "claimId" not in out2
+    assert "--rebind-claim" in r2.stderr and "ade_claims.py delegate" in r2.stderr
+    c2 = json.loads((env.tmp / "ade-state/claims/c-lead-keep.json").read_text())
+    assert c2["owner"]["agent"] == LEAD
+
+    # Lead-owned claim WITH --rebind-claim delegates to spawned worker and logs history
+    r3 = env.run("--lead", LEAD, "--slice", "del-wt", "--cwd", "/repo", "--worktree", str(wt2), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {wt2}")
+    assert r3.returncode == 0, r3.stderr
+    out3 = json.loads(r3.stdout)
+    assert out3["claimId"] == "c-lead-keep" and out3["claimAction"] == "delegated"
+    c3 = json.loads((env.tmp / "ade-state/claims/c-lead-keep.json").read_text())
+    assert c3["owner"]["agent"] == AGENT and c3["owner"]["record"] == AGENT and not c3["owner"].get("session")
+    assert any(f"delegated from {LEAD} to {AGENT}" in h for h in c3.get("history", []))
+
+    # Subdirectory of a claimed worktree resolves to its worktree root for claim matching (Codex P2 / CodeRabbit)
+    wt_sub = env.tmp / "wt-sub"
+    sub_dir = wt_sub / "pkg/sub"
+    sub_dir.mkdir(parents=True)
+    _new_claim(env, "c-sub", wt_sub, owner_agent=LEAD)
+    r4 = env.run("--lead", LEAD, "--slice", "sub-wt", "--cwd", "/repo", "--worktree", str(sub_dir), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {sub_dir}")
+    assert r4.returncode == 0, r4.stderr
+    out4 = json.loads(r4.stdout)
+    assert out4["claimId"] == "c-sub" and out4["claimAction"] == "delegated"
+
+
+def test_worker_run_rebind_claim_refuses_foreign_session_or_missing_before_launch(env):
+    """Issue #1182: --rebind-claim fails closed BEFORE launching a paid worker when claim is missing, foreign, or session-bound."""
+    wt_foreign = env.tmp / "wt-foreign"
+    wt_foreign.mkdir()
+    _new_claim(env, "c-foreign", wt_foreign, owner_agent=OTHER_LEAD)
+    r1 = env.run("--lead", LEAD, "--slice", "for-wt", "--cwd", "/repo", "--worktree", str(wt_foreign), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {wt_foreign}")
+    assert r1.returncode == 1 and "owned by" in r1.stderr
+    assert not [c for c in env.calls() if c["argv"][0] == "run"]
+
+    wt_sess = env.tmp / "wt-sess"
+    wt_sess.mkdir()
+    _new_claim(env, "c-sess", wt_sess, owner_agent=LEAD, owner_session="sess-123")
+    r2 = env.run("--lead", LEAD, "--slice", "sess-wt", "--cwd", "/repo", "--worktree", str(wt_sess), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {wt_sess}")
+    assert r2.returncode == 1 and "not a bind-owner-shaped claim" in r2.stderr
+    assert not [c for c in env.calls() if c["argv"][0] == "run"]
+
+    wt_none = env.tmp / "wt-none"
+    wt_none.mkdir()
+    r3 = env.run("--lead", LEAD, "--slice", "none-wt", "--cwd", "/repo", "--worktree", str(wt_none), "--rebind-claim",
+                 "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", f"Edit {wt_none}")
+    assert r3.returncode == 1 and "no active claim" in r3.stderr
+    assert not [c for c in env.calls() if c["argv"][0] == "run"]
+
+    # Direct CLI `ade_claims.py delegate` refuses non-UUID and foreign owners
+    bad_cli = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade_claims.py"), "delegate", "--id", "c-foreign",
+         "--from-agent", LEAD, "--owner-agent", AGENT],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad_cli.returncode == 2 and "refusing delegate" in bad_cli.stderr
+
 
