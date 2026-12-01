@@ -39,7 +39,7 @@ def measure(args):
             if type(latency) not in (int, float) or not 0 <= latency <= 1_000_000_000 or not gate.math.isfinite(latency):
                 raise ValueError("latency")
             # Replay cannot be mistaken for a live verdict: confined to measure.
-            def replay_request(text, max_ms):
+            def replay_request(text, max_ms, latency=latency, row=row):
                 if latency > 5000:
                     raise ValueError("deadline")
                 return row["response"]

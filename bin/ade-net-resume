@@ -679,7 +679,7 @@ class Scanner:
                             and e.get("action") == "transition-requested"]
                 identity = hashlib.sha256(json.dumps([self.billing_identity(record),
                     self.account_for(record).get("account")], sort_keys=True).encode()).hexdigest()
-                def unresolved(request):
+                def unresolved(request, aid=aid):
                     return not any(e.get("agent") == aid and e.get("action") == "transition-recovered"
                                    and e.get("key") == request.get("episode") for e in events)
                 pending = [r for r in requests if unresolved(r)]

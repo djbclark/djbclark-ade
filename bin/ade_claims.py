@@ -3381,7 +3381,7 @@ def _cli(argv: Sequence[str]) -> int:
                         raise
                     continue
                 if a.bind_role:
-                    def _remote_binding_cleared():
+                    def _remote_binding_cleared(claim_id=claim_id):
                         try:
                             remote = coord_mod.call("claim get", {"claim_id": claim_id}, cfg=coord_cfg)
                         except Exception:

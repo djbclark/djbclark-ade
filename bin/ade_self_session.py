@@ -2679,7 +2679,7 @@ class Service:
                     handoff_mod = coord_mod._sibling('ade_coord_handoff')
                     res_mod = coord_mod._sibling('ade_coord_resources')
 
-                    def native_bridge(*args):
+                    def native_bridge(*args, coord_mod=coord_mod):
                         try:
                             if args == ('daemon-status',):
                                 return self.native('daemon', 'status')

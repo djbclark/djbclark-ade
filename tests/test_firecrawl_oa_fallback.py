@@ -1400,7 +1400,7 @@ time.sleep(30)
         for err_code in (401, 403):
             with self.subTest(err_code=err_code):
                 seen = []
-                def _resp_auth(rec, _code=err_code):
+                def _resp_auth(rec, _code=err_code, seen=seen):
                     if rec["host"] == "api.openalex.org":
                         seen.append(rec["headers"].get("Authorization"))
                         if rec["headers"].get("Authorization"):

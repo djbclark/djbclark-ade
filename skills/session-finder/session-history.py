@@ -228,7 +228,7 @@ def refresh(db: sqlite3.Connection, readers) -> dict:
             for key, cwd in db.execute("SELECT key,cwd FROM files WHERE agent='crush'"):
                 if key.startswith("crush:/") and ".db#" in key:
                     retained.append((cwd, Path(key[len("crush:"):].rsplit("#", 1)[0])))
-            enumerate_entries = lambda: reader.sessions(retained_databases=retained)
+            enumerate_entries = lambda reader=reader, retained=retained: reader.sessions(retained_databases=retained)
         else:
             enumerate_entries = reader.sessions
         try:

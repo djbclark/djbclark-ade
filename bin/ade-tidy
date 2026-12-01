@@ -1932,7 +1932,7 @@ def prune_plan(min_idle: float, now: float, exclude_cli: list[str] | tuple = ())
         row = {"id": aid, "parent": parent if isinstance(parent, str) else None, "status": clean(a.get("status"), 20),
                "workspace": (rec or {}).get("workspaceId")}
 
-        def skip(code: str, detail: str = ""):
+        def skip(code: str, detail: str = "", row=row):
             skipped.append({**row, "reason": code, "detail": detail})
 
         if aid in excludes:

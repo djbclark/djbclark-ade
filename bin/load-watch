@@ -3528,7 +3528,7 @@ def _cmd_admit(a):
             if used_since is None and since_epoch is not None and polls == 1:
                 used_since = since_epoch
         hold_note(refused, refused_since, waited, poll, a.wait, caller)
-        def reserve_forced():   # the forced admit still counts as one agent, like any admission under the cap; a failure refuses (hard)
+        def reserve_forced(m=m):   # the forced admit still counts as one agent, like any admission under the cap; a failure refuses (hard)
             if not reserve_on:
                 return True
             why, rid = agent_reserve(lim["max_agents"], 0, ADMIT_RESERVE_S, force=True)
@@ -3539,7 +3539,7 @@ def _cmd_admit(a):
             return True
         if (refused and a.wait > 0 and STARVE_SOFT_S > 0 and waited - refused_since >= STARVE_SOFT_S
                 and not hard_refusals(refused, per_core, m, lim, hard_load) and starve_claim(STARVE_MIN_GAP_S, reserve_forced,
-                                 lambda: drop_reservation(m.pop("reservation", None)))):
+                                 lambda m=m: drop_reservation(m.pop("reservation", None)))):
             forced = list(refused)
             break
         if not refused or waited >= a.wait:
