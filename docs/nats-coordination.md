@@ -127,7 +127,10 @@ For dynamically managed projects, operator static JSON provides the trust anchor
 subjects under `ade.v1.{role,alias,assignment,assignment_worker,claim}.>` carry
 shared dynamic enrollments atomically via JetStream guard batches and project into
 the local read cache `<state_dir>/enrolled_registry.json` serialized by
-`<state_dir>/registry.lock`. Static operator policy keys (`controlled_pilot`,
+`<state_dir>/registry.lock` (carrying an optional monotonic `max_revision` watermark so
+concurrent `syncRegistryAfterCommand` writes are never overwritten by a stale
+`min_safe_revision` projection, while torn exports backfill referenced roles and
+`CoordDaemon` coalesces overlapping sync triggers with bounded exponential backoff). Static operator policy keys (`controlled_pilot`,
 `resource_free`, `successors`, static aliases/assignments/claims) cannot be widened
 or overridden dynamically, and remote-host claim bindings stay host-scoped so they
 never block unrelated local legacy claims (`/` and `$HOME` bindings are refused).
