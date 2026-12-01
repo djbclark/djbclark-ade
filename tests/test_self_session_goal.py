@@ -143,7 +143,7 @@ def test_handoff_native_goal_seeding_readback_verified_active_and_mismatch(self_
     service.inspect = inspect_native
     record = service.handoff(checkpoint, quiesced=True)
     call = run_args(native)
-    assert "--goal" in call and call[call.index("--goal") + 1] == OPERATOR_GOAL
+    assert f"--goal={OPERATOR_GOAL}" in call
     assert "seeded via Paseo --goal" in call[-1]
     assert record["goal_harness"] == "native"
     assert record["goal_state"] == "verified_active"
@@ -250,13 +250,52 @@ def test_handoff_inherits_goal_across_creation_refused_retry(self_session_setup)
     assert json.dumps(OPERATOR_GOAL, ensure_ascii=False) in run_args(native)[-1]
 
 
+def test_provider_ls_capability_probe_and_accept_mismatch_warning(self_session_setup):
+    """Issue #1172: exercise provider ls `supportsInitialGoal` probe and `accept`-time mismatch warning."""
+    service, native, checkpoint = self_session_setup
+    checkpoint.write_text(f'---\ngoal: "{OPERATOR_GOAL}"\n---\nBody.\n', encoding="utf-8")
+
+    # 1. Capability advertised via provider ls (no ADE_PASEO_GOAL_FLAG env override)
+    orig_native = service.native
+
+    def fake_native(*args, **kw):
+        res = orig_native(*args, **kw)
+        if args[:2] == ("provider", "ls") and isinstance(res, list):
+            return [{**row, "capabilities": {"initialGoal": True}} if row.get("provider") == "claude" else row for row in res]
+        return res
+
+    service.native = fake_native
+    assert service._provider_supports_initial_goal("claude") == (True, True)
+    assert service._provider_supports_initial_goal("antigravity") == (False, False)
+
+    # 2. accept-time readback mismatch emits a self.progress warning
+    progress_msgs = []
+    service.progress = progress_msgs.append
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record["record"])
+    succ_id = record["successor"]
+    native.rows[succ_id]["Metadata"] = {
+        "paseo.goal": {
+            "objective": "truncated or mutated objective",
+            "harness": "native",
+        }
+    }
+    accepted = accept(service, record, path)
+    assert accepted["goal_harness"] == "native"
+    assert accepted["goal_state"] == "mismatch"
+    assert any("carried /goal mismatch at accept" in m for m in progress_msgs)
+
+
 def test_skills_and_docs_document_goal_preservation():
     self_handoff = (ROOT / "skills" / "self-handoff" / "SKILL.md").read_text(encoding="utf-8")
     baton = (ROOT / "skills" / "baton" / "SKILL.md").read_text(encoding="utf-8")
+    steps = (ROOT / "skills" / "steps" / "SKILL.md").read_text(encoding="utf-8")
     doc = (ROOT / "docs" / "self-session.md").read_text(encoding="utf-8")
     cli = (ROOT / "bin" / "ade-self-session").read_text(encoding="utf-8")
 
     assert 'goal: "' in self_handoff
     assert "Preserve active `/goal` across handoff and `/baton`" in baton
+    assert "Do not assert" in baton or "do **not** assert" in baton
+    assert "exit_plan_mode" in steps
     assert "Standing `/goal` survives handoff" in doc
     assert "'--goal'" in cli

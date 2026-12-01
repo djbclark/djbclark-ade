@@ -2050,7 +2050,7 @@ class Service:
                     goal_note = (
                         f' Active operator /goal carried as TEXT-ONLY in transaction record["goal"] '
                         f'(harness /goal seeding is not active for provider {launch_source["Provider"]!r}; '
-                        'record["goal_harness"]="text_only", record["goal_state"]="unverified_text_only"): '
+                        'see record["goal_harness"] and record["goal_state"]): '
                         f'{json.dumps(carried_goal, ensure_ascii=False)}. '
                         'Do NOT assert that your session /goal or get_goal reads active, and do NOT attempt to self-send '
                         '/goal via paseo send (wrapped agent messages do not activate /goal). Honor this objective verbatim '
@@ -2098,7 +2098,7 @@ class Service:
                            'ask you to finish. A failed verification retains the predecessor.')
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
-                goal_args = ('--goal', carried_goal) if (carried_goal is not None and pass_goal_flag) else ()
+                goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()
                 pi_env_args = (
                     tuple(a for k, v in PI_GOAL_PACING_ENV for a in ('--env', f'{k}={v}'))
                     if launch_source['Provider'] == 'pi' else ()
@@ -2480,6 +2480,11 @@ class Service:
             succ_row = self.verify_successor(record)
             if isinstance(record.get('goal'), str) and record['goal']:
                 self.inspect_goal_carry(record, succ_row)
+                if record.get('goal_state') == 'mismatch':
+                    self.progress(
+                        f'warning: carried /goal mismatch at accept (goal_harness={record.get("goal_harness")!r}); '
+                        'record["goal"] remains authoritative and operator /goal re-creation may be needed.'
+                    )
             chk_cap = 8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024
             if digest(read_regular(Path(record['checkpoint']), chk_cap)) != record['checkpoint_sha256']:
                 raise SessionError('preserved checkpoint changed')
