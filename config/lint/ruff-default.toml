@@ -1,0 +1,10 @@
+# The ruff config `bin/ade-lint` applies to a repo's python files that have no ruff config of their own.
+# Correctness only: the same rules as this repo's root ruff.toml (tests/test_ade_lint.py keeps the two in step).
+# Not named `ruff.toml`, so ruff never picks it up by itself. See docs/lint-gate.md.
+
+[lint]
+select = ["E9", "F", "B", "PLE", "PLW1510", "BLE001"]
+
+[lint.per-file-ignores]
+# pytest fixture imports look like redefinitions (F811); tests assert on `returncode` themselves (PLW1510).
+"**/tests/**" = ["F811", "PLW1510"]

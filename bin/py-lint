@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""bin/py-lint — the CI correctness lint gate: `ruff check` over this repo's tracked Python files.
+"""bin/py-lint — `ruff check` over this repo's tracked Python files, with this repo's ruff.toml pinned.
 
-Solves: lint python scripts, find undefined names, unused imports and syntax errors in bin/ scripts without a .py extension, run ruff with the repo ruff.toml, reproduce the CI context-policy job lint step locally.
+Solves: lint python scripts, find undefined names, unused imports and syntax errors in bin/ scripts without a .py extension, run ruff with the repo ruff.toml, run ruff here with extra ruff flags such as --fix.
 
 The rule set lives in `ruff.toml` at the repo root (E9, F, B, PLE; a few B rules deferred). This script only
 decides WHICH files ruff sees, because most of `bin/` is extensionless scripts with a python shebang that ruff's
 own discovery skips. `bin/post-edit-check` (the edit-time hook) is a separate, narrower check and is unchanged.
+
+This is the alias for THIS repo with its pinned config and ruff's own flags. CI and other repos use `bin/ade-lint`
+(docs/lint-gate.md); the file discovery both use is in `lib/ade_lint/lang_python.py`.
 
 USAGE
   bin/py-lint                 ruff check on every tracked python file, from the repo root (so ruff.toml applies)
@@ -13,7 +16,7 @@ USAGE
   bin/py-lint --fix           any other argument goes to `ruff check` unchanged, before the file list
                               (the repo's `--config ROOT/ruff.toml` is always passed first, unless you pass your own
                               config FILE with `--config PATH`; an inline `--config KEY=VALUE` override keeps the pin)
-  uv run --with ruff python bin/py-lint     what CI runs (ruff supplied by uv, unpinned)
+  uv run --with ruff python bin/py-lint     the same with ruff supplied by uv, unpinned
 
 Files: `git ls-files`, keeping `*.py` plus extensionless files whose first line is a python shebang; symlinks and
 missing files are skipped. ruff comes from PATH, else `uvx ruff`.
@@ -23,46 +26,19 @@ EXIT CODES  ruff's own (0 clean, 1 findings, 2 ruff usage/config error); 3 neith
 from __future__ import annotations
 
 import os
-import shutil
+import shutil  # noqa: F401 - the tests replace which() through this name
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(os.path.realpath(__file__)).parent.parent
+sys.dont_write_bytecode = True  # never leave __pycache__ under lib/ in the checkout
+sys.path.insert(0, str(ROOT / "lib"))
 
+from ade_lint import core, lang_python  # noqa: E402 - needs the sys.path line above
 
-def _is_python_shebang(path: Path) -> bool:
-    try:
-        with path.open("rb") as fh:
-            first = fh.readline(256)
-    except OSError:
-        return False
-    return first.startswith(b"#!") and b"python" in first
-
-
-def tracked_python_files(root: Path) -> list[str]:
-    """Repo-relative paths of tracked python files: `*.py`, plus extensionless python-shebang scripts."""
-    out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True).stdout
-    files: list[str] = []
-    for rel in out.split("\0"):
-        if not rel:
-            continue
-        p = root / rel
-        if p.is_symlink() or not p.is_file():
-            continue
-        if rel.endswith(".py"):
-            files.append(rel)
-        elif "." not in p.name and _is_python_shebang(p):
-            files.append(rel)
-    return sorted(files)
-
-
-def ruff_command() -> list[str] | None:
-    if shutil.which("ruff"):
-        return ["ruff"]
-    if shutil.which("uvx"):
-        return ["uvx", "ruff"]
-    return None
+ruff_command = lang_python.ruff_command
+tracked_python_files = lang_python.tracked_python_files
 
 
 def passes_config_file(argv: list[str]) -> bool:
@@ -83,7 +59,7 @@ def passes_config_file(argv: list[str]) -> bool:
 def main(argv: list[str]) -> int:
     try:
         files = tracked_python_files(ROOT)
-    except (subprocess.CalledProcessError, OSError) as e:
+    except (core.LintError, OSError) as e:
         print(f"py-lint: cannot list tracked files in {ROOT}: {e}", file=sys.stderr)
         return 2
     if argv == ["--list"]:
@@ -99,7 +75,7 @@ def main(argv: list[str]) -> int:
     # Pin the repo's config so a nested ruff.toml/pyproject.toml cannot narrow the gate; a human's own config file wins.
     # After the chdir: a relative path means to this check what it means to ruff.
     pinned = [] if passes_config_file(argv) else ["--config", str(ROOT / "ruff.toml")]
-    return subprocess.run([*base, "check", *pinned, *argv, "--", *files], check=False).returncode
+    return subprocess.run([*base, "check", *pinned, *argv, "--", *map(core.file_argument, files)], check=False).returncode
 
 
 if __name__ == "__main__":

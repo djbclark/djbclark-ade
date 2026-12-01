@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _git_env() -> dict[str, str]:
+    """The environment without GIT_* variables (a hook or a wrapper may set GIT_DIR, GIT_CONFIG_*)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def test_the_git_environment_has_no_git_variables(monkeypatch):
+    monkeypatch.setenv("GIT_DIR", "/nonexistent")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    assert not [k for k in _git_env() if k.startswith("GIT_")]
 
 
 def _load():
@@ -23,7 +37,7 @@ def _load():
 def repo(tmp_path):
     r = tmp_path / "repo"
     r.mkdir()
-    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    subprocess.run(["git", "init", "-q", str(r)], check=True, env=_git_env())
     (r / "bin").mkdir()
     (r / "a.py").write_text("x = 1\n")
     (r / "bin" / "tool").write_text("#!/usr/bin/env python3\nprint(1)\n")
@@ -33,7 +47,7 @@ def repo(tmp_path):
     (r / "bin" / "data.txt").write_text("#!/usr/bin/env python3\n")
     (r / "bin" / "link.py").symlink_to("../a.py")
     (r / "bin" / "gone.py").write_text("y = 2\n")
-    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True, env=_git_env())
     (r / "bin" / "gone.py").unlink()  # tracked but missing from disk
     (r / "untracked.py").write_text("z = 3\n")  # never added
     return r
@@ -78,6 +92,18 @@ def test_args_pass_through_before_files_and_run_from_repo_root(repo, monkeypatch
     assert lines[1:] == ["check", "--config", str(repo / "ruff.toml"), "--fix", "--select", "F401", "--", "a.py", "bin/tool", "bin/tool2"]
 
 
+def test_a_file_named_like_an_argument_file_is_passed_as_a_path(repo, monkeypatch, tmp_path):
+    (repo / "@x.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "--", "@x.py"], check=True, env=_git_env())
+    mod = _load()
+    monkeypatch.setattr(mod, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    out = _fake_ruff(tmp_path, monkeypatch, mod, 0)
+    assert mod.main([]) == 0
+    lines = out.read_text().splitlines()
+    assert lines[lines.index("--") + 1:] == ["./@x.py", "a.py", "bin/tool", "bin/tool2"]
+
+
 def test_a_human_supplied_config_file_replaces_the_pinned_one(repo, monkeypatch, tmp_path):
     mod = _load()
     monkeypatch.setattr(mod, "ROOT", repo)
@@ -117,6 +143,19 @@ def test_exit_code_is_ruffs_own(repo, monkeypatch, tmp_path, rc):
     monkeypatch.chdir(tmp_path)
     _fake_ruff(tmp_path, monkeypatch, mod, rc)
     assert mod.main([]) == rc
+
+
+def test_it_leaves_no_bytecode_in_the_checkout(tmp_path):
+    home = tmp_path / "copy"
+    shutil.copytree(ROOT / "lib" / "ade_lint", home / "lib" / "ade_lint", ignore=shutil.ignore_patterns("__pycache__"))
+    (home / "bin").mkdir()
+    shutil.copy(ROOT / "bin" / "py-lint", home / "bin" / "py-lint")
+    subprocess.run(["git", "init", "-q", str(home)], check=True, env=_git_env())
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+    p = subprocess.run([sys.executable, str(home / "bin" / "py-lint"), "--list"], env=env, capture_output=True,
+                       text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    assert not list(home.rglob("__pycache__"))
 
 
 def test_falls_back_to_uvx_ruff(monkeypatch):

@@ -52,16 +52,18 @@ stderr on exit 2. Applying that template into live `~/.codex/config.toml` needs 
 apply, trust the new handlers in `/hooks`. OpenCode wiring is skipped (archived/retired transport). The Codex
 patch-header parsing was already in the script, so this was a config change only.
 
-## CI counterpart: `bin/py-lint` (2026-12-01)
+## CI counterpart: `bin/ade-lint` (2026-12-01)
 
 `bin/post-edit-check` fires at edit time, for Claude and Codex only, and checks one file. It is unchanged. The CI counterpart is
-`bin/py-lint`, run by the `context-policy` job in `.github/workflows/test.yml` as `uv run --with ruff python bin/py-lint` (ruff unpinned).
+`bin/ade-lint` ([lint-gate.md](lint-gate.md): the repo-agnostic dispatcher), run by the `context-policy` job in
+`.github/workflows/test.yml` as `uv run --with ruff python bin/ade-lint` (ruff unpinned). Its python check replaced the
+`bin/py-lint` step.
 It checks the whole repo and blocks a merge, so a bug that slips past a review and the tests still fails the build: `bin/ade_claims.py`
 called an undefined `pointer_file(...)` inside `contextlib.suppress(Exception)`, the `NameError` was swallowed, and a ruff gate would have
 caught it.
 
 - **Files:** `git ls-files`, keeping `*.py` and extensionless files whose first line is a python shebang (most of `bin/`); symlinks and
-  missing files are skipped. `bin/py-lint --list` prints them and runs nothing.
+  missing files are skipped. `bin/ade-lint --list` prints them and runs nothing (one discovery, in `lib/ade_lint/lang_python.py`).
 - **Rules:** `ruff.toml` at the repo root, lint only, correctness only: `E9`, `F`, `B` (including `B007`, `B904`, `B905`, `B023`), `PLE`, `PLW1510` (every `subprocess.run` says `check=`) and
   `BLE001` (no blind `except Exception` without a stated reason). No formatter, no line length, no type checking, and no global `ignore`.
   Baseline: zero findings; keep it there, and fix a finding rather than widening the config. A suppression is a `# noqa: RULE - reason`
@@ -70,6 +72,7 @@ caught it.
   in four files that must run on Apple's Python 3.9 (`strict=` needs 3.10). Everything else in the repo requires Python 3.11 or newer.
 - **Still deferred:** type checking (evaluated, see queue item 135). The `check=False` sites that never read `returncode` were triaged on
   2026-12-01 (issue 1148): a new one needs a reason why an empty answer from a failed command is safe, or a `returncode` branch.
-- **Locally:** `bin/py-lint` (needs `ruff` on PATH, else it runs `uvx ruff`; exit 3 when neither exists). Extra arguments go to `ruff check`,
-  so `bin/py-lint --fix` works. The repo's `ruff.toml` stays pinned unless `--config` names a config file; an inline
-  `--config KEY=VALUE` override is added on top of it. The exit code is ruff's own.
+- **Locally:** `bin/ade-lint` is the gate (it never fixes). `bin/py-lint` is the alias for this repo with ruff's flags (both need
+  `ruff` on PATH, else they run `uvx ruff`; exit 3 when neither exists). Extra `bin/py-lint` arguments go to `ruff check`,
+  so `bin/py-lint --fix` works. It pins the repo's `ruff.toml` unless `--config` names a config file; an inline
+  `--config KEY=VALUE` override is added on top of it. Its exit code is ruff's own.
