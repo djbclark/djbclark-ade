@@ -385,7 +385,7 @@ export function contribute(server, deps = {}) {
     env.MALLOC_ARENA_MAX = "2";
     env.NODE_OPTIONS = (typeof cfg.node_options === "string" && cfg.node_options.trim())
       ? cfg.node_options.trim()
-      : "--max-old-space-size=64 --max-semi-space-size=2";
+      : "--max-old-space-size=128 --max-semi-space-size=2";
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
     const daemonScript = deps.daemonPath ?? currentPaths.daemon;
     const launched = spawner(

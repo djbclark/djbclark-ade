@@ -302,9 +302,11 @@ Python derives this root from its real path; the plugin uses relative bin paths.
 with no override, `resolveNodeInterpreter` prefers the first trusted standalone binary
 (`0o022 == 0`, executable, owned by root or current user, supporting `node:sqlite`) and
 sets `ELECTRON_RUN_AS_NODE=1`, `MALLOC_ARENA_MAX=2`, and `NODE_OPTIONS` (private config
-`node_options`, defaulting to `--max-old-space-size=64 --max-semi-space-size=2` so
-valid `<= 8 MiB` checkpoint / `16 MiB` IPC frames never OOM while keeping steady-state
-private RSS low). `daemon stats` also exposes `active_role_queues` alongside
+`node_options`, defaulting to `--max-old-space-size=128 --max-semi-space-size=2`).
+`CoordDaemon.listenSocket()` serializes large (`> 64 KiB`) IPC socket payloads via
+`conn.pause()`/`resume()` backpressure so concurrent `<= 8 MiB` checkpoint bursts cannot
+exhaust V8 heap while small IPC calls remain non-blocking and steady-state private RSS
+stays low. `daemon stats` also exposes `active_role_queues` alongside
 `deferred_busy_count`. Production Linux `nats-server` units should set `GOMEMLIMIT=44MiB`
 and `GOGC=50` to maintain `< 65 MiB` broker private RSS under multi-role bursts.
 No local npm build is required; root owns separate bundle/distribution CI.
