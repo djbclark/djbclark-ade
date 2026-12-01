@@ -1342,24 +1342,26 @@ def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
         seen_env.update(kw.get("env") or {})
         return subprocess.CompletedProcess(cmd, 0, stdout="Tue Dec  1 15:42:15 2026 S\n", stderr="")
 
-    monkeypatch.setenv("TZ", "America/Los_Angeles")
     monkeypatch.setattr(dl.subprocess, "run", fake_run)
     orig_exists = dl.Path.exists
     monkeypatch.setattr(dl.Path, "exists", lambda self: False if str(self).startswith("/proc/") else orig_exists(self))
 
-    info = dl.proc_info(49441)
-    assert seen_env.get("TZ") == "UTC" and seen_env.get("LC_ALL") == "C"
-    assert info == ("UTC:Tue Dec 1 15:42:15 2026", "S")
-
-    # Exact new UTC-prefixed match
-    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:15 2026") is True
-    # Legacy unprefixed UTC record (written by a TZ=UTC worker before upgrade)
-    from datetime import datetime, timezone
-    started_epoch = datetime(2026, 12, 1, 15, 42, 16, tzinfo=timezone.utc).timestamp()
-    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026", not_after=started_epoch) is True
-    # Legacy unprefixed host-local record tested explicitly under off-UTC TZ so UTC CI runners exercise local conversion
+    # Capture real pre-test TZ before ANY TZ mutation and always restore + tzset() in finally so
+    # glibc's process-wide timezone never leaks into later tests in the same pytest process.
     orig_tz = os.environ.get("TZ")
     try:
+        os.environ["TZ"] = "America/Los_Angeles"
+        info = dl.proc_info(49441)
+        assert seen_env.get("TZ") == "UTC" and seen_env.get("LC_ALL") == "C"
+        assert info == ("UTC:Tue Dec 1 15:42:15 2026", "S")
+
+        # Exact new UTC-prefixed match
+        assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:15 2026") is True
+        # Legacy unprefixed UTC record (written by a TZ=UTC worker before upgrade)
+        from datetime import datetime, timezone
+        started_epoch = datetime(2026, 12, 1, 15, 42, 16, tzinfo=timezone.utc).timestamp()
+        assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026", not_after=started_epoch) is True
+        # Legacy unprefixed host-local record tested explicitly under off-UTC TZ so UTC CI runners exercise local conversion
         os.environ["TZ"] = "America/New_York"
         if hasattr(time, "tzset"):
             time.tzset()
