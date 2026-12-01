@@ -1331,3 +1331,47 @@ def test_a_refused_owner_gets_nothing(env, monkeypatch):
     rc, msg = dl.relay_rc("owner-gone", "budget blown")
     assert rc == 2 and "archived and nothing replaced it" in msg
     assert "PASEO send" not in (env.log.read_text() if env.log.exists() else "")
+
+
+def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
+    """Issue #1182: macOS `ps -o lstart=` must pin TZ=UTC so TZ=UTC callers vs local-TZ sweep never false-alert `reused`."""
+    dl = inproc
+    seen_env = {}
+
+    def fake_run(cmd, **kw):
+        seen_env.update(kw.get("env") or {})
+        return subprocess.CompletedProcess(cmd, 0, stdout="Tue Dec  1 15:42:15 2026 S\n", stderr="")
+
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    monkeypatch.setattr(dl.subprocess, "run", fake_run)
+    orig_exists = dl.Path.exists
+    monkeypatch.setattr(dl.Path, "exists", lambda self: False if str(self).startswith("/proc/") else orig_exists(self))
+
+    info = dl.proc_info(49441)
+    assert seen_env.get("TZ") == "UTC" and seen_env.get("LC_ALL") == "C"
+    assert info == ("UTC:Tue Dec 1 15:42:15 2026", "S")
+
+    # Exact new UTC-prefixed match
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:15 2026") is True
+    # Legacy unprefixed UTC record (written by a TZ=UTC worker before upgrade)
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:15 2026") is True
+    # Legacy unprefixed host-local record (written under system local TZ before upgrade)
+    from datetime import datetime, timezone
+    dt_local = datetime(2026, 12, 1, 15, 42, 15, tzinfo=timezone.utc).astimezone()
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", dl._format_lstart(dt_local)) is True
+    # Genuine PID reuse (different instant) MUST NOT match
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "UTC:Tue Dec 1 15:42:16 2026") is False
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", "Tue Dec 1 15:42:16 2026") is False
+    assert dl.same_start("UTC:Tue Dec 1 15:42:15 2026", None) is False
+
+    # End-to-end target_status / registrar_alive / holder_gone stay alive on cross-TZ legacy record
+    rec = {
+        "name": "admit-wait-49388", "kind": "run", "pid": 49441, "pgid": None,
+        "pid_start": "Tue Dec 1 15:42:15 2026",
+        "registrar_pid": 49407, "registrar_start": "Tue Dec 1 15:42:15 2026",
+        "holder_pid": 48818, "holder_start": "Tue Dec 1 15:42:15 2026",
+    }
+    assert dl.target_status(rec) == "alive"
+    assert dl.registrar_alive(rec) is True
+    assert dl.holder_gone(rec) is None
+

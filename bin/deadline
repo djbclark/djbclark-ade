@@ -66,7 +66,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)),) if d not in sys.path]   # python3 -I has no script dir
@@ -207,8 +207,11 @@ class ProcUnknown(Exception):
 def _ps(args: list[str], absent_rc: tuple[int, ...] = ()) -> str:
     """ps stdout. A failed read raises ProcUnknown: a non-zero exit is only accepted when it is in `absent_rc` (`ps -p PID` exits 1
     with no output and no error text for a pid that does not exist) and stderr is empty; anything else is a failure, not "gone"."""
+    # Pin TZ=UTC alongside LC_ALL=C: macOS `ps -o lstart=` renders in the caller's TZ, so a record
+    # registered inside a `TZ=UTC` shell/test and swept by local-TZ launchd otherwise looks "reused".
     try:
-        r = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=15, env={**os.environ, "LC_ALL": "C"}, check=False)
+        r = subprocess.run(["ps", *args], capture_output=True, text=True, timeout=15,
+                           env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ProcUnknown(str(e)) from e
     if (r.returncode != 0 and r.returncode not in absent_rc) or (r.stderr or "").strip() or (r.returncode != 0 and (r.stdout or "").strip()):
@@ -224,6 +227,37 @@ def boot_id() -> str:
         return ""
 
 
+_LSTART_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_LSTART_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_lstart(dt: datetime) -> str:
+    """Format a datetime in `ps -o lstart=` single-space-collapsed C-locale shape."""
+    return (f"{_LSTART_DAYS[dt.weekday()]} {_LSTART_MONTHS[dt.month]} {dt.day} "
+            f"{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d} {dt.year:04d}")
+
+
+def same_start(live_start: str, recorded_start: str | None) -> bool:
+    """Compare a live `proc_info` start token against a recorded one.
+    New macOS tokens carry a `UTC:` prefix (from `TZ=UTC ps -o lstart=`). Legacy unprefixed macOS
+    tokens (written before TZ pinning, in either UTC or the host's local TZ) also match during
+    upgrade transition so live in-flight records are not falsely marked `reused`."""
+    if not recorded_start:
+        return False
+    if live_start == recorded_start:
+        return True
+    if live_start.startswith("UTC:") and not recorded_start.startswith("UTC:"):
+        utc_raw = live_start[4:]
+        if recorded_start == utc_raw:
+            return True
+        try:
+            dt_utc = datetime.strptime(utc_raw, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        return recorded_start == _format_lstart(dt_utc.astimezone())
+    return False
+
+
 def proc_info(pid: int) -> tuple[str, str] | None:
     """(start time token, state letter) of a pid, or None when no such process."""
     stat = Path(f"/proc/{pid}/stat")
@@ -237,7 +271,7 @@ def proc_info(pid: int) -> tuple[str, str] | None:
     if not out:
         return None
     toks = out.split()
-    return " ".join(toks[:-1]), toks[-1][:1]
+    return f"UTC:{' '.join(toks[:-1])}", toks[-1][:1]
 
 
 def group_members(pgid: int) -> list[int]:
@@ -256,7 +290,7 @@ def anchor_alive(rec: dict) -> bool:
     an = rec.get("anchor")
     if isinstance(an, dict) and an.get("pid") and an.get("start"):
         info = proc_info(int(an["pid"]))
-        if info and info[1] != "Z" and info[0] == an["start"]:
+        if info and info[1] != "Z" and same_start(info[0], an["start"]):
             try:
                 if os.getpgid(int(an["pid"])) == int(rec["pgid"]):
                     return True
@@ -294,7 +328,7 @@ def target_status(rec: dict) -> str:
     alive = False
     if pid:
         info = proc_info(int(pid))
-        if info and info[0] != rec["pid_start"]:
+        if info and not same_start(info[0], rec["pid_start"]):
             # compared whatever the state, a zombie included: a recycled pid that is already an unreaped zombie is still another process
             if not (pgid and int(pid) != int(pgid)):
                 return "reused"
@@ -316,7 +350,7 @@ def target_status(rec: dict) -> str:
             # a group with no recorded leader start: an empty group is gone whatever its id; a populated one could be a recycled id
             return "unverified" if group_members(int(pgid)) else "gone"
         leader = proc_info(int(pgid))
-        if leader and leader[0] != rec["pgid_start"]:   # zombie leaders included: their live children are not our group
+        if leader and not same_start(leader[0], rec["pgid_start"]):   # zombie leaders included: their live children are not our group
             return "reused"
         alive = bool(group_members(int(pgid)))
         if alive and leader is None and not anchor_alive(rec):
@@ -722,7 +756,7 @@ def registrar_alive(rec: dict) -> bool:
     if rec.get("kind") != "run" or not pid or not start:
         return False
     info = proc_info(int(pid))
-    return bool(info and info[1] != "Z" and info[0] == start)
+    return bool(info and info[1] != "Z" and same_start(info[0], start))
 
 
 def holder_gone(rec: dict) -> str | None:
@@ -735,8 +769,8 @@ def holder_gone(rec: dict) -> str | None:
         info = proc_info(int(pid))
     except ProcUnknown:
         return None
-    if info is None or info[1] == "Z" or info[0] != start:
-        return f"holder {pid} gone" + (" (pid reused)" if info and info[0] != start and info[1] != "Z" else "")
+    if info is None or info[1] == "Z" or not same_start(info[0], start):
+        return f"holder {pid} gone" + (" (pid reused)" if info and not same_start(info[0], start) and info[1] != "Z" else "")
     return None
 
 
