@@ -524,13 +524,13 @@ notes = "Doctor treats missing as unchosen/missing only when chosen; live instal
 id = "paseo-plugin-baton"
 class = "offered"
 chosen = true
-summary = "J6: baton resume (prefer upstream dennyferra/baton unless fork needed)"
-source = "https://paseo.sh/plugins"
-install = "paseo plugin install baton (UNKNOWN exact id)"
-update = "UNKNOWN"
+summary = "J6: baton resume (canonical frdminc fork; prefer upstream dennyferra/paseo-baton once unmerged changes land)"
+source = "https://github.com/frdminc/paseo-baton"
+install = "paseo plugin install git:frdminc/paseo-baton"
+update = "Managed via config/forks.toml (id=baton); opted out of paseo-cafe auto-updates"
 probe = "UNKNOWN"
 platforms = ["mac", "linux"]
-notes = "Fork frdminc/paseo-baton only while it carries unmerged changes (order 8)"
+notes = "2026-12-01: canonical fork remote https://github.com/frdminc/paseo-baton (migrated from legacy djbclark/paseo-baton redirect); fork frdminc/paseo-baton only while it carries unmerged changes (order 8)"
 
 [[component]]
 id = "paseo-plugin-asks"
@@ -676,13 +676,13 @@ platforms = ["mac", "linux"]
 id = "paseo-plugin-session-recovery"
 class = "offered"
 chosen = true
-summary = "J6 thirteenth: sm1ee/session-recovery (evaluate with native resume OFF first)"
-source = "https://paseo.sh/plugins"
-install = "UNKNOWN"
-update = "UNKNOWN"
+summary = "J6 thirteenth: session-recovery (canonical frdminc fork of sm1ee/paseo-session-recovery)"
+source = "https://github.com/frdminc/paseo-session-recovery"
+install = "paseo plugin install git:frdminc/paseo-session-recovery"
+update = "Managed via config/forks.toml (id=session-recovery); opted out of paseo-cafe auto-updates"
 probe = "UNKNOWN"
 platforms = ["mac", "linux"]
-notes = "PLAN J6: trial in a quiet window before leaving native resume on"
+notes = "2026-12-01: canonical fork remote https://github.com/frdminc/paseo-session-recovery (migrated from legacy djbclark/paseo-session-recovery redirect). PLAN J6: trial in a quiet window before leaving native resume on"
 
 [[component]]
 id = "paseo-plugin-zerosub"
