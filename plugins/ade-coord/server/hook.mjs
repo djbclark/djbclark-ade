@@ -59,17 +59,14 @@ function assertAdmission(marker, current) {
 }
 
 export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, realpathFn = realpathSync, statFn = statSync } = {}) {
-  const explicit = cfg?.node_binary ?? env.ADE_COORD_NODE;
-  const candidate = explicit ?? execPath;
+  const candidate = cfg?.node_binary ?? env.ADE_COORD_NODE ?? execPath;
   if (typeof candidate !== "string" || !isAbsolute(candidate)) {
     throw new Error("Pinned Node interpreter path required");
   }
   const real = realpathFn(candidate);
   const st = statFn(real);
   const uid = process.getuid?.();
-  const badOwner = Boolean(explicit) && uid !== undefined && st.uid !== 0 && st.uid !== uid;
-  const badMode = explicit ? (st.mode & 0o022) !== 0 : (st.mode & 0o002) !== 0;
-  if (!st.isFile() || (st.mode & 0o111) === 0 || badOwner || badMode) {
+  if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
     throw new Error("Pinned Node interpreter untrusted");
   }
   return real;
@@ -257,12 +254,15 @@ export function contribute(server, deps = {}) {
     try { cfg = read(); } catch { cfg = null; }
     if (!cfg?.state_dir) return;
     let nodeBin, py, currentPaths;
+    let stage = "runtime";
     try {
       try { currentPaths = resolveRuntimePaths({}); } catch { currentPaths = resolveRuntimePaths({ metaUrl: import.meta?.url }); }
+      stage = "node";
       nodeBin = resolveNodeInterpreter(cfg);
+      stage = "python";
       py = resolvePythonInterpreter(cfg);
-    } catch (err) {
-      deps.onSupervisorError?.(err?.message ?? "ensureDaemon failed");
+    } catch {
+      deps.onSupervisorError?.(stage);
       return;
     }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));

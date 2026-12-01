@@ -25,7 +25,7 @@ and resolve inside that same canonical runtime root. The installed `current`
 symlink therefore resolves to its actual version directory; driver, controller,
 launch PATH and instructions all come from that version. Missing or inconsistent
 layout fails before hook/timer registration with one secret-safe error.
-For daemon supervision, explicit interpreter overrides (`node_binary`, `ADE_COORD_NODE`, `python_binary`) must likewise be owned by this user or root and not group/world writable, while the default `process.execPath` fallback re-execs the active host Node binary provided it is an executable, non-world-writable regular file.
+For daemon supervision, the Node and Python interpreters (`node_binary`, `ADE_COORD_NODE`, `process.execPath`, `python_binary`) must likewise be executable regular files owned by this user or root and not group/world writable.
 
 The Linux `plugin-loader` job installs current released `@getpaseo/server`
 and prints exact package/Node versions. It invokes the package's actual
