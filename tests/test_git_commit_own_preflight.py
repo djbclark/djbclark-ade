@@ -143,3 +143,90 @@ def test_pre_push_stub_unsets_git_env_for_chained_hook(tmp_path: Path) -> None:
                          capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert out_file.read_text().strip() == "DIR=|WT=|IDX=|OBJ="
+
+    # F4: _stubs_in_dir accepts both post-#1176 and legacy pre-#1176 pre-push stubs (core.hooksPath transition)
+    ref_stub_path = hooks_dir / "reference-transaction"
+    ref_stub_path.write_text(ade_claims._stub_text("reference-transaction"))
+    ref_stub_path.chmod(0o755)
+    assert ade_claims._stubs_in_dir(hooks_dir) is True
+    stub.write_text(ade_claims._stub_text("pre-push", scrub_pre_push_env=False))
+    stub.chmod(0o755)
+    assert ade_claims._stubs_in_dir(hooks_dir) is True
+
+
+def test_inherited_git_dir_cannot_bypass_preflight_or_commit_into_other_repo(tmp_path: Path) -> None:
+    """F2 regression: GIT_DIR/GIT_WORK_TREE pointing to repo B must not bypass preflight or write repo B."""
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    for r in (repo_a, repo_b):
+        r.mkdir()
+        assert _git(r, "init", "-q", "-b", "main").returncode == 0
+        _git(r, "config", "user.email", "t@example.invalid")
+        _git(r, "config", "user.name", "t")
+        (r / "f.txt").write_text("v1\n")
+        _git(r, "add", "f.txt")
+        assert _git(r, "commit", "-q", "--no-verify", "-m", "init").returncode == 0
+
+    wt_b = tmp_path / "repo_b_wt"
+    assert _git(repo_b, "worktree", "add", "-b", "feat/b", str(wt_b)).returncode == 0
+    (repo_a / "f.txt").write_text("a-v2\n")
+    (repo_b / "f.txt").write_text("b-v2\n")
+    head_b_before = _git(repo_b, "rev-parse", "HEAD").stdout.strip()
+
+    env = _clean_env(
+        PASEO_AGENT_ID="11111111-2222-3333-4444-555555555555",
+        GIT_DIR=str(repo_b / ".git"),
+        GIT_WORK_TREE=str(repo_b),
+    )
+    res = subprocess.run([str(SCRIPT), "--no-push", "commit in a", "f.txt"], cwd=repo_a, env=env,
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert _git(repo_b, "rev-parse", "HEAD").stdout.strip() == head_b_before
+    assert _git(repo_a, "show", "HEAD:f.txt").stdout == "a-v2\n"
+
+
+def test_transitional_ops_primary_and_prunable_worktrees(tmp_path: Path) -> None:
+    """F1 & F3 regressions: ~/ops/* primary checkouts stay exempt from shared-primary; prunable worktrees do not block."""
+    import shutil
+
+    # F1: transitional ~/ops/<repo> primary checkout with linked worktree is exempt from shared-primary (still checks bare!)
+    ops_root = tmp_path / "ops"
+    ops_repo = ops_root / "site-private-djbclark"
+    ops_repo.mkdir(parents=True)
+    assert _git(ops_repo, "init", "-q", "-b", "master").returncode == 0
+    _git(ops_repo, "config", "user.email", "t@example.invalid")
+    _git(ops_repo, "config", "user.name", "t")
+    (ops_repo / "x.txt").write_text("v1\n")
+    _git(ops_repo, "add", "x.txt")
+    assert _git(ops_repo, "commit", "-q", "--no-verify", "-m", "init").returncode == 0
+    ops_wt = tmp_path / "ops-linked-wt"
+    assert _git(ops_repo, "worktree", "add", "-b", "feat/x", str(ops_wt)).returncode == 0
+    (ops_repo / "x.txt").write_text("v2\n")
+
+    env = _clean_env(
+        PASEO_AGENT_ID="11111111-2222-3333-4444-555555555555",
+        ADE_TRANSITIONAL_OPS_ROOT=str(ops_root),
+    )
+    doc = subprocess.run([str(SCRIPT), "--doctor"], cwd=ops_repo, env=env, capture_output=True, text=True)
+    assert doc.returncode == 0 and "transitional ~/ops primary checkout" in doc.stdout
+    ok = subprocess.run([str(SCRIPT), "--no-push", "ops master commit", "x.txt"], cwd=ops_repo, env=env,
+                        capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+
+    # F3: a deleted (prunable) linked worktree in a regular repo does NOT trigger [shared-primary-checkout]
+    reg_repo = tmp_path / "regular"
+    reg_repo.mkdir()
+    assert _git(reg_repo, "init", "-q", "-b", "main").returncode == 0
+    _git(reg_repo, "config", "user.email", "t@example.invalid")
+    _git(reg_repo, "config", "user.name", "t")
+    (reg_repo / "a.txt").write_text("v1\n")
+    _git(reg_repo, "add", "a.txt")
+    assert _git(reg_repo, "commit", "-q", "--no-verify", "-m", "init").returncode == 0
+    stale_wt = tmp_path / "stale-wt"
+    assert _git(reg_repo, "worktree", "add", "-b", "feat/stale", str(stale_wt)).returncode == 0
+    shutil.rmtree(stale_wt)
+    (reg_repo / "a.txt").write_text("v2\n")
+    ok_prunable = subprocess.run([str(SCRIPT), "--no-push", "after stale wt deleted", "a.txt"], cwd=reg_repo, env=env,
+                                 capture_output=True, text=True)
+    assert ok_prunable.returncode == 0, ok_prunable.stderr
+

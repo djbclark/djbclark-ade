@@ -36,6 +36,10 @@
 # in cleartext, so ssh, scp-style and http remotes stay on plain git. No git-forgejo on PATH: exit 3.
 set -euo pipefail
 
+# Scrub inherited git-hook location/index overrides once at entry so preflight, pre-commit,
+# commit, and publish all operate strictly on cwd's own repository (#1176).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+
 usage() { echo "usage: git-commit-own [--no-push] [--staged] [--allow-shared-primary] \"<message>\" [<path>...] | git-commit-own --doctor [--allow-shared-primary] (pushRef, matching upstream, or origin/current-branch; forgejo.mit.edu https remotes publish via git-forgejo; publish failure exits 3)" >&2; exit 2; }
 
 staged=0
@@ -71,18 +75,42 @@ fi
 run_preflight() {
   python3 - "$doctor" "$allow_shared_primary" <<'PREFLIGHT'
 import os
+from pathlib import Path
 import subprocess
 import sys
 
 doctor = sys.argv[1] == "1"
 allow_flag = sys.argv[2] == "1"
 cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
-clean_env = {k: v for k, v in os.environ.items()
-             if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")}
 
 
 def g(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, env=clean_env, timeout=30)
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=30)
+
+
+def is_transitional_ops_primary(top_real_path: str) -> bool:
+    """AGENTS.md order 9 / ~/CLAUDE.md item 21 transitional ~/ops plain-master exception."""
+    ops_base = os.environ.get("ADE_TRANSITIONAL_OPS_ROOT") or str(Path.home() / "ops")
+    ops_real = os.path.normcase(os.path.realpath(ops_base))
+    return os.path.normcase(os.path.realpath(str(Path(top_real_path).parent))) == ops_real
+
+
+def parse_live_linked_worktrees(porcelain: str, top_real_path: str) -> list[str]:
+    """Return non-prunable linked worktrees (excluding top_real_path and deleted/prunable entries)."""
+    linked: list[str] = []
+    for block in porcelain.strip().split("\n\n"):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if any(ln == "prunable" or ln.startswith("prunable ") for ln in lines):
+            continue
+        wt_line = next((ln for ln in lines if ln.startswith("worktree ")), None)
+        if not wt_line:
+            continue
+        path = wt_line[len("worktree "):]
+        if os.path.normcase(os.path.realpath(path)) != top_real_path:
+            linked.append(path)
+    return linked
 
 
 def is_agent_env():
@@ -151,21 +179,25 @@ if not failures:
         gd_real = os.path.normcase(os.path.realpath(gd_r.stdout.strip()))
         cd_real = os.path.normcase(os.path.realpath(cd_r.stdout.strip()))
         is_primary = (gd_real == cd_real)
-        wt_paths = [line[len("worktree "):] for line in wt_r.stdout.splitlines() if line.startswith("worktree ")]
-        linked = [p for p in wt_paths if os.path.normcase(os.path.realpath(p)) != top_real]
+        linked = parse_live_linked_worktrees(wt_r.stdout, top_real)
         cfg_allow = g("config", "--bool", "--get", "commit-own.allowSharedPrimary").stdout.strip() == "true"
-        allow_shared = allow_flag or os.environ.get("GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY") == "1" or cfg_allow
+        transitional_ops = is_primary and is_transitional_ops_primary(top_real)
+        allow_shared = (allow_flag or os.environ.get("GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY") == "1"
+                        or cfg_allow or transitional_ops)
         if is_primary and linked and not allow_shared and (doctor or is_agent_env()):
             shown = ", ".join(linked[:3]) + (f" (+{len(linked) - 3} more)" if len(linked) > 3 else "")
             failures.append((
                 "shared-primary-checkout",
                 f"primary checkout {os.path.realpath(top)} has {len(linked)} active linked worktree(s) ({shown}); "
                 "use a dedicated claimed worktree per seat (`git worktree add` + `ade_claims.py new`), "
-                "or pass --allow-shared-primary if there is an explicit reason",
+                "run `git worktree prune` if stale, or pass --allow-shared-primary if there is an explicit reason",
             ))
         elif doctor:
-            kind = "primary checkout" if is_primary else "linked worktree"
-            print(f"OK [worktree-isolation]: {kind} ({len(linked)} other worktree(s))")
+            if transitional_ops and linked:
+                print(f"OK [worktree-isolation]: transitional ~/ops primary checkout ({len(linked)} linked worktree(s); order 9 exception)")
+            else:
+                kind = "primary checkout" if is_primary else "linked worktree"
+                print(f"OK [worktree-isolation]: {kind} ({len(linked)} active linked worktree(s))")
 
 if failures:
     for code, detail in failures:

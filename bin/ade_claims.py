@@ -2598,7 +2598,7 @@ def _stubs_in_dir(hooks_dir: Path) -> bool:
                 return False
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 have = f.read()
-            if have != _stub_text(name):
+            if have != _stub_text(name) and not (name == "pre-push" and have == _stub_text(name, scrub_pre_push_env=False)):
                 return False
         except OSError:
             return False
@@ -3104,7 +3104,7 @@ def hook_push(remote: str, url: str, text: str, env: Optional[dict[str, str]] = 
     return 0
 
 
-def _stub_text(name: str) -> str:
+def _stub_text(name: str, *, scrub_pre_push_env: bool = True) -> str:
     lines = [
         "#!/bin/bash",
         f"{STUB_MARK} (installed by `ade-git-guard install`, 2026-10-25). The logic is the ade checkout's own hook, run by",
@@ -3130,9 +3130,10 @@ def _stub_text(name: str) -> str:
         *(
             [
                 "# Linked-worktree pushes export these GIT_* vars, hijacking git subprocesses inside repo test suites (#1176).",
+                "# Cwd is already the pushed worktree (contains .git); detached --git-dir/--work-tree pushes with no .git link are an explicit edge case.",
                 "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY",
             ]
-            if name == "pre-push"
+            if name == "pre-push" and scrub_pre_push_env
             else []
         ),
         "printf '%s\\n' \"$input\" | \"$pre\" \"$@\"",
