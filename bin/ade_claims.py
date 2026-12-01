@@ -1043,13 +1043,10 @@ def _origin_matches(claim_origin: str, urls: Iterable[str]) -> bool:
     return not want or not co or co in want
 
 
-def _claim_origin(claim: dict[str, Any]) -> str:
-    """Effective repository origin URL for a claim: stored `repo_origin`, else the on-disk workspace's
-    configured `remote.origin.url` when `claim['path']` resolves to a git repository (Issue #1114).
-    Returns '' when unknown or unreadable so `_origin_matches` fails closed."""
-    stored = str(claim.get("repo_origin") or "").strip()
-    if stored:
-        return stored
+def _claim_disk_origin(claim: dict[str, Any]) -> str:
+    """On-disk `remote.origin.url` of the workspace whose ROOT is `claim['path']` (Issue #1114).
+    Requires `_same_path(cws.root, p)` so a deleted/corrupted worktree nested inside an enclosing
+    git repository never adopts the parent repo's origin. Returns '' when unknown or unreadable."""
     raw_path = str(claim.get("path") or "").strip()
     if not raw_path:
         return ""
@@ -1058,19 +1055,38 @@ def _claim_origin(claim: dict[str, Any]) -> str:
         if not p.exists():
             return ""
         cws = find_workspace(p)
-        if cws is None:
+        if cws is None or not _same_path(cws.root, p):
             return ""
         return _config_origin(_common_dir(cws.gitdir))
     except OSError:
         return ""
 
 
+def _claim_matches_origin(claim: dict[str, Any], urls: Sequence[str]) -> bool:
+    """True when `claim` matches any push/hook URL in `urls` (non-empty normalised set).
+    - Stored `repo_origin` non-empty: matches if stored matches OR the same-root on-disk origin
+      matches (handles `git remote set-url` / org moves without failing open, while a missing
+      worktree still respects its stored `repo_origin`).
+    - Stored `repo_origin` empty: resolves same-root on-disk origin and fails closed (`''` wildcard)
+      when missing, unreadable, non-root, or originless."""
+    stored = str(claim.get("repo_origin") or "").strip()
+    if stored:
+        if _origin_matches(stored, urls):
+            return True
+        disk = _claim_disk_origin(claim)
+        return bool(disk) and _origin_matches(disk, urls)
+    return _origin_matches(_claim_disk_origin(claim), urls)
+
+
 def claims_for_branch(branch: str, origin: str | Iterable[str] = "") -> list[dict[str, Any]]:
     """Active claims on `branch`; with `origin` (one URL or several), only claims of that repository (or of
     unknown origin)."""
     urls = [origin] if isinstance(origin, str) else list(origin)
+    want = [w for w in (normalize_origin(u) for u in urls) if w]
+    if not want:
+        return [c for c in list_claims("active") if c.get("branch") == branch]
     return [c for c in list_claims("active")
-            if c.get("branch") == branch and _origin_matches(_claim_origin(c), urls)]
+            if c.get("branch") == branch and _claim_matches_origin(c, urls)]
 
 
 def repo_worktrees(ws: Workspace) -> list[tuple[Path, Path]]:
@@ -3335,7 +3351,7 @@ def _cli(argv: Sequence[str]) -> int:
             if not a.no_pointer and ws_new is None:
                 raise ValueError(f"{a.path} is not inside a git workspace")
             repo_origin = a.repo_origin.strip()
-            if not repo_origin and ws_new is not None:
+            if not repo_origin and ws_new is not None and _same_path(ws_new.root, a.path):
                 repo_origin = _config_origin(_common_dir(ws_new.gitdir))
             for attempt in range(4):
                 claim_id = a.id if a.id is not None else generate_claim_id(a.path)

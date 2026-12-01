@@ -236,10 +236,13 @@ repository config or include that fails for this question only, e.g. `includeIf 
 `--git-dir` and false for the caller's own git dir in a linked worktree) does not switch the claim rule off for an agent:** the
 origin then reads as "" and matches a claim of ANY origin for that branch name, so the rule can refuse a same-named branch of an
 unrelated repository, never miss the claimed one. Conversely, for an existing claim whose stored `repo_origin` is empty (2026-11-30,
-Issue #1114), `claims_for_branch` resolves the claim's effective origin from `claim["path"]`'s on-disk git common dir via the same
-isolated `_config_origin` lookup before falling back to fail-closed wildcard matching (so a claim on `master` in `site-dann` with
-`repo_origin: ""` never blocks `refs/heads/master` in `djbclark-ade`, while a missing/unreadable path still fails closed), and
-`ade_claims.py new` auto-populates `repo_origin` from the workspace's `remote.origin.url` when `--repo-origin` is omitted. A human never reaches this (the fast path exits before Python). **Not
+Issue #1114), `claims_for_branch` resolves the claim's on-disk origin strictly when `claim["path"]` is itself the workspace root
+(`_same_path(ws.root, path)` — never walking up into an enclosing parent repo) via the same isolated `_config_origin` lookup before
+falling back to fail-closed wildcard matching (so a claim on `master` in `site-dann` with `repo_origin: ""` never blocks
+`refs/heads/master` in `djbclark-ade`, while a missing, unreadable, or nested non-root path still fails closed). For a claim with a
+stored `repo_origin`, `claims_for_branch` matches when either the stored origin or the same-root on-disk origin matches (preserving
+protection across `git remote set-url` / org moves), and `ade_claims.py new` auto-populates `repo_origin` from `remote.origin.url`
+when `--repo-origin` is omitted and `--path` is the workspace root. A human never reaches this (the fast path exits before Python). **Not
 guarded (same uid):** a caller that sets `ADE_REAL_GIT` to a program of its own (the question is then answered by that program)
 or `ADE_PYTHON` to one that exits 0 defeats the hook the same way it defeats the stub's own interpreter lookup.
 

@@ -185,3 +185,106 @@ def test_new_claim_auto_populates_repo_origin_and_honors_explicit_override(tmp_p
     )
     assert r2.returncode == 0, r2.stderr
     assert ade_claims.read_claim("explicit-orig")["repo_origin"] == "https://github.com/djbclark/custom.git"
+
+
+def test_nested_path_with_removed_git_or_no_pointer_never_adopts_parent_origin(tmp_path):
+    """MED-1 regression: a worktree nested inside a foreign parent repo whose `.git` disappears, or a
+    `new --no-pointer` claim for a nested path, must NOT adopt the parent repo's origin and fail open."""
+    parent_y, _ = _make_repo(tmp_path / "parent-y", branch="main", origin="https://github.com/djbclark/repo-y.git")
+    repo_x, sha_x = _make_repo(tmp_path / "repo-x", branch="main", origin="https://github.com/djbclark/repo-x.git")
+    nested_wt = parent_y / "sub" / "x-wt"
+    nested_wt.parent.mkdir(parents=True, exist_ok=True)
+    _git("worktree", "add", "-q", "-b", "feat", str(nested_wt), cwd=repo_x)
+
+    # Case A: empty-origin claim on nested worktree, then its .git pointer is removed.
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="nested-lost-git",
+            path=nested_wt,
+            branch="feat",
+            base_sha=sha_x,
+            repo_origin="",
+            owner_agent=OWNER_A,
+        )
+    )
+    (nested_wt / ".git").unlink()
+    assert [c["id"] for c in ade_claims.claims_for_branch("feat", "https://github.com/djbclark/repo-x.git")] == [
+        "nested-lost-git"
+    ]
+    env_b = {**os.environ, "PASEO_AGENT_ID": OWNER_B, "ADE_STATE_DIR": os.environ["ADE_STATE_DIR"]}
+    assert ade_claims.hook_push(
+        "origin",
+        "https://github.com/djbclark/repo-x.git",
+        f"refs/heads/feat {sha_x} refs/heads/feat {sha_x}\n",
+        env=env_b,
+        cwd=str(repo_x),
+    ) == ade_claims.EXIT_REFUSED
+
+    # Case B: `ade_claims.py new --no-pointer` for a non-existent path nested inside parent-y.
+    env_cli = {k: v for k, v in os.environ.items() if not k.startswith(("PASEO_", "ADE_CLAIM", "CLAUDE_CODE"))}
+    env_cli["ADE_STATE_DIR"] = os.environ["ADE_STATE_DIR"]
+    env_cli["PASEO_AGENT_ID"] = ""
+    future_nested = parent_y / "later" / "x-wt2"
+    r = subprocess.run(
+        [
+            sys.executable, str(ROOT / "bin" / "ade_claims.py"), "new",
+            "--no-pointer", "--id", "nested-no-pointer",
+            "--path", str(future_nested), "--branch", "feat2", "--base-sha", sha_x,
+            "--owner-agent", OWNER_A,
+        ],
+        capture_output=True, text=True, env=env_cli, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    assert ade_claims.read_claim("nested-no-pointer")["repo_origin"] == ""
+    assert [c["id"] for c in ade_claims.claims_for_branch("feat2", "https://github.com/djbclark/repo-x.git")] == [
+        "nested-no-pointer"
+    ]
+    assert ade_claims.hook_push(
+        "origin",
+        "https://github.com/djbclark/repo-x.git",
+        f"refs/heads/feat2 {sha_x} refs/heads/feat2 {sha_x}\n",
+        env=env_b,
+        cwd=str(repo_x),
+    ) == ade_claims.EXIT_REFUSED
+
+
+def test_remote_set_url_after_claim_still_matches_and_deleted_explicit_claim_stays_scoped(tmp_path):
+    """LOW-2 regression: after `git remote set-url` (org move), hook_push to the new URL still refuses,
+    while a deleted worktree with explicit `repo_origin` still does not block unrelated repos."""
+    repo, sha = _make_repo(tmp_path / "org-move", branch="feat/move", origin="https://github.com/djbclark/myrepo.git")
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="moved-claim",
+            path=repo,
+            branch="feat/move",
+            base_sha=sha,
+            repo_origin="https://github.com/djbclark/myrepo.git",
+            owner_agent=OWNER_A,
+        )
+    )
+    _git("remote", "set-url", "origin", "https://github.com/frdminc/myrepo.git", cwd=repo)
+    env_b = {**os.environ, "PASEO_AGENT_ID": OWNER_B, "ADE_STATE_DIR": os.environ["ADE_STATE_DIR"]}
+    assert ade_claims.hook_push(
+        "origin",
+        "https://github.com/frdminc/myrepo.git",
+        f"refs/heads/feat/move {sha} refs/heads/feat/move {sha}\n",
+        env=env_b,
+        cwd=str(repo),
+    ) == ade_claims.EXIT_REFUSED
+    assert ade_claims.claims_for_branch("feat/move", "https://github.com/djbclark/unrelated.git") == []
+
+    # Deleted worktree with explicit stored repo_origin remains scoped (not wildcard).
+    ade_claims.write_claim(
+        ade_claims.make_claim(
+            id="deleted-explicit",
+            path=tmp_path / "gone-explicit",
+            branch="master",
+            base_sha=sha,
+            repo_origin="https://github.com/djbclark/site-dann.git",
+            owner_agent=OWNER_A,
+        )
+    )
+    assert ade_claims.claims_for_branch("master", "https://github.com/djbclark/djbclark-ade.git") == []
+    assert [c["id"] for c in ade_claims.claims_for_branch("master", "https://github.com/djbclark/site-dann.git")] == [
+        "deleted-explicit"
+    ]
