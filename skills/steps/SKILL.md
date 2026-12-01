@@ -86,6 +86,11 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
      blocking queued `paseo send` delivery and keeping quiet gates stuck —
      contradicting the earlier assumption that it returns an empty `A1:` in
      ~1 s.
+   - **Never emit a `Ref:` line before a mid-turn `ask_question` call (Rule 11, 2026-12-01):**
+     Antigravity treats a `Ref:` line in pre-card prose as end-of-turn (matching
+     `docs/ref-labels.md` Part B item 1) and can hit `<EOS>`, silently dropping the
+     `ask_question` tool call. Reserve `Ref:` strictly for the turn-ending closing
+     reply, never in prose emitted alongside `ask_question`.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
      in a hung `ask_question` turn, run `bin/ade-unstick-ask` (dry-run by
      default; `--apply` to act), which tries `paseo send --behavior steer`

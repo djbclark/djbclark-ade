@@ -294,6 +294,17 @@ def thinking_ident(value: str) -> str:
 # Predecessor values that mean "no explicit level": the successor gets today's default.
 NO_INHERITED_THINKING = ('', '-', 'auto', 'default')
 
+# Default `pi-goal` continuation pacing env vars for Pi successors (#1157, Michaelliv/pi-goal#19).
+PI_GOAL_PACING_ENV = (
+    ('PI_GOAL_MIN_INTERVAL_MS', '30000'),
+    ('PI_GOAL_MAX_INTERVAL_MS', '1800000'),
+    ('PI_GOAL_MAX_IDLE_CONTINUATIONS', '5'),
+)
+
+# Providers that may seed native harness `/goal` state once Paseo's `--goal` / `initialGoal` ships
+# (getpaseo/paseo#11604; Antigravity remains `metadata_only` to preserve #11387 slash neutralization).
+GOAL_NATIVE_PROVIDERS = frozenset(('claude', 'codex', 'pi'))
+
 # Successor identity (st-01, 2026-11-14): the successor keeps the predecessor's title and chain labels so
 # `paseo ls` still names the chain's current lead. Paseo's CLI cannot read labels back (`agent inspect` shows
 # the name and parent only, `agent ls` rows carry no labels), so they are carried through our own records.
@@ -2022,13 +2033,31 @@ class Service:
                 + ', '.join(w['path'] for w in audited_worktrees) + '.'
                 if audited_worktrees else ''
             )
-            goal_note = (
-                f' Active operator /goal carried verbatim in transaction record["goal"]: {json.dumps(carried_goal, ensure_ascii=False)}. '
-                'Before starting project work, assert that your session /goal (and any project goal ledger) reads state == "active" '
-                'with this exact verbatim text (treat state == "handed-off" or inactive as a failure, re-activate via /goal if absent, '
-                'and fail loudly rather than going quietly idle or rewriting it).'
-                if carried_goal is not None else ''
+            pass_goal_flag, native_goal_expected = (
+                self._provider_supports_initial_goal(launch_source['Provider'])
+                if carried_goal is not None else (False, False)
             )
+            if carried_goal is not None:
+                if pass_goal_flag and native_goal_expected:
+                    goal_note = (
+                        f' Active operator /goal seeded via Paseo --goal and carried verbatim in transaction record["goal"]: '
+                        f'{json.dumps(carried_goal, ensure_ascii=False)}. '
+                        'Before starting project work, verify that your session /goal (and any project goal ledger) reads '
+                        'state == "active" with this exact verbatim text (treat mismatch or inactive as a failure and fail '
+                        'loudly rather than going quietly idle or rewriting it).'
+                    )
+                else:
+                    goal_note = (
+                        f' Active operator /goal carried as TEXT-ONLY in transaction record["goal"] '
+                        f'(harness /goal seeding is not active for provider {launch_source["Provider"]!r}; '
+                        'record["goal_harness"]="text_only", record["goal_state"]="unverified_text_only"): '
+                        f'{json.dumps(carried_goal, ensure_ascii=False)}. '
+                        'Do NOT assert that your session /goal or get_goal reads active, and do NOT attempt to self-send '
+                        '/goal via paseo send (wrapped agent messages do not activate /goal). Honor this objective verbatim '
+                        'from record["goal"], note clearly if operator /goal re-creation is needed, and never silently drop or rewrite it.'
+                    )
+            else:
+                goal_note = ''
             prompt = (
                 f'Self-handoff {token}. {mode_instruction}'
                 f'Read checkpoint {preserved}. Transaction {path}. Do not write project files yet.{wt_note}{goal_note} '
@@ -2069,10 +2098,16 @@ class Service:
                            'ask you to finish. A failed verification retains the predecessor.')
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
+                goal_args = ('--goal', carried_goal) if (carried_goal is not None and pass_goal_flag) else ()
+                pi_env_args = (
+                    tuple(a for k, v in PI_GOAL_PACING_ENV for a in ('--env', f'{k}={v}'))
+                    if launch_source['Provider'] == 'pi' else ()
+                )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
                 result = self.native('agent', 'run', *where, '--cwd', cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
-                                     *(('--mode', plan['mode_id']) if plan['mode_id'] else ()), *thinking_args, '--no-wait', '--label',
+                                     *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
+                                     *thinking_args, *goal_args, *pi_env_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
                                      '--', prompt, detached=True)
@@ -2080,6 +2115,14 @@ class Service:
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
                 record['status'] = 'awaiting-ack'
+                if carried_goal is not None:
+                    self.inspect_goal_carry(record)
+                    if record.get('goal_harness') != 'native' or record.get('goal_state') != 'verified_active':
+                        self.progress(
+                            f'warning: carried /goal recorded as goal_harness={record.get("goal_harness")!r}, '
+                            f'goal_state={record.get("goal_state")!r} for provider {launch_source["Provider"]!r} '
+                            '(text-only in record["goal"]; harness /goal not natively active)'
+                        )
             except SessionError as error:
                 record['native_error'] = native_error_record('agent run', error)
                 # A DEFINITE refusal (a pre-create Paseo code, no agent carries the token label) created nothing: terminal, no
@@ -2093,6 +2136,68 @@ class Service:
             self.save(path, record)
             self.mark_predecessor_handing_off(record, path)
             return record
+
+    def _provider_supports_initial_goal(self, provider: str) -> tuple[bool, bool]:
+        """Return `(pass_goal_flag, expects_native_harness)` for `provider`.
+
+        Checks `ADE_PASEO_GOAL_FLAG=1` (explicit opt-in for testing/rollout) or Paseo's
+        `provider ls --json` capability advertisement (`capabilities.initialGoal` / `supportsInitialGoal`).
+        Never invokes `--help` on live Paseo subcommands.
+        """
+        prov = str(provider or '').strip().lower()
+        if not prov:
+            return False, False
+        if self.env.get('ADE_PASEO_GOAL_FLAG') == '1':
+            return True, prov in GOAL_NATIVE_PROVIDERS
+        try:
+            rows = self.native('provider', 'ls')
+        except SessionError:
+            return False, False
+        if not isinstance(rows, list):
+            return False, False
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get('provider') or '').strip().lower() != prov:
+                continue
+            caps = row.get('capabilities') if isinstance(row.get('capabilities'), dict) else {}
+            if row.get('supportsInitialGoal') is True or caps.get('initialGoal') is True:
+                return True, prov in GOAL_NATIVE_PROVIDERS
+        return False, False
+
+    def inspect_goal_carry(self, record: dict, successor_row: dict | None = None) -> dict:
+        """Read back successor `agent.metadata['paseo.goal']` (getpaseo/paseo#11604) and record
+        machine-readable `goal_harness` (`native` | `metadata_only` | `text_only`) and
+        `goal_state` (`verified_active` | `unverified_text_only` | `mismatch`) on `record`."""
+        carried = record.get('goal')
+        if not isinstance(carried, str) or not carried:
+            return {}
+        row = successor_row
+        if row is None and isinstance(record.get('successor'), str) and record['successor']:
+            with contextlib.suppress(SessionError):
+                row = self.inspect(record['successor'])
+        meta = {}
+        if isinstance(row, dict):
+            for key in ('Metadata', 'metadata'):
+                cand = row.get(key)
+                if isinstance(cand, dict):
+                    meta = cand
+                    break
+        pg = meta.get('paseo.goal') if isinstance(meta.get('paseo.goal'), dict) else None
+        if pg is not None and pg.get('harness') in ('native', 'metadata_only'):
+            harness = pg['harness']
+            obj = pg.get('objective')
+            if harness == 'native':
+                state = 'verified_active' if (isinstance(obj, str) and obj == carried) else 'mismatch'
+            else:
+                state = 'unverified_text_only' if (isinstance(obj, str) and obj == carried) else 'mismatch'
+            seeded_at = pg.get('seededAt')
+            if isinstance(seeded_at, str) and seeded_at.strip():
+                record['goal_seeded_at'] = seeded_at.strip()[:64]
+        else:
+            harness = 'text_only'
+            state = 'unverified_text_only'
+        record['goal_harness'] = harness
+        record['goal_state'] = state
+        return {'goal_harness': harness, 'goal_state': state}
 
     def token_agents_absent(self, token):
         """True only when `agent ls --label ade.handoff=TOKEN` answers a list with no agent (a failed probe is False)."""
@@ -2372,7 +2477,9 @@ class Service:
                 raise SessionError('transaction unavailable on this daemon home')
             if self.actor() != record.get('successor'):
                 raise SessionError('only exact recorded successor can acknowledge')
-            self.verify_successor(record)
+            succ_row = self.verify_successor(record)
+            if isinstance(record.get('goal'), str) and record['goal']:
+                self.inspect_goal_carry(record, succ_row)
             chk_cap = 8 * 1024 * 1024 if record.get('coord_role') else 1024 * 1024
             if digest(read_regular(Path(record['checkpoint']), chk_cap)) != record['checkpoint_sha256']:
                 raise SessionError('preserved checkpoint changed')
