@@ -497,3 +497,51 @@ def test_exported_forgejo_host_is_pinned_to_the_remote_host(published, tmp_path)
     assert result.returncode == 0, result.stderr
     calls = log.read_text().splitlines()
     assert calls and all(c.startswith("forgejo host=forgejo.mit.edu ") for c in calls), calls
+
+
+def test_multi_remote_without_upstream_refuses_to_guess_origin(published, tmp_path):
+    """Issue #1158: in a multi-remote repo, an untracked branch must not auto-push to origin."""
+    repo, remote = published
+    other = tmp_path / "upstream.git"
+    subprocess.run(["git", "init", "--bare", str(other)], check=True, capture_output=True)
+    git(repo, "remote", "add", "upstream", str(other))
+    before = git(remote, "show-ref")
+
+    result = commit(repo)
+
+    assert result.returncode == 3
+    assert "multiple remotes configured" in result.stderr
+    assert "refusing to guess 'origin'" in result.stderr
+    assert git(remote, "show-ref") == before
+    assert git(repo, "log", "-1", "--format=%s") == "own change"  # local commit kept
+
+
+def test_upstream_on_non_origin_remote_refuses_fallback_to_origin(published, tmp_path):
+    """Issue #1158: worktree branched from upstream/main must never auto-push to origin."""
+    repo, remote = published
+    upstream = tmp_path / "upstream.git"
+    subprocess.run(["git", "init", "--bare", str(upstream)], check=True, capture_output=True)
+    git(repo, "remote", "add", "upstream", str(upstream))
+    git(repo, "push", "upstream", "HEAD:main")
+    git(repo, "fetch", "upstream")
+    tree = tmp_path / "upstream-wt"
+    git(repo, "worktree", "add", "-b", "upstream-pr", str(tree), "upstream/main")
+    before_origin = git(remote, "show-ref")
+    before_upstream = git(upstream, "show-ref")
+
+    result = commit(tree)
+
+    assert result.returncode == 3
+    assert "upstream tracks remote 'upstream'" in result.stderr
+    assert "refusing to auto-push to origin" in result.stderr
+    assert git(remote, "show-ref") == before_origin
+    assert git(upstream, "show-ref") == before_upstream
+    assert git(tree, "log", "-1", "--format=%s") == "own change"
+
+    # Explicit commitOwnPushRemote (without requiring commitOwnPushRef) opts in cleanly
+    git(tree, "config", "branch.upstream-pr.commitOwnPushRemote", "upstream")
+    (tree / "mine").write_text("second change\n")
+    ok = subprocess.run([str(SCRIPT), "second", "mine"], cwd=tree, capture_output=True, text=True, timeout=60)
+    assert ok.returncode == 0, ok.stderr
+    assert git(upstream, "rev-parse", "upstream-pr") == git(tree, "rev-parse", "HEAD")
+    assert git(remote, "show-ref") == before_origin

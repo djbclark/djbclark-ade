@@ -135,14 +135,27 @@ try:
                    f"refs/heads/{branch}")
     configured = (git("config", "--get", f"branch.{branch}.commitOwnPushRef", optional=True)
                   or worktree_config("commit-own.pushRef"))
+    configured_remote = (git("config", "--get", f"branch.{branch}.commitOwnPushRemote", optional=True)
+                         or worktree_config("commit-own.pushRemote"))
     upstream_remote, _, upstream_ref = upstream.partition("\t")
     if configured:
-        remote = (git("config", "--get", f"branch.{branch}.commitOwnPushRemote", optional=True)
-                  or worktree_config("commit-own.pushRemote") or "origin")
+        remote = configured_remote or "origin"
         ref = configured
+    elif configured_remote:
+        remote, ref = configured_remote, branch
     elif upstream_ref == f"refs/heads/{branch}" and upstream_remote:
         remote, ref = upstream_remote, upstream_ref
+    elif upstream_remote and upstream_remote != "origin":
+        raise RuntimeError(
+            f"upstream tracks remote {upstream_remote!r} ({upstream_ref}), not 'origin'; refusing to auto-push "
+            f"to origin (use --no-push, or set branch.{branch}.commitOwnPushRemote / commitOwnPushRef)")
     else:
+        remotes = [r for r in git("remote", optional=True).splitlines() if r]
+        if not upstream_remote and len(remotes) > 1:
+            raise RuntimeError(
+                f"multiple remotes configured ({', '.join(sorted(remotes))}) and branch {branch!r} has no upstream "
+                f"tracking ref or commitOwnPushRemote; refusing to guess 'origin' "
+                f"(use --no-push, git push -u <remote> {branch}, or set branch.{branch}.commitOwnPushRemote)")
         remote, ref = "origin", branch
         if upstream_remote or upstream_ref:
             print(f"git-commit-own: skipping mismatched upstream {upstream_remote} {upstream_ref}; "
