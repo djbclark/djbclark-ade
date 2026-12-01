@@ -51,6 +51,7 @@ and put local notes under a fork-only path such as `qa/AGENTS.md`):
 | Only `AGENTS.md` | `ln -s AGENTS.md WT/CLAUDE.md` |
 | Neither | Write a short `AGENTS.md` (what the repo is; build and test through `~/ops/site-private-djbclark/bin/bgrun`; pointers to its docs), then `ln -s AGENTS.md WT/CLAUDE.md` |
 | `CLAUDE.md` is a symlink to anything else | Report it and stop; do not replace it |
+| Any other state (`AGENTS.md` a symlink or directory, …) | Report it and stop |
 
 Never use `ln -f`: a leftover file must make the step fail, not be clobbered. Do not
 copy the ADE's standing orders into the new file; agents already load them.
@@ -146,7 +147,8 @@ Every line only reads; all must hold before you open the PR:
 5. `just -f ~/s/justfile plan` lists no `~/src` entry other than your `WT`.
 
 Then commit with `git-commit-own` and push the branch. Open the PR **in the repo you
-onboarded**: for a fork, first `gh repo set-default OWNER/NAME` with the fork's own name
-(check with `gh repo set-default --view`), so the PR targets the fork and never the
-upstream parent; filing upstream is the separate order-8 step. After the merge, release the
+onboarded**: for a fork, first run `gh repo set-default OWNER/NAME` with the fork's own name
+from inside `WT` (check with `gh repo set-default --view`), so the PR targets the fork and
+never the upstream parent. That setting is stored in the shared repository's `.git/config`
+and stays after `WT` is removed, which is what a fork needs; filing upstream is the separate order-8 step. After the merge, release the
 claim: `python3 ~/src/djbclark-ade/bin/ade_claims.py release --id CLAIM_ID`.

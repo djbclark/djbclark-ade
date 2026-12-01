@@ -105,8 +105,11 @@ def _sources(tool: str) -> str:
 
 def _bin_commands(text: str):
     """Yield (tool, argv-after-tool) for every backticked command naming a script in bin/, with or without a path."""
-    for span in _SPAN.findall(text):
+    fenced = re.findall(r"^```[a-z]*\n(.*?)^```", text, re.M | re.S)
+    for span in _SPAN.findall(text) + [ln for block in fenced for ln in block.splitlines()]:
         words = span.split()
+        while words and re.fullmatch(r"[A-Z_]+=\S*", words[0]):  # `VAR=value cmd ...`
+            words = words[1:]
         if words and words[0] == "python3":
             words = words[1:]
         if not words:
