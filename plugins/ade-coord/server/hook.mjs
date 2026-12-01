@@ -141,11 +141,7 @@ function assertAdmission(marker, current) {
   }
 }
 
-export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, realpathFn = realpathSync, statFn = statSync } = {}) {
-  const candidate = cfg?.node_binary ?? env.ADE_COORD_NODE ?? execPath;
-  if (typeof candidate !== "string" || !isAbsolute(candidate)) {
-    throw new Error("Pinned Node interpreter path required");
-  }
+function verifyTrustedExecutable(candidate, realpathFn, statFn) {
   const real = realpathFn(candidate);
   const st = statFn(real);
   const uid = process.getuid?.();
@@ -153,6 +149,23 @@ export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env =
     throw new Error("Pinned Node interpreter untrusted");
   }
   return real;
+}
+
+const STANDALONE_NODE_PATHS = ["/opt/homebrew/bin/node", "/run/current-system/sw/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+
+export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, realpathFn = realpathSync, statFn = statSync } = {}) {
+  if (!cfg?.node_binary && !env.ADE_COORD_NODE && execPath === process.execPath && Boolean(process.versions?.electron)) {
+    for (const candidatePath of STANDALONE_NODE_PATHS) {
+      try {
+        return verifyTrustedExecutable(candidatePath, realpathFn, statFn);
+      } catch {}
+    }
+  }
+  const candidate = cfg?.node_binary ?? env.ADE_COORD_NODE ?? execPath;
+  if (typeof candidate !== "string" || !isAbsolute(candidate)) {
+    throw new Error("Pinned Node interpreter path required");
+  }
+  return verifyTrustedExecutable(candidate, realpathFn, statFn);
 }
 
 export function resolvePythonInterpreter(cfg) {
@@ -349,6 +362,8 @@ export function contribute(server, deps = {}) {
       return;
     }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
+    env.ELECTRON_RUN_AS_NODE = "1";
+    env.NODE_OPTIONS = cfg.node_options ?? "--max-old-space-size=32 --max-semi-space-size=2";
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
     const daemonScript = deps.daemonPath ?? currentPaths.daemon;
     const launched = spawner(
