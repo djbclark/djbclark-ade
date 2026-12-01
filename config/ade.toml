@@ -624,7 +624,7 @@ frontier1_agent_calls_per_day = { loosen = "higher", bound = 4 }
 # Model tiers: roles → concrete models per vendor (docs/history/model-tiers-design.md).
 # Snapshot 2026-11-09: projects today's config/ade.toml / route_agent policy tables.
 # Edit production via `bin/ade-model-tiers promote|set` in a claimed workspace; merge by PR.
-# Untiered pools (minimax, glm, gemini-4-argon, …) stay as literal ids in config/ade.toml [dispatch].
+# Untiered pools (minimax, glm, grok, …) stay as literal or family ids in config/ade.toml [dispatch].
 
 [model_tiers.meta]
 schema = 1

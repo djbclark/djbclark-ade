@@ -3290,6 +3290,31 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         q.pop("antigravity-carbon")
         self.assertIsNone(r.route("frontier", quota=q))          # no reading fails closed
 
+    def test_fallback_block_refuses_fallback_after_pool_while_predecessors_usable_and_admits_when_short(self):
+        fb = replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))
+        services = tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES)
+        with mock.patch.object(r, "SERVICES", services), \
+                mock.patch.dict(r.BY_NAME, {"antigravity-carbon": fb}):
+            q = {**IDLE, "antigravity-carbon": {"remaining": 90.0}}
+            reason = r.fallback_block(fb, "frontier", q)
+            self.assertIsNotNone(reason)
+            self.assertIn("is a fallback behind codex, claude", reason)
+            self.assertIsNone(
+                r.route("frontier", quota=q, exclude={"codex", "claude", "antigravity-neon", "cursor-grok"})
+            )
+
+            q_short = {**q, "codex": {"remaining": 0.0}}
+            self.assertIsNone(r.fallback_block(fb, "frontier", q_short))
+            chosen = r.route("frontier", quota=q_short, exclude={"claude", "antigravity-neon", "cursor-grok"})
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.service.name, "antigravity-carbon")
+
+            q_missing = dict(q_short)
+            q_missing.pop("antigravity-carbon")
+            self.assertIsNone(
+                r.route("frontier", quota=q_missing, exclude={"claude", "antigravity-neon", "cursor-grok"})
+            )
+
 
 class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
     """Operator 2026-11-13: "If we are out of Fable use for a time period we should wait, not automatically degrade." A claude
