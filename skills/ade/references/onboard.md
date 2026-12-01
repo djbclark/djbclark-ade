@@ -2,7 +2,8 @@
 
 Bring one repo onto djbclark-ade. Copy the checklist into your notes and tick each item.
 Every step **checks first and writes only when the check fails**, so a re-run on an
-onboarded repo is a no-op. `REPO` is the repo's shared checkout under `~/src/<name>`;
+onboarded repo is a no-op; a step whose check finds something unexpected stops and
+reports, it never overwrites. `REPO` is the repo's shared checkout under `~/src/<name>`;
 `WT` is your claimed worktree of it. Commands are verified against the scripts in
 `~/src/djbclark-ade/bin/` (usage text at the top of each).
 
@@ -23,46 +24,69 @@ onboarded repo is a no-op. `REPO` is the repo's shared checkout under `~/src/<na
 
 - A repo other than djbclark-ade needs the operator's explicit yes before any write
   (`AGENTS.md` standing order 11). Ask once, through `steps`, naming the repo.
-- Fork or own repo? `git -C REPO remote -v` and `gh repo view --json isFork,parent`.
-  **A fork keeps its upstream's layout** (`~/CLAUDE.md` item 20): steps 1, 2 and 4 then
-  add nothing to tracked files; local-only state goes in `.git/info/exclude`.
-- Never edit `REPO` itself: `git -C REPO worktree add -b ade-onboard WT origin/<default>`,
-  then claim it with `python3 ~/src/djbclark-ade/bin/ade_claims.py new --path WT --ttl 72`
-  (owner fields come from `PASEO_AGENT_ID`; add `--purpose "ade onboard"`). Before you
-  start, `git -C WT status` must be clean.
+- Fork or own repo? Read the origin with `git -C REPO remote get-url origin`, then ask
+  GitHub about **that** repo by name: `gh repo view OWNER/NAME --json isFork,parent`
+  (never without the argument: it would describe the repo of your cwd). Treat it as a
+  fork when `isFork` is true, when origin is a third party's repo, or when origin is not
+  on GitHub. **A fork keeps its upstream's layout** (`~/CLAUDE.md` item 20): steps 1, 2
+  and 4 then add nothing to tracked files; local-only state goes in `.git/info/exclude`.
+- Never edit `REPO` itself. `WT` is `~/src/<name>-ade-onboard-wt`. If `WT` already exists
+  and its claim is yours, reuse it. Otherwise `git -C REPO fetch origin`, then
+  `git -C REPO worktree add -b ade-onboard WT origin/<default>`, and claim it:
+  `python3 ~/src/djbclark-ade/bin/ade_claims.py new --path WT --purpose "ade onboard"`
+  (default TTL 72 h; the owner defaults to `PASEO_AGENT_ID`, and a session outside Paseo
+  passes `--owner-session ID`; exit `4` means another owner holds the path: stop and ask).
+  `git -C WT status` must be clean before you start.
 
 ## 1. AGENTS.md + CLAUDE.md symlink
 
-- Check: `test -L WT/CLAUDE.md && test "$(readlink WT/CLAUDE.md)" = AGENTS.md`.
-- Own repo, check fails: if both files exist, merge `CLAUDE.md` into `AGENTS.md` first;
-  then `ln -sfn AGENTS.md WT/CLAUDE.md`. A new `AGENTS.md` stays short: what the repo is,
-  how to build and test (through `~/ops/site-private-djbclark/bin/bgrun`), and pointers
-  to its docs. Do not copy the ADE's standing orders in; agents already load them.
-- Fork: leave upstream's agent files as they are. Put any local agent notes under a
-  fork-only path (for example `qa/AGENTS.md`), never in upstream's root files.
+Check: `readlink WT/CLAUDE.md` prints `AGENTS.md` and `WT/AGENTS.md` is a regular file.
+Done if both hold. Otherwise, own repo only (a fork: leave upstream's agent files alone
+and put local notes under a fork-only path such as `qa/AGENTS.md`):
+
+| State found | Action |
+|---|---|
+| Only `CLAUDE.md`, a regular file | `git -C WT mv CLAUDE.md AGENTS.md`, then `ln -s AGENTS.md WT/CLAUDE.md` |
+| Both regular files | Merge `CLAUDE.md` into `AGENTS.md`, `git -C WT rm CLAUDE.md`, then `ln -s AGENTS.md WT/CLAUDE.md` |
+| Only `AGENTS.md` | `ln -s AGENTS.md WT/CLAUDE.md` |
+| Neither | Write a short `AGENTS.md` (what the repo is; build and test through `~/ops/site-private-djbclark/bin/bgrun`; pointers to its docs), then `ln -s AGENTS.md WT/CLAUDE.md` |
+| `CLAUDE.md` is a symlink to anything else | Report it and stop; do not replace it |
+
+Never use `ln -f`: a leftover file must make the step fail, not be clobbered. Do not
+copy the ADE's standing orders into the new file; agents already load them.
 
 ## 2. graft
 
-- Check: `test -d WT/graft` and `graft check` in `WT`.
-- Build: `graft build` in `WT` (deterministic, no API key). It may write a managed
-  `<!-- graft:start -->` … `<!-- graft:end -->` block into tracked agent files
-  (`AGENTS.md`, `GEMINI.md` where present) and untracked per-client hook files
-  (`docs/queue.md` item 47). `instruction-lint` strips that block, so leave it.
-- Own repo: commit `.ignore` (portable, re-admits `graft/` to ripgrep) and keep
-  `/graft/` in `.gitignore`: `graft/.cache/` embeds local paths (djbclark-ade `AGENTS.md`
-  "Graft files in git").
-- Fork: commit nothing graft writes; list `graft/` and `.ignore` in
-  `.git/info/exclude`, and revert graft's edits to tracked upstream files.
+- Check: `test -f WT/graft/INDEX.md`.
+- Build: `graft build` in `WT` (deterministic, no API key). The graft CLI writes more than
+  `graft/`: it rewrites tracked agent files (a managed `<!-- graft:start -->` …
+  `<!-- graft:end -->` block in `AGENTS.md`, `GEMINI.md`; also `opencode.json`,
+  `.mcp.json`, `.claude/` and `.cursor/` hook files) and adds untracked per-client
+  directories (`.adal/`, `.gemini/`, `.grok/`, `.kiro/`, `.windsurf/`,
+  `.github/copilot-instructions.md` <!-- placeholder: in the target repo -->); the list is `docs/queue.md` item 47 in djbclark-ade.
+  Review `git -C WT status --short` after the build.
+- Own repo: keep the managed block (`instruction-lint` strips it), commit `.ignore`
+  (portable, re-admits `graft/` to ripgrep), keep `/graft/` in `.gitignore`
+  (`graft/.cache/` embeds local paths; djbclark-ade `AGENTS.md` "Graft files in git"),
+  and ignore or commit the per-client files on purpose, never by accident.
+- Fork: commit nothing graft writes. Revert its edits to tracked upstream files
+  (`git -C WT checkout -- PATHS`) and list `graft/`, `.ignore` and every untracked
+  per-client path in `.git/info/exclude`.
 
 ## 3. git guard hooks + claim
 
-- Check: `git -C WT config --get core.hooksPath` prints nothing, and
+- Check: `git -C WT config --get core.hooksPath` prints nothing, both stubs exist in the
+  repository's common hooks directory (`git -C WT rev-parse --git-common-dir`, then
+  `<common-dir>/hooks/reference-transaction` and `<common-dir>/hooks/pre-push`), and
   `~/src/djbclark-ade/bin/ade-git-guard claim ls --state active --json` lists your claim
   for `WT`.
-- Install the ref hooks: `~/src/djbclark-ade/bin/ade-git-guard install WT`. Exit `2`
-  not a repository; `78` `core.hooksPath` is set (another hook manager owns hooks:
-  report it, do not unset it); `73` a `NAME.pre-ade` file is in the way (report it).
-  `docs/git-guard.md` explains what the hooks and the PATH shim refuse.
+- Install: `~/src/djbclark-ade/bin/ade-git-guard install WT`. The stubs go into the
+  **shared** hooks directory of the repository, so they also apply to `REPO` and to the
+  operator's own git there, and they outlive `WT`; an existing hook is kept as
+  `NAME.pre-ade` and chained. Exit `2` not a repository; `78` `core.hooksPath` is set
+  (another hook manager owns hooks: report it, do not unset it); `73` a `NAME.pre-ade`
+  file is in the way (report it). `docs/git-guard.md` explains what the hooks and the
+  PATH shim refuse.
 
 ## 4. Review bots
 
@@ -74,11 +98,12 @@ onboarded repo is a no-op. `REPO` is the repo's shared checkout under `~/src/<na
 
 ## 5. instruction-lint baseline
 
-Two read-only runs (they cannot be combined):
+Two read-only runs (they cannot be combined). Write the output outside both checkouts:
 
 ```sh
-~/src/djbclark-ade/bin/instruction-lint --root WT --check-refs --json > lint.json
-~/src/djbclark-ade/bin/instruction-lint --root WT --digest --no-home --json > digest.json
+OUT="$(mktemp -d)"
+~/src/djbclark-ade/bin/instruction-lint --root WT --check-refs --json > "$OUT/lint.json"
+~/src/djbclark-ade/bin/instruction-lint --root WT --digest --no-home --json > "$OUT/digest.json"
 ```
 
 Fix every error in files you own; record warnings and the `combined_sha256` in the PR
@@ -102,19 +127,26 @@ also filed upstream (`AGENTS.md` standing order 8).
 
 ## 8. ~/s registration
 
-- Check: `just -f ~/s/justfile check` (exit `1` when the farm is out of date).
-- Fix: `just -f ~/s/justfile` (the default `update` recipe). Needed only when the repo
-  is a new `~/src/*` entry.
+- Check: `just -f ~/s/justfile plan` (prints what an update would change; `check` exits
+  `1` when the farm is out of date).
+- Fix: `just -f ~/s/justfile` (the default `update` recipe), only when `REPO` itself is a
+  new `~/src/*` entry. Your `WT` under `~/src` also shows up as a pending change: that is
+  expected while it exists, not something to register.
 
 ## 9. Verify
 
-Read-only; every line must hold before you open the PR:
+Every line only reads; all must hold before you open the PR:
 
-1. `readlink WT/CLAUDE.md` prints `AGENTS.md` (own repo).
-2. `graft check` in `WT` exits `0`; `git -C WT status --short` shows no `graft/` path.
-3. `git -C WT config --get core.hooksPath` prints nothing, and the claim is listed.
+1. Own repo: `readlink WT/CLAUDE.md` prints `AGENTS.md`.
+2. `test -f WT/graft/INDEX.md`, and `git -C WT status --short` lists only the changes you
+   mean to commit (fork: none of graft's files).
+3. `git -C WT config --get core.hooksPath` prints nothing, both hook stubs exist (step 3),
+   and the claim is listed.
 4. The step 5 lint has no errors in files you changed.
-5. `just -f ~/s/justfile check` exits `0`.
+5. `just -f ~/s/justfile plan` lists no `~/src` entry other than your `WT`.
 
-Then commit with `git-commit-own`, push the branch, and open a PR in that repo (its own
-review rules apply). Release the claim after the merge.
+Then commit with `git-commit-own` and push the branch. Open the PR **in the repo you
+onboarded**: for a fork, first `gh repo set-default OWNER/NAME` with the fork's own name
+(check with `gh repo set-default --view`), so the PR targets the fork and never the
+upstream parent; filing upstream is the separate order-8 step. After the merge, release the
+claim: `python3 ~/src/djbclark-ade/bin/ade_claims.py release --id CLAIM_ID`.

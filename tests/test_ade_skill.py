@@ -88,7 +88,9 @@ def test_skill_everywhere_copy_safe_no_symlinks():
     assert not [p for p in ADE.rglob("*") if p.is_symlink()]
 
 
-_CMD = re.compile(r"~/src/djbclark-ade/bin/([A-Za-z0-9_.-]+)([^`\n]*)")
+_SPAN = re.compile(r"`([^`\n]+)`")
+# Tools whose first positional word is a subcommand; an invented one (`ade-install diagnose`) must fail.
+_SUBCOMMAND_TOOLS = {"ade-install", "ade-git-guard", "ade_claims.py"}
 
 
 def _sources(tool: str) -> str:
@@ -101,17 +103,40 @@ def _sources(tool: str) -> str:
     return "\n".join(texts)
 
 
+def _bin_commands(text: str):
+    """Yield (tool, argv-after-tool) for every backticked command naming a script in bin/, with or without a path."""
+    for span in _SPAN.findall(text):
+        words = span.split()
+        if words and words[0] == "python3":
+            words = words[1:]
+        if not words:
+            continue
+        head = words[0]
+        if (head.startswith("~/src/djbclark-ade/bin/") or head.startswith("bin/")) and not head.endswith("/"):
+            tool = head.rsplit("/", 1)[1]
+            assert (ROOT / "bin" / tool).is_file(), ("invented bin path", span)
+        elif "/" not in head and (head.endswith(".py") or "-" in head) and (ROOT / "bin" / head).is_file():
+            tool = head
+        else:
+            continue
+        yield tool, words[1:]
+
+
 def test_documented_bin_commands_and_flags_exist():
     seen = 0
     for path in SKILL_FILES:
-        for tool, rest in _CMD.findall(path.read_text()):
-            script = ROOT / "bin" / tool
-            assert script.is_file(), (path.name, tool)
+        for tool, rest in _bin_commands(path.read_text()):
             src = _sources(tool)
-            for flag in re.findall(r"(?<![\w-])(--[a-z][a-z-]*)", rest):
-                assert flag in src, (path.name, tool, flag)
+            for word in rest:
+                flag = re.match(r"(--[a-z][a-z-]*)", word)
+                if flag:  # whole-token match: `--check-ref` must not pass on `--check-refs`
+                    assert re.search(rf"(?<![\w-]){re.escape(flag.group(1))}(?![\w-])", src), (path.name, tool, word)
+                    seen += 1
+            if tool in _SUBCOMMAND_TOOLS and rest and re.fullmatch(r"[a-z][a-z-]*", rest[0]):
+                sub = rest[0]
+                assert re.search(rf"""['"]{sub}['"]|^\s*{sub}\)""", src, re.M), (path.name, tool, sub)
                 seen += 1
-    assert seen >= 10
+    assert seen >= 15
 
 
 def test_digest_and_check_refs_are_documented_as_separate_runs():

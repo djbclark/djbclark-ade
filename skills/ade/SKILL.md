@@ -20,8 +20,8 @@ Read the first word of the arguments (or of the request) and run that section on
 |---|---|---|
 | none, `use`, `find <purpose>` | [A. Use and find](#a-use-and-find) | no |
 | `update` | [B. Update](#b-update) | the canonical checkout and its links only |
-| `onboard <repo>` | [C. Onboard](#c-onboard) ([references/onboard.md](references/onboard.md)) | the target repo, in a claimed worktree |
-| `doctor` | [D. Doctor](#d-doctor) | no |
+| `onboard <repo>` | [C. Onboard](#c-onboard) ([references/onboard.md](references/onboard.md)) | the target repo, in a claimed worktree, plus its shared git hooks directory |
+| `doctor` | [D. Doctor](#d-doctor) | no (only the `git fetch` of `ade-update --check`) |
 
 The canonical checkout is `~/src/djbclark-ade`. Commands are its own
 scripts; each has its usage text at the top of the file. Read exit codes and JSON, never
@@ -36,7 +36,7 @@ prose, and never read an exit status through a pipe: write `cmd > out.log 2>&1; 
    `bin/` or `tools/` script carries a `tool-find:` line in its brief and PR
    (`docs/tool-discovery.md`).
 2. **Read the map, not the tree.** `~/src/djbclark-ade/AGENTS.md` is the doc index; `docs/skills.md`
-   lists every skill; `graft ask "<question>" --source` answers "where is X" in any
+   lists every skill; `graft ask "<question>" --source --no-refresh` answers "where is X" in any
    graft-indexed repo.
 3. **Route to the specialist skill; do not restate it here.**
 
@@ -113,7 +113,8 @@ that repo (order 9), never its shared checkout.
 
 ## D. Doctor
 
-Read-only. Run each check, record its exit code, and report one line per check (`ok`,
+Read-only, except the `git fetch` that `ade-update --check` makes in the canonical
+checkout (remote-tracking refs only). Run each check, record its exit code, and report one line per check (`ok`,
 `drift: <what>`, or `error: <what>`); change nothing, even when a fix is printed. A
 non-zero exit is a finding, not a reason to stop the remaining checks.
 
@@ -125,9 +126,10 @@ non-zero exit is a finding, not a reason to stop the remaining checks.
 | Instruction files: structure and references | `~/src/djbclark-ade/bin/instruction-lint --root REPO --check-refs` | exit `0` |
 | Instruction files: digest to compare later | `~/src/djbclark-ade/bin/instruction-lint --root REPO --digest --no-home --json` | prints `combined_sha256` |
 | Workspace claims | `~/src/djbclark-ade/bin/ade-git-guard claim ls --state active --json` | no stale claim of yours |
-| `~/s` view matches `~/src` | `just -f ~/s/justfile check` | exit `0` |
+| `~/s` view matches `~/src` | `just -f ~/s/justfile plan` | no pending change except live worktrees |
 
 `REPO` is the checkout under test (`~/src/djbclark-ade` for the ADE itself).
 `--digest` cannot be combined with `--check-refs`: run them as two commands. For an
 onboarded repo, also re-run the "Verify" step of
-[references/onboard.md](references/onboard.md), which is read-only.
+[references/onboard.md](references/onboard.md); every item there only reads (it checks
+`graft/INDEX.md` rather than running the graft CLI, which can rewrite hook files).
