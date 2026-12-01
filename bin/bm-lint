@@ -541,7 +541,7 @@ class Linter:
                 elif m is None:
                     u = unresolved.setdefault(target, [0, line])
                     u[0] += 1
-            for target, line in n["mdlinks"]:
+            for target, _line in n["mdlinks"]:
                 m = resolve_md(rel, target)
                 if m is not None and m["rel"] != rel:
                     out.add(m["rel"])

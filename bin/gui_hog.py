@@ -796,7 +796,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
         roots[pid] = {"name": e.get("name") or os.path.basename(bp), "bundle_id": e.get("bundle_id"), "bundle_path": bp}
     if not lsapps:   # lsappinfo gave nothing: the kernel's executable path decides
         cand = {}
-        for pid, (ppid, uid, _c, cmd) in table.items():
+        for pid, (_ppid, uid, _c, cmd) in table.items():
             if uid != my_uid or ".app/" not in cmd:
                 continue
             ex = exe(pid)
@@ -810,7 +810,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
             if cand.get(anc) == bp and anc != pid:
                 continue   # a helper inside an app we already have a root for
             roots[pid] = {"name": os.path.basename(bp)[:-4], "bundle_id": _plist_id(bp), "bundle_path": bp}
-    for pid, r in roots.items():
+    for _pid, r in roots.items():
         r["real"] = _real(r["bundle_path"])
     # a helper app nested in another root's bundle (Chrome's, Electron's) belongs to the outer app
     for pid in sorted(roots, key=lambda p: len(roots[p]["real"])):
@@ -868,7 +868,7 @@ def group_apps(table, rss_kb, ttys, lsapps, *, exe_of, my_uid, held_pids=(), age
             a, hops = str(table[a][0]), hops + 1
         return False
 
-    for pid, (ppid, uid, _c, cmd) in table.items():   # helpers launchd started: their executable sits inside a bundle
+    for pid, (_ppid, uid, _c, cmd) in table.items():   # helpers launchd started: their executable sits inside a bundle
         if pid in owner or pid in seen_build or uid != my_uid or ".app/" not in cmd:
             continue
         ex = exe(pid)

@@ -314,7 +314,7 @@ def test_refused_send_retries_at_most_three_times(e):
     (e.fake / "send.json").write_text('{"error": "no such agent"}')
     (e.fake / "send.rc").write_text("1")
     e.declare()
-    for i in range(5):
+    for _i in range(5):
         e.clock += 3 * HOUR + 60
         e.agent("a1", idle_min=600)
         e.scan()

@@ -1492,7 +1492,7 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                 break
         if start is None:
             continue
-        for w, bad in words_[start + 1:]:
+        for _w, bad in words_[start + 1:]:
             if bad:
                 if kind == "worker-run":
                     return ("A double-quoted argument of this `ade-worker-run` holds a backtick or `$(`: the shell "

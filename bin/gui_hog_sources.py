@@ -142,7 +142,7 @@ def group_sources(table, rss_kb, apps, *, held_pids=(), agent_clis=(), exe_of=No
         return memo[pid]
 
     groups = {}
-    for pid, (ppid, uid, cores, cmd) in table.items():
+    for pid, (_ppid, _uid, cores, cmd) in table.items():
         key = resolve(pid)
         g = groups.setdefault(key, {"cores": 0.0, "rss_kb": 0, "procs": 0, "heavy": ("", 0.0), "root": key[1]})
         g["cores"] += cores
