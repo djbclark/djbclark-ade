@@ -292,6 +292,32 @@ def is_fork_git_source(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     return False, ""
 
 
+def _npm_pkg_name(raw_pkg: str) -> str:
+    """Strip an optional trailing `@version` specifier while preserving `@scope/name`."""
+    pkg = raw_pkg.strip().lower()
+    if pkg.startswith("@"):
+        scope, sep, rest = pkg.partition("/")
+        if sep:
+            return f"{scope}/{rest.split('@', 1)[0]}"
+        return pkg
+    return pkg.split("@", 1)[0]
+
+
+def is_pi_goal_source(source: str) -> bool:
+    """True when a Pi package/extension source refers to `pi-goal` (npm, git, or local path)."""
+    raw = (source or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low.startswith("npm:"):
+        return _npm_pkg_name(raw[4:]) == "pi-goal"
+    slug = normalize_github_slug(raw)
+    if slug and slug.endswith("/pi-goal"):
+        return True
+    norm = raw.rstrip("/").lower()
+    return norm.endswith("/pi-goal") or norm == "pi-goal"
+
+
 def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     raw = (source or "").strip()
     if not raw:
@@ -299,7 +325,7 @@ def is_fork_pi_extension(source: str, catalog: ForkCatalog) -> tuple[bool, str]:
     if is_local_source(raw):
         return True, "local extension path"
     if raw.lower().startswith("npm:"):
-        pkg = raw[4:].strip().lower()
+        pkg = _npm_pkg_name(raw[4:])
         if pkg.startswith(("@djbclark/", "@frdminc/")):
             return True, f"owned npm scope ({pkg})"
         if pkg in catalog.component_ids or pkg in catalog.catalog_ids:

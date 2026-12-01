@@ -1124,3 +1124,155 @@ def test_a_malformed_api_answer_makes_one_pr_unknown_not_a_crash(monkeypatch: py
     monkeypatch.setattr(mr_mod.review_bots, "make_gh", lambda gh_bin="gh": FakeGh(threads=[bad]))
     gate = mr_mod.review_bot_gate("gh", "o/r", 9)
     assert gate["state"] == "unknown" and "gate error" in gate["reason"]
+
+
+# ---------------------------------------------------------------- Issue #1152: quota-skipped bots are "no review"
+
+CURSOR = bot("cursor")
+OLD_HEAD = "c" * 40
+
+
+def done_run(name: str, app: str, conclusion: str, *, started: str = "2026-11-14T21:00:00Z", **output) -> dict:
+    return {"name": name, "status": "completed", "conclusion": conclusion, "started_at": started,
+            "app": {"slug": app}, "output": output}
+
+
+def bugbot_run(conclusion: str, **kw) -> dict:
+    return done_run("Cursor Bugbot", "cursor", conclusion, **kw)
+
+
+def assert_no_review(v: dict, bot_id: str, state: str) -> None:
+    assert v["checks"][bot_id] == state != "completed"
+    assert v["no_review"] == [bot_id]
+    assert v["state"] == "clear"        # operator 2026-11-22: an out-of-quota reviewer is routed out, never blocks
+    assert any(n.startswith(f"{bot_id}: no review ({state}") and "NOT a passing review" in n for n in v["notes"])
+    assert rb.gate_summary(v)["no_review"] == [bot_id]
+
+
+@pytest.mark.parametrize("output", [
+    {"title": "Bugbot couldn't run - usage limit reached"},
+    {"title": "Cursor Bugbot", "summary": "Usage limit reached. Enable on-demand spending to continue."},
+    {"title": "Bugbot", "text": "You have hit your monthly spend limit"},
+])
+@pytest.mark.parametrize("conclusion", ["neutral", "skipped"])
+def test_quota_skipped_cursor_bugbot_is_never_a_completed_review(conclusion, output) -> None:
+    assert_no_review(evaluate(FakeGh(checks=[bugbot_run(conclusion, **output)])), "cursor-bugbot", "quota_skipped")
+
+
+@pytest.mark.parametrize("conclusion", ["neutral", "skipped", "cancelled", "timed_out", "action_required"])
+def test_bot_check_without_a_review_reads_no_review(conclusion) -> None:
+    assert_no_review(evaluate(FakeGh(checks=[bugbot_run(conclusion)])), "cursor-bugbot", "no_review")
+
+
+def test_a_successful_bugbot_check_stays_completed() -> None:
+    v = evaluate(FakeGh(checks=[bugbot_run("success", title="Bugbot Review", summary="Handles usage limit reached")]))
+    assert v["checks"]["cursor-bugbot"] == "completed" and v["no_review"] == [] and v["notes"] == []
+
+
+def test_passing_check_titled_review_rate_limited_is_quota_skipped() -> None:
+    run = done_run("CodeRabbit", "coderabbitai", "success", title="Review rate limited")
+    assert_no_review(evaluate(FakeGh(checks=[run])), "coderabbit", "quota_skipped")
+
+
+@pytest.mark.parametrize("description, state", [
+    ("Review rate limited", "quota_skipped"), ("Review skipped", "no_review"),
+])
+def test_successful_commit_status_that_did_not_review(description, state) -> None:
+    status = {**status_of("CodeRabbit", "success", "2026-11-14T21:00:00Z"), "description": description}
+    assert_no_review(evaluate(FakeGh(statuses=[status])), "coderabbit", state)
+
+
+def head_thread(oid: str) -> dict:
+    return thread([{**comment(CURSOR, "Null dereference"), "originalCommit": {"oid": oid}}], resolved=True)
+
+
+def test_neutral_bugbot_with_findings_on_this_head_did_review() -> None:
+    v = evaluate(FakeGh(checks=[bugbot_run("neutral")], threads=[head_thread(HEAD)]))
+    assert v["checks"]["cursor-bugbot"] == "completed" and v["no_review"] == []
+    v = evaluate(FakeGh(checks=[bugbot_run("neutral")], threads=[head_thread(OLD_HEAD)]))
+    assert_no_review(v, "cursor-bugbot", "no_review")
+
+
+def test_quota_wins_over_findings_signals_in_the_check_output() -> None:
+    run = bugbot_run("neutral", title="usage limit reached")
+    v = evaluate(FakeGh(checks=[run], threads=[head_thread(HEAD)]))
+    assert v["checks"]["cursor-bugbot"] == "quota_skipped"
+
+
+def test_quota_notice_comment_marks_a_bot_that_has_no_check_run() -> None:
+    notice = issue_comment(CODEX, "You have reached your Codex usage limits for code reviews.")
+    assert_no_review(evaluate(FakeGh(comments=[notice])), "codex", "quota_skipped")
+
+
+def test_quota_notice_comment_overrides_a_neutral_check() -> None:
+    notice = issue_comment(CURSOR, "Bugbot couldn't run - usage limit reached", at="2026-11-14T21:30:00Z")
+    v = evaluate(FakeGh(checks=[bugbot_run("neutral")], comments=[notice]))
+    assert_no_review(v, "cursor-bugbot", "quota_skipped")
+
+
+def test_stale_quota_notice_does_not_hide_a_later_successful_review() -> None:
+    notice = issue_comment(CURSOR, "usage limit reached", at="2026-11-13T00:00:00Z")
+    v = evaluate(FakeGh(checks=[bugbot_run("success")], comments=[notice]))
+    assert v["checks"]["cursor-bugbot"] == "completed" and v["no_review"] == []
+
+
+def test_a_newer_bot_comment_clears_an_old_quota_notice() -> None:
+    old = issue_comment(CODEX, "You have reached your Codex usage limits.", at="2026-11-13T00:00:00Z")
+    new = issue_comment(CODEX, "Didn't find any major issues.", at="2026-11-14T00:00:00Z")
+    v = evaluate(FakeGh(comments=[old, new]))
+    assert v["checks"]["codex"] == "not_started" and v["no_review"] == []
+
+
+@pytest.mark.parametrize("author", [bot("cursor", "User"), bot("cursor-lookalike")])
+def test_only_the_listed_bot_can_report_its_own_quota(author) -> None:
+    v = evaluate(FakeGh(comments=[issue_comment(author, "usage limit reached")]))
+    assert v["no_review"] == []
+
+
+def test_quota_phrase_hidden_in_an_html_comment_or_far_down_is_not_a_notice() -> None:
+    hidden = issue_comment(CURSOR, "<!-- usage limit reached -->\nLooks good.")
+    deep = issue_comment(CODEX, "Summary of the change.\n" + "x" * 700 + "\nusage limit reached")
+    assert evaluate(FakeGh(comments=[hidden, deep]))["no_review"] == []
+
+
+def test_a_running_check_stays_pending_despite_a_quota_notice() -> None:
+    running = {**bugbot_run("neutral", started="2026-11-14T21:55:00Z"), "status": "in_progress", "conclusion": None}
+    v = evaluate(FakeGh(checks=[running], comments=[issue_comment(CURSOR, "usage limit reached")]))
+    assert v["state"] == "pending" and v["checks"]["cursor-bugbot"] == "pending" and v["no_review"] == []
+
+
+def test_quota_skip_never_triages_a_finding() -> None:
+    open_thread = thread([comment(CURSOR, "bug here")])
+    v = evaluate(FakeGh(checks=[bugbot_run("neutral", title="usage limit reached")], threads=[open_thread]))
+    assert v["state"] == "untriaged" and v["no_review"] == ["cursor-bugbot"]
+
+
+@pytest.mark.parametrize("text", [
+    "usage limit reached", "Rate limit exceeded", "Review limit reached", "You've hit your usage limit",
+    "You have reached your Codex usage limits for code reviews", "Quota exceeded", "out of credits",
+])
+def test_quota_phrases(text: str) -> None:
+    assert rb.is_quota_text(text)
+
+
+@pytest.mark.parametrize("text", [
+    "No issues found", "Bugbot reviewed your changes", "This adds a rate limiter", "limit the usage of eval", None,
+])
+def test_ordinary_review_text_is_not_quota(text) -> None:
+    assert not rb.is_quota_text(text)
+
+
+def test_cli_report_names_the_bot_that_did_not_review(capsys) -> None:
+    fake = FakeGh(checks=[bugbot_run("neutral", title="usage limit reached " + INJECTION)])
+    assert load_cli().main(["--repo", "o/r", "--pr", "9", "--check"], gh_runner=fake) == 0
+    out = capsys.readouterr().out
+    assert "NO REVIEW from: cursor-bugbot=quota_skipped" in out and "SECRET_PAYLOAD_7731" not in out
+
+
+def test_merge_ready_prints_the_no_review_warning_without_blocking(tmp_path: Path) -> None:
+    merge_world(tmp_path, check_runs=[bugbot_run("neutral", title="usage limit reached")])
+    warning = "NO REVIEW (not a passing review): cursor-bugbot"
+    assert row_of(tmp_path)["class"] == "merge_now"
+    assert warning in mr(tmp_path, "classify").stdout
+    merged = mr(tmp_path, "merge-now", "--prs", "600")
+    assert merged.returncode == 0 and warning in merged.stdout and "would merge #600" in merged.stdout

@@ -173,9 +173,13 @@ The operator authorized manual Pi selection of the primary ClinePass account.
 built-in OpenAI Chat Completions streamer against `https://api.cline.bot/api/v1`.
 It resolves `CLINE_API_KEY` through `sudo-secretspec` at request time. No key is
 stored in settings or source. The operator subsequently authorized the second
-account: provider `clinepass-t-e` resolves only `CLINE_PASS_KEY_2_TE`. Select
-`clinepass-t-e/cline-pass/deepseek-v4.1-flash` for that account. Both provider
-identities persist in session history; neither switches accounts automatically.
+account: provider `clinepass-t-e` resolves only `CLINE_PASS_KEY_2_TE`, and the
+third account (`2026-12-01`, `#1159`) adds provider `clinepass-dclark-us`
+resolving only `CLINE_API_KEY_DCLARKUS` (all mapped to the `clinepass` pool by
+`route_agent.py`'s `clinepass-*` prefix check). Select
+`clinepass-t-e/cline-pass/deepseek-v4.1-flash` or
+`clinepass-dclark-us/cline-pass/deepseek-v4.1-flash` for those accounts. All three provider
+identities persist in session history; none switches accounts automatically.
 The t-e account also passed native read/write tools and a saved-session
 continuation using DeepSeek V4.1 Flash.
 Missing credentials, authentication failures and exhausted balance are visible
@@ -314,3 +318,23 @@ Workspace catalogs are separate: refresh only the affected workspace with
 `refreshProvidersSnapshot({cwd, providers: ['pi']})`, then compare its entries
 with a fresh Pi catalog. Recurring catalog staleness is tracked upstream in
 [getpaseo/paseo PR 7733](https://github.com/getpaseo/paseo/pull/7733).
+
+## `pi-goal` continuation pacing defaults & upgrade guard (2026-12-01, #1157)
+
+Upstream `pi-goal` originally scheduled active-goal continuations on a microtask
+with no delay or idle ceiling, causing idle Pi seats to re-read full session
+context every few seconds. The fleet cost-driver fix
+([Michaelliv/pi-goal#19](https://github.com/Michaelliv/pi-goal/pull/19), fork
+`djbclark/pi-goal` branch `pace-continuations`, enrolled in `config/forks.toml`
+and `config/fork-picks.toml` as `pi-goal-pace-continuations`) adds pacing and
+idle backoff:
+
+- **`PI_GOAL_MIN_INTERVAL_MS=30000`** — 30 s floor between continuations (`0` disables pacing).
+- **`PI_GOAL_MAX_INTERVAL_MS=1800000`** — 30 min cap on exponential idle backoff (doubles per no-tool turn; resets on tool use).
+- **`PI_GOAL_MAX_IDLE_CONTINUATIONS=5`** — self-pause after 5 consecutive idle continuations instead of spinning forever.
+
+`bin/ade-worker-run` injects these three defaults via `--env` on every `pi`
+launch unless the caller passes an explicit `--env`/`-e` override, and
+`libexec/ade-updates.d/20-pi-extensions` skips `npm:pi-goal` (protected via
+`config/forks.toml`) while verifying that `continuation-pacing.ts` remains
+present and imported by `index.ts` so upgrades never silently remove pacing.
