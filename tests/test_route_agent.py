@@ -3343,9 +3343,12 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
     def test_unmeasured_carbon_inherits_neon_measured_pool_fits_on_shared_window(self):
         q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
              "antigravity-neon": {"remaining": 20.0}, "antigravity-carbon": {"remaining": 20.0}}
+        neon_rows: list[dict[str, Any]] = [{"measured_usage_pct": 25.0}] * 3
         carbon_rows: list[dict[str, Any]] = []
         def fake_rows(svc, kind, info=None):
-            if svc.name in ("antigravity-neon", "cursor"):
+            if svc.name == "antigravity-neon":
+                return list(neon_rows)
+            if svc.name == "cursor":
                 return [{"measured_usage_pct": 25.0}] * 3
             if svc.name == "antigravity-carbon":
                 return list(carbon_rows)
@@ -3361,6 +3364,25 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
             self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
             carbon_rows[:] = [{"measured_usage_pct": 30.0}] * 3
             self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", q["antigravity-carbon"]))
+
+            # Multi-window readings: 3 scalar rows or 3 samples of one window ("5h") do not drop Neon's
+            # bound on another shared window ("weekly") where Carbon still has fewer than 3 samples.
+            win_info = {"remaining": 20.0, "windows": {"5h": 40.0, "weekly": 20.0}}
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 15.0, "weekly": 25.0}}] * 3
+            carbon_rows[:] = [{"measured_usage_pct": 10.0}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            carbon_rows[:] = [{"measured_usage_windows": {"5h": 10.0}}] * 3
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Carbon's calibrated "5h" (10%) overrides Neon's over-budget "5h" (45%) while Neon's "weekly" (15%) fits.
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 45.0, "weekly": 15.0}}] * 3
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Uncalibrated on "5h": Neon's 45% still blocks Carbon.
+            carbon_rows[:] = []
+            self.assertFalse(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
+            # Calibrated on all shared windows: Carbon's own weekly (18%) governs even when Neon weekly is 25%.
+            neon_rows[:] = [{"measured_usage_windows": {"5h": 15.0, "weekly": 25.0}}] * 3
+            carbon_rows[:] = [{"measured_usage_windows": {"5h": 10.0, "weekly": 18.0}}] * 3
+            self.assertTrue(r.pool_fits(r.BY_NAME["antigravity-carbon"], "frontier", win_info))
 
     def test_fallback_block_refuses_fallback_after_pool_while_predecessors_usable_and_admits_when_short(self):
         fb = replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))

@@ -3282,19 +3282,32 @@ def estimate_floor(svc: Service, kind: str, info: dict[str, Any], repo: str | No
     return (base if base is not None else 0.0), None
 
 
-def _rows_have_calibrated_sample(rows: list[dict[str, Any]], labels: list[str]) -> bool:
-    if sum(1 for r in rows if r.get("measured_usage_pct") is not None) >= 3:
-        return True
-    seen: dict[str, int] = {}
+def _window_sample_counts(rows: list[dict[str, Any]], labels: set[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
     for row in rows:
-        try:
-            for label, used in (row.get("measured_usage_windows") or {}).items():
-                if label in labels and used is not None:
+        win = row.get("measured_usage_windows")
+        if not isinstance(win, dict):
+            continue
+        for label, used in win.items():
+            if label in labels and used is not None:
+                try:
                     float(used)
-                    seen[label] = seen.get(label, 0) + 1
-        except (TypeError, ValueError, AttributeError):
-            pass
-    return any(n >= 3 for n in seen.values())
+                except (TypeError, ValueError):
+                    continue
+                counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _scalar_pcts(rows: list[dict[str, Any]]) -> list[float]:
+    out: list[float] = []
+    for row in rows:
+        val = row.get("measured_usage_pct")
+        if val is not None:
+            try:
+                out.append(float(val))
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 def _fits_rows(rows: list[dict[str, Any]], floor: float, cap: float | None,
@@ -3303,8 +3316,31 @@ def _fits_rows(rows: list[dict[str, Any]], floor: float, cap: float | None,
                   if windows.get(k) is not None}
     if per_window:
         return window_fit(per_window, windows)[0] is None
-    pcts = [float(r["measured_usage_pct"]) for r in rows if r.get("measured_usage_pct") is not None]
-    return left >= estimate_from_history(pcts, floor, cap=cap)
+    return left >= estimate_from_history(_scalar_pcts(rows), floor, cap=cap)
+
+
+def _parent_uncalibrated_fits(parent_rows: list[dict[str, Any]], rows: list[dict[str, Any]],
+                              floor: float, cap: float | None, left: float, windows: dict[str, Any]) -> bool:
+    if not parent_rows:
+        return True
+    if windows:
+        own_counts = _window_sample_counts(rows, set(windows))
+        uncalibrated = {k: v for k, v in windows.items() if own_counts.get(k, 0) < 3}
+        if not uncalibrated:
+            return True
+        parent_per_window = {
+            k: v for k, v in estimate_windows_from_rows(parent_rows, floor, list(uncalibrated), cap).items()
+            if uncalibrated.get(k) is not None
+        }
+        if parent_per_window:
+            return window_fit(parent_per_window, uncalibrated)[0] is None
+        if len(_scalar_pcts(rows)) >= 3:
+            return True
+        est = estimate_from_history(_scalar_pcts(parent_rows), floor, cap=cap)
+        return all(float(rem) >= est for rem in uncalibrated.values())
+    if len(_scalar_pcts(rows)) >= 3:
+        return True
+    return _fits_rows(parent_rows, floor, cap, left, windows)
 
 
 def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: float = 15.0, repo: str | None = None) -> bool:
@@ -3319,9 +3355,9 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     verdict also assumes the slice is routed with the model and effort `plan` prints (`models.KIND`, `--effort high`): a
     dispatch without `--effort` filters the history on no effort and can read other rows (2026-11-01 live: median 12 and a
     5-hour estimate of 100, against 2 and 73), so route with the effort `plan` prints. For a same-adapter `shares_pool` peer
-    (e.g. `antigravity-carbon` on `antigravity-neon`'s `google:gemini` window) with fewer than three comparable measurements
-    of its own, `pool_fits` also applies the parent's measured history for that kind so an uncalibrated costlier tier cannot
-    bypass the parent's measured window fit."""
+    (e.g. `antigravity-carbon` on `antigravity-neon`'s `google:gemini` window), any window (or scalar reading when no windows
+    are present) with fewer than three comparable measurements of `svc`'s own also inherits the parent's measured history for
+    that kind so an uncalibrated costlier tier cannot bypass the parent's measured window fit."""
     left = info.get("remaining")
     if left is None:
         return True
@@ -3332,13 +3368,13 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     windows = {k: v for k, v in (info.get("windows") or {}).items() if v is not None}
     if not _fits_rows(rows, floor, cap, left, windows):
         return False
-    if svc.shares_pool and not _rows_have_calibrated_sample(rows, list(windows)):
+    if svc.shares_pool:
         parent = BY_NAME.get(svc.shares_pool)
         if parent is not None and parent.acp_agent == svc.acp_agent and parent.models.get(kind):
             parent_floor, parent_cap = estimate_floor(parent, kind, info, repo)
             parent_rows = kind_rows(parent, kind, info)
-            if parent_rows and not _fits_rows(
-                parent_rows, max(floor, parent_floor),
+            if not _parent_uncalibrated_fits(
+                parent_rows, rows, max(floor, parent_floor),
                 cap if cap is not None else parent_cap, left, windows,
             ):
                 return False

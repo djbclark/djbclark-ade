@@ -308,6 +308,12 @@ def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | 
     return None
 
 
+def _same_pool(peer_fn: Any, known: Any, a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    return a == b or bool(peer_fn is not None and b in peer_fn({a}, known))
+
+
 def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float | None,
            state: dict[str, Any], now: datetime | None = None, exclude: set[str] | frozenset[str] = frozenset(),
            min_headroom: float = 15.0, repo: str | None = None, cfg: dict[str, Any] | None = None,
@@ -316,7 +322,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
 
     The tracked pool of a kind is the one its FIRST slice in the wave gets; a kind's later slices (spread
     over pools by `max_parallel`) neither move it nor log. `enabled = false` is `plan` plus the two hard
-    rules, with no state. Held pools are avoided, not excluded: the quality band stays anchored where plain
+    rules, with no state. Held pools (and their `shares_pool` peers) are avoided, not excluded: the quality band stays anchored where plain
     `plan` anchors it, and a held pool still takes the kind when nothing acceptable remains.
 
     `scope_repo` is the repository of the slices' --cwd for never_route, repo scope and Pi acceptance (`route_agent.route`);
@@ -336,7 +342,13 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
         new_state, events, placed = empty_state(), [], {}
         for key in keys.values():
             new_state["kinds"][key] = {"last": None, "held": {}, "refused": None}
-    kind_exclude = {k: set(new_state["kinds"][key]["held"]) for k, key in keys.items()}
+    peer_fn = getattr(router, "shared_pool_peers", None)
+    known = router._known_services(quota) if hasattr(router, "_known_services") else None
+    kind_exclude = {
+        k: (peer_fn(set(new_state["kinds"][key]["held"]), known)
+            if peer_fn is not None else set(new_state["kinds"][key]["held"]))
+        for k, key in keys.items()
+    }
     never = set(cfg["never_target"])
     skip = set(exclude) | never | {
         s.name for s in router.BY_NAME.values()
@@ -366,9 +378,14 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
             continue
         row["refused"] = None
         pool = choice.service.name
-        if pool in row["held"]:
+        held_matches = [h for h in list(row["held"]) if _same_pool(peer_fn, known, h, pool)]
+        if held_matches:
             # held, but nothing acceptable could take the kind: restore early rather than strand it
-            was = row["held"].pop(pool)
+            was = row["held"].pop(pool, None)
+            if was is None:
+                was = row["held"].pop(held_matches[0])
+            for h in held_matches:
+                row["held"].pop(h, None)
             events.append(_event("restore", kind, now, to=pool, why="no acceptable alternative pool",
                                  was=was.get("why")))
             changed.add(key)
@@ -376,7 +393,7 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
             prev = row.get("last")
             if prev is None:
                 events.append(_event("route", kind, now, to=pool))
-            elif _released(events, kind, pool):
+            elif _released(events, kind, pool, peer_fn=peer_fn, known=known):
                 events.append(_event("restore", kind, now, **{"from": prev}, to=pool,
                                      why="recovered above floor + margin"))
             else:
@@ -386,16 +403,25 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
             changed.add(key)
         row["last"] = pool
     for key, pool in placed.items():                            # a hold with no route line to carry it
-        if key not in changed:
+        if key not in changed and pool in new_state["kinds"][key]["held"]:
             kind = next(k for k, v in keys.items() if v == key)
             events.append(_event("hold", kind, now, pool=pool, why=new_state["kinds"][key]["held"][pool]["why"]))
-    restored = {(e["kind"], e.get("to")) for e in events if e["event"] == "restore"}
-    events = [e for e in events if not (e["event"] == "release" and (e["kind"], e["pool"]) in restored)]
+    restored = [(e["kind"], e.get("to")) for e in events if e["event"] == "restore"]
+    events = [
+        e for e in events
+        if not (e["event"] == "release" and any(
+            e["kind"] == rk and _same_pool(peer_fn, known, e["pool"], rto) for rk, rto in restored
+        ))
+    ]
     if not tracking:
         events = [e for e in events if e["event"] == "refuse"]      # nothing else changed: no state kept
     held = {k: sorted(new_state["kinds"][key]["held"]) for k, key in keys.items() if new_state["kinds"][key]["held"]}
     return {"rows": rows, "state": new_state, "events": events, "held": held, "fresh": fresh}
 
 
-def _released(events: list[dict[str, Any]], kind: str, pool: str) -> bool:
-    return any(e["event"] == "release" and e["kind"] == kind and e["pool"] == pool for e in events)
+def _released(events: list[dict[str, Any]], kind: str, pool: str, *,
+              peer_fn: Any = None, known: Any = None) -> bool:
+    return any(
+        e["event"] == "release" and e["kind"] == kind and _same_pool(peer_fn, known, e["pool"], pool)
+        for e in events
+    )
