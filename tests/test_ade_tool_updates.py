@@ -772,3 +772,60 @@ def test_plist_renders_cleanly_with_ade_sched() -> None:
         assert proc.returncode == 0, f"{backend} render failed: {proc.stderr}"
         assert "com.djbclark.ade-tool-updates" in proc.stdout
         assert "ade-tool-updates" in proc.stdout
+
+
+def test_pi_goal_fork_guard_skips_update_and_verifies_continuation_pacing(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Issue #1157: `npm:pi-goal` (including `@version`) is fork-guarded and `20-pi-extensions`
+    fails closed if `continuation-pacing.ts` is missing, symlinked, or unreferenced by `index.ts`."""
+    cat = ade_fork_guard.load_fork_catalog(FORKS_TOML)
+    assert "pi-goal" in cat.component_ids
+    assert ade_fork_guard.is_fork_pi_extension("npm:pi-goal", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("npm:pi-goal@0.1.8", cat)[0] is True
+    assert ade_fork_guard.is_fork_pi_extension("git:github.com/Michaelliv/pi-goal", cat)[0] is True
+    assert ade_fork_guard.is_pi_goal_source("npm:pi-goal@0.1.8") is True
+    assert ade_fork_guard.is_pi_goal_source("npm:pi-antigravity") is False
+
+    pi_agent = tmp_path / "agent"
+    ext_dir = pi_agent / "npm" / "node_modules" / "pi-goal" / ".pi" / "extensions" / "pi-goal"
+    ext_dir.mkdir(parents=True)
+    settings = pi_agent / "settings.json"
+    settings.write_text(json.dumps({"packages": ["npm:pi-goal", "npm:pi-antigravity"]}), encoding="utf-8")
+
+    monkeypatch.setenv("PI_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv("ADE_FORKS_TOML", str(FORKS_TOML))
+    monkeypatch.setenv("ADE_DRY_RUN", "0")
+    monkeypatch.delenv("PI_GOAL_INSTALL_DIR", raising=False)
+
+    mod = _load_script_module("dropin_20_pi_goal", DROPIN_DIR / "20-pi-extensions")
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/pi" if name == "pi" else None)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(mod, "run", lambda argv, timeout=300: (calls.append(argv), _cp(stdout="ok", rc=0))[1])
+
+    # 1. Missing continuation-pacing.ts -> fails closed (rc=1) and never updates npm:pi-goal.
+    assert mod.main() == 1
+    out = capsys.readouterr().out
+    assert "SKIPPED pi-extension npm:pi-goal" in out
+    assert "FAILED pi-extension pi-goal pacing-guard" in out
+    assert not any("pi-goal" in " ".join(c) for c in calls)
+
+    # 2. Symlinked continuation-pacing.ts -> fails closed (O_NOFOLLOW).
+    real_pacing = tmp_path / "real.ts"
+    real_pacing.write_text("export const PI_GOAL_MIN_INTERVAL_MS = 30000; export function readPacingOptions() {}", encoding="utf-8")
+    (ext_dir / "continuation-pacing.ts").symlink_to(real_pacing)
+    (ext_dir / "index.ts").write_text('import { readPacingOptions } from "./continuation-pacing.js";\n', encoding="utf-8")
+    assert mod.main() == 1
+    assert "FAILED pi-extension pi-goal pacing-guard" in capsys.readouterr().out
+
+    # 3. Regular continuation-pacing.ts + index.ts import -> passes cleanly (rc=0).
+    (ext_dir / "continuation-pacing.ts").unlink()
+    (ext_dir / "continuation-pacing.ts").write_text(
+        "export const PI_GOAL_MIN_INTERVAL_MS = 30000;\nexport function readPacingOptions() { return {}; }\n",
+        encoding="utf-8",
+    )
+    calls.clear()
+    assert mod.main() == 0
+    out_ok = capsys.readouterr().out
+    assert "SKIPPED pi-extension npm:pi-goal" in out_ok
+    assert "continuation-pacing.ts verified" in out_ok
+    assert not any("pi-goal" in " ".join(c) for c in calls)
+

@@ -3685,3 +3685,39 @@ def test_final_argv_limit_refuses_before_legacy_window_rename(env):
     assert r.returncode == 1 and "exceeds" in r.stderr
     assert not [c for c in env.calls() if c["argv"][:2] == ["workspace", "rename"]]
     assert not (env.tmp / "reports" / LEAD / "huge-pos-report.md").exists()
+
+
+def test_pi_launch_injects_pi_goal_pacing_defaults_and_preserves_overrides(env):
+    """Issue #1157: Pi launches carry safe PI_GOAL_* pacing defaults unless overridden; non-Pi launches do not."""
+    env.data["providers"] = [{"provider": "pi", "status": "available", "enabled": "Enabled", "modes": ""}]
+    r = env.run(
+        "--lead", LEAD, "--slice", "pi-pace", "--cwd", "/repo",
+        "--", "--provider", "pi/clinepass/deepseek-v4.1-flash", "--no-wait", "BRIEF TEXT",
+    )
+    assert r.returncode == 0, r.stderr
+    run_argv = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
+    assert "PI_GOAL_MIN_INTERVAL_MS=30000" in run_argv
+    assert "PI_GOAL_MAX_INTERVAL_MS=1800000" in run_argv
+    assert "PI_GOAL_MAX_IDLE_CONTINUATIONS=5" in run_argv
+
+    # Explicit override is honored and not duplicated.
+    r2 = env.run(
+        "--lead", LEAD, "--slice", "pi-pace-ovr", "--cwd", "/repo",
+        "--", "--provider", "pi/clinepass/deepseek-v4.1-flash",
+        "--env", "PI_GOAL_MIN_INTERVAL_MS=60000", "--no-wait", "BRIEF TEXT",
+    )
+    assert r2.returncode == 0, r2.stderr
+    run_argv2 = [c["argv"] for c in env.calls() if c["argv"][0] == "run"][-1]
+    assert "PI_GOAL_MIN_INTERVAL_MS=60000" in run_argv2
+    assert "PI_GOAL_MIN_INTERVAL_MS=30000" not in run_argv2
+    assert "PI_GOAL_MAX_INTERVAL_MS=1800000" in run_argv2
+
+    # Non-Pi launch does NOT inject PI_GOAL_* env vars.
+    r3 = env.run(
+        "--lead", LEAD, "--slice", "codex-no-pi-env", "--cwd", "/repo",
+        "--", "--provider", "codex/gpt-6.2-sol", "--no-wait", "BRIEF TEXT",
+    )
+    assert r3.returncode == 0, r3.stderr
+    run_argv3 = [c["argv"] for c in env.calls() if c["argv"][0] == "run"][-1]
+    assert not any("PI_GOAL_" in str(a) for a in run_argv3)
+

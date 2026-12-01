@@ -1215,6 +1215,50 @@ def preflight_mode(args: list[str]) -> list[str]:
     return args
 
 
+# Default `pi-goal` continuation pacing env vars for Pi seats (Issue #1157, Michaelliv/pi-goal#19):
+# 30s floor, exponential idle backoff up to 30 min, self-pause after 5 consecutive idle continuations.
+PI_GOAL_PACING_DEFAULTS = (
+    ("PI_GOAL_MIN_INTERVAL_MS", "30000"),
+    ("PI_GOAL_MAX_INTERVAL_MS", "1800000"),
+    ("PI_GOAL_MAX_IDLE_CONTINUATIONS", "5"),
+)
+
+
+def inject_pi_goal_pacing_defaults(args: list[str]) -> list[str]:
+    """Ensure Pi launches carry safe `pi-goal` pacing defaults unless explicitly overridden via `--env` / `-e`."""
+    provider = None
+    explicit_env_keys: set[str] = set()
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--" or not token.startswith("-"):
+            break
+        flag, sep, value = token.partition("=")
+        end = i + 1
+        if flag in VALUE_FLAGS and not sep:
+            if end < len(args):
+                value = args[end]
+                end += 1
+            else:
+                value = ""
+        if flag == "--provider" and value:
+            provider = value.split("/", 1)[0].strip().lower()
+        elif flag in ("--env", "-e") and value:
+            key = value.split("=", 1)[0].strip()
+            if key:
+                explicit_env_keys.add(key)
+        i = end
+    if provider != "pi":
+        return args
+    injected: list[str] = []
+    for key, default_val in PI_GOAL_PACING_DEFAULTS:
+        if key not in explicit_env_keys:
+            injected.extend(("--env", f"{key}={default_val}"))
+    if not injected:
+        return args
+    return [*injected, *args]
+
+
 def cleanup_failed_workspace(err: str, before: set[str]) -> None:
     """Archive only a uniquely identified, freshly minted, demonstrably empty box."""
     minted = set(CREATED_RE.findall(err))
@@ -1369,6 +1413,7 @@ def launch(opts, rest: list[str]) -> int:
                                  "label it (`Report: <path>`) and launch again\n")
         rest = add_footer_values(rest, report_info, created=report_generated, msg_id=coord_msg_id)
     rest = preflight_mode(rest)
+    rest = inject_pi_goal_pacing_defaults(rest)
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
     if main_place and opts.window_middle is not None:
