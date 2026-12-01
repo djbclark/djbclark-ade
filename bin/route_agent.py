@@ -1074,6 +1074,25 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
     return None
 
 
+def shared_pool_peers(names: set[str] | frozenset[str],
+                      services: list[Service] | tuple[Service, ...] | None = None) -> set[str]:
+    """Expand `names` with every `shares_pool` parent and sibling service sharing the same quota pool."""
+    svcs = SERVICES if services is None else tuple(services)
+    by_name = {s.name: s for s in svcs}
+    out = set(names)
+    if not out:
+        return out
+    roots = set()
+    for n in list(out):
+        svc = by_name.get(n)
+        roots.add(svc.shares_pool if svc and svc.shares_pool else n)
+    out |= {r for r in roots if r in by_name}
+    for s in svcs:
+        if s.shares_pool and (s.shares_pool in out or s.shares_pool in roots):
+            out.add(s.name)
+    return out
+
+
 def operator_disabled(path: Path | None = None) -> set[str]:
     """Services the operator switched off in aiuse's `[disabled_services]`.
 
@@ -1090,7 +1109,7 @@ def operator_disabled(path: Path | None = None) -> set[str]:
         off = set()
     off |= pi_blocked_services()
     # a service that draws on a disabled provider's pool is off with it (cursor-cloud on cursor)
-    return off | {s.name for s in SERVICES if s.shares_pool and s.shares_pool in off}
+    return shared_pool_peers(off)
 
 
 def _read_snapshot_file() -> tuple[list[Any], float | None]:
@@ -2824,8 +2843,10 @@ def profile_skips(kind: str, quota: dict[str, Any] | None = None,
                   exclude: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Pools that can take `kind` but have no model profile for it (what `route` passes over), e.g.
     `herdr-generic skipped: no model profile for bulk`."""
-    return [f"{s.name} skipped: no model profile for {kind}" for s in discover(quota or {})
-            if s.eligible(kind, quota) and s.name not in exclude and not s.models.get(kind)]
+    svcs = list(discover(quota or {}))
+    excluded = shared_pool_peers(exclude, svcs)
+    return [f"{s.name} skipped: no model profile for {kind}" for s in svcs
+            if s.eligible(kind, quota) and s.name not in excluded and not s.models.get(kind)]
 
 
 def unrouted_why(kind: str, quota: dict[str, Any] | None = None,
@@ -2842,7 +2863,9 @@ def _unrouted_why(kind: str, quota: dict[str, Any] | None = None,
     fable = fable_wait_why((quota or {}).get("claude")) if kind == "frontier" else None
     if fable:
         return fable
-    best = quality_best(kind, list(discover(quota or {})), exclude, quota, need_profile=True)
+    svcs = list(discover(quota or {}))
+    excluded = shared_pool_peers(exclude, svcs)
+    best = quality_best(kind, svcs, excluded, quota, need_profile=True)
     if gap is None or best is None:
         # "no room" would be a lie when no pool profiles the kind at all: `github` and
         # `realtime-web` lost their only pools with copilot and the Grok CLI (2026-11-06/07),
@@ -3280,7 +3303,9 @@ def fallback_block(svc: Service, kind: str, quota: dict[str, Any], *, services: 
 
 def route(kind: str, *, quota: dict[str, Any] | None = None,
           min_headroom: float = 15.0,
-          exclude: frozenset[str] | set[str] = frozenset(), repo: str | None = None,
+          exclude: frozenset[str] | set[str] = frozenset(),
+          service_skip: frozenset[str] | set[str] = frozenset(),
+          repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
           scope_repo: str | None = None, role: str | None = None) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
@@ -3294,8 +3319,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     static TOML flag when waste is unknown), and a pace_penalty when the
     binding window is burning ahead of schedule.
 
-    `exclude` names services to skip (full for this wave, or just failed). `avoid` (route_adjust holds) skips
-    candidates the same way but, unlike `exclude`, does not move the quality band's anchor.
+    `exclude` names pools/services to skip (just failed or spent); excluding a service also excludes its `shares_pool`
+    parent and sibling services sharing the same quota pool. `service_skip` skips individual service slots (e.g.
+    `plan()`'s per-service `max_parallel` or Pi transport filtering) without expanding `shares_pool`. `avoid`
+    (route_adjust holds) skips candidates the same way but, unlike `exclude`, does not move the quality band's anchor.
 
     `scope_repo` is the repository of the slice's --cwd (`repo_of`; never the `repo` name, which only selects
     `[dispatch.repo_overrides]`), which `candidate_block` reads for
@@ -3308,7 +3335,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     services = list(discover(quota))
     role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
-    best = quality_best(kind, services, frozenset(exclude) | barred.keys(), quota,
+    excluded = shared_pool_peers(exclude, services) | set(service_skip)
+    best = quality_best(kind, services, frozenset(excluded) | barred.keys(), quota,
                         need_profile=need_profile, role_allowed=role_allowed)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
     by_name = {s.name: s for s in services}
@@ -3325,7 +3353,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             continue
         has_profile = bool(svc.models.get(kind))
         profiled = profiled or has_profile     # counted before exclude/avoid: a full, held or disabled profiled pool still queues
-        if svc.name in exclude or svc.name in avoid:
+        if svc.name in excluded or svc.name in avoid:
             continue
         if need_profile and not has_profile:
             skipped.append(f"{svc.name}: no model profile for {kind}")
@@ -3399,7 +3427,8 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if need_profile and skipped and not profiled:
             # NO pool that can take the kind has a profile: an unprofiled one stays reachable, placeholder and warning intact.
             # A profiled pool that is merely full queues the slice instead (a placeholder line would only be blocked)
-            return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, repo=repo, avoid=avoid,
+            return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude,
+                         service_skip=service_skip, repo=repo, avoid=avoid,
                          need_profile=False, scope_repo=scope_repo, role=role)
         return None
     # A `fallback_after` pool sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
@@ -3500,20 +3529,21 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     load: dict[str, int] = {}
     canaries: set[str] = set()
     frontier: dict[str, int] = {}
-    full = set(exclude)
+    wave_full: set[str] = set()
     out: list[tuple[str, Choice | None]] = []
     for kind in kinds:
-        skip = full | {s.name for s in discover(quota or {})
-                       if canary_pool(s) in canaries}
+        wave_skip = wave_full | {s.name for s in discover(quota or {})
+                                 if canary_pool(s) in canaries}
         if kind == "frontier":
             gate = frontier_gate()
-            skip = skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
+            wave_skip = wave_skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
         held = (kind_exclude or {}).get(kind) or set()
-        choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, avoid=held,
-                       scope_repo=scope_repo, role=role)
+        choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, service_skip=wave_skip,
+                       repo=repo, avoid=held, scope_repo=scope_repo, role=role)
         reason = reject(kind, choice) if reject and choice is not None else None
         if held and (choice is None or reason):
-            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo, scope_repo=scope_repo, role=role)
+            retry = route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude, service_skip=wave_skip,
+                          repo=repo, scope_repo=scope_repo, role=role)
             retry_reason = reject(kind, retry) if reject and retry is not None else None
             if retry is not None and (choice is None or not retry_reason):
                 choice, reason = retry, retry_reason
@@ -3526,12 +3556,12 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
             pool = canary_pool(choice.service)
             if pool:
                 canaries.add(pool)
-                full.add(name)
+                wave_full.add(name)
             load[name] = load.get(name, 0) + 1
             if kind == "frontier":
                 frontier[name] = frontier.get(name, 0) + 1
             if load[name] >= choice.service.max_parallel:
-                full.add(name)
+                wave_full.add(name)
         out.append((kind, choice))
     return out
 
