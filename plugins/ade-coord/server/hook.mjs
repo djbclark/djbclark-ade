@@ -253,17 +253,18 @@ export function contribute(server, deps = {}) {
     let cfg;
     try { cfg = read(); } catch { cfg = null; }
     if (!cfg?.state_dir) return;
-    let nodeBin, py;
+    let nodeBin, py, currentPaths;
     try {
+      currentPaths = resolveRuntimePaths({ metaUrl: import.meta?.url });
       nodeBin = resolveNodeInterpreter(cfg);
       py = resolvePythonInterpreter(cfg);
     } catch { return; }
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
-    const daemonScript = deps.daemonPath ?? paths.daemon;
+    const daemonScript = deps.daemonPath ?? currentPaths.daemon;
     const launched = spawner(
       py,
-      [paths.flockExec, "--state-dir", cfg.state_dir, "--", nodeBin, daemonScript, "--state-dir", cfg.state_dir],
+      [currentPaths.flockExec, "--state-dir", cfg.state_dir, "--", nodeBin, daemonScript, "--state-dir", cfg.state_dir],
       { env, stdio: ["pipe", "pipe", "pipe"] },
     );
     child = launched;
