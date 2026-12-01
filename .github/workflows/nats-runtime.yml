@@ -75,7 +75,7 @@ jobs:
         run: |
           python3 - <<'PYCODE'
           import hashlib, json, pathlib, subprocess, datetime
-          for required in ['bin/ade-coord', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'libexec/agent-bin/gh', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
+          for required in ['bin/ade-coord', 'bin/ade_coord_flock_exec.py', 'bin/ade_coord_wake_once.py', 'plugins/ade-coord', 'lib/ade-coord/cli.js', 'lib/ade-coord/daemon.js', 'bin/ade_coord_resources.py', 'docs/nats-coordination.md', 'libexec/agent-bin/paseo', 'libexec/agent-bin/gh', 'claude/hooks/archived_send_gate.py', 'claude/hooks/adversary_marker_gate.py', 'libexec/git-hooks/pre-push']:
               assert pathlib.Path(required).exists(), 'adapters must be integrated before distributing runtime'
           data = {'schema': 1, 'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),

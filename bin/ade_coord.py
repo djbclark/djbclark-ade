@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import shutil
 import sys
@@ -99,8 +101,124 @@ def metric(command, elapsed, request_bytes, response_bytes, **counts):
     finally:
         os.close(fd)
 
+PINNED_BOUNDARIES = (
+    "/usr/local/bin/sudo-secretspec",
+    "/run/current-system/sw/bin/sudo-secretspec",
+    "/usr/bin/sudo-secretspec",
+)
+MAX_IPC_BYTES = 16 * 1024 * 1024 + 1024
+
+
+class _SocketUnavailable(OSError):
+    pass
+
+
+def _release_id():
+    try:
+        build = json.loads((runtime_root() / "ade-runtime-build.json").read_text())
+        val = build.get("source_head")
+        return val if isinstance(val, str) and val else None
+    except Exception:
+        return None
+
+
+def pinned_credential_boundary(cfg):
+    explicit = cfg.get("credential_boundary") if isinstance(cfg, dict) else None
+    if explicit:
+        path = Path(explicit)
+        if not path.is_absolute():
+            raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
+        return str(path)
+    for candidate in PINNED_BOUNDARIES:
+        p = Path(candidate)
+        if p.exists():
+            try:
+                real = p.resolve(strict=True)
+                st = real.stat()
+                if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.mode & 0o022) == 0:
+                    return str(real)
+            except OSError:
+                continue
+    found = shutil.which("sudo-secretspec")
+    if not found or not Path(found).is_absolute():
+        raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
+    return found
+
+
+def _socket_call(state_dir, command, body, *, cfg, timeout_s):
+    dir_path = Path(state_dir)
+    if not dir_path.is_absolute():
+        raise CoordinationError("COORD_SOCKET_UNTRUSTED")
+    try:
+        dst = os.lstat(dir_path)
+    except FileNotFoundError:
+        raise _SocketUnavailable("state directory absent") from None
+    except OSError:
+        raise CoordinationError("COORD_SOCKET_UNTRUSTED") from None
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.geteuid():
+        raise CoordinationError("COORD_SOCKET_UNTRUSTED")
+    sock_path = dir_path / "coord.sock"
+    try:
+        sst = os.lstat(sock_path)
+    except FileNotFoundError:
+        raise _SocketUnavailable("coord.sock absent") from None
+    except OSError:
+        raise CoordinationError("COORD_SOCKET_UNTRUSTED") from None
+    if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+        raise CoordinationError("COORD_SOCKET_UNTRUSTED")
+
+    envelope = {"command": command, "input": body}
+    rel = _release_id()
+    if rel:
+        envelope["release_id"] = rel
+    encoded = (json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8")
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sent = False
+    try:
+        sock.settimeout(timeout_s)
+        try:
+            sock.connect(str(sock_path))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise _SocketUnavailable(str(exc)) from None
+        except OSError:
+            raise CoordinationError("COORD_SOCKET_UNTRUSTED") from None
+        sock.sendall(encoded)
+        sent = True
+        chunks = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_IPC_BYTES:
+                raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        raw = b"".join(chunks)
+        line = raw.split(b"\n", 1)[0]
+        if not raw.endswith(b"\n") or not line:
+            raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
+        data = json.loads(line.decode("utf-8"))
+        if not isinstance(data, dict) or "ok" not in data:
+            raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
+        if not data["ok"]:
+            raise CoordinationError(data.get("error", {}).get("code", "UNKNOWN"))
+        return data.get("result")
+    except (_SocketUnavailable, CoordinationError):
+        raise
+    except Exception:
+        raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME" if sent else "UNKNOWN") from None
+    finally:
+        sock.close()
+
+
 def call(command, request, *, cfg=None, _retirement_proof=False):
     cfg = cfg or config()
+    if command == "daemon stats" and not cfg:
+        return {"running": False, "enrolled": False}
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
     marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
@@ -108,41 +226,62 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         raise CoordinationError("EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED")
     if not _retirement_proof and (command == "role transfer" or (command == "role transition" and request.get("state") != "draining")):
         raise CoordinationError("RESOURCE_RETIREMENT_PROOF_REQUIRED")
-    allowed = {"role get", "role create", "role transition", "role transfer", "report publish", "report buffer", "report flush", "report status", "inbox list", "inbox read", "inbox intake", "inbox dispose", "outbox status", "outbox reconcile", "operation intent", "operation inspect", "operation reconcile", "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile", "artifact read", "artifact upload", "doctor check", "broker provision"}
+    allowed = {"role get", "role create", "role transition", "role transfer", "report publish", "report buffer", "report flush", "report status", "inbox list", "inbox read", "inbox intake", "inbox dispose", "outbox status", "outbox reconcile", "operation intent", "operation inspect", "operation reconcile", "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile", "artifact read", "artifact upload", "doctor check", "broker provision", "daemon stats"}
     if command not in allowed:
         raise CoordinationError("INVALID_COMMAND")
-    offline={"report buffer","outbox status","operation intent","operation inspect","operation reconcile"}
-    def invoke(action,body,network):
-        payload=json.dumps({**body,"generation":cfg["generation"]},allow_nan=False).encode()
-        rt=runtime_root()
-        argv=[os.environ.get("ADE_COORD_NODE","node"),str(rt/"lib/ade-coord/cli.js"),*action.split(),"--state-dir",cfg["state_dir"]]
-        safe={key:value for key,value in os.environ.items() if key in {"PATH","HOME","XDG_CONFIG_HOME","LANG","LC_ALL","LC_CTYPE","TMPDIR","TMP","TEMP"}}
+    offline = {"report buffer", "outbox status", "operation intent", "operation inspect", "operation reconcile"}
+    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision"}
+    def invoke(action, body, network):
+        payload_obj = {**body, "generation": cfg["generation"]}
+        payload = json.dumps(payload_obj, allow_nan=False).encode()
+        if network and action != "broker provision":
+            started = time.monotonic()
+            timeout_s = 60.0 if action in long_ops else 20.0
+            try:
+                res = _socket_call(cfg["state_dir"], action, payload_obj, cfg=cfg, timeout_s=timeout_s)
+                metric(action, time.monotonic() - started, len(payload), 0, via_socket=1)
+                return res
+            except _SocketUnavailable as exc:
+                metric(action, time.monotonic() - started, len(payload), 0, ipc_fallbacks=1, fallback_reason=str(exc)[:64])
+                if action == "daemon stats":
+                    return {"running": False}
+        elif action == "daemon stats":
+            return {"running": False}
+        rt = runtime_root()
+        argv = [os.environ.get("ADE_COORD_NODE", "node"), str(rt / "lib/ade-coord/cli.js"), *action.split(), "--state-dir", cfg["state_dir"]]
+        safe = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"}}
         if cfg.get("broker_url") or os.environ.get("ADE_NATS_URL"):
-            safe["ADE_NATS_URL"]=cfg.get("broker_url") or os.environ["ADE_NATS_URL"]
+            safe["ADE_NATS_URL"] = cfg.get("broker_url") or os.environ["ADE_NATS_URL"]
         if cfg.get("broker_url"):
             # The managed boundary injects its default URL afresh. Preserve this
             # explicitly selected public target through the consumer hop too.
-            safe["ADE_COORD_TARGET_URL"]=cfg["broker_url"]
+            safe["ADE_COORD_TARGET_URL"] = cfg["broker_url"]
         if network:
-            boundary=cfg.get("credential_boundary") or shutil.which("sudo-secretspec")
-            if not boundary or not Path(boundary).is_absolute():raise CoordinationError("MANAGED_BOUNDARY_UNAVAILABLE")
-            argv=[boundary,"run","--reason","ADE coordination consumer","--",sys.executable,"-I",str(rt/"bin/ade_coord_consumer.py"),*argv]
-        started=time.monotonic()
+            boundary = pinned_credential_boundary(cfg)
+            argv = [boundary, "run", "--reason", "ADE coordination consumer", "--", sys.executable, "-I", str(rt / "bin/ade_coord_consumer.py"), *argv]
+        started = time.monotonic()
         try:
-            result=subprocess.run(argv,input=payload,env=safe,capture_output=True,timeout=30,check=False)
-            metric(action,time.monotonic()-started,len(payload),len(result.stdout))
-            data=json.loads(result.stdout)
+            result = subprocess.run(argv, input=payload, env=safe, capture_output=True, timeout=60 if action in long_ops else 30, check=False)
+            metric(action, time.monotonic() - started, len(payload), len(result.stdout))
+            data = json.loads(result.stdout)
             if result.returncode or not data.get("ok"):
-                raise CoordinationError(data.get("error",{}).get("code","UNKNOWN"))
+                raise CoordinationError(data.get("error", {}).get("code", "UNKNOWN"))
             return data.get("result")
-        except CoordinationError:raise
-        except Exception:raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME") from None
-    if command=="report publish":
+        except CoordinationError:
+            raise
+        except Exception:
+            raise CoordinationError("UNKNOWN_COORDINATION_OUTCOME") from None
+    if command == "daemon stats":
+        try:
+            return _socket_call(cfg["state_dir"], "daemon stats", {"generation": cfg["generation"]}, cfg=cfg, timeout_s=5.0)
+        except _SocketUnavailable:
+            return {"running": False}
+    if command == "report publish":
         # Canonical bytes are durable even when the current credential service is
         # unavailable. No network/boundary execution precedes this transaction.
-        invoke("report buffer",request,False)
-        return invoke("report flush",{"role_id":request["report"]["role_id"],"message_id":request["report"]["message_id"]},True)
-    return invoke(command,request,command not in offline)
+        invoke("report buffer", request, False)
+        return invoke("report flush", {"role_id": request["report"]["role_id"], "message_id": request["report"]["message_id"]}, True)
+    return invoke(command, request, command not in offline)
 
 
 def role_for(identifier, *, cfg=None):

@@ -38,12 +38,32 @@ export function resolveRuntimePaths({ metaUrl, env = process.env, home = userInf
     trusted(root, true); trusted(plugin, true);
     const manifest = inside(root, join(plugin, "paseo-plugin.json")); trusted(manifest);
     if (JSON.parse(readFileSync(manifest, "utf8")).id !== "ade-coord") throw new Error("ADE plugin identity mismatch");
-    const paths = { root, plugin, source, driver: join(root, "bin/ade-coord"), controller: join(root, "bin/ade_coord_controller.py"), agentBin: join(root, "libexec/agent-bin"), instructions: join(root, "docs/nats-coordination.md") };
+    const paths = {
+      root,
+      plugin,
+      source,
+      driver: join(root, "bin/ade-coord"),
+      controller: join(root, "bin/ade_coord_controller.py"),
+      flockExec: join(root, "bin/ade_coord_flock_exec.py"),
+      wakeOnce: join(root, "bin/ade_coord_wake_once.py"),
+      daemon: join(root, "lib/ade-coord/daemon.js"),
+      agentBin: join(root, "libexec/agent-bin"),
+      instructions: join(root, "docs/nats-coordination.md"),
+    };
     for (const [name, path] of Object.entries(paths)) {
       if (["root", "plugin", "source"].includes(name)) continue;
       inside(root, path); trusted(path, name === "agentBin");
     }
-    for (const path of ["plugins/ade-coord/index.server.ts", "plugins/ade-coord/server/hook.mjs", "lib/ade-coord/cli.js", "libexec/agent-bin/git", "libexec/agent-bin/paseo"]) trusted(inside(root, join(root, path)));
+    for (const path of [
+      "plugins/ade-coord/index.server.ts",
+      "plugins/ade-coord/server/hook.mjs",
+      "lib/ade-coord/cli.js",
+      "lib/ade-coord/daemon.js",
+      "bin/ade_coord_flock_exec.py",
+      "bin/ade_coord_wake_once.py",
+      "libexec/agent-bin/git",
+      "libexec/agent-bin/paseo",
+    ]) trusted(inside(root, join(root, path)));
     return paths;
   } catch {
     // Never emit config contents, native errors or credential-bearing paths.
