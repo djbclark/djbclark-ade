@@ -156,89 +156,90 @@ class SyntheticScaleQATests(unittest.TestCase):
             manifest = root / "gen.json"
             manifest.write_text(json.dumps({"generation": "g1", "reconciled": True}))
             ipc = _MockDaemonIPC(state_dir, "g1")
-            self.addCleanup(ipc.close)
+            try:
+                roles_cfg = {}
+                aliases = {}
+                assignments = {}
+                for i in range(185):
+                    rid = f"role_idle_{i}"
+                    aid = f"a_idle_{i}"
+                    roles_cfg[rid] = {"controller": False, "wake": False}
+                    aliases[aid] = rid
+                    ipc.roles[rid] = {"record": {"role_id": rid, "generation": "g1", "owner": {"host": "h1", "server": "s1", "agent": aid}, "ownership_epoch": 1, "state": "active", "bindings": []}, "revision": i + 1}
 
-            roles_cfg = {}
-            aliases = {}
-            assignments = {}
-            for i in range(185):
-                rid = f"role_idle_{i}"
-                aid = f"a_idle_{i}"
-                roles_cfg[rid] = {"controller": False, "wake": False}
-                aliases[aid] = rid
-                ipc.roles[rid] = {"record": {"role_id": rid, "generation": "g1", "owner": {"host": "h1", "server": "s1", "agent": aid}, "ownership_epoch": 1, "state": "active", "bindings": []}, "revision": i + 1}
+                for i in range(15):
+                    rid = f"role_active_{i}"
+                    aid = f"a_active_{i}"
+                    roles_cfg[rid] = {"controller": True, "wake": i == 0}
+                    aliases[aid] = rid
+                    ipc.roles[rid] = {"record": {"role_id": rid, "generation": "g1", "owner": {"host": "h1", "server": "s1", "agent": aid}, "ownership_epoch": 1, "state": "active", "bindings": []}, "revision": 200 + i}
 
-            for i in range(15):
-                rid = f"role_active_{i}"
-                aid = f"a_active_{i}"
-                roles_cfg[rid] = {"controller": True, "wake": i == 0}
-                aliases[aid] = rid
-                ipc.roles[rid] = {"record": {"role_id": rid, "generation": "g1", "owner": {"host": "h1", "server": "s1", "agent": aid}, "ownership_epoch": 1, "state": "active", "bindings": []}, "revision": 200 + i}
-
-            # 15-worker burst on role_active_0
-            burst_msgs = []
-            for w in range(15):
-                wid = f"worker_{w}"
-                mid = f"burst_msg_{w}"
-                assignments[wid] = {"recipient_role": "role_active_0", "message_id": mid}
-                burst_msgs.append({"record": {"report": {"role_id": "role_active_0", "message_id": mid, "producer_assignment": {"recipient_role": "role_active_0", "message_id": mid}, "payload": {"sender": wid, "idx": w}}}, "revision": 300 + w})
-            ipc.inbox["role_active_0"] = burst_msgs
-            ipc.deferred_busy.add(("role_active_0", "a_active_0"))
-
-            cfg_path = root / "cfg.json"
-            cfg_path.write_text(json.dumps({
-                "generation": "g1",
-                "generation_manifest": str(manifest),
-                "state_dir": str(state_dir),
-                "identity": {"host": "h1", "server": "s1"},
-                "roles": roles_cfg,
-                "claims": {},
-                "aliases": aliases,
-                "assignments": assignments,
-            }))
-            marker = root / "enrolled.json"
-            marker.write_text(json.dumps({"config": str(cfg_path)}))
-            cfg = json.loads(cfg_path.read_text())
-
-            with patch.dict(os.environ, {"ADE_COORD_CONFIG": str(cfg_path), "ADE_COORD_ENROLLMENT_MARKER": str(marker), "PASEO_AGENT_ID": "a_active_0"}):
-                # Measure 40 role get calls (p95 < 15ms) and 20 empty inbox list calls (< 50ms)
-                role_lat = []
-                for i in range(40):
-                    t0 = time.perf_counter()
-                    snap = coord.call("role get", {"role_id": f"role_active_{i % 15}"}, cfg=cfg)
-                    role_lat.append((time.perf_counter() - t0) * 1000.0)
-                    self.assertEqual(snap["record"]["state"], "active")
-                self.assertLess(_quantile_p95(role_lat), 15.0)
-
-                empty_snap = ipc.roles["role_active_1"]
-                empty_lat = []
-                for _ in range(20):
-                    t0 = time.perf_counter()
-                    items = coord.call("inbox list", {"snapshot": empty_snap, "authority": coord.authority(empty_snap)}, cfg=cfg)
-                    empty_lat.append((time.perf_counter() - t0) * 1000.0)
-                    self.assertEqual(items, [])
-                self.assertLess(_quantile_p95(empty_lat), 50.0)
-
-                # Trigger deferred wake when owner finishes turn (raw coord.sock hook agent-idle -> coalesced wake)
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_sock:
-                    raw_sock.connect(str(state_dir / "coord.sock"))
-                    raw_sock.sendall((json.dumps({"command": "hook agent-idle", "input": {"agentId": "a_active_0"}}) + "\n").encode())
-                    raw_sock.shutdown(socket.SHUT_WR)
-                    idle_res = json.loads(raw_sock.recv(65536).decode())["result"]
-                self.assertEqual(idle_res["triggered"], 1)
-                self.assertEqual(ipc.wake_triggers, ["role_active_0"])
-
-                # Inbox pull + ack across all 15 burst reports
-                pulled = coord.inbox_pull({"role_id": "role_active_0"}, cfg=cfg)
-                self.assertEqual(pulled["count"], 15)
+                # 15-worker burst on role_active_0
+                burst_msgs = []
                 for w in range(15):
-                    acked = coord.inbox_ack({"role_id": "role_active_0", "message_id": f"burst_msg_{w}"}, cfg=cfg)
-                    self.assertEqual(acked["disposition"], "processed")
-                self.assertEqual(coord.inbox_pull({"role_id": "role_active_0", "dry_run": True}, cfg=cfg)["count"], 0)
-                stats = coord.call("daemon stats", {}, cfg=cfg)
-                self.assertEqual(stats["roles_total"], 200)
-                self.assertEqual(stats["subprocesses_spawned"], 0)
-                self.assertEqual(stats["secretspec_calls"], 0)
+                    wid = f"worker_{w}"
+                    mid = f"burst_msg_{w}"
+                    assignments[wid] = {"recipient_role": "role_active_0", "message_id": mid}
+                    burst_msgs.append({"record": {"report": {"role_id": "role_active_0", "message_id": mid, "producer_assignment": {"recipient_role": "role_active_0", "message_id": mid}, "payload": {"sender": wid, "idx": w}}}, "revision": 300 + w})
+                ipc.inbox["role_active_0"] = burst_msgs
+                ipc.deferred_busy.add(("role_active_0", "a_active_0"))
+
+                cfg_path = root / "cfg.json"
+                cfg_path.write_text(json.dumps({
+                    "generation": "g1",
+                    "generation_manifest": str(manifest),
+                    "state_dir": str(state_dir),
+                    "identity": {"host": "h1", "server": "s1"},
+                    "roles": roles_cfg,
+                    "claims": {},
+                    "aliases": aliases,
+                    "assignments": assignments,
+                }))
+                marker = root / "enrolled.json"
+                marker.write_text(json.dumps({"config": str(cfg_path)}))
+                cfg = json.loads(cfg_path.read_text())
+
+                with patch.dict(os.environ, {"ADE_COORD_CONFIG": str(cfg_path), "ADE_COORD_ENROLLMENT_MARKER": str(marker), "PASEO_AGENT_ID": "a_active_0"}):
+                    # Measure 40 role get calls (p95 < 15ms) and 20 empty inbox list calls (< 50ms)
+                    role_lat = []
+                    for i in range(40):
+                        t0 = time.perf_counter()
+                        snap = coord.call("role get", {"role_id": f"role_active_{i % 15}"}, cfg=cfg)
+                        role_lat.append((time.perf_counter() - t0) * 1000.0)
+                        self.assertEqual(snap["record"]["state"], "active")
+                    self.assertLess(_quantile_p95(role_lat), 15.0)
+
+                    empty_snap = ipc.roles["role_active_1"]
+                    empty_lat = []
+                    for _ in range(20):
+                        t0 = time.perf_counter()
+                        items = coord.call("inbox list", {"snapshot": empty_snap, "authority": coord.authority(empty_snap)}, cfg=cfg)
+                        empty_lat.append((time.perf_counter() - t0) * 1000.0)
+                        self.assertEqual(items, [])
+                    self.assertLess(_quantile_p95(empty_lat), 50.0)
+
+                    # Trigger deferred wake when owner finishes turn (raw coord.sock hook agent-idle -> coalesced wake)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_sock:
+                        raw_sock.connect(str(state_dir / "coord.sock"))
+                        raw_sock.sendall((json.dumps({"command": "hook agent-idle", "input": {"agentId": "a_active_0"}}) + "\n").encode())
+                        raw_sock.shutdown(socket.SHUT_WR)
+                        idle_res = json.loads(raw_sock.recv(65536).decode())["result"]
+                    self.assertEqual(idle_res["triggered"], 1)
+                    self.assertEqual(ipc.wake_triggers, ["role_active_0"])
+
+                    # Inbox pull + ack across all 15 burst reports
+                    pulled = coord.inbox_pull({"role_id": "role_active_0"}, cfg=cfg)
+                    self.assertEqual(pulled["count"], 15)
+                    for w in range(15):
+                        acked = coord.inbox_ack({"role_id": "role_active_0", "message_id": f"burst_msg_{w}"}, cfg=cfg)
+                        self.assertEqual(acked["disposition"], "processed")
+                    self.assertEqual(coord.inbox_pull({"role_id": "role_active_0", "dry_run": True}, cfg=cfg)["count"], 0)
+                    stats = coord.call("daemon stats", {}, cfg=cfg)
+                    self.assertEqual(stats["roles_total"], 200)
+                    self.assertEqual(stats["subprocesses_spawned"], 0)
+                    self.assertEqual(stats["secretspec_calls"], 0)
+            finally:
+                ipc.close()
 
     def test_scenario_3_4_5_6_9_10_integrated_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -284,7 +285,9 @@ class SyntheticScaleQATests(unittest.TestCase):
                 "successors": cfg["roles"]["pilot"]["successors"],
             }
 
-            # Scenario 3: Dynamic claim fencing
+            # Scenario 3: Dynamic claim fencing, --bind-role CLI path, and stale owner refusal
+            wt_bind = root / "wt-bind"
+            wt_bind.mkdir()
             with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}), patch.object(
                 coord, "config", return_value=cfg
             ), patch.object(coord, "snapshot", return_value={"record": role_rec, "revision": 10}):
@@ -295,6 +298,43 @@ class SyntheticScaleQATests(unittest.TestCase):
                 # Legacy replacement claim on bound path is refused
                 with self.assertRaisesRegex(coord.CoordinationError, "ENROLLED_RESOURCE_REQUIRES_CONFIGURED_CLAIM"):
                     ade_claims.create_claim(ade_claims.make_claim(id="c-rogue", path=wt, branch="feat/x", base_sha="a" * 40))
+                # Stale/wrong owner cannot hijack an enrolled claim for role pilot
+                stale_cl = ade_claims.make_claim(id="c-stale-owner", path=wt_bind, branch="feat/qa", base_sha="a" * 40, owner_record="wrong-owner", owner_agent="wrong-owner")
+                cfg_with_bind = copy.deepcopy(cfg)
+                cfg_with_bind["claims"]["c-stale-owner"] = {"role_id": "pilot", "resources": [str(wt_bind)]}
+                bound_role_rec = copy.deepcopy(role_rec)
+                bound_role_rec["bindings"] = [str(wt), str(wt_bind)]
+                with patch.object(coord, "config", return_value=cfg_with_bind), patch.object(
+                    coord, "snapshot", return_value={"record": bound_role_rec, "revision": 10}
+                ):
+                    with self.assertRaisesRegex(coord.CoordinationError, "STALE_CLAIM_OWNER"):
+                        ade_claims.create_claim(stale_cl)
+                # Exercise CLI `--bind-role pilot` path with dynamic resource binding
+                bind_cfg = copy.deepcopy(cfg)
+                bind_role_rec = copy.deepcopy(role_rec)
+                bound_calls = []
+                def fake_bind(role_id, cid, resources, *, cfg=None, revoked=False):
+                    bound_calls.append((role_id, cid, list(resources), revoked))
+                    if not revoked:
+                        bind_cfg["claims"][cid] = {"role_id": role_id, "resources": list(resources)}
+                        for r_path in resources:
+                            if r_path not in bind_role_rec["bindings"]:
+                                bind_role_rec["bindings"].append(r_path)
+                    return {"role": {"record": bind_role_rec, "revision": 11}, "claim": {"record": {"claim_id": cid, "revoked": revoked}}}
+                with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims-bind")}), patch.object(
+                    coord, "config", return_value=bind_cfg
+                ), patch.object(
+                    coord, "snapshot", side_effect=lambda *a, **kw: {"record": bind_role_rec, "revision": 11}
+                ), patch.object(coord, "bind_resources", side_effect=fake_bind):
+                    rc = ade_claims._cli([
+                        "new", "--no-pointer", "--id", "c-cli-bind", "--path", str(wt_bind),
+                        "--branch", "feat/qa", "--base-sha", "a" * 40,
+                        "--owner-agent", "pred-1", "--owner-record", "pred-1",
+                        "--bind-role", "pilot",
+                    ])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(bound_calls, [("pilot", "c-cli-bind", [str(wt_bind)], False)])
+                    self.assertEqual(ade_claims.read_claim("c-cli-bind")["coordination"], {"role_id": "pilot", "generation": "g1"})
 
             # Scenario 5: draining owner reachability
             drain_snap = {"record": {**role_rec, "state": "draining"}, "revision": 11}
@@ -307,8 +347,8 @@ class SyntheticScaleQATests(unittest.TestCase):
                 with self.assertRaisesRegex(coord.CoordinationError, "ROLE_RETIRED"):
                     coord.message_owner("pilot")
 
-            # Scenario 6: role recover on archived / Status:error owners + --retire
-            state_box = {"rev": 20, "rec": copy.deepcopy(role_rec), "ops": [{"record": {"id": "w-err", "state": "UNKNOWN"}}], "archived": False, "status": "error"}
+            # Scenario 6: role recover on Status:error owner, already-Archived:True owner, and --retire
+            state_box = {"rev": 20, "rec": copy.deepcopy(role_rec), "ops": [{"record": {"id": "w-err", "state": "UNKNOWN"}}], "archived": False, "status": "error", "inbox": [{"record": {"report": {"message_id": "unproc-1"}}}]}
             wdb = wake_mod.database(cfg)
             with wdb:
                 wdb.execute(
@@ -342,6 +382,16 @@ class SyntheticScaleQATests(unittest.TestCase):
                     state_box["rec"]["ownership_epoch"] = args["priorEpoch"] + 1
                     state_box["rec"]["state"] = "active"
                     return {"record": copy.deepcopy(state_box["rec"]), "revision": state_box["rev"]}
+                if command == "role retire":
+                    self.assertTrue(_retirement_proof)
+                    if state_box["inbox"] and args.get("abandon_unprocessed") is not True:
+                        raise coord.CoordinationError("UNPROCESSED_INBOX_BLOCKS_RETIRE", "Unprocessed inbox items require abandon_unprocessed: true")
+                    state_box["rev"] += 1
+                    state_box["rec"]["state"] = "retired"
+                    state_box["rec"]["controller"] = False
+                    state_box["rec"]["wake"] = False
+                    state_box["rec"]["retirement"] = {"attempt_id": args["retirement_evidence"]["attempt_id"], "abandoned_inbox_count": len(state_box["inbox"])}
+                    return {"record": copy.deepcopy(state_box["rec"]), "revision": state_box["rev"]}
                 raise AssertionError(command)
 
             def fake_native(*args):
@@ -367,6 +417,62 @@ class SyntheticScaleQATests(unittest.TestCase):
                 self.assertEqual(recovered["status"], "recovered")
                 self.assertEqual(recovered["role"]["record"]["owner"]["agent"], "succ-1")
                 self.assertEqual(ade_claims.read_claim("c-fence")["owner"]["agent"], "succ-1")
+
+                # Already-Archived: True owner recovery into succ-2 (epoch 3)
+                cfg_ep2 = copy.deepcopy(cfg)
+                cfg_ep2["aliases"] = {"succ-1": "pilot", "succ-2": "pilot"}
+                cfg_ep2["roles"]["pilot"]["successors"] = [{"host": "h1", "server": "s1", "agent": "succ-2"}]
+                with patch.object(coord, "config", return_value=cfg_ep2):
+                    rec_arch = handoff_mod.recover(
+                        {"role_id": "pilot", "next_owner": {"host": "h1", "server": "s1", "agent": "succ-2"}, "attempt_id": "sc6-arch"},
+                        cfg=cfg_ep2,
+                        native_call=fake_native,
+                        users=lambda _p: [],
+                        protocol=rec_proto,
+                    )
+                    self.assertEqual(rec_arch["status"], "recovered")
+                    self.assertEqual(rec_arch["role"]["record"]["ownership_epoch"], 3)
+
+                    # --retire refuses a resource-bound role, refuses resource-free role with unprocessed inbox unless abandon_unprocessed=True, then retires cleanly
+                    with self.assertRaisesRegex(coord.CoordinationError, "BOUND_RESOURCES_BLOCK_RETIRE"):
+                        handoff_mod.recover(
+                            {"role_id": "pilot", "retire": True, "attempt_id": "sc6-retire-bound"},
+                            cfg=cfg_ep2,
+                            native_call=fake_native,
+                            users=lambda _p: [],
+                            protocol=rec_proto,
+                        )
+                    state_box["rec"] = {
+                        "role_id": "pilot_rf",
+                        "generation": "g1",
+                        "owner": {"host": "h1", "server": "s1", "agent": "succ-2"},
+                        "ownership_epoch": 1,
+                        "state": "active",
+                        "bindings": [],
+                    }
+                    cfg_rf = copy.deepcopy(cfg_ep2)
+                    cfg_rf["roles"]["pilot_rf"] = {"controller": True, "controlled_pilot": True, "resource_free": True, "wake": True}
+                    cfg_rf["claims"] = {}
+                    cfg_rf["aliases"] = {"succ-2": "pilot_rf"}
+                    with patch.object(coord, "config", return_value=cfg_rf):
+                        with self.assertRaisesRegex(coord.CoordinationError, "UNPROCESSED_INBOX_BLOCKS_RETIRE"):
+                            handoff_mod.recover(
+                                {"role_id": "pilot_rf", "retire": True, "attempt_id": "sc6-retire-blk"},
+                                cfg=cfg_rf,
+                                native_call=fake_native,
+                                users=lambda _p: [],
+                                protocol=rec_proto,
+                            )
+                        retired = handoff_mod.recover(
+                            {"role_id": "pilot_rf", "retire": True, "abandon_unprocessed": True, "attempt_id": "sc6-retire-ok"},
+                            cfg=cfg_rf,
+                            native_call=fake_native,
+                            users=lambda _p: [],
+                            protocol=rec_proto,
+                        )
+                        self.assertEqual(retired["status"], "retired")
+                        self.assertEqual(retired["role"]["record"]["state"], "retired")
+                        self.assertFalse(retired["role"]["record"]["controller"])
 
             # Scenario 4: Enrolled ade-self-session full lifecycle (handoff --quiesced -> accept -> finish -> ade_send_guard redirect)
             p1 = "11111111-1111-4111-8111-111111111111"
@@ -490,18 +596,19 @@ class SyntheticScaleQATests(unittest.TestCase):
                 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 srv.bind(str(sock))
                 srv.listen(2)
-                self.addCleanup(srv.close)
+                try:
+                    def drop_eof():
+                        c, _ = srv.accept()
+                        c.recv(4096)
+                        c.close()
 
-                def drop_eof():
-                    c, _ = srv.accept()
-                    c.recv(4096)
-                    c.close()
-
-                t_srv = threading.Thread(target=drop_eof, daemon=True)
-                t_srv.start()
-                with self.assertRaisesRegex(coord.CoordinationError, "UNKNOWN_COORDINATION_OUTCOME"):
-                    coord.call("role get", {"role_id": "pilot"}, cfg=cfg)
-                t_srv.join(timeout=2)
+                    t_srv = threading.Thread(target=drop_eof, daemon=True)
+                    t_srv.start()
+                    with self.assertRaisesRegex(coord.CoordinationError, "UNKNOWN_COORDINATION_OUTCOME"):
+                        coord.call("role get", {"role_id": "pilot"}, cfg=cfg)
+                    t_srv.join(timeout=2)
+                finally:
+                    srv.close()
 
             # Scenario 10: Paseo plugin hooks & compiler/evaluator smoke contract verification
             hook_src = (REPO / "plugins/ade-coord/server/hook.mjs").read_text()

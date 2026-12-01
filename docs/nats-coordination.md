@@ -297,7 +297,16 @@ authorized by merely installing this package.
 A distributable source bundle preserves root `bin/`, `lib/ade-coord/` including
 Linux-CI-resolved pure JavaScript `node_modules`, and `plugins/ade-coord/`.
 Python derives this root from its real path; the plugin uses relative bin paths.
-`ADE_COORD_NODE` can choose a supported Node binary (otherwise PATH node).
+`ADE_COORD_NODE` (or private config `node_binary`) can choose a supported Node binary
+(`>=22` with `node:sqlite`). When running under Electron (`process.versions.electron`)
+with no override, `resolveNodeInterpreter` prefers the first trusted standalone binary
+(`0o022 == 0`, executable, owned by root or current user, supporting `node:sqlite`) and
+sets `ELECTRON_RUN_AS_NODE=1`, `MALLOC_ARENA_MAX=2`, and `NODE_OPTIONS` (private config
+`node_options`, defaulting to `--max-old-space-size=64 --max-semi-space-size=2` so
+valid `<= 8 MiB` checkpoint / `16 MiB` IPC frames never OOM while keeping steady-state
+private RSS low). `daemon stats` also exposes `active_role_queues` alongside
+`deferred_busy_count`. Production Linux `nats-server` units should set `GOMEMLIMIT=44MiB`
+and `GOGC=50` to maintain `< 65 MiB` broker private RSS under multi-role bursts.
 No local npm build is required; root owns separate bundle/distribution CI.
 
 Bundled shim modules (2026-11-29): the bundle also carries `claude/hooks/archived_send_gate.py`, `claude/hooks/adversary_marker_gate.py` and `libexec/git-hooks/`, which `bin/ade-paseo-guard` and `bin/ade-gh-guard` import or install from beside themselves; without them the paseo guard ran the real paseo unguarded for enrolled agents. CI imports them from the extracted bundle and `tests/test_coord_bundle_guard_modules.py` checks the tar list.

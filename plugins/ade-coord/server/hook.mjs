@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, delimiter, isAbsolute } from "node:path";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import net from "node:net";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { resolveRuntimePaths } from "./runtime-paths.mjs";
 
 const BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
@@ -152,12 +152,31 @@ function verifyTrustedExecutable(candidate, realpathFn, statFn) {
 }
 
 const STANDALONE_NODE_PATHS = ["/opt/homebrew/bin/node", "/run/current-system/sw/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+const sqliteSupportCache = new Map();
 
-export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, realpathFn = realpathSync, statFn = statSync } = {}) {
-  if (!cfg?.node_binary && !env.ADE_COORD_NODE && execPath === process.execPath && Boolean(process.versions?.electron)) {
+function defaultNodeSupportsSqlite(realNodePath) {
+  if (sqliteSupportCache.has(realNodePath)) return sqliteSupportCache.get(realNodePath);
+  let supported = false;
+  try {
+    execFileSync(realNodePath, ["--input-type=module", "-e", "await import('node:sqlite')"], {
+      env: { PATH: "/usr/bin:/bin" },
+      stdio: "ignore",
+      timeout: 3000,
+    });
+    supported = true;
+  } catch {
+    supported = false;
+  }
+  sqliteSupportCache.set(realNodePath, supported);
+  return supported;
+}
+
+export function resolveNodeInterpreter(cfg, { execPath = process.execPath, env = process.env, versions = process.versions, realpathFn = realpathSync, statFn = statSync, supportsSqliteFn = defaultNodeSupportsSqlite } = {}) {
+  if (!cfg?.node_binary && !env.ADE_COORD_NODE && execPath === process.execPath && Boolean(versions?.electron)) {
     for (const candidatePath of STANDALONE_NODE_PATHS) {
       try {
-        return verifyTrustedExecutable(candidatePath, realpathFn, statFn);
+        const real = verifyTrustedExecutable(candidatePath, realpathFn, statFn);
+        if (supportsSqliteFn(real)) return real;
       } catch {}
     }
   }
@@ -364,7 +383,9 @@ export function contribute(server, deps = {}) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED_ENV.has(key) && key !== "ADE_COORD_PYTHON"));
     env.ELECTRON_RUN_AS_NODE = "1";
     env.MALLOC_ARENA_MAX = "2";
-    env.NODE_OPTIONS = cfg.node_options ?? "--max-old-space-size=28 --max-semi-space-size=2";
+    env.NODE_OPTIONS = (typeof cfg.node_options === "string" && cfg.node_options.trim())
+      ? cfg.node_options.trim()
+      : "--max-old-space-size=64 --max-semi-space-size=2";
     if (cfg._adeConfigPath) env.ADE_COORD_CONFIG = cfg._adeConfigPath;
     const daemonScript = deps.daemonPath ?? currentPaths.daemon;
     const launched = spawner(
