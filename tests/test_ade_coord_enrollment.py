@@ -489,6 +489,29 @@ class DynamicRegistryTests(unittest.TestCase):
             self.assertEqual(payload["agentId"], fake_worker)
             self.assertIn("POST_LAUNCH_FAIL", payload["coordAssignmentError"])
 
+    def test_empty_enrollment_marker_env_falls_back_to_default_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            default_marker = fake_home / ".local/state/ade-coord/enrollment.json"
+            default_marker.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file, _marker, _state = _make_cfg(
+                root,
+                static_roles={"r_fallback": {"controller": True}},
+            )
+            default_marker.write_text(json.dumps({"config": str(cfg_file)}))
+
+            with patch.dict(os.environ, {"HOME": str(fake_home), "ADE_COORD_CONFIG": "", "ADE_COORD_ENROLLMENT_MARKER": ""}):
+                loaded = coord.config()
+                self.assertEqual(loaded["generation"], "g1")
+                res = coord.call("daemon stats", {})
+                self.assertEqual(res, {"running": False})
+
+            missing_marker = root / "missing-enrollment.json"
+            with patch.dict(os.environ, {"HOME": str(fake_home), "ADE_COORD_CONFIG": str(cfg_file), "ADE_COORD_ENROLLMENT_MARKER": str(missing_marker)}):
+                with self.assertRaisesRegex(coord.CoordinationError, "EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED"):
+                    coord.call("daemon stats", {})
+
 
 if __name__ == "__main__":
     unittest.main()

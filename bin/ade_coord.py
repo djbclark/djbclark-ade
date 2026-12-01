@@ -242,7 +242,7 @@ def _merge_enrolled_registry(value):
 
 def config(*, include_registry=True):
     path = os.environ.get("ADE_COORD_CONFIG")
-    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
+    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER") or str(Path.home() / ".local/state/ade-coord/enrollment.json"))
     if not path:
         if marker.exists():
             try:
@@ -430,7 +430,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         return {"running": False, "enrolled": False}
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
-    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
+    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER") or str(Path.home() / ".local/state/ade-coord/enrollment.json"))
     if not marker.is_file():
         raise CoordinationError("EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED")
     if not _retirement_proof and (command in ("role transfer", "role recover-transfer", "role retire") or (command == "role transition" and request.get("state") != "draining")):
@@ -750,7 +750,7 @@ def remember_enrollment():
     cfg = config()
     if not cfg or not os.environ.get("ADE_COORD_CONFIG"):
         raise CoordinationError("EXPLICIT_CONFIG_REQUIRED")
-    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
+    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER") or str(Path.home() / ".local/state/ade-coord/enrollment.json"))
     marker.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     import tempfile
     fd, temp = tempfile.mkstemp(dir=marker.parent)

@@ -20,7 +20,7 @@ function configuration() {
   let file = process.env.ADE_COORD_CONFIG;
   if (!file) {
     try {
-      file = JSON.parse(readFileSync(process.env.ADE_COORD_ENROLLMENT_MARKER ?? join(homedir(), ".local/state/ade-coord/enrollment.json"), "utf8")).config;
+      file = JSON.parse(readFileSync(process.env.ADE_COORD_ENROLLMENT_MARKER || join(homedir(), ".local/state/ade-coord/enrollment.json"), "utf8")).config;
     } catch (error) {
       if (error.code === "ENOENT") return null;
       throw new Error("ADE enrollment marker unavailable");
