@@ -278,6 +278,201 @@ class DynamicRegistryTests(unittest.TestCase):
                     self.assertEqual(rc3, 0)
                     self.assertEqual(json.loads(c_plain.read_text())["coordination"], {"role_id": "lead_paseo", "generation": "g1"})
 
+    def test_adversary_regressions_static_policy_owner_checks_inbox_and_mode_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file, marker, state = _make_cfg(
+                root,
+                static_roles={
+                    "static_pilot": {
+                        "controller": True,
+                        "controlled_pilot": True,
+                        "resource_free": True,
+                        "successors": [{"host": "h1", "server": "s1", "agent": "succ-1"}],
+                    },
+                },
+                static_aliases={"lead-static": "static_pilot"},
+                static_claims={"static-c": {"role_id": "static_pilot", "resources": [str(root / "wt-static")]}},
+            )
+            env = {
+                **os.environ,
+                "ADE_COORD_CONFIG": str(cfg_file),
+                "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+                "PASEO_AGENT_ID": "other-agent",
+            }
+            reg_path = state / "enrolled_registry.json"
+            reg_path.write_text(json.dumps({
+                "version": 1,
+                "generation": "g1",
+                "roles": {
+                    "static_pilot": {
+                        "controller": True,
+                        "controlled_pilot": False,
+                        "resource_free": False,
+                        "successors": [],
+                        "owner": {"host": "h1", "server": "s1", "agent": "lead-static"},
+                        "state": "active",
+                        "ownership_epoch": 2,
+                    },
+                    "remote_role": {
+                        "owner": {"host": "remote-host", "server": "remote-srv", "agent": "rem-1"},
+                        "state": "active",
+                    },
+                },
+                "aliases": {},
+                "assignments": {},
+                "claims": {
+                    "remote-claim": {
+                        "role_id": "remote_role",
+                        "resources": ["/some/shared/path"],
+                        "owner": {"host": "remote-host", "server": "remote-srv", "agent": "rem-1"},
+                    },
+                },
+            }))
+            with patch.dict(os.environ, env):
+                merged = coord.config()
+                # Static policy fields preserved over dynamic values (I.1/I.2); runtime fields updated
+                self.assertIs(merged["roles"]["static_pilot"]["controlled_pilot"], True)
+                self.assertIs(merged["roles"]["static_pilot"]["resource_free"], True)
+                self.assertEqual(merged["roles"]["static_pilot"]["ownership_epoch"], 2)
+                # Remote host claim filtered out locally (I.6)
+                self.assertNotIn("remote-claim", merged["claims"])
+
+                # update_role_policy refuses non-owner (I.2) and refuses mutating static fields
+                with patch.object(coord, "snapshot", return_value={
+                    "record": {
+                        "role_id": "static_pilot",
+                        "generation": "g1",
+                        "state": "active",
+                        "ownership_epoch": 1,
+                        "owner": {"host": "h1", "server": "s1", "agent": "lead-static"},
+                    },
+                    "revision": 1,
+                }):
+                    with self.assertRaisesRegex(coord.CoordinationError, "CURRENT_OWNER_REQUIRED"):
+                        coord.update_role_policy({"role_id": "static_pilot", "wake": True})
+                    with patch.dict(os.environ, {**env, "PASEO_AGENT_ID": "lead-static"}):
+                        with self.assertRaisesRegex(coord.CoordinationError, "STATIC_POLICY_IMMUTABLE"):
+                            coord.update_role_policy({"role_id": "static_pilot", "controlled_pilot": False})
+
+                # inbox_ack with disposition='rejected' works for unassigned report without failing
+                with (
+                    patch.dict(os.environ, {**env, "PASEO_AGENT_ID": "lead-static"}),
+                    patch.object(coord, "snapshot", return_value={
+                        "record": {
+                            "role_id": "static_pilot",
+                            "generation": "g1",
+                            "state": "active",
+                            "ownership_epoch": 1,
+                            "owner": {"host": "h1", "server": "s1", "agent": "lead-static"},
+                        },
+                        "revision": 1,
+                    }),
+                    patch.object(coord, "call", side_effect=[
+                        {"record": {"report": {"role_id": "static_pilot", "message_id": "bad-msg", "payload": {"sender": "rogue"}}}},
+                        {"status": "processed", "role_id": "static_pilot", "message_id": "bad-msg", "disposition": "rejected", "revision": 9},
+                    ]),
+                ):
+                    rej = coord.inbox_ack({"role_id": "static_pilot", "message_id": "bad-msg", "disposition": "rejected"})
+                    self.assertEqual(rej["disposition"], "rejected")
+
+                # 0o022 mode check refuses group/world-writable enrolled_registry.json (II.1)
+                os.chmod(reg_path, 0o660)
+                with self.assertRaisesRegex(coord.CoordinationError, "INVALID_ENROLLMENT_OR_GENERATION"):
+                    coord.config()
+                os.chmod(reg_path, 0o600)
+
+    def test_ade_claims_bind_role_rolls_back_created_claim_on_bind_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file, marker, _state = _make_cfg(root, static_roles={"lead_paseo": {"controller": True}}, static_aliases={"lead-1": "lead_paseo"})
+            wt = root / "wt-fail"
+            wt.mkdir()
+            ade_state = root / "ade_state"
+            claims_dir = ade_state / "claims"
+            env = {
+                **os.environ,
+                "ADE_COORD_CONFIG": str(cfg_file),
+                "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+                "ADE_STATE_DIR": str(ade_state),
+                "PASEO_AGENT_ID": "lead-1",
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch.object(claims, "worktree_defaults", return_value=("feat/x", "a" * 40)),
+                patch.object(coord, "bind_resources", side_effect=coord.CoordinationError("CONFLICT")),
+            ):
+                rc = claims._cli(["new", "--id", "c-rollback", "--path", str(wt), "--no-pointer", "--bind-role", "lead_paseo", "--owner-agent", "lead-1"])
+                self.assertEqual(rc, 2)
+                self.assertFalse((claims_dir / "c-rollback.json").exists())
+
+    def test_ade_worker_run_on_behalf_of_lead_and_post_launch_assign_error_still_exits_zero(self):
+        import importlib.machinery
+        import importlib.util
+        from io import StringIO
+        spec = importlib.util.spec_from_loader(
+            "ade_worker_run_mod",
+            importlib.machinery.SourceFileLoader("ade_worker_run_mod", str(ROOT / "bin/ade-worker-run")),
+        )
+        awr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(awr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file, marker, _state = _make_cfg(
+                root,
+                static_roles={"lead_paseo": {"controller": True}},
+                static_aliases={"lead-uuid-1": "lead_paseo"},
+            )
+            fake_worker = "99999999-9999-4999-8999-999999999999"
+            fake_lead = "11111111-1111-4111-8111-111111111111"
+            fake_coord = type("FakeCoord", (), {
+                "CoordinationError": coord.CoordinationError,
+                "role_for": staticmethod(lambda _lead: "lead_paseo"),
+                "snapshot": staticmethod(lambda _role: {
+                    "record": {"owner": {"host": "h1", "server": "s1", "agent": fake_lead}, "state": "active"},
+                    "revision": 1,
+                }),
+                "config": staticmethod(lambda: {"identity": {"host": "h1", "server": "s1"}}),
+                "assign_worker": staticmethod(lambda *a, **kw: (_ for _ in ()).throw(coord.CoordinationError("POST_LAUNCH_FAIL"))),
+            })()
+            opts = type("Opts", (), {
+                "lead": fake_lead,
+                "slice": "w1",
+                "on_behalf_of_lead": True,
+                "brief_file": None,
+                "mcp": [],
+                "no_footer": False,
+                "placement": "worker",
+                "window_middle": "workers",
+                "cwd": str(ROOT),
+                "repo": "djbclark-ade",
+                "worktree": None,
+            })()
+            fake_win = {"workspaceId": "wks_12345678", "name": "WORKER djbclark-ade (workers)", "cwd": str(ROOT)}
+            stdout = StringIO()
+            with (
+                patch.dict(os.environ, {"ADE_WORKER_RUN_STATE": str(root / "wr")}),
+                patch.object(awr, "_coord", return_value=fake_coord),
+                patch.object(awr, "check_caller"),
+                patch.object(awr, "preflight_mode", side_effect=lambda rest: rest),
+                patch.object(awr, "find_window", return_value=awr.Found(fake_win, None, True, "WORKER", "djbclark-ade", "workers")),
+                patch.object(awr, "register_window"),
+                patch.object(awr, "state_file", return_value=None),
+                patch.object(awr, "agent_cwd", return_value=str(ROOT)),
+                patch.object(awr, "reserve_report", return_value=(1, 1)),
+                patch.object(awr, "paseo", return_value=(0, json.dumps({"agentId": fake_worker, "workspaceId": "wks_12345678"}), "")),
+                patch.object(awr, "run_ok"),
+                patch.object(awr, "lock_for", return_value=None),
+                patch.object(awr, "footer_report_paths", return_value={"report": str(root / "r.md"), "done": str(root / "r.md.done"), "inbox": str(root / "i"), "replies": str(root / "p")}),
+                patch("sys.stdout", stdout),
+            ):
+                rc = awr.launch(opts, ["--provider", "claude/sonnet", "--no-wait", "Work in " + str(ROOT)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["agentId"], fake_worker)
+            self.assertIn("POST_LAUNCH_FAIL", payload["coordAssignmentError"])
+
 
 if __name__ == "__main__":
     unittest.main()

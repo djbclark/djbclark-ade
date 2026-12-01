@@ -118,6 +118,26 @@ runs this bounded pass at startup and every 30 seconds, coalescing concurrent
 passes per role. This is machine work, not recurring model prompts. Opt-in wake:true now enables coalesced notifications under the ownership/archive
 fence; it defaults off until pilot approval. Durable inbox remains the truth and
 queued notifications never mean intake or processing. Goal completion still
+
+## Stream-backed dynamic enrollment and worker inbox
+
+For dynamically managed projects, operator static JSON provides the trust anchor
+(`generation`, `generation_manifest`, `state_dir`, `identity`), while JetStream
+subjects under `ade.v1.{role,alias,assignment,assignment_worker,claim}.>` carry
+shared dynamic enrollments atomically via JetStream guard batches and project into
+the local read cache `<state_dir>/enrolled_registry.json` serialized by
+`<state_dir>/registry.lock`. Static operator policy keys (`controlled_pilot`,
+`resource_free`, `successors`, static aliases/assignments/claims) cannot be widened
+or overridden dynamically, and remote-host claim bindings stay host-scoped so they
+never block unrelated local legacy claims (`/` and `$HOME` bindings are refused).
+
+New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
+- `role enroll`: atomically creates an active role and owner alias (`ade.v1.role.<r>`, `ade.v1.alias.<a>`).
+- `role update-policy`: updates dynamic role policy fields (`controller`, `wake`, `controlled_pilot`, `resource_free`, `bindings`, `successors`) under current active owner check without mutating static role configuration.
+- `role assign-worker` / `assignment bind` and `assignment get`: binds a worker's stable `{msg_id}` (generated automatically by `bin/ade-worker-run` into `Footer values:` as `{msg_id}`, with offline fallback queueing in `<state_dir>/pending_assignments.json` when disconnected and automatic flush on daemon heartbeat); atomically enforces one active role per worker via `ade.v1.assignment_worker.<w>`.
+- `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
+- `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
+- `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages (which remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
 requires approved live pilot/controller evidence, not this source alone.
 
 ## Read-only configured agent relationships

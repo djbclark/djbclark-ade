@@ -3357,20 +3357,21 @@ def _cli(argv: Sequence[str]) -> int:
             repo_origin = a.repo_origin.strip()
             if not repo_origin and ws_new is not None and _same_path(ws_new.root, a.path):
                 repo_origin = _config_origin(_common_dir(ws_new.gitdir))
+            coord_cfg = None
+            coord_mod = None
+            res_path = None
+            if a.bind_role:
+                coord_mod = _coord()
+                coord_cfg = coord_mod.config()
+                if not coord_cfg:
+                    raise ValueError("NATS coordination enrollment config required for --bind-role")
+                res_path = str(Path(a.path).resolve())
             for attempt in range(4):
                 claim_id = a.id if a.id is not None else generate_claim_id(a.path)
                 c = make_claim(id=claim_id, path=a.path, branch=branch, base_sha=base_sha, repo_origin=repo_origin,
                                owner_record=owner_record, owner_session=owner_session, owner_agent=owner_agent,
                                owner_model=a.owner_model, lead=a.lead, allow=a.allow, role=a.role, purpose=a.purpose,
                                created_by=a.created_by, inherited_dirt_patch=a.inherited_dirt_patch, ttl_hours=a.ttl)
-                if a.bind_role:
-                    coord_mod = _coord()
-                    cfg_coord = coord_mod.config()
-                    if not cfg_coord:
-                        raise ValueError("NATS coordination enrollment config required for --bind-role")
-                    res_path = str(Path(a.path).resolve())
-                    coord_mod.bind_resources(a.bind_role, claim_id, [res_path], cfg=cfg_coord)
-                    c["coordination"] = {"role_id": a.bind_role, "generation": cfg_coord["generation"]}
                 try:
                     target = create_claim(c, pointer_for=None if a.no_pointer else a.path)
                 except ClaimExists as e:
@@ -3379,6 +3380,26 @@ def _cli(argv: Sequence[str]) -> int:
                     if attempt == 3:
                         raise
                     continue
+                if a.bind_role:
+                    try:
+                        coord_mod.bind_resources(a.bind_role, claim_id, [res_path], cfg=coord_cfg)
+                        with _claims_lock():
+                            latest = read_claim(claim_id)
+                            if latest is None:
+                                raise ValueError(f"claim {claim_id!r} vanished during binding")
+                            latest["coordination"] = {"role_id": a.bind_role, "generation": coord_cfg["generation"]}
+                            write_claim(latest)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            with _claims_lock():
+                                cf = claim_file(claim_id)
+                                if cf.exists():
+                                    cf.unlink()
+                                if not a.no_pointer and ws_new is not None:
+                                    pf = pointer_file(ws_new.gitdir)
+                                    if pf.is_file():
+                                        pf.unlink()
+                        raise
                 break
             held = (os.environ.get("ADE_CLAIM_ID") or "").strip()
             if held and held != c["id"]:
@@ -3417,11 +3438,17 @@ def _cli(argv: Sequence[str]) -> int:
             if not cfg_coord:
                 raise ValueError("NATS coordination enrollment config required for reconcile-binding")
             with _claims_lock():
-                c = read_claim(a.id)
-                if c is None or shown_state(c) != "active":
+                c_init = read_claim(a.id)
+                if c_init is None or shown_state(c_init) != "active":
                     raise ValueError(f"no active claim {a.id!r}")
-                res_path = str(Path(c["path"]).resolve())
-                coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord)
+                res_path = str(Path(c_init["path"]).resolve())
+            coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord)
+            with _claims_lock():
+                c = read_claim(a.id)
+                if c is None or shown_state(c) != "active" or str(Path(c["path"]).resolve()) != res_path:
+                    with contextlib.suppress(Exception):
+                        coord_mod.bind_resources(a.role, a.id, [res_path], cfg=cfg_coord, revoked=True)
+                    raise ValueError(f"claim {a.id!r} changed or became inactive during binding")
                 c["coordination"] = {"role_id": a.role, "generation": cfg_coord["generation"]}
                 write_claim(c)
             print(json.dumps({"id": c["id"], "coordination": c["coordination"]}))

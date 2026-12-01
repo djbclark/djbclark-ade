@@ -96,7 +96,7 @@ def _registry_lock(state_dir):
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
     dir_path.mkdir(parents=True, mode=0o700, exist_ok=True)
     dst = os.lstat(dir_path)
-    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.geteuid():
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode) or (dst.st_mode & 0o022) or dst.st_uid != os.geteuid():
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
     lock_path = dir_path / "registry.lock"
     deadline = time.monotonic() + 5.0
@@ -140,19 +140,35 @@ def _registry_lock(state_dir):
 
 
 def _merge_enrolled_registry(value):
-    reg_path = Path(value["state_dir"]) / "enrolled_registry.json"
+    dir_path = Path(value["state_dir"])
+    try:
+        dst = os.lstat(dir_path)
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode) or (dst.st_mode & 0o022) or dst.st_uid not in (0, os.geteuid()):
+            raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
+    except FileNotFoundError:
+        return value
+    except CoordinationError:
+        raise
+    except OSError:
+        raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
+    reg_path = dir_path / "enrolled_registry.json"
     try:
         lst = os.lstat(reg_path)
     except FileNotFoundError:
         return value
     except OSError:
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_uid not in (0, os.geteuid()):
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_mode & 0o022) or lst.st_uid not in (0, os.geteuid()):
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
     fd = os.open(reg_path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_mode & 0o022) or fst.st_uid not in (0, os.geteuid()):
+            raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             reg = json.load(fh)
+    except CoordinationError:
+        raise
     except Exception:
         raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
     if (
@@ -167,7 +183,15 @@ def _merge_enrolled_registry(value):
         _safe_token(role_id)
         if not isinstance(dyn_role, dict):
             raise ValueError()
-        roles[role_id] = {**roles[role_id], **dyn_role} if isinstance(roles.get(role_id), dict) else dict(dyn_role)
+        if role_id in value["roles"]:
+            st_role = value["roles"][role_id]
+            merged = {**dyn_role, **st_role}
+            for rt_k in ("owner", "state", "ownership_epoch"):
+                if rt_k in dyn_role:
+                    merged[rt_k] = dyn_role[rt_k]
+            roles[role_id] = merged
+        else:
+            roles[role_id] = dict(dyn_role)
     aliases = {**value["aliases"]}
     for agent_id, role_id in reg["aliases"].items():
         _safe_token(agent_id)
@@ -194,6 +218,7 @@ def _merge_enrolled_registry(value):
                 raise ValueError()
         assignments[worker_id] = dict(assign_meta)
     claims = {**value["claims"]}
+    ident = value.get("identity") or {}
     for claim_id, claim_meta in reg["claims"].items():
         _safe_token(claim_id)
         if (
@@ -207,11 +232,15 @@ def _merge_enrolled_registry(value):
         _safe_token(claim_meta["role_id"])
         if claim_id in value["claims"] and value["claims"][claim_id].get("role_id") != claim_meta["role_id"]:
             raise ValueError()
+        c_owner = claim_meta.get("owner") or roles.get(claim_meta["role_id"], {}).get("owner")
+        if isinstance(c_owner, dict) and ident:
+            if c_owner.get("host") != ident.get("host") or c_owner.get("server") != ident.get("server"):
+                continue
         claims[claim_id] = dict(claim_meta)
     return {**value, "roles": roles, "aliases": aliases, "assignments": assignments, "claims": claims}
 
 
-def config():
+def config(*, include_registry=True):
     path = os.environ.get("ADE_COORD_CONFIG")
     marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER", str(Path.home() / ".local/state/ade-coord/enrollment.json")))
     if not path:
@@ -231,7 +260,8 @@ def config():
             raise ValueError()
         if not Path(value["state_dir"]).is_absolute() or not Path(value["generation_manifest"]).is_absolute() or set(value["identity"]) != {"host", "server"}:
             raise ValueError()
-        value = _merge_enrolled_registry(value)
+        if include_registry:
+            value = _merge_enrolled_registry(value)
         for binding in value["claims"].values():
             if binding["role_id"] not in value["roles"] or not binding["resources"] or not all(isinstance(path,str) and Path(path).is_absolute() for path in binding["resources"]):
                 raise ValueError()
@@ -873,6 +903,18 @@ def _atomic_write_private(path, payload_text):
                 os.unlink(temp)
 
 
+def _verify_private_regular_file(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or st.st_uid not in (0, os.geteuid()):
+        raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
+    return True
+
+
 def queue_pending_assignment(cfg, role_id, worker_id, message_id):
     _safe_token(role_id)
     _safe_token(worker_id)
@@ -880,9 +922,7 @@ def queue_pending_assignment(cfg, role_id, worker_id, message_id):
     with _registry_lock(cfg["state_dir"]):
         path = _pending_assignments_path(cfg)
         items = []
-        if path.exists():
-            if path.is_symlink() or not path.is_file():
-                raise CoordinationError("INVALID_ENROLLMENT_OR_GENERATION")
+        if _verify_private_regular_file(path):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, list):
@@ -908,9 +948,11 @@ def queue_pending_assignment(cfg, role_id, worker_id, message_id):
 
 def flush_pending_assignments(cfg):
     path = _pending_assignments_path(cfg)
-    if not path.is_file() or path.is_symlink():
+    if not _verify_private_regular_file(path):
         return 0
     with _registry_lock(cfg["state_dir"]):
+        if not _verify_private_regular_file(path):
+            return 0
         try:
             items = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
@@ -940,12 +982,13 @@ def flush_pending_assignments(cfg):
             try:
                 latest = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
-                latest = []
-            next_items = [
-                e for e in (latest if isinstance(latest, list) else [])
-                if (e.get("role_id"), e.get("worker_id"), e.get("message_id")) not in done_keys
-            ]
-            _atomic_write_private(path, json.dumps(next_items, indent=2) + "\n")
+                latest = None
+            if isinstance(latest, list):
+                next_items = [
+                    e for e in latest
+                    if (e.get("role_id"), e.get("worker_id"), e.get("message_id")) not in done_keys
+                ]
+                _atomic_write_private(path, json.dumps(next_items, indent=2) + "\n")
     return flushed
 
 
@@ -979,16 +1022,28 @@ def enroll_role(request, *, cfg=None):
 
 
 def update_role_policy(request, *, cfg=None):
+    explicit_cfg = cfg
     cfg = cfg or config()
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
+    static_cfg = config(include_registry=False) if explicit_cfg is None else explicit_cfg
     role_id = _safe_token(request.get("role_id"))
     current = snapshot(role_id, cfg=cfg)
+    owner = current["record"]["owner"]
+    if owner["host"] != cfg["identity"]["host"] or owner["server"] != cfg["identity"]["server"]:
+        raise CoordinationError("CURRENT_OWNER_REQUIRED")
+    actor = os.environ.get("PASEO_AGENT_ID")
+    if actor and owner["agent"] != actor:
+        raise CoordinationError("CURRENT_OWNER_REQUIRED")
     patch = {k: v for k, v in request.items() if k in {"controller", "wake", "controlled_pilot", "resource_free", "bindings", "successors"}}
+    if isinstance(static_cfg.get("roles"), dict) and role_id in static_cfg["roles"]:
+        for protected in ("controller", "wake", "controlled_pilot", "resource_free", "successors"):
+            if protected in patch:
+                raise CoordinationError("STATIC_POLICY_IMMUTABLE")
     return call("role update-policy", {"snapshot": current, **patch}, cfg=cfg)
 
 
-def assign_worker(role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False):
+def assign_worker(role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False, expected_owner=None):
     cfg = cfg or config()
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
@@ -1000,7 +1055,7 @@ def assign_worker(role_id, worker_id, message_id=None, *, cfg=None, allow_queue=
         owner = current["record"]["owner"]
         if owner["host"] != cfg["identity"]["host"] or owner["server"] != cfg["identity"]["server"]:
             raise CoordinationError("REMOTE_OWNER_REQUIRES_REMOTE_ASSIGNMENT")
-        actor = os.environ.get("PASEO_AGENT_ID")
+        actor = expected_owner or os.environ.get("PASEO_AGENT_ID")
         if actor and owner["agent"] != actor:
             raise CoordinationError("CURRENT_OWNER_REQUIRED")
         return call("role assign-worker", {"snapshot": current, "worker_id": worker_id, "message_id": msg_id}, cfg=cfg)
@@ -1096,5 +1151,6 @@ def inbox_ack(request, *, cfg=None):
     record = call("report status", {"role_id": role_id, "message_id": msg_id}, cfg=cfg)
     if not record:
         raise CoordinationError("REPORT_NOT_FOUND")
-    _validate_report_or_fetch_assignment(record["record"]["report"], role_id, cfg)
+    if disposition != "rejected":
+        _validate_report_or_fetch_assignment(record["record"]["report"], role_id, cfg)
     return call("inbox ack", {"snapshot": current, "authority": authority(current), "message_id": msg_id, "disposition": disposition}, cfg=cfg)
