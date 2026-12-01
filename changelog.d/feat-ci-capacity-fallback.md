@@ -1,0 +1,3 @@
+### Added
+
+- `bin/ci_capacity_fallback.py`, `bin/ci-capacity-fallback`, `config/ci-capacity.toml`, `bin/load-watch ci fallback`: shared CI runner capacity fallback router classifying zero-step runner acquisition exhaustion separately from test failures, capping initial hosted retries per exact `(repo, head_sha, job)`, predicting local UI impact for isolated local VM admission with optional user-chosen app closures (never auto-quitting), enforcing 5-minute cooldown + final hosted attempt, and gating unattended WarpBuild fallback behind `approval-gate` (`load-watch-ci-warpbuild-fallback`) scope, expiry, budget, and dedup checks with zero secret reads or token logging (#1140)
