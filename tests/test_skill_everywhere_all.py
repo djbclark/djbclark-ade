@@ -1533,6 +1533,15 @@ def test_global_hygiene_flags_and_migrates_collie_materialize_and_dangling_bg(ca
     gemini_file.parent.mkdir(parents=True)
     gemini_file.write_text("<!-- collie-materialize: stale -->\nstale ~/ops/site-private-djbclark/bin/bg\n")
 
+    # Respect SKILL_EVERYWHERE_ONLY target selection: claude-only leaves codex/gemini instruction files alone.
+    env["SKILL_EVERYWHERE_ONLY"] = "claude"
+    r_claude_check = run(catalog, "--check", "--all")
+    assert r_claude_check.returncode == 0
+    assert "stale collie-materialize copy still present" not in r_claude_check.stderr
+    assert run(catalog, "--adopt-legacy-links", "--all").returncode == 0
+    assert not codex_file.is_symlink() and not gemini_file.is_symlink()
+    env["SKILL_EVERYWHERE_ONLY"] = "codex,gemini"
+
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
     bg_link = local_bin / "bg"

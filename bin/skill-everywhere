@@ -934,7 +934,11 @@ global_hygiene_step() {
   do
     [[ -n $cand && -f $cand ]] && { home_agents=$cand; break; }
   done
-  for f in "${CODEX_HOME:-$HOME/.codex}/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
+  local pair target
+  for pair in "codex:${CODEX_HOME:-$HOME/.codex}/AGENTS.md" "gemini:$HOME/.gemini/GEMINI.md"; do
+    target="${pair%%:*}"
+    f="${pair#*:}"
+    wanted "$target" || continue
     [[ ! -L $f && -f $f ]] || continue
     firstline="$(ghead -1 -- "$f" 2>/dev/null || true)"
     [[ $firstline == *"<!-- collie-materialize:"* ]] || continue
