@@ -610,3 +610,58 @@ def test_r2_hardening_terminal_scrubbing_abs_local_file_and_scan_dir_fifo_with_f
     assert rc_fifo == 0
     assert any("pipe.md: not readable" in s for s in d_fifo["skipped"])
 
+
+def test_false_positive_classes_migration_data_path_provider_and_doc_relative(tmp_path, monkeypatch):
+    """Dann 11 triage of PR #1117 on techno-euphora: 4 false-positive classes must stay clean while real hits warn."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    repo = tmp_path / "consumer"
+    write(repo, "tools/peer-comms/docs/DESIGN.md", "# Design\n")
+    write(repo, "tools/peer-comms/bin/peer-link", "#!/bin/sh\n")
+    write(repo, "tools/shared/guide.md", "# Shared\n")
+    doc = write(
+        repo,
+        "tools/peer-comms/install/README.md",
+        "\n".join([
+            "# Install & Migration",
+            # Class 1: migration / historical / pre-retirement dated records -> `retired` (0 warnings).
+            "Migrating Grok Bot from `acp-run` to `peer-link`.",
+            "This seat formerly ran `omp` and previously used `web-get`.",
+            "On 2026-10-10 the experiment ran `acp-run` against a test model.",
+            # Post-retirement date without historical wording STILL warns!
+            "As of 2026-11-20 run `acp-run` for tasks.",
+            # Class 2: XDG / home dotfile data dirs -> `external` (0 warnings).
+            "Back up `~/.local/share/opencode` and `~/.config/opencode`.",
+            # Class 3: live Paseo provider context for `opencode` -> `external` (0 warnings); bare TUI STILL warns!
+            "Paseo `paseo-set-model` refuses a cross-provider switch from `cline` to `opencode`.",
+            "Launch the `opencode` TUI for coding.",
+            # Class 4: doc-relative & enclosing-subproject paths inside --root -> `resolved` (0 warnings); stale STILL warns!
+            "See `docs/DESIGN.md`, `bin/peer-link`, and `../../shared/guide.md`.",
+            "Stale `docs/topology.md` does not exist anywhere.",
+            "",
+        ]),
+    )
+
+    rc, d = lint(repo, "--check-refs", "--refs-only", doc)
+    assert rc == 0
+    ret_f = checks(d, "retired-toolchain-ref")
+    unres_f = checks(d, "unresolved-ref")
+    # Only post-retirement `acp-run` (line 5) and bare TUI `opencode` (line 8) warn as retired-toolchain-ref.
+    assert [(f["line"], "acp-run" in f["detail"] or "opencode" in f["detail"]) for f in ret_f] == [(5, True), (8, True)]
+    # Only genuinely missing `docs/topology.md` (line 10) warns as unresolved-ref.
+    assert len(unres_f) == 1 and unres_f[0]["line"] == 10 and "docs/topology.md" in unres_f[0]["detail"]
+    # Verify exact categories on the non-warning items.
+    by_ref = {(r["line"], r["ref"]): r["category"] for r in d["refs"]["items"]}
+    assert by_ref[(2, "acp-run")] == "retired"
+    assert by_ref[(3, "omp")] == "retired"
+    assert by_ref[(3, "web-get")] == "retired"
+    assert by_ref[(4, "acp-run")] == "retired"
+    assert by_ref[(6, "~/.local/share/opencode")] == "external"
+    assert by_ref[(6, "~/.config/opencode")] == "external"
+    assert by_ref[(7, "opencode")] == "external"
+    assert by_ref[(9, "docs/DESIGN.md")] == "resolved"
+    assert by_ref[(9, "bin/peer-link")] == "resolved"
+    assert by_ref[(9, "../../shared/guide.md")] == "resolved"
+
