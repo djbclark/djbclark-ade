@@ -304,11 +304,12 @@ and adds memory (`bin/route_adjust.py`; state and change log in `~/.local/state/
 
 Method, per kind. The kind's last routed pool is *held off* when its reading drops below its floor (the router's
 `min_headroom`, a reserve's own floor, codex's `plenty_min` for an everyday kind, claude's Fable sublimit floor for
-`frontier`) or when the slice no longer fits (`pool_usable`). New launches of that kind then go to the next pool the
-router would pick (`plan`'s quality band, wave caps and frontier gates all still apply; a held pool is *avoided* together
-with any `shares_pool` peers on the same quota window that also fail `short_reason` at hold time and have not yet
-recovered, not excluded, so the band's anchor stays where plain `plan` puts it, a shared shortfall cannot bounce onto a
-sibling alias on the same exhausted pool, and a service-specific shortfall holds only that service). The tracked pool of a kind is the one its first
+`frontier`) or when the slice no longer fits (`pool_usable`). When a pool falls short, any `shares_pool` peers on the
+same quota window that also fail `short_reason` receive their own independent hold entries so each pool's dwell,
+restore margin, and early restore apply independently, while a service-specific shortfall holds only that service. New
+launches of that kind then go to the next pool the router would pick (`plan`'s quality band, wave caps and frontier
+gates all still apply; held pools are *avoided*, not excluded, so the band's anchor stays where plain `plan` puts it
+and a shared shortfall cannot bounce onto a sibling alias on the same exhausted pool). The tracked pool of a kind is the one its first
 slice in a wave gets; later slices of the same kind neither move it nor log. Holds are keyed by repository too
 (`repo:kind`), because the estimate floors are repo-scoped. A held pool is restored only
 when it reads at least `restore_margin` points above its floor AND has been held `min_dwell_seconds`, so a pool

@@ -156,24 +156,34 @@ class TestHoldAndRestore(Base):
             state = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
                                     state, now=t1)["state"]
             self.assertEqual(state["kinds"]["code"]["last"], "w8-b")
-            self.assertIn("w8-a", state["kinds"]["code"]["held"])
+            self.assertEqual(sorted(state["kinds"]["code"]["held"]), ["w8-a", "w8-alias"])
             # 18% clears floor (15) but stays below floor + margin (25): w8-alias must also stay held off.
             in_band = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
                                       state, now=t1 + timedelta(hours=1))
             self.assertEqual(self.pools(in_band), ["w8-b"])
             self.assertEqual(in_band["events"], [])
-            # No acceptable alternative left: soft kind_exclude restores early (even when forced onto peer w8-alias).
-            early = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(0)},
-                                    in_band["state"], exclude={"w8-a"}, now=t1 + timedelta(minutes=61))
+            # No acceptable alternative left: soft kind_exclude restores early on w8-alias while keeping w8-a held.
+            early = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                    in_band["state"], exclude={"w8-a", "w8-b"}, now=t1 + timedelta(minutes=61))
             self.assertEqual(self.pools(early), ["w8-alias"])
-            self.assertEqual(early["held"], {"code": ["w8-b"]})  # w8-a's peer hold was popped; w8-b is now held at 0%
+            self.assertEqual(early["held"], {"code": ["w8-a"]})
             self.assertEqual(early["events"][0]["why"], "no acceptable alternative pool")
-            # Above floor + margin after dwell: restored to w8-a.
+            still_held = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                                         early["state"], now=t1 + timedelta(minutes=62))
+            self.assertEqual(self.pools(still_held), ["w8-alias"])
+            self.assertEqual(still_held["held"], {"code": ["w8-a"]})  # better-ranked w8-a stays held off without dwell/hysteresis
+            parent_still_blocked = self.run_adjust(
+                ["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
+                early["state"], exclude={"w8-alias"}, now=t1 + timedelta(minutes=62),
+            )
+            self.assertEqual(self.pools(parent_still_blocked), ["w8-b"])
+            # Above floor + margin after dwell: restored to w8-a and both holds release.
             restored = self.run_adjust(["code"], {"w8-a": reading(30), "w8-alias": reading(30), "w8-b": reading(80)},
                                        in_band["state"], now=t1 + timedelta(minutes=20))
             self.assertEqual(self.pools(restored), ["w8-a"])
             self.assertEqual(restored["held"], {})
-            self.assertEqual((restored["events"][0]["event"], restored["events"][0]["to"]), ("restore", "w8-a"))
+            self.assertEqual([(e["event"], e.get("pool") or e.get("to")) for e in restored["events"]],
+                             [("release", "w8-alias"), ("restore", "w8-a")])
 
     def test_service_specific_child_hold_does_not_avoid_usable_parent(self):
         a = svc("w8-a", 1, pool=("antigravity", "gemini"), agent="antigravity")
@@ -189,20 +199,25 @@ class TestHoldAndRestore(Base):
                                  state, now=t1)
             self.assertEqual(self.pools(sw), ["w8-a"])
             self.assertEqual(sw["held"], {"code": ["w8-alias"]})
-            self.assertEqual(sw["state"]["kinds"]["code"]["held"]["w8-alias"]["peers"], [])
-            # Now dip BOTH below their floors (10%): w8-a IS recorded in w8-alias's held peers.
+            # Now dip BOTH below their floors (10%): both w8-a and w8-alias get independent holds.
             state2 = self.run_adjust(["code"], {"w8-a": reading(80), "w8-alias": reading(80), "w8-b": reading(80)},
                                      exclude={"w8-a"})["state"]
             both = self.run_adjust(["code"], {"w8-a": reading(10), "w8-alias": reading(10), "w8-b": reading(80)},
                                    state2, now=t1)
             self.assertEqual(self.pools(both), ["w8-b"])
-            self.assertEqual(both["state"]["kinds"]["code"]["held"]["w8-alias"]["peers"], ["w8-a"])
-            # Recover to 28% after dwell: w8-a (>= 15+10) is pruned and takes the route; w8-alias (< 25+10) stays held.
+            self.assertEqual(both["held"], {"code": ["w8-a", "w8-alias"]})
+            # Recover to 28% after dwell: w8-a (>= 15+10) releases and restores; w8-alias (< 25+10) stays held.
             partial = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
                                       both["state"], now=t1 + timedelta(minutes=20))
             self.assertEqual(self.pools(partial), ["w8-a"])
             self.assertEqual(partial["held"], {"code": ["w8-alias"]})
-            self.assertEqual(partial["state"]["kinds"]["code"]["held"]["w8-alias"]["peers"], [])
+            # Inside restore margin (28% < 35%), excluding w8-a routes to w8-b rather than dropping w8-alias's hold.
+            keep_alias_held = self.run_adjust(
+                ["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
+                partial["state"], exclude={"w8-a"}, now=t1 + timedelta(minutes=21),
+            )
+            self.assertEqual(self.pools(keep_alias_held), ["w8-b"])
+            self.assertEqual(keep_alias_held["held"], {"code": ["w8-alias"]})
             # Recover to 36%: w8-alias is released cleanly.
             full = self.run_adjust(["code"], {"w8-a": reading(36), "w8-alias": reading(36), "w8-b": reading(80)},
                                    partial["state"], now=t1 + timedelta(minutes=40))
@@ -227,8 +242,8 @@ class TestHoldAndRestore(Base):
         with mock.patch.object(r, "discover", return_value=[a, alias, self.b]), \
              mock.patch.object(r, "SERVICES", (a, alias, self.b)), \
              mock.patch.object(r, "BY_NAME", {"w8-a": a, "w8-alias": alias, "w8-b": self.b}):
-            # Legacy hold without "peers" key when w8-a dipped to 20% (< 25% reserve_floor, >= 15% peer floor):
-            # backfill sees w8-alias was not short and must NOT avoid w8-alias.
+            # Legacy hold without "peers_checked" when w8-a dipped to 20% (< 25% reserve_floor, >= 15% peer floor):
+            # migration sees w8-alias was not short and must NOT hold or avoid w8-alias.
             t1 = NOW + timedelta(minutes=5)
             legacy_specific = ra.empty_state()
             legacy_specific["kinds"]["code"] = {
@@ -239,9 +254,9 @@ class TestHoldAndRestore(Base):
             res1 = self.run_adjust(["code"], {"w8-a": reading(22), "w8-alias": reading(22), "w8-b": reading(80)},
                                    legacy_specific, now=t1 + timedelta(minutes=1))
             self.assertEqual(self.pools(res1), ["w8-alias"])
-            self.assertEqual(res1["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], [])
-            # Legacy hold without "peers" key at 10% (short for BOTH w8-a and w8-alias):
-            # at 18% inside dwell, w8-alias is backfilled into peers and avoided; at 28% after dwell, w8-alias is pruned.
+            self.assertEqual(res1["held"], {"code": ["w8-a"]})
+            # Legacy hold without "peers_checked" at 10% (short for BOTH w8-a and w8-alias):
+            # at 18% inside dwell, w8-alias gets its own hold entry and is avoided; at 28% after dwell, w8-alias releases.
             legacy_shared = ra.empty_state()
             legacy_shared["kinds"]["code"] = {
                 "last": "w8-b",
@@ -251,12 +266,11 @@ class TestHoldAndRestore(Base):
             res2 = self.run_adjust(["code"], {"w8-a": reading(18), "w8-alias": reading(18), "w8-b": reading(80)},
                                    legacy_shared, now=t1 + timedelta(minutes=1))
             self.assertEqual(self.pools(res2), ["w8-b"])
-            self.assertEqual(res2["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], ["w8-alias"])
+            self.assertEqual(res2["held"], {"code": ["w8-a", "w8-alias"]})
             res3 = self.run_adjust(["code"], {"w8-a": reading(28), "w8-alias": reading(28), "w8-b": reading(80)},
                                    res2["state"], now=t1 + timedelta(minutes=20))
             self.assertEqual(self.pools(res3), ["w8-alias"])
             self.assertEqual(res3["held"], {"code": ["w8-a"]})
-            self.assertEqual(res3["state"]["kinds"]["code"]["held"]["w8-a"]["peers"], [])
 
     def test_hold_expires(self):
         state = self.run_adjust(["code"], {"w8-a": reading(80), "w8-b": reading(80)})["state"]
