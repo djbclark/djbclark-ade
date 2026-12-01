@@ -148,6 +148,16 @@ When a finishing session has no live owning lead (for example a top-level lead f
 
 **Explicit scope boundary:** this exception to "never runs `paseo agent archive` itself" applies **only** to agents that explicitly requested their own archive via `bin/ade-request-archive`. Unsolicited load-reduction archiving under Step 4 still never runs `paseo agent archive` directly.
 
+### 3b. Single-instance watcher lifecycle & Dann self-sufficiency boundary (operator ruling, 2026-11-30)
+
+1. **Single instance per watch function:** only a single instance of any specific watch functionality should run at the same time (e.g. one standing load watcher, one standing `WATCH all` / unstick watcher).
+2. **Mandatory retirement sequence on takeover:** when a new watcher handling one or more watch functions starts up (including `bin/load-watch watcher set` replacing an earlier load watcher):
+   - Immediately rename the replaced watcher's tab to start with `RETIRING ` (e.g. `paseo agent update <old-id> --name="RETIRING <old-name>"`; `bin/load-watch watcher set` does this best-effort for an unarchived replaced load watcher and never sends to an already-archived one).
+   - Check whether anything else remains on the replaced watcher's plate (confirm `Status` idle/closed, `PendingPermissions == []`, 0 active claims, 0 unarchived children, no pending inbox messages, and no other ongoing watch functions).
+   - If **nothing else remains**, rename its tab to start with `RETIRED ` (with structured labels `ade.retired=1` and `ade.retired_to=<new-id>`) right before automatically archiving it (`paseo agent archive <old-id>`, without `--force`), and archive its window too if it is now empty and clean.
+   - If it **still handles other ongoing watch functions**, do not archive it — rename its tab to briefly describe its remaining ongoing function(s).
+3. **Dann (`techno-euphora`) self-sufficiency boundary:** Dann should be self-sufficient and run its own watchers even if global watchers partially watch the same thing. Global watchers should step in on Dann agents **only** if Dann's own watchers cannot fix the problem or complete what they are trying to do, and when stepping in should coordinate with Dann's watchers/lead to fix the underlying issue.
+
 ## 4. GUI-hog Freeze: never run it yourself
 
 `bin/gui-hog freeze` SIGSTOPs a GUI app's whole process tree and is an **operator click** (docs/gui-hog-dialog.md B6, F8-16): an agent never runs `gui-hog freeze`, never

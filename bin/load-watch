@@ -959,7 +959,10 @@ WATCHER_HOWTO = (
     "from a Paseo session with `$PASEO_AGENT_ID` set, plain `--no-wait`, never `--behavior`: a sourceless send interrupts, and "
     "any send to a running agent can replace its turn (steer falls back to interrupt) while every sourced message clears pending "
     "permissions, so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
-    "permissions; a running blamed agent is listed for djbclark, not messaged. Close each incident with `load-watch ack ID \"what you found and did\"`, then tell djbclark in one line (`~/.local/bin/hermes-ping`).")
+    "permissions; a running blamed agent is listed for djbclark, not messaged. "
+    "Dann (`techno-euphora`) is self-sufficient and runs its own watchers: step in on Dann agents only if Dann's own "
+    "watchers cannot fix the problem, and coordinate with them. "
+    "Close each incident with `load-watch ack ID \"what you found and did\"`, then tell djbclark in one line (`~/.local/bin/hermes-ping`).")
 
 
 def watcher_record():
@@ -1084,6 +1087,58 @@ def tell_watcher(text, dry, skip=()):
     return ok
 
 
+def _retiring_tab_name(name):
+    """Build `RETIRING <name>` (<=200 chars, control chars scrubbed), or None if already RETIRING/RETIRED."""
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", str(name or "")).strip() or "watcher"
+    if clean.startswith(("RETIRING ", "RETIRED ")):
+        return None
+    return ("RETIRING " + clean)[:200]
+
+
+def _mark_watcher_retiring(old_w):
+    """Best-effort inspect + rename replaced watcher tab to `RETIRING <name>` (operator ruling 2026-11-30).
+
+    Returns (state, detail):
+      - ('archived', None): already archived; caller must NOT send to it (would un-archive).
+      - ('renamed', new_name): tab renamed to `RETIRING ...`.
+      - ('already', cur_name): tab already starts with RETIRING/RETIRED.
+      - ('skipped', None) / ('failed', None): inspect/update unavailable; caller may still send stand-down.
+    """
+    cli = old_w.get("paseo_cli") or paseo_cli()
+    env = dict(os.environ)
+    if old_w.get("paseo_home"):
+        env["PASEO_HOME"] = old_w["paseo_home"]
+    try:
+        ins = subprocess.run(
+            [cli, "agent", "inspect", old_w["target"], "--json"],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "skipped", None
+    if ins.returncode != 0:
+        return "skipped", None
+    try:
+        row = json.loads(ins.stdout or "{}")
+    except ValueError:
+        return "skipped", None
+    if not isinstance(row, dict):
+        return "skipped", None
+    if row.get("Archived") is True:
+        return "archived", None
+    cur_name = row.get("Name") or old_w.get("name") or "watcher"
+    new_name = _retiring_tab_name(cur_name)
+    if new_name is None:
+        return "already", str(cur_name)
+    try:
+        upd = subprocess.run(
+            [cli, "agent", "update", old_w["target"], "--name=" + new_name],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "failed", None
+    return ("renamed", new_name) if upd.returncode == 0 else ("failed", None)
+
+
 def cmd_watcher(a):
     w = watcher()
     if a.op == "show":
@@ -1131,9 +1186,21 @@ def cmd_watcher(a):
     print(f"load watcher: {new['channel']} {target}")
     if w and w["target"] != target:
         print(f"replaced {w['channel']} {w['target']} ({w.get('name') or '-'}, since {w.get('since')})")
-        told = send_to(w, f"load-watch: you are no longer the load watcher; {new['name'] or target} took over at "
-                          f"{new['since']}. Stop any load-watch follow-up you were running; nothing else changes.")
-        print(f"{'told' if told else 'could not reach'} the old watcher")
+        retire_st, retire_detail = _mark_watcher_retiring(w)
+        if retire_st == "archived":
+            print(f"old watcher {w['target']} is already archived; skipped stand-down send")
+        else:
+            if retire_st == "renamed":
+                print(f"renamed old watcher tab to {retire_detail}")
+            told = send_to(
+                w,
+                f"load-watch: you are no longer the load watcher; {new['name'] or target} took over at "
+                f"{new['since']}. Stop any load-watch follow-up you were running. Check whether anything else "
+                f"remains on your plate: if nothing remains, rename your tab to start with 'RETIRED ' right "
+                f"before archiving (or have the lead archive); if you still handle other ongoing watch "
+                f"functions, rename your tab to briefly describe them.",
+            )
+            print(f"{'told' if told else 'could not reach'} the old watcher")
     return 0
 
 

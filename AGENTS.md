@@ -240,13 +240,20 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     then, `/steps`; after it, an enrolled agent's question goes there and independent work continues. Detail:
     `site-private/memory/feedback_questions_run_steps.md`; home rules item 46.
 
-14. **Keep the standing watch/unstick agent live (`djbclark-ade` LEAD responsibility, operator directive 2026-11-23).**
+14. **Keep the standing watch/unstick agent live, single-instance, and cleanly retired (`djbclark-ade` LEAD responsibility, operator directives 2026-11-23 & 2026-11-30).**
     The `djbclark-ade` LEAD verifies that the standing watch/unstick agent is always live: check
     `bin/load-watch watcher show --json` and `paseo agent inspect <id> --json` to confirm `Archived: false` and a
     healthy `Status` (not `closed` or `error`). If no watcher is registered or the registered agent is archived, closed,
     or errored, start a fresh standing watch/unstick session and re-register it with
     `bin/load-watch watcher set --paseo <id>` so load-watch incidents and `bin/ade-request-archive` finish requests
-    always have a live receiver.
+    always have a live receiver. **Single-instance & retirement lifecycle (2026-11-30, `skills/watch/SKILL.md` §3b):**
+    only one instance of any specific watch function runs at a time; when a new watcher takes over one or more watch
+    functions, immediately rename the old watcher's tab to start with `RETIRING `, verify whether anything else remains
+    on its plate, and if nothing remains rename to start with `RETIRED ` (`ade.retired=1`, `ade.retired_to=<new-id>`)
+    right before automatically archiving it (and its empty window if clean) — or if it still owns other ongoing watch
+    functions, rename its tab to briefly describe them. **Dann (`techno-euphora`) self-sufficiency boundary:** Dann
+    runs its own watchers even where global watchers overlap; global watchers step in on Dann agents only if Dann's
+    own watchers cannot fix the problem or complete what they are trying to do, and coordinate with them when doing so.
 
 15. **Archive finished, idle Paseo workspaces and agents yourself (operator, 2026-11-28).**
     Do not ask the operator to close finished WORKER boxes or completed agents by hand (*"You can always archive
