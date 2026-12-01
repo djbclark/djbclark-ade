@@ -4,14 +4,16 @@
 #   git-commit-own [--no-push] [--staged] [--allow-shared-primary] "<message>" [<path>...]
 #   git-commit-own --doctor [--allow-shared-primary]
 #
-# Pre-flight health & worktree guard (2026-12-01, #1176): before running hooks or mutating the
-# repository, verifies (1) `git rev-parse --is-bare-repository` is `false`, (2) `show-toplevel`
-# contains the current working directory (catching `core.bare=true` / `core.worktree` hijack),
-# and (3) an agent does not commit in a primary non-worktree checkout while linked worktrees exist
-# (one seat, one worktree by construction; opt out explicitly with `--allow-shared-primary`,
-# `GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY=1`, or `git config commit-own.allowSharedPrimary true`).
-# Use `--doctor` to run the same checks read-only. Also scrubs GIT_DIR / GIT_WORK_TREE /
-# GIT_INDEX_FILE / GIT_OBJECT_DIRECTORY when invoking `pre-commit`.
+# Pre-flight health & worktree guard (2026-12-01, #1176): at entry, scrubs inherited git-hook
+# location/index env vars (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+# `GIT_COMMON_DIR`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`) so every check and write
+# targets cwd's own repo. Before running hooks or mutating the repository, verifies (1) `git
+# rev-parse --is-bare-repository` is `false`, (2) `show-toplevel` contains cwd (catching
+# `core.bare=true` / `core.worktree` hijack), and (3) an agent does not commit in a primary
+# non-worktree checkout while non-prunable linked worktrees exist (one seat, one worktree by
+# construction; transitional `~/ops/*` primary checkouts remain exempt under AGENTS.md order 9;
+# opt out explicitly with `--allow-shared-primary`, `GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY=1`, or
+# `git config commit-own.allowSharedPrimary true`). Use `--doctor` to run the same checks read-only.
 #
 # Why (djbclark, 2026-10-24): a plain `git commit` runs pre-commit, which stashes EVERY
 # unstaged change in the worktree for the 30-60 s of the hook run and restores it afterwards.
@@ -224,7 +226,7 @@ else
 fi
 
 if [ "${#changed[@]}" -gt 0 ] && [ -f "$root/.pre-commit-config.yaml" ] && command -v pre-commit >/dev/null 2>&1; then
-  (cd "$root" && { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY pre-commit run --files "${changed[@]}" || env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY pre-commit run --files "${changed[@]}"; })
+  (cd "$root" && { pre-commit run --files "${changed[@]}" || pre-commit run --files "${changed[@]}"; })
 fi
 
 if [ "$staged" -eq 1 ]; then

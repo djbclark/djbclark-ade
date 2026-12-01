@@ -144,14 +144,22 @@ def test_pre_push_stub_unsets_git_env_for_chained_hook(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     assert out_file.read_text().strip() == "DIR=|WT=|IDX=|OBJ="
 
-    # F4: _stubs_in_dir accepts both post-#1176 and legacy pre-#1176 pre-push stubs (core.hooksPath transition)
+    # F4 + A1: _stubs_in_dir accepts legacy pre-#1176 pre-push ONLY when accept_legacy_pre_push=True
+    # (for core.hooksPath), while _stubs_present stays strict so _lazy_install automatically upgrades existing stubs.
     ref_stub_path = hooks_dir / "reference-transaction"
     ref_stub_path.write_text(ade_claims._stub_text("reference-transaction"))
     ref_stub_path.chmod(0o755)
     assert ade_claims._stubs_in_dir(hooks_dir) is True
+    assert ade_claims._stubs_present(tmp_path) is True
     stub.write_text(ade_claims._stub_text("pre-push", scrub_pre_push_env=False))
     stub.chmod(0o755)
-    assert ade_claims._stubs_in_dir(hooks_dir) is True
+    assert ade_claims._stubs_in_dir(hooks_dir, accept_legacy_pre_push=True) is True
+    assert ade_claims._stubs_in_dir(hooks_dir) is False
+    assert ade_claims._stubs_present(tmp_path) is False
+    rc, notes = ade_claims._install_common(tmp_path)
+    assert rc == 0 and any("pre-push: installed" in n for n in notes)
+    assert "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY" in stub.read_text()
+    assert ade_claims._stubs_present(tmp_path) is True
 
 
 def test_inherited_git_dir_cannot_bypass_preflight_or_commit_into_other_repo(tmp_path: Path) -> None:
@@ -212,6 +220,11 @@ def test_transitional_ops_primary_and_prunable_worktrees(tmp_path: Path) -> None
     ok = subprocess.run([str(SCRIPT), "--no-push", "ops master commit", "x.txt"], cwd=ops_repo, env=env,
                         capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
+    # N3: bare corruption is STILL caught inside transitional ~/ops primary checkouts
+    assert _git(ops_repo, "config", "core.bare", "true").returncode == 0
+    bare_ops = subprocess.run([str(SCRIPT), "--doctor"], cwd=ops_repo, env=env, capture_output=True, text=True)
+    assert bare_ops.returncode == 1 and "FAIL [bare-repository]" in bare_ops.stdout
+    assert _git(ops_repo, "config", "--unset", "core.bare").returncode == 0
 
     # F3: a deleted (prunable) linked worktree in a regular repo does NOT trigger [shared-primary-checkout]
     reg_repo = tmp_path / "regular"
