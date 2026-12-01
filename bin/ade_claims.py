@@ -2587,10 +2587,13 @@ def _resolve_hooks_path(call: GitCall, value: str) -> Optional[Path]:
     return Path(call.cwd) / p
 
 
-def _stubs_in_dir(hooks_dir: Path) -> bool:
+def _stubs_in_dir(hooks_dir: Path, *, accept_legacy_pre_push: bool = False) -> bool:
     """True when `hooks_dir` holds every ade-git-guard stub as the canonical installed content (`_stub_text`, which
     invokes `HOOKS_SRC` by absolute path) and each stub is executable (git ignores hooks without the executable bit).
-    A forged script that only embeds `STUB_MARK` (or exits 0) is not the ade identity."""
+    A forged script that only embeds `STUB_MARK` (or exits 0) is not the ade identity.
+    `accept_legacy_pre_push=True` (used only by `_local_hooks_path_decision`, never by `_stubs_present` / `_lazy_install`)
+    accepts the immediate pre-#1176 `pre-push` stub so repos with `core.hooksPath` are not refused before re-installing,
+    while `_lazy_install` still upgrades existing non-hooksPath repos to the `unset GIT_*` stub."""
     for name in HOOK_NAMES:
         path = hooks_dir / name
         try:
@@ -2598,7 +2601,9 @@ def _stubs_in_dir(hooks_dir: Path) -> bool:
                 return False
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 have = f.read()
-            if have != _stub_text(name):
+            if have != _stub_text(name) and not (
+                accept_legacy_pre_push and name == "pre-push" and have == _stub_text(name, scrub_pre_push_env=False)
+            ):
                 return False
         except OSError:
             return False
@@ -2621,7 +2626,7 @@ def _local_hooks_path_decision(call: GitCall, env: dict[str, str]) -> Optional[D
         return None
     scope, value = local[-1]          # worktree overrides local when both appear
     resolved = _resolve_hooks_path(call, value)
-    if resolved is not None and value != "" and _stubs_in_dir(resolved):
+    if resolved is not None and value != "" and _stubs_in_dir(resolved, accept_legacy_pre_push=True):
         return None
     shown = _esc(value) if value != "" else "(empty)"
     alt = ("unset core.hooksPath, point it at the ade-git-guard stubs directory, or ask the operator; without the "
@@ -3104,7 +3109,7 @@ def hook_push(remote: str, url: str, text: str, env: Optional[dict[str, str]] = 
     return 0
 
 
-def _stub_text(name: str) -> str:
+def _stub_text(name: str, *, scrub_pre_push_env: bool = True) -> str:
     lines = [
         "#!/bin/bash",
         f"{STUB_MARK} (installed by `ade-git-guard install`, 2026-10-25). The logic is the ade checkout's own hook, run by",
@@ -3127,6 +3132,15 @@ def _stub_text(name: str) -> str:
         "  printf '%s\\n' \"$input\" | \"$hook\" \"$@\"",
         '  [ $? -eq 77 ] && exit 77',
         "fi",
+        *(
+            [
+                "# Linked-worktree pushes export these GIT_* vars, hijacking git subprocesses inside repo test suites (#1176).",
+                "# Cwd is already the pushed worktree (contains .git); detached --git-dir/--work-tree pushes with no .git link are an explicit edge case.",
+                "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY",
+            ]
+            if name == "pre-push" and scrub_pre_push_env
+            else []
+        ),
         "printf '%s\\n' \"$input\" | \"$pre\" \"$@\"",
         "exit $?",
     ]

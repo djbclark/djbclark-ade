@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 # git-commit-own — commit only your own paths, without pre-commit's whole-tree stash.
 #
-#   git-commit-own [--no-push] [--staged] "<message>" [<path>...]
+#   git-commit-own [--no-push] [--staged] [--allow-shared-primary] "<message>" [<path>...]
+#   git-commit-own --doctor [--allow-shared-primary]
+#
+# Pre-flight health & worktree guard (2026-12-01, #1176): at entry, scrubs inherited git-hook
+# location/index env vars (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+# `GIT_COMMON_DIR`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`) so every check and write
+# targets cwd's own repo. Before running hooks or mutating the repository, verifies (1) `git
+# rev-parse --is-bare-repository` is `false`, (2) `show-toplevel` contains cwd (catching
+# `core.bare=true` / `core.worktree` hijack), and (3) an agent does not commit in a primary
+# non-worktree checkout while non-prunable linked worktrees exist (one seat, one worktree by
+# construction; transitional `~/ops/*` primary checkouts remain exempt under AGENTS.md order 9;
+# opt out explicitly with `--allow-shared-primary`, `GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY=1`, or
+# `git config commit-own.allowSharedPrimary true`). Use `--doctor` to run the same checks read-only.
 #
 # Why (djbclark, 2026-10-24): a plain `git commit` runs pre-commit, which stashes EVERY
 # unstaged change in the worktree for the 30-60 s of the hook run and restores it afterwards.
@@ -26,28 +38,185 @@
 # in cleartext, so ssh, scp-style and http remotes stay on plain git. No git-forgejo on PATH: exit 3.
 set -euo pipefail
 
-usage() { echo "usage: git-commit-own [--no-push] [--staged] \"<message>\" [<path>...] (pushRef, matching upstream, or origin/current-branch; forgejo.mit.edu https remotes publish via git-forgejo; publish failure exits 3)" >&2; exit 2; }
+# Scrub inherited git-hook location/index overrides once at entry so preflight, pre-commit,
+# commit, and publish all operate strictly on cwd's own repository (#1176).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+
+usage() { echo "usage: git-commit-own [--no-push] [--staged] [--allow-shared-primary] \"<message>\" [<path>...] | git-commit-own --doctor [--allow-shared-primary] (pushRef, matching upstream, or origin/current-branch; forgejo.mit.edu https remotes publish via git-forgejo; publish failure exits 3)" >&2; exit 2; }
 
 staged=0
 push=1
+doctor=0
+allow_shared_primary=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --staged) staged=1; shift ;;
     --no-push) push=0; shift ;;
+    --doctor) doctor=1; shift ;;
+    --allow-shared-primary) allow_shared_primary=1; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
 done
-[ "$#" -ge 1 ] || usage
-msg="$1"; shift
-[ -n "$msg" ] || usage
-if [ "$staged" -eq 1 ]; then
+if [ "$doctor" -eq 1 ]; then
   [ "$#" -eq 0 ] || usage
 else
   [ "$#" -ge 1 ] || usage
+  msg="$1"; shift
+  [ -n "$msg" ] || usage
+  if [ "$staged" -eq 1 ]; then
+    [ "$#" -eq 0 ] || usage
+  else
+    [ "$#" -ge 1 ] || usage
+  fi
 fi
 
-root="$(git rev-parse --show-toplevel)"
+# Pre-flight checkout health & worktree-isolation guard (#1176): catches core.bare=true,
+# core.worktree pointing outside cwd, and concurrent agent commits in a primary checkout while
+# linked worktrees exist. Prints the verified repository toplevel (or diagnostic report in --doctor).
+run_preflight() {
+  python3 - "$doctor" "$allow_shared_primary" <<'PREFLIGHT'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+doctor = sys.argv[1] == "1"
+allow_flag = sys.argv[2] == "1"
+cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
+
+
+def g(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=30)
+
+
+def is_transitional_ops_primary(top_real_path: str) -> bool:
+    """AGENTS.md order 9 / ~/CLAUDE.md item 21 transitional ~/ops plain-master exception."""
+    ops_base = os.environ.get("ADE_TRANSITIONAL_OPS_ROOT") or str(Path.home() / "ops")
+    ops_real = os.path.normcase(os.path.realpath(ops_base))
+    return os.path.normcase(os.path.realpath(str(Path(top_real_path).parent))) == ops_real
+
+
+def parse_live_linked_worktrees(porcelain: str, top_real_path: str) -> list[str]:
+    """Return non-prunable linked worktrees (excluding top_real_path and deleted/prunable entries)."""
+    linked: list[str] = []
+    for block in porcelain.strip().split("\n\n"):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if any(ln == "prunable" or ln.startswith("prunable ") for ln in lines):
+            continue
+        wt_line = next((ln for ln in lines if ln.startswith("worktree ")), None)
+        if not wt_line:
+            continue
+        path = wt_line[len("worktree "):]
+        if os.path.normcase(os.path.realpath(path)) != top_real_path:
+            linked.append(path)
+    return linked
+
+
+def is_agent_env():
+    if (os.environ.get("PASEO_AGENT_ID") or "").strip():
+        return True
+    if os.environ.get("ADE_CLAIM_ID") or os.environ.get("CLAUDECODE") or os.environ.get("OMPCODE"):
+        return True
+    acp = os.environ.get("ACP_RUN_AGENT") or ""
+    if acp and acp != "0":
+        return True
+    return any(k.startswith("CODEX_") for k in os.environ)
+
+
+def fail(code, detail):
+    if doctor:
+        print(f"FAIL [{code}]: {detail}")
+    else:
+        print(f"git-commit-own: PREFLIGHT FAILED [{code}]: {detail}", file=sys.stderr)
+
+
+failures = []
+bare_r = g("rev-parse", "--is-bare-repository")
+bare_out = bare_r.stdout.strip()
+bare_err = bare_r.stderr.strip()
+if bare_r.returncode != 0 or bare_out != "false":
+    cfg_bare = g("config", "--local", "--get", "core.bare").stdout.strip()
+    cfg_wt = g("config", "--local", "--get", "core.worktree").stdout.strip()
+    extra = []
+    if cfg_bare:
+        extra.append(f"core.bare={cfg_bare}")
+    if cfg_wt:
+        extra.append(f"core.worktree={cfg_wt}")
+    hint = f" ({', '.join(extra)})" if extra else ""
+    code = "bare-repository" if (bare_out == "true" or cfg_bare == "true" or "core.bare" in bare_err) else "not-a-worktree"
+    msg = bare_err or f"git rev-parse --is-bare-repository returned {bare_out!r} (expected 'false')"
+    failures.append((code, f"{msg}{hint}; inspect .git/config and unset bogus core.bare/core.worktree before mutating"))
+elif doctor:
+    print("OK [bare-repository]: is-bare-repository=false")
+
+top = ""
+if not failures:
+    top_r = g("rev-parse", "--show-toplevel")
+    top = top_r.stdout.strip()
+    if top_r.returncode != 0 or not top:
+        failures.append(("toplevel-mismatch", top_r.stderr.strip() or "git rev-parse --show-toplevel failed"))
+    else:
+        top_real = os.path.normcase(os.path.realpath(top))
+        prefix = top_real.rstrip(os.sep) + os.sep
+        if cwd_real != top_real and not cwd_real.startswith(prefix):
+            cfg_wt = g("config", "--local", "--get", "core.worktree").stdout.strip()
+            wt_note = f" (core.worktree={cfg_wt})" if cfg_wt else ""
+            failures.append((
+                "toplevel-mismatch",
+                f"cwd {os.path.realpath(os.getcwd())} is outside git toplevel {os.path.realpath(top)}{wt_note}; "
+                "refusing to commit into a mismatched worktree",
+            ))
+        elif doctor:
+            print(f"OK [toplevel-mismatch]: cwd is inside toplevel {os.path.realpath(top)}")
+
+if not failures:
+    gd_r = g("rev-parse", "--path-format=absolute", "--git-dir")
+    cd_r = g("rev-parse", "--path-format=absolute", "--git-common-dir")
+    wt_r = g("worktree", "list", "--porcelain")
+    top_real = os.path.normcase(os.path.realpath(top))
+    if gd_r.returncode == 0 and cd_r.returncode == 0 and wt_r.returncode == 0:
+        gd_real = os.path.normcase(os.path.realpath(gd_r.stdout.strip()))
+        cd_real = os.path.normcase(os.path.realpath(cd_r.stdout.strip()))
+        is_primary = (gd_real == cd_real)
+        linked = parse_live_linked_worktrees(wt_r.stdout, top_real)
+        cfg_allow = g("config", "--bool", "--get", "commit-own.allowSharedPrimary").stdout.strip() == "true"
+        transitional_ops = is_primary and is_transitional_ops_primary(top_real)
+        allow_shared = (allow_flag or os.environ.get("GIT_COMMIT_OWN_ALLOW_SHARED_PRIMARY") == "1"
+                        or cfg_allow or transitional_ops)
+        if is_primary and linked and not allow_shared and (doctor or is_agent_env()):
+            shown = ", ".join(linked[:3]) + (f" (+{len(linked) - 3} more)" if len(linked) > 3 else "")
+            failures.append((
+                "shared-primary-checkout",
+                f"primary checkout {os.path.realpath(top)} has {len(linked)} active linked worktree(s) ({shown}); "
+                "use a dedicated claimed worktree per seat (`git worktree add` + `ade_claims.py new`), "
+                "run `git worktree prune` if stale, or pass --allow-shared-primary if there is an explicit reason",
+            ))
+        elif doctor:
+            if transitional_ops and linked:
+                print(f"OK [worktree-isolation]: transitional ~/ops primary checkout ({len(linked)} linked worktree(s); order 9 exception)")
+            else:
+                kind = "primary checkout" if is_primary else "linked worktree"
+                print(f"OK [worktree-isolation]: {kind} ({len(linked)} active linked worktree(s))")
+
+if failures:
+    for code, detail in failures:
+        fail(code, detail)
+    sys.exit(1)
+
+if doctor:
+    sys.exit(0)
+print(top)
+PREFLIGHT
+}
+
+if [ "$doctor" -eq 1 ]; then
+  run_preflight
+  exit $?
+fi
+root="$(run_preflight)"
 
 # Existing changed or new files under the given paths (or the index, with --staged).
 if [ "$staged" -eq 1 ]; then
