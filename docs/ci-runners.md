@@ -81,3 +81,16 @@ WarpBuild bills per minute; the 4x Linux and 6x macOS sizes cost more per minute
    the owner. Read the PR's `.github/` diff before approving a fork run, and set a spend and concurrency cap in the WarpBuild console.
 4. Standard `warp-*` runners are ephemeral VMs. Public repos use no snapshot runners (`;snapshot.key=…`), and no `snapshot-save` outside a
    push to the default branch: PR runs can read a snapshot by its alias.
+
+## F. Shared CI runner capacity fallback (`bin/ci-capacity-fallback`, `load-watch ci fallback`, 2026-12-01)
+
+When GitHub-hosted runners fail to acquire due to capacity exhaustion (for example, `frdminc/sudo-secretspec` PR #19 run `46606736210`: attempts 1–7 had zero executed steps and a no-hosted-runner annotation before attempt 8 acquired), `bin/ci_capacity_fallback.py` (`bin/ci-capacity-fallback`, wired into `bin/load-watch ci fallback` and `config/ci-capacity.toml`) runs a deterministic, exact-head fallback policy:
+
+1. **Separate capacity from test failure:** zero executed steps plus a no-hosted-runner / acquisition capacity annotation classifies as `capacity`; any failure with executed steps or without a capacity annotation classifies as `test_failure` and never triggers capacity fallback.
+2. **Exact-head provenance & no replay:** state is keyed strictly by `(repo, 40-hex head_sha, job)`. Running (`noop_running`) and already-passed (`noop_already_passed`) jobs are never replayed, and attempts from older SHAs never leak into the current head.
+3. **Max 2 initial hosted attempts -> local UI impact prediction -> admitted isolated local VM:** after 2 hosted capacity attempts on the same `(repo, head_sha, job)`, `predict_local_ui_impact` combines host pressure (`load1/core`, compressor churn, pageins, swapins, available MB), foreground UI responsiveness (`foreground_stall_ms`), measured job peaks (`peak_ram_mb`, `peak_cores`), and `tart`/Apple `container` mutual exclusion (`skills/ci-resources/SKILL.md`). If admitted, it routes to `run_local_isolated_vm` with explicit `evidence_label: "local-isolated-vm"`.
+4. **5-minute cooldown + 1 final hosted attempt:** when local isolated VM execution is not admitted, the router waits out `cooldown_seconds` (`300 s`, `cooldown_wait`) and allows one final hosted acquisition attempt (`retry_hosted_final`).
+5. **Post-cooldown WarpBuild fallback vs operator options:** if attempt 3 also hits capacity:
+   - When an active, eligible time-limited operator approval token (`approval-gate check --gate load-watch-ci-warpbuild-fallback`, fail-closed) is open **and** scope (allowed org repo, secret-free read-only job, safe event, compatible SKU), expiry (`ttl >= 1`, `expires_epoch > now`), budget (`max_single_job_usd` and rolling `monthly_budget_usd`), and atomic `(repo, head_sha, job)` dedup all pass, the router defaults to `dispatch_warpbuild_auto` without prompting (zero secret reads, zero token logging).
+   - Otherwise, it returns `present_options` with (a) eligible WarpBuild SKU and whole-minute rounded cost estimate, (b) local expected load/UI impact plus strictly informational user-chosen `optional_app_closures` (`auto_quit: false`, never auto-quitting apps), or (c) `defer`.
+

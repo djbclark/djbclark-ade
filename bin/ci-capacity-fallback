@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""ci-capacity-fallback: thin CLI wrapper around bin/ci_capacity_fallback.py.
+Solves: classify GitHub Actions runner capacity failures separately from test failures, cap initial hosted retries, predict local UI impact for isolated VM admission, and evaluate WarpBuild fallback + time-limited approval tokens.
+"""
+import os
+import sys
+
+_BIN = os.path.dirname(os.path.realpath(__file__))
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+import ci_capacity_fallback  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(ci_capacity_fallback.main())

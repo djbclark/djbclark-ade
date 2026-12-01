@@ -2204,6 +2204,44 @@ def cmd_ci(a):
         for k, v in sorted(rows.items()):
             print("\t".join([k] + v))
         return 0
+    if a.op == "fallback":
+        d = str(Path(__file__).resolve().parent)
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        import ci_capacity_fallback as _ccf
+        argv = ["--state-dir", str(STATE_DIR)]
+        if a.config:
+            argv.extend(["--config", a.config])
+        argv.append("decide")
+        if not (a.repo and a.head and a.job and a.runner_label):
+            print("load-watch ci fallback requires --repo, --head, --job, and --runner-label", file=sys.stderr)
+            return 2
+        argv.extend(["--repo", a.repo, "--head", a.head, "--job", a.job, "--runner-label", a.runner_label])
+        if a.peak_ram_mb is not None:
+            argv.extend(["--peak-ram-mb", str(a.peak_ram_mb)])
+        if a.peak_cores is not None:
+            argv.extend(["--peak-cores", str(a.peak_cores)])
+        if a.duration_min is not None:
+            argv.extend(["--duration-min", str(a.duration_min)])
+        if a.vm_kind:
+            argv.extend(["--vm-kind", a.vm_kind])
+        if a.vm_available:
+            argv.append("--vm-available")
+        if a.uses_secrets:
+            argv.append("--uses-secrets")
+        if a.has_environment:
+            argv.append("--has-environment")
+        if a.has_write_permissions:
+            argv.append("--has-write-permissions")
+        if a.event:
+            argv.extend(["--event", a.event])
+        if a.pressure_json:
+            argv.extend(["--pressure-json", a.pressure_json])
+        if a.now is not None:
+            argv.extend(["--now", str(a.now)])
+        if a.dry_run:
+            argv.append("--dry-run")
+        return _ccf.main(argv)
     if not a.dir:
         print("load-watch ci check|rm|decide needs DIR", file=sys.stderr)
         return 2
@@ -2214,6 +2252,32 @@ def cmd_ci(a):
             return 2
         if a.op == "record":
             record_ci_attempt(top, a.platform, a.job, a.attempt, a.result)
+            if a.head and a.repo:
+                d = str(Path(__file__).resolve().parent)
+                if d not in sys.path:
+                    sys.path.insert(0, d)
+                import ci_capacity_fallback as _ccf
+                cls_map = {
+                    "capacity": "capacity",
+                    "failure": "test_failure",
+                    "running": "running",
+                    "success": "success",
+                    "cancelled": "cancelled",
+                    "slow": "other",
+                }
+                try:
+                    _ccf.CapacityStore(STATE_DIR).record_attempt(
+                        repo=a.repo,
+                        head_sha=a.head,
+                        job=a.job,
+                        attempt_id=a.attempt,
+                        source=a.source or "github_hosted",
+                        classification=cls_map[a.result],
+                        observed_at=a.now,
+                    )
+                except ValueError as exc:
+                    print(f"load-watch ci record: {exc}", file=sys.stderr)
+                    return 2
         else:
             print("\t".join(map(str, ci_job_route(top, a.platform, a.job, a.slow))))
         return 0
@@ -3517,15 +3581,32 @@ def main(supervise=False):
     p.add_argument("limits", nargs="*", metavar="KEY=VALUE")
     p.add_argument("--note")
     p = sub.add_parser("ci")
-    p.add_argument("op", choices=["list", "check", "decide", "rm", "record", "route"])
+    p.add_argument("op", choices=["list", "check", "decide", "rm", "record", "route", "fallback"])
     p.add_argument("dir", nargs="?")
     p.add_argument("mode", nargs="?", choices=MODES)
     p.add_argument("text", nargs="?", metavar="CMD_OR_REASON")
     p.add_argument("--job", help="stable job name, shared with bg's BG_CI_JOB")
     p.add_argument("--platform", choices=["macos", "linux", "other"], help="job target platform")
     p.add_argument("--attempt", help="unique CI run/job id; recording it twice does not count twice")
-    p.add_argument("--result", choices=["failure", "cancelled", "success", "slow"])
+    p.add_argument("--result", choices=["failure", "cancelled", "success", "slow", "capacity", "running"])
     p.add_argument("--slow", action="store_true", help="this macOS job is especially slow on CI")
+    p.add_argument("--repo", help="GitHub OWNER/NAME for exact-head capacity fallback tracking")
+    p.add_argument("--head", help="exact 40-hex commit SHA for capacity fallback tracking")
+    p.add_argument("--source", choices=["github_hosted", "local_vm", "warpbuild"], default="github_hosted")
+    p.add_argument("--runner-label", help="hosted runner label (e.g. macos-26, ubuntu-latest)")
+    p.add_argument("--peak-ram-mb", type=float, default=None)
+    p.add_argument("--peak-cores", type=float, default=None)
+    p.add_argument("--duration-min", type=float, default=None)
+    p.add_argument("--vm-kind", choices=["tart", "container", "none"], default="tart")
+    p.add_argument("--vm-available", action="store_true")
+    p.add_argument("--uses-secrets", action="store_true")
+    p.add_argument("--has-environment", action="store_true")
+    p.add_argument("--has-write-permissions", action="store_true")
+    p.add_argument("--event", default="pull_request")
+    p.add_argument("--pressure-json", default=None)
+    p.add_argument("--now", type=float, default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--config", default=None)
     p = sub.add_parser("renew")
     p.add_argument("id", metavar="RESERVATION", help="extend an agent reservation by LW_RESERVE_S from now")
     p = sub.add_parser("release")
