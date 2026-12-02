@@ -1,6 +1,6 @@
 # Kobo E-Ink Web UI, Firmware 6.0+ & Qt 6 Cross-Compile Reference
 
-Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Toolchains, packaging formats, and browser fallbacks for deprecated `< 6.0` (`4.x` / `5.x`) firmware — `QtWebKit` ES5 caps, `KoboRoot.tgz`, `NickelTC`, `kobuild:nickel-qt5`, Qt 5 `NickelMenu`, and `kobopatch` — are prohibited.
+Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Toolchains, packaging formats, and browser fallbacks for deprecated `< 6.0` (`4.x` / `5.x`) firmware — `QtWebKit` ES5 caps, `KoboRoot.tgz`, `NickelTC`, `kobuild:nickel-qt5`, Qt 5 `NickelMenu`, upstream `NickelDBus` `v0.2.0`, and `kobopatch` — are prohibited.
 
 ## 1. Firmware `6.0+` Target Architecture
 
@@ -9,7 +9,7 @@ Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Too
 | **OS & Userland** | ARMv7hf Yocto Linux (`4.9.77` on MT8113t Clara Colour `kobo12`), `glibc 2.35`, BusyBox, `PT_GNU_RELRO` + `DT_BIND_NOW` on `libnickel.so` |
 | **GUI & Web Engine** | **Qt 6.5.2** (`CMake` / C++17+, RHI graphics stack) + **Chromium** WebEngine |
 | **Update Archive** | **`.kobo/Kobo.tgz`** (extracts into `/usr/local/Kobo/` plugins; full OS updates use Zstd ext4 `update.tar`; `KoboRoot.tgz` prohibited) |
-| **OTA Update Behavior** | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/`, `/etc/`, `/opt/`, while `/mnt/onboard/.adds/` persists |
+| **OTA Update Behavior** | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/`, `/etc/`, `/opt/`, while FAT32 `/mnt/onboard/.adds/` persists |
 | **Plugin Auto-Loading** | Qt 6 auto-loads **every `.so`** in `/usr/local/Kobo/imageformats/` — failsafes belong one level up in `/usr/local/Kobo/` |
 | **Menu / Mod Manager** | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) + [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) |
 | **Cross-Compile SDK** | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (`ghcr.io/nicoverbruggen/kobuild:nickel-qt6` / `kobuild:qt6` alias + QEMU ARM harness) |
@@ -82,12 +82,13 @@ file build/nickel-qt6/*.so
 
 - When deploying Qt 6 plugins via `.kobo/Kobo.tgz`, install the `.so` cleanly into `/usr/local/Kobo/imageformats/` with zero backup/partial `.so` files in that directory, place failsafe markers one directory up in `/usr/local/Kobo/`, and store configs/assets in `/mnt/onboard/.adds/` so `6.0+` `rootfs.img` OTAs do not wipe user data.
 
-### Active `6.0+` Reference Codebases & Targets
+### Active `6.0+` Cross-Compile Targets & Reference Codebases
 
-| Target / Repo | Purpose & Key Pattern |
-|---|---|
-| [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) | Canonical Docker/Podman Qt 6 SDK (`nickel-qt6` / `qt6`, `linux` offscreen Qt test runner, CMake presets) |
-| [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) | Native Qt 6 `NickelHook` plugin on `6.0.x`: custom soft keyboard integration from Qt 6 widgets, QEMU ARM + VNC simulator tests, and `.kobo/Kobo.tgz` packaging (`nickel_extras` removed on Qt 6) |
-| [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) & [`nicoverbruggen/kobalt`](https://github.com/nicoverbruggen/kobalt) | Safe Qt 6 `libnickel.so` hooking with hash checks, 3s Home failsafe, **Restore after firmware updates**, and Qt 6 + desktop CMake structure |
-| **`KOReader` (`koreader-kobov5`)** | Standalone LuaJIT / framebuffer / input stack in `/mnt/onboard/.adds/koreader` (Terminal emulator, `hotspot.koplugin`; exit via `Reboot device` on `6.0.279225`) |
-| **Static Go / Rust + `FBInk` + `efbpad` (`armv7l`)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` or `arm-linux-musleabihf` + [`NiLuJe/FBInk`](https://github.com/NiLuJe/FBInk) (Kaleido 3 RGBA) or [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) binaries extracted cleanly to `/mnt/onboard/.adds/` (needs `/etc/ssl/certs/ca-certificates.crt` for HTTPS) |
+| Target / Stack | Command / Pattern | Notes (`6.0+`) |
+|---|---|---|
+| **Native Qt 6 C++ (`kobuild`)** | `ghcr.io/nicoverbruggen/kobuild:nickel-qt6` (`CMake` + Ninja; [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild)) | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) (Qt 6 `NickelHook`, soft keyboard, QEMU+VNC tests, `.kobo/Kobo.tgz`; `nickel_extras` removed), [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) (3s Home failsafe, OTA restore), [`nicoverbruggen/kobalt`](https://github.com/nicoverbruggen/kobalt) |
+| **Go (static ARMv7hf)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` | Needs `/etc/ssl/certs/ca-certificates.crt` on device for HTTPS; store under `/mnt/onboard/.adds/`, stage executable on ext4 `/opt/bin/` |
+| **Rust (musl ARMv7hf)** | `cross build --release --target armv7-unknown-linux-musleabihf` | Pair with `fbink-rs` (`sublipri/fbink-rs`) for `/dev/fb0` or `tokio`/`ureq`; needs `/etc/ssl/certs/ca-certificates.crt` for HTTPS |
+| **`FBInk` CLI / lib & `efbpad`** | [`NiLuJe/FBInk`](https://github.com/NiLuJe/FBInk) (`make kobo` or standalone binary) & [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) | Renders text, images, Kaleido 3 color RGBA, progress bars + `fbink_input_scan` (pause/stop Nickel before full-screen takeover); extract `efbpad` static binaries on host into `/mnt/onboard/.adds/` |
+| **`KOReader` (`koreader-kobov5`) `.koplugin`** | `.adds/koreader/plugins/<name>.koplugin/{_meta.lua,main.lua}` | Runs LuaJIT; extend `WidgetContainer`, register in `MainMenu`, use `NetworkMgr` + `UIManager`; includes Terminal emulator + `hotspot.koplugin`; on `6.0.279225`, exit via **`Exit -> Reboot device`** |
+| **`NickelDBus` (`qndb`) status on `6.0+`** | Upstream [`shermp/NickelDBus`](https://github.com/shermp/NickelDBus) `v0.2.0` (`2021-11-06`) is Qt 5 `NickelTC` / `KoboRoot.tgz` | **Prohibited on `6.0+`** unless ported to Qt 6 (`kobuild:nickel-qt6` + `.kobo/Kobo.tgz`); use `Nickelite` actions or a custom Qt 6 `NickelHook` plugin instead |

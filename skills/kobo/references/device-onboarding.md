@@ -1,18 +1,18 @@
 # Kobo Device Onboarding & Firmware 6.0+ Connection Reference
 
-Copyable host/device procedures strictly for Rakuten Kobo e-readers running **Firmware `6.0+` (`6.0.279225+`, e.g., Clara Colour `kobo12`)**. Workarounds or installers for `< 6.0` (`4.x` / `5.x`) are prohibited — upgrade any pre-`6.0` unit forward to `6.0.279225+` first. Never commit device IPs, passwords, or Tailscale auth keys to git — store credentials in `sudo-secretspec`.
+Copyable host/device procedures strictly for Rakuten Kobo e-readers running **Firmware `6.0+` (`6.0.279225+`, e.g., Clara Colour `kobo12`)**. Workarounds or installers for `< 6.0` (`4.x` / `5.x`) are prohibited — upgrade any pre-`6.0` unit forward to `6.0.279225+` **after** making a USB backup first. Never commit device IPs, passwords, or Tailscale auth keys to git — store credentials in `sudo-secretspec`.
 
-## 1. Mandatory Upgrade to `6.0.279225+`, USB Backup & Config (`KOBOeReader`)
+## 1. USB Backup First, Then Upgrade to `6.0.279225+` (`KOBOeReader`)
 
-1. **Upgrade to Firmware `6.0.279225+` first** (`More > Settings > Device information > Check for updates`, or sideload the device's `6.0+` update ZIP into `.kobo/`).
-   - **Data-loss rule:** On `5.18.270971` or `6.0.274403`, never roll back, factory reset, or **sign out** if sideloaded books vanished — upgrade directly forward to `6.0.279225+` ([Kobo support](https://help.kobo.com/hc/en-us/articles/43753873356055-Missing-books-reading-stats-or-notes-after-Kobo-software-update)).
-2. Connect via a data-capable USB cable and tap **Connect** on the Kobo screen. Wait for `/Volumes/KOBOeReader` to mount.
-3. Back up `.kobo` and `.adds` off-device before changing anything:
+1. Connect via a data-capable USB cable and tap **Connect** on the Kobo screen. Wait for `/Volumes/KOBOeReader` to mount.
+2. **Back up `.kobo` and `.adds` off-device FIRST** (before changing or upgrading anything):
    ```sh
    mkdir -p "$HOME/kobo-backups/$(date +%Y%m%d)"
    rsync -a /Volumes/KOBOeReader/.kobo /Volumes/KOBOeReader/.adds "$HOME/kobo-backups/$(date +%Y%m%d)/"
    ```
-4. Inspect the exact build string in Nickel (`More > Settings > Device information`), `/Volumes/KOBOeReader/.kobo/version`, or `/etc/kobo-version` over SSH, confirming `>= 6.0.279225`.
+3. Inspect the current build string in `/Volumes/KOBOeReader/.kobo/version` (or `More > Settings > Device information`, or `/etc/kobo-version` over SSH).
+4. **If `< 6.0.279225`, upgrade forward to `6.0.279225+`:** `More > Settings > Device information > Check for updates` (or sideload the device's `6.0+` update ZIP into `.kobo/` after ejecting/rebooting; then re-back up `.kobo` once upgraded).
+   - **Data-loss rule:** On `5.18.270971` or `6.0.274403`, never roll back, factory reset, or **sign out** if sideloaded books vanished — upgrade directly forward to `6.0.279225+` ([Kobo support](https://help.kobo.com/hc/en-us/articles/43753873356055-Missing-books-reading-stats-or-notes-after-Kobo-software-update)).
 5. Ensure `.kobo/Kobo/Kobo eReader.conf` uses Unix **LF** line endings and contains:
    ```ini
    [FeatureSettings]
@@ -48,12 +48,17 @@ Copyable host/device procedures strictly for Rakuten Kobo e-readers running **Fi
    PUBKEY="$(cat ~/.ssh/id_ed25519.pub)"
    printf 'mkdir -p /.ssh && chmod 700 /.ssh && printf "%%s\n" %q >> /.ssh/authorized_keys && chmod 600 /.ssh/authorized_keys && sort -u /.ssh/authorized_keys -o /.ssh/authorized_keys\n' "$PUBKEY" | ssh root@<kobo-ip>
 
-   # Transfer a binary/archive over stock SSH into /mnt/onboard/.adds/ via base64 heredoc
+   # Transfer a binary/archive over stdin SSH: store persistent copy in FAT32 /mnt/onboard/.adds/
+   # and stage executable onto ext4 /opt/bin/ with chmod 755 (FAT32 ignores Unix mode bits)
    python3 -c '
-   import base64, pathlib, sys
+   import base64, pathlib, shlex, sys
+   add_dst = "/mnt/onboard/.adds/my-bin/my-tool"
+   exec_dst = "/opt/bin/my-tool"
    b64 = base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii")
-   print(f"base64 -d <<\x27EOF\x27 > {sys.argv[2]}\n{b64}\nEOF\nchmod 755 {sys.argv[2]}\nsync")
-   ' ./local-bin /mnt/onboard/.adds/my-bin/my-tool | ssh root@<kobo-ip>
+   q_add, q_add_dir = shlex.quote(add_dst), shlex.quote(str(pathlib.Path(add_dst).parent))
+   q_exec, q_exec_dir = shlex.quote(exec_dst), shlex.quote(str(pathlib.Path(exec_dst).parent))
+   print(f"mkdir -p {q_add_dir} {q_exec_dir}\nbase64 -d <<\x27EOF\x27 > {q_add}\n{b64}\nEOF\ncp -f {q_add} {q_exec} && chmod 755 {q_exec}\nsync")
+   ' ./local-bin | ssh root@<kobo-ip>
    ```
 4. **Harden SSH to key-only authentication once `/.ssh/authorized_keys` works:**
    - Community reports note firmware/mod states where `root` has an empty or cleared password. Once `ssh -o BatchMode=yes root@<kobo-ip>` succeeds over stdin, disable password logins in `/etc/ssh/sshd_config` (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`), verify config and effective root settings (`sshd -t` and `sshd -T`), and reload `sshd` while keeping a test shell open.
@@ -61,7 +66,7 @@ Copyable host/device procedures strictly for Rakuten Kobo e-readers running **Fi
 
 ## 3. Install `Nickelite` & `NickelModManager` (`6.0+` `.kobo/Kobo.tgz` Only)
 
-> **Prohibited legacy installers:** Never generate or install `.kobo/KoboRoot.tgz`, `pgaskin/NickelMenu` `v0.6.0` (Qt 5), or `kobopatch`.
+> **Prohibited legacy installers:** Never generate or install `.kobo/KoboRoot.tgz`, `pgaskin/NickelMenu` `v0.6.0` (Qt 5), upstream `shermp/NickelDBus` `v0.2.0` (Qt 5 / `KoboRoot.tgz`), or `kobopatch`.
 
 1. Download the release ZIP + `SHA256SUMS` from [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) matching your **exact** `.kobo/version` / `/etc/kobo-version` build (e.g., `6.0.279225`), and verify SHA-256 (`shasum -a 256 -c SHA256SUMS`).
 2. Copy `Kobo.tgz` (exact filename — `6.0+` ignores `KoboRoot.tgz`) to `/Volumes/KOBOeReader/.kobo/Kobo.tgz` without unpacking it.
@@ -91,6 +96,9 @@ Copyable host/device procedures strictly for Rakuten Kobo e-readers running **Fi
 ## 4. Tailscale, TLS CAs, Static Linux Userland & MTK `6.0+` Notes
 
 1. **Install CA bundle on Kobo rootfs** (stock Kobo lacks `/etc/ssl/certs/ca-certificates.crt`, breaking TLS in static Go/Rust tools and `tailscaled`): copy Mozilla `cacert.pem` to `/etc/ssl/certs/ca-certificates.crt` over stdin SSH (`base64`) and `sync`.
-2. **Persist binaries & state under `/mnt/onboard/.adds/`:** `/var/*` is ephemeral `tmpfs` (wiped every reboot) and `6.0+` OTAs replace the entire rootfs (`rootfs.img`, wiping `/usr/local/`, `/etc/`, `/opt/`). Keep custom binaries, configs, and scripts inside `/mnt/onboard/.adds/` (`tailscaled` Unix sockets must live on ext4 such as `/opt` or `/etc` with a post-OTA re-seed script under `/mnt/onboard/.adds/`). Run **`tailscale set --accept-dns=false`** so Tailscale does not clobber Kobo's `/etc/resolv.conf`. Start boot daemons with `nohup setsid ... </dev/null &` and `sync` before rebooting.
-3. **Static userland tools (`KoboStuff`, `efbpad`) on `6.0+`:** Upstream [`KoboStuff`](https://www.mobileread.com/forums/showthread.php?t=254214) and [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) distribute legacy `KoboRoot.tgz` archives. Never copy `KoboRoot.tgz` into `.kobo/` on `6.0+`; extract the static `armv7l` binaries (`rsync`, `htop`, `tmux`, `curl`, `jq`, `fbgrab`, `fbink`, `efbpad`) on your host first and copy them cleanly under `/mnt/onboard/.adds/`. BLE keyboards can pair via `bluetoothctl` for `/dev/input/event*` terminal sessions.
+2. **Understand all three storage tiers for Tailscale & boot persistence:**
+   - **FAT32 `/mnt/onboard/.adds/`:** Survives every reboot and `6.0+` OTA, but does not support Unix sockets or POSIX mode bits. Store static `tailscale`/`tailscaled` binaries, CA bundles, `rcS` snippets, and a backup of node state here.
+   - **`tmpfs` (`/var/lib`, `/var/log`, `/var/run`):** Wiped every reboot; bind runtime sockets such as `/var/run/tailscale/tailscaled.sock` here or on ext4.
+   - **ext4 rootfs (`/etc/`, `/opt/`, `/usr/local/`):** Supports Unix permissions and state files (e.g., `/opt/tailscale/tailscaled.state`), **but is wiped on every `6.0+` full-`rootfs.img` OTA**. Because OTAs wipe `/etc/` and `/opt/`, **Tailscale node state and node authentication are lost after every `6.0+` OTA** unless you copy `/opt/tailscale/tailscaled.state` to `/mnt/onboard/.adds/tailscale/tailscaled.state.bak` after `tailscale up` and have your post-OTA re-seed script (or host re-provision script) restore `/opt/tailscale/tailscaled.state`, `/etc/ssl/certs/ca-certificates.crt`, `/etc/ssh/sshd_config`, and `/etc/init.d/rcS` — otherwise re-authenticate using an auth key from `sudo-secretspec`. Run **`tailscale set --accept-dns=false`** so Tailscale does not clobber `/etc/resolv.conf`. Start boot daemons with `nohup setsid ... </dev/null &` and `sync` before rebooting.
+3. **Static userland tools (`KoboStuff`, `efbpad`) on `6.0+`:** Upstream [`KoboStuff`](https://www.mobileread.com/forums/showthread.php?t=254214) and [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) distribute legacy `KoboRoot.tgz` archives. Never copy `KoboRoot.tgz` into `.kobo/` on `6.0+`; extract the static `armv7l` binaries (`rsync`, `htop`, `tmux`, `curl`, `jq`, `fbgrab`, `fbink`, `efbpad`) on your host first, place persistent copies under `/mnt/onboard/.adds/`, and stage executables with `chmod 755` into `/opt/bin/`. BLE keyboards can pair via `bluetoothctl` for `/dev/input/event*` terminal sessions.
 4. **KOReader (`koreader-kobov5`), Wi-Fi & bootcount traps:** Install `koreader-kobov5-*.zip` (`v2026.07+`) into `/mnt/onboard/.adds/koreader` (includes Terminal emulator and works with MTK `hotspot.koplugin`; note KOReader built-in SSH is unsupported on `6.0+`, and on `6.0.279225` exit KOReader via **`Exit -> Reboot device`** rather than `Exit -> Exit`). Ensure Nickel toggles Wi-Fi at least once after boot so `wmt_loader`/`wmt_launcher` initialize the radio (`koreader#16222`), and do not suspend Nickel while plugged into a charger. On direct non-Nickel custom boots, run `bootcount-ctl reset` within 4 boots or `Mount` shows a factory-reset prompt whose tap wipes `/mnt/onboard` and userdata.
