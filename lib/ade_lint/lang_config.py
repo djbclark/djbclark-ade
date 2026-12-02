@@ -61,7 +61,6 @@ MAX_YAML_ALIAS_NODES = 100_000
 MAX_YAML_EVENTS = 500_000
 MAX_YAML_SEXAGESIMAL_COLONS = 8
 MAX_MESSAGE_CHARS = 500
-_OCTAL_DIGITS = frozenset("01234567")
 
 # Terminal-safety cleaning: strip C0, DEL, C1, Unicode line separators and bidi controls so no repo string can inject
 # escape sequences, reorder text, or forge fake lines (e.g. GitHub workflow commands).
@@ -524,12 +523,13 @@ def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
                 col,
                 f"YAML base-60 integer exceeds limit ({MAX_YAML_SEXAGESIMAL_COLONS} colons)",
             )
-        cleaned = raw.replace("_", "").strip()
+        # Never .strip() here: PyYAML's construct_yaml_int checks unstripped prefixes, and any whitespace-led
+        # explicit `!!int` falls through to decimal int(). Cap all bases uniformly at MAX_INT_DIGITS.
+        cleaned = raw.replace("_", "")
         body = cleaned[1:] if cleaned[:1] in "+-" else cleaned
-        power_of_two = body.startswith(("0x", "0X", "0b", "0B", "0o", "0O")) or (
-            len(body) > 1 and body.startswith("0") and ":" not in body and set(body) <= _OCTAL_DIGITS
-        )
-        if not power_of_two and any(len(part) > MAX_INT_DIGITS for part in body.split(":")):
+        if body.startswith(("0x", "0X", "0b", "0B", "0o", "0O")):
+            body = body[2:]
+        if len(body) > MAX_INT_DIGITS:
             line, col = _yaml_mark_loc(getattr(node, "start_mark", None))
             raise _YamlLimitError(
                 line,

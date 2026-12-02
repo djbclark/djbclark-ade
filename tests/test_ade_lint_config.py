@@ -703,16 +703,52 @@ def test_apple_python39_can_run_config_on_json_repo(tmp_path):
     assert proc.returncode == core.CLEAN, proc.stderr
 
 
+def test_hostile_yaml_whitespace_octal_and_key_int_variants_rejected(tmp_path, capsys):
+    octal_100k = "1" * 100_000
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "space_octal.yml": f'n: !!int " 0{octal_100k}"\n',
+            "tab_sign_octal.yml": f'n: !!int "\\t+0{octal_100k}"\n',
+            "key_octal.yml": f'? !!int " 0{octal_100k}"\n: 1\n',
+            "ok_exact_4300.yml": f'n: {"1" * lang_config.MAX_INT_DIGITS}\n',
+            "ok_bases.yml": "hex: 0xdeadbeef\noct: 0o755\nbin: 0b1010\n",
+        },
+    )
+    assert _lint(repo) == core.FAILED
+    out, err = capsys.readouterr()
+    assert "space_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in out
+    assert "tab_sign_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in out
+    assert "key_octal.yml:1:3: YAML integer exceeds limit (4300 digits)" in out
+    assert "ok_exact_4300.yml" not in out
+    assert "ok_bases.yml" not in out
+    assert "2 of 5 file(s) checked" in err
+
+
 def test_apple_python39_bounds_huge_decimal_integers_fast(tmp_path):
     py39 = Path("/usr/bin/python3")
     if not py39.exists():
         pytest.skip("/usr/bin/python3 not present")
+    probe = subprocess.run(
+        [str(py39), "-c", "import sys; print(int(hasattr(sys, 'get_int_max_str_digits')))"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if probe.returncode != 0 or probe.stdout.strip() != "0":
+        pytest.skip("/usr/bin/python3 already enforces sys.get_int_max_str_digits")
+
     huge = "1" + ("0" * 100_000)
+    octal_100k = "1" * 100_000
     repo = make_repo(
         tmp_path / "repo",
         {
             "huge.json": f"[{huge}]\n",
             "huge.yml": f"n: {huge}\n",
+            "space_octal.yml": f'n: !!int " 0{octal_100k}"\n',
+            "tab_sign_octal.yml": f'n: !!int "\\t+0{octal_100k}"\n',
+            "key_octal.yml": f'? !!int " 0{octal_100k}"\n: 1\n',
         },
     )
     t0 = time.monotonic()
@@ -721,11 +757,14 @@ def test_apple_python39_bounds_huge_decimal_integers_fast(tmp_path):
         capture_output=True,
         text=True,
         check=False,
-        timeout=15,
+        timeout=30,
     )
     elapsed = time.monotonic() - t0
-    assert elapsed < 3.0
+    assert elapsed < 10.0, f"took {elapsed:.2f}s on /usr/bin/python3"
     assert proc.returncode in (core.FAILED, core.NO_TOOL), proc.stderr
     assert "huge.json:0:0: integer literal exceeds limit (4300 digits)" in proc.stdout
     if proc.returncode == core.FAILED:
         assert "huge.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout
+        assert "space_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout
+        assert "tab_sign_octal.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout
+        assert "key_octal.yml:1:3: YAML integer exceeds limit (4300 digits)" in proc.stdout

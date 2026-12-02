@@ -412,9 +412,10 @@ nothing from the network, and never constructs arbitrary Python objects (`yaml.C
 Hard safety caps (all exit 2, never stopping the remaining files):
 
 - **File size and integer digits:** `MAX_FILE_BYTES = 5 MiB` (checked both via `fstat` and bounded `read(limit + 1)`),
-  and decimal integers are explicitly capped at `MAX_INT_DIGITS = 4,300` digits before `int()` conversion in JSON/JSONC
-  (`parse_int`) and YAML (`construct_bounded_int`), in addition to catching Python 3.11+'s `int_max_str_digits`
-  `ValueError` across all formats — preventing quadratic integer conversion even on Apple's Python 3.9.
+  and integer literals are explicitly capped at `MAX_INT_DIGITS = 4,300` digits before `int()` conversion in JSON/JSONC
+  (`parse_int`) and for all YAML `!!int` scalars (`construct_bounded_int`, on the unstripped value after removing `_`
+  and at most one leading sign/base prefix), in addition to catching Python 3.11+'s `int_max_str_digits` `ValueError`
+  across all formats — preventing quadratic integer conversion even on Apple's Python 3.9.
 - **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
   (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
   pre-pass before `yaml.load_all`.
