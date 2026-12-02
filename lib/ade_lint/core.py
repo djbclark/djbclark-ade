@@ -6,7 +6,9 @@ the repo's own git config).
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import stat
 import subprocess
 from collections.abc import Iterator, Sequence
@@ -167,25 +169,59 @@ def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str
         yield batch
 
 
-def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[str] = (),
-          stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
-    """Run a linter at the repo root. The child's PATH is the safe one, so a tool that starts a helper (by name)
-    cannot pick one up from the repo either."""
+def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[str] = (), stdin: int | None = None,
+          cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+    """Run a linter at the repo root, or in `cwd` (a copy of some of the repo's files). The child's PATH is the safe one
+    for `root` either way, so a tool that starts a helper (by name) cannot pick one up from the repo.
+
+    The tool runs in a session of its own and on a timeout, an error or an interrupt the whole process group is killed:
+    `subprocess.run` kills only the direct child, and a helper it started (`uvx` -> actionlint -> shellcheck) would stay
+    behind, running."""
     env = {k: v for k, v in os.environ.items() if k not in omit_env}
     env["PATH"] = os.pathsep.join(safe_path_entries(root))
+    pipe = subprocess.PIPE if capture else None
     try:
-        return subprocess.run(list(argv), cwd=root, env=env, stdin=stdin, capture_output=capture,
-                              timeout=TOOL_TIMEOUT, check=False)
+        with subprocess.Popen(list(argv), cwd=cwd or root, env=env, stdin=stdin, stdout=pipe, stderr=pipe,
+                              start_new_session=True) as proc:
+            try:
+                out, err = proc.communicate(timeout=TOOL_TIMEOUT)
+            except BaseException:  # a timeout, a signal (see `terminate_on_signals`) or an error
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+            return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise LintError(f"{argv[0]} did not run: {e}") from e
 
 
-def run_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None) -> int:
+def run_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None,
+             cwd: Path | None = None) -> int:
     """Run a linter, its output going straight to ours. Returns its exit status."""
-    return _tool(argv, root, capture=False, omit_env=omit_env, stdin=stdin).returncode
+    return _tool(argv, root, capture=False, omit_env=omit_env, stdin=stdin, cwd=cwd).returncode
 
 
-def read_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (),
-              stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
+def read_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None,
+              cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a linter and keep its output, which is not shown unless the caller shows it."""
-    return _tool(argv, root, capture=True, omit_env=omit_env, stdin=stdin)
+    return _tool(argv, root, capture=True, omit_env=omit_env, stdin=stdin, cwd=cwd)
+
+
+class Terminated(BaseException):
+    """ade-lint was told to stop by a signal. A BaseException so that no `except Exception` swallows it, and so that
+    `_tool` kills the tool's process group on the way out."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def terminate_on_signals() -> None:
+    """Turn SIGTERM and SIGHUP (GNU `timeout`, `bin/deadline`, a closing terminal) into `Terminated`, so a tool running in
+    its own session is killed with its helpers. Without it Python dies at once and the tool is left running. SIGINT
+    already raises KeyboardInterrupt."""
+    def raise_terminated(signum: int, _frame: object) -> None:
+        raise Terminated(signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), raise_terminated)

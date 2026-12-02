@@ -14,7 +14,8 @@ USAGE
   ade-lint --skip swift       every language except that one (repeatable); for a runner without its tool
 
 A language runs only when the repo has tracked files for it. Each language is discovered from its
-lib/ade_lint/lang_<name>.py module. The linter never fixes anything, and no program from the target repo is run.
+lib/ade_lint/lang_<name>.py module. The linter never fixes anything, and no
+program from the target repo is run.
 Details: docs/lint-gate.md.
 
 EXIT CODES (the highest one that applies)
@@ -123,5 +124,16 @@ def main(argv: list[str]) -> int:
                 if name in wanted and name not in skipped), default=core.CLEAN)
 
 
+def run() -> int:
+    """`main` with SIGTERM and SIGHUP handled: the tool in flight is killed with its helpers (core._tool), and the exit
+    status is the shell's 128 + signal, never 0."""
+    core.terminate_on_signals()
+    try:
+        return main(sys.argv[1:])
+    except core.Terminated as stop:
+        print(f"ade-lint: stopped by signal {stop.signum}", file=sys.stderr, flush=True)
+        return 128 + stop.signum
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run())
