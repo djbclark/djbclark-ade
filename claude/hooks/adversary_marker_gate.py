@@ -68,6 +68,8 @@ import re
 import shlex
 import sys
 
+sys.dont_write_bytecode = True
+
 HERE = Path(__file__).resolve().parent.parent.parent
 BIN_DIRS = (HERE / "bin", Path.home() / "src" / "djbclark-ade" / "bin")
 MAX_FILE = 262144

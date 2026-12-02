@@ -4,6 +4,8 @@ model to try graft first. Non-blocking (additionalContext only); silent no-op
 when the repo has no graft/INDEX.md or the nudge already fired this session."""
 import json, os, re, sys, tempfile
 
+sys.dont_write_bytecode = True
+
 try:
     data = json.load(sys.stdin)
 except Exception:  # noqa: BLE001 - hook fails open: unreadable stdin means no nudge

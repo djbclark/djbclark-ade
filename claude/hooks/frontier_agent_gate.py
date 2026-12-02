@@ -41,6 +41,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 UTC = timezone.utc  # datetime.UTC needs Python 3.11; settings.json blocks on a hook that cannot start (macOS /usr/bin/python3 is 3.9)
 
 FRONTIER_AGENTS = {"fable-deep": "Fable"}

@@ -73,6 +73,8 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 DOC = "docs/secret-deny.md"
 FILE_TOOLS = {
     "Read": ("file_path",),

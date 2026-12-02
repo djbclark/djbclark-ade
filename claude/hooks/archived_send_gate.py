@@ -25,6 +25,8 @@ import re
 import shlex
 import sys
 
+sys.dont_write_bytecode = True
+
 BIN = Path(__file__).resolve().parent.parent.parent / "bin"
 VALUE_FLAGS = {"--prompt", "--prompt-file", "--image", "--behavior", "-o", "--format"}  # the value options of `paseo send`; Paseo's
 # program options (-o/--format, --json, -q, --no-headers, --no-color, --host, --home) are accepted before AND after the verb, and `agent`

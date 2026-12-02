@@ -47,6 +47,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 LEVELS = ("ok", "watch", "tight", "critical")
 FRONTIER1, JUDGMENT = "Fable 5.2", "Opus 5.5"   # the literal names S3 replaces with role lookups (docs/history/model-tiers-design.md)
 MAX_AGE_SECONDS = 2 * 3600

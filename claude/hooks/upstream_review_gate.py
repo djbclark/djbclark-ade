@@ -64,6 +64,8 @@ import subprocess
 import sys
 from functools import lru_cache
 
+sys.dont_write_bytecode = True
+
 GATED_OWNERS = frozenset({"cfengine", "northerntechhq"})
 GATED_TEXT = re.compile(r"(?i)(?<![\w.-])(cfengine|northerntechhq)(?![\w-]|\.\w)")
 MAX_DEPTH = 5

@@ -67,6 +67,8 @@ import re
 import sys
 from functools import lru_cache
 
+sys.dont_write_bytecode = True
+
 FILTERS = frozenset({"tail", "head", "cut", "sort", "uniq", "column", "cat", "less", "more",
                      "tee", "tr", "gtr", "fold", "nl", "fmt", "wc", "gsed", "sed"})
 WRAPPERS = frozenset({"env", "command", "exec", "time", "nice", "nohup", "builtin", "!"})
