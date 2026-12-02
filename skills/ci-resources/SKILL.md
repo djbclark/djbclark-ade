@@ -47,6 +47,20 @@ never a substitute for the focused run.
 - `tart list` shows source, name, state. Only run one while no container is up.
 - `tart run <name>` starts; the macOS VM harness has no CI equivalent (no
   Apple-Silicon nested virt), so CI-first cannot apply to it.
+- **Pristine macOS OCI base (operator ruling 2026-12-01):** Keep ONE pristine
+  macOS base cached — pull `ghcr.io/cirruslabs/macos-golden-gate-base:latest`
+  once into the Tart OCI cache and **never boot or modify it**. Every macOS VM
+  run MUST be a `tart clone` of it (APFS copy-on-write; near-zero extra disk
+  until written). Delete only clones after a run, never the cached base. Before
+  any `tart pull`, check `tart list` for an existing OCI base and prefer the
+  single `base` flavour so we do not incur a second 30+ GB pull. Do not reuse
+  another project's local golden (e.g. `state1-golden`) as a base. If any cache
+  cleanup / `diskfree` tooling prunes `~/.tart/cache`, exempt this pinned base.
+- **Long `tart pull` runs:** 30+ GB image pulls (~2–10 MB/s, with transient
+  layer retries) MUST run in a persistent Paseo terminal (`create_terminal`) or
+  a `bgrun`-detached job — **never** as a Claude Bash `run_in_background`
+  command (its 2 h hard cap kills the pull and `tart` discards the partial
+  download).
 
 ## The local Linux gate (CFEngine)
 
