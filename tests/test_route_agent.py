@@ -50,6 +50,9 @@ IDLE = {
 
 
 class TestStandingRules(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(r, "KEEPER_RESERVE", None))
+
     def test_clinepass_is_not_preferred_while_others_have_headroom(self):
         """The blanket never-bulk rule was retired 2026-08-24 in favour of a
         measured burn alert, so clinepass is now eligible — but it should
@@ -755,7 +758,7 @@ class TestPlanWave(unittest.TestCase):
         with mock.patch.object(r, "load_snapshot", return_value=(self.Q, 60.0)), \
              contextlib.redirect_stdout(buf):
             self.assertEqual(r.main(["plan", "--kinds", "code,bulk"]), 0)
-        lines = [line for line in buf.getvalue().strip().splitlines() if not line.startswith("canary pool ")]
+        lines = [line for line in buf.getvalue().strip().splitlines() if line[:1].isdigit()]
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("1. code"))
 
@@ -899,15 +902,15 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
 
     def test_judgment_is_opus_high_and_never_fable(self):
         q = {**IDLE, "claude": {"remaining": 90.0, "sublimits": {"fable": 97.0}}}
-        self.assertEqual(r.route("judgment", quota=q).model, "opus --effort high")
+        self.assertEqual(r.route("judgment", quota=q, role="keeper").model, "opus --effort high")
 
     def test_frontier_suggests_fable_high_and_never_falls_back_to_opus(self):
         """Operator 2026-11-13: out of Fable for a window means wait, not degrade (the old test pinned the Opus fallback)."""
         q = {**IDLE, "codex": {"remaining": 0.0},
              "claude": {"remaining": 90.0, "sublimits": {"fable": 97.0}}}
-        self.assertEqual(r.route("frontier", quota=q).model, "fable --effort high")
+        self.assertEqual(r.route("frontier", quota=q, role="keeper").model, "fable --effort high")
         q["claude"] = {"remaining": 90.0, "sublimits": {"fable": 4.0}}
-        self.assertIsNone(r.route("frontier", quota=q))
+        self.assertIsNone(r.route("frontier", quota=q, role="keeper"))
         self.assertEqual(r.suggest_model(r.BY_NAME["claude"], "frontier", q["claude"]), "fable --effort high")
         for svc in r.SERVICES:
             self.assertFalse(any("xhigh" in m and "fable" in m for m in svc.models.values()), svc.name)
@@ -923,6 +926,9 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
 class TestFrontierConservative2026_10_18(unittest.TestCase):
     """Operator 2026-10-18: a wave of four astra slices emptied codex's 5-hour
     window; codex only for work that really needs astra, Fable xhigh almost never."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(r, "KEEPER_RESERVE", None))
 
     def test_codex_takes_only_frontier_and_the_plentiful_everyday_kinds(self):
         """2026-10-25 widened this: judgment, code, bulk and mechanical only while plentiful (see
@@ -1609,7 +1615,7 @@ class TestQualityBand(unittest.TestCase):
 
     def test_claude_codes_on_sonnet_never_fable(self):
         """Operator 2026-10-18: claude is a code pool; only Fable is not."""
-        c = r.route("code", quota=dict(self.CASE, claude={"remaining": 61.0}))
+        c = r.route("code", quota=dict(self.CASE, claude={"remaining": 61.0, "age_s": 1}))
         self.assertIsNotNone(c)
         self.assertEqual((c.service.name, c.model), ("claude", "sonnet --effort high"))
         self.assertNotIn("fable", c.model)
@@ -1676,18 +1682,18 @@ class TestLastResortKinds(unittest.TestCase):
     def test_a_penalised_but_usable_pool_still_beats_the_last_resort(self):
         # cursor-cloud bulk 26 at 20% headroom scores 26 + 8 = 34; claude bulk 32 scores 32.
         # Rank alone hands it to claude; the structural rule must not.
-        q = self.drained(**{"claude": {"remaining": 100.0}, "cursor-cloud": {"remaining": 20.0}})
+        q = self.drained(**{"claude": {"remaining": 100.0, "age_s": 1}, "cursor-cloud": {"remaining": 20.0}})
         self.assertNotEqual(r.route("bulk", quota=q).service.name, "claude")
         self.assertNotEqual(r.route("mechanical", quota=q).service.name, "claude")
 
     def test_the_last_resort_still_takes_the_slice_when_nothing_else_can(self):
-        q = self.drained(claude={"remaining": 90.0})
+        q = self.drained(claude={"remaining": 90.0, "age_s": 1})
         self.assertEqual(r.route("bulk", quota=q).service.name, "claude")
         self.assertEqual(r.route("mechanical", quota=q).service.name, "claude")
 
     def test_the_last_resort_does_not_leak_into_judgment_or_code(self):
-        q = self.drained(claude={"remaining": 90.0})
-        self.assertEqual(r.route("judgment", quota=q).service.name, "claude")
+        q = self.drained(claude={"remaining": 90.0, "age_s": 1})
+        self.assertEqual(r.route("judgment", quota=q, role="keeper").service.name, "claude")
 
 
 class TestCodexEverydayKinds(unittest.TestCase):
@@ -1901,7 +1907,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         self.assertEqual(c.service.name, "omp")
         self.assertEqual(c.model, "anthropic/claude-opus-5-5 --effort high")
         self.assertNotIn("omp", {s.name for s in r.SERVICES if s.eligible("frontier")})
-        self.assertEqual(r.route("judgment", quota=self.quota(omp={"remaining": 0.0})).service.name, "claude")
+        self.assertEqual(r.route("judgment", quota=self.quota(omp={"remaining": 0.0}), role="keeper").service.name, "claude")
 
     def test_api_only_is_a_kind_for_the_api_billing_pool(self):
         self.assertIn("api-only", r.KINDS)
@@ -3407,7 +3413,7 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
     def test_fallback_block_refuses_fallback_after_pool_while_predecessors_usable_and_admits_when_short(self):
         fb = replace(r.BY_NAME["antigravity-carbon"], fallback_after=("codex", "claude"))
         services = tuple(fb if s.name == "antigravity-carbon" else s for s in r.SERVICES)
-        with mock.patch.object(r, "SERVICES", services), \
+        with mock.patch.object(r, "KEEPER_RESERVE", None), mock.patch.object(r, "SERVICES", services), \
                 mock.patch.dict(r.BY_NAME, {"antigravity-carbon": fb}):
             q = {**IDLE, "antigravity-carbon": {"remaining": 90.0}}
             reason = r.fallback_block(fb, "frontier", q)
@@ -3444,11 +3450,11 @@ class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
 
     def test_claude_is_not_a_frontier_candidate_while_fable_is_short(self):
         q = {**self.NO_OTHER, "claude": dict(self.SHORT)}
-        self.assertIsNone(r.route("frontier", quota=q))
+        self.assertIsNone(r.route("frontier", quota=q, role="keeper"))
         self.assertTrue(r.fable_short(q["claude"]))
-        self.assertEqual([c for k, c in r.plan(["frontier", "frontier"], quota=q)], [None, None])
+        self.assertEqual([c for k, c in r.plan(["frontier", "frontier"], quota=q, role="keeper")], [None, None])
         # judgment still goes to Opus: that is the judgment role, not a degraded frontier slice
-        self.assertEqual(r.route("judgment", quota={**q, "claude": {"remaining": 90.0, "sublimits": {"fable": 4.0}}}).model,
+        self.assertEqual(r.route("judgment", quota={**q, "claude": {"remaining": 90.0, "sublimits": {"fable": 4.0}}}, role="keeper").model,
                          "opus --effort high")
 
     def test_another_frontier_family_still_takes_the_slice(self):

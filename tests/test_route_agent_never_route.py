@@ -387,6 +387,7 @@ OPEN = {"codex": {"remaining": 90.0, "pace_ratio": 2.0}, "claude": {"remaining":
 
 
 def test_repo_overrides_follow_cwd_and_an_explicit_repo_wins(accept, tmp_path, monkeypatch):
+    monkeypatch.setattr(r, "KEEPER_RESERVE", None)  # isolate repo ordering from keeper admission
     tendcf = make_repo(tmp_path, "wt-1", "https://example.test/djbclark/tendcf.git")
     other = make_repo(tmp_path, "wt-2", "https://example.test/djbclark/nix2cf.git")
     monkeypatch.chdir(other)                                  # the lead plans from another repository

@@ -35,6 +35,23 @@ use one validated effective model-tier snapshot, refreshed by default reload;
 See [config precedence](config-migration.md).
 A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template);
 `route`, `show`, `services [--check-models]`, `calibrate`, `substrate` and `hermes-chain` are its other commands.
+A2.1. **Keeper quota reservation (2026-12-02, #1209).** `[routing.reserved_pools].keeper` names the keeper's quota
+pools. The shipped policy reserves `claude`, including services that share that pool. Use `route --role keeper`
+or `plan --role keeper` to route a keeper seat within its reservation without the transient cap. All normal quota
+and routing gates still apply. The main thought-thread seat uses `--role thought-thread` or its existing
+`--role techno-euphora-lead`, which keeps it off the keeper pool. List other thought-thread role names in
+`[routing.keeper_low_bid].separate_roles`.
+
+Transient workers may use the keeper pool when every quota window has a fresh reading and at least 60% headroom.
+`[routing.keeper_low_bid]` configures that floor and the allowed model families. Sonnet and Haiku profiles keep their
+models. Judgment and frontier slices, Opus profiles (including Claude's research profile), and unprofiled
+work skip the pool. Plans show the cap on a selected route or the reason the pool was skipped. The cap uses
+a quota snapshot, so running workers can still spend quota after a plan is printed. Omitting or emptying
+`[routing.reserved_pools]` disables the reservation.
+
+The router uses the static reservation today. Automatic derivation from live seat placement is follow-up work
+using the seat-to-pool lookup tracked in [aiuse #69](https://github.com/djbclark/aiuse/issues/69).
+
 A2a. **Unattended dispatch (2026-11-12):** `Choice.dispatch` adds the provider-native mode from `[dispatch].unattended_modes`: Claude `bypassPermissions`, Codex and Antigravity `full-access`. Pi reports no selectable modes in `paseo provider ls --json`, so no mode is passed. This prevents workers from inheriting Default permissions.
 A2b. **PR Radar adapter (2026-11-14):** `bin/pr-radar-route` is the routing script of the pr-radar Paseo plugin (a third-party
 plugin; it runs the script with its context JSON on stdin and reads launch overrides from stdout). It is the **single

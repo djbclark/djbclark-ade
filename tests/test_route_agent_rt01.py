@@ -139,11 +139,18 @@ OPEN = {"codex": {"remaining": 90.0, "pace_ratio": 2.0}, "claude": {"remaining":
         "antigravity-neon": {"remaining": 90.0}, "antigravity-carbon": {"remaining": 90.0}}
 
 
+@pytest.fixture
+def unrestricted_frontier(monkeypatch):
+    """Test ordering independently of keeper admission."""
+    monkeypatch.setattr(r, "KEEPER_RESERVE", None)
+
+
 def _first(quota, repo):
     choice = r.route("frontier", quota=quota, repo=repo)
     return None if choice is None else choice.service.name
 
 
+@pytest.mark.usefixtures("unrestricted_frontier")
 def test_tendcf_orders_astra_before_fable_while_both_are_open_other_repos_keep_the_score():
     assert _first(OPEN, None) == "claude"
     assert _first(OPEN, "nix2cf") == "claude"
@@ -151,11 +158,13 @@ def test_tendcf_orders_astra_before_fable_while_both_are_open_other_repos_keep_t
     assert _first(OPEN, "TendCF") == "codex"            # repo names are lower-cased like the floor override
 
 
+@pytest.mark.usefixtures("unrestricted_frontier")
 def test_the_plan_honours_the_order_and_still_fills_the_next_pool_in_order():
     plan = r.plan(["frontier", "frontier"], quota=OPEN, repo="tendcf")
     assert [c.service.name for _, c in plan] == ["codex", "claude"]
 
 
+@pytest.mark.usefixtures("unrestricted_frontier")
 def test_a_listed_but_closed_pool_is_still_skipped():
     """The order only sorts pools that passed every gate: codex out of quota never leads, and Neon then Carbon follow."""
     closed = {**OPEN, "codex": {"remaining": 0.0}}
@@ -184,6 +193,7 @@ def test_a_fallback_after_pool_never_outranks_a_usable_pool_it_sits_behind_even_
 
 @pytest.mark.parametrize("order, first", [(["codex"], "codex"), (["claude"], "claude"), (["claude", "codex"], "claude"),
                                            (["codex", "claude"], "codex")])
+@pytest.mark.usefixtures("unrestricted_frontier")
 def test_listed_pools_lead_unlisted_ones_whatever_the_score(order, first):
     table = r.POLICY["dispatch"]["repo_overrides"]["tendcf"]
     saved = table["frontier_order"]
@@ -194,6 +204,7 @@ def test_listed_pools_lead_unlisted_ones_whatever_the_score(order, first):
         table["frontier_order"] = saved
 
 
+@pytest.mark.usefixtures("unrestricted_frontier")
 def test_a_malformed_order_read_without_the_loader_is_ignored_not_a_crash():
     table = r.POLICY["dispatch"]["repo_overrides"]["tendcf"]
     saved = table["frontier_order"]
