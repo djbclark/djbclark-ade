@@ -667,11 +667,14 @@ def _assignment_matches(report, assignment, expected_role):
     pa = report.get("producer_assignment")
     if not isinstance(pa, dict):
         return False
-    if assignment.get("message_id") and assignment["message_id"] != report.get("message_id"):
+    is_dynamic = "assignment_revision" in assignment or "ownership_epoch" in assignment
+    if is_dynamic and assignment.get("message_id") and assignment["message_id"] != report.get("message_id"):
         return False
     if pa == assignment:
         return True
     if pa.get("recipient_role") != expected_role or pa.get("message_id") != report.get("message_id"):
+        return False
+    if assignment.get("message_id") and pa.get("message_id") != assignment.get("message_id"):
         return False
     dynamic_keys = {"recipient_role", "message_id", "assignment_revision", "ownership_epoch"}
     for k, v in pa.items():
@@ -693,17 +696,17 @@ def notice(requester, sender, *, title, detail, report, msg_id):
             flush_pending_assignments(cfg)
             cfg = config()
             assignment = cfg["assignments"].get(sender)
+    static_cfg = config(include_registry=False)
+    is_static = sender in (static_cfg or {}).get("assignments", {})
     if assignment and (
         assignment.get("recipient_role") != role or
-        (msg_id and assignment.get("message_id") and assignment["message_id"] != msg_id)
+        (not is_static and msg_id and assignment.get("message_id") and assignment["message_id"] != msg_id)
     ):
         assignment = None
-    if not assignment:
-        static_cfg = config(include_registry=False)
+    if not assignment and not is_static:
         # A broker lookup cannot override static policy.
-        if sender not in (static_cfg or {}).get("assignments", {}):
-            with contextlib.suppress(CoordinationError):
-                assignment = _remote_assignment_entry(role, sender, cfg, message_id=msg_id)
+        with contextlib.suppress(CoordinationError):
+            assignment = _remote_assignment_entry(role, sender, cfg, message_id=msg_id)
     if not assignment:
         raise CoordinationError("PRODUCER_ASSIGNMENT_REQUIRED")
     msg_id = msg_id or assignment.get("message_id")

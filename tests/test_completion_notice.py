@@ -135,8 +135,23 @@ def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys)
     wrong_id = {**reports[r2]["report"], "message_id": "unassigned-id"}
     with pytest.raises(coord.CoordinationError, match="REPORT_ASSIGNMENT_MISMATCH"):
         coord._validate_report_or_fetch_assignment(wrong_id, role, cfg)
-    monkeypatch.setattr(coord, "config", lambda **kwargs: cfg)
-    assert send("second round", r2) == denied  # A static fixed-ID assignment still takes precedence.
+    # A static assignment for another role still takes precedence and is never overridden by broker lookup.
+    static_other = {**cfg, "assignments": {SENDER: {"id": "static-other", "recipient_role": "lead_other", "message_id": r1}}}
+    monkeypatch.setattr(coord, "config", lambda **kwargs: static_other)
+    assert send("second round", r2) == denied
+    # A static pilot assignment for the same role preserves backwards-compatible explicit --msg-id overrides.
+    static_same = {**cfg, "assignments": {SENDER: {"id": "static-pilot", "recipient_role": role, "message_id": r1}}}
+    monkeypatch.setattr(coord, "config", lambda **kwargs: static_same)
+    static_override_seen = {}
+
+    def call_static(command, request, *, cfg):
+        assert command == "report publish"
+        static_override_seen["report"] = request["report"]
+        return {"revision": 99}
+
+    monkeypatch.setattr(coord, "call", call_static)
+    assert send("static explicit id", "explicit-static-id")[0] == 0
+    coord._validate_report_or_fetch_assignment(static_override_seen["report"], role, static_same)
 
 
 def test_build_and_parse_pr_shape_with_msg_id():
