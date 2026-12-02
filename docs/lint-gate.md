@@ -65,7 +65,7 @@ can load the companion action from the exact commit that defines the reusable wo
 the workflow can use it to keep those revisions together.
 
 The workflow detects languages from the caller's tracked files. It uses ShellCheck from the runner or
-installs it with apt, supplies ruff and `actionlint-py` through uv in the ADE checkout
+installs it with apt, supplies ruff, `actionlint-py`, and `pyyaml` through uv in the ADE checkout
 (`--no-project --no-config`), and installs oxlint for JavaScript and TypeScript through npm with
 `--ignore-scripts` in a runner temporary directory. Tool versions float. For Swift it tries to find
 `swiftc` and install SwiftLint from Homebrew. With a working `swiftc` alone, the gate runs the syntax
