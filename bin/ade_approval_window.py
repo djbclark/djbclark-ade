@@ -210,7 +210,8 @@ TRIPWIRES = ("sudoers", "pam.d", "usr/lib/pam", "sudo.conf", "sudo-ask-grant", "
              "secretspec", "com.apple.tcc", "tcc.db", "library/keychains", ".keychain", "dslocal",
              "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask")
 NAME_DENY = frozenset("visudo csrutil nvram tccutil fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
-                      "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot".split())
+                      "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot "
+                      "tendcf tendcf-validate tendcf-agent fiefd fief".split())
 NAME_DENY_PREFIX = ("newfs_", "mkfs")
 SYSTEM_DIRS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin",
                          "/usr/libexec", "/usr/local/libexec", "/System/Library/CoreServices", "/usr/lib"})
@@ -233,9 +234,16 @@ PROTECTED = (
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",
     "/private/etc/periodic", "/private/etc/zshenv", "/private/etc/zprofile", "/private/etc/zshrc", "/private/etc/profile",
     "/private/etc/bashrc", "/private/var/root", "/private/etc/ssh", "/library/security/securityagentplugins",
-    "/private/etc/ld.so.conf")
+    "/private/etc/ld.so.conf", "/private/var/db/tendcf", "/private/var/db/fiefd", "/var/db/tendcf", "/var/db/fiefd")
+PROTECTED_HOME_RELS = (".local/state/fiefd", ".local/state/tendcf", ".cfagent")
+_REL_PROTECTED_STATE_RE = re.compile(
+    r"(?:^|/)(?:\.local/state/(?:fiefd|tendcf)|\.cfagent|\$(?:XDG_STATE_HOME|\{XDG_STATE_HOME(?:[^{}]|\{[^{}]*\})*\})/(?:fiefd|tendcf))(?:/|$)",
+    re.I,
+)
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
-                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$", r"^/dev/r?disk")
+                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$", r"^/dev/r?disk",
+                r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)",
+                r"/(?:users|home)/[^/]+/\.cfagent(/|$)")
 # Commands the site helper treats as read-only (no protected-path check on their arguments; the tripwire strings still apply).
 READ_ONLY = frozenset("ls stat file cat head tail wc grep egrep fgrep rg readlink realpath du df basename dirname id whoami "
                       "test [ echo printf true false : pwd ps lsof shasum md5 cmp diff strings hexdump uname sw_vers which "
@@ -751,7 +759,8 @@ SHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 # Names that are also ordinary words or arguments (`echo passwd`, `ls security`): judged only where a command would stand.
 COMMAND_POSITION_ONLY = frozenset({"passwd", "profiles", "gpt", "asr", "security", "diskutil", "dscl", "su", "login", "at",
-                                   "batch", "chroot", "sntp", "ntpdate", "crontab", "launchctl", "date"})
+                                   "batch", "chroot", "sntp", "ntpdate", "crontab", "launchctl", "date",
+                                   "tendcf", "tendcf-validate", "tendcf-agent", "fiefd", "fief"})
 
 
 def _skip(words: List[str], i: int) -> int:
@@ -814,19 +823,50 @@ def _is_under(p: str, root: str) -> bool:
 
 
 def _protected(word: str, cwd: Optional[str], home: str) -> Optional[str]:
-    """The protected root or pattern a word names as a path (after `~`, `--opt=PATH`, `-oPATH`, `..`, links, case), else None.
-    Mirrors path_problem of the site helper (roles/sudo_ask_grant/files/sudo-ask-granted)."""
+    """The protected root or pattern a word names as a path (after `~`, `$HOME`, `${HOME}`, `$XDG_STATE_HOME`,
+    `--opt=PATH`, `-oPATH`, `..`, links, case), else None. Mirrors path_problem of the site helper
+    (roles/sudo_ask_grant/files/sudo-ask-granted)."""
     cands = {word}
     if "=" in word:
         cands.add(word.split("=", 1)[1])
     if re.match(r"-[A-Za-z][^-]", word):
         cands.add(word[2:])
+    xdg_state = os.environ.get("XDG_STATE_HOME", "")
+    xdg_state_real = os.path.realpath(xdg_state).casefold() if xdg_state.startswith("/") else ""
+    cwd_protected = None
+    if cwd and cwd.startswith("/"):
+        cp = os.path.realpath(cwd).casefold()
+        for root in PROTECTED:
+            if _is_under(cp, root):
+                cwd_protected = root
+                break
+        if cwd_protected is None:
+            for rel in PROTECTED_HOME_RELS:
+                if _is_under(cp, os.path.realpath(posixpath.join(home, rel)).casefold()):
+                    cwd_protected = "~/" + rel
+                    break
+        if cwd_protected is None and xdg_state_real:
+            for sub in ("fiefd", "tendcf"):
+                if _is_under(cp, posixpath.join(xdg_state_real, sub)):
+                    cwd_protected = "$XDG_STATE_HOME/" + sub
+                    break
     for cand in cands:
         if not cand or "\0" in cand:
             continue
+        if _REL_PROTECTED_STATE_RE.search(cand):
+            return "fiefd/tendcf state"
         if cand == "~" or cand.startswith("~/"):
             cand = home + cand[1:]
+        elif cand == "$HOME" or cand.startswith("$HOME/"):
+            cand = home + cand[len("$HOME"):]
+        elif cand == "${HOME}" or cand.startswith("${HOME}/"):
+            cand = home + cand[len("${HOME}"):]
+        elif xdg_state_real and (cand.startswith("$XDG_STATE_HOME/") or cand.startswith("${XDG_STATE_HOME}/")):
+            rest = cand.split("/", 1)[1]
+            cand = posixpath.join(xdg_state, rest)
         if "/" not in cand and cand not in (".", ".."):
+            if cwd_protected is not None:
+                return cwd_protected
             continue
         if not cand.startswith("/"):
             if cwd is None:
@@ -836,6 +876,14 @@ def _protected(word: str, cwd: Optional[str], home: str) -> Optional[str]:
         for root in PROTECTED:
             if _is_under(p, root):
                 return root
+        for rel in PROTECTED_HOME_RELS:
+            hroot = os.path.realpath(posixpath.join(home, rel)).casefold()
+            if _is_under(p, hroot):
+                return "~/" + rel
+        if xdg_state_real:
+            for sub in ("fiefd", "tendcf"):
+                if _is_under(p, posixpath.join(xdg_state_real, sub)):
+                    return "$XDG_STATE_HOME/" + sub
         for rx in PROTECTED_RE:
             if re.search(rx, p):
                 return rx
@@ -1099,6 +1147,8 @@ def _parallel_text_is_destructive(text: str) -> bool:
     if re.search(r"(?<![\w.$~-])git\b[^;&|]*\bclean\b", text):
         return True
     if re.search(r"(?<![\w.$~-])rsync\b[^;&|]*--del", text):
+        return True
+    if re.search(r"(?<![\w.$~-])(?:tendcf(?:-validate|-agent)?|fiefd?)(?![\w.-])", text, re.I):
         return True
     return False
 
@@ -1478,6 +1528,10 @@ class _Scan:
             if root:
                 self.note("deny", "protected " + root)
         if not read_only:
+            if cwd:
+                croot = _protected(cwd, cwd, home)
+                if croot:
+                    self.note("deny", "protected " + croot)
             for w in args:
                 root = _protected(w, cwd, home)
                 if root:
@@ -1607,14 +1661,19 @@ class _Scan:
                    for a in args)
 
     def interpreter(self, st: Stmt, args: List[str]) -> None:
-        """A python/perl/ruby/node/osascript one-liner (-c, -e, a here-document) that names a deletion."""
+        """A python/perl/ruby/node/osascript one-liner (-c, -e, a here-document) that names a deletion or fiefd/tendcf."""
         one_liner = bool(st.heredocs) or st.herestring or any(
-            a in ("-", "--eval", "--print") or re.fullmatch(r"-[A-Za-z]*[cerp][A-Za-z]*", a) for a in args)
+            a in ("-", "--eval", "--print")
+            or re.fullmatch(r"-[A-Za-z]*[cerp][A-Za-z]*", a)
+            or re.match(r"-[A-Za-z]*[ce].+", a, re.S)
+            for a in args)
         if not one_liner:
             return
         text = " ".join(args) + " " + " ".join(h[2] for h in st.heredocs) + " " + " ".join(st.herewords)
         if INTERPRETER_BAD.search(text):
             self.note("unp", "interpreter one-liner that deletes")
+        if _INTERPRETER_FIEFD_TENDCF_RE.search(text):
+            self.note("deny", "interpreter fiefd/tendcf")
 
     def xargs_input(self, chain: List[int], words: List[str], st: Stmt, prev: Optional[Stmt], cwd: Optional[str]) -> None:
         if not any(_name(words[c]) == "xargs" for c in chain[:-1]):
@@ -1698,6 +1757,9 @@ class _Scan:
             if not pchain:
                 continue
             pprog, pargs = _name(sub[pchain[-1]]), sub[pchain[-1] + 1:]
+            if pprog.casefold() in FIEFD_TENDCF_PROGRAMS:
+                self.note("deny", "parallel " + pprog.casefold())
+                return
             if pprog in SHELLS or "{" in pprog:
                 inspect_tail = True
             if pprog == "mv":
@@ -1825,6 +1887,12 @@ class _Scan:
     def denylist(self, words: List[str], at: set) -> None:
         for i, tok in enumerate(words):
             base = posixpath.basename(posixpath.normpath(tok)) if tok else ""
+            base_low = base.casefold()
+            # fiefd/tendcf binaries are user-installed (~/.local/bin, ~/.cargo/bin, .venv/bin, etc.) and macOS is
+            # case-insensitive: hold any command-position invocation regardless of directory or case (P6).
+            if i in at and base_low in FIEFD_TENDCF_PROGRAMS:
+                self.note("deny", base_low)
+                continue
             if not (i in at or base not in COMMAND_POSITION_ONLY):
                 continue
             if _is_program(tok, NAME_DENY) or (_is_program(tok, [base]) and base.startswith(NAME_DENY_PREFIX)):
@@ -1865,6 +1933,14 @@ class _Scan:
             elif tok == "sudo-ask" or tok.endswith("/sudo-ask"):
                 if any(a in ("grant", "revoke", "--grant", "--revoke") for a in args):
                     self.note("deny", "sudo-ask window change")
+            elif re.fullmatch(r"python[0-9.]*", base_low):
+                hit = _python_fiefd_tendcf_hit(args)
+                if hit:
+                    self.note("deny", hit)
+            elif base_low in RUNNERS:
+                hit = _runner_fiefd_tendcf_hit(base_low, args)
+                if hit:
+                    self.note("deny", hit)
 
 
 def _analyze(commands: List[str], paths: List[str], file_tool: bool, home: str, cwd: Optional[str]) -> _Found:
@@ -1901,6 +1977,102 @@ def _request_cwd(req: "Request") -> Optional[str]:
 
 GATE_MARKERS = ("Frontier sub-agent:",)          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
 SUBAGENT_TOOLS = frozenset({"agent", "task"})   # Claude's sub-agent launch tools (the frontier gate matches "Agent", "Task")
+FIEFD_TENDCF_PROGRAMS = frozenset({"tendcf", "tendcf-validate", "tendcf-agent", "fiefd", "fief"})
+_INTERPRETER_FIEFD_TENDCF_RE = re.compile(
+    r"(?:\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b|\.local/state/(?:fiefd|tendcf)|\.cfagent|/var/db/(?:tendcf|fiefd))",
+    re.I,
+)
+_PEP508_SPLIT_RE = re.compile(r"[=<>!~@\[;]")
+
+
+def _norm_pkg_token(raw: str) -> str:
+    base = posixpath.basename(posixpath.normpath(raw)) if raw else ""
+    head = _PEP508_SPLIT_RE.split(base, 1)[0]
+    return head.split(".", 1)[0].casefold()
+
+
+def _python_fiefd_tendcf_hit(args: List[str]) -> Optional[str]:
+    """Detect `python -m/-Bm/-Im/-mfoo` and `python -c` referencing fiefd/tendcf."""
+    for k, a in enumerate(args):
+        if a == "--":
+            break
+        if re.fullmatch(r"-[A-Za-z]*m", a) and k + 1 < len(args):
+            mod = _norm_pkg_token(args[k + 1])
+            if mod in FIEFD_TENDCF_PROGRAMS:
+                return "python -m " + mod
+        else:
+            m_att = re.fullmatch(r"-[A-Za-z]*?m(.+)", a)
+            if m_att:
+                mod = _norm_pkg_token(m_att.group(1))
+                if mod in FIEFD_TENDCF_PROGRAMS:
+                    return "python -m " + mod
+        if re.fullmatch(r"-[A-Za-z]*c", a) and k + 1 < len(args):
+            if _INTERPRETER_FIEFD_TENDCF_RE.search(args[k + 1]):
+                return "python -c fiefd/tendcf"
+        else:
+            m_c = re.fullmatch(r"-[A-Za-z]*?c(.+)", a, re.S)
+            if m_c and _INTERPRETER_FIEFD_TENDCF_RE.search(m_c.group(1)):
+                return "python -c fiefd/tendcf"
+    return None
+
+
+def _runner_fiefd_tendcf_hit(runner: str, args: List[str]) -> Optional[str]:
+    """Detect `uv`/`uvx`/`pipx` invoking fiefd/tendcf (including versioned specs and embedded `python -m/-c`)."""
+    for k, a in enumerate(args):
+        if not a:
+            continue
+        ab_low = posixpath.basename(posixpath.normpath(a)).casefold()
+        if re.fullmatch(r"python[0-9.]*", ab_low):
+            sub = _python_fiefd_tendcf_hit(args[k + 1:])
+            if sub:
+                return runner + " " + sub
+        pkg = _norm_pkg_token(a)
+        if pkg in FIEFD_TENDCF_PROGRAMS:
+            return runner + " " + pkg
+    return None
+
+
+# Tool names and non-path card text belonging to fiefd/tendcf consent or privileged convergence (fiefd docs/04 §4.1, P6).
+_FIEFD_TENDCF_TOOL_RE = re.compile(r"(?:^|[^a-z0-9])(?:tendcf(?:-validate|-agent)?|fiefd?)(?:$|[^a-z0-9])", re.I)
+_FIEF_CAMEL_TOOL_RE = re.compile(r"(?:^|[^A-Za-z0-9])[Ff]ief(?:$|[^a-z0-9])|(?<=[a-z0-9])Fief(?:$|[^a-z0-9])")
+_CONSENT_ACTIONS = (
+    r"(?:consent|approv(?:al|e)|baseline|see-and-refuse|validator(?:-held)?|"
+    r"apply|activat(?:e|ion)|converg(?:e|ence)|rollback|adopt|capsule|enforc(?:e|ement))"
+)
+FIEFD_TENDCF_CONSENT_RE = re.compile(
+    rf"\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b[^\n]{{0,80}}\b{_CONSENT_ACTIONS}\b"
+    rf"|\b{_CONSENT_ACTIONS}\b[^\n]{{0,80}}\b(?:tendcf(?:-validate|-agent)?|fiefd?)\b",
+    re.I,
+)
+_CONSENT_SKIP_KEYS = PATH_KEYS | frozenset({"worktreepath"})
+
+
+def _strip_consent_skip_fields(obj: Any, depth: int = 0) -> Any:
+    if depth > 8:
+        return None
+    if isinstance(obj, dict):
+        return {
+            k: _strip_consent_skip_fields(v, depth + 1)
+            for k, v in obj.items()
+            if str(k).replace("_", "").casefold() not in _CONSENT_SKIP_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_consent_skip_fields(v, depth + 1) for v in obj]
+    return obj
+
+
+def _is_fiefd_tendcf_consent(req: Request, compact: str) -> bool:
+    if ("tendcf" in compact or "fiefd" in compact
+            or _FIEFD_TENDCF_TOOL_RE.search(req.name) or _FIEF_CAMEL_TOOL_RE.search(req.name)):
+        return True
+    # Codex prefixes every Bash card title with "Run command: <cmd>" (already analyzed by _analyze); skip that prefix
+    # here so normal dev work like `rg baseline ~/src/tendcf` or `git -C ~/src/fiefd apply ...` is not falsely held.
+    title_for_consent = "" if req.title.startswith("Run command: ") else req.title
+    card_text = json.dumps(
+        [title_for_consent, req.description, _strip_consent_skip_fields(req.detail), _strip_consent_skip_fields(req.metadata)],
+        default=str,
+    )
+    return bool(FIEFD_TENDCF_CONSENT_RE.search(card_text))
 
 
 def decide(req: Request, home: Optional[str] = None) -> Decision:
@@ -1927,6 +2099,8 @@ def decide(req: Request, home: Optional[str] = None) -> Decision:
     reason_fields = json.dumps([req.title, req.description, req.detail, req.metadata], default=str)
     if any(marker in reason_fields for marker in GATE_MARKERS):
         return hold("gate:ade")
+    if _is_fiefd_tendcf_consent(req, compact):
+        return hold("gate:fiefd-tendcf")
     why = _unreadable(req, commands, paths, texts)
     if why:
         return hold("unreadable:" + why)
