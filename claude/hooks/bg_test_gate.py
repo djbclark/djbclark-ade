@@ -28,6 +28,8 @@ import shlex
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 BG = "~/.local/bin/bgrun"
 LEGACY_BG = "~/ops/site-private/bin/bgrun"
 

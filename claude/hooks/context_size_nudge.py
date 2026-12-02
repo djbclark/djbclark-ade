@@ -154,6 +154,8 @@ from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 
+sys.dont_write_bytecode = True
+
 try:
     import fcntl
 except ImportError:  # non-POSIX hosts still emit best-effort nudges

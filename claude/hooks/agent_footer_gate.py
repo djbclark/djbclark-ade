@@ -43,6 +43,8 @@ import sys
 import unicodedata
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 MARK = "Delivery contract"
 # The footer's own heading at the start of a line (`## Delivery contract (...)`): a mention of the words in prose, or a peer's
 # whole footer pasted in a fence or quote, is not this prompt's footer (lead review 14760b15 B3: fail closed = append ours).

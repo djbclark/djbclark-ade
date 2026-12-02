@@ -79,6 +79,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 
+sys.dont_write_bytecode = True
+
 DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 REF_LINE = re.compile(r"^Ref:")
 # The form is closed on purpose: nothing outside it is ever echoed into the block reason (a

@@ -22,6 +22,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 MAX_RECORD_BYTES = 256 * 1024
 ACTIVE_HANDOFF_STATUSES = frozenset({
     "awaiting-ack",

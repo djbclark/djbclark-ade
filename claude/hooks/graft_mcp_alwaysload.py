@@ -6,6 +6,8 @@ puts the graft tools back behind ToolSearch. Only touches a file that already
 has mcpServers.graft without the flag; silent otherwise."""
 import json, os, sys
 
+sys.dont_write_bytecode = True
+
 try:
     data = json.load(sys.stdin)
 except Exception:  # noqa: BLE001 - hook fails open: unreadable stdin means do nothing

@@ -12,6 +12,8 @@ import json
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+
 WORKTREE_MARK = "/.claude/worktrees/"
 
 

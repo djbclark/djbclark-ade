@@ -70,6 +70,8 @@ import sys
 import time
 from datetime import datetime, timezone
 
+sys.dont_write_bytecode = True
+
 try:
     import tomllib
 except ImportError:  # Python < 3.11: the built-in defaults below apply

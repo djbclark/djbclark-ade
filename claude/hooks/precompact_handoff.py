@@ -21,6 +21,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 STATE_ROOT = Path.home() / ".local" / "state" / "handoffs"
 NUDGE_STATE_PATH = Path.home() / ".claude" / "state" / "context-nudges.json"
 NUDGE_STATE_MAX_BYTES = 1024 * 1024
