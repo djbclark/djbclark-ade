@@ -1,0 +1,4 @@
+{
+  "categories": { "correctness": "error" },
+  "ignorePatterns": [".claude/helpers/graft-hooks.cjs", ".cursor/hooks/graft-hooks.cjs"]
+}

@@ -70,6 +70,7 @@ function choiceValid(choice) {
   return choice?.schema_version === 1 && typeof choice.epoch === "string"
     && safeName(choice.kind) && safeName(choice.service) && safeName(choice.provider)
     && typeof choice.id === "string" && choice.id.length > 0 && choice.id.length <= 512
+    // oxlint-disable-next-line no-control-regex -- control characters are what this rejects
     && !/[\x00-\x1f]/.test(choice.id) && ["off", "low", "high"].includes(choice.thinking);
 }
 

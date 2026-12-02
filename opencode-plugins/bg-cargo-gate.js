@@ -193,7 +193,7 @@ export function requiresBg(command, depth = 0) {
         args.splice(0, 2); if (args[0] === "--install") args.shift(); args.shift();
         if (args[0] === "--") args.shift(); continue;
       }
-      if (!wrappers.has(name) && !/^bgrun/.test(name)) break;
+      if (!wrappers.has(name) && !name.startsWith('bgrun')) break;
       if (["bgrun", "bg"].includes(name) && fullBg(args[0])) { args.length = 0; break; }
       args.shift();
       if (name === "command" && ["-v", "-V"].includes(args[0])) { args.length = 0; break; }

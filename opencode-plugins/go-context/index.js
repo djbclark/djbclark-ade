@@ -344,7 +344,7 @@ export default {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) await guard.onEvent(event);
         if (!controller.signal.aborted) guard.streamStopped();
-      } catch (error) {
+      } catch {
         guard.streamStopped();
         if (!controller.signal.aborted) console.error("ade.go-context: event stream stopped; automatic compaction is unavailable");
       }

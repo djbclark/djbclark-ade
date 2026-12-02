@@ -1,6 +1,6 @@
 # Lint gate: `bin/ade-lint`
 
-The dispatcher checks Python (slice D0) and shell (slice D1). Other languages are queued in [queue.md](queue.md).
+The dispatcher checks Python (slice D0), shell (slice D1) and JavaScript/TypeScript (slice D3). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
 with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
@@ -16,7 +16,7 @@ ade-lint --list --null        # the same, each line ended by NUL: a file name ma
 ade-lint --lang python        # one language (repeatable)
 ```
 
-`ade-update` links it as `~/.local/bin/ade-lint` (step 3d, `BIN_LINKS` in `bin/ade-update`). It needs Python 3.11 or newer and git; each language needs its linter, only in repos that have such files.
+`ade-update` links it as `~/.local/bin/ade-lint` (step 3d, `BIN_LINKS` in `bin/ade-update`). It needs Python 3.11 or newer and git; each language needs its linter, only in repos that have such files (python: `ruff`; js: `oxlint`, and `node` for `node --check`).
 
 | Exit | Meaning (the highest one that applies) |
 |---|---|
@@ -39,6 +39,10 @@ Clone this (public) repo to a directory outside the checkout, then start `uv` **
     git clone --depth 1 https://github.com/djbclark/djbclark-ade "$RUNNER_TEMP/ade"
     uv run --directory "$RUNNER_TEMP/ade" --no-project --with ruff python bin/ade-lint --repo "$GITHUB_WORKSPACE"
 ```
+
+For a repo with JavaScript or TypeScript, put `oxlint` on PATH first (`npm install --global oxlint`, unpinned; the ubuntu
+runner has `node` and `npm`). `ade-lint` never starts `npx`, `bunx` or `pnpm dlx`: each runs a program from the target's
+own `node_modules/.bin` (probed 2026-12-02: `npx --no-install`, `bunx --no-install` and `pnpm exec` each ran a script planted at `node_modules/.bin/oxlint`).
 
 Nothing is version-pinned, here or in the tools: a new linter release can add findings.
 
@@ -78,6 +82,38 @@ The nearest regular `.shellcheckrc` at or below the repo root applies to each sc
 including `SCRIPTDIR`) into ShellCheck flags. It accepts `external-sources=false`. Unknown or malformed directives,
 `external-sources=true`, blanket disables, ranges, suppression of parsing diagnostics, and non-regular configs fail the check. Without a repo config,
 ShellCheck's built-in rules apply at the same severity. No default config file is needed.
+
+**JavaScript and TypeScript** (`lib/ade_lint/lang_js.py`): `*.js`, `*.mjs`, `*.cjs`, `*.jsx`, `*.ts`, `*.mts`, `*.cts`
+and `*.tsx` through `oxlint` (from PATH only; no runner fallback, see above), and some of them through `node --check`.
+oxlint is run as `oxlint -f json -c CONFIG --disable-nested-config --no-error-on-unmatched-pattern -- FILES` in the repo
+root, never with `--fix`, and `ade-lint` prints its diagnostics itself (`file:line:col: severity rule: message`).
+
+- A file whose **nearest** config is a `.oxlintrc.json` or `.oxlintrc.jsonc` (in its directory or the nearest one above
+  it, up to the repo root; oxlint's nested configs do not merge, and nor does `ade-lint`) is checked with that file:
+  the repo's rules, severities, plugins, `ignorePatterns` and `.eslintignore` apply, whatever they are. A `warn`
+  diagnostic is shown but is no failure, as in oxlint itself (`options.denyWarnings` and `maxWarnings` still make it
+  one).
+- Every other file is checked with [config/lint/oxlint-default.json](../config/lint/oxlint-default.json): oxlint's
+  `correctness` category as errors, with oxlint's default plugins (eslint, typescript, unicorn, oxc) and no ignore
+  files (`--no-ignore`: every tracked file selected is read, `.gitignore`d or not). Style, `suspicious` and `pedantic`
+  rules, the type-aware linter and `tsc` are not run. D5 of queue item 140 adds more rules.
+- Excludes (`ignorePatterns`, `.eslintignore`) can skip files under a repo config: oxlint's own count of files read
+  (`number_of_files`) is compared with the files selected, and the summary says `X of N file(s) checked` and a warning
+  gives the cause. This is exact; an exit status does not change.
+- **`node --check`** (compiles, runs nothing) also reads every `.mjs` and `.cjs` file, and each `.js` file whose nearest
+  `package.json` below the repo root names `"type": "module"` or `"commonjs"`. Choice: a `.js` file with no such
+  `type` is left to oxlint, because node alone decides by the code (and by its own version, `--experimental-detect-
+  module` is on only from Node 20.19/22.7) whether it is a module, and a `.js` file with JSX, Flow or bundler-only ES
+  modules is no bug. `.ts` files are not given to node. The summary line names how many `.js` files were left out.
+  A syntax error is a finding (exit 1); any other node exit status is exit 2.
+
+This repo's own `.oxlintrc.json` sets the same category and ignores the two copies of the hook helper that `graft init` writes
+(upstream's layout; the next `graft init` would undo an edit). A config of your own may be untracked (as for ruff); a
+symlink and every `extends` target must be tracked.
+
+Tool results: oxlint exit 0 and 1 are read with its JSON report (a report that cannot be read, or any other exit
+status, is exit 2); a missing `oxlint`, or a missing `node` when a file needs `node --check`, is exit 3, and a tool
+that does not answer `--version` too. A failed oxlint run does not stop `node --check`.
 
 ## Running it on a repo you do not trust
 
@@ -145,6 +181,40 @@ Configs the target cannot write are not vetted. Seen with ruff 0.17.6:
   print a variable's value or another file's content, and `--no-cache` leaves `cache-dir` unused. The same held for a
   symlinked ignore file, and for the `pyproject.toml` beside an extended config (ruff reads its `requires-python`).
   Re-check these when ruff changes how it reads config.
+
+### oxlint: code the repo's config could run
+
+oxlint runs code of the target repo in three ways, probed with oxlint 1.96.0 and Node 26: it loads an
+`oxlint.config.ts` by itself (even one in a subdirectory, for files there); a config's `jsPlugins` load a script; and
+`--type-aware` (or `options.typeAware`) starts a type-aware linter found through the repo's packages. `ade-lint`
+prevents all three:
+
+- oxlint always gets one explicit `-c FILE` (the vetted repo config, or the shipped default) and
+  `--disable-nested-config`: with `-c` it loads no other config, so a config of code that is not the nearest one is
+  never read, and the shipped default never sees the repo's configs or `.eslintignore`.
+- Before oxlint runs, the nearest config of each file is read, with its `extends` tree. The whole run is refused (exit
+  2, nothing from the repo runs, not even `--version`) when: the nearest directory with anything named `.oxlintrc*` or
+  `oxlint.config.*` holds one that is not `.oxlintrc.json`/`.oxlintrc.jsonc` (a config of code), or holds two; a
+  config is not a git-tracked regular file of the repo (a symlink must lead to one); it does not parse as JSON with
+  comments and trailing commas (a key given twice is refused: two readers may keep a different one); it is not an
+  object, or has a key other than `$schema categories env extends globals ignorePatterns options overrides plugins
+  rules settings`, or an `overrides` item with a key other than `env excludeFiles files globals plugins rules`, or an
+  `options` key other than `denyWarnings maxWarnings reportUnusedDisableDirectives respectEslintDisableDirectives
+  typeAware typeCheck`: this refuses `jsPlugins` (it is named in the message) and any key a later oxlint adds, until
+  someone reads what it does; `options.typeAware` or `typeCheck` is on; an `extends` is not a string path with a
+  `.json` or `.jsonc` ending and no `~` or `$`, does not name a git-tracked regular file of the repo both as written
+  and with `..` collapsed, or leads to a cycle or a tree of more than 64 files. No message quotes anything read from a
+  file. A file `oxlint.config.ts` is also a TypeScript file of its own directory, so it is always refused.
+- `node --check` reads `package.json` only to find `"type"` (a symlinked one decides nothing) and, like oxlint, gets
+  the PATH without any entry inside the repo.
+
+What the target repo can still do: choose its rules, severities and `ignorePatterns`/`.eslintignore`/`settings` (a clean
+run means "clean by that repo's rules"); make the run fail or slow (a rule oxlint does not know, a huge file); and
+suppress findings with `// oxlint-disable` and `eslint-disable` comments. `--no-ignore` applies only under the shipped
+default. oxlint's and node's output is printed by `ade-lint` with control characters turned into `?` (node's cut to 2,000 characters per file); oxlint's own failure text
+(a config it cannot load) is printed after the same change, cut to its last 2,000 characters. Seen, not guarded:
+oxlint reads a `tsconfig.json` near each file for the `import` plugin's resolution (a bad one, even one that
+`extends` a file outside the repo, printed nothing in a probe); environment variables of oxlint and node (`NODE_OPTIONS`) and your own npm configuration are yours.
 
 ## Add a language
 
