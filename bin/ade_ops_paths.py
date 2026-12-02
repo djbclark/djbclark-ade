@@ -23,6 +23,15 @@ CLI usage (for shell callers such as `bin/skill-everywhere`; library module, no 
   python3 bin/ade_ops_paths.py find-bgrun [--include-bg]
   python3 bin/ade_ops_paths.py default-bm-store       # print active or legacy Basic Memory store
   python3 bin/ade_ops_paths.py merge-ledger PATH      # apply tab-delimited set/del deltas under flock
+  python3 bin/ade_ops_paths.py ade-root [--root PATH]          # print the resolved ADE root (R1)
+  python3 bin/ade_ops_paths.py ade-dev-checkout [--root PATH]  # print the git checkout ade-update links from (R2)
+
+ADE root resolver (prep P1, docs/tendcf-module-readiness.md section 3.3, rules R1/R2): `ade_root()` is the tree
+the ADE reads (explicit > `ADE_ROOT` > deprecated `SKILL_EVERYWHERE_ADE` > the nearest ancestor of this file that
+holds `bin/ade-update` and `skills/` > `~/src/djbclark-ade`), valid for a read-only, non-git generation tree.
+`ade_dev_checkout()` is the git working copy `ade-update` pulls and links from (explicit > `ADE_DEV_CHECKOUT` >
+`ADE_ROOT` > `SKILL_EVERYWHERE_ADE` > `~/src/djbclark-ade` when it is a root, else self-location collapsed from a
+linked worktree to its primary checkout, else `~/src/djbclark-ade`). `ade_path()` joins relative parts onto the root.
 
 Python 3.9+ stdlib only.
 """
@@ -60,7 +69,8 @@ LEGACY_SITE_NAMES = (
 _HOME_PREFIXES = ("~/", "$HOME/", "${HOME}/")
 _CLI_USAGE = (
     "usage: python3 bin/ade_ops_paths.py "
-    "{skill-roots | managed-root-bases | find-bgrun [--include-bg] | default-bm-store | merge-ledger PATH}\n"
+    "{skill-roots | managed-root-bases | find-bgrun [--include-bg] | default-bm-store | merge-ledger PATH"
+    " | ade-root [--root PATH] | ade-dev-checkout [--root PATH]}\n"
 )
 
 
@@ -823,6 +833,180 @@ def merge_skill_ledger(ledger_path: Path, deltas: list[tuple[str, str, str, str]
             os.close(lock_fd)
 
 
+# --- ADE root resolver (prep P1, R1/R2) ---------------------------------------------------------
+
+ADE_ROOT_ENV = "ADE_ROOT"
+ADE_DEV_CHECKOUT_ENV = "ADE_DEV_CHECKOUT"
+SKILLS_ALIAS_ENV = "SKILL_EVERYWHERE_ADE"  # deprecated: names `<root>/skills`
+LEGACY_ADE_CHECKOUT_PARTS = ("src", "djbclark-ade")
+
+
+def _is_ade_root(path: Path | str) -> bool:
+    """True iff `path` is a directory holding `bin/ade-update` and `skills/` (the anchor `ade-update` uses)."""
+    try:
+        p = Path(path)
+        if "\x00" in str(p):
+            return False
+        return (p / "bin" / "ade-update").is_file() and (p / "skills").is_dir()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _resolve_raw(raw: str | os.PathLike[str], env: Mapping[str, str], home: Path | None) -> Path:
+    return _expand_path(os.fspath(raw), env, home).resolve()
+
+
+def _env_path(name: str, env: Mapping[str, str], home: Path | None) -> Path | None:
+    raw = env.get(name, "")
+    return _resolve_raw(raw, env, home) if raw else None
+
+
+def _skills_alias_root(env: Mapping[str, str], home: Path | None) -> Path | None:
+    """`SKILL_EVERYWHERE_ADE` names `<root>/skills`: return `<root>` (the dir itself when it is already a root)."""
+    raw = env.get(SKILLS_ALIAS_ENV, "")
+    if not raw:
+        return None
+    p = _expand_path(raw, env, home)
+    if p.name != "skills" and _is_ade_root(p):
+        return p.resolve()
+    return p.parent.resolve()
+
+
+def _legacy_checkout(env: Mapping[str, str], home: Path | None) -> Path:
+    return _home_dir(env, home).joinpath(*LEGACY_ADE_CHECKOUT_PARTS)
+
+
+def _nearest_ade_root(start: Path | str | None) -> Path | None:
+    here = Path(start if start is not None else __file__).resolve()
+    for cand in (here, *here.parents):
+        if _is_ade_root(cand):
+            return cand
+    return None
+
+
+def _primary_checkout(cand: Path) -> Path:
+    """Collapse a linked worktree to the primary checkout that owns it, when that is an ADE root too (stdlib only)."""
+    try:
+        dotgit = cand / ".git"
+        if not dotgit.is_file():
+            return cand
+        first = dotgit.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        if not first.startswith("gitdir:"):
+            return cand
+        gitdir = Path(first.split(":", 1)[1].strip())
+        if not gitdir.is_absolute():
+            gitdir = cand / gitdir
+        commondir = gitdir / "commondir"
+        common = (gitdir / commondir.read_text(encoding="utf-8").strip()).resolve() if commondir.is_file() else gitdir.resolve()
+        primary = common.parent
+        if common.name == ".git" and primary != cand.resolve() and _is_ade_root(primary):
+            return primary
+    except (OSError, ValueError, IndexError):
+        pass
+    return cand
+
+
+def ade_root(
+    explicit: str | os.PathLike[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    start: Path | str | None = None,
+) -> Path:
+    """The ADE tree to read: explicit > `ADE_ROOT` > `SKILL_EVERYWHERE_ADE` (deprecated) > self-location > legacy."""
+    env_m = _env_map(env)
+    if explicit is not None and os.fspath(explicit):
+        return _resolve_raw(explicit, env_m, home)
+    found = _env_path(ADE_ROOT_ENV, env_m, home)
+    if found is not None:
+        return found
+    found = _skills_alias_root(env_m, home)
+    if found is not None:
+        return found
+    found = _nearest_ade_root(start)
+    if found is not None:
+        return found
+    return _legacy_checkout(env_m, home).resolve()
+
+
+def ade_dev_checkout(
+    explicit: str | os.PathLike[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    start: Path | str | None = None,
+    self_locate: bool = True,
+) -> Path:
+    """The git checkout `ade-update` pulls and links from: explicit > `ADE_DEV_CHECKOUT` > `ADE_ROOT` >
+    `SKILL_EVERYWHERE_ADE` > legacy `~/src/djbclark-ade` when it is a root > self-location (a linked worktree collapses
+    to its primary checkout) > legacy. `self_locate=False` (what `ade-update` passes) skips self-location, so the
+    legacy path is the default even when it does not exist."""
+    env_m = _env_map(env)
+    if explicit is not None and os.fspath(explicit):
+        return _resolve_raw(explicit, env_m, home)
+    for name in (ADE_DEV_CHECKOUT_ENV, ADE_ROOT_ENV):
+        found = _env_path(name, env_m, home)
+        if found is not None:
+            return found
+    found = _skills_alias_root(env_m, home)
+    if found is not None:
+        return found
+    legacy = _legacy_checkout(env_m, home)
+    if self_locate and not _is_ade_root(legacy):
+        here = _nearest_ade_root(start)
+        if here is not None:
+            return _primary_checkout(here).resolve()
+    return legacy.resolve()
+
+
+def ade_path(
+    *parts: str,
+    explicit: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    start: Path | str | None = None,
+) -> Path:
+    """`ade_root(...)` joined with relative `parts`; NUL, absolute parts and `..` components are `OpsPathError`."""
+    if not parts:
+        raise OpsPathError("ade_path needs at least one path part")
+    for part in parts:
+        if not isinstance(part, str) or not part:
+            raise OpsPathError("path part must be a non-empty string")
+        if "\x00" in part:
+            raise OpsPathError("path part contains a NUL byte")
+        if part.startswith("/") or part.startswith("~"):
+            raise OpsPathError(f"path part must be relative: {part!r}")
+        if ".." in part.split("/"):
+            raise OpsPathError(f"path part must not contain '..': {part!r}")
+    return ade_root(explicit, env=env, home=home, start=start).joinpath(*parts)
+
+
+def _root_option(args: list[str]) -> str | None:
+    """Parse `[--root PATH]`; raise ValueError on anything else."""
+    if not args:
+        return None
+    if len(args) == 2 and args[0] == "--root" and args[1]:
+        return args[1]
+    if len(args) == 1 and args[0].startswith("--root=") and args[0][7:]:
+        return args[0][7:]
+    raise ValueError("bad arguments")
+
+
+def _cli_ade(cmd: str, args: list[str]) -> int:
+    try:
+        root = _root_option(args)
+    except ValueError:
+        sys.stderr.write(_CLI_USAGE)
+        return 2
+    try:
+        found = ade_root(root) if cmd == "ade-root" else ade_dev_checkout(root)
+    except OpsPathError as exc:
+        sys.stderr.write(f"ade_ops_paths: {exc}\n")
+        return 1
+    sys.stdout.write(f"{found}\n")
+    return 0
+
+
 def _cli(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         stream = sys.stdout if argv and argv[0] in ("-h", "--help") else sys.stderr
@@ -848,6 +1032,8 @@ def _cli(argv: list[str]) -> int:
     if cmd == "default-bm-store":
         sys.stdout.write(f"{resolve_default_bm_store()}\n")
         return 0
+    if cmd in ("ade-root", "ade-dev-checkout"):
+        return _cli_ade(cmd, argv[1:])
     if cmd == "merge-ledger":
         if len(argv) != 2 or not argv[1]:
             sys.stderr.write(_CLI_USAGE)

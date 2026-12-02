@@ -481,6 +481,26 @@ def test_canonical_checkout_wins_when_it_exists(tmp_path):
     assert str(canon / "skills") in r.stderr, r.stderr
 
 
+def test_ade_root_and_dev_checkout_choose_the_skills_dir_and_the_alias_stays_verbatim(tmp_path):
+    """Prep P1: ADE_DEV_CHECKOUT > ADE_ROOT pick `<checkout>/skills` when SKILL_EVERYWHERE_ADE is unset; the
+    deprecated SKILL_EVERYWHERE_ADE wins over both and is used as given."""
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _default_root_env(home, tmp_path)
+
+    def stderr_of(**extra):
+        r = subprocess.run([str(SCRIPT), "--check", "no-such-skill-xyz"], env={**env, **extra},
+                           capture_output=True, text=True, timeout=30)
+        return r.stderr
+
+    root, dev, alias = tmp_path / "adeRoot", tmp_path / "adeDev", tmp_path / "aliasRoot"
+    assert str(root / "skills") in stderr_of(ADE_ROOT=str(root))
+    err = stderr_of(ADE_ROOT=str(root), ADE_DEV_CHECKOUT=str(dev))
+    assert str(dev / "skills") in err and str(root / "skills") not in err
+    err = stderr_of(ADE_ROOT=str(root), ADE_DEV_CHECKOUT=str(dev), SKILL_EVERYWHERE_ADE=str(alias / "skills"))
+    assert str(alias / "skills") in err and str(dev / "skills") not in err
+
+
 # --- Paseo's skill in Hermes (2026-11-21) and foreign dirs of third-party skills ---------------------------------
 
 def hermes_env(catalog, tmp_path, installed=True):

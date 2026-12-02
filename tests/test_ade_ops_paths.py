@@ -530,3 +530,198 @@ def test_merge_skill_ledger_concurrent_and_refuses_symlinks(tmp_path: Path) -> N
     sym_ledger.symlink_to(target)
     with pytest.raises(ops.OpsPathError):
         ops.merge_skill_ledger(sym_ledger, [("set", "link", "/a", "/b")])
+
+
+# --- ADE root resolver (prep P1, R1/R2) -------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+
+def _mk_root(path: Path) -> Path:
+    """A minimal ADE root: bin/ade-update plus skills/ (the anchor `ade-update` uses), no git."""
+    (path / "bin").mkdir(parents=True)
+    (path / "skills").mkdir()
+    (path / "bin" / "ade-update").write_text("#!/usr/bin/env python3\n")
+    (path / "skills" / ".keep").write_text("")  # git tracks files, not empty dirs
+    return path
+
+
+def _clean_env(home: Path, **extra: str) -> dict:
+    env = {"HOME": str(home)}
+    env.update(extra)
+    return env
+
+
+def test_is_ade_root_needs_both_anchors(tmp_path: Path) -> None:
+    root = _mk_root(tmp_path / "r")
+    assert ops._is_ade_root(root) is True
+    assert ops._is_ade_root(tmp_path / "missing") is False
+    assert ops._is_ade_root(root / "bin" / "ade-update") is False
+    (root / "skills" / ".keep").unlink()
+    (root / "skills").rmdir()
+    assert ops._is_ade_root(root) is False
+    assert ops._is_ade_root("bad\x00path") is False
+
+
+def test_ade_root_precedence(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    legacy = home / "src" / "djbclark-ade"
+    explicit, via_env, via_alias = (tmp_path / n for n in ("explicit", "viaenv", "viaalias"))
+    env = _clean_env(home, ADE_ROOT=str(via_env), SKILL_EVERYWHERE_ADE=str(via_alias / "skills"))
+    nowhere = tmp_path / "nowhere" / "file"  # no ancestor is a root
+    assert ops.ade_root(str(explicit), env=env, start=nowhere) == explicit.resolve()
+    assert ops.ade_root(env=env, start=nowhere) == via_env.resolve()
+    del env["ADE_ROOT"]
+    assert ops.ade_root(env=env, start=nowhere) == via_alias.resolve()
+    del env["SKILL_EVERYWHERE_ADE"]
+    assert ops.ade_root(env=env, start=nowhere) == legacy.resolve()
+
+
+def test_ade_root_tilde_and_empty_values(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    env = _clean_env(home, ADE_ROOT="~/mine", SKILL_EVERYWHERE_ADE="")
+    assert ops.ade_root(env=env, home=home, start=tmp_path / "x") == (home / "mine").resolve()
+    env["ADE_ROOT"] = ""  # empty counts as unset
+    assert ops.ade_root("", env=env, home=home, start=tmp_path / "x") == (home / "src" / "djbclark-ade").resolve()
+    with pytest.raises(ops.OpsPathError):
+        ops.ade_root(env={"ADE_ROOT": "bad\x00path", "HOME": str(home)}, start=tmp_path / "x")
+    with pytest.raises(ops.OpsPathError):
+        ops.ade_root("~someoneelse/x", env=env, home=home)
+
+
+def test_ade_root_alias_forms(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    root = _mk_root(tmp_path / "tree")
+    far = tmp_path / "far" / "file"
+    # `<root>/skills` -> `<root>`
+    assert ops.ade_root(env=_clean_env(home, SKILL_EVERYWHERE_ADE=str(root / "skills")), start=far) == root.resolve()
+    # the root itself (not named skills, but an anchor) -> itself
+    assert ops.ade_root(env=_clean_env(home, SKILL_EVERYWHERE_ADE=str(root)), start=far) == root.resolve()
+    # any other directory -> its parent (ade-update's old behaviour)
+    other = tmp_path / "elsewhere" / "pool"
+    assert ops.ade_root(env=_clean_env(home, SKILL_EVERYWHERE_ADE=str(other)), start=far) == other.parent.resolve()
+
+
+def test_ade_root_self_location_on_read_only_non_git_tree(tmp_path: Path) -> None:
+    root = _mk_root(tmp_path / "gen")
+    script = root / "bin" / "ade_ops_paths.py"
+    script.write_text("")
+    env = _clean_env(tmp_path / "home")
+    assert not (root / ".git").exists()
+    os.chmod(root, 0o555)
+    try:
+        assert ops.ade_root(env=env, start=script) == root.resolve()
+        assert ops.ade_root(env=env, start=root / "skills") == root.resolve()  # nearest ancestor, not just file parents
+    finally:
+        os.chmod(root, 0o755)
+
+
+def test_ade_root_nearest_ancestor_wins(tmp_path: Path) -> None:
+    outer = _mk_root(tmp_path / "outer")
+    inner = _mk_root(outer / "vendor" / "inner")
+    assert ops.ade_root(env=_clean_env(tmp_path / "h"), start=inner / "bin" / "x.py") == inner.resolve()
+
+
+def test_ade_dev_checkout_precedence(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    names = ("explicit", "dev", "root", "alias")
+    explicit, dev, root, alias = (tmp_path / n for n in names)
+    env = _clean_env(home, ADE_DEV_CHECKOUT=str(dev), ADE_ROOT=str(root), SKILL_EVERYWHERE_ADE=str(alias / "skills"))
+    nowhere = tmp_path / "nowhere" / "file"
+    assert ops.ade_dev_checkout(str(explicit), env=env, start=nowhere) == explicit.resolve()
+    assert ops.ade_dev_checkout(env=env, start=nowhere) == dev.resolve()
+    del env["ADE_DEV_CHECKOUT"]
+    assert ops.ade_dev_checkout(env=env, start=nowhere) == root.resolve()
+    del env["ADE_ROOT"]
+    assert ops.ade_dev_checkout(env=env, start=nowhere) == alias.resolve()
+    del env["SKILL_EVERYWHERE_ADE"]
+    assert ops.ade_dev_checkout(env=env, start=nowhere) == (home / "src" / "djbclark-ade").resolve()
+
+
+def test_ade_dev_checkout_legacy_root_beats_self_location(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    legacy = _mk_root(home / "src" / "djbclark-ade")
+    other = _mk_root(tmp_path / "clone")
+    assert ops.ade_dev_checkout(env=_clean_env(home), start=other / "bin" / "x.py") == legacy.resolve()
+
+
+def test_ade_dev_checkout_self_locates_when_legacy_absent(tmp_path: Path) -> None:
+    clone = _mk_root(tmp_path / "clone")
+    env = _clean_env(tmp_path / "home")
+    assert ops.ade_dev_checkout(env=env, start=clone / "bin" / "x.py") == clone.resolve()
+    # self_locate=False (ade-update) keeps the legacy default even though the clone is an anchor
+    assert ops.ade_dev_checkout(env=env, start=clone / "bin" / "x.py", self_locate=False) == (
+        tmp_path / "home" / "src" / "djbclark-ade"
+    ).resolve()
+
+
+def test_ade_dev_checkout_collapses_linked_worktree_to_primary(tmp_path: Path) -> None:
+    primary = _mk_root(tmp_path / "primary")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"],
+                 ["worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt"]):
+        subprocess.run([*git, *argv], cwd=primary, check=True, capture_output=True)
+    wt = tmp_path / "wt"
+    assert ops._is_ade_root(wt)
+    env = _clean_env(tmp_path / "home")
+    assert ops.ade_dev_checkout(env=env, start=wt / "bin" / "x.py") == primary.resolve()
+    assert ops.ade_root(env=env, start=wt / "bin" / "x.py") == wt.resolve()  # R1 reads the tree it is in
+
+
+def test_ade_dev_checkout_keeps_worktree_when_primary_is_not_an_ade_root(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    (primary / "README").write_text("x")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"],
+                 ["worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt"]):
+        subprocess.run([*git, *argv], cwd=primary, check=True, capture_output=True)
+    wt = _mk_root(tmp_path / "wt")  # only the worktree carries the anchor; the primary is no ADE root
+    assert not ops._is_ade_root(primary)
+    assert ops.ade_dev_checkout(env=_clean_env(tmp_path / "home"), start=wt / "bin" / "x.py") == wt.resolve()
+
+
+def test_ade_path_joins_and_rejects(tmp_path: Path) -> None:
+    root = _mk_root(tmp_path / "r")
+    env = _clean_env(tmp_path / "home", ADE_ROOT=str(root))
+    assert ops.ade_path("bin/ade-self-session", env=env) == root.resolve() / "bin" / "ade-self-session"
+    assert ops.ade_path("bin", "ade-self-session", env=env) == root.resolve() / "bin" / "ade-self-session"
+    assert ops.ade_path("x", explicit=str(tmp_path / "e"), env=env) == (tmp_path / "e").resolve() / "x"
+    for bad in ("/etc/passwd", "~/x", "../up", "a/../../b", "bad\x00part", ""):
+        with pytest.raises(ops.OpsPathError):
+            ops.ade_path(bad, env=env)
+    with pytest.raises(ops.OpsPathError):
+        ops.ade_path(env=env)
+
+
+def _run_cli(*argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    base = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent-home"}
+    base.update(env or {})
+    return subprocess.run([sys.executable, str(ROOT / "bin" / "ade_ops_paths.py"), *argv],
+                          env=base, capture_output=True, text=True, timeout=30)
+
+
+def test_cli_ade_root_and_dev_checkout(tmp_path: Path) -> None:
+    root = _mk_root(tmp_path / "r")
+    dev = tmp_path / "dev"
+    r = _run_cli("ade-root", "--root", str(root))
+    assert r.returncode == 0 and r.stdout == f"{root.resolve()}\n", r.stderr
+    r = _run_cli("ade-root", f"--root={root}")
+    assert r.returncode == 0 and r.stdout == f"{root.resolve()}\n"
+    r = _run_cli("ade-dev-checkout", env={"ADE_ROOT": str(root), "ADE_DEV_CHECKOUT": str(dev)})
+    assert r.returncode == 0 and r.stdout == f"{dev.resolve()}\n"
+    r = _run_cli("ade-dev-checkout", env={"ADE_ROOT": str(root)})
+    assert r.stdout == f"{root.resolve()}\n"
+    r = _run_cli("ade-root", env={"SKILL_EVERYWHERE_ADE": str(root / "skills")})
+    assert r.stdout == f"{root.resolve()}\n"
+    # no env: this checkout (or its primary) answers, always an existing ADE root or the legacy path
+    r = _run_cli("ade-root", env={"HOME": str(tmp_path / "h")})
+    assert r.returncode == 0 and r.stdout.strip() == str(ROOT.resolve())
+
+
+def test_cli_ade_root_bad_arguments(tmp_path: Path) -> None:
+    for argv in (("ade-root", "--root"), ("ade-root", "--bogus", "x"), ("ade-dev-checkout", "extra")):
+        r = _run_cli(*argv)
+        assert r.returncode == 2 and "usage:" in r.stderr, (argv, r.stderr)
+    r = _run_cli("ade-root", env={"ADE_ROOT": "~otheruser/x"})
+    assert r.returncode == 1 and "ade_ops_paths:" in r.stderr
