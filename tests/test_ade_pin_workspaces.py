@@ -15,6 +15,7 @@ SCRIPT = BIN / "ade-pin-workspaces"
 
 @pytest.fixture
 def pin(monkeypatch):
+    monkeypatch.delenv("ADE_PASEO_PIN_BACKEND", raising=False)
     monkeypatch.delenv("ADE_PASEO_TRANSPORT", raising=False)
     monkeypatch.delenv("ADE_PASEO_URL", raising=False)
     monkeypatch.delenv("PASEO_HOST", raising=False)
@@ -47,13 +48,15 @@ def client(pin, monkeypatch):
                 {"id": "background", "background": True},
             ]
 
-        def set_workspace_pinned(self, workspace_id):
+        def set_workspace_pinned(self, workspace_id, pinned=True):
             self.calls.append(workspace_id)
             if workspace_id in self.failures:
                 raise pin.pc.DaemonError("denied")
 
     instance = Client()
     monkeypatch.setattr(pin.pc, "PaseoClient", lambda: instance)
+    instance.real_pin_cli = pin.pin_cli
+    monkeypatch.setattr(pin, "pin_cli", instance.set_workspace_pinned)
     monkeypatch.setattr(pin, "pin_legacy", lambda _: pytest.fail("unexpected legacy process"))
     return instance
 
@@ -187,11 +190,12 @@ def test_human_renamed_windows_use_structured_registry_metadata(pin, monkeypatch
                 {"id": "wks_l1", "title": "My custom lead window"},
             ]
 
-        def set_workspace_pinned(self, workspace_id):
+        def set_workspace_pinned(self, workspace_id, pinned=True):
             self.calls.append(workspace_id)
 
     inst = Client()
     monkeypatch.setattr(pin.pc, "PaseoClient", lambda: inst)
+    monkeypatch.setattr(pin, "pin_cli", inst.set_workspace_pinned)
     assert pin.main(["pin"]) == 0
     # wks_w1 is structurally WORKER so skipped despite custom human title; wks_o1 is structurally OTHER so pinned despite `WORKER ` title.
     assert inst.calls == ["wks_o1", "wks_l1"]
@@ -317,3 +321,56 @@ def test_node_and_python_registry_validation_aligned(pin, tmp_path):
     assert json.loads(pinned_log.read_text(encoding="utf-8")) == [
         "wks_o1", "wks_nonuuid", "wks_orphan", "wks_sym", "wks_badutf8", "wks_nl\n", "wks_nllead",
     ]
+
+
+@pytest.mark.parametrize("failure", [
+    "error: unknown command 'pin'",
+    "COMPAT(workspacePinning)",
+    '{"error":{"code":"DAEMON_UPDATE_REQUIRED","message":"Update the host to pin workspaces."}}',
+])
+def test_auto_falls_back_once_on_incompatible_cli(pin, client, monkeypatch, failure):
+    monkeypatch.setattr(pin, "pin_cli", client.real_pin_cli)
+    attempts = []
+    shim = []
+
+    def run(argv, **kwargs):
+        attempts.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", failure)
+
+    monkeypatch.setattr(pin.subprocess, "run", run)
+    monkeypatch.setattr(pin, "pin_legacy", lambda argv: shim.append(argv) or 0)
+    assert pin.main(["pin"]) == 0
+    assert attempts == [["paseo", "workspace", "pin", "lead", "--json"]]
+    assert shim == [["pin"]]
+
+
+def test_native_cli_unpins_with_build9_and_dry_run_never_calls_cli(pin, monkeypatch, capsys):
+    class Client:
+        def list_workspaces(self, **kwargs):
+            return [{"id": "wks_lead", "pinnedAt": "stamp"}, {"id": "wks_unpinned"}]
+
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '{"workspaceId":"wks_lead","pinned":false}', "")
+
+    monkeypatch.setattr(pin.pc, "PaseoClient", Client)
+    monkeypatch.setattr(pin.subprocess, "run", run)
+    assert pin.main(["pin", "--unpin", "--dry-run"]) == 0
+    assert "would-unpin wks_lead" in capsys.readouterr().out
+    assert not calls
+    assert pin.main(["pin", "--unpin"]) == 0
+    assert calls == [["paseo", "workspace", "pin", "wks_lead", "--json", "--unpin"]]
+
+
+def test_native_write_failure_does_not_invoke_shim(pin, monkeypatch, capsys):
+    class Client:
+        def list_workspaces(self, **kwargs):
+            return [{"id": "wks_lead"}]
+
+    monkeypatch.setattr(pin.pc, "PaseoClient", Client)
+    monkeypatch.setattr(pin, "pin_legacy", lambda _: pytest.fail("unsafe fallback"))
+    monkeypatch.setattr(pin.subprocess, "run", lambda a, **kw: subprocess.CompletedProcess(a, 1, "", "connection lost"))
+    assert pin.main(["pin"]) == 1
+    assert "connection lost" in capsys.readouterr().err

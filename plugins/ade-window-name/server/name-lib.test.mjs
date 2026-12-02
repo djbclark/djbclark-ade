@@ -511,3 +511,23 @@ test("structured labels drive naming and human-renamed windows are never overwri
   assert.equal(r2.outcome, "skip");
   assert.deepEqual(d2.state.titles, []);
 });
+
+test("Build 9 title_locked settles the window without treating it as an error", async () => {
+  const a = agentRec({ cwd: gitDir.repo });
+  const d = fakeDaemon({ agents: [a] });
+  const ref = d.paseo.workspaces.ref;
+  let attempts = 0;
+  d.paseo.workspaces.ref = (id) => ({
+    ...ref(id),
+    async setTitle() {
+      attempts += 1;
+      throw Object.assign(new Error("human title won the race"), { code: "title_locked" });
+    },
+  });
+  const deps = baseDeps();
+  const locked = await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps);
+  assert.equal(locked.outcome, "skip");
+  assert.equal(locked.reason, "title_locked");
+  assert.equal((await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps)).reason, "window settled");
+  assert.equal(attempts, 1);
+});

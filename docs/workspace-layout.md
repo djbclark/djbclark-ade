@@ -223,3 +223,30 @@ windows beyond the three boxes (section H) and archive finished workers and empt
 Paseo has **no command to move an agent to another window** (`paseo agent update` takes
 `--name`, `--label`, `--thinking`; the MCP `update_agent` and the protocol's `update_agent_request` carry no workspace;
 checked 2026-11-13), so a misplaced tab is reported, never relaunched; place agents correctly at launch. A third-party "rehome" (archive an idle agent, re-import it with a `workspaceId` through the daemon client; same agent id and provider session) is described in [paseo-move-chat internals](https://github.com/bigforcegun/dotfiles/blob/e0915023f13e8a393280f147e9baf559a68d52fd/.rulesync-global/.rulesync/skills/paseo-move-chat/references/internals.md) for Paseo 0.7-0.9.2; unverified on 0.16, not adopted.
+
+## Find tabs and pin windows
+
+Use `bin/ade-find-tab <query> [--exact] [--json] [--archived] [--server SERVER_ID] [--host HOST]`
+to recover a tab's full agent, workspace and server IDs. It searches current tab and
+window titles case-insensitively, then checks Fork Build 9's `nameHistory` on both
+records. `--archived` includes archived tabs. Window history is available where
+Paseo still lists the associated workspace. `--host` selects a daemon and
+`--server` filters by its structured ID. The tool exits 1 when there are no matches.
+
+Paseo 0.18.1 supplies current titles. On either version, an optional JSON Lines
+mirror at `~/.local/state/djbclark-ade/name-history.jsonl` (or
+`ADE_NAME_HISTORY_FILE`) can supply older names for known tabs by exact
+`{serverId, agentId}`. Each row carries `serverId`, `agentId`, and `name`
+(or `title`). The lookup limits the file to 2 MiB and reads the local
+`ade-coord` enrollment projection for role IDs and `ade.v1.alias.<UUID>` subjects.
+Lookup works without a mirror or NATS configuration and writes no history.
+
+`bin/ade-pin-workspaces pin [--dry-run] [--unpin]` uses `paseo workspace pin`
+on Fork Build 9. An unknown subcommand or daemon capability refusal selects
+the existing Electron fallback. `ADE_PASEO_PIN_BACKEND=cli|shim` selects a
+backend explicitly. `--check` also previews eligible changes.
+
+Fork Build 9 protects user titles. ADE's window naming hook treats `title_locked`
+as settled. Self-handoff uses `--force-user-title` for the final `RETIRED `
+title only after confirming the predecessor is archived. An older CLI that
+rejects the flag gets one retry without it.

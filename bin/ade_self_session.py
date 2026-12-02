@@ -3777,7 +3777,17 @@ class Service:
                 else:
                     new = retired_title(title, successor)
                     op = 'agent update'
-                    self.native('agent', 'update', predecessor, '--name=' + new, *label_args)
+                    rename_args = ('agent', 'update', predecessor, '--name=' + new, *label_args)
+                    try:
+                        self.native(*rename_args, '--force-user-title')
+                    except NativeError as error:
+                        # Commander in 0.18.1 rejects this before it contacts the daemon.
+                        diagnostic = error.info.get('message') or error.info.get('stderr_tail') or ''
+                        if diagnostic.strip().removeprefix('error: ') not in (
+                            "unknown option '--force-user-title'", 'unknown option "--force-user-title"',
+                        ):
+                            raise
+                        self.native(*rename_args)
                     op = 'agent inspect'
                     after = self.inspect(predecessor)
                     if after.get('Archived') is not True:
