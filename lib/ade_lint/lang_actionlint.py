@@ -110,7 +110,8 @@ AUDIT_THRESHOLD = AUDIT_LEVELS["Medium"]
 def _audit_batch(tool: str, root: Path, work: Path, batch: Sequence[str]) -> list[tuple[str, bool]]:
     proc = core.read_tool([tool, "--offline", "--no-config", "--no-ignores", "--strict-collection",
                            "--format=json-v1", "--no-exit-codes", "--", *batch], root, cwd=work,
-                          omit_env=("GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN"))
+                          omit_env=("GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN", "ZIZMOR_CONFIG",
+                                     "ZIZMOR_OFFLINE", "ZIZMOR_NO_ONLINE_AUDITS"))
     if proc.returncode:
         detail = core.diagnostic_line(proc.stderr.decode("utf-8", "replace").strip()[-1000:])
         raise core.LintError(f"zizmor could not audit (exit {proc.returncode}): {detail}")
@@ -202,7 +203,12 @@ def check(root: Path, files: Sequence[str], *, strict_workflows: bool = False) -
                 print(f"ade-lint: actionlint: actionlint could not check (exit {rc})", file=sys.stderr, flush=True)
                 result = max(result, core.FAILED)
         if zizmor is not None:
-            result = max(result, _audit(zizmor, root, work, files, strict_workflows))
+            try:
+                result = max(result, _audit(zizmor, root, work, files, strict_workflows))
+            except core.LintError as error:
+                if strict_workflows or result != core.FINDINGS:
+                    raise
+                print(f"ade-lint: zizmor: advisory audit incomplete: {error}", file=sys.stderr, flush=True)
         else:
             print("ade-lint: zizmor: advisory audit skipped (zizmor is not on PATH outside the target repo)",
                   file=sys.stderr, flush=True)

@@ -120,9 +120,14 @@ runs:
         fi
 
         lint_args=()
-        if [ "$ADE_LINT_STRICT_WORKFLOWS" = true ]; then
-          lint_args+=(--strict-workflows)
-        fi
+        case "$ADE_LINT_STRICT_WORKFLOWS" in
+          true) lint_args+=(--strict-workflows) ;;
+          false) ;;
+          *)
+            echo "::error title=ade-lint::strict-workflows must be true or false"
+            exit 2
+            ;;
+        esac
         if [ "$ADE_LINT_SWIFT" = true ] && ! swiftc --version >/dev/null 2>&1; then
           lint_args+=(--skip swift)
           echo "::warning title=ade-lint swift::no working swiftc on this runner: the Swift files were not linted"

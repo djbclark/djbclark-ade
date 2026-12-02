@@ -75,6 +75,7 @@ passes `--skip swift`.
 
 The gate runs against the caller checkout with `bin/ade-lint --repo`. Exit 1, 2, or 3 fails the job.
 To enforce the zizmor threshold in CI, pass `strict-workflows: true` to the reusable workflow or composite action.
+The composite action accepts the literal values `true` and `false`; the default is `false`.
 The caller checkout must satisfy the [trusted-clone assumptions](#running-it-on-a-repo-you-do-not-trust).
 Use an ordinary `pull_request` event for fork PRs and leave caller code and artifacts unexecuted before
 the lint step.
@@ -161,6 +162,8 @@ directory (GitHub reads no other), through `actionlint` (from PATH, else `uvx --
   gate, run `ade-lint --lang actionlint --strict-workflows --repo DIR`. `unpinned-uses` findings from the audit
   are always listed as advisory regardless of severity, confidence, or mode. Without zizmor on PATH, the default
   advisory audit is skipped with a message and strict mode exits 3. An audit that runs but fails exits 2.
+  In advisory mode, if actionlint already reported findings (exit 1), an incomplete zizmor audit is reported
+  and actionlint's findings status is retained.
   The repository baseline has two findings at the threshold, so strict mode is opt-in while they are triaged.
 
 `bin/py-lint` stays as the alias for **this repo only**, with its config pinned and ruff's own flags and exit codes

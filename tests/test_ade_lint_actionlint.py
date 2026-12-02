@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -621,6 +622,9 @@ def test_zizmor_threshold_and_safe_execution(tmp_path, tools, monkeypatch, capsy
     repo = _repo(tmp_path, {A: WORKFLOW, ".github/zizmor.yml": "unsafe config"})
     (repo / ".gitignore").write_text("*\n")
     monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("ZIZMOR_CONFIG", "host-config")
+    monkeypatch.setenv("ZIZMOR_OFFLINE", "false")
+    monkeypatch.setenv("ZIZMOR_NO_ONLINE_AUDITS", "false")
     monkeypatch.setenv("ZIZMOR_REPORT", json.dumps([
         _audit_finding("unpinned-uses", "Low", "Low"),
         _audit_finding("at-threshold", "Medium", "Medium", "extra\n::error::fake\x1b"),
@@ -632,7 +636,7 @@ test "$#" = 8 &&
 test "$1 $2 $3 $4 $5 $6 $7" = "--offline --no-config --no-ignores --strict-collection --format=json-v1 --no-exit-codes --" &&
 test "$8" = ".github/workflows/a.yml" &&
 test -f "$8" && test ! -e .git && test ! -e .github/zizmor.yml &&
-test "${GH_TOKEN+x}" != x || exit 2
+test "${GH_TOKEN+x}${ZIZMOR_CONFIG+x}${ZIZMOR_OFFLINE+x}${ZIZMOR_NO_ONLINE_AUDITS+x}" = "" || exit 2
 printf '%s' "$ZIZMOR_REPORT"
 """)
     flags = ["--strict-workflows"] if strict else []
@@ -680,3 +684,51 @@ def test_real_zizmor_json_controls_strict_mode(tmp_path, clean_env, capfd):
     (repo / A).write_text(restricted.replace("permissions: {}\n", ""))
     assert _lint(args) == core.FINDINGS
     assert "excessive-permissions" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(("flags", "expected"), [([], core.FINDINGS), (["--strict-workflows"], core.FAILED)])
+def test_actionlint_findings_survive_zizmor_failure_in_advisory_mode(tmp_path, tools, monkeypatch, capsys,
+                                                                  flags, expected):
+    monkeypatch.setenv("FAKE_RC", "1")
+    _script(tools.directory / "zizmor", "exit 1\n")
+    assert _lint(["--repo", str(_repo(tmp_path)), *flags]) == expected
+    err = capsys.readouterr().err
+    assert "zizmor could not audit" in err
+    if not flags:
+        assert "advisory audit incomplete" in err
+        assert "1 file(s), findings" in err
+
+
+@pytest.mark.parametrize(("strict", "languages", "want"), [
+    ("false", (), ["python3"]),
+    ("false", ("CONFIG",), ["uv", "run", "--no-project", "--no-config", "--with", "pyyaml", "python"]),
+    ("true", ("ACTIONLINT",), ["uv", "run", "--no-project", "--no-config", "--with", "actionlint-py",
+                              "--with", "zizmor", "python"]),
+    ("false", ("PYTHON", "ACTIONLINT", "CONFIG"), [
+        "uv", "run", "--no-project", "--no-config", "--with", "ruff", "--with", "actionlint-py", "--with",
+        "zizmor", "--with", "pyyaml", "python",
+    ]),
+    ("yes", ("ACTIONLINT",), None),
+    ("True", (), None),
+])
+def test_composite_action_validates_workflow_mode_and_installs_selected_tools(tmp_path, strict, languages, want):
+    action_dir = ROOT / ".github" / "actions" / "ade-lint"
+    action = yaml.safe_load((action_dir / "action.yml").read_text())
+    script = next(step["run"] for step in action["runs"]["steps"] if step["name"] == "Run bin/ade-lint")
+    tools = tmp_path / "bin"
+    for tool in ("python3", "uv"):
+        _script(tools / tool, f"printf '%s\\n' {tool} \"$@\"\n")
+    env = {"PATH": str(tools), "ADE_ACTION_PATH": str(action_dir), "ADE_LINT_REPO": str(tmp_path),
+           "ADE_LINT_STRICT_WORKFLOWS": strict, "ADE_LINT_SWIFT": "false"}
+    env.update({f"ADE_LINT_{lang}": "true" if lang in languages else "false"
+                for lang in ("PYTHON", "ACTIONLINT", "CONFIG")})
+    run = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+    if want is None:
+        assert run.returncode == core.FAILED
+        assert "strict-workflows must be true or false" in run.stdout
+    else:
+        want = [*want, "bin/ade-lint", "--repo", str(tmp_path)]
+        if strict == "true":
+            want.append("--strict-workflows")
+        assert run.returncode == core.CLEAN, run.stderr
+        assert run.stdout.splitlines() == want
