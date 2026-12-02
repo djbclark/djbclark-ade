@@ -202,6 +202,22 @@ def native_error_record(op, error):
             'stderr_tail': ''}
 
 
+def _can_close_as_creation_refused(native_error):
+    """True only when `agent run` exited nonzero with pre-create or code-less refusal evidence.
+
+    Timeouts (`rc is None`), signal exits (`rc < 0`), malformed success receipts (`rc == 0` or `None`),
+    and unknown nonzero error codes stay fail-closed in `creation-unknown` so reconcile cannot close an
+    in-flight creation and spawn a duplicate successor.
+    """
+    if not isinstance(native_error, dict) or native_error.get('op') != 'agent run':
+        return False
+    code = native_error.get('code')
+    rc = native_error.get('rc')
+    if code in PRE_CREATE_REFUSAL_CODES:
+        return True
+    return code in (None, '') and type(rc) is int and rc > 0
+
+
 def ident(value: str) -> str:
     try:
         return str(uuid.UUID(value))
@@ -2528,11 +2544,12 @@ class Service:
             if record['status'] != 'creation-unknown':
                 return record
             rows = self.native('agent', 'ls', '-a', '-g', '--label', 'ade.handoff=' + record['token'])
-            if isinstance(rows, list) and not rows and record.get('successor') is None and record.get('ack') is None:
-                # Same positive absence evidence as token_agents_absent, from this single listing.
+            if (isinstance(rows, list) and not rows
+                    and record.get('successor') is None and record.get('ack') is None
+                    and _can_close_as_creation_refused(record.get('native_error'))):
+                # Only close on an empty listing when `agent run` exited with definite pre-create or
+                # code-less nonzero refusal evidence (never timeouts, signals, or malformed receipts).
                 record['status'] = 'creation-refused'
-                record.setdefault('native_error', native_error_record(
-                    'agent run', SessionError('reconcile found no agent carrying the handoff token')))
                 self.save(target, record)
                 return record
             if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):

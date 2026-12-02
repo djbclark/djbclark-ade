@@ -140,6 +140,8 @@ class Native:
             if args[2] == PRED and self.status_at and not data['Archived']:
                 data['Status'] = self.status_at(self.clock.now)
         elif args[:2] == ['agent', 'run']:
+            if isinstance(self.run_result, BaseException):
+                raise self.run_result
             if self.run_result is not None:
                 return subprocess.CompletedProcess(argv, *self.run_result)
             self.created += 1
@@ -6035,6 +6037,23 @@ def test_reconcile_closes_uncreated_transaction_and_allows_new_handoff(setup):
     assert replacement['status'] == 'awaiting-ack'
     assert replacement['token'] != record['token']
     assert native.created == 1
+
+
+@pytest.mark.parametrize('run_failure', [
+    subprocess.TimeoutExpired('paseo', 30),
+    (0, 'not-json-receipt', ''),
+    (-9, '', 'killed'),
+])
+def test_reconcile_refuses_empty_close_for_timeout_malformed_or_signal_unknown(setup, run_failure):
+    """Timeouts, malformed receipts, and signal exits may still be creating an agent; never close on empty."""
+    service, native, checkpoint = setup
+    native.run_result = run_failure
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['status'] == 'creation-unknown'
+    path = Path(record['record'])
+    with pytest.raises(ss.SessionError, match='need exactly one token-labelled successor'):
+        service.reconcile(path)
+    assert service.status(path)['status'] == 'creation-unknown'
 
 
 def test_reconcile_cannot_close_when_successor_is_already_recorded(setup):
