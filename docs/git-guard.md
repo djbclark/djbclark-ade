@@ -244,7 +244,7 @@ falling back to fail-closed wildcard matching (so a claim on `master` in `site-d
 `refs/heads/master` in `djbclark-ade`, while a missing, unreadable, or nested non-root path still fails closed). For a claim with a
 stored `repo_origin`, `claims_for_branch` matches when either the stored origin or the same-root on-disk origin matches (preserving
 protection across `git remote set-url` / org moves), and `ade_claims.py new` auto-populates `repo_origin` from `remote.origin.url`
-when `--repo-origin` is omitted and `--path` is the workspace root. A human never reaches this (the fast path exits before Python). **Not
+when `--repo-origin` is omitted and `--path` is the workspace root. **Remote-less local repositories (2026-12-01):** when a repository cleanly reports both `remote.origin.url` and `remote.*.url` unset (`exit 1`) across its isolated `--local --includes` config, `claims_for_workspace_branch` (used by `hook_ref` and `guard` `branch -m/-c`) scopes branch matching by verified common git dir (`_claim_common_dir`, matching claims in the same repository or its linked worktrees and failing closed only for orphan missing-path claims with empty `repo_origin`), while config/include errors, blank URLs, or unresolved linked `commondir` still fail closed to wildcard matching so a remote repo's active `main` claim cannot block commits in a greenfield remote-less repo. A human never reaches this (the fast path exits before Python). **Not
 guarded (same uid):** a caller that sets `ADE_REAL_GIT` to a program of its own (the question is then answered by that program)
 or `ADE_PYTHON` to one that exits 0 defeats the hook the same way it defeats the stub's own interpreter lookup.
 
