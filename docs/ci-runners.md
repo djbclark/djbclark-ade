@@ -132,13 +132,19 @@ move to another runner. A repository opts in by (1) adding the contract below to
 (`local_allowed = false`), all on `warp-macos-26-arm64-6x`, with `main` and `sudo-main` hosted-only.
 
 ```bash
-bin/ci-capacity-fallback dispatch-plan --repo OWNER/REPO --head <40-hex> --branch BRANCH --workflow test.yml \
-  --job tests-macos --runner-label warp-macos-26-arm64-6x --timeout-minutes 20 [--source-sha <40-hex>]
+git show origin/BRANCH:.github/workflows/test.yml | \
+  bin/ci-capacity-fallback dispatch-plan --repo OWNER/REPO --head <40-hex> --branch BRANCH --workflow test.yml \
+    --job tests-macos --runner-label warp-macos-26-arm64-6x --timeout-minutes 20 [--source-sha <40-hex>] \
+    --workflow-file -
 ```
 
-It validates the request and prints the `gh workflow run` argv (`"executes": false`). It checks no spend approval: run the argv
-only after section F's gate (`dispatch_warpbuild_auto`, or the operator's pick) allows the spend. `timeout_minutes` is capped so
-one job cannot exceed `max_single_job_usd`.
+It validates the request and prints the `gh workflow run` argv (`"executes": false`). Pass `--workflow-file PATH` (or `-` for stdin from `git show origin/BRANCH:...`) to verify the pushed branch's workflow file declares top-level `on.workflow_dispatch.inputs` with all four `ade-ci-fallback-dispatch/v1` inputs before claiming a dispatch slot (preventing HTTP 422 errors on pre-opt-in branch heads). It checks no spend approval: run the argv only after section F's gate (`dispatch_warpbuild_auto`, or the operator's pick) allows the spend. If a live `gh workflow run` fails before GitHub accepts the run (for example HTTP 422 on a pre-opt-in branch head) **and** you have confirmed no run started for that exact `head_sha` (`gh run list --workflow <workflow> --commit <40-hex>` is empty), release the recorded claim so the `(repo, head_sha, job)` slot and monthly budget are not stranded:
+
+```bash
+bin/ci-capacity-fallback release-dispatch --repo OWNER/REPO --head <40-hex> --job tests-macos --reason "gh-workflow-run-422"
+```
+
+`timeout_minutes` is capped so one job cannot exceed `max_single_job_usd`.
 
 ### Contract `ade-ci-fallback-dispatch/v1`: location and schema
 
@@ -196,12 +202,17 @@ BG_CI_PLATFORM=macos BG_CI_JOB=<fallback_job> ~/ops/site-private-djbclark/bin/bg
   must **never** be recorded as `local-isolated-vm` (label any recorded evidence `local-unisolated-host`; `run_local_isolated_vm`
   in `decide` is reserved strictly for an admitted isolated VM).
 - **Trusted same-repo branch heads only:** never run fork PR code, `pull_request_target`, unattested heads, or detached HEADs /
-  tags locally. `decide` refuses local admission unless `from_fork` is positively attested `False`, `event != pull_request_target`,
-  the job carries no secrets/environment/write permissions, and `--branch` is not hosted-only. `load-watch ci route` refuses
-  detached HEADs, hosted-only branches/tags, and opted-in branches tracking a non-opted-in (fork) remote (`wait denied`).
-- **Two-attempt hosted threshold:** `load-watch ci route` requires at least `2` recorded hosted failures/cancellations (matching
-  `initial_hosted_attempts = 2`) before opening `local 16` — a single failure stays `ci` — and `capacity` attempts still route
-  through `ci-capacity-fallback decide`. Set `BG_CI_JOB` to the `fallback_job` name (`bgrun` otherwise uses the command text).
+  tags locally. `decide` fails closed on both local VM and WarpBuild legs unless `from_fork`, `uses_secrets`, `has_environment`,
+  and `has_write_permissions` are all positively attested `False`, `event` is present and in `allowed_events` (never
+  `pull_request_target` or empty), and `--branch` is present and not hosted-only. `load-watch ci route` always checks detached
+  HEAD even when explicit `--branch` is passed (applying the stricter of observed and claimed branches), denies `refs/pull/`
+  tracking refs (`gh pr checkout`) on every repo, and for opted-in repos requires a trusted `refs/heads/` upstream tracking
+  remote anchored strictly to `github.com` (never a fork, host-spoofed URL, or untracked local branch; all answer `wait denied`).
+- **Two-attempt hosted threshold and `capacity` vs legacy `ci route` separation:** `capacity`-classified attempts intentionally
+  stay out of legacy `load-watch ci route` (which counts only `failure`/`cancelled`/`slow` attempts) and route strictly via
+  `ci-capacity-fallback decide` (`load-watch ci fallback`). Legacy `load-watch ci route` requires at least `2` recorded hosted
+  failures/cancellations (matching `initial_hosted_attempts = 2`) before opening `local 16` — a single failure stays `ci`. Set
+  `BG_CI_JOB` to the `fallback_job` name (`bgrun` otherwise uses the command text).
 
 `local_allowed = false` makes `decide` refuse the local VM (`local-not-allowed`) and `ci route` answer `wait denied`. The job is
 recognised by repository name (any git remote, or the directory) and by a job text naming the job or the workflow (`lifecycle`,

@@ -2098,8 +2098,8 @@ def ci_route_pressure():
 
 
 def ci_route_local_denied(top, job, branch=None):
-    """True when config/ci-capacity.toml denies local execution for this job, branch/tag/detached HEAD, or fork remote
-    (docs/ci-runners.md section G). Fails closed on unreadable config or git metadata errors."""
+    """True when config/ci-capacity.toml denies local execution for this job, branch/tag/detached HEAD, or fork/untracked remote
+    (docs/ci-runners.md section G; hardened in #1179). Fails closed on unreadable config or git metadata errors."""
     try:
         d = str(Path(__file__).resolve().parent)
         if d not in sys.path:
@@ -2107,8 +2107,8 @@ def ci_route_local_denied(top, job, branch=None):
         import ci_capacity_fallback as _ccf
         policy = _ccf.load_policy()
         urls = []
-        ref_branch = branch
-        tracking_url = None
+        in_git_repo = False
+        observed_branch = None
         if Path(top).is_dir():
             r = subprocess.run(["git", "-C", str(top), "config", "--get-regexp", r"^remote\..*\.url$"],
                                capture_output=True, text=True, timeout=10, check=False)
@@ -2118,31 +2118,62 @@ def ci_route_local_denied(top, job, branch=None):
             in_git = subprocess.run(["git", "-C", str(top), "rev-parse", "--git-dir"],
                                     capture_output=True, text=True, timeout=10, check=False)
             if in_git.returncode == 0:
-                if ref_branch is None:
-                    sym = subprocess.run(["git", "-C", str(top), "symbolic-ref", "--quiet", "--short", "HEAD"],
-                                         capture_output=True, text=True, timeout=10, check=False)
-                    if sym.returncode != 0 or not sym.stdout.strip():
-                        return True  # detached HEAD (e.g., release tag or fetched fork PR): never local
-                    ref_branch = sym.stdout.strip()
-                if ref_branch and not ref_branch.startswith("refs/tags/") and ref_branch != "HEAD":
-                    b_norm = ref_branch[len("refs/heads/"):] if ref_branch.startswith("refs/heads/") else ref_branch
-                    rem = subprocess.run(["git", "-C", str(top), "config", "--get", f"branch.{b_norm}.remote"],
-                                         capture_output=True, text=True, timeout=10, check=False)
-                    if rem.returncode == 0 and rem.stdout.strip():
-                        rname = rem.stdout.strip()
-                        if rname != ".":
-                            rurl = subprocess.run(["git", "-C", str(top), "remote", "get-url", "--", rname],
-                                                  capture_output=True, text=True, timeout=10, check=False)
-                            if rurl.returncode != 0:
-                                return True
-                            tracking_url = rurl.stdout.strip()
+                in_git_repo = True
+                # N4 (#1179): always check detached HEAD even when explicit --branch is passed.
+                sym = subprocess.run(["git", "-C", str(top), "symbolic-ref", "--quiet", "--short", "HEAD"],
+                                     capture_output=True, text=True, timeout=10, check=False)
+                if sym.returncode != 0 or not sym.stdout.strip():
+                    return True  # detached HEAD (e.g., release tag or fetched fork PR): never local
+                observed_branch = sym.stdout.strip()
+
         targets = [*(u.replace(":", "/") for u in urls), Path(top).name]
         if policy.local_denied(targets, job):
             return True
-        if ref_branch and policy.branch_hosted_only(targets, ref_branch):
-            return True
-        if tracking_url and not policy.trusted_local_remote(targets, tracking_url):
-            return True
+
+        branches_to_check = []
+        for cand in (observed_branch, branch):
+            if cand and cand not in branches_to_check:
+                branches_to_check.append(cand)
+        for ref_branch in branches_to_check:
+            if policy.branch_hosted_only(targets, ref_branch):
+                return True
+
+        opted_in = policy.has_opt_in(targets)
+        if opted_in and not in_git_repo:
+            return True  # L4 (#1179): non-git directory named after an opted-in repo cannot prove upstream trust
+        if in_git_repo:
+            for ref_branch in branches_to_check:
+                b_norm = ref_branch[len("refs/heads/"):] if ref_branch.startswith("refs/heads/") else ref_branch
+                mrg = subprocess.run(["git", "-C", str(top), "config", "--get", f"branch.{b_norm}.merge"],
+                                     capture_output=True, text=True, timeout=10, check=False)
+                if mrg.returncode not in (0, 1):
+                    return True
+                merge_ref = mrg.stdout.strip() if mrg.returncode == 0 else ""
+                # N1 (#1179): gh pr checkout tracks origin's refs/pull/N/head; never run locally.
+                if merge_ref.startswith("refs/pull/"):
+                    return True
+                rem = subprocess.run(["git", "-C", str(top), "config", "--get", f"branch.{b_norm}.remote"],
+                                     capture_output=True, text=True, timeout=10, check=False)
+                if rem.returncode not in (0, 1):
+                    return True
+                rname = rem.stdout.strip() if rem.returncode == 0 else ""
+                if not rname:
+                    if opted_in:
+                        return True  # N1 (#1179): no upstream tracking ref on an opted-in repo fails closed
+                    continue
+                if opted_in and not merge_ref.startswith("refs/heads/"):
+                    return True
+                if rname == ".":
+                    if opted_in:
+                        return True
+                    continue
+                rurl = subprocess.run(["git", "-C", str(top), "remote", "get-url", "--", rname],
+                                      capture_output=True, text=True, timeout=10, check=False)
+                if rurl.returncode != 0:
+                    return True
+                tracking_url = rurl.stdout.strip()
+                if not tracking_url or not policy.trusted_local_remote(targets, tracking_url):
+                    return True
         return False
     except Exception:  # noqa: BLE001 - a destructive or untrusted job must not run locally because a read failed
         return True
