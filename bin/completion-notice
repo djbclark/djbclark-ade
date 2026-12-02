@@ -7,7 +7,7 @@ Worker commands:
   completion-notice --check-ack DONE_PATH [--msg-id ID] [--timeout SECONDS]
 
 Lead commands:
-  completion-notice --lead-ack --worker ID --msg-id ID --done DONE_PATH [--disk-only] [--timeout SECONDS] [--paseo PATH]
+  completion-notice --lead-ack --worker ID --msg-id ID --done DONE_PATH [--disk-only] [--timeout SECONDS] [--post-ack-timeout SECONDS | --no-wait-post-ack] [--paseo PATH]
 
 A finished delegated slice tells its requester once, instead of waiters polling (queue carried item 5,
 docs/dispatch-footer.md rule 22, docs/orchestration-practices.md §5a). The required message shape is:
@@ -291,6 +291,11 @@ def get_agent_status(worker_id: str, *, paseo: str = "paseo") -> str:
     return status_s
 
 
+DEFAULT_POST_ACK_WAKE_QUEUED = 3.5  # Paseo queues agent-to-agent sends for 2 quiet seconds before starting the turn
+DEFAULT_POST_ACK_WAKE_SENT = 1.0    # Immediate dispatch may still take a brief tick to flip Status -> running
+DEFAULT_POST_ACK_POLL = 0.25
+
+
 def wait_for_idle(worker_id: str, *, timeout: float = 30.0, paseo: str = "paseo") -> bool:
     """Poll agent inspect until Status is idle (and not Archived) or timeout expires."""
     deadline = time.monotonic() + max(0.0, timeout)
@@ -306,6 +311,67 @@ def wait_for_idle(worker_id: str, *, timeout: float = 30.0, paseo: str = "paseo"
     return False
 
 
+def wait_for_post_ack_idle(
+    worker_id: str,
+    *,
+    delivery_status: str = "unknown",
+    timeout: float = 30.0,
+    wake_window: float | None = None,
+    poll_interval: float = DEFAULT_POST_ACK_POLL,
+    paseo: str = "paseo",
+) -> bool:
+    """Wait for an acked worker to ingest the prompt ack and settle back to `idle` (#1190).
+
+    After `paseo send --json --no-wait` accepts an ack prompt, Paseo either queues it for
+    two quiet seconds (`status == "queued"`) or dispatches it immediately (`status == "sent"`),
+    briefly transitioning the worker from `idle` to `running` and back to `idle`. Calling
+    `paseo agent archive` or `ade-worker-run archive-window` during that window hits an
+    active-turn refusal.
+
+    Phase 1 (up to `wake_window`): poll for a wake (`status != "idle"`) or `Archived=True`.
+    If the worker stays `idle` across the full wake window, treat it as settled (`True`).
+    Phase 2 (if a wake was observed, up to `timeout` total): wait for `status == "idle"`
+    (or `Archived=True`). Returns `False` on timeout while non-idle or inspect failure.
+    """
+    if delivery_status == "completed":
+        return True
+    if timeout <= 0.0:
+        return True
+
+    now = time.monotonic()
+    deadline = now + timeout
+    if wake_window is None:
+        base_wake = DEFAULT_POST_ACK_WAKE_QUEUED if delivery_status == "queued" else DEFAULT_POST_ACK_WAKE_SENT
+        wake_window = min(timeout, base_wake)
+    else:
+        wake_window = min(timeout, max(0.0, wake_window))
+    wake_deadline = now + wake_window
+    sleep_step = max(0.01, poll_interval)
+
+    saw_wake = False
+    while True:
+        st, archived = inspect_agent(worker_id, paseo=paseo)
+        if archived is True:
+            return True
+        if st == "unknown":
+            return False
+        if not saw_wake:
+            if st != "idle":
+                saw_wake = True
+            elif time.monotonic() >= wake_deadline:
+                return True
+        elif st == "idle":
+            return True
+
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        next_limit = deadline if saw_wake else min(wake_deadline, deadline)
+        remaining = next_limit - now
+        if remaining > 0:
+            time.sleep(min(sleep_step, remaining))
+
+
 def lead_ack(
     *,
     worker: str,
@@ -314,10 +380,14 @@ def lead_ack(
     timeout: float = 30.0,
     paseo: str = "paseo",
     disk_only: bool = False,
+    post_ack_timeout: float | None = None,
+    post_ack_wake_window: float | None = None,
+    post_ack_poll_interval: float = DEFAULT_POST_ACK_POLL,
 ) -> tuple[int, dict[str, Any]]:
     """Execute both delivery-proof routes (or disk-only when `disk_only=True`):
     (b) write <done>.ack on disk
-    (a) wait for live (non-archived) worker Status idle, then send ack <worker> <msg_id>
+    (a) wait for live (non-archived) worker Status idle, send ack <worker> <msg_id>, and wait
+        for the worker to settle back to idle so an immediate archive does not race (#1190)
     Enrolled durable coordination intake runs before Paseo inspection (it never sends a model prompt).
     For the legacy Paseo route, refuses with exit 4 if the worker is already archived (without `--disk-only`)
     so an ack never un-archives it.
@@ -370,6 +440,7 @@ def lead_ack(
 
     # Route (a): wait for idle (stopping immediately if the worker is archived mid-wait)
     is_idle = wait_for_idle(worker, timeout=timeout, paseo=paseo)
+    post_ack_settled: bool | None = None
     if is_idle:
         ack_msg = f"ack {worker} {msg_id}"
         target, blocked = guard_target(worker, paseo)  # ls-02: an ack must not un-archive a worker that ade-tidy archived
@@ -380,6 +451,16 @@ def lead_ack(
             rc, out, err = run_send(argv)
             if rc == 0:
                 routes.append("prompt")
+                effective_post_ack = timeout if post_ack_timeout is None else max(0.0, post_ack_timeout)
+                if effective_post_ack > 0.0:
+                    post_ack_settled = wait_for_post_ack_idle(
+                        target,
+                        delivery_status=send_status(out),
+                        timeout=effective_post_ack,
+                        wake_window=post_ack_wake_window,
+                        poll_interval=post_ack_poll_interval,
+                        paseo=paseo,
+                    )
 
     result: dict[str, Any] = {
         "status": "acked" if routes else "failed",
@@ -389,6 +470,10 @@ def lead_ack(
     }
     if ack_file:
         result["ack_file"] = ack_file
+    if post_ack_settled is not None:
+        result["post_ack_settled"] = post_ack_settled
+        if not post_ack_settled:
+            result["warning"] = "worker did not return to idle after prompt ack within timeout; wait for idle before archiving"
     if not is_idle:
         _, archived_now = inspect_agent(worker, paseo=paseo)
         if archived_now is True:
@@ -482,6 +567,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="with --lead-ack, write <done-path>.ack on disk only without inspecting or messaging Paseo")
     p.add_argument("--timeout", type=float, default=None,
                    help="timeout in seconds for --check-ack or --lead-ack wait-for-idle")
+    post_ack_grp = p.add_mutually_exclusive_group()
+    post_ack_grp.add_argument(
+        "--post-ack-timeout",
+        type=float,
+        default=None,
+        help="seconds to wait for the worker to settle back to idle after prompt ack (default: --timeout; 0 skips)",
+    )
+    post_ack_grp.add_argument(
+        "--no-wait-post-ack",
+        action="store_true",
+        help="with --lead-ack, return immediately after prompt ack without waiting for post-ack idle",
+    )
     p.add_argument("--paseo", default=shutil.which("paseo") or "paseo",
                    help="paseo CLI path (default: PATH lookup, else 'paseo')")
     args = p.parse_args(argv)
@@ -506,7 +603,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.done:
             sys.stderr.write("completion-notice: --done is required for --lead-ack\n")
             return 2
+        if args.post_ack_timeout is not None and args.post_ack_timeout < 0:
+            sys.stderr.write("completion-notice: --post-ack-timeout must be >= 0\n")
+            return 2
         timeout = args.timeout if args.timeout is not None else 30.0
+        post_ack_timeout = 0.0 if args.no_wait_post_ack else args.post_ack_timeout
         rc, result = lead_ack(
             worker=worker,
             msg_id=args.msg_id,
@@ -514,6 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=timeout,
             paseo=args.paseo,
             disk_only=args.disk_only,
+            post_ack_timeout=post_ack_timeout,
         )
         print(json.dumps(result))
         return rc

@@ -87,3 +87,57 @@ def test_failing_hook_blocks_commit(repo: Path) -> None:
     res = run(repo, "should not land", "sub/mine.txt")
     assert res.returncode != 0
     assert git(repo, "rev-parse", "HEAD") == before
+
+
+def test_unborn_head_runs_pre_commit_on_staged_and_untracked_files(tmp_path: Path) -> None:
+    """Issue #1190: on an unborn HEAD, staged files must not be silently dropped from pre-commit."""
+    r = tmp_path / "fresh"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    git(r, "config", "user.email", "t@example.invalid")
+    git(r, "config", "user.name", "t")
+
+    seen_log = tmp_path / "hook-files.txt"
+    (r / ".pre-commit-config.yaml").write_text(
+        "repos:\n- repo: local\n  hooks:\n  - id: record\n    name: record\n    language: system\n"
+        f"    entry: sh -c 'printf \"%s\\n\" \"$@\" >> {seen_log}' --\n"
+        "    pass_filenames: true\n"
+    )
+    (r / "sub").mkdir()
+    (r / "sub" / "staged.txt").write_text("staged content\n")
+    (r / "sub" / "untracked.txt").write_text("untracked content\n")
+    (r / "deleted_after_stage.txt").write_text("gone\n")
+    git(r, "add", "sub/staged.txt", "deleted_after_stage.txt")
+    (r / "deleted_after_stage.txt").unlink()
+
+    res = run(r, "initial commit", "staged.txt", "untracked.txt", cwd=r / "sub")
+    assert res.returncode == 0, res.stderr
+    assert "bad revision" not in res.stderr
+
+    checked = set(seen_log.read_text().splitlines())
+    assert "sub/staged.txt" in checked
+    assert "sub/untracked.txt" in checked
+    assert "deleted_after_stage.txt" not in checked
+    assert git(r, "show", "HEAD:sub/staged.txt") == "staged content\n"
+    assert git(r, "show", "HEAD:sub/untracked.txt") == "untracked content\n"
+
+
+def test_unborn_head_failing_hook_blocks_staged_only_commit(tmp_path: Path) -> None:
+    """Issue #1190: a failing pre-commit hook must block committing an already-staged file on unborn HEAD."""
+    r = tmp_path / "fresh-fail"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    git(r, "config", "user.email", "t@example.invalid")
+    git(r, "config", "user.name", "t")
+    (r / ".pre-commit-config.yaml").write_text(
+        "repos:\n- repo: local\n  hooks:\n  - id: reject\n    name: reject\n    language: system\n"
+        "    entry: sh -c 'exit 1'\n    pass_filenames: true\n"
+    )
+    (r / "staged.txt").write_text("bad\n")
+    git(r, "add", "staged.txt")
+
+    res = run(r, "should fail", "staged.txt")
+    assert res.returncode != 0
+    assert "bad revision" not in res.stderr
+    rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=r, capture_output=True)
+    assert rev.returncode != 0, "HEAD must remain unborn when pre-commit rejects the staged file"

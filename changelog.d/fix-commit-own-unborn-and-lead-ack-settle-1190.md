@@ -1,0 +1,3 @@
+### Fixed
+- `bin/git-commit-own`: detect an unborn `HEAD` and collect staged (`git ls-files --full-name --cached`) plus untracked live files instead of letting `git diff HEAD` fail silently and skip `pre-commit` on staged files (#1190).
+- `bin/completion-notice`: wait by default after `--lead-ack` prompt delivery for the worker to ingest the ack turn and settle back to `idle` (covering Paseo's 2-second quiet-batching window on `queued` sends, with `--no-wait-post-ack` / `--post-ack-timeout` opt-out) so an immediate `paseo agent archive` or `ade-worker-run archive-window` does not hit an active-turn refusal (#1190).
