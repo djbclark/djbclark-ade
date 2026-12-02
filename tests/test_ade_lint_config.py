@@ -561,23 +561,62 @@ def test_hostile_oversized_file_refused_without_stopping_others(tmp_path, monkey
     assert "1 of 2 file(s) checked" in err
 
 
+def test_memory_error_and_keyboard_interrupt_propagate_out_of_check(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.json").write_text('{"a": 1}\n', encoding="utf-8")
+
+    for exc_type in (MemoryError, KeyboardInterrupt):
+        def _raise(*_args, _exc=exc_type, **_kwargs):
+            raise _exc("simulated fatal error")
+
+        monkeypatch.setattr(lang_config, "_check_json", _raise)
+        with pytest.raises(exc_type):
+            lang_config.check(work, ["a.json"])
+
+
 def test_hostile_huge_integer_handled_cleanly_in_all_formats(tmp_path, capsys):
     big = "1" * 5000
     repo = make_repo(
         tmp_path / "repo",
         {
             "big.json": f'{{"n": {big}}}\n',
+            "big.jsonc": f'/* c */ {{"n": {big},}}\n',
             "big.toml": f"n = {big}\n",
             "big.yml": f"n: {big}\n",
+            "big_under.yml": "n: " + "_".join(["1000"] * 1200) + "\n",
+            "big_sexag_part.yml": f"n: {big}:00\n",
             "ok.json": '{"a": 1}\n',
         },
     )
     assert _lint(repo) == core.FAILED
     out, err = capsys.readouterr()
-    for name in ("big.json", "big.toml", "big.yml"):
-        assert f"{name}:0:0:" in out
-    assert "1 of 4 file(s) checked" in err
+    assert "big.json:0:0:" in out
+    assert "big.jsonc:0:0:" in out
+    assert "big.toml:0:0:" in out
+    assert "big.yml:1:4:" in out
+    assert "big_under.yml:1:4:" in out
+    assert "big_sexag_part.yml:1:4:" in out
+    assert "1 of 7 file(s) checked" in err
     assert "the check crashed" not in err
+
+
+def test_legacy_github_workflow_commands_neutralized_in_paths_and_keys(tmp_path, capsys):
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "a##[warning title=spoof]legacy.json": "{broken\n",
+            "###[error]triple.json": "{broken\n",
+            "dup_key.json": '{"##[warning]via json key": 1, "##[warning]via json key": 2}\n',
+            "dup_key.yml": "'##[warning]via yaml key': 1\n'##[warning]via yaml key': 2\n",
+        },
+    )
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 4
+    assert "##[" not in out
+    assert all("#?[" in line for line in lines)
 
 
 def test_control_characters_and_leading_workflow_commands_cleaned(tmp_path, capsys):
@@ -662,3 +701,31 @@ def test_apple_python39_can_run_config_on_json_repo(tmp_path):
         timeout=30,
     )
     assert proc.returncode == core.CLEAN, proc.stderr
+
+
+def test_apple_python39_bounds_huge_decimal_integers_fast(tmp_path):
+    py39 = Path("/usr/bin/python3")
+    if not py39.exists():
+        pytest.skip("/usr/bin/python3 not present")
+    huge = "1" + ("0" * 100_000)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "huge.json": f"[{huge}]\n",
+            "huge.yml": f"n: {huge}\n",
+        },
+    )
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [str(py39), str(ROOT / "bin" / "ade-lint"), "--lang", "config", "--repo", str(repo)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert proc.returncode in (core.FAILED, core.NO_TOOL), proc.stderr
+    assert "huge.json:0:0: integer literal exceeds limit (4300 digits)" in proc.stdout
+    if proc.returncode == core.FAILED:
+        assert "huge.yml:1:4: YAML integer exceeds limit (4300 digits)" in proc.stdout

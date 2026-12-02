@@ -412,7 +412,9 @@ nothing from the network, and never constructs arbitrary Python objects (`yaml.C
 Hard safety caps (all exit 2, never stopping the remaining files):
 
 - **File size and integer digits:** `MAX_FILE_BYTES = 5 MiB` (checked both via `fstat` and bounded `read(limit + 1)`),
-  and Python's `int_max_str_digits` limit (4,300 digits) is caught as exit 2 instead of crashing the check.
+  and decimal integers are explicitly capped at `MAX_INT_DIGITS = 4,300` digits before `int()` conversion in JSON/JSONC
+  (`parse_int`) and YAML (`construct_bounded_int`), in addition to catching Python 3.11+'s `int_max_str_digits`
+  `ValueError` across all formats — preventing quadratic integer conversion even on Apple's Python 3.9.
 - **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
   (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
   pre-pass before `yaml.load_all`.
@@ -422,12 +424,14 @@ Hard safety caps (all exit 2, never stopping the remaining files):
   `MAX_YAML_EVENTS = 500,000` events. Custom `tag:yaml.org,2002:int` and `tag:yaml.org,2002:float` constructors also
   refuse YAML 1.1 base-60 (`1:00:...`) scalars with more than `MAX_YAML_SEXAGESIMAL_COLONS = 8` colons (avoiding
   quadratic bigint CPU and float `OverflowError`), and a per-file exception guard guarantees one bad file reports
-  exit 2 without stopping the remaining files.
+  exit 2 without stopping the remaining files while still letting `MemoryError`, `KeyboardInterrupt`, `SystemExit`,
+  and `core.Terminated` propagate.
 - **Terminal safety:** file paths and parser messages have all C0/DEL/C1 control characters, Unicode line separators
   and bidi controls (`\x00-\x1f`, `\x7f-\x9f`, `\u200e`, `\u200f`, `\u2028-\u202e`, `\u2066-\u2069`) replaced with `?`
-  (newlines/tabs in messages collapsed to a single space), paths whose trimmed start begins with `:` are prefixed with
-  `./`, and messages are capped at 500 characters, so neither a filename (including `::warning ...`) nor a key can
-  emit escape sequences or inject a GitHub workflow command line.
+  (newlines/tabs in messages collapsed to a single space), legacy `##[` sequences broken to `#?[` in both paths and
+  messages, paths whose trimmed start begins with `:` prefixed with `./`, and messages capped at 500 characters, so
+  neither a filename (including `::warning ...` or `##[warning]`) nor an echoed key can emit escape sequences or
+  inject a GitHub workflow command.
 
 ## Add a language
 

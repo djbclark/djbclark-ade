@@ -53,13 +53,15 @@ JSONC_BASENAMES = frozenset({
 })
 JSONC_NAME_RE = re.compile(r"^(?:tsconfig|jsconfig)\..+\.json$", re.IGNORECASE)
 
-# Safety caps against hostile inputs (memory, stack, base-60, and alias-expansion bombs).
+# Safety caps against hostile inputs (memory, stack, base-60, huge decimal ints, and alias-expansion bombs).
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB
 MAX_NESTING = 128
+MAX_INT_DIGITS = 4300  # matches CPython 3.11+ int_max_str_digits default; enforced explicitly for Python 3.9 too
 MAX_YAML_ALIAS_NODES = 100_000
 MAX_YAML_EVENTS = 500_000
 MAX_YAML_SEXAGESIMAL_COLONS = 8
 MAX_MESSAGE_CHARS = 500
+_OCTAL_DIGITS = frozenset("01234567")
 
 # Terminal-safety cleaning: strip C0, DEL, C1, Unicode line separators and bidi controls so no repo string can inject
 # escape sequences, reorder text, or forge fake lines (e.g. GitHub workflow commands).
@@ -112,14 +114,14 @@ class _InvalidConstantError(Exception):
 
 
 def _clean_path(path: str) -> str:
-    """Path from the repo for a terminal: every control character (including LF/CR/ESC) becomes `?`."""
-    return CONTROL_CHARS.sub("?", path)
+    """Path from the repo for a terminal: strip control/bidi chars and neutralize legacy `##[` workflow commands."""
+    return CONTROL_CHARS.sub("?", path).replace("##[", "#?[")
 
 
 def _clean_message(text: str) -> str:
-    """Single-line, terminal-safe, length-capped diagnostic message."""
+    """Single-line, terminal-safe, length-capped diagnostic message with legacy `##[` workflow commands neutralized."""
     single = WHITESPACE_RUN.sub(" ", text)
-    cleaned = CONTROL_CHARS.sub("?", single).strip()
+    cleaned = CONTROL_CHARS.sub("?", single).replace("##[", "#?[").strip()
     if len(cleaned) > MAX_MESSAGE_CHARS:
         return cleaned[:MAX_MESSAGE_CHARS - 3] + "..."
     return cleaned
@@ -318,6 +320,13 @@ def _reject_constant(token: str) -> Any:
     raise _InvalidConstantError(token)
 
 
+def _parse_bounded_int(token: str) -> int:
+    """Bound JSON decimal integer length before `int()` so Python 3.9 (no int_max_str_digits) cannot stall."""
+    if len(token.lstrip("+-")) > MAX_INT_DIGITS:
+        raise ValueError(f"integer literal exceeds limit ({MAX_INT_DIGITS} digits)")
+    return int(token)
+
+
 def _check_json(
     text: str,
     *,
@@ -334,7 +343,12 @@ def _check_json(
     if too_deep is not None:
         return too_deep[0], too_deep[1], f"nesting depth exceeds limit ({depth_limit})", core.FAILED
     try:
-        json.loads(plain, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
+        json.loads(
+            plain,
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_reject_constant,
+            parse_int=_parse_bounded_int,
+        )
     except json.JSONDecodeError as e:
         return e.lineno, e.colno, e.msg, core.FINDINGS
     except _DuplicateKeyError as e:
@@ -509,6 +523,18 @@ def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
                 line,
                 col,
                 f"YAML base-60 integer exceeds limit ({MAX_YAML_SEXAGESIMAL_COLONS} colons)",
+            )
+        cleaned = raw.replace("_", "").strip()
+        body = cleaned[1:] if cleaned[:1] in "+-" else cleaned
+        power_of_two = body.startswith(("0x", "0X", "0b", "0B", "0o", "0O")) or (
+            len(body) > 1 and body.startswith("0") and ":" not in body and set(body) <= _OCTAL_DIGITS
+        )
+        if not power_of_two and any(len(part) > MAX_INT_DIGITS for part in body.split(":")):
+            line, col = _yaml_mark_loc(getattr(node, "start_mark", None))
+            raise _YamlLimitError(
+                line,
+                col,
+                f"YAML integer exceeds limit ({MAX_INT_DIGITS} digits)",
             )
         return base.construct_yaml_int(loader, node)
 
@@ -795,6 +821,8 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
                 outcome = _check_toml(text, tomllib_mod)
             else:
                 outcome = _check_yaml(text, yaml_mod)
+        except MemoryError:
+            raise
         except Exception as e:  # noqa: BLE001 - one bad file must fail closed without hiding later files
             outcome = (0, 0, f"parser error ({type(e).__name__}): {e}", core.FAILED)
 
