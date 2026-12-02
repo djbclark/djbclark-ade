@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install an exact CI runtime artifact atomically; never enroll roles or restart agents."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -8,8 +9,167 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
+from uuid import uuid4
+
+
+RELEASE_NAME = re.compile(r"[0-9a-f]{12}-[0-9a-f]{12}")
+RELEASE_IN_PROCESS = re.compile(rb"(?<![0-9a-f])[0-9a-f]{12}-[0-9a-f]{12}(?![0-9a-f])", re.I)
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def locked_root(root: Path, *, create=False):
+    root = root.expanduser()
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("absolute install root required")
+    root_fd = os.open(root.anchor, DIRECTORY_FLAGS)
+    try:
+        for part in root.parts[1:]:
+            try:
+                next_fd = os.open(part, DIRECTORY_FLAGS, dir_fd=root_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, DIRECTORY_FLAGS, dir_fd=root_fd)
+            os.close(root_fd)
+            root_fd = next_fd
+        lock = os.open(".install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=root_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(lock).st_mode):
+                raise ValueError("invalid install lock")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield root, root_fd
+        finally:
+            os.close(lock)
+    finally:
+        os.close(root_fd)
+
+
+def release_pointer(root_fd: int, name: str, releases_fd: int):
+    """Read the pointer text without traversing a symlink."""
+    try:
+        target = Path(os.readlink(name, dir_fd=root_fd))
+    except FileNotFoundError:
+        return None
+    if target.parts != ("releases", target.name) or not RELEASE_NAME.fullmatch(target.name):
+        raise ValueError("invalid release pointer")
+    if not stat.S_ISDIR(os.stat(target.name, dir_fd=releases_fd, follow_symlinks=False).st_mode):
+        raise ValueError("release pointer does not name a managed directory")
+    return target
+
+
+def set_pointer(root_fd: int, name: str, target: Path):
+    try:
+        mode = os.stat(name, dir_fd=root_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISLNK(mode):
+            raise ValueError("release pointer is not a symlink")
+    stage = f".activate-{uuid4().hex}"
+    os.symlink(target, stage, target_is_directory=True, dir_fd=root_fd)
+    try:
+        os.replace(stage, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    except OSError:
+        os.unlink(stage, dir_fd=root_fd)
+        raise
+
+
+def read_digest(release_fd: int):
+    fd = os.open(".archive-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=release_fd)
+    with os.fdopen(fd) as receipt:
+        if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
+            raise ValueError("invalid release receipt")
+        return receipt.read(65)
+
+
+def managed_releases(releases_fd: int):
+    for name in os.listdir(releases_fd):
+        if not RELEASE_NAME.fullmatch(name):
+            continue
+        try:
+            fd = os.open(name, DIRECTORY_FLAGS, dir_fd=releases_fd)
+            try:
+                digest = read_digest(fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            continue
+        if re.fullmatch(r"[0-9a-f]{64}", digest) and name.endswith("-" + digest[:12]):
+            yield name
+
+
+def in_use_releases():
+    # Interpreters can close their scripts after loading. Agents also inherit
+    # release-specific PATH and instruction paths from the Paseo plugin.
+    def system_binary(name):
+        directories = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/run/current-system/sw/bin")
+        return next((f"{directory}/{name}" for directory in directories
+                     if os.access(f"{directory}/{name}", os.X_OK)), None)
+
+    lsof, ps = system_binary("lsof"), system_binary("ps")
+    if not lsof or not ps:
+        return None
+    census_env = {"LC_ALL": "C"}
+    try:
+        files = subprocess.run([lsof, "-nP", "-F0n"], env=census_env, capture_output=True, timeout=10, check=False)
+        # macOS -e selects processes under POSIX ps; -E requests environment.
+        ps_flags = "-axEww" if sys.platform == "darwin" else "axeww"
+        args = subprocess.run([ps, ps_flags, "-o", "command="], env=census_env, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if files.returncode or files.stderr or args.returncode or args.stderr or not files.stdout or not args.stdout:
+        return None
+    names = [field[1:] for field in files.stdout.replace(b"\x00\n", b"\x00").split(b"\x00") if field.startswith(b"n/")]
+    if not names:
+        return None
+    # Retain only release IDs from the census. Never print argv or environment.
+    matches = RELEASE_IN_PROCESS.findall(args.stdout)
+    for path in names:
+        matches.extend(RELEASE_IN_PROCESS.findall(path))
+    return {name.decode("ascii").lower() for name in matches}
+
+
+def prune_releases(root_fd: int, releases_fd: int):
+    removed = []
+    try:
+        current = release_pointer(root_fd, "current", releases_fd)
+        previous = release_pointer(root_fd, "previous", releases_fd)
+        if not current or not previous or previous == current:
+            return {"removed": removed, "skipped": "rollback release is unknown"}
+        candidates = sorted(set(managed_releases(releases_fd)) - {current.name, previous.name})
+        if not candidates:
+            return {"removed": removed}
+        if not shutil.rmtree.avoids_symlink_attacks:
+            return {"removed": removed, "skipped": "symlink-safe removal unavailable"}
+        in_use = in_use_releases()
+        if in_use is None:
+            return {"removed": removed, "skipped": "live release census unavailable"}
+        for candidate in candidates:
+            if candidate not in in_use:
+                shutil.rmtree(candidate, dir_fd=releases_fd)
+                removed.append(candidate)
+    except (OSError, ValueError):
+        return {"removed": removed, "skipped": "release pruning could not complete safely"}
+    return {"removed": removed}
+
+
+def prune(root: Path):
+    with locked_root(root) as (_, root_fd):
+        releases_fd = os.open("releases", DIRECTORY_FLAGS, dir_fd=root_fd)
+        try:
+            return prune_releases(root_fd, releases_fd)
+        finally:
+            os.close(releases_fd)
 
 
 def install(archive: Path, expected: str, root: Path):
@@ -19,21 +179,23 @@ def install(archive: Path, expected: str, root: Path):
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     if digest != expected:
         raise ValueError("archive integrity mismatch")
-    root = root.expanduser()
-    if not root.is_absolute():
-        raise ValueError("absolute install root required")
-    root.mkdir(parents=True, exist_ok=True)
-    root = root.resolve()
-    lock = os.open(root / ".install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with locked_root(root, create=True) as (root, root_fd):
+        try:
+            os.mkdir("releases", dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        releases_fd = os.open("releases", DIRECTORY_FLAGS, dir_fd=root_fd)
+        try:
+            return install_release(archive, expected, root, root_fd, releases_fd)
+        finally:
+            os.close(releases_fd)
+
+
+def install_release(archive, expected, root, root_fd, releases_fd):
+    current = release_pointer(root_fd, "current", releases_fd)
     temporary = None
-    pointer = root / f".current-{os.getpid()}"
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        releases = root / "releases"
-        if releases.is_symlink():
-            raise ValueError("release directory cannot be a symlink")
-        releases.mkdir(exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=".extract-", dir=releases))
+        temporary = Path(tempfile.mkdtemp(prefix=".extract-", dir=root / "releases"))
         with tarfile.open(archive, "r:gz") as source:
             source.extractall(temporary, filter="data")
         manifest = json.loads((temporary / "ade-runtime-build.json").read_text())
@@ -48,36 +210,50 @@ def install(archive: Path, expected: str, root: Path):
                          "libexec/agent-bin/paseo", "libexec/agent-bin/gh", "libexec/git-hooks/pre-push"):
             if not (temporary / required).exists():
                 raise ValueError("incomplete runtime layout")
-        release = releases / f"{head[:12]}-{expected[:12]}"
-        if release.exists():
-            if release.is_symlink() or (release / ".archive-sha256").read_text() != expected:
-                raise ValueError("existing release provenance conflict")
-        else:
-            (temporary / ".archive-sha256").write_text(expected)
-            temporary.rename(release)
+        release = f"{head[:12]}-{expected[:12]}"
+        try:
+            release_fd = os.open(release, DIRECTORY_FLAGS, dir_fd=releases_fd)
+        except FileNotFoundError:
+            with (temporary / ".archive-sha256").open("x") as receipt:
+                receipt.write(expected)
+            os.rename(temporary.name, release, src_dir_fd=releases_fd, dst_dir_fd=releases_fd)
             temporary = None
-        current = root / "current"
-        if current.exists() and not current.is_symlink():
-            raise ValueError("current install pointer is not a symlink")
-        pointer.symlink_to(release.relative_to(root), target_is_directory=True)
-        os.replace(pointer, current)
-        return {"source_head": head, "archive_sha256": expected, "current": str(current),
-                "roles_enrolled": False, "agents_restarted": False}
+        else:
+            try:
+                if read_digest(release_fd) != expected:
+                    raise ValueError("existing release provenance conflict")
+            finally:
+                os.close(release_fd)
+        target = Path("releases") / release
+        if current != target:
+            if current:
+                # Record the actual previous activation, including a rollback
+                # to an older directory. If interrupted before the switch, an
+                # equal pair makes prune retain everything.
+                set_pointer(root_fd, "previous", current)
+            set_pointer(root_fd, "current", target)
+        return {"source_head": head, "archive_sha256": expected, "current": str(root / "current"),
+                "roles_enrolled": False, "agents_restarted": False, "prune": prune_releases(root_fd, releases_fd)}
     finally:
         if temporary is not None:
-            shutil.rmtree(temporary)
-        pointer.unlink(missing_ok=True)
-        os.close(lock)
+            shutil.rmtree(temporary.name, dir_fd=releases_fd)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path)
-    parser.add_argument("--sha256", required=True)
+    parser.add_argument("archive", type=Path, nargs="?")
+    parser.add_argument("--sha256")
+    parser.add_argument("--prune", action="store_true", help="prune inactive releases without installing an archive")
     parser.add_argument("--root", type=Path, default=Path.home() / ".local/share/djbclark-ade/coord")
     args = parser.parse_args()
+    if args.prune:
+        if args.archive or args.sha256 is not None:
+            parser.error("--prune cannot be combined with an archive or --sha256")
+    elif not args.archive or args.sha256 is None:
+        parser.error("installation requires an archive and --sha256")
     try:
-        print(json.dumps({"ok": True, "result": install(args.archive, args.sha256, args.root)}))
+        result = prune(args.root) if args.prune else install(args.archive, args.sha256, args.root)
+        print(json.dumps({"ok": True, "result": result}))
         return 0
     except (OSError, ValueError, KeyError, tarfile.TarError):
         print(json.dumps({"ok": False, "error": "runtime installation refused; verify artifact and destination"}))

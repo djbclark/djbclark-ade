@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
-import { join, delimiter, isAbsolute } from "node:path";
+import { dirname, join, delimiter, isAbsolute } from "node:path";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
@@ -199,6 +199,12 @@ export function resolvePythonInterpreter(cfg) {
   if (!st.isFile() || (st.mode & 0o022) !== 0 || (st.mode & 0o111) === 0 || (uid !== undefined && st.uid !== 0 && st.uid !== uid)) {
     throw new Error("Pinned Python interpreter untrusted");
   }
+  // Match the daemon's configured Python policy, including its sticky-parent exception.
+  const parent = statSync(dirname(real));
+  const sticky = (parent.mode & 0o1000) !== 0;
+  if (!sticky && ((parent.mode & 0o022) !== 0 || (uid !== undefined && parent.uid !== 0 && parent.uid !== uid))) {
+    throw new Error("Pinned Python interpreter untrusted");
+  }
   return real;
 }
 
@@ -353,6 +359,19 @@ function contributeLegacy(server, paths, deps) {
 
 export function contribute(server, deps = {}) {
   const paths = resolveRuntimePaths({ metaUrl: import.meta?.url });
+  // The plugin retains these paths even after a newer daemon starts.
+  const runtimeFd = openSync(paths.root, "r");
+  try {
+    const teardown = contributeHooks(server, paths, deps);
+    let completion;
+    return () => completion ??= teardown().finally(() => closeSync(runtimeFd));
+  } catch (error) {
+    closeSync(runtimeFd);
+    throw error;
+  }
+}
+
+function contributeHooks(server, paths, deps) {
   const read = deps.configuration ?? configuration;
   const useLegacy = Boolean(deps.execute) || Boolean(process.env.ADE_COORD_SYNTHETIC_EXECUTOR) ||
     (Boolean(process.env.ADE_COORD_PYTHON) && process.env.ADE_COORD_FORCE_DAEMON !== "1");
