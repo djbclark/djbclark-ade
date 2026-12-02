@@ -121,6 +121,27 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+
+def _load_ade_paths():
+    """The shared root resolver (`ade_ops_paths.py`) beside the real path of this script, else None (prep P1).
+    Compiles from source without writing __pycache__/*.pyc into the tree (R6 / read-only tolerance)."""
+    cand = Path(__file__).resolve().parent / "ade_ops_paths.py"
+    try:
+        import types
+        if not cand.is_file():
+            return None
+        mod = types.ModuleType("ade_ops_paths")
+        mod.__file__ = str(cand)
+        sys.modules["ade_ops_paths"] = mod
+        exec(compile(cand.read_text(encoding="utf-8"), str(cand), "exec"), mod.__dict__)
+        return mod
+    except (OSError, ImportError, SyntaxError, ValueError):
+        sys.modules.pop("ade_ops_paths", None)
+        return None
+
+
+_ade_paths = _load_ade_paths()
+
 EXIT_OK, EXIT_DIRTY, EXIT_NON_FF, EXIT_ERROR, EXIT_BEHIND = 0, 2, 3, 4, 10
 DEFAULT_REPO = "~/src/djbclark-ade"
 DEFAULT_STATE = "~/.local/state/ade/applied"
@@ -382,7 +403,14 @@ def upstream_skill_names(repo, rev):
 
 
 def canonical_repo():
-    """The one checkout whose skills the TUIs link to: $SKILL_EVERYWHERE_ADE's parent, else ~/src/djbclark-ade."""
+    """The one checkout whose skills the TUIs link to: $ADE_DEV_CHECKOUT, else $ADE_ROOT, else $SKILL_EVERYWHERE_ADE's
+    parent, else ~/src/djbclark-ade (`ade_ops_paths.ade_dev_checkout`, no self-location: this script never guesses
+    that the checkout it runs from is the one every TUI links to)."""
+    if _ade_paths is not None:
+        try:
+            return _ade_paths.ade_dev_checkout(self_locate=False)
+        except _ade_paths.OpsPathError as exc:
+            sys.exit(f"ade-update: {exc}")
     ade = os.environ.get("SKILL_EVERYWHERE_ADE")
     home = Path(os.path.expanduser(ade)).parent if ade else Path(os.path.expanduser(DEFAULT_REPO))
     return home.resolve()
@@ -473,7 +501,8 @@ def helper_env(repo, copies=True):
     copy target renders the checkout's skill into a temp dir to compare it, and a checkout that may be an
     untrusted PR branch must never be read that way (Codex review of PR 20, 2026-10-23). An inherited value
     is dropped first so the canonical run always checks every target."""
-    env = dict(os.environ, SKILL_EVERYWHERE_ADE=str(Path(repo) / "skills"))
+    env = dict(os.environ, SKILL_EVERYWHERE_ADE=str(Path(repo) / "skills"), ADE_DEV_CHECKOUT=str(Path(repo).resolve()))
+    env.pop("ADE_ROOT", None)
     env.pop("SKILL_EVERYWHERE_ONLY", None)
     env.pop("SKILL_EVERYWHERE_NO_COPY", None)
     if not copies:

@@ -481,6 +481,35 @@ def test_canonical_checkout_wins_when_it_exists(tmp_path):
     assert str(canon / "skills") in r.stderr, r.stderr
 
 
+def test_ade_root_and_dev_checkout_choose_the_skills_dir_and_fail_closed(tmp_path):
+    """Prep P1: unified precedence ADE_DEV_CHECKOUT > ADE_ROOT > deprecated SKILL_EVERYWHERE_ADE,
+    and malformed ADE_DEV_CHECKOUT / ADE_ROOT fail closed instead of falling back to self_root."""
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _default_root_env(home, tmp_path)
+
+    def run_check(**extra):
+        return subprocess.run([str(SCRIPT), "--check", "no-such-skill-xyz"], env={**env, **extra},
+                              capture_output=True, text=True, timeout=30)
+
+    root, dev, alias = tmp_path / "adeRoot", tmp_path / "adeDev", tmp_path / "aliasRoot"
+    assert str(root / "skills") in run_check(ADE_ROOT=str(root)).stderr
+    err = run_check(ADE_ROOT=str(root), ADE_DEV_CHECKOUT=str(dev)).stderr
+    assert str(dev / "skills") in err and str(root / "skills") not in err
+    # Unified precedence: ADE_DEV_CHECKOUT beats deprecated SKILL_EVERYWHERE_ADE; alias works when newer vars are unset.
+    err = run_check(ADE_ROOT=str(root), ADE_DEV_CHECKOUT=str(dev), SKILL_EVERYWHERE_ADE=str(alias / "skills")).stderr
+    assert str(dev / "skills") in err and str(alias / "skills") not in err
+    err = run_check(SKILL_EVERYWHERE_ADE=str(alias / "skills")).stderr
+    assert str(alias / "skills") in err
+
+    # Fail closed on malformed ADE_DEV_CHECKOUT / ADE_ROOT (must NOT fall back to self_root).
+    for bad_env in ({"ADE_DEV_CHECKOUT": "~otheruser/bad"}, {"ADE_ROOT": "rel/path"}, {"ADE_ROOT": "   "}):
+        r = run_check(**bad_env)
+        assert r.returncode != 0
+        assert "no-such-skill-xyz" not in r.stderr
+        assert str(home / "src" / "djbclark-ade") not in r.stderr
+
+
 # --- Paseo's skill in Hermes (2026-11-21) and foreign dirs of third-party skills ---------------------------------
 
 def hermes_env(catalog, tmp_path, installed=True):

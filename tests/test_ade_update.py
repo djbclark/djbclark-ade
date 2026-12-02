@@ -483,6 +483,29 @@ def test_canonical_repo_follows_skill_everywhere_ade_then_the_default(tmp_path, 
     assert mod.canonical_repo() == (tmp_path / "elsewhere").resolve()
 
 
+def test_canonical_repo_prefers_ade_dev_checkout_then_ade_root_then_the_deprecated_alias(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SKILL_EVERYWHERE_ADE", str(tmp_path / "alias" / "skills"))
+    assert mod.canonical_repo() == (tmp_path / "alias").resolve()
+    monkeypatch.setenv("ADE_ROOT", str(tmp_path / "root"))
+    assert mod.canonical_repo() == (tmp_path / "root").resolve()
+    monkeypatch.setenv("ADE_DEV_CHECKOUT", str(tmp_path / "dev"))
+    assert mod.canonical_repo() == (tmp_path / "dev").resolve()
+    # an empty value counts as unset
+    monkeypatch.setenv("ADE_DEV_CHECKOUT", "")
+    assert mod.canonical_repo() == (tmp_path / "root").resolve()
+
+
+def test_canonical_repo_never_self_locates(tmp_path, monkeypatch):
+    """The checkout ade-update runs from is not canonical just because it is a checkout (a worktree, a clone)."""
+    mod = load_module()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("ADE_ROOT", "ADE_DEV_CHECKOUT", "SKILL_EVERYWHERE_ADE"):
+        monkeypatch.delenv(name, raising=False)
+    assert mod.canonical_repo() == (tmp_path / "src" / "djbclark-ade").resolve()
+
+
 def test_skill_directory_named_like_a_flag_is_skipped_and_reported(env):
     mod = load_module()
     hostile = env.machine / "skills" / "--remove"
