@@ -4334,7 +4334,7 @@ class Service:
                 standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
-        # Best-effort live context probe via `bin/context-watch --json` when context metrics were omitted.
+        # Best-effort live context probe via `bin/context-watch --json` (Claude) or Paseo `LastUsage` (non-Claude).
         if context_pct is None and context_tokens is None and actor_id:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
@@ -4354,6 +4354,14 @@ class Service:
                                     headroom_tokens = row.get('headroom')
                                     growth_tokens = row.get('nudge_growth')
                                     break
+        if context_pct is None and context_tokens is None and isinstance(source, dict):
+            probed_tokens, probed_ceiling = ade_lifecycle.probe_non_claude_context(
+                source, provider=current_provider, model=current_model,
+            )
+            if probed_tokens is not None:
+                context_tokens = probed_tokens
+                if context_ceiling is None and probed_ceiling is not None:
+                    context_ceiling = probed_ceiling
 
         # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
         claims_unreadable = False
@@ -4361,7 +4369,7 @@ class Service:
             if actor_id:
                 try:
                     import ade_claims
-                    active_claims_count = len(ade_claims.active_claim_ids_of(actor_id))
+                    active_claims_count = len(ade_claims.active_claim_ids_of(actor_id, strict=True))
                 except Exception:  # noqa: BLE001
                     active_claims_count = 0
                     claims_unreadable = True
