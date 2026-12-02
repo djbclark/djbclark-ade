@@ -76,13 +76,17 @@ self_root() {
   fi
   [[ -f $dir/bin/skill-everywhere && -d $dir/skills ]] && printf '%s' "$dir"
 }
-# ADE_DEV_CHECKOUT / ADE_ROOT choose the checkout when the deprecated SKILL_EVERYWHERE_ADE is unset (prep P1, R2); the
-# shared resolver answers (ade_ops_paths.py ade-dev-checkout), and any failure falls through to the shell logic below.
+# ADE_DEV_CHECKOUT > ADE_ROOT > deprecated SKILL_EVERYWHERE_ADE (prep P1, R1/R2); fail closed when
+# ADE_DEV_CHECKOUT or ADE_ROOT is set and invalid (never silently fall back to self_root).
 _se_script_dir="$(cd -P "$(dirname "$(grealpath -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")" && pwd)"
-if [[ -z ${SKILL_EVERYWHERE_ADE:-} && ( -n ${ADE_DEV_CHECKOUT:-} || -n ${ADE_ROOT:-} ) ]] \
-    && [[ -f $_se_script_dir/ade_ops_paths.py ]] && command -v python3 >/dev/null 2>&1; then
-  if _se_dev=$(python3 "$_se_script_dir/ade_ops_paths.py" ade-dev-checkout 2>/dev/null) && [[ -n $_se_dev ]]; then
+if [[ -n ${ADE_DEV_CHECKOUT:-} || -n ${ADE_ROOT:-} ]]; then
+  if [[ -f $_se_script_dir/ade_ops_paths.py ]] && command -v python3 >/dev/null 2>&1; then
+    _se_dev=$(python3 "$_se_script_dir/ade_ops_paths.py" ade-dev-checkout) || exit $?
+    [[ -n $_se_dev ]] || { echo "skill-everywhere: empty ADE root from resolver" >&2; exit 1; }
     SKILL_EVERYWHERE_ADE=$_se_dev/skills
+  else
+    echo "skill-everywhere: ADE_DEV_CHECKOUT/ADE_ROOT set but ade_ops_paths.py or python3 is unavailable" >&2
+    exit 1
   fi
 fi
 if [[ -z ${SKILL_EVERYWHERE_ADE:-} ]]; then

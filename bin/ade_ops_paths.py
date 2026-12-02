@@ -852,13 +852,29 @@ def _is_ade_root(path: Path | str) -> bool:
         return False
 
 
-def _resolve_raw(raw: str | os.PathLike[str], env: Mapping[str, str], home: Path | None) -> Path:
-    return _expand_path(os.fspath(raw), env, home).resolve()
+def _resolve_raw(
+    raw: str | os.PathLike[str],
+    env: Mapping[str, str],
+    home: Path | None,
+    *,
+    strict_env: bool = False,
+    label: str = "ADE path",
+) -> Path:
+    text = os.fspath(raw)
+    if not isinstance(text, str) or not text.strip():
+        raise OpsPathError(f"{label} must not be empty or whitespace")
+    expanded = _expand_path(text, env, home)
+    if strict_env:
+        if not expanded.is_absolute():
+            raise OpsPathError(f"{label} must be an absolute path: {text!r}")
+        if ".." in expanded.parts:
+            raise OpsPathError(f"{label} must not contain '..' components: {text!r}")
+    return expanded.resolve()
 
 
 def _env_path(name: str, env: Mapping[str, str], home: Path | None) -> Path | None:
     raw = env.get(name, "")
-    return _resolve_raw(raw, env, home) if raw else None
+    return _resolve_raw(raw, env, home, strict_env=True, label=name) if raw else None
 
 
 def _skills_alias_root(env: Mapping[str, str], home: Path | None) -> Path | None:
@@ -866,7 +882,13 @@ def _skills_alias_root(env: Mapping[str, str], home: Path | None) -> Path | None
     raw = env.get(SKILLS_ALIAS_ENV, "")
     if not raw:
         return None
+    if not raw.strip():
+        raise OpsPathError(f"{SKILLS_ALIAS_ENV} must not be whitespace")
     p = _expand_path(raw, env, home)
+    if not p.is_absolute():
+        raise OpsPathError(f"{SKILLS_ALIAS_ENV} must be an absolute path: {raw!r}")
+    if ".." in p.parts:
+        raise OpsPathError(f"{SKILLS_ALIAS_ENV} must not contain '..' components: {raw!r}")
     if p.name != "skills" and _is_ade_root(p):
         return p.resolve()
     return p.parent.resolve()
@@ -884,20 +906,49 @@ def _nearest_ade_root(start: Path | str | None) -> Path | None:
     return None
 
 
+def _read_small_regular_text(path: Path, *, max_bytes: int = 4096) -> str | None:
+    """Read a regular non-symlink file safely (O_NOFOLLOW, O_NONBLOCK, size cap); return None on any error."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(data) > max_bytes or b"\x00" in data:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
 def _primary_checkout(cand: Path) -> Path:
     """Collapse a linked worktree to the primary checkout that owns it, when that is an ADE root too (stdlib only)."""
     try:
-        dotgit = cand / ".git"
-        if not dotgit.is_file():
+        raw_git = _read_small_regular_text(cand / ".git")
+        if not raw_git:
             return cand
-        first = dotgit.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        first = raw_git.splitlines()[0]
         if not first.startswith("gitdir:"):
             return cand
         gitdir = Path(first.split(":", 1)[1].strip())
         if not gitdir.is_absolute():
             gitdir = cand / gitdir
-        commondir = gitdir / "commondir"
-        common = (gitdir / commondir.read_text(encoding="utf-8").strip()).resolve() if commondir.is_file() else gitdir.resolve()
+        raw_common = _read_small_regular_text(gitdir / "commondir")
+        common = (gitdir / raw_common.strip()).resolve() if raw_common and raw_common.strip() else gitdir.resolve()
+        if not ((common / "HEAD").is_file() or (common / "objects").is_dir()):
+            return cand
         primary = common.parent
         if common.name == ".git" and primary != cand.resolve() and _is_ade_root(primary):
             return primary

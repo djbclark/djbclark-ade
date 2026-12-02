@@ -587,6 +587,13 @@ def test_ade_root_tilde_and_empty_values(tmp_path: Path) -> None:
         ops.ade_root(env={"ADE_ROOT": "bad\x00path", "HOME": str(home)}, start=tmp_path / "x")
     with pytest.raises(ops.OpsPathError):
         ops.ade_root("~someoneelse/x", env=env, home=home)
+    for bad in ("   ", "rel/path", str(tmp_path) + "/../escape"):
+        with pytest.raises(ops.OpsPathError):
+            ops.ade_root(env=_clean_env(home, ADE_ROOT=bad), start=tmp_path / "x")
+        with pytest.raises(ops.OpsPathError):
+            ops.ade_dev_checkout(env=_clean_env(home, ADE_DEV_CHECKOUT=bad), start=tmp_path / "x")
+        with pytest.raises(ops.OpsPathError):
+            ops.ade_root(env=_clean_env(home, SKILL_EVERYWHERE_ADE=bad), start=tmp_path / "x")
 
 
 def test_ade_root_alias_forms(tmp_path: Path) -> None:
