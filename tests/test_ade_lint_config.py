@@ -322,6 +322,7 @@ def test_valid_yaml_single_multi_anchors_merge_and_distinct_key_types(tmp_path, 
             "multidoc.yaml": "---\na: 1\n---\nb: 2\n",
             "merge.yml": "base: &base\n  a: 1\n  b: 2\nchild:\n  <<: *base\n  a: 3\n",
             "merge_in_seq.yml": "x: &x {k: 1}\nseq:\n  - &i {k: 2, <<: *x}\nother: {<<: *i, k: 3}\n",
+            "value_key.yml": "=: foo\nouter:\n  =: bar\n  other: 1\n",
             "time_base60.yml": "duration: 12:34:56\n",
             "types.yml": "1: int_key\ntrue: bool_key\n",
             "multidoc_anchors.yml": "---\na: &a [1, 2]\nb: *a\n---\nc: &a [3, 4]\nd: *a\n",
@@ -340,6 +341,10 @@ def test_valid_yaml_single_multi_anchors_merge_and_distinct_key_types(tmp_path, 
         ("dup_merge.yml", "b: &b\n  x: 1\nc:\n  <<: *b\n  <<: *b\n", "dup_merge.yml:5:3:"),
         ("dup_in_seq_merge.yml", "x: &x {k: 1}\nseq:\n  - &i {k: 2, k: 3, <<: *x}\nother: {<<: *i}\n", "dup_in_seq_merge.yml:3:15:"),
         ("dup_in_tagged_map.yml", "cfg: !Custom {a: 1, a: 2}\n", "dup_in_tagged_map.yml:1:21:"),
+        ("dup_value_key.yml", "=: 1\n=: 2\n", "dup_value_key.yml:2:1:"),
+        ("dup_str_and_value_key.yml", "'=': 1\n=: 2\n", "dup_str_and_value_key.yml:2:1:"),
+        ("dup_value_and_str_key.yml", '=: 1\n"=": 2\n', "dup_value_and_str_key.yml:2:1:"),
+        ("value_tag_as_val.yml", "a: =\n", "value_tag_as_val.yml:1:4:"),
         ("undef_alias.yml", "a: *missing\n", "undef_alias.yml:1:4:"),
     ],
 )
@@ -368,6 +373,33 @@ def test_missing_pyyaml_returns_no_tool_and_still_checks_json_and_toml(tmp_path,
 
 
 # ── Hostile inputs & security ──────────────────────────────────────────────────────────────────
+
+
+def test_yaml_value_key_parity_with_safe_load_and_unsafe_key_still_refused(tmp_path, capsys):
+    import yaml
+
+    valid_cases = {
+        "top_eq.yml": "=: foo\n",
+        "nested_eq.yml": "base: &base\n  =: default\nchild:\n  <<: *base\n  =: override\n",
+        "seq_eq.yml": "items:\n  - =: one\n",
+    }
+    for name, doc in valid_cases.items():
+        assert yaml.safe_load(doc) is not None, f"yaml.safe_load rejected {name}"
+    repo = make_repo(tmp_path / "valid", valid_cases)
+    assert _lint(repo) == core.CLEAN
+    assert capsys.readouterr().out == ""
+
+    # `=` as a value (not a mapping key) is rejected by yaml.safe_load and by lang_config alike.
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load("a: =\n")
+    bad_val_repo = make_repo(tmp_path / "bad_val", {"v.yml": "a: =\n"})
+    assert _lint(bad_val_repo) == core.FINDINGS
+    assert "v.yml:1:4:" in capsys.readouterr().out
+
+    # An unsafe !!python tag in a mapping key is deferred by the pre-pass and still refused by construct_document.
+    py_key_repo = make_repo(tmp_path / "py_key", {"k.yml": "!!python/name:os.system : 1\n"})
+    assert _lint(py_key_repo) == core.FINDINGS
+    assert "k.yml:1:1:" in capsys.readouterr().out
 
 
 def test_valid_yaml_local_application_tags_tolerated_as_opaque(tmp_path, capsys):

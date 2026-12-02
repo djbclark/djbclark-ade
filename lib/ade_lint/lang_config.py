@@ -68,6 +68,7 @@ CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-
 WHITESPACE_RUN = re.compile(r"[\t\r\n]+")
 TOML_LOC_RE = re.compile(r"\s*\(at line (\d+), column (\d+)\)\s*$")
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+YAML_VALUE_TAG = "tag:yaml.org,2002:value"
 YAML_INT_TAG = "tag:yaml.org,2002:int"
 YAML_FLOAT_TAG = "tag:yaml.org,2002:float"
 
@@ -592,7 +593,8 @@ def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tu
             for key_node, val_node in node.value:
                 stack.append(val_node)
                 stack.append(key_node)
-                if getattr(key_node, "tag", None) == YAML_MERGE_TAG:
+                tag = getattr(key_node, "tag", None)
+                if tag == YAML_MERGE_TAG:
                     if seen_merge:
                         line, col = _yaml_mark_loc(getattr(key_node, "start_mark", None))
                         return line, col, "found duplicate merge key '<<'", core.FINDINGS
@@ -600,7 +602,15 @@ def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tu
                     continue
                 if not isinstance(key_node, yaml_mod.ScalarNode):
                     continue  # non-scalar keys are unhashable; SafeLoader rejects them in construct_document
-                constructed = loader.construct_object(key_node, deep=True)
+                if tag == YAML_VALUE_TAG:
+                    # Mirror SafeLoader.flatten_mapping (which normalizes key tag `=` to str) without mutating key_node.
+                    constructed = loader.construct_scalar(key_node)
+                else:
+                    try:
+                        constructed = loader.construct_object(key_node, deep=True)
+                    except yaml_mod.constructor.ConstructorError:
+                        # Defer to construct_document so the pre-pass never rejects input yaml.safe_load accepts.
+                        continue
                 typed_key = (type(constructed), constructed)
                 try:
                     hash(typed_key)
