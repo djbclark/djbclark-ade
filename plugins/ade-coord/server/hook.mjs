@@ -347,7 +347,7 @@ function contributeLegacy(server, paths, deps) {
     cancel(timer);
     remove();
     abort.abort();
-    await Promise.allSettled([...inflight.values()]);
+    await Promise.allSettled(inflight.values());
   };
 }
 

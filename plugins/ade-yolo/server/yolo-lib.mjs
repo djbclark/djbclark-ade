@@ -91,7 +91,7 @@ export function applyRefBotEnv(request, snapshot) {
   }
   const bot = turnRefBotPrefix(request.provider ?? snapshot?.provider);
   if (!bot) return undefined;
-  return { ...request, env: { ...(request.env ?? {}), ADE_REF_BOT: bot } };
+  return { ...request, env: { ...request.env, ADE_REF_BOT: bot } };
 }
 /** Narrow startup-hydration predicate: only an enabled, error-free catalog explicitly in "loading" status. */
 export function isTransientCatalogHydrating(catalog, provider) {

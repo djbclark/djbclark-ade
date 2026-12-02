@@ -247,6 +247,7 @@ export function registerWorktreeClaimHook(server, deps = {}) {
       const planned = {
         argv: [plan.python, script, ...plan.argv],
         ttlHours: plan.ttlHours,
+        // oxlint-disable-next-line unicorn/no-thenable -- `then` is a plain data field of the planned record, never awaited
         then: guard ? [guard, "install", wt.path] : null,
       };
       if (observing) {

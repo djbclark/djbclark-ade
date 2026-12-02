@@ -22,6 +22,7 @@ export const MAX_NAME_LENGTH = 128;
 const CACHE_ENVELOPE_OVERHEAD = 4096;
 const READ_CHUNK_BYTES = 64 * 1024;
 // Strip ASCII C0/DEL, C1 controls, and Unicode bidirectional format characters.
+// oxlint-disable-next-line no-control-regex -- control characters are what this strips
 const UNSAFE_DISPLAY_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 function nonNegativeNumber(value, fallback = 0) {

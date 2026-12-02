@@ -168,6 +168,7 @@ export function redactUrlUserinfo(text) {
 
 /** Shorten any value for the log: strings capped, control characters removed. */
 function logSafe(v, depth = 0) {
+  // oxlint-disable-next-line no-control-regex -- control characters are what this strips
   if (typeof v === "string") return redactUrlUserinfo(v).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 512);
   if (v === null || typeof v === "number" || typeof v === "boolean") return v;
   if (depth >= 3) return String(v).slice(0, 64);

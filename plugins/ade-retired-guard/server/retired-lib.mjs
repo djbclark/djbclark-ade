@@ -27,6 +27,7 @@ export function isPlainObject(value) {
 /** @param {unknown} value */
 export function sanitizeId(value) {
   if (typeof value !== "string") return "";
+  // oxlint-disable-next-line no-control-regex -- control characters are what this strips
   return value.replace(/[\r\n\t\x00-\x1f\x7f]/g, "").trim().slice(0, 128);
 }
 

@@ -11,6 +11,7 @@ export function bufferedCompletionsFetch(fetch) {
     headers.set("accept", "application/json");
     const response = await fetch(new Request(request, {
       headers,
+      // oxlint-disable-next-line unicorn/no-invalid-fetch-options -- the Request copied above is a POST; only the default method is a GET
       body: JSON.stringify(payload),
       redirect: "error",
     }));
