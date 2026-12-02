@@ -64,7 +64,7 @@ Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, 
 
 ### Qt 6 Cross-Compilation Workflow (`kobuild` Digest-Pinned `nickel-qt6`)
 
-Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6` / `:qt6`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
+Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus the digest-pinned `linux` image for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6`, `:qt6`, `:linux`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
 
 ```sh
 # Audit upstream provenance first, then pin an immutable @sha256:<digest>
@@ -105,7 +105,8 @@ Despite signature-verified boot (`CONFIG_FIT_SIGNATURE=y`), stock Kobo kernel `4
 
 ```sh
 # Prerequisites on Firmware 6.0+: enable stock OpenSSH via .kobo/ssh-enabled (ignore KoboRoot.tgz notes),
-# and install host `fwup` with SSH key-based auth (`/.ssh/authorized_keys`, default when `--password` is omitted — never pass `--password` or `sshpass -p` in argv).
+# and install host `fwup`. Provision SSH key auth (`/.ssh/authorized_keys`) on first interactive SSH login,
+# then omit upstream `kobo.setup`/`kobo.install` `--password` (avoid passing secrets in argv or `sshpass`).
 MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host <kobo-ip> --device spa_colour
 MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host <kobo-ip> --device spa_colour
 # Reboot, tap within 10s for Nerves; iterate afterwards with:
