@@ -39,7 +39,7 @@ assert.equal(calls.length,0);
 const results=await Promise.all(providers.map(p=>p.auth.apiKey.resolve({signal:new AbortController().signal,credential:{key:'ignored-global-key'}})));
 assert.equal(new Set(results.map(r=>r.auth.apiKey)).size,3);
 assert.deepEqual(calls.map(c=>c.args[1]),['OPENCODE_GO_API_KEY_DJBCLARK','OPENCODE_GO_API_KEY_DCLARKUS','OPENCODE_GO_API_KEY_TECHNOEUPHORA']);
-assert(calls.every(c=>c.command==='sudo-secretspec'&&c.args[0]==='get'&&c.options.signal instanceof AbortSignal));
+assert(calls.every(c=>c.command==='sudo-secretspec'&&c.args[0]==='get'&&c.options.signal===undefined&&c.options.timeout===undefined));
 for(const stdout of ['', '  ']){
  const p=accountProviders(native,async()=>({stdout}))[0];
  await assert.rejects(p.auth.apiKey.resolve({}),/^Error: Managed Go credential unavailable \(djbclark\): empty broker stdout$/);
@@ -52,7 +52,7 @@ for (const [fields, expected] of [
  [{code:'EACCES'}, 'sudo-secretspec execution denied'],
  [{code:'ABORT_ERR'}, 'request aborted'],
  [{name:'AbortError'}, 'request aborted'],
- [{code:'ETIMEDOUT'}, 'broker timed out after 10000ms'],
+ [{code:'ETIMEDOUT'}, 'broker timed out after 60000ms'],
  [{code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'}, 'broker output exceeded limit'],
  [{code:2,stderr:'broker: audit attempt failed: audit denied: '+sentinel}, 'broker denied credential access'],
  [{code:7}, 'broker exited with code 7'],
@@ -80,10 +80,37 @@ assert.equal(ran,false);
 // Inject the platform deadline without waiting or making a broker call.
 const timeout=AbortSignal.timeout;
 try {
- AbortSignal.timeout=()=>AbortSignal.abort(new DOMException(sentinel,'TimeoutError'));
- await assert.rejects(accountProviders(native,async()=>{ran=true})[0].auth.apiKey.resolve({}),/broker timed out after 10000ms$/);
+ let seenMs;
+ AbortSignal.timeout=(ms)=>{seenMs=ms; return AbortSignal.abort(new DOMException(sentinel,'TimeoutError'));};
+ await assert.rejects(accountProviders(native,async()=>{ran=true})[0].auth.apiKey.resolve({}),/broker timed out after 60000ms$/);
+ assert.equal(seenMs,60000);
  assert.equal(ran,false);
 } finally { AbortSignal.timeout=timeout; }
+
+// In-flight timeout/abort rejects caller without passing signal to execFile, and coalesces concurrent callers.
+let brokerCalls=0;
+let releaseBroker;
+const slowRunner=(cmd,args,opts)=>{
+ brokerCalls+=1;
+ assert.equal(opts.signal,undefined);
+ assert.equal(opts.timeout,undefined);
+ return new Promise((res)=>{ releaseBroker=()=>res({stdout:'shared-key'}); });
+};
+const slowP=accountProviders(native,slowRunner)[0];
+const c1=new AbortController();
+const p1=slowP.auth.apiKey.resolve({signal:c1.signal});
+const p2=slowP.auth.apiKey.resolve({});
+assert.equal(brokerCalls,1);
+c1.abort();
+await assert.rejects(p1,/request aborted$/);
+releaseBroker();
+const r2=await p2;
+assert.equal(r2.auth.apiKey,'shared-key');
+// Subsequent call after settlement invokes broker again (no credential caching).
+const p3=slowP.auth.apiKey.resolve({});
+assert.equal(brokerCalls,2);
+releaseBroker();
+assert.equal((await p3).auth.apiKey,'shared-key');
 
 """
     subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
