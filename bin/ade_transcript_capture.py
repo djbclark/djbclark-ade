@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Paseo transcript capture via get_agent_activity.
+"""Deterministic Paseo transcript capture via the loopback daemon.
 
 Captures the curated Paseo activity feed for any live or already-archived agent
 into a private local store (`~/.local/state/djbclark-ade/transcript-captures/`
@@ -15,6 +15,7 @@ Paseo seats remain durably navigable and verifiable by deterministic checkers.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import datetime
 import fcntl
@@ -25,14 +26,21 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_paseo_client as paseo_client  # noqa: E402
 
 SCHEMA_VERSION = 1
+CHUNKED_SCHEMA_VERSION = 2
+_CHUNKED_PREFIX = b'{"schema_version":2,'
+_CHUNKED_SUFFIX = b',"content_chunks":[\n'
+_CHUNK_BYTES = 65536
+_MAX_CHUNK_LINE_BYTES = 6 * _CHUNK_BYTES + 32
+ENV_MAX_BYTES = "ADE_TRANSCRIPT_CAPTURE_MAX_BYTES"
 ENV_CAPTURE_DIR = "ADE_TRANSCRIPT_CAPTURE_DIR"
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 MAX_LIMIT = 100_000
@@ -43,6 +51,10 @@ _ANSI_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1
 
 class CaptureError(RuntimeError):
     """Raised when transcript capture or store verification fails."""
+
+
+class CaptureFileError(CaptureError):
+    """The destination could not be opened or failed the file safety checks."""
 
 
 def default_capture_dir(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -166,8 +178,9 @@ def _destination_lock(dfd: int, filename: str, *, lock_timeout: Optional[float] 
         os.close(fd)
 
 
-def _read_regular_at(dfd: int, filename: str, *, max_bytes: int = MAX_CAPTURE_BYTES) -> Optional[bytes]:
-    """Read a private regular file relative to `dfd` without blocking on FIFOs."""
+@contextlib.contextmanager
+def _open_capture_at(dfd: int, filename: str) -> Iterator[Optional[BinaryIO]]:
+    """Open a private regular file relative to dfd without blocking on FIFOs."""
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NONBLOCK", 0)
@@ -177,37 +190,24 @@ def _read_regular_at(dfd: int, filename: str, *, max_bytes: int = MAX_CAPTURE_BY
     try:
         fd = os.open(filename, flags, dir_fd=dfd)
     except FileNotFoundError:
-        return None
+        yield None
+        return
     except OSError as exc:
-        raise CaptureError(f"cannot read capture file {filename}: {exc.strerror or exc}") from exc
-    try:
-        st = os.fstat(fd)
+        raise CaptureFileError(f"cannot read capture file {filename}: {exc.strerror or exc}") from exc
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode):
-            raise CaptureError(f"capture file is not a regular file: {filename}")
+            raise CaptureFileError(f"capture file is not a regular file: {filename}")
         if st.st_uid != os.getuid():
-            raise CaptureError(f"capture file is not owned by current user: {filename}")
+            raise CaptureFileError(f"capture file is not owned by current user: {filename}")
         if st.st_mode & 0o077:
-            raise CaptureError(
+            raise CaptureFileError(
                 f"capture file has unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {filename}"
             )
-        if st.st_size > max_bytes:
-            raise CaptureError(f"capture file exceeds {max_bytes} bytes: {filename}")
-        chunks: List[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise CaptureError(f"capture file exceeds {max_bytes} bytes: {filename}")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
+        yield stream
 
 
-def _atomic_write_at(dfd: int, filename: str, data: bytes) -> None:
+def _atomic_write_at(dfd: int, filename: str, data: bytes | Iterable[bytes]) -> None:
     try:
         existing = os.lstat(filename, dir_fd=dfd)
         if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
@@ -225,15 +225,15 @@ def _atomic_write_at(dfd: int, filename: str, data: bytes) -> None:
     fd = os.open(tmp_name, flags, 0o600, dir_fd=dfd)
     try:
         os.fchmod(fd, 0o600)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise CaptureError(f"short write to {tmp_name}")
-            written += n
+        for chunk in (data,) if isinstance(data, bytes) else data:
+            view = memoryview(chunk)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise CaptureError(f"short write to {tmp_name}")
+                view = view[n:]
         os.fsync(fd)
-    except Exception:
+    except BaseException:
         os.close(fd)
         try:
             os.unlink(tmp_name, dir_fd=dfd)
@@ -251,22 +251,17 @@ def _atomic_write_at(dfd: int, filename: str, data: bytes) -> None:
         raise
 
 
-def _parse_validated_existing(
-    raw: Optional[bytes],
+def _validate_existing_metadata(
+    obj: Any,
     *,
-    expected_agent_id: str,
+    expected_agent_id: Optional[str],
     expected_server_id: Optional[str],
-) -> Optional[Dict[str, Any]]:
-    """Parse an existing capture record and verify its identity and content integrity."""
-    if raw is None:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise CaptureError("existing capture file is not valid UTF-8 JSON") from exc
+) -> None:
     if not isinstance(obj, dict):
         raise CaptureError("existing capture file is not a JSON object")
-    if obj.get("agent_id") != expected_agent_id:
+    if not isinstance(obj.get("agent_id"), str) or (
+        expected_agent_id is not None and obj["agent_id"] != expected_agent_id
+    ):
         raise CaptureError(
             f"existing capture belongs to different agent_id ({obj.get('agent_id')!r} != {expected_agent_id!r})"
         )
@@ -274,20 +269,92 @@ def _parse_validated_existing(
         raise CaptureError(
             f"existing capture belongs to different server_id ({obj.get('server_id')!r} != {expected_server_id!r})"
         )
-    content = obj.get("content")
-    if not isinstance(content, str):
-        raise CaptureError("existing capture has non-string content")
     uc = obj.get("update_count")
     if isinstance(uc, bool) or not isinstance(uc, int) or uc < 0:
         raise CaptureError("existing capture has invalid update_count")
     lim = obj.get("limit")
     if lim is not None and (isinstance(lim, bool) or not isinstance(lim, int) or lim < 1):
         raise CaptureError("existing capture has invalid limit")
-    actual_bytes = content.encode("utf-8")
-    actual_sha = hashlib.sha256(actual_bytes).hexdigest()
-    if obj.get("content_bytes") != len(actual_bytes) or obj.get("content_sha256") != actual_sha:
-        raise CaptureError("existing capture failed content_bytes/content_sha256 integrity check")
-    return obj
+
+
+@contextlib.contextmanager
+def _verified_capture_at(
+    dfd: int,
+    filename: str,
+    *,
+    expected_agent_id: Optional[str] = None,
+    expected_server_id: Optional[str] = None,
+) -> Iterator[Optional[tuple[Dict[str, Any], Callable[[], Iterator[str]]]]]:
+    """Check the stored content hash using bounded reads for chunked captures."""
+    with _open_capture_at(dfd, filename) as stream:
+        if stream is None:
+            yield None
+            return
+        try:
+            obj, chunks = _decode_capture(stream, filename)
+            _validate_existing_metadata(
+                obj, expected_agent_id=expected_agent_id, expected_server_id=expected_server_id,
+            )
+            digest = hashlib.sha256()
+            size = 0
+            for chunk in chunks():
+                raw = chunk.encode("utf-8")
+                digest.update(raw)
+                size += len(raw)
+            if obj.get("content_bytes") != size or obj.get("content_sha256") != digest.hexdigest():
+                raise CaptureError("existing capture failed content_bytes/content_sha256 integrity check")
+        except (UnicodeError, ValueError) as exc:
+            raise CaptureError("existing capture file is not valid UTF-8 JSON") from exc
+        yield obj, chunks
+
+
+def _decode_capture(
+    stream: BinaryIO, filename: str,
+) -> tuple[Dict[str, Any], Callable[[], Iterator[str]]]:
+    first = stream.readline(_MAX_CHUNK_LINE_BYTES)
+    if first.startswith(_CHUNKED_PREFIX):
+        if not first.endswith(_CHUNKED_SUFFIX):
+            raise CaptureError("invalid chunked capture metadata")
+        obj = json.loads(first.removesuffix(_CHUNKED_SUFFIX) + b"}")
+        content_start = stream.tell()
+
+        def chunks() -> Iterator[str]:
+            stream.seek(content_start)
+            yield from _read_content_chunks(stream)
+
+        return obj, chunks
+
+    stream.seek(0)
+    if os.fstat(stream.fileno()).st_size > MAX_CAPTURE_BYTES:
+        raise CaptureFileError(f"capture file exceeds {MAX_CAPTURE_BYTES} bytes: {filename}")
+    raw = stream.read(MAX_CAPTURE_BYTES + 1)
+    if len(raw) > MAX_CAPTURE_BYTES:
+        raise CaptureFileError(f"capture file exceeds {MAX_CAPTURE_BYTES} bytes: {filename}")
+    obj = json.loads(raw.decode("utf-8"))
+    content = obj.pop("content", None) if isinstance(obj, dict) else None
+    if not isinstance(content, str):
+        raise CaptureError("existing capture has non-string content")
+
+    def legacy_chunks() -> Iterator[str]:
+        # Preserve TTY sanitization across the original content for v1 files.
+        yield content
+
+    return obj, legacy_chunks
+
+
+def _read_content_chunks(stream: BinaryIO) -> Iterator[str]:
+    separator = b""
+    while True:
+        line = stream.readline(_MAX_CHUNK_LINE_BYTES + 1)
+        if line == b"]}\n" and not stream.read(1):
+            return
+        if len(line) > _MAX_CHUNK_LINE_BYTES or not line.endswith(b"\n") or not line.startswith(separator):
+            raise CaptureError("invalid chunk in existing capture")
+        chunk = json.loads(line[len(separator):])
+        if not isinstance(chunk, str):
+            raise CaptureError("invalid chunk in existing capture")
+        yield chunk
+        separator = b","
 
 
 def _is_coverage_downgrade(
@@ -398,25 +465,92 @@ def _sanitize_for_tty(text: str) -> str:
     )
 
 
-def capture_agent(
-    agent_id: str,
-    *,
-    client: Optional[Any] = None,
-    store_dir: Optional[Path] = None,
-    out_path: Optional[Path] = None,
-    limit: Optional[int] = None,
-    server_id: Optional[str] = None,
-    force: bool = False,
-    lock_timeout: Optional[float] = None,
-    now_fn: Callable[[], str] = _utc_now,
-) -> Dict[str, Any]:
-    """Capture one Paseo agent's activity feed atomically and return its summary."""
-    aid = validate_agent_id(agent_id)
-    sid = validate_server_id(server_id)
-    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_LIMIT)):
-        raise ValueError(f"limit must be an integer between 1 and {MAX_LIMIT}")
+def _stream_activity(
+    pages: Iterator[tuple[List[Dict[str, Any]], Optional[str], bool]],
+    spool: BinaryIO,
+) -> tuple[List[tuple[int, int]], int, Optional[str], bool]:
+    spans = []
+    count = 0
+    mode = None
+    has_older = False
+    for entries, page_mode, page_has_older in pages:
+        has_older = page_has_older
+        count += len(entries)
+        if page_mode is not None:
+            mode = page_mode
+        start = spool.tell()
+        for line in paseo_client.iter_curated_timeline_lines(entries):
+            if spool.tell() != start:
+                spool.write(b"\n")
+            for offset in range(0, len(line), _CHUNK_BYTES):
+                spool.write(line[offset:offset + _CHUNK_BYTES].encode("utf-8"))
+            del line
+        if spool.tell() != start:
+            spans.append((start, spool.tell()))
+        del entries
+    return spans, count, mode, has_older
 
-    c = paseo_client.PaseoClient() if client is None else client
+
+def _activity_chunks(
+    spool: BinaryIO, spans: List[tuple[int, int]], header: str,
+) -> Iterator[str]:
+    yield header + "\n\n"
+    if not spans:
+        yield "No activity to display."
+    for index, (start, end) in enumerate(reversed(spans)):
+        if index:
+            yield "\n"
+        spool.seek(start)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        while start < end:
+            piece = spool.read(min(end - start, _CHUNK_BYTES))
+            if not piece:
+                raise CaptureError("truncated timeline spool")
+            start += len(piece)
+            yield decoder.decode(piece, final=start == end)
+
+
+def _serialize_activity(
+    record: Dict[str, Any], chunks: Callable[[], Iterator[str]], max_bytes: Optional[int],
+) -> Iterable[bytes]:
+    digest = hashlib.sha256()
+    size = escaped_size = 0
+    for chunk in chunks():
+        raw = chunk.encode("utf-8")
+        digest.update(raw)
+        size += len(raw)
+        if max_bytes is not None and size > max_bytes:
+            raise CaptureError(f"curated capture exceeded {max_bytes} byte cap")
+        escaped_size += len(json.dumps(chunk, ensure_ascii=False).encode("utf-8")) - 2
+    record.update(content_bytes=size, content_sha256=digest.hexdigest())
+    metadata = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(metadata) + escaped_size + len(b',"content":""}\n') > MAX_CAPTURE_BYTES:
+        record["schema_version"] = CHUNKED_SCHEMA_VERSION
+        metadata = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(metadata) + len(_CHUNKED_SUFFIX) > _MAX_CHUNK_LINE_BYTES:
+            raise CaptureError("chunked capture metadata exceeds its size limit")
+        return _encode_content(metadata[:-1], chunks(), chunked=True)
+    return _encode_content(metadata[:-1], chunks(), chunked=False)
+
+
+def _encode_content(metadata: bytes, chunks: Iterator[str], *, chunked: bool) -> Iterator[bytes]:
+    if chunked:
+        yield metadata + _CHUNKED_SUFFIX
+        separator = b""
+        for chunk in chunks:
+            yield separator + json.dumps(chunk, ensure_ascii=False).encode("utf-8") + b"\n"
+            separator = b","
+        yield b"]}\n"
+    else:
+        yield metadata + b',"content":"'
+        for chunk in chunks:
+            yield json.dumps(chunk, ensure_ascii=False).encode("utf-8")[1:-1]
+        yield b'"}\n'
+
+
+def _fetch_mcp_activity(
+    c: Any, aid: str, sid: Optional[str], limit: Optional[int],
+) -> tuple[str, int, Optional[str], Optional[str]]:
     activity = c.get_agent_activity(aid, limit=limit, server_id=sid)
     if not isinstance(activity, Mapping):
         raise CaptureError("get_agent_activity returned non-object response")
@@ -431,35 +565,99 @@ def capture_agent(
     raw_count = activity["updateCount"]
     if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
         raise CaptureError("get_agent_activity returned invalid updateCount")
-    mode_id = activity.get("currentModeId") if isinstance(activity.get("currentModeId"), str) else None
+    mode_id = activity.get("currentModeId")
     raw_resp_server = activity.get("serverId")
     if sid is not None and isinstance(raw_resp_server, str) and raw_resp_server and raw_resp_server != sid:
         raise CaptureError(f"get_agent_activity returned mismatched serverId ({raw_resp_server!r} != {sid!r})")
     resp_server = raw_resp_server if isinstance(raw_resp_server, str) and raw_resp_server else sid
 
-    inspect_row: Optional[Mapping[str, Any]] = None
-    if sid is None:
+    return content, raw_count, mode_id if isinstance(mode_id, str) else None, resp_server
+
+
+def _capture_max_bytes(max_bytes: Optional[int]) -> Optional[int]:
+    if max_bytes is None and ENV_MAX_BYTES in os.environ:
         try:
-            inspect_row = c.inspect_agent(aid, cli_shape=False)
-        except Exception:  # noqa: BLE001 - an inspect failure of any kind reads as no record
-            inspect_row = None
+            max_bytes = int(os.environ[ENV_MAX_BYTES])
+        except ValueError as exc:
+            raise ValueError(f"{ENV_MAX_BYTES} must be a positive integer") from exc
+    paseo_client.validate_timeline_max_bytes(max_bytes)
+    return max_bytes
 
-    content_bytes = content.encode("utf-8")
-    digest = hashlib.sha256(content_bytes).hexdigest()
-    record: Dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "captured_at": now_fn(),
-        "agent_id": aid,
-        "server_id": resp_server,
-        "update_count": raw_count,
-        "limit": limit,
-        "current_mode_id": mode_id,
-        "content_sha256": digest,
-        "content_bytes": len(content_bytes),
-        "metadata": _extract_metadata(inspect_row),
-        "content": content,
-    }
 
+def capture_agent(
+    agent_id: str,
+    *,
+    client: Optional[Any] = None,
+    store_dir: Optional[Path] = None,
+    out_path: Optional[Path] = None,
+    limit: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    server_id: Optional[str] = None,
+    force: bool = False,
+    lock_timeout: Optional[float] = None,
+    now_fn: Callable[[], str] = _utc_now,
+) -> Dict[str, Any]:
+    """Capture one Paseo agent's activity feed atomically and return its summary."""
+    aid = validate_agent_id(agent_id)
+    sid = validate_server_id(server_id)
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_LIMIT)):
+        raise ValueError(f"limit must be an integer between 1 and {MAX_LIMIT}")
+    cap = _capture_max_bytes(max_bytes)
+    c = paseo_client.PaseoClient() if client is None else client
+    with contextlib.ExitStack() as stack:
+        stream_pages = getattr(c, "iter_agent_timeline_pages", None)
+        use_ws = sid is None and stream_pages and not getattr(getattr(c, "target", None), "mcp_only", False)
+        if use_ws:
+            spool = stack.enter_context(tempfile.TemporaryFile())
+            pages = stack.enter_context(contextlib.closing(stream_pages(aid, limit=limit, max_bytes=cap)))
+            spans, count, mode, has_older = _stream_activity(pages, spool)
+            resp_server = None
+            header = paseo_client.timeline_activity_header(count, limit, has_older)
+
+            def chunks() -> Iterator[str]:
+                yield from _activity_chunks(spool, spans, header)
+
+        else:
+            content, count, mode, resp_server = _fetch_mcp_activity(c, aid, sid, limit)
+
+            def chunks() -> Iterator[str]:
+                for offset in range(0, len(content), _CHUNK_BYTES // 4):
+                    yield content[offset:offset + _CHUNK_BYTES // 4]
+
+        inspect_row: Optional[Mapping[str, Any]] = None
+        if sid is None:
+            try:
+                inspect_row = c.inspect_agent(aid, cli_shape=False)
+            except Exception:  # noqa: BLE001 - inspect is optional metadata
+                inspect_row = None
+        record = {
+            "schema_version": SCHEMA_VERSION,
+            "captured_at": now_fn(),
+            "agent_id": aid,
+            "server_id": resp_server,
+            "update_count": count,
+            "limit": limit,
+            "current_mode_id": mode,
+            "metadata": _extract_metadata(inspect_row),
+        }
+        payload = _serialize_activity(record, chunks, cap)
+        return _publish_capture(
+            record, payload if use_ws else b"".join(payload), store_dir=store_dir, out_path=out_path, sid=sid,
+            force=force, lock_timeout=lock_timeout,
+        )
+
+
+def _publish_capture(
+    record: Dict[str, Any],
+    payload: bytes | Iterable[bytes],
+    *,
+    store_dir: Optional[Path],
+    out_path: Optional[Path],
+    sid: Optional[str],
+    force: bool,
+    lock_timeout: Optional[float],
+) -> Dict[str, Any]:
+    aid = record["agent_id"]
     if out_path is not None:
         resolved_out = out_path.expanduser()
         target_dir = resolved_out.parent
@@ -476,36 +674,51 @@ def capture_agent(
 
     try:
         with _destination_lock(dfd, target_name, lock_timeout=lock_timeout):
-            raw_existing = _read_regular_at(dfd, target_name)
-            existing: Optional[Dict[str, Any]] = None
-            if raw_existing is not None:
-                if force:
-                    try:
-                        existing = _parse_validated_existing(
-                            raw_existing, expected_agent_id=aid, expected_server_id=sid
-                        )
-                    except CaptureError:
-                        existing = None
-                else:
-                    existing = _parse_validated_existing(
-                        raw_existing, expected_agent_id=aid, expected_server_id=sid
-                    )
+            try:
+                with _verified_capture_at(
+                    dfd, target_name, expected_agent_id=aid, expected_server_id=sid,
+                ) as previous:
+                    existing = previous[0] if previous else None
+                del previous
+            except CaptureFileError:
+                raise
+            except CaptureError:
+                if not force:
+                    raise
+                existing = None
             if existing is not None and not force:
                 if _is_coverage_downgrade(
-                    existing, new_limit=limit, new_count=raw_count, new_bytes=len(content_bytes)
+                    existing, new_limit=record["limit"], new_count=record["update_count"],
+                    new_bytes=record["content_bytes"],
                 ):
                     return _summary_of(existing, full_path, "preserved_existing")
-                if (
-                    existing["content_sha256"] == digest
-                    and existing["update_count"] == raw_count
-                    and existing.get("limit") == limit
+                if all(
+                    existing.get(key) == record[key]
+                    for key in ("content_sha256", "update_count", "limit")
                 ):
                     return _summary_of(existing, full_path, "unchanged")
-            payload = (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-            if len(payload) > MAX_CAPTURE_BYTES:
-                raise CaptureError(f"serialized capture exceeds {MAX_CAPTURE_BYTES} bytes")
             _atomic_write_at(dfd, target_name, payload)
             return _summary_of(record, full_path, "captured")
+    finally:
+        os.close(dfd)
+
+
+@contextlib.contextmanager
+def _open_stored_capture(
+    agent_id: str, server_id: Optional[str], store_dir: Optional[Path],
+) -> Iterator[tuple[Dict[str, Any], Callable[[], Iterator[str]]]]:
+    aid = validate_agent_id(agent_id)
+    sid = validate_server_id(server_id)
+    target_dir = default_capture_dir() if store_dir is None else store_dir
+    dfd = _open_dir(target_dir, create=False, require_private=True)
+    try:
+        with _verified_capture_at(
+            dfd, capture_filename(aid, server_id=sid), expected_agent_id=aid,
+            expected_server_id=sid,
+        ) as capture:
+            if capture is None:
+                raise FileNotFoundError(f"no captured transcript for {aid} in {target_dir}")
+            yield capture
     finally:
         os.close(dfd)
 
@@ -516,19 +729,9 @@ def load_capture(
     server_id: Optional[str] = None,
     store_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    aid = validate_agent_id(agent_id)
-    sid = validate_server_id(server_id)
-    target_dir = default_capture_dir() if store_dir is None else store_dir
-    dfd = _open_dir(target_dir, create=False, require_private=True)
-    try:
-        raw = _read_regular_at(dfd, capture_filename(aid, server_id=sid))
-        if raw is None:
-            raise FileNotFoundError(f"no captured transcript for {aid} in {target_dir}")
-        rec = _parse_validated_existing(raw, expected_agent_id=aid, expected_server_id=sid)
-        assert rec is not None
-        return rec
-    finally:
-        os.close(dfd)
+    """Return the full capture as a dict for callers that need it in memory."""
+    with _open_stored_capture(agent_id, server_id, store_dir) as (record, chunks):
+        return {**record, "content": "".join(chunks())}
 
 
 def list_captures(*, store_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -542,19 +745,12 @@ def list_captures(*, store_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
             if not name.endswith(".json") or name.startswith("."):
                 continue
             try:
-                raw = _read_regular_at(dfd, name)
-                if raw is None:
-                    continue
-                obj = json.loads(raw.decode("utf-8"))
-                if not isinstance(obj, dict) or not isinstance(obj.get("agent_id"), str):
-                    continue
-                validated = _parse_validated_existing(
-                    raw, expected_agent_id=obj["agent_id"], expected_server_id=None
-                )
-            except (CaptureError, UnicodeDecodeError, ValueError):
+                with _verified_capture_at(dfd, name) as capture:
+                    if capture is not None:
+                        rows.append(_summary_of(capture[0], target_dir / name, "stored"))
+                del capture
+            except CaptureError:
                 continue
-            if validated is not None:
-                rows.append(_summary_of(validated, target_dir / name, "stored"))
     finally:
         os.close(dfd)
     return rows
@@ -581,6 +777,7 @@ def batch_capture(
     cwd: Optional[str] = None,
     since_hours: int = 24 * 7,
     limit: Optional[int] = None,
+    max_bytes: Optional[int] = None,
     force: bool = False,
     now_dt: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
@@ -592,6 +789,7 @@ def batch_capture(
     """
     if isinstance(since_hours, bool) or not isinstance(since_hours, int) or not (1 <= since_hours <= 24 * 30):
         raise ValueError("since_hours must be an integer between 1 and 720")
+    cap = _capture_max_bytes(max_bytes)
     c = paseo_client.PaseoClient() if client is None else client
     mcp_only = bool(getattr(getattr(c, "target", None), "mcp_only", False))
     agents = c.list_agents(
@@ -636,7 +834,7 @@ def batch_capture(
             continue
         try:
             results.append(
-                capture_agent(aid, client=c, store_dir=store_dir, limit=limit, force=force)
+                capture_agent(aid, client=c, store_dir=store_dir, limit=limit, max_bytes=cap, force=force)
             )
         except Exception as exc:  # noqa: BLE001 - per-agent isolation: a failed capture is recorded and the batch continues
             errors.append({"agent_id": aid, "error": f"{type(exc).__name__}: {exc}"})
@@ -654,7 +852,7 @@ def batch_capture(
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ade-transcript-capture",
-        description="Capture and inspect Paseo agent transcripts via get_agent_activity.",
+        description="Capture and inspect Paseo agent transcripts.",
     )
     p.add_argument("--store-dir", type=Path, default=None, help="Override capture store directory")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -675,6 +873,11 @@ def _build_parser() -> argparse.ArgumentParser:
     bat.add_argument("--limit", type=int, default=None, help="Optional per-agent activity limit")
     bat.add_argument("--force", action="store_true", help="Overwrite even if new capture has lower coverage")
     bat.add_argument("--json", action="store_true", help="Emit JSON summary")
+
+    for command in (cap, bat):
+        command.add_argument(
+            "--max-bytes", type=int, help=f"Positive per-agent byte cap (overrides {ENV_MAX_BYTES})",
+        )
 
     shw = sub.add_parser("show", help="Print a captured transcript from the store")
     shw.add_argument("agent_id", help="Full Paseo agent ID")
@@ -697,6 +900,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 store_dir=args.store_dir,
                 out_path=args.out,
                 limit=args.limit,
+                max_bytes=args.max_bytes,
                 server_id=args.server_id,
                 force=args.force,
             )
@@ -716,6 +920,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cwd=args.cwd,
                 since_hours=args.since_hours,
                 limit=args.limit,
+                max_bytes=args.max_bytes,
                 force=args.force,
             )
             if args.json:
@@ -728,16 +933,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             return 1 if res["errors"] else 0
         if args.cmd == "show":
-            rec = load_capture(args.agent_id, server_id=args.server_id, store_dir=args.store_dir)
-            if args.json:
-                print(json.dumps(rec, ensure_ascii=False, indent=2))
-            else:
-                text = rec["content"]
-                if not args.raw and sys.stdout.isatty():
-                    text = _sanitize_for_tty(text)
-                sys.stdout.write(text)
-                if text and not text.endswith("\n"):
-                    sys.stdout.write("\n")
+            with _open_stored_capture(args.agent_id, args.server_id, args.store_dir) as (record, chunks):
+                if args.json:
+                    metadata = json.dumps(record, ensure_ascii=False, indent=2).removesuffix("\n}")
+                    sys.stdout.write(metadata + ',\n  "content": "')
+                    for chunk in chunks():
+                        sys.stdout.write(json.dumps(chunk, ensure_ascii=False)[1:-1])
+                    print('"\n}')
+                else:
+                    sanitize = not args.raw and sys.stdout.isatty()
+                    last = ""
+                    for chunk in chunks():
+                        text = _sanitize_for_tty(chunk) if sanitize else chunk
+                        sys.stdout.write(text)
+                        last = text[-1:] or last
+                    if last and last != "\n":
+                        sys.stdout.write("\n")
             return 0
         if args.cmd == "list":
             rows = list_captures(store_dir=args.store_dir)
