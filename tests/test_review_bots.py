@@ -1276,3 +1276,32 @@ def test_merge_ready_prints_the_no_review_warning_without_blocking(tmp_path: Pat
     assert warning in mr(tmp_path, "classify").stdout
     merged = mr(tmp_path, "merge-now", "--prs", "600")
     assert merged.returncode == 0 and warning in merged.stdout and "would merge #600" in merged.stdout
+
+
+def test_1170_review_bots_quota_heuristics_and_reviewed_head_priority() -> None:
+    """#1170: neutral run with real head findings beats summary quota phrase; multiline quota; sibling skipped; inline quota."""
+    # 1. Multiline "Usage limit\nreached" is detected as quota text.
+    assert rb.is_quota_text("Usage limit\nreached for this org")
+
+    # 2. Neutral check with exact-head finding stays completed even if summary mentions a rate limit.
+    finding_thread = thread([comment(CURSOR, "bug in rate limiter")])
+    v_rev = evaluate(FakeGh(
+        checks=[bugbot_run("neutral", title="Bugbot found 1 issue", summary="Code mentions usage limit reached")],
+        threads=[finding_thread],
+    ))
+    assert v_rev["checks"]["cursor-bugbot"] == "completed" and v_rev["no_review"] == []
+
+    # 3. Sibling "Review skipped" status does not override an established completed review on this head.
+    v_sib = evaluate(FakeGh(
+        checks=[{"name": "CodeRabbit", "status": "completed", "conclusion": "success",
+                 "started_at": "2026-11-14T22:00:00Z", "app": {"slug": "coderabbitai"}}],
+        statuses=[{"context": "CodeRabbit", "state": "success", "description": "Review skipped",
+                   "created_at": "2026-11-14T22:00:01Z"}],
+        threads=[thread([comment(CODERABBIT, "real finding")])],
+    ))
+    assert v_sib["checks"]["coderabbit"] == "completed" and v_sib["no_review"] == []
+
+    # 4. Inline quota-notice comment does NOT count as reviewed_head.
+    quota_thread = thread([comment(CURSOR, "Usage limit reached — upgrade plan")])
+    v_inq = evaluate(FakeGh(checks=[bugbot_run("neutral", title="Bugbot")], threads=[quota_thread]))
+    assert v_inq["checks"]["cursor-bugbot"] == "no_review" and v_inq["no_review"] == ["cursor-bugbot"]

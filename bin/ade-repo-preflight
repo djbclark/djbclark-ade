@@ -51,7 +51,12 @@ def parser() -> argparse.ArgumentParser:
 def adb_target(a: argparse.Namespace) -> int:
     config = None
     if a.repo_dir:
-        config = pf.LocalTree(Path(a.repo_dir)).read(pf.ADB_CONFIG_FILE)
+        repo_path = Path(a.repo_dir)
+        cfg_path = repo_path / pf.ADB_CONFIG_FILE
+        config = pf.LocalTree(repo_path).read(pf.ADB_CONFIG_FILE)
+        if config is None and (cfg_path.exists() or cfg_path.is_symlink()):
+            print(f"{pf.TOOL}: no ADB target: {pf.ADB_CONFIG_FILE} exists but cannot be read safely", file=sys.stderr)
+            return 1
     try:
         p = subprocess.run([a.adb, "devices"], check=False, capture_output=True, text=True, errors="replace",
                            timeout=30, stdin=subprocess.DEVNULL)
@@ -83,7 +88,7 @@ def main(argv: list[str] | None = None, gh_runner: pf.rb.GhRunner | None = None)
             print(f"{pf.TOOL}: --adb-target takes only --serial, --repo-dir, --adb and --json", file=sys.stderr)
             return 2
         return adb_target(a)
-    if a.serial:
+    if a.serial is not None:
         print(f"{pf.TOOL}: --serial needs --adb-target", file=sys.stderr)
         return 2
     try:
@@ -94,6 +99,9 @@ def main(argv: list[str] | None = None, gh_runner: pf.rb.GhRunner | None = None)
     except ValueError as e:
         print(f"{pf.TOOL}: {e}", file=sys.stderr)
         return 2
+    except Exception as e:  # noqa: BLE001 - unexpected runtime failure exits 3 (check could not complete)
+        print(f"{pf.TOOL}: unexpected failure ({type(e).__name__}): {pf.safe(e)}", file=sys.stderr)
+        return 3
     if a.json:
         sys.stdout.write(json.dumps(document, sort_keys=True) + "\n")
     else:

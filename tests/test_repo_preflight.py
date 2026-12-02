@@ -256,7 +256,7 @@ def world(**over) -> dict:
         "o/r/rules/branches/main": [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}],
         "o/r/branches/main": {"protected": True},
         "o/r/environments?per_page=100": {"environments": []},
-        "o/r/releases?per_page=3": [{"tag_name": "v1", "draft": False, "immutable": True}],
+        "o/r/releases?per_page=30": [{"tag_name": "v1", "draft": False, "immutable": True}],
         "o/r/git/ref/tags/v1": {"object": {"type": "tag", "sha": SHA}},
         f"o/r/git/tags/{SHA}": {"verification": {"verified": True, "reason": "valid"}},
     }
@@ -345,7 +345,7 @@ def test_environment_names_are_url_encoded() -> None:
     {f"o/r/git/tags/{SHA}": {"verification": {"verified": False, "reason": "unsigned"}}},
 ])
 def test_unsigned_release_tags(over: dict) -> None:
-    answers = world(**over, **{"o/r/releases?per_page=3": [{"tag_name": "v1", "immutable": False}]})
+    answers = world(**over, **{"o/r/releases?per_page=30": [{"tag_name": "v1", "immutable": False}]})
     document = run(None, "o/r", gh=FakeGh(answers))
     assert found(document, "signed-tags")[0]["severity"] == "medium"
     assert found(document, "releases")[0]["severity"] == "low"
@@ -353,7 +353,7 @@ def test_unsigned_release_tags(over: dict) -> None:
 
 @pytest.mark.parametrize("path, check", [
     ("o/r/private-vulnerability-reporting", "pvr"), ("o/r/environments?per_page=100", "environments"),
-    ("o/r/releases?per_page=3", "releases"), ("o/r/rules/branches/main", "branch-protection"),
+    ("o/r/releases?per_page=30", "releases"), ("o/r/rules/branches/main", "branch-protection"),
 ])
 def test_api_failures_are_unknown_never_a_pass(path: str, check: str) -> None:
     document = run(None, "o/r", gh=FakeGh(world(**{path: pf.rb.GhError("HTTP 502")})))
@@ -379,7 +379,7 @@ def test_github_only_mode_reads_policy_and_workflows_and_flags_pvr_link() -> Non
     })
     answers = world(**files, **{
         "o/r/private-vulnerability-reporting": {"enabled": False},
-        "o/r/actions/workflows/release.yml/runs?status=success&per_page=1": {"total_count": 0},
+        "o/r/actions/workflows/release.yml/runs?event=workflow_dispatch&status=success&per_page=1": {"total_count": 0},
     })
     document = run(None, "o/r", gh=FakeGh(answers))
     assert [(f["severity"], f["path"]) for f in found(document, "pvr-link")] == [
@@ -507,3 +507,67 @@ def test_cli_executes_and_resolves_an_adb_target(tmp_path: Path) -> None:
     refused = subprocess.run([str(CLI), "--adb-target", "--adb", str(adb)], capture_output=True, text=True,
                              timeout=60, env=env)
     assert refused.returncode == 1 and refused.stdout == "" and "2 devices listed" in refused.stderr
+
+
+def test_1170_adb_empty_serial_unreadable_config_comments_and_workflows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1170: fail closed on empty --serial and unreadable .adb-serial; strip comments, detect $ADB, scan workflows."""
+    with pytest.raises(pf.AdbTargetError, match="empty"):
+        pf.resolve_adb_serial(ONE, explicit="")
+
+    # Unreadable .adb-serial (symlink escaping repo) refuses rather than falling back to the single device.
+    adb = tmp_path / "adb"
+    adb.write_text("#!/bin/sh\nprintf 'SER1\\tdevice\\n'\n", encoding="utf-8")
+    adb.chmod(0o755)
+    outside = tmp_path / "outside-serial"
+    outside.write_text("SER1\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".adb-serial").symlink_to(outside)
+    env = {k: v for k, v in os.environ.items() if k != "ANDROID_SERIAL"}
+    r = subprocess.run([str(CLI), "--adb-target", "--adb", str(adb), "--repo-dir", str(repo)],
+                       capture_output=True, text=True, timeout=60, env=env)
+    assert r.returncode == 1 and ".adb-serial" in r.stderr
+
+    # Commented ANDROID_SERIAL= must NOT suppress bare adb detection; $ADB / "${ADB}" must be caught.
+    sh_text = "# ANDROID_SERIAL=123\n$ADB shell id\n\"${ADB}\" install app.apk\n"
+    hits = pf.scan_adb(sh_text, python=False)
+    assert hits == [(2, "shell"), (3, "install")]
+
+    # Bare adb inside workflow YAML run: step is caught.
+    wf_root = tree(tmp_path / "wf", {
+        ".github/workflows/qa.yml": "permissions: read-all\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          adb shell getprop\n",
+    })
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    doc = pf.run_preflight(wf_root)
+    assert any(f["check"] == "adb-target" and ".github/workflows/qa.yml" in (f["path"] or "") for f in doc["findings"])
+
+
+def test_1170_workflow_parser_release_re_dispatch_and_unexpected_exit3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1170: word-boundary RELEASE_RE, safe event fields, flow-style run unknown, script: scan, on: dispatch, exit 3."""
+    assert not pf.RELEASE_RE.search("design-distinct.yml")
+    assert pf.RELEASE_RE.search("release-package.yml")
+
+    wf = (
+        "permissions: read-all\n"
+        "on:\n  pull_request:\n"
+        "jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.number }}\n"
+        "      - {run: 'echo flow'}\n"
+        "      - uses: actions/github-script@0123456789abcdef0123456789abcdef01234567\n"
+        "        with:\n"
+        "          script: |\n"
+        "            console.log(`${{ github.event.pull_request.title }}`)\n"
+        "      - run: echo workflow_dispatch\n"
+    )
+    assert not pf._has_dispatch(wf)
+    rep = pf.Report()
+    pf.check_workflow(rep, ".github/workflows/test.yml", wf, own="o/r")
+    assert any(f.check == "workflows" and f.severity == "unknown" for f in rep.findings)
+    inj = [f for f in rep.findings if f.check == "script-injection"]
+    assert len(inj) == 1 and "pull_request.title" in inj[0].message
+
+    # Top-level unexpected exception in CLI exits 3.
+    cli = load_cli()
+    monkeypatch.setattr(pf, "run_preflight", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert cli.main(["--repo-dir", str(tmp_path)]) == 3
+    assert cli.main(["--serial", ""]) == 2

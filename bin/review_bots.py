@@ -678,7 +678,12 @@ def _running_state(started: Any, label: str, max_minutes: int, now: dt.datetime)
 
 def is_quota_text(*texts: Any) -> bool:
     """True when any of these bot-written strings says a usage, rate or quota limit stopped the reviewer."""
-    return any(isinstance(t, str) and QUOTA_RE.search(clean(t[:QUOTA_SCAN_MAX])) for t in texts)
+    for t in texts:
+        if isinstance(t, str):
+            norm = clean(t[:QUOTA_SCAN_MAX].replace("\r", " ").replace("\n", " ").replace("\t", " "))
+            if QUOTA_RE.search(norm):
+                return True
+    return False
 
 
 def _is_quota_notice(body: Any) -> bool:
@@ -689,17 +694,18 @@ def _is_quota_notice(body: Any) -> bool:
 
 
 def _check_run_outcome(run: dict[str, Any], reviewed_head: bool) -> str:
-    """A COMPLETED check run: completed | no_review | quota_skipped. A `success` run is read for a quota title only
-    (CodeRabbit reports a rate limit as a passing "Review rate limited" check; a real review's summary may well
-    discuss rate limits)."""
+    """A COMPLETED check run: completed | no_review | quota_skipped. A `success` run (or a `neutral` run that already
+    left real review findings on this exact head) is read for a quota title only, so a real review discussing rate
+    limits in its body/summary is not misclassified as quota_skipped."""
     conclusion = str(run.get("conclusion") or "").lower()
     output = run.get("output")
     output = output if isinstance(output, dict) else {}
-    fields = ("title",) if conclusion == "success" else ("title", "summary", "text")
-    if is_quota_text(*(output.get(k) for k in fields)):
+    if is_quota_text(output.get("title")):
         return "quota_skipped"
     if conclusion == "neutral" and reviewed_head:
         return "completed"     # findings on this head: it reviewed (the findings are gated separately)
+    if conclusion != "success" and is_quota_text(output.get("summary"), output.get("text")):
+        return "quota_skipped"
     return "no_review" if conclusion in NO_REVIEW_CONCLUSIONS else "completed"
 
 
@@ -762,6 +768,9 @@ def bot_check_states(
                 parts.append(_running_state(
                     st.get("updated_at") or st.get("created_at"), f"status {st.get('context')}", max_minutes, now))
         state = max(parts, key=lambda x: _RANK[x]) if parts else "not_started"
+        # Preserve established exact-head review evidence over a sibling "no_review" check/status (e.g. "Review skipped").
+        if state == "no_review" and b.id in reviewed_head and "completed" in parts:
+            state = "completed"
         notice = (quota_notices or {}).get(b.id)
         if (
             notice is not None and b.id not in reviewed_head
@@ -786,6 +795,7 @@ def head_review_signals(
                 if (
                     isinstance(c, dict) and actor_bot(c.get("author"), [b])
                     and (c.get("originalCommit") or {}).get("oid") == head
+                    and not _is_quota_notice(c.get("body"))
                 ):
                     reviewed.add(b.id)
         said: list[tuple[dt.datetime, bool]] = []
