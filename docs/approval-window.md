@@ -101,6 +101,15 @@ gate's ask from an ordinary launch. Any request whose title, description, detail
 (`Frontier sub-agent:`, pinned by a test against the hook's source) also stays pending. The other gates under `claude/hooks/`
 deny, they do not ask.
 
+***a3.*** *`fiefd`/`tendcf` consent, CLI, and baseline/state paths* (rules `gate:fiefd-tendcf`, `denylist:*`; 2026-12-01,
+`docs/tendcf-module-readiness.md` §6.1 P6 / `fiefd` `docs/04` §4.1): to prevent same-UID self-approval of host-native
+capsules, any tool whose name belongs to `tendcf`/`fiefd`/`fief`, any card whose title/description/non-`cwd` metadata
+describes a `tendcf`/`fiefd`/`fief` consent, baseline, apply, activation, convergence, rollback, adopt, capsule, or
+enforcement decision, any command invoking `tendcf`, `tendcf-validate`, `tendcf-agent`, `fiefd`, or `fief` (directly, via
+`python -m`, or via package runners such as `uv`/`pipx`/`uvx`), and any write to `~/.local/state/{fiefd,tendcf}`,
+`~/.cfagent`, or `/var/db/{tendcf,fiefd}` stay pending for explicit human approval. Normal development commands inside
+`~/src/tendcf` or `~/src/fiefd` (such as `git` or `pytest`) are unaffected.
+
 ***b.*** *Unreadable* (rule `unreadable:*`): a command tool (Bash, CodexBash, `execute`, any request with a `command` field) with no
 command text, a file tool (Write, Edit, Read, `CodexFileChange`, ...) with no path, a request with no input, detail or title at
 all, or a string over 200,000 characters. `CodexFileChange` carries only a free-text reason, so Codex file-change prompts always
