@@ -1061,7 +1061,16 @@ def test_review_pr_runs_the_launcher_in_review_mode_with_the_review_schema_and_h
     assert argv_val(argv, "--tools") == "Read,Grep,Glob"
     assert argv_val(argv, "--permission-mode") == "default"
     assert prw.filed()["runtime"] == "restricted"
-    assert json.loads(argv_val(argv, "--json-schema")) == json.loads(SCHEMA.read_text())
+    schema = json.loads(SCHEMA.read_text())
+    schema["properties"]["head"]["pattern"] = "^[0-9a-fA-F]{40}$"
+    assert json.loads(argv_val(argv, "--json-schema")) == schema
+
+    prompt = argv[-1]
+    assert "Call StructuredOutput exactly once, at the very end after reviewing the full diff." in prompt
+    assert "Copy the exact 40-hex\nHEAD_SHA verbatim" in prompt
+    assert f"HEAD_SHA: {prw.pr_head}" in prompt
+    assert "substantive note describing what you checked" in prompt
+    assert "Never make a test or placeholder StructuredOutput call." in prompt
 
 
 def test_a_block_verdict_is_exit_1_with_a_block_marker(prw):
@@ -1072,12 +1081,60 @@ def test_a_block_verdict_is_exit_1_with_a_block_marker(prw):
     assert prw.filed()["findings"][0]["summary"] == "bad"
 
 
-@pytest.mark.parametrize("out", [{"verdict": "APPROVE", "head": "f" * 40, "findings": [], "note": ""},
-                                 {"verdict": "LGTM", "head": "HEAD", "findings": [], "note": ""}])
-def test_a_verdict_that_does_not_name_this_head_is_no_verdict(prw, out):
-    prw.scenario(output=out)
-    r = prw.review()
-    assert r.returncode == 3 and r.stdout == "" and prw.filed()["result"] == "failed"
+@pytest.mark.parametrize("model_note", ["placeholder", "  Placeholder  ", "TODO", "TBD", "", "   ", "...",
+                                        "…", "none", "N/A"])
+def test_review_pr_rejects_placeholder_notes(prw, model_note):
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head, "findings": [], "note": model_note})
+    _assert_invalid_review(prw, "empty or placeholder note")
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_review_pr_rejects_an_invalid_head_even_when_the_prefix_matches(prw, malformed):
+    if malformed:
+        submitted = "c1965db9646f-placeholder"
+        reason = f"invalid head format: expected the full 40-hex PR head {prw.pr_head}"
+    else:
+        last_digit = "0" if prw.pr_head[-1] != "0" else "1"
+        submitted = prw.pr_head[:-1] + last_digit
+        reason = f"head mismatch: expected PR head {prw.pr_head}, received {submitted}"
+    prw.scenario(output={"verdict": "APPROVE", "head": submitted, "findings": [], "note": "placeholder"})
+    _assert_invalid_review(prw, reason, "empty or placeholder note")
+
+
+def test_review_pr_rejects_an_invalid_verdict(prw):
+    prw.scenario(output={"verdict": "LGTM", "head": prw.pr_head, "findings": [], "note": "Reviewed the diff."})
+    _assert_invalid_review(prw, "invalid verdict: expected APPROVE or BLOCK")
+
+
+def _assert_invalid_review(prw, *reasons):
+    result = prw.review("--json")
+    assert result.returncode == 3
+    record = json.loads(result.stdout)
+    assert record["result"] == "failed" and record["exit"] == 3 and "marker" not in record
+    assert prw.filed()["reason"] == record["reason"]
+    for reason in (*reasons, "--retry --model opus"):
+        assert reason in result.stderr and reason in record["reason"]
+    assert "adversary-verdict:" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("model_note", ["No security issues found in the doc changes.", "Reviewed 3 files; clean.",
+                                        "Checked placeholder validation in bin/review-pr; no issues found."])
+def test_review_pr_accepts_concise_notes_and_matches_the_head_ignoring_hex_case(prw, model_note):
+    prw.scenario(output={"verdict": "APPROVE", "head": prw.pr_head.upper(), "findings": [], "note": model_note})
+    result = prw.review("--json")
+    assert result.returncode == 0, result.stderr
+    record = json.loads(result.stdout)
+    assert record["note"] == model_note and record["head"] == prw.pr_head
+    assert adversary_marker.outcome(adversary_marker.adversary_verdict(record["marker"], prw.pr_head)) == "approve"
+
+
+def test_review_pr_does_not_reuse_a_legacy_approval_with_a_placeholder_note(prw):
+    assert prw.review().returncode == 0
+    (cached,) = prw.state.glob("*-pr7-*.json")
+    cached.write_text(json.dumps({**prw.filed(), "note": "placeholder"}))
+    result = prw.review("--json")
+    assert result.returncode == 0, result.stderr
+    assert not json.loads(result.stdout).get("cached") and len(prw.launches()) == 2
 
 
 @pytest.mark.parametrize("login,me,ok", [("djbclark", "someone", True), ("operator", "operator", True),

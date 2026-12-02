@@ -236,7 +236,8 @@ tripwire cover every turn.
 From a checkout of the repository, after the push: it reads the PR (`gh pr view --json headRefOid,baseRefOid,baseRefName,
 headRefName,isCrossRepository,author,state`), refuses an author who is neither the operator's login nor the authenticated gh user unless
 `--allow-untrusted`, adds a clean detached worktree at exactly the head (an owner-authored PR whose head the operator pushed directly (push, force-push, branch creation; a merged child PR is not enough) runs the `trusted` mode, anything else `review`: `--runtime auto|restricted|yolo`, 2026-11-12), writes `git diff BASE...HEAD` and the file list into
-its `.review-launch/`, runs `review-launch --mode review --head HEAD` with `config/review-schema.json`, prints (inside a ``` fence)
+its `.review-launch/`, runs `review-launch --mode review --head HEAD` with a per-attempt schema derived from
+`config/review-schema.json`, prints (inside a ``` fence)
 `<!-- adversary-verdict:v1 {"verdict":"…","head":"<the full head>"} -->` (checked against the gate's own parser), files
 `~/.local/state/review-launch/<owner>__<name>-pr<N>-<head>.json` and removes the worktree. Exit 0 APPROVE, 1 BLOCK, 2 refused,
 3 failed, 77 tripwire, 124 timeout. It never posts. On an **owner-authored** PR the gate already succeeds without pasting
@@ -249,6 +250,12 @@ gh workflow run adversary-marker.yml -f pr=N      # outside tip: a comment edit 
 gh pr checks N --watch --required --interval 60   # wait for Tests and the marker
 bin/ade-merge-ready merge-now --prs N --yes       # preferred; refuses unless adversary-marker success
 ```
+
+The prompt calls for one `StructuredOutput` call after reviewing the full diff. Its `head` must match the
+full PR head sent in the prompt, with hex compared case-insensitively, and its `note` must describe what was checked.
+A malformed or mismatched head or an empty or placeholder note exits 3 without a marker. The reason appears in stderr
+and in the `--json` failure record, with `--retry --model opus` as the manual retry. Cached verdicts with placeholder
+notes are ineligible for reuse.
 
 Owner tips after owner-trust is on `master`: wait for Tests (or the push rejudge when the marker module lands), then
 `merge-now` — no paste, no per-PR dispatch.
