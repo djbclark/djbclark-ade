@@ -1,8 +1,22 @@
-# Kobo E-Ink Web UI & Cross-Compile Toolchains Reference
+# Kobo E-Ink Web UI, Firmware 6.0+ & Qt 6 Cross-Compile Reference
 
-## 1. `QtWebKit` (`4.x`) + E-Ink Picklist Web Pattern
+Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Toolchains, packaging formats, and browser fallbacks for deprecated `< 6.0` (`4.x` / `5.x`) firmware — `QtWebKit` ES5 caps, `KoboRoot.tgz`, `NickelTC`, `kobuild:nickel-qt5`, Qt 5 `NickelMenu`, upstream `NickelDBus` `v0.2.0`, and `kobopatch` — are prohibited.
 
-Firmware `4.x` Nickel's built-in browser uses **Qt5 `QtWebKit`** (and `6.x` uses Chromium). Write the UI so it works cleanly with **zero JS** first, then lightly enhance with strict ES5:
+## 1. Firmware `6.0+` Target Architecture
+
+| Component | Firmware `6.0+` (`6.0.279225+`, Exclusive Target) |
+|---|---|
+| **OS & Userland** | ARMv7hf Yocto Linux (`4.9.77` on MT8113t Clara Colour `kobo12`), `glibc 2.35`, BusyBox, `PT_GNU_RELRO` + `DT_BIND_NOW` on `libnickel.so` |
+| **GUI & Web Engine** | **Qt 6.5.2** (`CMake` / C++17+, RHI graphics stack) + **Chromium** WebEngine |
+| **Update Archive** | **`.kobo/Kobo.tgz`** (extracts into `/usr/local/Kobo/` plugins; full OS updates use Zstd ext4 `update.tar`; `KoboRoot.tgz` prohibited) |
+| **OTA Update Behavior** | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/`, `/etc/`, `/opt/`, while FAT32 `/mnt/onboard/.adds/` persists |
+| **Plugin Auto-Loading** | Qt 6 auto-loads **every `.so`** in `/usr/local/Kobo/imageformats/` — failsafes belong one level up in `/usr/local/Kobo/` |
+| **Menu / Mod Manager** | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) + [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) |
+| **Cross-Compile SDK** | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (`ghcr.io/nicoverbruggen/kobuild:nickel-qt6` / `kobuild:qt6` alias + QEMU ARM harness) |
+
+## 2. E-Ink Picklist Web Pattern (`6.0+` Chromium WebEngine)
+
+Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline every interactive view on **server-rendered HTML + `<form method="POST">`** so zero JS is required to read or submit decisions, while enhancing freely with clean standard DOM/Fetch JS supported by Chromium (no `QtWebKit` ES5 fallbacks needed):
 
 ```html
 <!DOCTYPE html>
@@ -17,7 +31,6 @@ Firmware `4.x` Nickel's built-in browser uses **Qt5 `QtWebKit`** (and `6.x` uses
     .opt { display: block; border: 2px solid #000; padding: 14px; margin: 10px 0; min-height: 48px; }
     .opt input { width: 24px; height: 24px; vertical-align: middle; margin-right: 10px; }
     .btn { display: inline-block; background: #000; color: #fff; border: 3px solid #000; padding: 14px 22px; font-size: 20px; font-weight: bold; min-height: 48px; }
-    .btn-alt { background: #fff; color: #000; }
   </style>
 </head>
 <body>
@@ -31,33 +44,73 @@ Firmware `4.x` Nickel's built-in browser uses **Qt5 `QtWebKit`** (and `6.x` uses
       <p><button type="submit" class="btn">Submit</button></p>
     </form>
   </div>
-  <script type="text/javascript">
-    /* ES5 ONLY (var, function, XMLHttpRequest) — no const/let/arrows/fetch for FW 4.x QtWebKit */
-  </script>
 </body>
 </html>
 ```
 
 **Design checklist:**
-- No `position: sticky`, CSS Grid, flexbox `gap`, transitions, or background dithering (`#ccc`/`rgba`) that ghost on Kaleido 3.
+- Pure `#000` on `#fff`, 2–3px solid borders, >=48px tap targets, pagination instead of scrollbars, and zero animations, shadows, or gradients that ghost on Kaleido 3 / e-ink.
 - Require explicit `POST` **Submit** (never auto-submit on tap or preselect a destructive default) and reject stale/duplicate `request_id`/`revision` tokens on the server.
-- Optional `NickelMenu` CSS injection hides browser nav chrome while keeping `modal:` close affordance (verify per firmware before hiding controls).
+- Optional `Nickelite` CSS injection (`nickel_browser:modal:<url> <css>`) hides extraneous browser chrome while preserving the modal close button (verify per firmware build before hiding controls).
 
-## 2. Host Paseo Bridge (`djbclark-ade`)
+## 3. Host Paseo Bridge (`djbclark-ade`)
 
 Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, `WsClient`) and `~/src/djbclark-ade/bin/ade_send_guard.py` rather than hand-rolling daemon socket discovery or auth headers:
 - `PaseoClient().list_agents(...)`, `list_pending_permissions(...)`, `respond_to_permission(...)` (with automatic `/ws` fallback on local-credential MCP 401), and `McpClient.send_agent_prompt(...)` / `PaseoClient().mcp.send_agent_prompt(...)` (note `mcp` is a property; MCP prompt sending requires `http://`/`unix://` `/mcp/agents` and fails on `ws://`-only targets or `local-credential`-only auth without `/ws` fallback, so prefer `paseo send --json --no-wait` or `ade_send_guard.py` when sending guarded peer/prompt replies).
 - Check `~/ops/site-public-djbclark/registry/ports.yml` before binding any persistent HTTP port, or use `paseo.json` on-demand `type: "service"` scripts (`${HOST:-127.0.0.1}:${PASEO_PORT}`) per `~/src/djbclark-ade/docs/paseo-workspace-setup.md`. When the service listens only on `127.0.0.1:${PASEO_PORT}`, expose it to the Kobo via `ssh -N -R 127.0.0.1:<kobo-port>:127.0.0.1:${PASEO_PORT} root@<kobo-ip>` or Tailscale Serve / an authenticated LAN proxy.
 - Companion reference repository: [`frdminc/kobo-linux-ai-skill`](https://github.com/frdminc/kobo-linux-ai-skill).
 
-## 3. Native & KOReader Cross-Compilation Targets
+## 4. `kobuild` Qt 6 SDK & Active `6.0+` Reference Codebases
 
-| Stack | Target / Command | Notes |
+### Qt 6 Cross-Compilation Workflow (`kobuild:nickel-qt6`)
+
+Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6` / `:qt6`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
+
+```sh
+# Audit upstream provenance first, then pin an immutable @sha256:<digest>
+# (or build locally from an audited commit: CONTAINER_ENGINE=podman ./build.sh nickel-qt6)
+KOBUILD_IMAGE="ghcr.io/nicoverbruggen/kobuild@sha256:<audited-64-hex-digest>"
+docker pull "$KOBUILD_IMAGE"
+
+# Cross-compile a Qt 6 CMake shared library with source mounted :ro and separate build output
+mkdir -p build/nickel-qt6
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src:ro" \
+  -v "$PWD/build/nickel-qt6:/build" \
+  "$KOBUILD_IMAGE" \
+  sh -c 'cmake -S /src -B /build -G Ninja && cmake --build /build'
+
+# Verify ARM32 shared-object ABI
+file build/nickel-qt6/*.so
+# Expected: ELF 32-bit LSB shared object, ARM, EABI5 ...
+```
+
+- When deploying Qt 6 plugins via `.kobo/Kobo.tgz`, install the `.so` cleanly into `/usr/local/Kobo/imageformats/` with zero backup/partial `.so` files in that directory, place failsafe markers one directory up in `/usr/local/Kobo/`, and store configs/assets in `/mnt/onboard/.adds/` so `6.0+` `rootfs.img` OTAs do not wipe user data.
+
+### Active `6.0+` Cross-Compile Targets & Reference Codebases
+
+| Target / Stack | Command / Pattern | Notes (`6.0+`) |
 |---|---|---|
-| **Go (static ARMv7hf)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` | Needs `/etc/ssl/certs/ca-certificates.crt` on device for HTTPS |
-| **Rust (musl ARMv7hf)** | `cross build --release --target armv7-unknown-linux-musleabihf` | Pair with `fbink-rs` if drawing to `/dev/fb0` |
-| **C / Qt5 Nickel (`4.x`)** | `ghcr.io/pgaskin/nickeltc:1` (`arm-nickel-linux-gnueabihf-gcc`, `qmake`) | Flags: `-march=armv7-a -mtune=cortex-a8 -mfpu=neon -mfloat-abi=hard -mthumb` |
-| **C / Qt6 Nickel (`6.x`)** | Ubuntu 22.04 + GCC 11.5 + Qt 6.5.2 + `glibc <= 2.35` sysroot | `libnickel.so` uses `PT_GNU_RELRO` + `DT_BIND_NOW`; see `nicoverbruggen/NickelMenu` `qt6-support` / `open-source-arena/Nickelite` |
-| **`FBInk` CLI / lib** | `NiLuJe/FBInk` (`make kobo` or standalone binary) | Renders text/images/progress bars + `fbink_input_scan`; pause Nickel before full-screen takeover |
-| **`NickelDBus` (`qndb`)** | `shermp/NickelDBus` (`com.github.shermp.nickeldbus` `/nickeldbus`) | Control Nickel views, Wi-Fi, toast/dialogs, and listen for `pfmDoneProcessing` via D-Bus/CLI |
-| **`KOReader` plugin** | `.adds/koreader/plugins/<name>.koplugin/{_meta.lua,main.lua}` | Runs LuaJIT; extend `WidgetContainer`, register in `MainMenu`, use `NetworkMgr` + `UIManager` |
+| **Native Qt 6 C++ (`kobuild`)** | `ghcr.io/nicoverbruggen/kobuild@sha256:<audited-64-hex-digest>` (`CMake` + Ninja; [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild)) | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) (Qt 6 `NickelHook`, soft keyboard, QEMU+VNC tests, `.kobo/Kobo.tgz`; `nickel_extras` removed), [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) (3s Home failsafe, OTA restore), [`nicoverbruggen/kobalt`](https://github.com/nicoverbruggen/kobalt) |
+| **Go (static ARMv7hf)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` | Needs `/etc/ssl/certs/ca-certificates.crt` on device for HTTPS; store under `/mnt/onboard/.adds/`, stage executable on ext4 `/opt/bin/` |
+| **Rust (musl ARMv7hf)** | `cross build --release --target armv7-unknown-linux-musleabihf` | Pair with `fbink-rs` (`sublipri/fbink-rs`) for `/dev/fb0` or `tokio`/`ureq`; needs `/etc/ssl/certs/ca-certificates.crt` for HTTPS |
+| **`FBInk` CLI / lib & `efbpad`** | [`NiLuJe/FBInk`](https://github.com/NiLuJe/FBInk) (`make kobo` or standalone binary) & [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) | Renders text, images, Kaleido 3 color RGBA, progress bars + `fbink_input_scan` (pause/stop Nickel before full-screen takeover); extract `efbpad` static binaries on host into `/mnt/onboard/.adds/` |
+| **`KOReader` (`koreader-kobov5`) `.koplugin`** | `.adds/koreader/plugins/<name>.koplugin/{_meta.lua,main.lua}` | Runs LuaJIT; extend `WidgetContainer`, register in `MainMenu`, use `NetworkMgr` + `UIManager`; includes Terminal emulator + `hotspot.koplugin`; on `6.0.279225`, exit via **`Exit -> Reboot device`** |
+| **Elixir Nerves / Buildroot `pivot_root` Dual-Boot** | `MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup` & `mix kobo.install --host <ip> --device spa_colour` ([`Spin42/kobo_firmware`](https://github.com/Spin42/kobo_firmware), [`Spin42/buildroot-kobo`](https://github.com/Spin42/buildroot-kobo)) | Dedicated Elixir/OTP appliance or custom Buildroot rootfs with 10s tap dual-boot back to stock Nickel (`init-nerves`); companion libs [`ex_kobo_eink`](https://github.com/Spin42/ex_kobo_eink), [`kobo_wifi`](https://github.com/Spin42/kobo_wifi), [`fbink_nif`](https://github.com/Spin42/fbink_nif) — **use `.kobo/ssh-enabled`, re-run `mix kobo.install --reinstall` after OTAs, and observe 4-boot `bootcount-ctl reset`** |
+| **`NickelDBus` (`qndb`) status on `6.0+`** | Upstream [`shermp/NickelDBus`](https://github.com/shermp/NickelDBus) `v0.2.0` (`2021-11-06`) is Qt 5 `NickelTC` / `KoboRoot.tgz` | **Prohibited on `6.0+`** unless ported to Qt 6 (`kobuild` digest-pinned `nickel-qt6` + `.kobo/Kobo.tgz`); use `Nickelite` actions or a custom Qt 6 `NickelHook` plugin instead |
+
+### Elixir Nerves (`Spin42/kobo_firmware`) & `pivot_root` Dual-Boot Workflow (`spa_colour` / `kobo12`)
+
+Despite signature-verified boot (`CONFIG_FIT_SIGNATURE=y`), stock Kobo kernel `4.9.77` has `CONFIG_MODULE_SIG` disabled, enabling `init-nerves` ([`Spin42/kobo-init`](https://github.com/Spin42/kobo-init)) to keep the signed kernel and swap `/sbin/init` on `/dev/mmcblk0p10` for a recoverable 10-second touchscreen dual-boot (`tap /dev/input/event1` while blinking -> `insmod squashfs.ko f2fs.ko` -> loop-mount `nerves-kobo.img` -> `pivot_root` into Nerves; no tap -> stock Nickel).
+
+```sh
+# Prerequisites on Firmware 6.0+: enable stock OpenSSH via .kobo/ssh-enabled (ignore KoboRoot.tgz notes),
+# and install host `fwup` (plus key auth or `sshpass` via sudo-secretspec).
+MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host <kobo-ip> --device spa_colour
+MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host <kobo-ip> --device spa_colour
+# Reboot, tap within 10s for Nerves; iterate afterwards with:
+mix firmware && mix upload
+```
+
+- **Companion packages:** [`Spin42/nerves_system_kobo_clara_colour`](https://github.com/Spin42/nerves_system_kobo_clara_colour) (experimental/bring-up Buildroot base), [`Spin42/nerves_toolchain_kobo_arm`](https://github.com/Spin42/nerves_toolchain_kobo_arm), [`Spin42/ex_kobo_eink`](https://github.com/Spin42/ex_kobo_eink) (`mdpd`/`nvram_daemon` + `init_bin` LUTs), [`Spin42/kobo_wifi`](https://github.com/Spin42/kobo_wifi) (`VintageNet` over `wmt_loader`/`wmt_launcher`), [`Spin42/fbink_nif`](https://github.com/Spin42/fbink_nif), and [`Spin42/buildroot-kobo`](https://github.com/Spin42/buildroot-kobo) for C/Rust/Python custom images.
+- **`6.0+` OTA & bootcount rules:** `6.0+` `rootfs.img` OTAs overwrite `/sbin/init` while `/mnt/onboard/.nerves/` persists — run `mix kobo.install --reinstall` after OTAs. Direct non-Nickel boots also skip Nickel's boot-counter reset: execute `bootcount-ctl reset` (or boot stock Nickel) before **4 consecutive non-Nickel boots**, or startup displays a factory-reset prompt whose tap wipes `/mnt/onboard` and userdata.
