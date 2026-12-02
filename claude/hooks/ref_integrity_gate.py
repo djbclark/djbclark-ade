@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop / SessionStart / UserPromptSubmit: enforce script-issued `Ref:` lines and auto-mint on block.
+"""Stop / SessionStart / UserPromptSubmit: enforce script-issued `Ref:` lines and reserve unused Refs.
 
 2026-11-21: a session ended several posts with "Ref: youtube-tv-proxy 82118f5", a git short hash
 typed by hand, and nothing noticed. A Ref is a unique, script-issued id for one operator-facing
@@ -9,15 +9,17 @@ post (docs/ref-labels.md Part B): `ref <BOT>` prints `Ref: <BOT>-<base36>` and l
 2026-11-24 (Rule 11 harness fix for session 90acbb75):
   - Missing `Ref:` on a 200+ char final post blocks once (same loop guards as invalid Ref)
     instead of emitting a non-blocking systemMessage that neither logged telemetry nor gave a Ref.
-  - On any block (missing Ref or invalid Ref), the hook infers `<BOT>` (`ADE_REF_BOT` / `REF_BOT`,
-    else `CLAUDE` for Claude Code), runs `bin/ref [--skip-id <id>] <BOT>` directly, and hands the
-    freshly minted `Ref: <BOT>-<id>` line directly in the block reason so the model needs no extra
+  - On any block (missing Ref or invalid Ref), the hook uses the unused reservation if valid.
+    Otherwise it infers `<BOT>` (`ADE_REF_BOT` / `REF_BOT`, else `CLAUDE` for Claude Code),
+    runs `bin/ref [--skip-id <id>] <BOT>`, and hands the fresh `Ref: <BOT>-<id>` line
+    directly in the block reason so the model needs no extra
     Bash round (graceful fallback to naming `ref <BOT>` explicitly if `bin/ref` is unavailable,
     fails, or emits undecodable/unexpected output). Passing `--skip-id` skips an immediate counter
     collision during this mint inside `bin/ref`'s lock before committing, without registering the
     rejected id as issued.
   - Every in-scope top-level `Stop` decision (`allowed-empty`, `allowed-short`, `allowed-valid`,
-    `allowed-unreadable-log`, `allowed-stop-hook-active`, `allowed-already-blocked`,
+    `allowed-paseo-footer`, `allowed-unreadable-log`, `allowed-stop-hook-active`,
+    `allowed-already-blocked`,
     `blocked-no-ref`, `blocked`) writes a strictly categorical, content-free audit row to
     `decisions.log` (`0700` dir / `0600` files) with `session_id`, `outcome`, `ref_kind`,
     `post_len`, `stop_hook_active`, `reason`, and optional categorical `problem` / `minted_ref`.
@@ -32,14 +34,20 @@ post (docs/ref-labels.md Part B): `ref <BOT>` prints `Ref: <BOT>-<base36>` and l
     the last known epoch instead of resetting to `initial`), emits a crisp one-line
     `additionalContext` reminder so auto-compaction cannot drop the Ref rule.
 
+Issue #1217: Better Paseo can supply the footer when #1208's launch signal is present and
+the daemon has the plugin and its turnReferences setting enabled. A model-authored trailing
+Ref still goes through the usual checks. Otherwise UserPromptSubmit offers a script-issued
+Ref from a per-session slot. Tool-only turns and replies that omit the slot leave it available
+for the next prompt. A Stop that validates that exact Ref consumes the slot.
+
 When the last non-blank line of the final assistant message starts with `Ref:` it must:
   (a) have the form `Ref: <BOT>-<base36>` (BOT has no spaces or hyphens);
   (b) name an id that is in issued.log;
   (c) carry the bot prefix the log recorded for that id;
   (d) not have been used by an earlier post of the same transcript (grouped by `message.id` with
       duplicate physical records deduplicated).
-Any failure, or a 200+ char post with no `Ref:` last line, returns {"decision": "block", "reason": ...}
-with a freshly minted `Ref: <BOT>-<id>` line ready to paste. Short progress notes under 200 chars
+Any failure, or a 200+ char post with no `Ref:` last line outside Better Paseo footer ownership, returns {"decision": "block", "reason": ...}
+with a fresh `Ref: <BOT>-<id>` line ready to paste. Short progress notes under 200 chars
 without a `Ref:` line are exempt (docs/ref-labels.md Part B item 1).
 
 Never loops: nothing is blocked when `stop_hook_active` is set, and a message (by hash) is blocked
@@ -58,7 +66,7 @@ the post, so a Ref line cannot smuggle an instruction into it. tests/test_ref_in
 keeps the two in step.
 
 Environment: REFS_DIR (issued.log directory), REF_GATE_STATE_DIR (once-per-message state, reminder
-epoch state and decisions.log, default ~/.local/state/ade/ref-gate), ADE_REF_BOT / REF_BOT (bot
+epoch state, reserved Refs and decisions.log, default ~/.local/state/ade/ref-gate), ADE_REF_BOT / REF_BOT (bot
 prefix override, default CLAUDE), REF_GATE_REF_BIN (override path to bin/ref), PASEO_AGENT_ID /
 PASEO_AGENT_CWD / PASEO_HOME (Paseo agent metadata lookup for Herald plugin exemption).
 """
@@ -108,7 +116,7 @@ _AUDIT_PROBLEM: dict[str, str] = {
     "malformed": "Ref: last line is not of the form Ref: <BOT>-<base36 id>",
     "never-issued": "Ref id was never issued by ref",
     "wrong-bot": "Ref id was issued to a different bot prefix",
-    "reused": "Ref already ended an earlier post of this session",
+    "reused": "Ref already ended an earlier post or is bound to another turn",
     "unreadable-log": "issued.log exists but could not be read",
 }
 
@@ -269,7 +277,7 @@ def mint_ref(bot: str, session: str, exclude: str | None = None) -> str | None:
 def ref_reminder_text(bot: str) -> str:
     return (
         f"End every operator-facing reply of {SHORT_POST}+ chars with a fresh script-issued "
-        f"Ref: line from `ref {bot}`."
+        f"Ref: line. Use the pre-minted line if supplied, otherwise run `ref {bot}`."
     )
 
 
@@ -284,13 +292,15 @@ class LogUnreadable(Exception):
     """issued.log exists but cannot be read: the hook cannot judge a Ref, so it fails open."""
 
 
-def issued_bot(ident: str) -> str:
-    """The bot issued.log recorded for `ident`, "" when it was never issued (the log or its
+def issued_ref(ident: str, *, include_turn: bool = False) -> tuple[str, str]:
+    """The issued bot and optional turn binding; both empty when never issued (the log or its
     directory is absent, or readable without the id). Raises LogUnreadable when the log exists but
     cannot be read (permissions, I/O error, not a regular file). Reads the log as
     `ref lookup` does (shared flock on an existing .lock, first matching line, nothing created);
-    a stuck writer is waited for LOCK_WAIT seconds only, and only regular files are opened."""
+    a stuck writer is waited for LOCK_WAIT seconds only, and only regular files are opened.
+    When checking a turn binding, also read any subsequent adoption rows for that bot."""
     d = refs_dir()
+    bot = turn = ""
     lock_fd = None
     try:
         lock_fd = os.open(os.path.join(d, ".lock"), os.O_RDONLY | os.O_NONBLOCK)
@@ -317,15 +327,21 @@ def issued_bot(ident: str) -> str:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
             for line in log:
                 cols = line.rstrip("\n").split("\t")
-                if cols[0] == ident and len(cols) >= 2:
-                    return cols[1]
+                if cols[0] != ident or len(cols) < 2:
+                    continue
+                if not include_turn:
+                    return cols[1], ""
+                if not bot:
+                    bot = cols[1]
+                if cols[1] == bot and len(cols) >= 5 and cols[4]:
+                    turn = cols[4]
     except OSError as exc:
         if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
             raise LogUnreadable(os.strerror(exc.errno or 0)) from exc
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
-    return ""
+    return bot, turn
 
 
 def _entry_texts(msg: dict) -> list[str]:
@@ -565,7 +581,7 @@ def used_earlier(path: str, ref_line: str, message: str) -> bool:
     return bool(ends)
 
 
-def check(message: str, transcript: str) -> tuple[str, str] | None:
+def check(message: str, transcript: str, *, paseo_footer: bool = False) -> tuple[str, str] | None:
     """None when the post is fine; else (ref_kind, interactive_problem), built only from fixed text
     and from values that matched REF_FORM (or the log's bot, when it is a plain prefix)."""
     line = last_line(message)
@@ -576,7 +592,7 @@ def check(message: str, transcript: str) -> tuple[str, str] | None:
             "the last line is not of the form `Ref: <BOT>-<base36 id>` (BOT upper case, id lower case)",
         )
     bot, ident = form.groups()
-    issued = issued_bot(ident)
+    issued, turn = issued_ref(ident, include_turn=paseo_footer)
     if not issued:
         return (
             "never-issued",
@@ -588,6 +604,8 @@ def check(message: str, transcript: str) -> tuple[str, str] | None:
             "wrong-bot",
             f"id `{ident}` was issued to bot `{shown}`, not `{bot}`",
         )
+    if turn and turn != os.environ.get("REF_TURN_ID"):
+        return "reused", f"`{line}` is already bound to a Paseo turn"
     if transcript and used_earlier(transcript, line, message):
         return (
             "reused",
@@ -637,6 +655,52 @@ def log_decision(
 
 def _safe_session_name(session: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", session)[:120]
+
+
+def _reserved_ref_path(root: str, session: str) -> str:
+    return os.path.join(root, _safe_session_name(session) + ".reserved-ref")
+
+
+def _read_reserved_ref(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read(64).strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def reserve_ref(bot: str, session: str, *, exclude: str | None = None) -> str | None:
+    """Read or fill the session's unused slot under one lock."""
+    if session == "unknown":
+        return mint_ref(bot, session, exclude=exclude)
+    try:
+        root = state_dir()
+        path = _reserved_ref_path(root, session)
+        with _state_lock(root):
+            ref = _read_reserved_ref(path)
+            form = REF_FORM.fullmatch(ref)
+            if form and ref != exclude and issued_ref(form[2])[0] == form[1]:
+                return ref
+            if ref := mint_ref(bot, session, exclude=exclude):
+                _atomic_write_private(path, ref + "\n")
+                return ref
+    except (OSError, LogUnreadable):
+        pass
+    return None
+
+
+def consume_reserved_ref(session: str, line: str) -> None:
+    """Clear the slot only when the accepted reply used that exact Ref."""
+    if session == "unknown":
+        return
+    try:
+        root = state_dir()
+        path = _reserved_ref_path(root, session)
+        with _state_lock(root):
+            if _read_reserved_ref(path) == line:
+                os.unlink(path)
+    except OSError:
+        pass
 
 
 def _prune_state_files_locked(root: str, keep: set[str] | None = None) -> None:
@@ -746,7 +810,7 @@ def _invalid_ref_block_reason(why: str, bot: str, minted: str | None) -> str:
     if minted:
         return (
             f"{prefix} No Bash call is needed; replace the last line of your reply with this exact "
-            f"freshly minted line: {minted}"
+            f"fresh Ref line: {minted}"
         )
     return (
         f"{prefix} Run `ref {bot}` with Bash, then send the post again with its last line replaced "
@@ -757,13 +821,45 @@ def _invalid_ref_block_reason(why: str, bot: str, minted: str | None) -> str:
 def _audit_block_reason(ref_kind: str, bot: str, minted: str | None) -> str:
     cat = _AUDIT_PROBLEM.get(ref_kind, "invalid Ref: last line")
     if minted:
-        return f"blocked: {cat} (auto-minted {minted})"
+        return f"blocked: {cat} (offered {minted})"
     return f"blocked: {cat} (fallback: ref {bot})"
 
 
 def _paseo_home() -> str:
     raw = (os.environ.get("PASEO_HOME") or "").strip()
     return os.path.expanduser(raw) if raw else os.path.expanduser("~/.paseo")
+
+
+def paseo_owns_turn_ref() -> bool:
+    """Use ADE Yolo's launch hint and Better Paseo's daemon-side toggle."""
+    bot = normalize_bot(os.environ.get("ADE_REF_BOT", "").strip())
+    if not os.environ.get("PASEO_AGENT_ID", "").strip() or bot == "LOOKUP" or not SAFE_BOT.fullmatch(bot):
+        return False
+
+    home = _paseo_home()
+    try:
+        with open(os.path.join(home, "config.json"), encoding="utf-8") as fh:
+            config = json.load(fh)
+        if config["pluginsEnabled"] is not True:
+            return False
+        plugin = config["plugins"]["better-paseo"]
+        if not isinstance(plugin, dict) or plugin.get("enabled", True) is not True:
+            return False
+        settings_path = os.path.join(home, "plugin-settings", "better-paseo", "presentation.json")
+        with open(settings_path, encoding="utf-8") as fh:
+            settings = json.load(fh)
+        if settings["version"] != 1 or settings["values"]["turnReferences"] is not True:
+            return False
+        folder = settings["values"].get("turnReferencesDir", "")
+        if isinstance(folder, str) and (folder := folder.strip()):
+            return "\0" not in folder and os.path.isabs(os.path.expanduser(folder))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def paseo_ref_reminder() -> str:
+    return "Leave the trailing Ref line off. Better Paseo supplies the turn reference in the footer."
 
 
 def _norm_cwd(path: str) -> str | None:
@@ -933,11 +1029,11 @@ def _is_exempt_session(data: dict) -> bool:
 def handle_session_start(data: dict) -> int:
     if _is_exempt_session(data):
         return 0
-    bot = infer_bot()
+    context = paseo_ref_reminder() if paseo_owns_turn_ref() else ref_reminder_text(infer_bot())
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": ref_reminder_text(bot),
+            "additionalContext": context,
         }
     }))
     return 0
@@ -947,14 +1043,22 @@ def handle_user_prompt_submit(data: dict) -> int:
     if _is_exempt_session(data):
         return 0
     session = str(data.get("session_id") or "unknown")
-    transcript = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
-    epoch = compact_epoch_id(transcript)
-    if should_remind_epoch(session, epoch):
+    context = []
+    if paseo_owns_turn_ref():
+        context.append(paseo_ref_reminder())
+    else:
         bot = infer_bot()
+        transcript = data.get("transcript_path")
+        epoch = compact_epoch_id(transcript) if isinstance(transcript, str) else None
+        if should_remind_epoch(session, epoch):
+            context.append(ref_reminder_text(bot))
+        if session != "unknown" and (ref := reserve_ref(bot, session)):
+            context.append(f"Pre-minted Ref for this turn (use verbatim if reply is {SHORT_POST}+ chars): {ref}")
+    if context:
         print(json.dumps({
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": ref_reminder_text(bot),
+                "additionalContext": "\n".join(context),
             }
         }))
     return 0
@@ -987,6 +1091,13 @@ def handle_stop(data: dict) -> int:
                 post_len=post_len, stop_hook_active=stop_active,
             )
             return 0
+        if paseo_owns_turn_ref():
+            log_decision(
+                session, "allowed-paseo-footer", "none",
+                reason="Better Paseo supplies the turn reference",
+                post_len=post_len, stop_hook_active=stop_active,
+            )
+            return 0
         cat_problem = _AUDIT_PROBLEM["none"]
         digest = hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16]
         if stop_active:
@@ -1004,7 +1115,7 @@ def handle_stop(data: dict) -> int:
             )
             return 0
         bot = infer_bot()
-        minted = mint_ref(bot, session)
+        minted = reserve_ref(bot, session)
         reason = _no_ref_block_reason(post_len, bot, minted)
         log_decision(
             session, "blocked-no-ref", "none",
@@ -1014,8 +1125,9 @@ def handle_stop(data: dict) -> int:
         )
         print(json.dumps({"decision": "block", "reason": reason}))
         return 0
+    paseo_footer = paseo_owns_turn_ref()
     try:
-        finding = check(message, transcript)
+        finding = check(message, transcript, paseo_footer=paseo_footer)
     except LogUnreadable:
         cat_problem = _AUDIT_PROBLEM["unreadable-log"]
         log_decision(
@@ -1025,6 +1137,7 @@ def handle_stop(data: dict) -> int:
         )
         return 0
     if finding is None:
+        consume_reserved_ref(session, line)
         log_decision(
             session, "allowed-valid", "valid",
             reason="valid script-issued Ref",
@@ -1032,6 +1145,8 @@ def handle_stop(data: dict) -> int:
         )
         return 0
     ref_kind, interactive_why = finding
+    if ref_kind == "reused":
+        consume_reserved_ref(session, line)
     cat_problem = _AUDIT_PROBLEM.get(ref_kind, "invalid Ref: last line")
     digest = hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16]
     if stop_active:
@@ -1049,7 +1164,8 @@ def handle_stop(data: dict) -> int:
         )
         return 0
     bot = infer_bot()
-    minted = mint_ref(bot, session, exclude=line)
+    issue = mint_ref if paseo_footer else reserve_ref
+    minted = issue(bot, session, exclude=line)
     reason = _invalid_ref_block_reason(interactive_why, bot, minted)
     log_decision(
         session, "blocked", ref_kind,

@@ -74,9 +74,11 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    an id in `issued.log`, (c) carry the bot prefix the log recorded and (d) not
    have ended an earlier post of the same transcript (grouped by `message.id` so
    multi-block streamed replies are judged as one post). Any failure — and any
-   post of 200+ characters with no `Ref:` last line — blocks the stop once and
-   auto-mints a fresh `Ref: <BOT>-<id>` (`ADE_REF_BOT` / `REF_BOT`, else
-   `CLAUDE` for Claude Code) directly into the block reason via `bin/ref`
+   post of 200+ characters with no `Ref:` last line outside Better Paseo
+   footer ownership — blocks the stop once and provides a fresh
+   `Ref: <BOT>-<id>` directly in the block reason. It uses the session's
+   available reservation or runs `bin/ref` with `ADE_REF_BOT` / `REF_BOT`
+   (default `CLAUDE` for Claude Code)
    (passing `--skip-id` when rejecting a syntactically valid Ref so this mint
    skips an immediate counter collision without registering the rejected id as
    issued; larger unreached ids remain eligible for later independent
@@ -89,7 +91,15 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    latest main-thread `compact_boundary` identity and persisted atomically,
    preserving the known epoch on bounded tail scans or transient read
    failures), the hook injects a crisp one-line `additionalContext` reminder so
-   auto-compaction cannot drop the rule. The hook never loops: it allows the
+   auto-compaction cannot drop the rule. Outside Better Paseo footer ownership,
+   each prompt also gets the session's pre-minted Ref. Paste it verbatim on a
+   reply that needs a Ref. Empty or short replies without that Ref leave the
+   slot available until an accepted reply uses it. When ADE Yolo supplies
+   `ADE_REF_BOT` to a Paseo session and the daemon has Better Paseo and its
+   `turnReferences` setting enabled, leave off the trailing line and let the
+   footer supply it. Any trailing `Ref:` still goes through validation, including
+   rejection of a Ref bound to another turn when that binding is in the issue log.
+   The hook never loops: it allows the
    stop when Claude Code reports `stop_hook_active`, blocks a given message
    once per session (recording its digest in `<session>.blocked` under a single
    permanent `.state.lock`), skips sub-agents (`agent_id`) and Paseo Herald
@@ -103,11 +113,11 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    be read is allowed and logged; an absent one, or one without the id, is
    "never issued" and blocks) and is switched off with `REF_GATE_OFF=1`. Every
    in-scope top-level `Stop` decision (`allowed-empty`, `allowed-short`,
-   `allowed-valid`, `allowed-unreadable-log`, `allowed-stop-hook-active`,
+   `allowed-valid`, `allowed-paseo-footer`, `allowed-unreadable-log`, `allowed-stop-hook-active`,
    `allowed-already-blocked`, `blocked-no-ref`, and `blocked`) writes a
    strictly categorical, content-free audit row (structured `ref_kind`,
    `post_len`, `stop_hook_active`, `session_id`, categorical `reason`/`problem`,
-   and `minted_ref` only when a Ref was minted; no assistant-supplied reply or
+   and `minted_ref` when a block supplies a script-issued Ref; no assistant-supplied reply or
    Ref text is ever persisted) to `~/.local/state/ade/ref-gate/decisions.log`
    (`0700` dir / `0600` files); sub-agents (`agent_id`), Herald plugin helpers,
    non-`Stop` events, unparseable stdin JSON, and `REF_GATE_OFF=1` are excluded. Other TUIs

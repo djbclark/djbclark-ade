@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "claude" / "hooks" / "ref_integrity_gate.py"
 REF = ROOT / "bin" / "ref"
 LONG = "A finished operator-facing post with enough words that it is not a short progress note. " * 3
-MINTED_RE = re.compile(r"(?:append this exact last line to your reply|freshly minted line): (Ref: [A-Z0-9_]+-[0-9a-z]+)")
+MINTED_RE = re.compile(r"(?:append this exact last line to your reply|fresh Ref line): (Ref: [A-Z0-9_]+-[0-9a-z]+)")
 
 
 class Env:
@@ -25,7 +25,7 @@ class Env:
         self.tmp = tmp_path
         self.env = dict(os.environ, REFS_DIR=str(self.refs), REF_GATE_STATE_DIR=str(self.state),
                         PASEO_HOME=str(self.paseo_home), PASEO_AGENT_ID="gate-test")
-        for k in ("REF_GATE_OFF", "ADE_REF_BOT", "REF_BOT", "REF_GATE_REF_BIN", "PASEO_AGENT_CWD"):
+        for k in ("REF_GATE_OFF", "ADE_REF_BOT", "REF_BOT", "REF_GATE_REF_BIN", "PASEO_AGENT_CWD", "REF_TURN_ID"):
             self.env.pop(k, None)
 
     def write_paseo_agent(self, agent_id, record, slug="Users-test-repo"):
@@ -34,6 +34,18 @@ class Env:
         path = d / f"{agent_id}.json"
         path.write_text(json.dumps(record), encoding="utf-8")
         return path
+
+    def enable_paseo_footer(self, *, enabled=True, plugins_enabled=True, turn_references=True,
+                            folder=""):
+        self.env["ADE_REF_BOT"] = "CLAUDE"
+        settings = self.paseo_home / "plugin-settings" / "better-paseo" / "presentation.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"version": 1, "values": {
+            "turnReferences": turn_references, "turnReferencesDir": folder,
+        }}))
+        (self.paseo_home / "config.json").write_text(json.dumps({
+            "pluginsEnabled": plugins_enabled, "plugins": {"better-paseo": {"enabled": enabled}},
+        }))
 
     def issue(self, bot="CLAUDE"):
         r = subprocess.run([sys.executable, str(REF), bot], env=self.env, capture_output=True,
@@ -839,6 +851,114 @@ def test_session_start_respects_bot_override_subagent_and_kill_switch(tmp_path):
     assert e.run(hook_event_name="SessionStart", source="startup", env_extra={"REF_GATE_OFF": "1"}) is None
 
 
+def test_paseo_footer_owns_missing_ref_and_skips_premint(tmp_path):
+    e = Env(tmp_path)
+    e.enable_paseo_footer()
+    assert e.run(LONG) is None
+    assert e.decisions()[-1]["outcome"] == "allowed-paseo-footer"
+
+    for event in ("SessionStart", "UserPromptSubmit"):
+        context = e.run(hook_event_name=event)["hookSpecificOutput"]["additionalContext"]
+        assert "Better Paseo supplies" in context
+    assert not e.refs.exists()
+
+
+@pytest.mark.parametrize(("options", "env"), [
+    ({"enabled": False}, {}),
+    ({"plugins_enabled": False}, {}),
+    ({"turn_references": False}, {}),
+    ({"turn_references": "true"}, {}),
+    ({"folder": "relative"}, {}),
+    ({}, {"ADE_REF_BOT": ""}),
+    ({}, {"ADE_REF_BOT": "lookup"}),
+    ({}, {"PASEO_AGENT_ID": ""}),
+])
+def test_paseo_footer_requires_launch_signal_and_enabled_daemon_settings(tmp_path, options, env):
+    e = Env(tmp_path)
+    e.enable_paseo_footer(**options)
+    assert blocked(e.run(LONG, env_extra=env))
+    assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
+def test_paseo_still_validates_any_trailing_ref(tmp_path):
+    e = Env(tmp_path)
+    e.enable_paseo_footer()
+    ref = e.issue()
+    assert e.run(f"{LONG}\n{ref}") is None
+
+    for line, kind, transcript in (
+        ("Ref: CLAUDE-zzzz", "never-issued", None),
+        ("Ref: fabricated", "malformed", None),
+        (ref.replace("CLAUDE", "ADE"), "wrong-bot", None),
+        (ref, "reused", e.transcript(f"Earlier post\n{ref}")),
+    ):
+        assert blocked(e.run(f"{LONG}\n{line}", transcript))
+        assert e.decisions()[-1]["ref_kind"] == kind
+
+
+def test_paseo_rejects_ref_bound_to_previous_turn_even_when_absent_from_transcript(tmp_path):
+    e = Env(tmp_path)
+    e.enable_paseo_footer()
+    ref = e.issue()
+    ident = ref.split("-")[1]
+    # Better Paseo binds an adopted Ref in a second row.
+    with (e.refs / "issued.log").open("a") as fh:
+        fh.write(f"{ident}\tCLAUDE\t\tgate-test\told-turn\n")
+    assert blocked(e.run(f"{LONG}\n{ref}"))
+    assert e.decisions()[-1]["ref_kind"] == "reused"
+    assert e.run(f"{LONG}\n{ref}", env_extra={"REF_TURN_ID": "old-turn"}) is None
+
+
+def preminted_ref(out):
+    context = out["hookSpecificOutput"]["additionalContext"]
+    return context.split("Pre-minted Ref for this turn (use verbatim if reply is 200+ chars): ")[1]
+
+
+def test_standalone_reserves_one_ref_until_a_stop_consumes_it(tmp_path):
+    e = Env(tmp_path)
+    e.env.pop("PASEO_AGENT_ID")
+    first = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
+    assert first == "Ref: CLAUDE-1"
+    assert e.lookup(first).returncode == 0
+    assert stat.S_IMODE((e.state / "s1.reserved-ref").stat().st_mode) == 0o600
+
+    assert e.run() is None  # tool-only stop
+    assert e.run("Running checks.") is None
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == first
+    blocked_reply = e.run(LONG)
+    assert blocked(blocked_reply)
+    assert extract_minted(blocked_reply["reason"]) == first
+
+    reply = f"{LONG}\n{first}"
+    assert e.run(reply, e.transcript(reply)) is None
+    assert e.decisions()[-1]["outcome"] == "allowed-valid"
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == "Ref: CLAUDE-2"
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit", session="s2")) == "Ref: CLAUDE-3"
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == "Ref: CLAUDE-2"
+
+
+def test_reuse_found_in_transcript_retires_an_already_used_reservation(tmp_path):
+    e = Env(tmp_path)
+    first = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
+    prior_reply = e.transcript(f"Earlier post\n{first}")
+
+    out = e.run(f"{LONG}\n{first}", prior_reply)
+    assert blocked(out)
+    replacement = extract_minted(out["reason"])
+    assert replacement == "Ref: CLAUDE-2"
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")) == replacement
+
+
+def test_overlapping_prompts_reserve_one_ref(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    e = Env(tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(e.run, hook_event_name="UserPromptSubmit") for _ in range(4)]
+        assert {preminted_ref(future.result()) for future in futures} == {"Ref: CLAUDE-1"}
+    assert e.issue() == "Ref: CLAUDE-2"
+
+
 def test_user_prompt_submit_reminds_once_per_compaction_epoch_and_writes_0600(tmp_path):
     e = Env(tmp_path)
     t = tmp_path / "compact.jsonl"
@@ -853,13 +973,18 @@ def test_user_prompt_submit_reminds_once_per_compaction_epoch_and_writes_0600(tm
     assert rem_path.is_file() and stat.S_IMODE(rem_path.stat().st_mode) == 0o600
     assert rem_path.read_text().strip() == "initial"
 
-    # Second prompt in same epoch: silent (no spam).
-    assert e.run(hook_event_name="UserPromptSubmit", transcript=t, session="ep1", prompt="next") is None
+    # The epoch reminder is silent while the same reserved line is still supplied.
+    def assert_slot_only(prompt):
+        out = e.run(hook_event_name="UserPromptSubmit", transcript=t, session="ep1", prompt=prompt)
+        assert preminted_ref(out) == preminted_ref(out1)
+        assert "`ref CLAUDE`" not in out["hookSpecificOutput"]["additionalContext"]
+
+    assert_slot_only("next")
 
     # Sidechain compact_boundary does NOT re-trigger main-thread reminder.
     with t.open("a") as fh:
         fh.write(json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": True}) + "\n")
-    assert e.run(hook_event_name="UserPromptSubmit", transcript=t, session="ep1", prompt="still0") is None
+    assert_slot_only("still0")
 
     # Main-thread compact_boundary (with uuid): re-emits reminder once keyed by boundary identity.
     with t.open("a") as fh:
@@ -869,8 +994,8 @@ def test_user_prompt_submit_reminds_once_per_compaction_epoch_and_writes_0600(tm
     assert "`ref CLAUDE`" in out2["hookSpecificOutput"]["additionalContext"]
     assert rem_path.read_text().strip() == "uuid:cb-1"
 
-    # Subsequent prompt in same compaction epoch: silent again.
-    assert e.run(hook_event_name="UserPromptSubmit", transcript=t, session="ep1", prompt="later") is None
+    # Subsequent prompt in the same compaction epoch gets only the slot again.
+    assert_slot_only("later")
 
     # Second main-thread compact_boundary (without uuid, offset+digest identity): re-emits once.
     with t.open("a") as fh:
