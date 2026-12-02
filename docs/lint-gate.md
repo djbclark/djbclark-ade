@@ -408,7 +408,8 @@ nothing from the network, and never constructs arbitrary Python objects (`yaml.C
 
 Hard safety caps (all exit 2, never stopping the remaining files):
 
-- **File size:** `MAX_FILE_BYTES = 5 MiB` (checked both via `fstat` and bounded `read(limit + 1)`).
+- **File size and integer digits:** `MAX_FILE_BYTES = 5 MiB` (checked both via `fstat` and bounded `read(limit + 1)`),
+  and Python's `int_max_str_digits` limit (4,300 digits) is caught as exit 2 instead of crashing the check.
 - **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
   (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
   pre-pass before `yaml.load_all`.

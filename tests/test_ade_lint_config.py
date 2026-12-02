@@ -463,6 +463,25 @@ def test_hostile_oversized_file_refused_without_stopping_others(tmp_path, monkey
     assert "1 of 2 file(s) checked" in err
 
 
+def test_hostile_huge_integer_handled_cleanly_in_all_formats(tmp_path, capsys):
+    big = "1" * 5000
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "big.json": f'{{"n": {big}}}\n',
+            "big.toml": f"n = {big}\n",
+            "big.yml": f"n: {big}\n",
+            "ok.json": '{"a": 1}\n',
+        },
+    )
+    assert _lint(repo) == core.FAILED
+    out, err = capsys.readouterr()
+    for name in ("big.json", "big.toml", "big.yml"):
+        assert f"{name}:0:0:" in out
+    assert "1 of 4 file(s) checked" in err
+    assert "the check crashed" not in err
+
+
 def test_control_characters_cleaned_in_paths_and_messages(tmp_path, capsys):
     # Duplicate key with ANSI ESC, BEL, and injected GitHub workflow command newline.
     evil_key = "k\\u001b[31m\\u0007\\n::error::spoof"

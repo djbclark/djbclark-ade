@@ -325,6 +325,8 @@ def _check_json(
         return 0, 0, f"non-standard JSON constant {e.token!r}", core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
+    except ValueError as e:
+        return 0, 0, str(e), core.FAILED
     return None
 
 
@@ -442,6 +444,8 @@ def _check_toml(
         return line, col, msg, core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
+    except ValueError as e:
+        return 0, 0, str(e), core.FAILED
     if _exceeds_container_depth(parsed, depth_limit):
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
     return None
@@ -639,6 +643,8 @@ def _check_yaml(
         return line, col, msg, core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
+    except ValueError as e:
+        return 0, 0, str(e), core.FAILED
     return None
 
 
