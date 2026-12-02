@@ -1760,7 +1760,14 @@ class Service:
                 # lead in its own placement, so a vanished workspace is replaced, not a reason to refuse.
                 placement = 'existing' if self.workspace_exists(workspace) else 'new-local'
             src_labels = source.get('Labels') if isinstance(source.get('Labels'), dict) else {}
-            raw_role = explicit_role or src_labels.get('ade.role')
+            chain_id = self.chain_identity(predecessor)
+            chain_labels = (
+                chain_id.get('labels')
+                if isinstance(chain_id, dict) and isinstance(chain_id.get('labels'), dict)
+                else {}
+            )
+            chain_role = chain_labels.get('ade.role') or (chain_id.get('role') if isinstance(chain_id, dict) else None)
+            raw_role = explicit_role or src_labels.get('ade.role') or chain_role
             effective_role = None
             if isinstance(raw_role, str) and raw_role.strip():
                 with contextlib.suppress(SessionError):
