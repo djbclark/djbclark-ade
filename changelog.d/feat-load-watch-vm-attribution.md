@@ -1,3 +1,3 @@
 ### Fixed
 
-- Aggregate short-lived Virtualization helpers in load-watch and correlate their CPU and memory footprint with the owning Tart session when the samples identify one. (#1231)
+- Aggregated short-lived Virtualization helpers in load-watch and correlated their CPU and memory footprint with the owning Tart session when the samples identified one (#1242).

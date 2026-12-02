@@ -210,25 +210,90 @@ def test_churn_only_episode_retains_ephemeral_vm_samples(monkeypatch, tmp_path):
     assert state["vm_samples"] == []
 
 
-def test_vm_attribution_exception_does_not_abort_sample(monkeypatch, tmp_path):
-    """An unexpected exception in vm_sample falls back to vm=None and logs rather than aborting cmd_sample."""
+def test_vm_attribution_exception_does_not_abort_sample_or_drop_helper_cpu(monkeypatch, tmp_path):
+    """When vm_sample raises, cmd_sample falls back to vm=None, logs the error, and keeps raw
+    helper CPU in window() (skip_vm=False) so a >=MIN_CORES helper stays visible as loose load."""
     lw = load_module()
     state = {"samples": [], "cooldown": {}}
-    logged = []
+    logged, notices = [], []
+    tick = 0
 
     monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(lw, "SUSTAIN_S", 20)
+    monkeypatch.setattr(lw, "MIN_CORES", 1.5)
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (50.0, 40.0, 30.0))
     monkeypatch.setattr(lw.os, "cpu_count", lambda: 10)
-    monkeypatch.setattr(lw, "now", lambda: 10_000)
+    monkeypatch.setattr(lw, "now", lambda: 10_000 + 20 * tick)
     monkeypatch.setattr(lw, "load_state", lambda: state)
     monkeypatch.setattr(lw, "save_state", lambda _state: None)
     monkeypatch.setattr(lw, "ps_table", lambda: {"61003": (1, lw.MY_UID, 2.0, lw.VM_XPC)})
     monkeypatch.setattr(lw, "vm_sample", lambda _table: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(lw, "paseo_agents", lambda: ([], None))
+    monkeypatch.setattr(lw, "proc_cwds", lambda _pids: {})
     monkeypatch.setattr(lw, "churn_counter", lambda: None)
     monkeypatch.setattr(lw, "log", lambda msg: logged.append(msg))
+    monkeypatch.setattr(lw, "not_cpu", lambda *_args: "load summary")
+    monkeypatch.setattr(lw, "operator_notice", lambda _s, _t, key, msg: notices.append((key, msg)))
     for hook in ("sample_calm", "guard", "gui_hog_thaw_due", "gui_hog_tick", "churn_alert", "chrome_alert", "mds_probe"):
         monkeypatch.setattr(lw, hook, lambda *_args: None)
 
-    assert lw.cmd_sample(SimpleNamespace(dry_run=False, verbose=False)) == 0
-    assert state["streak"] == 1
+    for sample_index in range(2):
+        tick = sample_index
+        assert lw.cmd_sample(SimpleNamespace(dry_run=False, verbose=False)) == 0
+    assert state["streak"] == 2
     assert any("vm attribution error" in msg for msg in logged)
+    assert [key for key, _ in notices] == ["loose"]
+    assert "pid 61003 2.0 cores" in notices[0][1]
+
+
+def test_churn_to_hot_transition_preserves_churn_vm_window(monkeypatch, tmp_path):
+    """If load becomes hot on the tick churn_alert fires after earlier helpers exited,
+    churn_alert still receives the retained vm_samples summary instead of vm=None."""
+    lw = load_module()
+    state = {"samples": [], "cooldown": {}}
+    tick = 0
+    alerts = []
+    helper_slots = {1: ("61003",), 2: ("36001",), 3: (), 4: ()}
+
+    def table():
+        rows = {
+            "87529": (1, lw.MY_UID, 0.0, "bgrun"),
+            "91717": (87529, lw.MY_UID, 0.01, "tart run --no-graphics transition-vm"),
+        }
+        for pid in helper_slots.get(tick, ()):
+            rows[pid] = (1, lw.MY_UID, 2.0, f"/System/XPCServices/{lw.VM_XPC}")
+            lw.PSTATE[pid] = ("R", 2 * 1024 * 1024)
+        return rows
+
+    def kernel_data(pid):
+        if pid == "91717":
+            return procargs("/bin/tart", ["tart", "run", "--no-graphics", "transition-vm"], [])
+        if pid == "87529":
+            return procargs("/bin/bash", ["bash"], [f"PASEO_AGENT_ID={AGENT}", f"BGRUN_RUN_ID={RUN}"])
+        return b""
+
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(lw, "SUSTAIN_S", 300)
+    monkeypatch.setattr(lw, "CHURN_SUSTAIN_S", 60)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (50.0, 40.0, 30.0) if tick == 4 else (1.0, 1.0, 1.0))
+    monkeypatch.setattr(lw.os, "cpu_count", lambda: 10)
+    monkeypatch.setattr(lw, "now", lambda: 10_000 + 20 * tick)
+    monkeypatch.setattr(lw, "load_state", lambda: state)
+    monkeypatch.setattr(lw, "save_state", lambda _state: None)
+    monkeypatch.setattr(lw, "ps_table", table)
+    monkeypatch.setattr(lw, "procargs_data", kernel_data)
+    monkeypatch.setattr(lw, "churn_counter", lambda: 20 * tick * 89_368)
+    monkeypatch.setattr(lw, "log", lambda _msg: None)
+    monkeypatch.setattr(lw, "hermes_ping", lambda msg: alerts.append(msg) or True)
+    monkeypatch.setattr(lw, "tell_watcher", lambda _msg, _dry: "sent")
+    for hook in ("sample_calm", "guard", "gui_hog_thaw_due", "gui_hog_tick", "chrome_alert", "mds_probe"):
+        monkeypatch.setattr(lw, hook, lambda *_args: None)
+
+    for sample_index in range(5):
+        tick = sample_index
+        assert lw.cmd_sample(SimpleNamespace(dry_run=False, verbose=False)) == 0
+
+    assert len(alerts) == 1
+    assert "2 sampled helper PIDs" in alerts[0]
+    assert "transition-vm" in alerts[0]
+    assert f"Paseo {AGENT}" in alerts[0]

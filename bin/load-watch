@@ -1957,6 +1957,7 @@ def cmd_sample(a):
     except Exception as e:  # noqa: BLE001 - the guard must never stop load sampling
         log(f"guard error: {e!r}")
     vm = None
+    churn_vm = None
     churn_active = bool(st.get("churn_since"))
     if gap >= MAX_GAP_S or not (hot or churn_active):
         st["vm_samples"] = []
@@ -1972,15 +1973,20 @@ def cmd_sample(a):
         vm_entry = {"t": t, "d": vm_d}
         vm_samples.append(vm_entry)
         try:
-            active_vm_samples = samples if hot else vm_samples
-            if any(is_vm_xpc(row[3], row[2]) for s in active_vm_samples for row in s["d"].values()):
+            hot_has_vm = hot and any(is_vm_xpc(row[3], row[2]) for s in samples for row in s["d"].values())
+            churn_has_vm = churn_active and any(is_vm_xpc(row[3], row[2]) for s in vm_samples for row in s["d"].values())
+            if hot_has_vm or churn_has_vm:
                 meta = vm_sample(table)
                 sample["vm"] = meta
                 vm_entry["vm"] = meta
-                vm = vm_window(active_vm_samples, meta)
+                if hot_has_vm:
+                    vm = vm_window(samples, meta)
+                if churn_has_vm:
+                    churn_vm = vm_window(vm_samples, meta)
         except Exception as e:  # noqa: BLE001 - VM attribution must never abort load sampling
             log(f"vm attribution error: {e!r}")
             vm = None
+            churn_vm = None
         st["vm_samples"] = vm_samples
     if hot:
         st["samples"] = samples
@@ -1992,7 +1998,7 @@ def cmd_sample(a):
     except Exception as e:  # noqa: BLE001
         log(f"gui-hog error: {e!r}")
     try:
-        churn_alert(st, t, table, a.dry_run, vm)
+        churn_alert(st, t, table, a.dry_run, churn_vm)
     except Exception as e:  # noqa: BLE001
         log(f"churn alert error: {e!r}")
     try:
@@ -2006,7 +2012,7 @@ def cmd_sample(a):
     if a.verbose:
         print(f"load {load1:.1f}/{ncpu} hot={hot} streak={st['streak']}")
     if hot and t - st["hot_since"] >= SUSTAIN_S:
-        use, span = window(st, skip_vm=True)
+        use, span = window(st, skip_vm=bool(vm))
         parent = ppids(st, table)
         cmds = proc_cmds(st, table)
         try:  # the threat model's runaway-load response: a failed attribution reaches the operator, never stops sampling
@@ -2214,13 +2220,14 @@ def not_cpu(use, span, ncpu):
 
 def cmd_status(a):
     st = load_state()
-    use, span = window(st, skip_vm=True)
+    samples = st.get("samples") or st.get("vm_samples", [])
+    vm = vm_window(samples, samples[-1].get("vm", {"tart": []})) if samples else None
+    use, span = window(st, skip_vm=bool(vm))
     print(f"load1 {st.get('load1', 0):.1f} on {os.cpu_count()} cores; hot for {now() - st['hot_since'] if st.get('hot_since') else 0:.0f}/{SUSTAIN_S:.0f} s, {st.get('streak', 0)} samples "
           f"(threshold {LOAD_PER_CORE}/core, {MIN_CORES} cores per session, cooldown {COOLDOWN_S / 3600:g} h)")
     for pid, (secs, _, cmd) in sorted(use.items(), key=lambda kv: -kv[1][0])[:8]:
         print(f"  {secs / span if span else 0:5.2f} cores  pid {pid}  {cmd[:110]}")
-    samples = st["samples"] or st.get("vm_samples", [])
-    if samples and (vm := vm_window(samples, samples[-1].get("vm", {"tart": []}))):
+    if vm:
         print(f"  {vm_description(vm)} (last sample)")
     if st.get("churn_pages_s") is not None:
         print(f"  compressor churn {st['churn_pages_s'] / 1000:.0f}k pages/s (alert line {CHURN_ALERT_PAGES_S / 1000:g}k, "
