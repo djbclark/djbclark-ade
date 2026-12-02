@@ -59,32 +59,64 @@ read.
    just refuse.** Run the chain discovery fallback below, then continue
    at step 2 using whichever chain you land on.
 1. Read the pointer at `<repo>/<task>/SESSION_LOG.md` if present.
-2. If it has `redirect`, follow it to the canonical log — that file's
-   `workspaces` list is the full picture, not just the workspace you
-   started from. Also glob `precompact-*.md` in the *pointer's* directory
-   (sidecars land next to the pointer, not the canonical file) — sidecars
-   newer than the canonical `updated_at` are unplanned-compaction
+2. Resolve the freshest canonical log via `session_log.py read` (step 3 below),
+   following `redirect` and any authenticated fresher maintained in-repo mirror
+   (`<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md`). That selected
+   canonical file's `workspaces` list is the full picture, not just the
+   workspace you started from. Also glob `precompact-*.md` in the *pointer's*
+   directory (sidecars land next to the pointer, not the canonical file) —
+   sidecars newer than the canonical `updated_at` are unplanned-compaction
    checkpoints that supersede the log's recency.
-   **Then run the Owner check (below)** on the canonical log. It gates the first write or resume, not reading.
-3. Staleness check: for every workspace listed, compare `head_sha` to
-   actual `git rev-parse HEAD` in its `dir`. Any mismatch (or dirty-state
-   drift) demotes the file from briefing to lead for that workspace —
-   verify its claims against the repo before trusting them.
-   The helper does this mechanically and returns a per-workspace verdict —
-   it is `claude/hooks/handoff-tools/session_log.py` in this skill's own
-   repo (`~/.claude/hooks/handoff-tools` symlinks to it), **not** on `PATH`
+   **Then run the Owner check (below)** on the **selected** `canonical_path`
+   (if a fresher `repo_mirror` superseded `state_root`, the Owner check MUST
+   run against the mirror's `session_id`, never the stale `state_root` copy).
+   It gates the first write or resume, not reading.
+3. Staleness & repo-mirror freshness check (#1183): for every workspace
+   listed, compare `head_sha` to actual `git rev-parse HEAD` in its `dir`,
+   AND check `updated_at` age (`age_stale`, exact float comparison against
+   `--max-age-days`, default `7` days; timestamps >1h in the future are
+   rejected as invalid/stale) and whether an authenticated maintained in-repo
+   mirror (`<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md`) is newer
+   than the out-of-tree `~/.local/state/handoffs/` copy (nothing
+   auto-refreshes `~/.local/state/handoffs/` from remote hosts). Only regular,
+   non-symlink, git-tracked, clean mirror files in owned workspaces whose
+   `origin` remote is host-anchored to an explicit trusted `(host, owner)`
+   pair (`github.com/{djbclark,frdminc}`, `forgejo.mit.edu/djbclark`,
+   `https`/`ssh`/SCP only; extensible via `--trusted-mirror-owner` or
+   `ADE_TRUSTED_MIRROR_OWNERS` as `host/owner` or bare GitHub `owner`) on a
+   non-detached branch whose `branch.<b>.merge` starts with `refs/heads/`,
+   whose `remote.origin.fetch` refspecs all source from `refs/heads/`, whose
+   `branch.<b>.{remote,pushRemote}` and `remote.pushDefault` resolve to a
+   trusted remote, and whose on-disk file hash, `HEAD:<rel>`, and verified
+   `refs/remotes/origin/*` upstream (`@{upstream}:<rel>`) all match identically
+   are preferred; unverified or fork-PR checkouts fall back to `state_root`
+   with a warning.
+   Any git-head drift or `age_stale: true` demotes the file from briefing
+   to lead — verify its claims against the repo before trusting them.
+   The helper does all of this mechanically and prefers a fresher
+   authenticated repo mirror automatically — it is
+   `claude/hooks/handoff-tools/session_log.py` in this skill's own repo
+   (`~/.claude/hooks/handoff-tools` symlinks to it), **not** on `PATH`
    and **not** in `bin/`, and `read` needs `--state-root` as well as `--dir`:
 
        ~/.claude/hooks/handoff-tools/.venv/bin/python \
          ~/.claude/hooks/handoff-tools/session_log.py read \
          --state-root ~/.local/state/handoffs \
-         --dir ~/.local/state/handoffs/<repo>/<task>
+         --dir ~/.local/state/handoffs/<repo>/<task> \
+         [--repo-dir <repo-checkout>]
 
-   A chain found through the discovery fallback (all its workspaces are side)
-   has no pointer directory: give
-   `--dir ~/.local/state/handoffs/chains/<chain-key>` instead. It prints
-   `stale: true` per workspace alongside `actual_head`, so the
-   verdict is a field to read, not a sentence to interpret.
+   A chain found through the discovery fallback (or on a fresh client seat with
+   no local `<repo>/<task>` pointer yet) has no pointer directory: use
+   `discover --repo-dir <repo>` or give
+   `--dir ~/.local/state/handoffs/chains/<chain-key> [--repo-dir <repo>]`
+   instead. It prints `stale: true` per workspace alongside `actual_head`, plus
+   `chain_key`, `source` (`state_root` or `repo_mirror`), `canonical_path`,
+   `age_days`, `age_stale`, `mirror_newer`, and `warnings` so every verdict is
+   a field to read, not a sentence to interpret. Cite `source` and
+   `canonical_path` in your resume plan (treat any `repo_mirror` copy as
+   **read-only** for client seats — never hand-edit it). Pass `--strict-fresh`
+   if a caller must fail closed (exit `3`) on an `age_stale` log, or
+   `--no-repo-mirror` to inspect `state_root` alone.
 4. **Check the memory layers the log cannot see** (added 2026-08-23). A
    `SESSION_LOG.md` only knows what *its own* session wrote. Decisions
    made in other sessions, or after that log was last touched, live
@@ -210,20 +242,34 @@ steps 4 and 5 above, before the first write or resume.
 
 ### Chain discovery fallback (cwd doesn't resolve to a workspace)
 
-The chain-canonical layout (v0.4) makes this cheap: the canonical logs
-themselves are the index, no separate discovery file needed.
+The chain-canonical layout (v0.4) makes this cheap, **but do not run raw
+`ls ~/.local/state/handoffs/chains/`**: historical chains accumulate there
+(most are weeks or months stale and never auto-pruned). Use the helper's
+freshness-filtered `discover` subcommand instead (#1183):
 
-1. `ls ~/.local/state/handoffs/chains/` — one directory per active chain.
-2. Read each `chains/<id>/SESSION_LOG.md` frontmatter (`updated_at`,
-   `workspaces`) and the Current State's Active work line.
-3. **Exactly one chain exists:** don't make the operator name a path —
+1. Run:
+
+       ~/.claude/hooks/handoff-tools/.venv/bin/python \
+         ~/.claude/hooks/handoff-tools/session_log.py discover \
+         --state-root ~/.local/state/handoffs [--max-age-days 7] [--repo-dir <repo>]
+
+   By default this returns only fresh chains (`<= 7` days old, newest first),
+   auto-resolving any fresher maintained in-repo mirror
+   (`<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md`), alongside
+   `stale_count` and age `buckets`. Pass `--include-stale` only when
+   explicitly searching archived/historical chains.
+2. Inspect each returned chain's `chain_key`, `source`, `updated_at`,
+   `age_days`, `workspaces`, and `active_work`.
+3. **Exactly one fresh chain exists:** don't make the operator name a path —
    state the resume plan from that chain directly (reader protocol steps
-   2–5), same as if its pointer had been handed to you explicitly.
-4. **Multiple chains:** list them briefly (chain id, `updated_at`, Active
-   work) and ask the operator which one — this is information the state
-   directory doesn't answer, so asking here doesn't violate rule 5.
-5. **No chains exist:** legitimately fresh state — say so, don't
-   fabricate a workspace to resume.
+   2–5), citing its `source` and `canonical_path`, same as if its pointer
+   had been handed to you explicitly.
+4. **Multiple fresh chains:** list them briefly (`chain_key`, `updated_at`,
+   `source`, `active_work`) and ask the operator which one — this is
+   information the state directory doesn't answer, so asking here doesn't
+   violate rule 5.
+5. **No fresh chains exist:** say so (noting `stale_count` if older chains
+   exist) and don't fabricate a workspace to resume.
 
 ## Writer protocol (before handoff, at session end, after major state changes)
 
