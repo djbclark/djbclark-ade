@@ -17,11 +17,12 @@
 set -uo pipefail
 
 timeout=1200
+timeout_note=' (default; pass --timeout <seconds> for longer background waits)'
 match=
 nonempty=
 while [ $# -gt 0 ]; do
   case "$1" in
-  --timeout) timeout="${2:-}"; shift 2 ;;
+  --timeout) timeout="${2:-}"; timeout_note=; shift 2 ;;
   --match) match="${2:-}"; shift 2 ;;
   --nonempty) nonempty=1; shift ;;
   --) shift; break ;;
@@ -42,7 +43,7 @@ if [ "$dir" = / ]; then
 fi
 [ -d "$dir" ] || { echo "wait-file: directory '$dir' does not exist, so '$path' never will" >&2; exit 2; }
 
-echo "wait-file: waiting up to ${timeout}s for $path${match:+ to match /$match/}" >&2
+echo "wait-file: waiting up to ${timeout}s${timeout_note} for $path${match:+ to match /$match/}" >&2
 ready() {
   if [ -n "$match" ]; then
     [ -f "$path" ] && ggrep -qE -- "$match" "$path"

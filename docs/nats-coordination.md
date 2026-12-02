@@ -121,6 +121,32 @@ intact. Explicit `inbox read` / `inbox dispose` with current snapshot/authority
 read or process retained reports. `artifact read` verifies and returns bytes as
 base64 for caller materialization; a local path alone is never an artifact ref.
 
+### Pull and acknowledge reports as the current lead
+
+Run `bin/ade-coord inbox pull` from the enrolled lead session to use the role
+associated with `PASEO_AGENT_ID`. Empty or whitespace-only stdin and interactive
+stdin use an empty request. To select a role or set options, pipe a JSON object:
+
+```bash
+printf '%s\n' '{"role_id":"lead_ops","limit":10,"dry_run":true}' | bin/ade-coord inbox pull
+printf '%s\n' '{"role_id":"lead_ops","message_id":"REPORT_ID","disposition":"processed"}' | bin/ade-coord inbox ack
+```
+
+Both commands resolve an omitted `role_id` from `ADE_COORD_ROLE` or the session's
+enrolled role, in that order, and verify current local ownership. Pull accepts
+an optional positive integer `limit` and boolean `dry_run` (default `false`).
+Dry-run skips recording intake receipts. Find each report's
+`message_id` and `payload.sender` under `result.messages[].record.report`.
+Ack requires a JSON object with `message_id` and accepts `disposition`
+(default `"processed"`, or `"rejected"` to reject a report, including one in quarantine).
+
+For enrolled `completion-notice --lead-ack`, including with `--disk-only`, pass
+the report's `message_id` as `--msg-id`. You can omit `--msg-id` when exactly one
+pending report belongs to `--worker` (or the `--sender` fallback). If there is no
+match or more than one, pull the inbox and choose the explicit report ID.
+An explicit ID must belong to that worker. Legacy acknowledgements require
+the ID from the worker's completion notice.
+
 Use the whole `role get` response's `result` as the snapshot, preserving both
 `record` and `revision`. Authority contains `owner`, `ownership_epoch`, and
 `generation` from `snapshot.record`, plus `revision` from `snapshot.revision`.

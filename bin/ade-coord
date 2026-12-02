@@ -40,13 +40,17 @@ CoordinationError = _coord().CoordinationError
 try:
     if len(sys.argv) != 3:
         raise CoordinationError("COMMAND_PAIR_REQUIRED")
+    command = " ".join(sys.argv[1:])
     try:
-        request = json.load(sys.stdin)
+        if command == "inbox pull":
+            payload = "" if sys.stdin.isatty() else sys.stdin.read()
+            request = json.loads(payload) if payload.strip() else {}
+        else:
+            request = json.load(sys.stdin)
     except json.JSONDecodeError:
         raise CoordinationError("INVALID_JSON_REQUEST") from None
     if not isinstance(request, dict):
         raise CoordinationError("JSON_OBJECT_REQUIRED")
-    command = " ".join(sys.argv[1:])
     if command == "role get" and not isinstance(request.get("role_id"), str):
         raise CoordinationError("ROLE_ID_REQUIRED")
     if command in ("inbox list", "inbox read", "inbox intake", "inbox dispose"):
@@ -97,5 +101,12 @@ try:
         result = run_managed(request) if command == "job run" else call(command, request)
     print(json.dumps({"ok": True, "result": result}))
 except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes an opaque JSON error code, never a traceback
-    print(json.dumps({"ok": False, "error": {"code": str(error) if isinstance(error, CoordinationError) else "UNKNOWN"}}))
+    code = str(error) if isinstance(error, CoordinationError) else "UNKNOWN"
+    details = {"code": code}
+    if sys.argv[1:] == ["inbox", "pull"]:
+        if code == "ROLE_ID_REQUIRED":
+            details["hint"] = 'Run from the enrolled lead session or pipe JSON with "role_id".'
+        elif code == "ENROLLMENT_REQUIRED":
+            details["hint"] = "Run from an enrolled lead environment with ADE coordination configured."
+    print(json.dumps({"ok": False, "error": details}))
     sys.exit(1)

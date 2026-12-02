@@ -349,4 +349,9 @@ Before committing or pushing a changelog fragment whose bullets carry real PR nu
 
 ## Opt-in NATS coordination
 
+For an enrolled lead, get the report `message_id` from
+[`ade-coord inbox pull`](../../docs/nats-coordination.md#pull-and-acknowledge-reports-as-the-current-lead)
+before passing it to `--lead-ack --msg-id`. Omit `--msg-id` only when the worker
+has exactly one pending report.
+
 For explicitly enrolled NATS roles, completion-notice persists stable-ID reports and artifacts; --lead-ack records durable ADE intake plus disk projection and suppresses routine model prompt ack. Processed requires explicit inbox disposition under current authority. See [coordination contract](../../docs/nats-coordination.md); unenrolled paths retain the existing receipt policy.

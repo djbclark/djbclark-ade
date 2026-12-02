@@ -7,7 +7,7 @@ Worker commands:
   completion-notice --check-ack DONE_PATH [--msg-id ID] [--timeout SECONDS]
 
 Lead commands:
-  completion-notice --lead-ack --worker ID --msg-id ID --done DONE_PATH [--disk-only] [--timeout SECONDS] [--post-ack-timeout SECONDS | --no-wait-post-ack] [--paseo PATH]
+  completion-notice --lead-ack --worker ID [--msg-id ID] --done DONE_PATH [--disk-only] [--timeout SECONDS] [--post-ack-timeout SECONDS | --no-wait-post-ack] [--paseo PATH]
 
 A finished delegated slice tells its requester once, instead of waiters polling (queue carried item 5,
 docs/dispatch-footer.md rule 22, docs/orchestration-practices.md §5a). The required message shape is:
@@ -375,7 +375,7 @@ def wait_for_post_ack_idle(
 def lead_ack(
     *,
     worker: str,
-    msg_id: str,
+    msg_id: str | None = None,
     done: str | None = None,
     timeout: float = 30.0,
     paseo: str = "paseo",
@@ -397,12 +397,24 @@ def lead_ack(
     try:
         durable = intake(worker, msg_id)
     except CoordinationError as error:
-        return 4, {"status": "failed", "error": str(error), "processed": False}
+        code = str(error)
+        result = {"status": "failed", "error": code, "processed": False}
+        if code in {"REPORT_SENDER_MISMATCH", "REPORT_NOT_FOUND", "REPORT_SENDER_AMBIGUOUS", "INVALID_TOKEN"}:
+            result.update(
+                worker=worker,
+                msg_id=msg_id,
+                hint="Use --msg-id with the ADE coord report message_id for this worker from "
+                "ade-coord inbox pull (slice labels are unsupported).",
+            )
+        return 4, result
     if durable is not None:
         if done:
-            durable["ack_file"] = write_ack_file(done, worker=worker, msg_id=msg_id)
+            durable["ack_file"] = write_ack_file(done, worker=worker, msg_id=durable["msg_id"])
             durable["routes"].append("disk")
         return 0, durable
+
+    if not msg_id:
+        return 2, {"status": "failed", "error": "--msg-id is required for legacy --lead-ack"}
 
     if not disk_only:
         _, archived = inspect_agent(worker, paseo=paseo)
@@ -556,7 +568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--report", help="optional absolute report path as a third done-field")
     p.add_argument("--sender", default=os.environ.get("PASEO_AGENT_ID", ""),
                    help="this slice's agent id for the named ack (default: $PASEO_AGENT_ID)")
-    p.add_argument("--msg-id", help="unique message id (default: auto-generated uuid4 hex)")
+    p.add_argument("--msg-id", help="message ID (enrolled --lead-ack: ADE coord report message_id, "
+                   "or omit to find a unique pending report for --worker)")
     p.add_argument("--argv", action="store_true",
                    help="with --print, also print the paseo send argv as one JSON line after the message")
 
@@ -597,8 +610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not worker:
             sys.stderr.write("completion-notice: --worker (or $PASEO_AGENT_ID) is required for --lead-ack\n")
             return 2
-        if not args.msg_id:
-            sys.stderr.write("completion-notice: --msg-id is required for --lead-ack\n")
+        if args.msg_id == "":
+            sys.stderr.write("completion-notice: --msg-id must be non-empty\n")
             return 2
         if not args.done:
             sys.stderr.write("completion-notice: --done is required for --lead-ack\n")
