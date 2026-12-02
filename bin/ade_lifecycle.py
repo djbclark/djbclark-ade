@@ -80,6 +80,18 @@ WORK_PROFILE_MAX_EFFORT: dict[str, str] = {
 }
 
 EFFORT_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "max": 4, "ultracode": 4}
+LEAD_MIN_EFFORT = "high"
+
+
+def is_lead_role(role: str | None) -> bool:
+    """True when `role` designates a session lead (`lead`, `*-lead`, `*_lead`, `lead-*`, `lead_*`)."""
+    if not isinstance(role, str):
+        return False
+    cleaned = role.strip().lower()
+    if not cleaned:
+        return False
+    tokens = [t for t in re.split(r"[-_]+", cleaned) if t]
+    return bool(tokens and (tokens[0] == "lead" or tokens[-1] == "lead"))
 
 # Frontier-only model markers that MUST NEVER be automatically selected or inherited on handoff.
 FRONTIER_MODEL_MARKERS = ("astra", "fable")
@@ -194,10 +206,24 @@ COST_TIER_RANK: dict[str, int] = {
 }
 
 
-def cap_thinking_for_profile(thinking: str | None, work_profile: str) -> str | None:
-    """Cap an explicit router reasoning effort for `work_profile`; never fabricates effort when omitted."""
+def cap_thinking_for_profile(
+    thinking: str | None,
+    work_profile: str,
+    *,
+    role: str | None = None,
+) -> str | None:
+    """Bound an explicit router reasoning effort for `work_profile` (enforcing `high` floor for leads).
+
+    Never fabricates effort when omitted (`thinking is None`, e.g. modeless Pi providers).
+    """
     if thinking is None or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
         return None
+    if is_lead_role(role):
+        cur_r = EFFORT_RANK.get(thinking.lower())
+        min_r = EFFORT_RANK[LEAD_MIN_EFFORT]
+        if cur_r is not None and cur_r < min_r:
+            return LEAD_MIN_EFFORT
+        return thinking
     max_eff = WORK_PROFILE_MAX_EFFORT.get(work_profile)
     if not max_eff:
         return thinking
@@ -376,6 +402,7 @@ def evaluate_handoff_route(
     """
     if work_profile not in VALID_WORK_PROFILES:
         raise ValueError(f"unsupported work_profile: {work_profile!r}")
+    lead_floor = is_lead_role(role)
     kinds = WORK_PROFILE_ROUTE_KINDS[work_profile]
     if not kinds:
         return {
@@ -383,9 +410,14 @@ def evaluate_handoff_route(
             "eligible": False,
             "selected": None,
             "stepped_down_cost": False,
+            "lead_floor_applied": lead_floor,
             "candidates_evaluated": [],
             "reason": "no-route-needed-for-done-profile",
         }
+    if lead_floor:
+        # Operator ruling (2026-12-01, home rule 32): a lead makes merge, adversary, and install
+        # judgments and must never step down below judgment / high effort regardless of work_profile.
+        kinds = ("judgment",)
 
     route_script = str(Path(__file__).resolve().with_name("route_agent.py"))
     run_fn = runner or subprocess.run
@@ -415,6 +447,7 @@ def evaluate_handoff_route(
             "eligible": False,
             "selected": None,
             "stepped_down_cost": False,
+            "lead_floor_applied": lead_floor,
             "candidates_evaluated": [],
             "reason": f"role-{role}-has-no-accepted-pools",
         }
@@ -513,7 +546,7 @@ def evaluate_handoff_route(
                 excluded.add(svc_name)
                 continue
             target_provider, target_model, routed_effort = parsed
-            target_thinking = cap_thinking_for_profile(routed_effort, work_profile)
+            target_thinking = cap_thinking_for_profile(routed_effort, work_profile, role=role)
 
             if role_allowed is not None and svc_name not in role_allowed:
                 evaluated.append({
@@ -626,6 +659,7 @@ def evaluate_handoff_route(
                 "eligible": True,
                 "selected": selected,
                 "stepped_down_cost": stepped_down,
+                "lead_floor_applied": lead_floor,
                 "candidates_evaluated": evaluated,
                 "reason": (
                     f"selected {target_provider}/{target_model}"
@@ -641,6 +675,7 @@ def evaluate_handoff_route(
         "eligible": False,
         "selected": None,
         "stepped_down_cost": False,
+        "lead_floor_applied": lead_floor,
         "candidates_evaluated": evaluated,
         "reason": reason,
     }

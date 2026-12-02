@@ -1303,4 +1303,207 @@ def test_1164_service_lifecycle_probes_non_claude_and_strict_unreadable_claims(t
             os.chmod(bad_claims, 0o700)
 
 
+def test_is_lead_role_and_effort_floor():
+    """Operator ruling 2026-12-01: lead roles never cap below high effort; workers still step down."""
+    for lead_r in ("lead", "LEAD", "secretspec-lead", "techno-euphora-lead", "lead_djbclark-ade", "repo_lead"):
+        assert alc.is_lead_role(lead_r) is True
+        assert alc.cap_thinking_for_profile("low", "external_waits", role=lead_r) == "high"
+        assert alc.cap_thinking_for_profile("medium", "coordination", role=lead_r) == "high"
+        assert alc.cap_thinking_for_profile("high", "external_waits", role=lead_r) == "high"
+        assert alc.cap_thinking_for_profile("max", "external_waits", role=lead_r) == "max"
+        assert alc.cap_thinking_for_profile(None, "external_waits", role=lead_r) is None
+    for non_lead in (None, "", "worker", "adversary", "leader", "leadtime"):
+        assert alc.is_lead_role(non_lead) is False
+        assert alc.cap_thinking_for_profile("high", "external_waits", role=non_lead) == "low"
+
+
+def test_lead_handoff_routing_never_steps_down_to_bulk_or_low_effort(tmp_path):
+    """Regression (handoff-00ea5352): a lead with work_profile=external_waits forces judgment + high."""
+    seen_lead_kinds: list[str] = []
+
+    def lead_planner(kind, excluded):
+        seen_lead_kinds.append(kind)
+        if kind == "bulk":
+            return {"stale": False, "slices": [{"service": "claude", "agent": "claude", "model": "haiku --effort low", "remaining": 50.0}]}
+        if kind == "judgment":
+            return {"stale": False, "slices": [{"service": "claude", "agent": "claude", "model": "opus --effort medium", "remaining": 50.0}]}
+        return {"stale": False, "slices": []}
+
+    snap = {"claude": {"remaining": 50.0, "window": "5h"}}
+    for profile in ("external_waits", "coordination", "routine_code"):
+        seen_lead_kinds.clear()
+        ev = alc.evaluate_handoff_route(
+            profile,
+            cwd=tmp_path,
+            lead_id="00ea5352-4801-4c64-8e47-8260048a8ade",
+            current_provider="claude",
+            current_model="opus",
+            current_thinking="high",
+            role="lead",
+            route_planner=lead_planner,
+            quota_snapshot=snap,
+        )
+        assert ev["eligible"] is True
+        assert ev["lead_floor_applied"] is True
+        assert seen_lead_kinds == ["judgment"]
+        assert ev["selected"]["kind"] == "judgment"
+        assert ev["selected"]["model"] == "opus"
+        assert ev["selected"]["thinking"] == "high"
+
+    # Workers still step down cleanly under external_waits.
+    seen_worker_kinds: list[str] = []
+
+    def worker_planner(kind, excluded):
+        seen_worker_kinds.append(kind)
+        return {"stale": False, "slices": [{"service": "claude", "agent": "claude", "model": "haiku --effort low", "remaining": 50.0}]}
+
+    ev_worker = alc.evaluate_handoff_route(
+        "external_waits",
+        cwd=tmp_path,
+        lead_id="11111111-1111-4111-8111-111111111111",
+        role="worker",
+        route_planner=worker_planner,
+        quota_snapshot=snap,
+    )
+    assert ev_worker["eligible"] is True
+    assert ev_worker["lead_floor_applied"] is False
+    assert seen_worker_kinds == ["bulk"]
+    assert ev_worker["selected"]["model"] == "haiku"
+    assert ev_worker["selected"]["thinking"] == "low"
+
+
+def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_path, monkeypatch):
+    """handoff() must inherit ade.role=lead from chain_identity before calling evaluate_handoff_route."""
+    origin = "fbd0d8b0-407c-4c93-9387-2e01e7c0cc50"
+    pred = "00ea5352-4801-4c64-8e47-8260048a8ade"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    state_dir.mkdir()
+    paseo_home.mkdir()
+    chk = tmp_path / "checkpoint.md"
+    chk.write_text("# checkpoint\n", encoding="utf-8")
+
+    # Seed predecessor's chain record carrying ade.role=lead (matching handoff-00ea5352).
+    (state_dir / f"handoff-{origin}.json").write_text(
+        json.dumps({
+            "kind": "handoff",
+            "home": str(paseo_home),
+            "predecessor": origin,
+            "successor": pred,
+            "status": "finished",
+            "identity": {"labels": {"ade.chain": origin, "ade.role": "lead"}},
+        }),
+        encoding="utf-8",
+    )
+
+    captured: dict[str, object] = {}
+
+    def fake_eval(work_profile, **kwargs):
+        captured["work_profile"] = work_profile
+        captured["role"] = kwargs.get("role")
+        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": "stop-for-test"}
+
+    monkeypatch.setattr(alc, "evaluate_handoff_route", fake_eval)
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": pred, "Provider": "claude", "Model": "opus", "Thinking": "high",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "idle",
+                    "Archived": False, "PendingPermissions": [], "Labels": {},
+                }),
+                stderr="",
+            )
+        if "workspace" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([{"id": "wks_0123456789abcdef"}]), stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": pred, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef", "PASEO_HOME": str(paseo_home)},
+    )
+    with pytest.raises(ass.SessionError, match="stop-for-test"):
+        svc.handoff(
+            checkpoint=chk,
+            quiesced=True,
+            work_profile="external_waits",
+            allow_public_checkpoint=True,
+        )
+    assert captured == {"work_profile": "external_waits", "role": "lead"}
+
+
+def test_handoff_reads_gen1_disk_labels_and_falls_back_past_malformed_label(tmp_path, monkeypatch):
+    """Gen-1 disk-labeled lead (no chain record, inspect omits Labels) must preserve ade.role=lead."""
+    pred = "12345678-1234-4123-8123-123456789abc"
+    origin = "87654321-4321-4321-8321-cba987654321"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    agent_dir = paseo_home / "agents" / "wks_0123456789abcdef"
+    state_dir.mkdir()
+    agent_dir.mkdir(parents=True)
+    chk = tmp_path / "checkpoint.md"
+    chk.write_text("# checkpoint\n", encoding="utf-8")
+
+    # 1. Gen-1 lead: ade.role=lead lives only on disk in $PASEO_HOME/agents/<wks>/<pred>.json.
+    (agent_dir / f"{pred}.json").write_text(
+        json.dumps({"id": pred, "labels": {"ade.role": "lead"}}),
+        encoding="utf-8",
+    )
+
+    captured: list[object] = []
+
+    def fake_eval(work_profile, **kwargs):
+        captured.append(kwargs.get("role"))
+        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": "stop-for-test"}
+
+    monkeypatch.setattr(alc, "evaluate_handoff_route", fake_eval)
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": pred, "Provider": "claude", "Model": "opus", "Thinking": "high",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "idle",
+                    "Archived": False, "PendingPermissions": [],
+                }),
+                stderr="",
+            )
+        if "workspace" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([{"id": "wks_0123456789abcdef"}]), stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": pred, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef", "PASEO_HOME": str(paseo_home)},
+    )
+    with pytest.raises(ass.SessionError, match="stop-for-test"):
+        svc.handoff(checkpoint=chk, quiesced=True, work_profile="external_waits", allow_public_checkpoint=True)
+    assert captured == ["lead"]
+
+    # 2. Malformed disk label falls through cleanly to valid chain_role instead of short-circuiting to None.
+    (agent_dir / f"{pred}.json").write_text(
+        json.dumps({"id": pred, "labels": {"ade.role": "bad role with spaces!!!"}}),
+        encoding="utf-8",
+    )
+    (state_dir / f"handoff-{origin}.json").write_text(
+        json.dumps({
+            "kind": "handoff",
+            "home": str(paseo_home),
+            "predecessor": origin,
+            "successor": pred,
+            "status": "finished",
+            "identity": {"labels": {"ade.chain": origin, "ade.role": "secretspec-lead"}},
+        }),
+        encoding="utf-8",
+    )
+    captured.clear()
+    with pytest.raises(ass.SessionError, match="stop-for-test"):
+        svc.handoff(checkpoint=chk, quiesced=True, work_profile="external_waits", allow_public_checkpoint=True)
+    assert captured == ["secretspec-lead"]
+
+
+
 

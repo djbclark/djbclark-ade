@@ -1759,12 +1759,22 @@ class Service:
                 # answered WORKSPACE_NOT_FOUND and the helper hid it. Decided: a successor is a new
                 # lead in its own placement, so a vanished workspace is replaced, not a reason to refuse.
                 placement = 'existing' if self.workspace_exists(workspace) else 'new-local'
-            src_labels = source.get('Labels') if isinstance(source.get('Labels'), dict) else {}
-            raw_role = explicit_role or src_labels.get('ade.role')
+            src_labels = self._merged_labels(predecessor, source)
+            chain_id = self.chain_identity(predecessor)
+            chain_labels = (
+                chain_id.get('labels')
+                if isinstance(chain_id, dict) and isinstance(chain_id.get('labels'), dict)
+                else {}
+            )
+            chain_role = chain_labels.get('ade.role') or (chain_id.get('role') if isinstance(chain_id, dict) else None)
             effective_role = None
-            if isinstance(raw_role, str) and raw_role.strip():
-                with contextlib.suppress(SessionError):
-                    effective_role = role_ident(raw_role)
+            for cand_role in (explicit_role, src_labels.get('ade.role'), chain_role):
+                if isinstance(cand_role, str) and cand_role.strip():
+                    try:
+                        effective_role = role_ident(cand_role)
+                        break
+                    except SessionError:
+                        continue
             route = (
                 (self.route_successor(route_kind, excluded, cwd, role=effective_role)
                  if effective_role else self.route_successor(route_kind, excluded, cwd))
