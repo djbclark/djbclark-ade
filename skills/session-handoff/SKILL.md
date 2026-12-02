@@ -82,11 +82,15 @@ read.
    non-symlink, git-tracked, clean mirror files in owned workspaces whose
    `origin` remote is host-anchored to an explicit trusted `(host, owner)`
    pair (`github.com/{djbclark,frdminc}`, `forgejo.mit.edu/djbclark`,
-   `https`/`ssh`/SCP only) on a non-detached, non-`refs/pull/` branch whose
-   `branch.<b>.{remote,pushRemote}` resolve to a trusted remote and whose
-   `HEAD:<rel>` blob matches a verified `refs/remotes/origin/*` upstream
-   (`@{upstream}:<rel>`) are preferred; unverified or fork-PR checkouts fall
-   back to `state_root` with a warning.
+   `https`/`ssh`/SCP only; extensible via `--trusted-mirror-owner` or
+   `ADE_TRUSTED_MIRROR_OWNERS` as `host/owner` or bare GitHub `owner`) on a
+   non-detached branch whose `branch.<b>.merge` starts with `refs/heads/`,
+   whose `remote.origin.fetch` refspecs all source from `refs/heads/`, whose
+   `branch.<b>.{remote,pushRemote}` and `remote.pushDefault` resolve to a
+   trusted remote, and whose on-disk file hash, `HEAD:<rel>`, and verified
+   `refs/remotes/origin/*` upstream (`@{upstream}:<rel>`) all match identically
+   are preferred; unverified or fork-PR checkouts fall back to `state_root`
+   with a warning.
    Any git-head drift or `age_stale: true` demotes the file from briefing
    to lead — verify its claims against the repo before trusting them.
    The helper does all of this mechanically and prefers a fresher

@@ -598,6 +598,40 @@ def test_1183_untrusted_mirrors_are_rejected(state, tmp_path):
     o_git = _setup("gitplain", origin_url="git://github.com/djbclark/gitplain.git")
     assert o_git["source"] == "state_root" and any("plaintext" in w for w in o_git["warnings"])
 
+    # 13. Opus R3 N1: custom PR-fetch refspec (+refs/pull/*/head:refs/remotes/origin/pr/*) + tracking checkout -> rejected!
+    ck_prspec = "c-prspec"
+    s_prspec = state / "chains" / ck_prspec
+    _write_raw_log(s_prspec / "SESSION_LOG.md", updated_at=old_ts, chain=ck_prspec,
+                   repo_name="prspec", ws_dir="/remote/prspec", active_work="STATE COPY")
+    r_prspec = _make_mirror_repo(src_root / "prspec", origin_url="https://github.com/djbclark/prspec.git")
+    m_prspec = r_prspec / "agents" / "state" / "handoffs" / ck_prspec / "SESSION_LOG.md"
+    _write_raw_log(m_prspec, updated_at=fresh_ts, chain=ck_prspec, repo_name="prspec",
+                   ws_dir="/remote/prspec", active_work="PR REFSPEC ATTACK")
+    _commit_mirror(r_prspec, m_prspec, set_upstream=False)
+    head_sha = subprocess.run(["git", "-C", str(r_prspec), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "-C", str(r_prspec), "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*"], check=True)
+    subprocess.run(["git", "-C", str(r_prspec), "update-ref", "refs/remotes/origin/pr/5", head_sha], check=True)
+    subprocess.run(["git", "-C", str(r_prspec), "checkout", "-q", "-t", "origin/pr/5"], check=True)
+    o_prspec = json.loads(run(["read", "--state-root", str(state), "--dir", str(s_prspec), "--src-root", str(src_root)]).stdout)
+    assert o_prspec["source"] == "state_root" and any("non-branch refspec" in w for w in o_prspec["warnings"])
+
+    # 14. Opus R3 III 1b: skip-worktree working-tree edit -> rejected by on-disk blob hash check!
+    ck_skip = "c-skipwt"
+    s_skip = state / "chains" / ck_skip
+    _write_raw_log(s_skip / "SESSION_LOG.md", updated_at=old_ts, chain=ck_skip,
+                   repo_name="skipwt", ws_dir="/remote/skipwt", active_work="STATE COPY")
+    r_skip = _make_mirror_repo(src_root / "skipwt", origin_url="https://github.com/djbclark/skipwt.git")
+    m_skip = r_skip / "agents" / "state" / "handoffs" / ck_skip / "SESSION_LOG.md"
+    _write_raw_log(m_skip, updated_at=old_ts, chain=ck_skip, repo_name="skipwt",
+                   ws_dir="/remote/skipwt", active_work="CLEAN COMMITTED")
+    _commit_mirror(r_skip, m_skip, set_upstream=True)
+    rel_skip = m_skip.relative_to(r_skip).as_posix()
+    subprocess.run(["git", "-C", str(r_skip), "update-index", "--skip-worktree", "--", rel_skip], check=True)
+    _write_raw_log(m_skip, updated_at=fresh_ts, chain=ck_skip, repo_name="skipwt",
+                   ws_dir="/remote/skipwt", active_work="SKIP WORKTREE EDIT")
+    o_skip = json.loads(run(["read", "--state-root", str(state), "--dir", str(s_skip), "--src-root", str(src_root)]).stdout)
+    assert o_skip["source"] == "state_root" and any("does not match trusted origin upstream" in w for w in o_skip["warnings"])
+
 
 def test_1183_rejects_invalid_max_age_days(state):
     for bad in ("-1", "inf", "nan"):

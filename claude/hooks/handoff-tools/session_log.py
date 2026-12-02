@@ -244,10 +244,22 @@ def _trusted_mirror_pairs(extra: list[str] | None = None) -> frozenset[tuple[str
 
 
 def _remote_spec_is_trusted(root: Path, remote_spec: str, trusted_pairs: frozenset[tuple[str, str]]) -> bool:
-    """Check a branch remote value (remote name or direct URL as written by `gh pr checkout`) against `trusted_pairs`."""
+    """Check a branch remote value (named remote first, else direct URL as written by `gh pr checkout`) against `trusted_pairs`."""
     spec = remote_spec.strip()
     if not spec or spec == ".":
         return False
+    # Resolve named remote section first so a local remote named like a trusted URL cannot mask an evil url (Opus R3 III 1a).
+    has_named = subprocess.run(
+        ["git", "-C", str(root), "config", "--get", f"remote.{spec}.url"],
+        capture_output=True, text=True, check=False,
+    )
+    if has_named.returncode == 0:
+        try:
+            resolved_url = run_git(root, "remote", "get-url", "--", spec)
+        except subprocess.CalledProcessError:
+            return False
+        parsed = _parse_trusted_remote(resolved_url)
+        return parsed is not None and parsed in trusted_pairs
     parsed = _parse_trusted_remote(spec)
     if parsed is not None:
         return parsed in trusted_pairs
@@ -257,6 +269,26 @@ def _remote_spec_is_trusted(root: Path, remote_spec: str, trusted_pairs: frozens
         return False
     parsed = _parse_trusted_remote(resolved_url)
     return parsed is not None and parsed in trusted_pairs
+
+
+def _origin_fetch_refspecs_heads_only(root: Path) -> tuple[bool, str]:
+    """Require at least one `remote.origin.fetch` refspec and require every non-negative source to stay under `refs/heads/`."""
+    res = subprocess.run(
+        ["git", "-C", str(root), "config", "--get-all", "remote.origin.fetch"],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0:
+        return False, "origin has no verifiable remote.origin.fetch refspec"
+    specs = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not specs:
+        return False, "origin has empty remote.origin.fetch refspecs"
+    for spec in specs:
+        if spec.startswith("^"):
+            continue
+        lhs = spec.split(":", 1)[0].lstrip("+")
+        if not lhs.startswith("refs/heads/"):
+            return False, f"remote.origin.fetch includes non-branch refspec {spec!r}"
+    return True, "ok"
 
 
 def _verify_mirror_trust(
@@ -308,7 +340,8 @@ def _verify_mirror_trust(
     )
     if mrg.returncode not in (0, 1):
         return False, "unreadable branch merge config"
-    if mrg.returncode == 0 and mrg.stdout.strip().startswith("refs/pull/"):
+    merge_ref = mrg.stdout.strip() if mrg.returncode == 0 else ""
+    if merge_ref.startswith("refs/pull/"):
         return False, f"branch {branch!r} tracks a pull-request ref"
 
     # Opus R2 F1: reject fork-PR checkouts where gh sets branch.<b>.remote / pushRemote to the fork URL.
@@ -332,6 +365,13 @@ def _verify_mirror_trust(
     if up.returncode != 0 or not up.stdout.strip().startswith("refs/remotes/origin/"):
         return False, f"branch {branch!r} has no verified refs/remotes/origin/ upstream"
 
+    # Opus R3 N1: positive refs/heads/ allowlist on both branch.<b>.merge and every remote.origin.fetch refspec.
+    if not merge_ref.startswith("refs/heads/"):
+        return False, f"branch {branch!r} merge ref is not under refs/heads/"
+    fetch_ok, fetch_why = _origin_fetch_refspecs_heads_only(root)
+    if not fetch_ok:
+        return False, fetch_why
+
     rel = mirror.relative_to(root).as_posix()
     tracked = subprocess.run(
         ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
@@ -346,7 +386,11 @@ def _verify_mirror_trust(
     if dirty.returncode != 0 or dirty.stdout.strip():
         return False, "mirror file has uncommitted working-tree modifications"
 
-    # Verify the exact mirror blob at HEAD matches the trusted origin upstream ref.
+    # Verify the working-tree file hash, HEAD:<rel>, and @{upstream}:<rel> are all identical blobs (closes skip-worktree too).
+    disk_blob = subprocess.run(
+        ["git", "-C", str(root), "hash-object", "--", str(mirror)],
+        capture_output=True, text=True, check=False,
+    )
     head_blob = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--verify", f"HEAD:{rel}"],
         capture_output=True, text=True, check=False,
@@ -356,9 +400,11 @@ def _verify_mirror_trust(
         capture_output=True, text=True, check=False,
     )
     if (
-        head_blob.returncode != 0
+        disk_blob.returncode != 0
+        or head_blob.returncode != 0
         or up_blob.returncode != 0
         or not head_blob.stdout.strip()
+        or disk_blob.stdout.strip() != head_blob.stdout.strip()
         or head_blob.stdout.strip() != up_blob.stdout.strip()
     ):
         return False, "mirror blob does not match trusted origin upstream ref"
@@ -1020,7 +1066,8 @@ def main() -> int:
     parser.add_argument("--no-repo-mirror", action="store_true",
                         help="disable maintained in-repo mirror resolution and read state-root only")
     parser.add_argument("--trusted-mirror-owner", action="append", default=[],
-                        help="additional trusted git origin owner allowed for in-repo mirrors (repeatable)")
+                        help="additional trusted mirror entry as `host/owner` or bare GitHub `owner` "
+                             "(repeatable; also via comma-separated ADE_TRUSTED_MIRROR_OWNERS)")
     parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS,
                         help=f"freshness threshold in days for read/discover (default: {DEFAULT_MAX_AGE_DAYS:g})")
     parser.add_argument("--strict-fresh", action="store_true",
