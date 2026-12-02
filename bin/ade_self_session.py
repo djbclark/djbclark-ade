@@ -47,8 +47,8 @@ class NativeError(SessionError):
 # Codes Paseo's `agent run` raises BEFORE it contacts the daemon or creates anything (adversary, ss-49: the catch-all
 # `AGENT_CREATE_FAILED`, `UNKNOWN_ERROR`, `DAEMON_*` and a failed initial prompt can follow a created agent, so a code
 # alone is no proof). Checked against Paseo da7e3d94 (`runRunCommand`, packages/cli/src/commands/agent/run.ts): re-verify on a
-# Paseo upgrade. WORKSPACE_NOT_FOUND stays `creation-unknown` in practice: `--workspace` prints a text line before the
-# multi-line envelope and `parse_envelope` reads none after a text line (pre-existing). Only these make a refusal definite; every other code stays `creation-unknown`.
+# Paseo upgrade. Other explicit codes require reconciliation even if the initial token lookup would
+# find no agent. A code-less nonzero exit also needs positive token absence.
 PRE_CREATE_REFUSAL_CODES = frozenset((
     'INVALID_OPTIONS', 'INVALID_LABEL', 'INVALID_ENV', 'MISSING_PROMPT', 'INVALID_THINKING_OPTION', 'INVALID_TIMEOUT',
     'MISSING_PROVIDER', 'INVALID_PROVIDER', 'INVALID_MODEL', 'CONFLICTING_MODEL_OPTIONS', 'WORKSPACE_NOT_FOUND',
@@ -200,6 +200,22 @@ def native_error_record(op, error):
         return dict(error.info)
     return {'op': op, 'code': None, 'message': bounded(str(error), MESSAGE_LIMIT), 'rc': None,
             'stderr_tail': ''}
+
+
+def _can_close_as_creation_refused(native_error):
+    """True only when `agent run` exited nonzero with pre-create or code-less refusal evidence.
+
+    Timeouts (`rc is None`), signal exits (`rc < 0`), malformed success receipts (`rc == 0` or `None`),
+    and unknown nonzero error codes stay fail-closed in `creation-unknown` so reconcile cannot close an
+    in-flight creation and spawn a duplicate successor.
+    """
+    if not isinstance(native_error, dict) or native_error.get('op') != 'agent run':
+        return False
+    code = native_error.get('code')
+    rc = native_error.get('rc')
+    if code in PRE_CREATE_REFUSAL_CODES:
+        return True
+    return code in (None, '') and type(rc) is int and rc > 0
 
 
 def ident(value: str) -> str:
@@ -781,8 +797,8 @@ class Service:
         self.sleep = sleep or time.sleep
         self.progress = progress or (lambda message: None)
 
-    def native(self, *args, detached=False):
-        env = dict(self.env)
+    def native(self, *args, detached=False, env_overrides=None):
+        env = {**self.env, **(env_overrides or {})}
         if detached:
             for key in ('PASEO_AGENT_ID', 'PASEO_AGENT_CWD', 'PASEO_WORKSPACE_ID'):
                 env.pop(key, None)
@@ -1084,7 +1100,26 @@ class Service:
         write_atomic(target, data)
         return str(target), digest(data)
 
-    def mode_plan(self, source, requested=None, *, target_provider=None, explicit_pi_model=None):
+    def validate_target_model(self, provider, model):
+        try:
+            rows = self.native('provider', 'models', provider)
+        except SessionError as error:
+            raise SessionError(f'cannot read Paseo model catalog for {provider}: {error}') from error
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get('id'), str) or not row['id']
+            for row in rows
+        ):
+            raise SessionError(f'malformed Paseo model catalog for {provider}')
+        ids = {row['id'] for row in rows}
+        if model in ids or resolve_model_alias(provider, model) in ids:
+            return
+        if provider == 'pi' and sum(mid.endswith('/' + model) for mid in ids) > 1:
+            raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
+        raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')
+
+    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+        if target_model is None and explicit_pi_model is not None:
+            target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
         # Cross-provider succession evaluates the target provider's own `provider ls` row (never
         # the predecessor's AvailableModes), deferring exact ID readback to `verify_successor`
@@ -1095,10 +1130,20 @@ class Service:
         if not isinstance(providers, list):
             raise SessionError('native provider registry unavailable')
         matching = [r for r in providers if isinstance(r, dict) and r.get('provider') == provider]
+        if target_model is not None and len(matching) != 1:
+            reason = 'ambiguous' if matching else 'unknown'
+            raise SessionError(f'provider unavailable: {reason} Paseo provider {provider}')
         row = matching[0] if len(matching) == 1 else None
         if (not row or row.get('status') not in ('available', 'ready')
                 or row.get('enabled') not in (True, 'Enabled') or row.get('error')):
             raise SessionError(f'provider unavailable: {provider}')
+        defer_bare_pi_unknown = (provider == 'pi' and not same_provider and target_model is not None and '/' not in target_model)
+        if target_model is not None:
+            try:
+                self.validate_target_model(provider, target_model)
+            except SessionError as err:
+                if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
+                    raise
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
@@ -1122,8 +1167,7 @@ class Service:
                         'evidence': 'source-modeless',
                         'provider_options': {},
                     }
-            elif (row_modeless and isinstance(explicit_pi_model, str)
-                    and '/' in explicit_pi_model and not explicit_pi_model.startswith('/')):
+            elif row_modeless and target_model is not None and '/' in target_model:
                 return {
                     'status': 'ready',
                     'provider': 'pi',
@@ -1149,6 +1193,8 @@ class Service:
                 or not (has_exact_modes or has_label_modes)
                 or (has_exact_modes and not any(isinstance(m, dict) and m.get('id') == plan['mode_id'] for m in modes))):
             raise SessionError('supported unattended successor mode unavailable: ' + str(plan.get('reason') or 'no reason'))
+        if defer_bare_pi_unknown:
+            self.validate_target_model(provider, target_model)
         return plan
 
     def verify_successor(self, record, *, allow_failed=False):
@@ -1794,8 +1840,7 @@ class Service:
                 target_provider, target_model = explicit_provider
                 launch_source = {**source, 'Provider': target_provider, 'Model': target_model}
                 plan = self.mode_plan(
-                    source, requested_mode, target_provider=target_provider,
-                    explicit_pi_model=target_model if target_provider == 'pi' else None,
+                    source, requested_mode, target_provider=target_provider, target_model=target_model,
                 )
                 target_quota = self.check_pool_headroom(target_provider, target_model, cwd)
                 if isinstance(target_quota, dict) and target_quota.get('scarce'):
@@ -2135,17 +2180,48 @@ class Service:
                         )
             except SessionError as error:
                 record['native_error'] = native_error_record('agent run', error)
-                # A DEFINITE refusal (a pre-create Paseo code, no agent carries the token label) created nothing: terminal, no
-                # reconcile. A timeout, OSERROR, no code, unparsable output or a malformed receipt stays unknown.
-                if (isinstance(error, NativeError) and error.outcome == 'refused'
-                        and record['native_error'].get('code') in PRE_CREATE_REFUSAL_CODES
-                        and record.get('successor') is None and self.token_agents_absent(record['token'])):
+                # A diagnosed pre-create error or a code-less nonzero exit still needs affirmative
+                # token absence. Timeouts, signal exits and malformed success receipts stay unknown.
+                code = record['native_error'].get('code')
+                rc = record['native_error'].get('rc')
+                if (isinstance(error, NativeError)
+                        and ((error.outcome == 'refused' and code in PRE_CREATE_REFUSAL_CODES)
+                             or (code in (None, '') and rc is not None and rc > 0))
+                        and record.get('successor') is None and self.token_agents_absent(record['token']) is True):
                     record['status'] = 'creation-refused'
                 self.save(path, record)
                 return record
             self.save(path, record)
             self.mark_predecessor_handing_off(record, path)
             return record
+
+    def request_predecessor_goal_clear(self, record):
+        # Claude registers an in-memory Stop hook on the current session. The acknowledgement
+        # has been verified under the lock, and its send redirect has not been published yet.
+        if not record.get('goal') or record.get('predecessor_goal_clear') or record.get('coord_role'):
+            return
+        predecessor = record['predecessor']
+        try:
+            row = self.inspect(predecessor)
+            if row.get('Provider') != 'claude':
+                return
+            if (row.get('Archived') is not False or row.get('Status') not in ('running', 'idle')
+                    or row.get('PendingPermissions') != [] or not self.listed(predecessor)):
+                raise SessionError('Claude predecessor is unavailable or has pending permissions')
+            # A sourced send wraps the command as model text. Detached delivers the raw
+            # Claude slash command and steer requests delivery on the current turn.
+            result = self.native(
+                'agent', 'send', predecessor, '--no-wait', '--behavior', 'steer', '--', '/goal clear',
+                detached=True, env_overrides={'ADE_SELF_SESSION_STATE': str(self.state), 'PASEO_HOME': str(self.home)},
+            )
+            if (not isinstance(result, dict) or result.get('agentId') != predecessor
+                    or result.get('status') not in ('sent', 'completed')):
+                raise SessionError('native goal-clear delivery unconfirmed')
+        except SessionError as error:
+            record['predecessor_goal_clear'] = {'status': 'unconfirmed', 'error': native_error_record('agent send', error)}
+            self.progress('warning: Claude predecessor goal clear unconfirmed; verify locally before stopping')
+        else:
+            record['predecessor_goal_clear'] = {'status': 'requested'}
 
     def _provider_supports_initial_goal(self, provider: str) -> tuple[bool, bool]:
         """Return `(pass_goal_flag, expects_native_harness)` for `provider`.
@@ -2468,9 +2544,20 @@ class Service:
             if record['status'] != 'creation-unknown':
                 return record
             rows = self.native('agent', 'ls', '-a', '-g', '--label', 'ade.handoff=' + record['token'])
-            if not isinstance(rows, list) or len(rows) != 1:
+            if (isinstance(rows, list) and not rows
+                    and record.get('successor') is None and record.get('ack') is None
+                    and _can_close_as_creation_refused(record.get('native_error'))):
+                # Only close on an empty listing when `agent run` exited with definite pre-create or
+                # code-less nonzero refusal evidence (never timeouts, signals, or malformed receipts).
+                record['status'] = 'creation-refused'
+                self.save(target, record)
+                return record
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
                 raise SessionError('need exactly one token-labelled successor; no create replayed')
-            record['successor'] = ident(rows[0].get('id', ''))
+            successor = ident(rows[0].get('id', ''))
+            if record.get('successor') not in (None, successor):
+                raise SessionError('token-labelled successor differs from the recorded successor')
+            record['successor'] = successor
             row = self.verify_successor(record, allow_failed=bool(record.get('requires_first_turn')))
             record['status'] = 'awaiting-ack'
             if record.get('requires_first_turn') and (row.get('Status') == 'error'
@@ -2514,6 +2601,7 @@ class Service:
                 raise SessionError('transaction is not awaiting acknowledgement')
             if record.get('first_real_turn') and record['status'] == 'acknowledged':
                 return record
+            first_ack = record['status'] == 'awaiting-ack'
             record['ack'] = safe_ack
             record['status'] = 'ack-pending-turn' if record.get('requires_first_turn') else 'acknowledged'
             # when the successor attested: ade_lead_succession redirects peers to it only while this is recent (rq-38); a
@@ -2533,6 +2621,8 @@ class Service:
                                   f'{drift["to"][:7]}): read head_advanced.commits in the record before continuing')
             if not record.get('requires_first_turn'):
                 self.reassert_identity(record, 'accept')
+                if first_ack:
+                    self.request_predecessor_goal_clear(record)
             self.save(target, record)
             return record
 
@@ -2681,9 +2771,12 @@ class Service:
                     settled = self.verify_successor(record)
                     if settled.get('Status') != 'idle':
                         raise SessionError('successor no longer idle; first-turn verification pending')
+                    first_verification = record['status'] == 'ack-pending-turn'
                     record['first_real_turn'] = evidence
                     record['status'] = 'acknowledged'
                     self.reassert_identity(record, 'first-real-turn')
+                    if first_verification:
+                        self.request_predecessor_goal_clear(record)
                 elif evidence.get('state') == 'failed':
                     record['status'] = 'first-turn-failed'
                     record['first_turn_failure'] = evidence

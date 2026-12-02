@@ -99,6 +99,11 @@ blocked rather than assigned an invented mode. An explicit
 `--mode plan|read-only|dontAsk` is retained only when the actual catalog supports
 it; this is for operator-requested restrictive work, not the ordinary default.
 
+An explicit `--provider PROVIDER/MODEL` is checked against the live Paseo
+provider and model catalogs before any creation attempt. Use the exact model ID
+shown by `paseo provider models PROVIDER --json`, including the Pi namespace.
+A configured model alias still requires its concrete ID to appear in the catalog.
+
 **Cross-agent / supervisor re-handoff (`--predecessor AGENT_ID`, 2026-11-26, Carried 70/103).**
 When a stuck agent (for example a Pi agent in `Status: error` on an exhausted pool)
 cannot run `handoff` itself, a supervisor or lead may pass `--predecessor AGENT_ID`
@@ -367,6 +372,15 @@ idempotent replays with a conflicting `--goal`, and verifies successor harness c
 2. **Agreed Paseo-vs-ADE readback contract (`getpaseo/paseo#11604`, `Michaelliv/pi-goal#18`):** When Paseo advertises `initialGoal` capability on `provider ls --json` (or `ADE_PASEO_GOAL_FLAG=1`), `ade-self-session handoff` passes `--goal <objective>` at creation and reads back `agent.metadata["paseo.goal"]` (`{ objective, harness: "native" | "metadata_only", seededAt }`) via `paseo agent inspect --json` (refreshed at `accept`). It records machine-readable `record['goal_harness']` (`'native'` | `'metadata_only'` | `'text_only'`) and `record['goal_state']` (`'verified_active'` | `'unverified_text_only'` | `'mismatch'`).
 3. **Honest launch prompt & Pi pacing defaults:** Only when Paseo natively seeds `/goal` does the launch prompt ask the successor to verify session `/goal` reads active; for `'text_only'` / `'metadata_only'` providers it explicitly states the goal is carried text-only in `record['goal']`, forbids self-sending `/goal` via `paseo send`, emits a visible handoff warning, and directs the successor to honor the verbatim text (and note if operator `/goal` re-creation is needed). Pi successors also receive default `PI_GOAL_MIN_INTERVAL_MS=30000`, `PI_GOAL_MAX_INTERVAL_MS=1800000`, and `PI_GOAL_MAX_IDLE_CONTINUATIONS=5` pacing env flags (`#1157`). `/baton` (`skills/baton/SKILL.md`) enforces verbatim goal continuity for manual and Herdr resumes.
 
+For a handoff that carries a goal, acceptance requests Claude's native `/goal clear`
+for the exact live predecessor before publishing the send redirect. A handoff
+that requires first-turn verification waits for that proof. This applies to
+unenrolled predecessors with no pending permissions. The record retains the
+objective and reports `predecessor_goal_clear.status` as `requested` (delivery
+accepted) or `unconfirmed`. A delivery receipt alone cannot confirm hook removal.
+For an already acknowledged handoff or an unconfirmed request, clear the goal
+in the predecessor's own tab if it is still looping.
+
 Only the acknowledged successor may retire its predecessor. The helper rechecks
 checkpoint/HEAD and mode drift, requires predecessor idle/no pending permissions,
 archives **only that agent without `--force`**, then verifies archived readback.
@@ -398,11 +412,13 @@ Creation outcome (`handoff`'s `agent run`; 2026-11-15, ss-49):
 | Status | When | Reconcile? | Predecessor | CLI exit |
 |---|---|---|---|---|
 | `awaiting-ack` | Paseo returned an `agentId` | no | keeps working until `finish` | 0 |
-| `creation-refused` | Paseo refused with a code it raises before creating anything (`PRE_CREATE_REFUSAL_CODES`: `INVALID_OPTIONS`, `INVALID_LABEL`, `INVALID_ENV`, `MISSING_PROMPT`, `INVALID_THINKING_OPTION`, `INVALID_TIMEOUT`, `MISSING_PROVIDER`, `INVALID_PROVIDER`, `INVALID_MODEL`, `CONFLICTING_MODEL_OPTIONS`, `WORKSPACE_NOT_FOUND` (see the note below), `INVALID_OUTPUT_SCHEMA`), returned no agent id, and `agent ls --label ade.handoff=TOKEN` lists none: nothing was created | never (`reconcile` returns the record unchanged) | never replaced; keeps working | 3 |
-| `creation-unknown` | anything less certain: timeout, `OSERROR`, no error code, any other code (`AGENT_CREATE_FAILED`, `UNKNOWN_ERROR`, `DAEMON_*`, `INVALID_CODE`: Paseo also raises them after creating the agent, e.g. when the initial prompt fails), a labelled agent present or a failed label probe, unparsable output, a malformed receipt | yes, read `native_error`, then `reconcile` | kept until the outcome is known | 1 |
+| `creation-refused` | Paseo exited nonzero with no error code or returned a known pre-create code (`PRE_CREATE_REFUSAL_CODES`: `INVALID_OPTIONS`, `INVALID_LABEL`, `INVALID_ENV`, `MISSING_PROMPT`, `INVALID_THINKING_OPTION`, `INVALID_TIMEOUT`, `MISSING_PROVIDER`, `INVALID_PROVIDER`, `INVALID_MODEL`, `CONFLICTING_MODEL_OPTIONS`, `WORKSPACE_NOT_FOUND` (see the note below), `INVALID_OUTPUT_SCHEMA`), returned no agent id, and `agent ls --label ade.handoff=TOKEN` lists none: nothing was created | never (`reconcile` returns the record unchanged) | never replaced; keeps working | 3 |
+| `creation-unknown` | anything less certain: timeout, `OSERROR`, any other explicit code (`AGENT_CREATE_FAILED`, `UNKNOWN_ERROR`, `DAEMON_*`, `INVALID_CODE`: Paseo also raises them after creating the agent, e.g. when the initial prompt fails), a labelled agent present or a failed label probe, a signal exit or a malformed success receipt | yes, read `native_error`, then `reconcile` | kept until the outcome is known | 1 |
 | `successor-archived` | `reconcile` observed an unacknowledged (`ack: null`) `awaiting-ack` successor was `Archived: true` or missing (`AGENT_NOT_FOUND` corroborated by empty `ade.handoff=TOKEN` listing) | already reconciled (`reconcile` returns unchanged) | never replaced; keeps working (`HANDING OFF` title restored; still-present dead successor renamed `ABANDONED <name> (never accepted)` with `Archived: true` preserved); re-run `handoff` to supersede | 0 (`reconcile`), 1 (`status`) |
 
-Note: `WORKSPACE_NOT_FOUND` stays `creation-unknown` in practice. On the `--workspace` path Paseo prints a text line (`Using workspace ...`) before its multi-line envelope, and `parse_envelope` reads no envelope after a text line (pre-existing; not changed here), so the failure reads as an unknown outcome.
+Paseo may print a line before a multiline error envelope. When parsing yields no
+code, a positive exit status and an empty token lookup are both required for
+immediate `creation-refused`.
 
 `creation-refused` and `successor-archived` are terminal and count as dead everywhere: the send guard,
 `ade_lead_succession`, and `handed_off_predecessor_guard` ignore them (reading only active/completed
@@ -446,17 +462,13 @@ the status stays `archive-unknown` and nothing is retried.
 
 #### Manual fallbacks
 
-(a) Creation stayed `creation-unknown` (a `creation-refused` record needs no reconcile: see the table above): read `native_error` in the record, then
-FIRST run `bin/ade-self-session reconcile --record RECORD` (or `paseo ls -a -g --label
-ade.handoff=TOKEN --json`): a timeout, `OSERROR` or "no parseable output" may have created
-the successor. If reconcile finds one labelled agent, stop here: it is the successor. Only
-when it reports zero labelled agents, fix the cause and launch one labelled successor with
-the record's argv, that is the `agent run` call of
-section C (same `--cwd`, `--provider PROVIDER/MODEL`, `--mode`, `--thinking`, the prompt
-text the record's checkpoint and transaction paths imply, `--label ade.handoff=<token>`,
-`--no-wait`, ambient `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and `PASEO_WORKSPACE_ID` removed),
-plus `--new-workspace local` when the workspace is gone. Then run reconcile again as the
-predecessor; it needs exactly one agent with that label. Never launch a second one.
+(a) Creation stayed `creation-unknown`: read `native_error` and run
+`bin/ade-self-session reconcile --record RECORD`. A single verified agent carrying
+the token becomes the recorded successor. An empty listing with no recorded
+successor or acknowledgement closes the record as `creation-refused`. Fix the
+cause and run `handoff` again, which rechecks the old token before creating.
+An unreachable daemon, malformed listing or multiple matches leaves the outcome
+unknown.
 
 (b) Archive failed or stayed `archive-unknown`: archive the predecessor by exact full id
 with the Paseo MCP `archive_agent` (never `--force`, never a workspace archive), verify
@@ -708,9 +720,10 @@ bin/ade-self-session reconcile --record /absolute/state/handoff-PREDECESSOR_UUID
 nonblocking lock serializes effects; atomic fsynced intents/receipts survive
 interruption. Repeating handoff from the same predecessor never creates another
 successor (the one exception: a `creation-refused` record, which is replaced after a label probe finds no agent). If native creation times out or returns an invalid receipt, retain
-`creation-unknown`. The predecessor's explicit `reconcile` requires exactly one
-native agent matching the unique handoff label and verified identity/mode.
-Zero or multiple matches block; no create is replayed. A failed/ambiguous handoff
+`creation-unknown` until the predecessor runs `reconcile`. Reconciliation
+requires a native listing of the unique handoff label. It verifies a single match
+or closes an empty result if no successor or acknowledgement was recorded.
+Multiple matches or a failed probe block. A failed/ambiguous handoff
 keeps the briefing, original files and predecessor available. Conflicting acks
 are refused. Do not delete transaction files to force an automatic retry.
 

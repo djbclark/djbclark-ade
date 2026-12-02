@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from test_self_session import (  # noqa: E402
     PRED,
+    SUCC,
     accept,
     run_args,
     setup as self_session_setup,  # noqa: F401
@@ -299,3 +300,92 @@ def test_skills_and_docs_document_goal_preservation():
     assert "exit_plan_mode" in steps
     assert "Standing `/goal` survives handoff" in doc
     assert "'--goal'" in cli
+
+
+def test_self_handoff_clears_only_the_retiring_claude_goal(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    sibling = "44444444-4444-4444-8444-444444444444"
+    native.goal_armed.update((PRED, sibling))
+    native.status_at = lambda now: "running" if PRED in native.goal_armed or now < 10 else "idle"
+
+    record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
+    assert "predecessor_goal_clear" not in record
+    assert native.goal_armed == {PRED, sibling}
+    path = Path(record["record"])
+
+    def run_before_redirect(argv, **kwargs):
+        if argv[-1] == "/goal clear":
+            assert service.status(path)["status"] == "awaiting-ack"
+            assert kwargs["env"]["ADE_SELF_SESSION_STATE"] == str(service.state)
+        return native(argv, **kwargs)
+
+    service.runner = run_before_redirect
+    accepted = accept(service, record, path)
+    assert accepted["predecessor_goal_clear"] == {"status": "requested"}
+    assert accepted["goal"] == OPERATOR_GOAL
+    assert native.goal_armed == {sibling}
+    assert accept(service, record, path)["predecessor_goal_clear"] == {"status": "requested"}
+    assert sum(argv[-1] == "/goal clear" for argv, _ in native.calls) == 1
+    assert service.finish(path, stable=45, timeout=90, poll=5)["status"] == "archived"
+    assert native.clock.now >= 55
+    assert native.goal_armed == {sibling}
+
+
+@pytest.mark.parametrize("blocked", ["permissions", "unconfirmed"])
+def test_unconfirmed_goal_clear_keeps_retirement_idle_gate(self_session_setup, blocked):
+    service, native, checkpoint = self_session_setup
+    native.goal_armed.add(PRED)
+    record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
+    if blocked == "permissions":
+        native.rows[PRED]["PendingPermissions"] = ["waiting"]
+    else:
+        native.goal_clear_result = (1, "", json.dumps({"error": {"code": "FAILED"}}))
+
+    path = Path(record["record"])
+    accepted = accept(service, record, path)
+    assert accepted["predecessor_goal_clear"]["status"] == "unconfirmed"
+    assert native.goal_armed == {PRED}
+    with pytest.raises(ss.SessionError, match="never stayed idle"):
+        service.finish(path, stable=5, timeout=10, poll=1)
+    assert native.archived == 0
+
+
+def test_failed_successor_creation_preserves_predecessor_goal(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    native.goal_armed.add(PRED)
+    native.run_result = (1, "", json.dumps({"error": {"code": None}}))
+    record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
+    assert record["status"] == "creation-refused"
+    assert "predecessor_goal_clear" not in record
+    assert native.goal_armed == {PRED}
+
+
+def test_successful_goal_clear_does_not_archive_busy_predecessor(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    native.goal_armed.add(PRED)
+    record = service.handoff(checkpoint, quiesced=True, requested_goal=OPERATOR_GOAL)
+    path = Path(record["record"])
+    accepted = accept(service, record, path)
+    assert accepted["predecessor_goal_clear"]["status"] == "requested"
+    assert PRED not in native.goal_armed
+    assert native.rows[PRED]["Status"] == "running"
+    with pytest.raises(ss.SessionError, match="never stayed idle"):
+        service.finish(path, stable=5, timeout=10, poll=1)
+    assert native.archived == 0
+
+
+def test_routed_handoff_clears_claude_goal_only_after_first_real_turn(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    native.goal_armed.add(PRED)
+    record = service.handoff(checkpoint, quiesced=True, route_kind="judgment", requested_goal=OPERATOR_GOAL)
+    path = Path(record["record"])
+    assert accept(service, record, path)["status"] == "ack-pending-turn"
+    assert native.goal_armed == {PRED}
+
+    service.env["PASEO_AGENT_ID"] = PRED
+    native.rows[SUCC]["Status"] = "idle"
+    service.evidence_reader = lambda *_args, **_kwargs: {"state": "complete", "entry_id": "first-turn"}
+    verified = service.verify_turn(path)
+    assert verified["status"] == "acknowledged"
+    assert verified["predecessor_goal_clear"] == {"status": "requested"}
+    assert not native.goal_armed
