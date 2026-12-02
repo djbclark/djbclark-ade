@@ -70,7 +70,9 @@ def test_unmeasured_stale_reserved_or_exhausted_capacity_fails_closed(info):
 def test_quality_and_judgment_gates_are_not_bypassed_for_pi():
     quota = {"cursor": reading(100), "zai": reading(100), "claude": reading(100)}
     assert defaults.choose("judgment", MODELS, quota=quota)["service"] is None
-    assert router.route("judgment", quota=quota).service.name == "claude"
+    assert router.route("judgment", quota=quota, role="keeper").service.name == "claude"
+    # Non-keeper judgment stays blocked from bidding Opus on the keeper-reserved Claude pool (#1209).
+    assert router.route("judgment", quota=quota) is None
     # clinepass is a Pi routing service for manual use; the retired transports are not.
     assert all(s.name not in {"omp", "opencode-go", "opencode-zen-free"}
                for s in router.SERVICES if s.acp_agent == "pi")
