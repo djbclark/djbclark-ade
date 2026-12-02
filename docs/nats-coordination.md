@@ -124,7 +124,7 @@ requires approved live pilot/controller evidence, not this source alone.
 
 For dynamically managed projects, operator static JSON provides the trust anchor
 (`generation`, `generation_manifest`, `state_dir`, `identity`), while JetStream
-subjects under `ade.v1.{role,alias,assignment,assignment_worker,claim}.>` carry
+subjects under `ade.v1.{role,alias,assignment,assignment_worker,assignment_round,claim}.>` carry
 shared dynamic enrollments atomically via JetStream guard batches and project into
 the local read cache `<state_dir>/enrolled_registry.json` serialized by
 `<state_dir>/registry.lock` (carrying an optional monotonic `max_revision` watermark so
@@ -139,6 +139,36 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 - `role enroll`: atomically creates an active role and owner alias (`ade.v1.role.<r>`, `ade.v1.alias.<a>`).
 - `role update-policy`: updates dynamic role policy fields (`controller`, `wake`, `controlled_pilot`, `resource_free`, `bindings`, `successors`) under current active owner check without mutating static role configuration.
 - `role assign-worker` / `assignment bind` and `assignment get`: binds a worker's stable `{msg_id}` (generated automatically by `bin/ade-worker-run` into `Footer values:` as `{msg_id}`, with offline fallback queueing in `<state_dir>/pending_assignments.json` when disconnected and automatic flush on daemon heartbeat); atomically enforces one active role per worker via `ade.v1.assignment_worker.<w>`.
+  For an already enrolled worker, run the following from the current lead's Paseo session:
+
+  ```sh
+  bin/ade-coord role assign-worker <<'JSON'
+  {"role_id":"lead_example","worker_id":"<full-worker-id>","new_round":true}
+  JSON
+  ```
+
+  Read `record.message_id` from the success response. Move the previous marker to
+  `<report>.done.r<N-1>` before `paseo send`, and include the new ID in the
+  re-task prompt. After writing the report and a fresh `<report>.done`, the
+  worker sends:
+
+  ```sh
+  bin/completion-notice --send --requester '<lead-agent-id>' --title '<task title>' \
+    --status DONE --report '<report-path>' --msg-id '<new-id>'
+  ```
+
+  The worker uses that ID for this round and for identical retries. For an
+  assignment request that may need retrying, supply your own fresh
+  `"message_id":"<uuid>"` and retry with the same value. New rounds require online
+  authority and a current broker-backed worker enrollment. Each additional
+  ID has its own `ade.v1.assignment_round.<role>.<worker>.<message_id>` record
+  tied to the original enrollment revision. Revoking that enrollment
+  disables its additional IDs. The original assignment and its message ID
+  remain valid for their original report while the enrollment is active. A changed report
+  with a used ID returns `IMMUTABLE`. `assignment get` accepts an optional
+  `message_id` for exact lookup. Omitting it preserves the original assignment
+  lookup, so later rounds always pass their explicit ID.
+
 - `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages (which remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
