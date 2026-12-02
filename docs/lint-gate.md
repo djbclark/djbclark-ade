@@ -45,13 +45,24 @@ permissions:
 jobs:
   lint:
     uses: djbclark/djbclark-ade/.github/workflows/ade-lint.yml@master
+    with:
+      ade-ref: master
 ```
 
 The reusable workflow checks out the caller's event revision and the ADE source into separate directories.
 Both checkouts disable persisted credentials. The job uses a GitHub-hosted Ubuntu runner and needs no
-additional secrets. The optional string input `ade-ref` selects a trusted branch, tag, or commit with this
-workflow's companion action. It defaults to ADE's default branch, `master`. When calling the workflow at
-a different ref, set `jobs.lint.with.ade-ref` to that ref if you want the lint code from the same revision.
+additional secrets.
+
+**To pin the lint code, pin both refs.** The optional `ade-ref` defaults to `master`. A caller that pins the
+workflow with `uses: ...@<sha>` and leaves out `ade-ref` still runs the companion action and `bin/ade-lint` from
+`master`. To use a fixed version of the lint code, put the same full commit SHA in `uses:` and `ade-ref: <sha>`.
+Use an ADE branch or tag containing the companion action, or a SHA you verified belongs to one. Keep `ade-ref`
+literal in the caller workflow and leave event data out of it.
+
+GitHub's [self-repository syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+can load the companion action from the exact commit that defines the reusable workflow via
+`uses: $/.github/actions/ade-lint`. Once [actionlint supports this syntax](https://github.com/rhysd/actionlint/issues/780),
+the workflow can use it to keep those revisions together.
 
 The workflow detects languages from the caller's tracked files. It uses ShellCheck from the runner or
 installs it with apt, supplies ruff and `actionlint-py` through uv in the ADE checkout
