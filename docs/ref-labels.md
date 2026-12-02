@@ -47,22 +47,25 @@ character up to 35, two up to 1295, three characters from 1296 (`100`) on.
    Ref rule and Claude's hook do not remind or force Herald's helper to append
    its own `Ref:` line (filtering any parent-message `Ref:` text before speech
    is handled separately in the Herald plugin).
-2. Get a fresh Ref per post by running `ref <BOT>` (one positional `<BOT>`
-   argument only, e.g. `~/src/djbclark-ade/bin/ref ANTIGRAVITY`, or
-   `ref-append <BOT> FILE`) and paste the output verbatim. Never pass a second
-   argument, never append or substitute a Paseo UUID / agent ID after
+2. Get a fresh Ref per post by running `ref [--turn TURN_ID] <BOT>` (one
+   positional `<BOT>` argument only, e.g. `~/src/djbclark-ade/bin/ref ANTIGRAVITY`,
+   or `ref-append <BOT> FILE`) and paste the output verbatim. Never pass a second
+   positional argument, never append or substitute a Paseo UUID / agent ID after
    `Ref: <BOT>-`, and never invent, reuse or edit an id (`bin/ref` records
-   your `PASEO_AGENT_ID` automatically as the agent hint in `issued.log`);
+   your `PASEO_AGENT_ID` automatically as the agent hint in `issued.log`, and
+   optionally records a turn ID via `--turn TURN_ID` or `REF_TURN_ID`);
    re-posting an old message also needs a fresh Ref.
 3. The id comes from one global counter shared by every bot, base 36 (0-9 a-z),
    never reset, file locked with `flock`. Every issued id is logged in
-   `issued.log` (id, bot, time, agent hint); the bot prefix is normalized
+   `issued.log` (`id`, `bot`, `time`, `agent hint`, and optional 5th column
+   `turn id` when `--turn` / `REF_TURN_ID` is passed or when Better Paseo
+   appends an adopted-ref binding row); the bot prefix is normalized
    (uppercase, spaces/hyphens removed). `lookup` (any case) is reserved and cannot be a bot name.
 4. `ref-append` adds the Ref line to a draft and refuses if it already ends with one.
-5. **`ref lookup ID`** (`CLAUDE-74` or `74`) prints the bot, the issue time and
-   the agent hint, read-only. Exit 1: never issued (or issued to a different bot
-   than the one named); exit 2: not an id. That is all a Ref can tell you; the
-   post's content lives in the transcript.
+5. **`ref lookup ID`** (`CLAUDE-74` or `74`) prints the bot, the issue time,
+   the agent hint, and (when recorded) the bound `turn:` id, read-only. Exit 1:
+   never issued (or issued to a different bot than the one named); exit 2: not
+   an id. That is all a Ref can tell you; the post's content lives in the transcript.
 6. **The check is a hook, not a promise.** The Claude Code hook
    `claude/hooks/ref_integrity_gate.py` (registered in
    `agents/claude/settings.json.tmpl` under `Stop`, `SessionStart`, and
