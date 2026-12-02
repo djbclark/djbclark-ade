@@ -1046,21 +1046,71 @@ def _list_chain_agents(home):
     return json.loads(result.stdout)
 
 
-def _live_agent_labels(rows, uuid_re):
-    """Use the non-archived Paseo listing and exclude terminal rows."""
+def _read_disk_agent_labels(home, agent_id):
+    """Fallback for Paseo builds whose `agent ls -g` omits labels: read `$PASEO_HOME/agents/*/<id>.json` symlink-safely."""
+    if not home:
+        return {}
+    agents_dir = Path(home) / "agents"
+    try:
+        if agents_dir.is_symlink() or not agents_dir.is_dir():
+            return {}
+        base = agents_dir.resolve()
+        for child in agents_dir.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            cand = child / f"{agent_id}.json"
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(base):
+                continue
+            data = json.loads(resolved.read_text(encoding="utf-8"))
+            raw = data.get("labels", data.get("Labels")) if isinstance(data, dict) else None
+            if isinstance(raw, dict):
+                return raw
+    except (OSError, ValueError):
+        return {}
+    return {}
+
+
+def _is_recent_launch(row, *, window_s=15.0):
+    """True if row carries an ISO `created` timestamp within `window_s` seconds of now."""
+    raw = row.get("created", row.get("createdAt", row.get("CreatedAt")))
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        from datetime import datetime, timezone
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        return -5.0 <= age < window_s
+    except ValueError:
+        return False
+
+
+def _live_agent_labels(rows, uuid_re, *, home=None):
+    """Use the non-archived Paseo listing (with disk-label fallback) and exclude terminal rows."""
     live = {}
+    recent = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
         agent = row.get("id", row.get("Id"))
-        labels = row.get("labels", row.get("Labels", {}))
+        labels = row.get("labels", row.get("Labels"))
         status = row.get("status", row.get("Status"))
-        if (isinstance(agent, str) and uuid_re.fullmatch(agent) and isinstance(labels, dict)
+        if not (isinstance(agent, str) and uuid_re.fullmatch(agent)
                 and isinstance(status, str) and status.lower() not in {"", "closed", "error", "archived"}
-                and row.get("archived", row.get("Archived", False)) is False
-                and not labels.get("ade.retired")):
-            live[agent] = labels
-    return live
+                and row.get("archived", row.get("Archived", False)) is False):
+            continue
+        if not isinstance(labels, dict) or not labels:
+            labels = _read_disk_agent_labels(home, agent)
+        if not isinstance(labels, dict) or labels.get("ade.retired"):
+            continue
+        live[agent] = labels
+        if _is_recent_launch(row):
+            recent.add(agent)
+    return live, recent
 
 
 def _pending_rebind_ids(cfg, role_id):
@@ -1112,7 +1162,7 @@ def rebind_chain_workers(role_id, actor, *, cfg=None, state_dir=None, home=None,
         rows = list_agents() if list_agents is not None else _list_chain_agents(home)
         if not isinstance(rows, list):
             raise ValueError("Expected agent list")
-        live = _live_agent_labels(rows, succession.UUID_RE)
+        live, recent = _live_agent_labels(rows, succession.UUID_RE, home=home)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         result["warnings"].append("Cannot list live Paseo agents")
         return result
@@ -1130,6 +1180,9 @@ def rebind_chain_workers(role_id, actor, *, cfg=None, state_dir=None, home=None,
         if (worker in lineage or not isinstance(lead, str) or lead not in lineage
                 or labels.get("ade.box") == "LEAD" or labels.get("ade.role") or labels.get("ade.predecessor")):
             continue
+        if labels.get("ade.kind") == "external-review":
+            skipped[worker] = "external-review"
+            continue
         if worker in static:
             skipped[worker] = ("static" if static[worker].get("recipient_role") == role_id
                                else "static-other-role")
@@ -1145,7 +1198,11 @@ def rebind_chain_workers(role_id, actor, *, cfg=None, state_dir=None, home=None,
             if existing is not None:
                 skipped[worker] = "revoked" if existing["record"].get("revoked") else "already-assigned"
                 continue
+            pending = _pending_rebind_ids(cfg, role_id)
             queued = pending.get(worker, set())
+            if not queued and lead == actor and worker in recent:
+                skipped[worker] = "launch-in-flight"
+                continue
             if len(queued) > 1 or any(not same_role for same_role, _ in queued):
                 skipped[worker] = "conflicting-pending-assignment"
                 continue
@@ -1161,8 +1218,8 @@ def rebind_chain_workers(role_id, actor, *, cfg=None, state_dir=None, home=None,
                 continue
             result["warnings"].append(f"Could not verify or bind producer for {worker}")
             break
-        except (KeyError, TypeError):
-            result["warnings"].append(f"Invalid broker response for producer {worker}")
+        except (KeyError, TypeError, OSError, ValueError):
+            result["warnings"].append(f"Invalid broker or pending-assignment state for producer {worker}")
             break
     return result
 

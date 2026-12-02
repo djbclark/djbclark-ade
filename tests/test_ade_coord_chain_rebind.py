@@ -182,6 +182,32 @@ class TestAdeCoordChainRebind(unittest.TestCase):
         self.assertEqual(set(self.assignments), {EXISTING})
         self.assertEqual(self.created, [])
 
+    def test_rebind_excludes_external_review_reads_disk_labels_and_defers_recent_launch(self):
+        from datetime import datetime, timezone
+
+        ext_reviewer, disk_worker, recent_worker = _id(20), _id(21), _id(22)
+        home = Path(os.environ["PASEO_HOME"])
+        ws_dir = home / "agents" / "wks_1"
+        ws_dir.mkdir(parents=True)
+        (ws_dir / f"{disk_worker}.json").write_text(json.dumps({"labels": {"ade.lead": PRED}}))
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            {"id": LEAD, "status": "running", "labels": {}},
+            _row(ext_reviewer, PRED, **{"ade.kind": "external-review"}),
+            {"id": disk_worker, "status": "running"},  # omits labels; loaded from disk fallback
+            {**_row(recent_worker, LEAD), "created": now_iso},  # brand-new launch by active lead
+        ]
+        with mock.patch.object(coord, "_list_chain_agents", return_value=rows):
+            res = coord.rebind_chain_workers(ROLE, LEAD, cfg=self.cfg)
+        self.assertEqual(res["bound"], [disk_worker])
+        self.assertEqual(res["skipped"], {
+            ext_reviewer: "external-review",
+            recent_worker: "launch-in-flight",
+        })
+        self.assertNotIn(ext_reviewer, self.assignments)
+        self.assertNotIn(recent_worker, self.assignments)
+        self.assertIn(disk_worker, self.assignments)
+
 
 if __name__ == "__main__":
     unittest.main()
