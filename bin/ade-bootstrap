@@ -29,7 +29,12 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $STATE in "~") STATE=$HOME ;; "~/"*) STATE=$HOME/${STATE#"~/"} ;; "~"*) echo "ade-bootstrap: --state-dir/ADE_INSTALL_STATE_DIR must not start with ~user; give a path or ~/path" >&2; exit 2 ;; esac
+case $STATE in
+    \~) STATE=$HOME ;;
+    \~/*) STATE=$HOME/${STATE#\~/} ;;
+    \~*) echo "ade-bootstrap: --state-dir/ADE_INSTALL_STATE_DIR must not start with ~user; give a path or ~/path" >&2
+         exit 2 ;;
+esac
 SENT=$STATE/python-acquire.pending
 BS_TOKEN=
 PY=
