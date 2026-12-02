@@ -267,9 +267,10 @@ def test_side_must_be_boolean(state, repo):
 
 
 def _write_raw_log(path: Path, *, updated_at: str | None, chain: str, repo_name: str, ws_dir: str,
-                   active_work: str) -> None:
+                   active_work: str, side: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp_line = f"updated_at: {updated_at}\n" if updated_at is not None else ""
+    side_line = "  side: true\n" if side else ""
     path.write_text(
         "---\n"
         "schema_version: 2\n"
@@ -285,6 +286,7 @@ def _write_raw_log(path: Path, *, updated_at: str | None, chain: str, repo_name:
         "  branch: main\n"
         "  head_sha: deadbeef\n"
         "  dirty: false\n"
+        f"{side_line}"
         "---\n\n"
         "## Current State\n"
         f"- Active work: {active_work}\n"
@@ -295,10 +297,27 @@ def _write_raw_log(path: Path, *, updated_at: str | None, chain: str, repo_name:
     )
 
 
+def _make_mirror_repo(repo_root: Path, *, origin_url: str = "https://github.com/frdminc/techno-euphora.git",
+                      branch: str = "main") -> Path:
+    repo_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", branch, str(repo_root)], check=True)
+    subprocess.run(["git", "-C", str(repo_root), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo_root), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo_root), "remote", "add", "origin", origin_url], check=True)
+    return repo_root
+
+
+def _commit_mirror(repo_root: Path, mirror_file: Path) -> None:
+    rel = mirror_file.relative_to(repo_root).as_posix()
+    subprocess.run(["git", "-C", str(repo_root), "add", "--", rel], check=True)
+    subprocess.run(["git", "-C", str(repo_root), "commit", "-q", "--no-verify", "-m", "mirror"], check=True)
+
+
 def test_1183_read_prefers_fresher_maintained_repo_mirror(state, tmp_path):
-    """When out-of-tree state root is stale and <src-root>/<repo>/agents/state/handoffs/<chain> is newer, prefer the mirror."""
+    """When out-of-tree state root is stale and an authenticated <src-root>/<repo> mirror is newer, prefer the mirror."""
     src_root = tmp_path / "src"
-    repo_mirror_dir = src_root / "techno-euphora" / "agents" / "state" / "handoffs" / "standalone-a276"
+    repo_root = _make_mirror_repo(src_root / "techno-euphora")
+    repo_mirror_dir = repo_root / "agents" / "state" / "handoffs" / "standalone-a276"
     now_utc = datetime.now(timezone.utc)
     old_ts = (now_utc - timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     fresh_ts = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
@@ -309,11 +328,13 @@ def test_1183_read_prefers_fresher_maintained_repo_mirror(state, tmp_path):
                    repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="MONTH OLD")
     _write_raw_log(repo_mirror_dir / "SESSION_LOG.md", updated_at=fresh_ts, chain="standalone-a276",
                    repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="FRESH MIRROR")
+    _commit_mirror(repo_root, repo_mirror_dir / "SESSION_LOG.md")
 
     p = run(["read", "--state-root", str(state), "--dir", str(state_chain), "--src-root", str(src_root)])
     assert p.returncode == 0, p.stderr
     out = json.loads(p.stdout)
     assert out["exists"] is True
+    assert out["chain_key"] == "standalone-a276"
     assert out["source"] == "repo_mirror"
     assert out["mirror_newer"] is True
     assert out["age_stale"] is False
@@ -334,12 +355,13 @@ def test_1183_read_prefers_fresher_maintained_repo_mirror(state, tmp_path):
 
 
 def test_1183_read_missing_state_root_falls_back_to_explicit_repo_dir_mirror(state, tmp_path):
-    """A fresh Mac client with no state-root copy still reads the repo mirror via --repo-dir."""
-    repo_root = tmp_path / "techno-euphora"
+    """A fresh Mac client with no state-root copy still reads an authenticated repo mirror via --repo-dir."""
+    repo_root = _make_mirror_repo(tmp_path / "techno-euphora")
     fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     mirror_file = repo_root / "agents" / "state" / "handoffs" / "standalone-a276" / "SESSION_LOG.md"
     _write_raw_log(mirror_file, updated_at=fresh_ts, chain="standalone-a276",
                    repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="MIRROR ONLY")
+    _commit_mirror(repo_root, mirror_file)
 
     missing_dir = state / "chains" / "standalone-a276"
     p = run(["read", "--state-root", str(state), "--dir", str(missing_dir), "--repo-dir", str(repo_root)])
@@ -364,13 +386,16 @@ def test_1183_discover_filters_stale_chains_and_reports_buckets(state, tmp_path)
     _write_raw_log(state / "chains" / "unstamped-1" / "SESSION_LOG.md",
                    updated_at=None,
                    chain="unstamped-1", repo_name="r3", ws_dir=str(tmp_path / "r3"), active_work="no stamp")
-    # State copy is stale (30d), but repo mirror is fresh (1h) -> should appear as fresh via repo_mirror!
+    # State copy is stale (30d), but authenticated repo mirror is fresh (1h) -> should appear as fresh via repo_mirror!
     _write_raw_log(state / "chains" / "mirrored-1" / "SESSION_LOG.md",
                    updated_at=(now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S%z"),
                    chain="mirrored-1", repo_name="mirrored-repo", ws_dir="/remote/mirrored-repo", active_work="old state")
-    _write_raw_log(src_root / "mirrored-repo" / "agents" / "state" / "handoffs" / "mirrored-1" / "SESSION_LOG.md",
+    m_repo = _make_mirror_repo(src_root / "mirrored-repo", origin_url="https://github.com/djbclark/mirrored-repo.git")
+    m_file = m_repo / "agents" / "state" / "handoffs" / "mirrored-1" / "SESSION_LOG.md"
+    _write_raw_log(m_file,
                    updated_at=(datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
                    chain="mirrored-1", repo_name="mirrored-repo", ws_dir="/remote/mirrored-repo", active_work="fresh mirror")
+    _commit_mirror(m_repo, m_file)
 
     p = run(["discover", "--state-root", str(state), "--src-root", str(src_root)])
     assert p.returncode == 0, p.stderr
@@ -390,6 +415,117 @@ def test_1183_discover_filters_stale_chains_and_reports_buckets(state, tmp_path)
     assert p_all.returncode == 0, p_all.stderr
     out_all = json.loads(p_all.stdout)
     assert len(out_all["chains"]) == 4
+
+
+def test_1183_future_timestamp_rejected_and_exact_age_precision_preserved(state, tmp_path):
+    """Codex P2 / Opus F1: >1h future timestamps never shadow live state or read fresh.
+    CodeRabbit: 7d + 4m must classify stale (not round down to 7.0)."""
+    src_root = tmp_path / "src"
+    now_utc = datetime.now(timezone.utc)
+
+    # 1. Mirror with far-future updated_at must NOT shadow a valid state-root copy.
+    state_chain = state / "chains" / "c-future"
+    _write_raw_log(state_chain / "SESSION_LOG.md",
+                   updated_at=(now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                   chain="c-future", repo_name="repo-f", ws_dir="/remote/repo-f", active_work="LIVE STATE")
+    m_repo = _make_mirror_repo(src_root / "repo-f")
+    m_file = m_repo / "agents" / "state" / "handoffs" / "c-future" / "SESSION_LOG.md"
+    _write_raw_log(m_file,
+                   updated_at=(now_utc + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                   chain="c-future", repo_name="repo-f", ws_dir="/remote/repo-f", active_work="FUTURE MIRROR")
+    _commit_mirror(m_repo, m_file)
+
+    p = run(["read", "--state-root", str(state), "--dir", str(state_chain), "--src-root", str(src_root)])
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["source"] == "state_root"
+    assert out["mirror_newer"] is False
+    assert "LIVE STATE" in out["body"]
+    assert any("more than 1h in the future" in w for w in out["warnings"])
+
+    # 2. State-root log with far-future updated_at is flagged age_stale=True and exits 3 under --strict-fresh.
+    fut_state = state / "chains" / "c-future-state"
+    _write_raw_log(fut_state / "SESSION_LOG.md",
+                   updated_at=(now_utc + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                   chain="c-future-state", repo_name="r-none", ws_dir="/remote/r-none", active_work="BAD CLOCK")
+    p_fs = run(["read", "--state-root", str(state), "--dir", str(fut_state), "--strict-fresh"])
+    assert p_fs.returncode == 3
+    out_fs = json.loads(p_fs.stdout)
+    assert out_fs["age_stale"] is True
+    assert out_fs["age_days"] is None
+
+    # 3. CodeRabbit: 7 days + 4 minutes old rounds display to 7.00, but MUST classify as age_stale=True!
+    edge_chain = state / "chains" / "c-edge-7d"
+    _write_raw_log(edge_chain / "SESSION_LOG.md",
+                   updated_at=(now_utc - timedelta(days=7, minutes=4)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                   chain="c-edge-7d", repo_name="r-edge", ws_dir="/remote/r-edge", active_work="JUST OVER 7D")
+    p_edge = run(["read", "--state-root", str(state), "--dir", str(edge_chain), "--strict-fresh"])
+    assert p_edge.returncode == 3
+    out_edge = json.loads(p_edge.stdout)
+    assert out_edge["age_stale"] is True
+
+
+def test_1183_untrusted_mirrors_are_rejected(state, tmp_path):
+    """Codex Security P2 + Opus F2/F7: reject untrusted origin, dirty/untracked, symlink, refs/pull/, side ws, and .. key."""
+    src_root = tmp_path / "src"
+    now_utc = datetime.now(timezone.utc)
+    old_ts = (now_utc - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    fresh_ts = (now_utc - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+    def _setup(name: str, *, origin_url: str, commit: bool = True, dirty: bool = False,
+               symlink: bool = False, pr_ref: bool = False, side: bool = False, chain_val: str | None = None):
+        ck = f"c-{name}"
+        s_dir = state / "chains" / ck
+        _write_raw_log(s_dir / "SESSION_LOG.md", updated_at=old_ts, chain=chain_val or ck,
+                       repo_name=name, ws_dir=f"/remote/{name}", active_work="STATE COPY", side=side)
+        r_root = _make_mirror_repo(src_root / name, origin_url=origin_url)
+        m_file = r_root / "agents" / "state" / "handoffs" / ck / "SESSION_LOG.md"
+        if symlink:
+            target = tmp_path / f"{name}-outside.md"
+            _write_raw_log(target, updated_at=fresh_ts, chain=ck, repo_name=name,
+                           ws_dir=f"/remote/{name}", active_work="SYMLINK MIRROR")
+            m_file.parent.mkdir(parents=True, exist_ok=True)
+            m_file.symlink_to(target)
+        else:
+            _write_raw_log(m_file, updated_at=fresh_ts, chain=ck, repo_name=name,
+                           ws_dir=f"/remote/{name}", active_work="MIRROR COPY")
+        if commit and not symlink:
+            _commit_mirror(r_root, m_file)
+        if dirty:
+            m_file.write_text(m_file.read_text() + "\n# dirty\n")
+        if pr_ref:
+            subprocess.run(["git", "-C", str(r_root), "config", "branch.main.merge", "refs/pull/42/head"], check=True)
+        p = run(["read", "--state-root", str(state), "--dir", str(s_dir), "--src-root", str(src_root)])
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout)
+
+    # 1. Untrusted external origin (fork/third-party repo)
+    o_ext = _setup("ext", origin_url="https://github.com/stranger/ext.git")
+    assert o_ext["source"] == "state_root" and any("untrusted origin" in w for w in o_ext["warnings"])
+
+    # 2. Untracked mirror file in a trusted repo
+    o_untr = _setup("untr", origin_url="https://github.com/djbclark/untr.git", commit=False)
+    assert o_untr["source"] == "state_root" and any("untracked" in w for w in o_untr["warnings"])
+
+    # 3. Dirty working-tree modification to tracked mirror file
+    o_dirty = _setup("dirty", origin_url="https://github.com/djbclark/dirty.git", dirty=True)
+    assert o_dirty["source"] == "state_root" and any("uncommitted" in w for w in o_dirty["warnings"])
+
+    # 4. Symlinked mirror file
+    o_sym = _setup("sym", origin_url="https://github.com/djbclark/sym.git", symlink=True)
+    assert o_sym["source"] == "state_root" and any("symlink" in w for w in o_sym["warnings"])
+
+    # 5. Checked-out PR branch (refs/pull/42/head)
+    o_pr = _setup("prref", origin_url="https://github.com/djbclark/prref.git", pr_ref=True)
+    assert o_pr["source"] == "state_root" and any("pull-request ref" in w for w in o_pr["warnings"])
+
+    # 6. Side workspace mirror is never consulted automatically
+    o_side = _setup("sidews", origin_url="https://github.com/djbclark/sidews.git", side=True)
+    assert o_side["source"] == "state_root" and o_side["mirror_path"] is None
+
+    # 7. Path-traversal chain key ".." is rejected
+    o_dot = _setup("dotdot", origin_url="https://github.com/djbclark/dotdot.git", chain_val="..")
+    assert o_dot["source"] == "state_root" and o_dot["chain_key"] is None
 
 
 def test_1183_rejects_invalid_max_age_days(state):

@@ -33,13 +33,18 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 
 LOG_NAME = "SESSION_LOG.md"
 DEFAULT_MAX_AGE_DAYS = 7.0
+MAX_FUTURE_SKEW_SECONDS = 3600.0  # Reject timestamps >1h in the future so bad clocks/typos cannot shadow live logs
 REPO_MIRROR_REL = Path("agents") / "state" / "handoffs"
+DEFAULT_TRUSTED_MIRROR_HOSTS = frozenset({"github.com", "forgejo.mit.edu"})
+DEFAULT_TRUSTED_MIRROR_OWNERS = frozenset({"djbclark", "frdminc"})
+_SCP_REMOTE_RE = re.compile(r"^(?:[^/@\s:]+@)?([^:/\s]+):([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
 HISTORY_HEADING = "## Recent History"
 CURRENT_HEADING = "## Current State"
 POINTER_NOTE = (
@@ -186,15 +191,136 @@ def _safe_repo_name(name: Any) -> str | None:
     return clean
 
 
+def _parse_trusted_remote(remote_url: str) -> tuple[str, str] | None:
+    """Host-anchored `(host, owner)` parser for HTTPS/SSH/git and SCP-style remotes (#1183)."""
+    raw = str(remote_url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+            _ = parts.port
+        except ValueError:
+            return None
+        if parts.scheme.lower() not in ("https", "http", "ssh", "git"):
+            return None
+        host = (parts.hostname or "").lower()
+        segs = [s for s in parts.path.strip("/").split("/") if s]
+        if not host or len(segs) != 2:
+            return None
+        owner = segs[0].lower()
+    else:
+        m = _SCP_REMOTE_RE.fullmatch(raw)
+        if not m:
+            return None
+        host, owner = m.group(1).lower(), m.group(2).lower()
+    if not host or not owner or ".." in owner:
+        return None
+    return host, owner
+
+
+def _trusted_mirror_owners(extra: list[str] | None = None) -> frozenset[str]:
+    owners = set(DEFAULT_TRUSTED_MIRROR_OWNERS)
+    env_raw = os.environ.get("ADE_TRUSTED_MIRROR_OWNERS", "")
+    for item in env_raw.split(","):
+        s = item.strip().lower()
+        if s:
+            owners.add(s)
+    for item in extra or []:
+        s = item.strip().lower()
+        if s:
+            owners.add(s)
+    return frozenset(owners)
+
+
+def _verify_mirror_trust(
+    root: Path,
+    mirror: Path,
+    *,
+    trusted_owners: frozenset[str],
+) -> tuple[bool, str]:
+    """Authenticate an in-repo mirror before preferring it over state_root (Codex Security P2 / Opus F7).
+
+    Requires:
+    - `mirror` is a regular file (not a symlink) whose realpath stays under `<root>/agents/state/handoffs/`.
+    - `root` is a git checkout whose `origin` remote is host-anchored to a trusted host + owner.
+    - HEAD is on a named branch (not detached) and does not track a `refs/pull/` ref (`gh pr checkout`).
+    - `mirror` is git-tracked and clean in the working tree (no untracked or dirty local injections).
+    """
+    if mirror.is_symlink():
+        return False, "mirror file is a symlink"
+    try:
+        mirror_base = os.path.realpath(root / REPO_MIRROR_REL)
+        mirror_real = os.path.realpath(mirror)
+        if os.path.commonpath([mirror_base, mirror_real]) != mirror_base:
+            return False, "mirror realpath escapes agents/state/handoffs"
+        top = run_git(root, "rev-parse", "--show-toplevel")
+        if os.path.realpath(top) != os.path.realpath(root):
+            return False, "candidate root is not a git repository toplevel"
+        origin_url = run_git(root, "remote", "get-url", "--", "origin")
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return False, "candidate root is not a git repo with an origin remote"
+
+    parsed = _parse_trusted_remote(origin_url)
+    if parsed is None:
+        return False, "unrecognized origin remote URL"
+    host, owner = parsed
+    if host not in DEFAULT_TRUSTED_MIRROR_HOSTS or owner not in trusted_owners:
+        return False, f"untrusted origin remote {host}/{owner}"
+
+    try:
+        branch = run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+    except subprocess.CalledProcessError:
+        return False, "detached HEAD checkout is not a trusted mirror source"
+    if not branch:
+        return False, "empty branch name"
+
+    mrg = subprocess.run(
+        ["git", "-C", str(root), "config", "--get", f"branch.{branch}.merge"],
+        capture_output=True, text=True, check=False,
+    )
+    if mrg.returncode not in (0, 1):
+        return False, "unreadable branch merge config"
+    if mrg.returncode == 0 and mrg.stdout.strip().startswith("refs/pull/"):
+        return False, f"branch {branch!r} tracks a pull-request ref"
+
+    rel = mirror.relative_to(root).as_posix()
+    tracked = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+        capture_output=True, text=True, check=False,
+    )
+    if tracked.returncode != 0:
+        return False, "mirror file is untracked in git"
+    dirty = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "--", rel],
+        capture_output=True, text=True, check=False,
+    )
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        return False, "mirror file has uncommitted working-tree modifications"
+    return True, "ok"
+
+
+def _is_future_stamp(stamp: datetime | None, now_utc: datetime) -> bool:
+    if stamp is None:
+        return False
+    return (stamp - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS
+
+
 def _infer_chain_key(canonical_path: Path | None, frontmatter: dict[str, Any], dir_: Path) -> str | None:
+    def _valid(raw: str) -> str | None:
+        slug = safe_slug(raw)
+        if not slug or slug in (".", "..") or "/" in slug or "\\" in slug:
+            return None
+        return slug
+
     chain = frontmatter.get("chain")
     if isinstance(chain, list) and chain and isinstance(chain[0], str) and chain[0].strip():
-        return safe_slug(chain[0].strip())
+        return _valid(chain[0].strip())
     if isinstance(chain, str) and chain.strip():
-        return safe_slug(chain.strip())
+        return _valid(chain.strip())
     for candidate in (canonical_path.parent if canonical_path else None, dir_):
         if candidate is not None and candidate.parent.name == "chains" and candidate.name:
-            return safe_slug(candidate.name)
+            return _valid(candidate.name)
     return None
 
 
@@ -205,8 +331,11 @@ def _find_repo_mirror(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     fallback_tz: Any = None,
+    now_utc: datetime | None = None,
+    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
+    rejected_notes: list[str] | None = None,
 ) -> Path | None:
-    """Locate the freshest maintained in-repo mirror at `<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md` (#1183)."""
+    """Locate the freshest authenticated in-repo mirror at `<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md` (#1183)."""
     if not chain_key:
         return None
     candidate_roots: list[Path] = []
@@ -215,8 +344,8 @@ def _find_repo_mirror(
     workspaces = frontmatter.get("workspaces")
     if isinstance(workspaces, list):
         for ws in workspaces:
-            if not isinstance(ws, dict):
-                continue
+            if not isinstance(ws, dict) or ws.get("side") is True:
+                continue  # Opus F7: only consult owned workspaces for mirror resolution
             ws_dir = ws.get("dir")
             if isinstance(ws_dir, str) and ws_dir.strip():
                 candidate_roots.append(Path(ws_dir).expanduser())
@@ -227,6 +356,8 @@ def _find_repo_mirror(
     best_path: Path | None = None
     best_stamp: datetime | None = None
     tz = fallback_tz or datetime.now().astimezone().tzinfo
+    now_ref = now_utc or _aware_utc(datetime.now().astimezone(), tz)
+    assert now_ref is not None
     for root in candidate_roots:
         try:
             if not root.is_dir():
@@ -238,13 +369,24 @@ def _find_repo_mirror(
             continue
         seen_real.add(key_real)
         mirror = root / REPO_MIRROR_REL / chain_key / LOG_NAME
-        if not mirror.is_file():
+        if not mirror.exists():
+            continue
+        trusted, why = _verify_mirror_trust(root, mirror, trusted_owners=trusted_owners)
+        if not trusted:
+            if rejected_notes is not None:
+                rejected_notes.append(f"ignored unverified repo mirror {mirror}: {why}")
             continue
         try:
             m_fm, _ = split_document(mirror.read_text())
         except (OSError, ValueError, yaml.YAMLError):
             continue
         m_stamp = _aware_utc(parse_timestamp(m_fm.get("updated_at")), tz)
+        if _is_future_stamp(m_stamp, now_ref):
+            if rejected_notes is not None:
+                rejected_notes.append(
+                    f"ignored repo mirror {mirror}: updated_at is more than 1h in the future"
+                )
+            continue
         if best_path is None or (m_stamp is not None and (best_stamp is None or m_stamp > best_stamp)):
             best_path = mirror
             best_stamp = m_stamp
@@ -421,9 +563,10 @@ def _resolve_freshest(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
+    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Resolve the canonical Tier 1 log, preferring a fresher maintained in-repo mirror when available (#1183)."""
+    """Resolve the canonical Tier 1 log, preferring a fresher authenticated in-repo mirror when available (#1183)."""
     now_dt = now if now is not None else datetime.now().astimezone()
     now_utc = _aware_utc(now_dt, now_dt.tzinfo)
     assert now_utc is not None
@@ -436,7 +579,15 @@ def _resolve_freshest(
         state_path, state_fm, state_body, state_existed = resolve_canonical(state_root, dir_)
 
     chain_key = _infer_chain_key(state_path, state_fm, dir_)
-    state_stamp = _aware_utc(parse_timestamp(state_fm.get("updated_at")), now_dt.tzinfo) if state_existed else None
+    raw_state_stamp = _aware_utc(parse_timestamp(state_fm.get("updated_at")), now_dt.tzinfo) if state_existed else None
+    state_future = _is_future_stamp(raw_state_stamp, now_utc)
+    state_stamp = None if state_future else raw_state_stamp
+
+    warnings: list[str] = []
+    if state_future:
+        warnings.append(
+            f"state-root copy {state_path} has future updated_at (>1h ahead of clock); treating timestamp as invalid"
+        )
 
     mirror_path: Path | None = None
     mirror_fm: dict[str, Any] = {}
@@ -449,12 +600,15 @@ def _resolve_freshest(
             repo_dir=repo_dir,
             src_root=src_root,
             fallback_tz=now_dt.tzinfo,
+            now_utc=now_utc,
+            trusted_owners=trusted_owners,
+            rejected_notes=warnings,
         )
         if mirror_path is not None:
             mirror_fm, mirror_body = split_document(mirror_path.read_text())
-            mirror_stamp = _aware_utc(parse_timestamp(mirror_fm.get("updated_at")), now_dt.tzinfo)
+            raw_m_stamp = _aware_utc(parse_timestamp(mirror_fm.get("updated_at")), now_dt.tzinfo)
+            mirror_stamp = None if _is_future_stamp(raw_m_stamp, now_utc) else raw_m_stamp
 
-    warnings: list[str] = []
     use_mirror = False
     if mirror_path is not None:
         if not state_existed:
@@ -480,6 +634,7 @@ def _resolve_freshest(
         chosen_fm = mirror_fm
         chosen_body = mirror_body
         chosen_stamp = mirror_stamp
+        chosen_future = False
         source = "repo_mirror"
         existed = True
     elif state_existed:
@@ -487,11 +642,13 @@ def _resolve_freshest(
         chosen_fm = state_fm
         chosen_body = state_body
         chosen_stamp = state_stamp
+        chosen_future = state_future
         source = "state_root"
         existed = True
     else:
         return {
             "exists": False,
+            "chain_key": chain_key,
             "frontmatter": None,
             "body": "",
             "canonical_path": str(state_path) if state_path else None,
@@ -501,15 +658,19 @@ def _resolve_freshest(
             "mirror_newer": False,
             "updated_at": None,
             "age_days": None,
+            "age_days_exact": None,
             "age_stale": None,
             "workspaces": None,
             "stale": None,
             "warnings": warnings,
         }
 
+    # Keep exact float age for classification & sorting; round only for display (CodeRabbit r4763179232).
+    age_days_exact: float | None = None
     age_days: float | None = None
-    if chosen_stamp is not None:
-        age_days = round(max(0.0, (now_utc - chosen_stamp).total_seconds() / 86400.0), 2)
+    if chosen_stamp is not None and not chosen_future:
+        age_days_exact = max(0.0, (now_utc - chosen_stamp).total_seconds() / 86400.0)
+        age_days = round(age_days_exact, 2)
 
     return {
         "exists": existed,
@@ -522,6 +683,7 @@ def _resolve_freshest(
         "mirror_newer": use_mirror,
         "updated_at": _json_safe(chosen_fm.get("updated_at")),
         "age_days": age_days,
+        "age_days_exact": age_days_exact,
         "chain_key": chain_key,
         "warnings": warnings,
     }
@@ -535,6 +697,7 @@ def read_command(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
+    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
     strict_fresh: bool = False,
 ) -> int:
     resolved = _resolve_freshest(
@@ -543,9 +706,11 @@ def read_command(
         repo_dir=repo_dir,
         src_root=src_root,
         use_repo_mirror=use_repo_mirror,
+        trusted_owners=trusted_owners,
     )
     if not resolved["exists"]:
-        print(json.dumps(resolved))
+        out_missing = {k: v for k, v in resolved.items() if k != "age_days_exact"}
+        print(json.dumps(out_missing))
         return 0
     frontmatter = resolved["frontmatter"]
     workspaces = frontmatter.get("workspaces")
@@ -566,20 +731,22 @@ def read_command(
     owned = [w for w in staleness or [] if not w["side"]]
     overall_stale = any(w["stale"] for w in owned) if staleness else None
 
+    age_days_exact = resolved["age_days_exact"]
     age_days = resolved["age_days"]
-    age_stale = age_days is None or age_days > max_age_days
+    age_stale = age_days_exact is None or age_days_exact > max_age_days
     warnings = list(resolved["warnings"])
     if age_stale:
-        if age_days is None:
+        if age_days_exact is None:
             warnings.append("Tier 1 log has no valid updated_at timestamp; treat as stale and verify against repo state")
         else:
             warnings.append(
-                f"Tier 1 log is {age_days:.1f}d old (exceeds {max_age_days:g}d freshness threshold); "
+                f"Tier 1 log is {age_days_exact:.1f}d old (exceeds {max_age_days:g}d freshness threshold); "
                 "verify against repo state or maintained repo mirror before trusting"
             )
 
     out = {
         "exists": True,
+        "chain_key": resolved["chain_key"],
         "frontmatter": frontmatter,
         "body": resolved["body"],
         "canonical_path": resolved["canonical_path"],
@@ -607,8 +774,9 @@ def discover_command(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
+    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
 ) -> int:
-    """List chains with freshness filtering and maintained repo-mirror resolution (#1183)."""
+    """List chains with freshness filtering and authenticated repo-mirror resolution (#1183)."""
     now_dt = datetime.now().astimezone()
     chain_dirs: dict[str, Path] = {}
     chains_root = state_root / "chains"
@@ -636,6 +804,7 @@ def discover_command(
                 repo_dir=repo_dir,
                 src_root=src_root,
                 use_repo_mirror=use_repo_mirror,
+                trusted_owners=trusted_owners,
                 now=now_dt,
             )
         except (OSError, ValueError, yaml.YAMLError):
@@ -644,9 +813,10 @@ def discover_command(
             continue
         if not resolved["exists"]:
             continue
+        age_days_exact = resolved["age_days_exact"]
         age_days = resolved["age_days"]
-        age_stale = age_days is None or age_days > max_age_days
-        buckets[_age_bucket(age_days)] += 1
+        age_stale = age_days_exact is None or age_days_exact > max_age_days
+        buckets[_age_bucket(age_days_exact)] += 1
         if age_stale:
             stale_count += 1
         else:
@@ -671,7 +841,7 @@ def discover_command(
             "workspaces": ws_summary,
             "warnings": resolved["warnings"],
         }
-        sort_key = age_days if age_days is not None else float("inf")
+        sort_key = age_days_exact if age_days_exact is not None else float("inf")
         rows.append((sort_key, row))
 
     rows.sort(key=lambda item: (item[0], item[1]["chain_key"]))
@@ -784,6 +954,8 @@ def main() -> int:
                         help="parent directory for resolving local repo mirrors by workspace repo name (default: ~/src)")
     parser.add_argument("--no-repo-mirror", action="store_true",
                         help="disable maintained in-repo mirror resolution and read state-root only")
+    parser.add_argument("--trusted-mirror-owner", action="append", default=[],
+                        help="additional trusted git origin owner allowed for in-repo mirrors (repeatable)")
     parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS,
                         help=f"freshness threshold in days for read/discover (default: {DEFAULT_MAX_AGE_DAYS:g})")
     parser.add_argument("--strict-fresh", action="store_true",
@@ -793,6 +965,7 @@ def main() -> int:
     args = parser.parse_args()
     if not math.isfinite(args.max_age_days) or args.max_age_days < 0:
         raise ValueError("--max-age-days must be a finite number >= 0")
+    trusted_owners = _trusted_mirror_owners(args.trusted_mirror_owner)
     state_root = args.state_root.expanduser()
     if args.command == "write":
         write_command(state_root, sys.stdin.read())
@@ -805,6 +978,7 @@ def main() -> int:
             repo_dir=args.repo_dir,
             src_root=args.src_root,
             use_repo_mirror=not args.no_repo_mirror,
+            trusted_owners=trusted_owners,
         )
     if args.dir is None:
         raise ValueError(f"--dir is required for {args.command}")
@@ -819,6 +993,7 @@ def main() -> int:
             repo_dir=args.repo_dir,
             src_root=args.src_root,
             use_repo_mirror=not args.no_repo_mirror,
+            trusted_owners=trusted_owners,
             strict_fresh=args.strict_fresh,
         )
     if not dir_.is_dir():
