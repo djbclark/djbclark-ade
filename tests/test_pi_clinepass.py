@@ -15,26 +15,47 @@ EXTENSION = ROOT / "pi-extensions/clinepass/index.mjs"
 
 def test_subscription_catalog_and_registration():
     script = """
-import provider from './pi-extensions/clinepass/index.mjs';
-const registration=[];
-provider({registerProvider:(name,config)=>registration.push({name,config})});
-console.log(JSON.stringify(registration));
+import { registerHooks } from "node:module";
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "@earendil-works/pi-ai") {
+      return { url: "data:text/javascript,export function openAICompletionsApi() { return { stream(){}, streamSimple(){} }; }", shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+const { default: provider } = await import("./pi-extensions/clinepass/index.mjs");
+const registration = [];
+provider({
+  registerProvider: (p) => registration.push({
+    id: p.id,
+    name: p.name,
+    models: p.getModels(),
+    authSourcePromise: p.auth.apiKey.check({}),
+  }),
+});
+const out = [];
+for (const r of registration) {
+  out.push({ id: r.id, name: r.name, models: r.models, authCheck: await r.authSourcePromise });
+}
+console.log(JSON.stringify(out));
 """
     data = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT))
-    assert [r["name"] for r in data] == ["clinepass", "clinepass-t-e", "clinepass-dclark-us"]
-    assert data[1]["config"]["apiKey"] == "!sudo-secretspec get CLINE_PASS_KEY_2_TE --reason pi-clinepass-request"
-    assert data[2]["config"]["apiKey"] == "!sudo-secretspec get CLINE_API_KEY_DCLARKUS --reason pi-clinepass-request"
-    config = data[0]["config"]
-    assert data[0]["name"] == "clinepass"
-    assert config["baseUrl"] == "https://api.cline.bot/api/v1"
-    assert config["api"] == "openai-completions"
-    assert config["apiKey"] == "!sudo-secretspec get CLINE_API_KEY --reason pi-clinepass-request"
-    assert config["headers"]["X-Response-Format"] == "openai"
-    assert len(config["models"]) == 15
-    assert len({m["id"] for m in config["models"]}) == 15
-    assert all(m["id"].startswith("cline-pass/") and m["contextWindow"] > m["maxTokens"] > 0
-               for m in config["models"])
-    assert all(m["compat"]["maxTokensField"] == "max_tokens" for m in config["models"])
+    assert [r["id"] for r in data] == ["clinepass", "clinepass-t-e", "clinepass-dclark-us"]
+    assert [r["authCheck"] for r in data] == [
+        {"type": "api_key", "source": "CLINE_API_KEY"},
+        {"type": "api_key", "source": "CLINE_PASS_KEY_2_TE"},
+        {"type": "api_key", "source": "CLINE_API_KEY_DCLARKUS"},
+    ]
+    models = data[0]["models"]
+    assert len(models) == 15
+    assert len({m["id"] for m in models}) == 15
+    assert all(m["provider"] == "clinepass" and m["baseUrl"] == "https://api.cline.bot/api/v1"
+               and m["api"] == "openai-completions"
+               and m["headers"] == {"X-Response-Format": "openai"}
+               and m["id"].startswith("cline-pass/") and m["contextWindow"] > m["maxTokens"] > 0
+               and m["compat"]["maxTokensField"] == "max_tokens"
+               for m in models)
 
 
 @pytest.mark.parametrize("provider", ["clinepass", "clinepass-t-e", "clinepass-dclark-us"])
@@ -67,8 +88,10 @@ def test_pi_reports_credential_and_provider_failures(tmp_path, failure, provider
     broker.chmod(0o700)
     wrapper = tmp_path / "provider.mjs"
     wrapper.write_text(f"import provider from {json.dumps(EXTENSION.as_uri())};\n"
-                       f"export default pi => provider({{registerProvider:(name,config)=>pi.registerProvider(name,"
-                       f"{{...config,baseUrl:'http://127.0.0.1:{server.server_port}/v1'}})}});\n")
+                       f"export default pi => provider({{registerProvider:p=>pi.registerProvider({{...p,"
+                       f"getModels:()=>p.getModels().map(m=>({{...m,baseUrl:'http://127.0.0.1:{server.server_port}/v1'}})),"
+                       f"getAllModels:()=>p.getModels().map(m=>({{...m,baseUrl:'http://127.0.0.1:{server.server_port}/v1'}}))"
+                       f"}})}});\n")
     agent = tmp_path / "agent"
     agent.mkdir()
     settings = agent / "settings.json"
@@ -89,7 +112,7 @@ def test_pi_reports_credential_and_provider_failures(tmp_path, failure, provider
     assert "fixture-key" not in output
     if failure == "missing":
         assert not calls
-        assert "Failed to resolve" in output or "No API key" in output
+        assert "broker exited with code 1" in output
     else:
         assert calls and all(key == "Bearer fixture-key" for key in calls)
         assert "fixture authentication failure" in output if failure == 401 else "fixture subscription balance exhausted" in output

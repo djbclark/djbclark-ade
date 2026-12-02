@@ -3,7 +3,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import socketserver
 import subprocess
@@ -31,31 +30,40 @@ import { registerHooks } from "node:module";
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "@earendil-works/pi-ai") {
-      return { url: "data:text/javascript,export function openAICompletionsApi() {}", shortCircuit: true };
+      return { url: "data:text/javascript,export function openAICompletionsApi() { return { stream(){}, streamSimple(){} }; }", shortCircuit: true };
     }
     return next(specifier, context);
   },
 });
 const { default: load } = await import(process.argv[1]);
+let registered = null;
 await load({
-  registerProvider: (provider, config) =>
-    console.log(JSON.stringify({ provider, config, hasRefresh: typeof config.refreshModels === "function" })),
+  registerProvider: (p) => { registered = p; },
 });
+const authCheck = await registered.auth.apiKey.check({});
+console.log(JSON.stringify({
+  id: registered.id,
+  name: registered.name,
+  models: registered.getModels(),
+  authCheck,
+  hasRefresh: typeof registered.refreshModels === "function",
+}));
 """
     extension = ROOT / "pi-extensions" / provider / "index.mjs"
     env = {**os.environ, "PI_CODING_AGENT_DIR": str(tmp_path), "PI_VENICE_DISABLE_DISCOVERY": "1"}
     result = subprocess.run(["node", "--input-type=module", "-e", script, extension.as_uri()],
                             cwd=ROOT, env=env, capture_output=True, check=True, text=True, timeout=20)
     registration = json.loads(result.stdout)
-    config = registration["config"]
-    assert registration["provider"] == provider
+    assert registration["id"] == provider
     assert registration["hasRefresh"] is False
-    assert "operator-gated" in config["name"]
-    assert config["baseUrl"] == f"https://api.{domain}/api/v1"
-    assert config["api"] == "openai-completions"
-    assert config["apiKey"] == f"!sudo-secretspec get {provider.upper()}_API_KEY --reason pi-{provider}-request"
-    assert len({m["id"] for m in config["models"]}) == len(config["models"]) == 5
-    for model in config["models"]:
+    assert "operator-gated" in registration["name"]
+    assert registration["authCheck"] == {"type": "api_key", "source": f"{provider.upper()}_API_KEY"}
+    models = registration["models"]
+    assert len({m["id"] for m in models}) == len(models) == 5
+    for model in models:
+        assert model["provider"] == provider
+        assert model["baseUrl"] == f"https://api.{domain}/api/v1"
+        assert model["api"] == "openai-completions"
         assert model["contextWindow"] > model["maxTokens"] > 0
         assert set(model["cost"]) == {"input", "output", "cacheRead", "cacheWrite"}
         assert model["compat"]["maxTokensField"] == ("max_tokens" if provider == "venice" else "max_completion_tokens")
@@ -65,6 +73,15 @@ def test_venice_offline_factory_skips_network_discovery(tmp_path):
     extension = ROOT / "pi-extensions/venice/index.mjs"
     script = """
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "@earendil-works/pi-ai") {
+      return { url: "data:text/javascript,export function openAICompletionsApi() { return { stream(){}, streamSimple(){} }; }", shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
 let fetchCalls = 0;
 globalThis.fetch = async () => {
   fetchCalls += 1;
@@ -72,11 +89,11 @@ globalThis.fetch = async () => {
 };
 const { default: load } = await import(process.argv[1]);
 let registered = null;
-await load({ registerProvider: (provider, config) => { registered = { provider, config }; } });
+await load({ registerProvider: (p) => { registered = p; } });
 assert.equal(fetchCalls, 0);
-assert.equal(registered.provider, "venice");
-assert.equal(registered.config.models.length, 5);
-assert.equal("refreshModels" in registered.config, false);
+assert.equal(registered.id, "venice");
+assert.equal(registered.getModels().length, 5);
+assert.equal("refreshModels" in registered, false);
 console.log("ok");
 """
     env = {**os.environ, "PI_CODING_AGENT_DIR": str(tmp_path), "PI_OFFLINE": "1"}
@@ -93,18 +110,15 @@ def test_venice_pi_list_models_never_invokes_broker(tmp_path, broker):
     marker = tmp_path / "broker-called"
     broker.write_text(f"#!/bin/sh\ntouch '{marker}'\nprintf '%s' '{FIXTURE_KEY}'\n")
     extension = ROOT / "pi-extensions/venice/index.mjs"
-    wrapper = tmp_path / "venice-wrapper.mjs"
-    broker_command = json.dumps("!" + shlex.quote(str(broker)))
-    wrapper.write_text(
-        f"import load from {json.dumps(extension.as_uri())};\n"
-        "export default pi => load({ registerProvider(name, config) {\n"
-        f"  pi.registerProvider(name, {{ ...config, apiKey: {broker_command} + config.apiKey.slice('!sudo-secretspec'.length) }});\n"
-        "} });\n"
-    )
     agent = tmp_path / "agent"
     agent.mkdir()
-    env = {**os.environ, "PI_CODING_AGENT_DIR": str(agent), "PI_OFFLINE": "1"}
-    result = subprocess.run([pi, "--no-extensions", "-e", str(wrapper), "--list-models"],
+    env = {
+        **os.environ,
+        "PI_CODING_AGENT_DIR": str(agent),
+        "PI_OFFLINE": "1",
+        "PATH": str(broker.parent) + os.pathsep + os.environ["PATH"],
+    }
+    result = subprocess.run([pi, "--no-extensions", "-e", str(extension), "--list-models"],
                             cwd=tmp_path, env=env, capture_output=True, text=True, check=True, timeout=30)
     assert "openai-gpt-62-sol" in result.stdout
     assert not marker.exists()
@@ -367,7 +381,7 @@ def test_pi_error_paths(tmp_path, broker, provider, model, failure):
     output, calls = run_pi(tmp_path, broker, provider, model, failure)
     if failure == "missing":
         assert not calls
-        assert "Failed to resolve" in output or "No API key" in output
+        assert "broker exited with code 1" in output
     else:
         assert calls and all(row["auth"] and row["model"] == model for row in calls), output[-1800:]
         expected = f"RFab HTTP {failure}" if provider == "rfab" else f"fixture HTTP {failure}"
@@ -448,7 +462,12 @@ def run_pi(tmp_path, broker, provider, model, status, *, use_tool=False):
     settings = agent / "settings.json"
     before = '{"extensions":[],"customSetting":"retain"}\n'
     settings.write_text(before)
-    env = {**os.environ, "PI_CODING_AGENT_DIR": str(agent), "PI_VENICE_DISABLE_DISCOVERY": "1"}
+    env = {
+        **os.environ,
+        "PI_CODING_AGENT_DIR": str(agent),
+        "PI_VENICE_DISABLE_DISCOVERY": "1",
+        "PATH": str(broker.parent) + os.pathsep + os.environ["PATH"],
+    }
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="pi-http-") as directory:
         if sys.platform == "darwin":
             # HTTP over an owned Unix socket keeps the Mac's TCP registry untouched.
@@ -476,24 +495,23 @@ async function socketFetch(input, init) {
     call.end(body);
   });
 }
-const stream = (config) => (model, context, options) =>
-  (config.streamSimple ?? openAICompletionsApi().streamSimple)(model, context, { ...options, fetch: socketFetch });
+const stream = (p) => (model, context, options) =>
+  (p.streamSimple ?? openAICompletionsApi().streamSimple)(model, context, { ...options, fetch: socketFetch });
 """.replace("SOCKET_PATH", json.dumps(socket_path))
             base_url = "http://127.0.0.1:1/v1"
         else:
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            transport = "const stream = (config) => config.streamSimple;\n"
+            transport = "const stream = (p) => p.streamSimple;\n"
             base_url = f"http://127.0.0.1:{server.server_port}/v1"
-        broker_command = json.dumps("!" + shlex.quote(str(broker)))
         wrapper.write_text(
             f"import load from {json.dumps(extension.as_uri())};\n" + transport +
-            """export default pi => load({ registerProvider(name, config) {
-  if (!config.apiKey.startsWith("!sudo-secretspec ")) {
-    throw new Error("fixture expected a sudo-secretspec command");
-  }
-""" + f"""  pi.registerProvider(name, {{
-    ...config, baseUrl: {json.dumps(base_url)}, streamSimple: stream(config),
-    apiKey: {broker_command} + config.apiKey.slice("!sudo-secretspec".length),
+            f"""export default pi => load({{ registerProvider(p) {{
+  const patchModels = (ms) => ms.map(m => ({{ ...m, baseUrl: {json.dumps(base_url)} }}));
+  pi.registerProvider({{
+    ...p,
+    getModels: () => patchModels(p.getModels()),
+    getAllModels: () => patchModels((p.getAllModels ?? p.getModels)()),
+    streamSimple: stream(p),
   }});
 }} }});
 """
