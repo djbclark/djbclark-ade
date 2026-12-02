@@ -157,6 +157,13 @@ gh event subscription delete -- <SUB_ID>
    coalescing/cooldown) AND on a slow safety-net timer (clamped `>= 30 s`, default `300 s`).
 4. **No conversation-tab comments:** Comments on the PR conversation tab do not emit events yet;
    only review submissions and review comments/replies emit `review.submitted.v1`.
+5. **Bounded `--timeout` and clean cancellation (`SIGTERM` over `SIGKILL`):** Pass `--timeout <dur>`
+   matching the expected check window when known instead of leaving the default `35m` on short waits.
+   If you cancel an active background `gh-pr-wait` early because gates already passed elsewhere, prefer
+   sending `SIGTERM` (`kill -TERM <pid>`) rather than hard-killing the task tree with `SIGKILL` (e.g.
+   TUI `manage_task kill`) so `gh-pr-wait` forwards the signal cleanly and records `deadline done`
+   immediately (`deadline_wait` passes `--stateless` so a `SIGKILL`ed tree retires silently as
+   `abandoned`, but `SIGTERM` avoids lingering `running` wait records until the next 60 s sweep).
 
 ## Trust Boundary & Exact Fields Fetched
 

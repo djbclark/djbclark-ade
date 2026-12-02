@@ -1,12 +1,13 @@
 """deadline_wait: how a long WAITER registers its own deadline (docs/deadline.md, "Waiters register themselves").
 
-Used by `bin/load-watch admit --wait` (the PR waiter that also used it was removed 2026-11-06, slim-down E8;
-`bin/acp-dispatch-wait` was deleted 2026-11-14 with the acp-dispatch shim).
-A waiter holds no work (it only
-polls), so the action on expiry is `kill` of its own process group: nothing is lost, and the caller just sees exit 124.
+Used by `bin/load-watch admit --wait` and `bin/gh-pr-wait` (`bin/acp-dispatch-wait` was deleted 2026-11-14 with the
+acp-dispatch shim). A waiter holds no work or checkpoint (it only polls/watches), so it runs under `deadline run --stateless`
+with action `kill` of its own process group: on budget/heartbeat expiry nothing is lost (caller sees exit 124), and if a TUI
+task killer SIGKILLs the whole tree (supervisor, `deadline run`, and inner waiter), the sweep retires the vanished record as
+`abandoned` instead of emitting false `lost` checkpoint-recovery alerts.
 
 Shape. `deadline start --pid` refuses the registrar's own parent (a top-level session must never register itself for a kill), so a process cannot
-register itself. The waiter therefore runs as a SUPERVISOR: it starts `deadline run --name NAME --budget B --heartbeat H --on-expire kill -- SELF ARGV`
+register itself. The waiter therefore runs as a SUPERVISOR: it starts `deadline run --stateless --name NAME --budget B --heartbeat H --on-expire kill -- SELF ARGV`
 (one fresh process group, the record written before the wait starts, `done` on every exit path, signals included, exit 124 when the enforcer
 stopped it) and returns that exit code. The re-run copy of the waiter sees `DEADLINE_NAME` (exported by `deadline run`) and so does not register
 again: that is also the rule for a waiter started under a caller's own `deadline run` (no double registration). The inner copy touches
@@ -100,7 +101,7 @@ def supervised(tool: str, name: str, budget_s: float, heartbeat_s: float, script
     mark = os.path.join(mark_dir, "started")   # absent until the supervised copy creates it
     exe = [script] if os.access(script, os.X_OK) else [sys.executable, script]
     cmd = [path, "run", "--name", name, "--budget", str(max(1, math.ceil(budget_s))), "--heartbeat", str(max(1, math.ceil(heartbeat_s))),
-           "--on-expire", "kill", "--", *exe, *argv]
+           "--on-expire", "kill", "--stateless", "--", *exe, *argv]
     sys.stdout.flush()
     sys.stderr.flush()
     try:

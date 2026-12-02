@@ -119,6 +119,7 @@ def test_wait_registers_beats_and_deregisters_on_a_normal_end(world):
     p, name = world.start(secs=SEEN)
     rec = wait_until(lambda: world.live(name))
     assert rec["state"] == "running" and rec["kind"] == "run" and rec["on_expire"] == "kill"
+    assert rec.get("stateless") is True
     assert rec["owner"] == OWNER
     assert rec["budget_s"] == SEEN + 60, "the waiter's own timeout, plus 60 s"
     assert rec["heartbeat_s"] >= 300 and rec["pgid"], "a heartbeat timeout and the waiter's own process group"
@@ -253,3 +254,47 @@ def test_a_name_already_live_does_not_cost_the_wait(world):
     assert p.returncode == NATURAL_RC, (out, err)
     assert err.count("warning") == 1 and "already registered and live" in err
     assert world.record(name)["owner"] == "someone" and world.record(name)["state"] == "running", "the other registration is untouched"
+
+
+def test_sigkill_of_entire_waiter_tree_retires_as_abandoned_without_lost_notice(world):
+    """A TUI task killer SIGKILLs supervisor, `deadline run`, and inner waiter together before `done`: retire silently as `abandoned`."""
+    ping_log = world.tmp / "ping.log"
+    relay_log = world.tmp / "relay.log"
+    (world.tmp / "ping").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{ping_log}'\nexit 0\n")
+    (world.tmp / "relay").write_text(f"#!/bin/sh\ncat >> '{relay_log}'\nprintf '\\n' >> '{relay_log}'\nexit 0\n")
+    p, name = world.start(secs=LONG)
+    rec = wait_until(lambda: world.live(name))
+    wait_until(lambda: world.started_marks() == 1)
+    for kill_fn, target in (
+        (os.killpg, p.pid),
+        (os.kill, rec["registrar_pid"]),
+        (os.killpg, rec["pgid"]),
+    ):
+        try:
+            kill_fn(target, signal.SIGKILL)
+        except OSError:
+            pass
+    p.wait(timeout=15)
+    wait_until(lambda: group_gone(rec["pgid"]), timeout=15)
+    wait_until(
+        lambda: subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(rec["registrar_pid"])],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()[:1] in ("", "Z"),
+        timeout=15,
+    )
+    dry = subprocess.run(
+        [sys.executable, str(DEADLINE), "sweep", "--dry-run", "--no-agents"],
+        capture_output=True, text=True, timeout=60,
+        env={**world.env, "DEADLINE_NOW": str(rec["started"] + 10)},
+    )
+    assert dry.returncode == 0 and "would retire: abandoned" in dry.stdout, (dry.stdout, dry.stderr)
+    assert world.record(name)["state"] == "running"
+    r = world.sweep(rec["started"] + 10)
+    assert r.returncode == 0 and "abandoned (stateless waiter gone)" in r.stdout, (r.stdout, r.stderr)
+    final = world.record(name)
+    assert final["state"] == "abandoned"
+    assert "stateless waiter gone" in final.get("reason", "")
+    assert final.get("notice") is None
+    assert final.get("recovery") is None
+    assert not ping_log.exists() and not relay_log.exists()
