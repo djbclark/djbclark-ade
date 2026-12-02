@@ -30,6 +30,69 @@ export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
 export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "grok"];
+/** Mirror of frdminc/better-paseo server/turn-refs.ts provider -> Ref prefix map. */
+export const REF_BOT_PREFIXES = Object.freeze({
+  claude: "CLAUDE",
+  codex: "CODEX",
+  antigravity: "ANTIGRAVITY",
+  pi: "PI",
+  opencode: "OPENCODE",
+  hermes: "HERMES",
+  grok: "GROK",
+  copilot: "COPILOT",
+  muse: "MUSE",
+});
+/** Mirror of frdminc/better-paseo server/turn-refs.ts helper/Herald title opt-out list. */
+export const TURN_REF_EXEMPT_TITLES = new Set([
+  "Herald summary",
+  "Title generator",
+  "Title generation",
+  "Timeline translator",
+  "Timeline translation",
+]);
+const TURN_REF_PARENT_LABEL = "paseo.parent-agent-id";
+const TURN_REF_HELPER_LABELS = new Set([
+  "better-paseo.title-helper",
+  "better-paseo.translation-helper",
+]);
+export function turnRefBotPrefix(provider) {
+  const base = providerId(provider);
+  if (!base) return null;
+  if (REF_BOT_PREFIXES[base]) return REF_BOT_PREFIXES[base];
+  const cleaned = base.replace(/[^A-Za-z0-9]/g, "_").toUpperCase().slice(0, 32);
+  return cleaned || "AGENT";
+}
+function hasExemptRefLabel(labels) {
+  if (!labels || typeof labels !== "object") return false;
+  if (labels[TURN_REF_PARENT_LABEL]) return true;
+  for (const key of Object.keys(labels)) {
+    const lower = key.toLowerCase();
+    if (lower === "herald.role" || lower.startsWith("herald.")) return true;
+    if (TURN_REF_HELPER_LABELS.has(key) || lower.startsWith("better-paseo.")) return true;
+  }
+  return false;
+}
+/** Strict opt-out matching frdminc/better-paseo isTurnRefExempt: never inject ADE_REF_BOT into Herald, helpers, subagents, or background sessions. */
+export function isTurnRefExempt(request, snapshot) {
+  if (request?.background === true || snapshot?.background === true) return true;
+  if (request?.parentAgentId != null || snapshot?.parentAgentId != null) return true;
+  if (hasExemptRefLabel(request?.labels) || hasExemptRefLabel(snapshot?.labels)) return true;
+  if (hasExemptRefLabel(request?.metadata) || hasExemptRefLabel(snapshot?.metadata)) return true;
+  const title = (request?.title ?? snapshot?.title ?? "").trim();
+  if (TURN_REF_EXEMPT_TITLES.has(title)) return true;
+  return false;
+}
+/** Return patched open request with env.ADE_REF_BOT for interactive user-facing sessions, else undefined. */
+export function applyRefBotEnv(request, snapshot) {
+  if (!request || request.purpose !== "interactive") return undefined;
+  if (isTurnRefExempt(request, snapshot)) return undefined;
+  if (request.env && typeof request.env.ADE_REF_BOT === "string" && request.env.ADE_REF_BOT.trim()) {
+    return undefined;
+  }
+  const bot = turnRefBotPrefix(request.provider ?? snapshot?.provider);
+  if (!bot) return undefined;
+  return { ...request, env: { ...(request.env ?? {}), ADE_REF_BOT: bot } };
+}
 /** Narrow startup-hydration predicate: only an enabled, error-free catalog explicitly in "loading" status. */
 export function isTransientCatalogHydrating(catalog, provider) {
   return Boolean(

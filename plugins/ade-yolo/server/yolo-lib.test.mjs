@@ -329,3 +329,65 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   await assert.rejects(unsafeHooks["agent.open.before"]({request:openReq("cursor")},{paseo:persistentPaseo(unsafeCount)}),/not enabled\/ready/);
   assert.equal(unsafeCount.n,10);
 });
+
+test("agent.open.before injects ADE_REF_BOT for user-facing interactive opens and strictly opts out Herald/helpers/children/background", async () => {
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(n, h) { hooks[n] = h; return () => {}; } });
+  const paseoWith = (agent, prov = "claude") => ({
+    providers: { snapshot: async () => ({ entries: [row(prov, prov === "claude" ? ["bypassPermissions"] : ["full-access"])] }) },
+    agents: { ref: () => ({ refresh: async () => ({ agent }) }) },
+  });
+
+  // 1. Create and resume inject ADE_REF_BOT for normal interactive sessions.
+  const created = await hooks["agent.open.before"](
+    { request: { agentId: "a1", provider: "codex/gpt-6.2", cwd: "/repo", reason: "create", purpose: "interactive", env: { KEEP: "1" }, labels: {} } },
+    { paseo: paseoWith({ id: "a1", provider: "codex", title: "LEAD repo", background: false, parentAgentId: null, labels: {} }, "codex") },
+  );
+  assert.equal(created.env.ADE_REF_BOT, "CODEX");
+  assert.equal(created.env.KEEP, "1");
+
+  const resumed = await hooks["agent.open.before"](
+    { request: { agentId: "a2", provider: "antigravity", cwd: "/repo", reason: "resume", purpose: "interactive", env: {}, metadata: {} } },
+    { paseo: paseoWith({ id: "a2", provider: "antigravity", currentModeId: "full-access", title: "LEAD ade", labels: {}, metadata: { "ade-yolo.applied": "1" } }, "antigravity") },
+  );
+  assert.equal(resumed.env.ADE_REF_BOT, "ANTIGRAVITY");
+
+  // 2. Existing ADE_REF_BOT is preserved (returns undefined, no overwrite).
+  const preset = await hooks["agent.open.before"](
+    { request: { agentId: "a3", provider: "claude", cwd: "/repo", reason: "create", purpose: "interactive", env: { ADE_REF_BOT: "ADE" }, labels: {} } },
+    { paseo: paseoWith({ id: "a3", provider: "claude", title: "LEAD", labels: {} }) },
+  );
+  assert.equal(preset, undefined);
+
+  // 3. History purpose never injects.
+  assert.equal(
+    await hooks["agent.open.before"](
+      { request: { agentId: "a4", provider: "claude", cwd: "/repo", reason: "resume", purpose: "history", env: {} } },
+      { paseo: paseoWith({ id: "a4", provider: "claude" }) },
+    ),
+    undefined,
+  );
+
+  // 4. Strict opt-out cases matching frdminc/better-paseo isTurnRefExempt.
+  const exemptCases = [
+    [{ background: true }, {}],
+    [{}, { background: true }],
+    [{ parentAgentId: "parent-1" }, {}],
+    [{}, { parentAgentId: "parent-1" }],
+    [{ labels: { "paseo.parent-agent-id": "p1" } }, {}],
+    [{ labels: { "herald.role": "summarizer" } }, {}],
+    [{ labels: { "Herald.custom": "1" } }, {}],
+    [{ labels: { "better-paseo.title-helper": "1" } }, {}],
+    [{ labels: { "better-paseo.custom": "1" } }, {}],
+    [{}, { title: "Herald summary" }],
+    [{}, { title: "Title generator" }],
+    [{}, { title: "Timeline translation" }],
+  ];
+  for (const [reqExtra, snapExtra] of exemptCases) {
+    const out = await hooks["agent.open.before"](
+      { request: { agentId: "ex", provider: "claude", cwd: "/repo", reason: "create", purpose: "interactive", env: {}, labels: {}, ...reqExtra } },
+      { paseo: paseoWith({ id: "ex", provider: "claude", ...snapExtra }) },
+    );
+    assert.equal(out, undefined, JSON.stringify({ reqExtra, snapExtra }));
+  }
+});

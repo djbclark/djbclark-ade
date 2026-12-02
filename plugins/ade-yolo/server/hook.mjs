@@ -1,4 +1,4 @@
-import { applyYoloToCreateRequest, assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
+import { applyRefBotEnv, applyYoloToCreateRequest, assertAttachOnlyOpen, assertNotRetired, assertResumeConfig, assertResumeIdentity, isAttachOnly, isAttachOnlyCreate,
   isExempt, isLegacyAgent, isTransientCatalogHydrating, providerId } from "./yolo-lib.mjs";
 
 const DEFAULT_HYDRATION_ATTEMPTS = 10;
@@ -49,29 +49,41 @@ export function registerAdeYoloHooks(server, options = {}) {
   });
   const offOpen = server.addHook("agent.open.before", async ({ request }, { paseo, logger }) => {
     const log = logWith(logger);
-    // Create has just passed the config gate. History does not launch a runtime.
-    if (request.reason === "create" || request.purpose === "history" || isExempt({}, request.metadata)) return;
+    // History does not launch a runtime.
+    if (request.purpose === "history") return;
+    // Create has just passed the config gate; only inject ADE_REF_BOT env for non-exempt interactive opens.
+    if (request.reason === "create" || isExempt({}, request.metadata)) {
+      if (request.purpose !== "interactive") return;
+      const snap = request.agentId && paseo?.agents?.ref
+        ? (await paseo.agents.ref(request.agentId)?.refresh?.().catch(() => undefined))?.agent
+        : undefined;
+      return applyRefBotEnv(request, snap);
+    }
     if (isAttachOnly(request.provider)) {
       // An import has no agent record to refresh; assertAttachOnlyOpen allows an unreadable snapshot for imports only.
       const refreshed = await paseo?.agents?.ref?.(request.agentId)?.refresh?.().catch(() => undefined);
-      return assertAttachOnlyOpen(refreshed?.agent, request, log);
+      assertAttachOnlyOpen(refreshed?.agent, request, log);
+      return applyRefBotEnv(request, refreshed?.agent);
     }
     if (!paseo?.agents?.ref) throw new Error("ade-yolo: native agent snapshot API unavailable");
     const agent = paseo.agents.ref(request.agentId);
     const refreshed = await agent.refresh();
     const snapshot = refreshed?.agent;
     assertResumeIdentity(snapshot, request);
-    if (isExempt({ modeId: snapshot.currentModeId }, request.metadata)) return;
+    if (isExempt({ modeId: snapshot.currentModeId }, request.metadata)) {
+      return applyRefBotEnv(request, snapshot);
+    }
     // Never block legacy agents on mode drift or unavailable catalogs; the hook cannot repair modes.
     assertNotRetired(providerId(request.provider));
     if (isLegacyAgent(snapshot, request)) {
       assertResumeConfig(snapshot, request, undefined, undefined, log);
-      return;
+      return applyRefBotEnv(request, snapshot);
     }
     const config = { provider: request.provider, cwd: request.cwd,
       modeId: snapshot?.currentModeId, providerOptions: snapshot?.options };
     const { catalog, controls } = await nativeEvidence(paseo, config, options);
     assertResumeConfig(snapshot, request, catalog, controls, log);
+    return applyRefBotEnv(request, snapshot);
   });
   return () => { offCreate(); offOpen(); };
 }

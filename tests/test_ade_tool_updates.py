@@ -96,6 +96,10 @@ def test_fork_guards_for_pi_paseo_claude_and_apps() -> None:
     assert ade_fork_guard.is_fork_paseo_plugin(
         {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}}},
         cat,
+    )[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin(
+        {"id": "session-janitor", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/sm1ee/session-janitor.git"}}},
+        cat,
     )[0] is False
 
     # Claude marketplaces & plugins
@@ -305,6 +309,7 @@ def test_dropin_30_paseo_plugins_parses_rc1_skips_forks_and_updates_enabled_and_
 
     ls_rows = [
         {"id": "better-paseo", "enabled": True},
+        {"id": "session-janitor", "enabled": True},
         {"id": "atrium", "enabled": False},
         {"id": "pr-radar", "enabled": True},
         {"id": "ade-claim", "enabled": True},
@@ -312,6 +317,7 @@ def test_dropin_30_paseo_plugins_parses_rc1_skips_forks_and_updates_enabled_and_
     ]
     check_rows = [
         {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}, "currentRevision": "1111111111111111111111111111111111111111"}, "target": {"kind": "git", "commit": "2222222222222222222222222222222222222222"}},
+        {"id": "session-janitor", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/sm1ee/session-janitor.git"}, "currentRevision": "1111111111111111111111111111111111111111"}, "target": {"kind": "git", "commit": "2222222222222222222222222222222222222222"}},
         {"id": "atrium", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/Mr-DooSun/atrium.git"}, "currentRevision": "aaaa"}, "target": {"kind": "git", "commit": "bbbb"}},
         {"id": "pr-radar", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/omercnet/paseo-plugins.git"}, "currentRevision": "cccc"}, "target": {"kind": "git", "commit": "dddd"}},
         {"id": "ade-claim", "outcome": "local", "current": {"identity": {"kind": "directory", "path": "/x"}}},
@@ -333,13 +339,15 @@ def test_dropin_30_paseo_plugins_parses_rc1_skips_forks_and_updates_enabled_and_
     assert mod.main() == 0
     out = capsys.readouterr().out
     assert "SKIPPED paseo-plugin pr-radar" in out
+    assert "SKIPPED paseo-plugin better-paseo" in out
     assert "SKIPPED paseo-plugin ade-claim" in out
     assert "WARNING paseo-plugin paseo-screen (disabled): Registry artifact source changed" in out
-    assert "UPDATED paseo-plugin better-paseo" in out
+    assert "UPDATED paseo-plugin session-janitor" in out
     assert "UPDATED paseo-plugin atrium" in out
-    assert ["/usr/bin/paseo", "plugin", "update", "better-paseo", "--yes"] in calls
+    assert ["/usr/bin/paseo", "plugin", "update", "session-janitor", "--yes"] in calls
     assert ["/usr/bin/paseo", "plugin", "update", "atrium", "--yes"] in calls
     assert not any("pr-radar" in c for c in calls)
+    assert not any("better-paseo" in c for c in calls)
 
 
 def test_dropin_40_claude_plugins_never_passes_yes_and_skips_local_marketplaces(tmp_path: Path, monkeypatch, capsys) -> None:
