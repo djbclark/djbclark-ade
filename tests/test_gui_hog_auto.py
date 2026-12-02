@@ -107,8 +107,23 @@ def test_the_shipped_config_lists_grok_bot_and_skips_beeper_and_codexbar():
     c = shipped()
     assert c["freeze"]["auto"]["order"] == [GROK] and c["freeze"]["auto"]["enabled"] is True
     assert c["freeze"]["auto"]["skip"] == [BEEPER, CODEXBAR]   # operator rulings M3 and M2, 2026-11-21 (P7)
+    assert CODEXBAR in c["protected"]["bundle_ids"]            # operator ruling 2026-12-02: quit kills child CodexBarCLI HTTP server
+    assert "/Applications/CodexBar.app" in c["protected"]["bundle_paths"]
     assert c["freeze"]["keep_running"][CODEXBAR] == ["Contents/Helpers/CodexBarCLI"]
     assert c["freeze"]["enabled"] is True and c["freeze"]["default_minutes"] == 10   # the nested tables did not wipe the plain keys
+
+
+def test_shipped_config_protects_codexbar_from_dialog_quit_and_freeze(w):
+    """Operator ruling 2026-12-02: CodexBar must be excluded from both Freeze and Quit."""
+    c = shipped()
+    apps = w.group(c)
+    assert apps[CODEXBAR]["protected"] == "cfg:bundle-id"
+    assert gh.protect_reason(None, "/Applications/CodexBar.app", None, os.getuid(), os.getuid(), c) == "cfg:bundle-path"
+    res = gh.should_show(held(), [apps[CODEXBAR]], T0, None, None, c)
+    assert res["show"] is False and res["reason"] == "below-threshold"
+    with pytest.raises(gf.Refusal) as exc:
+        gf.freeze(w.state, 100, start="start-100", ops=w.ops, cfg=c, now=T0, check_sampler=False, agent_clis=(), minutes=10, by="cli")
+    assert exc.value.code == gf.PROTECTED
 
 
 def test_chrome_is_not_auto_frozen_but_its_native_messaging_hosts_are_kept_running():
@@ -538,8 +553,13 @@ def test_skip_matches_the_bundle_id_case_insensitively_and_wins_over_a_running_b
 
 def test_a_manual_freeze_of_a_skipped_app_stays_possible(w):
     cfg = shipped()
-    e = gf.freeze(w.state, 100, start="start-100", ops=w.ops, cfg=cfg, now=T0, check_sampler=False, agent_clis=(), minutes=10, by="cli")
-    assert e["by"] == "cli" and w.stopped() == [100] and w.ops.sent_to(101) == []   # the dialog's own Freeze, with CodexBarCLI still kept running
+    # Beeper is on [freeze.auto] skip (not protected), so a manual Freeze still works.
+    e = gf.freeze(w.state, 200, start="start-200", ops=w.ops, cfg=cfg, now=T0, check_sampler=False, agent_clis=(), minutes=10, by="cli")
+    assert e["by"] == "cli" and w.stopped() == [200]
+    # CodexBar is now in [protected] (2026-12-02), so manual Freeze is refused.
+    with pytest.raises(gf.Refusal) as exc:
+        gf.freeze(w.state, 100, start="start-100", ops=w.ops, cfg=cfg, now=T0, check_sampler=False, agent_clis=(), minutes=10, by="cli")
+    assert exc.value.code == gf.PROTECTED
 
 
 def test_the_overlay_adds_to_skip_and_can_never_remove_from_it(tmp_path):
