@@ -80,10 +80,13 @@ read.
    than the out-of-tree `~/.local/state/handoffs/` copy (nothing
    auto-refreshes `~/.local/state/handoffs/` from remote hosts). Only regular,
    non-symlink, git-tracked, clean mirror files in owned workspaces whose
-   `origin` remote is host-anchored to a trusted owner (`djbclark`/`frdminc`
-   on `github.com`/`forgejo.mit.edu`) on a non-detached, non-`refs/pull/`
-   branch are preferred; untrusted/external PR checkouts are ignored with a
-   warning.
+   `origin` remote is host-anchored to an explicit trusted `(host, owner)`
+   pair (`github.com/{djbclark,frdminc}`, `forgejo.mit.edu/djbclark`,
+   `https`/`ssh`/SCP only) on a non-detached, non-`refs/pull/` branch whose
+   `branch.<b>.{remote,pushRemote}` resolve to a trusted remote and whose
+   `HEAD:<rel>` blob matches a verified `refs/remotes/origin/*` upstream
+   (`@{upstream}:<rel>`) are preferred; unverified or fork-PR checkouts fall
+   back to `state_root` with a warning.
    Any git-head drift or `age_stale: true` demotes the file from briefing
    to lead — verify its claims against the repo before trusting them.
    The helper does all of this mechanically and prefers a fresher

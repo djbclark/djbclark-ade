@@ -42,8 +42,12 @@ LOG_NAME = "SESSION_LOG.md"
 DEFAULT_MAX_AGE_DAYS = 7.0
 MAX_FUTURE_SKEW_SECONDS = 3600.0  # Reject timestamps >1h in the future so bad clocks/typos cannot shadow live logs
 REPO_MIRROR_REL = Path("agents") / "state" / "handoffs"
-DEFAULT_TRUSTED_MIRROR_HOSTS = frozenset({"github.com", "forgejo.mit.edu"})
-DEFAULT_TRUSTED_MIRROR_OWNERS = frozenset({"djbclark", "frdminc"})
+# Explicit (host, owner) allowlist (never a cross-product: frdminc is GitHub-only, Opus R2 F2).
+DEFAULT_TRUSTED_MIRROR_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("github.com", "djbclark"),
+    ("github.com", "frdminc"),
+    ("forgejo.mit.edu", "djbclark"),
+})
 _SCP_REMOTE_RE = re.compile(r"^(?:[^/@\s:]+@)?([^:/\s]+):([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
 HISTORY_HEADING = "## Recent History"
 CURRENT_HEADING = "## Current State"
@@ -192,7 +196,7 @@ def _safe_repo_name(name: Any) -> str | None:
 
 
 def _parse_trusted_remote(remote_url: str) -> tuple[str, str] | None:
-    """Host-anchored `(host, owner)` parser for HTTPS/SSH/git and SCP-style remotes (#1183)."""
+    """Host-anchored `(host, owner)` parser for HTTPS/SSH and SCP-style remotes (no plaintext http/git, #1183)."""
     raw = str(remote_url or "").strip()
     if not raw or any(ch.isspace() for ch in raw):
         return None
@@ -202,7 +206,7 @@ def _parse_trusted_remote(remote_url: str) -> tuple[str, str] | None:
             _ = parts.port
         except ValueError:
             return None
-        if parts.scheme.lower() not in ("https", "http", "ssh", "git"):
+        if parts.scheme.lower() not in ("https", "ssh"):
             return None
         host = (parts.hostname or "").lower()
         segs = [s for s in parts.path.strip("/").split("/") if s]
@@ -219,33 +223,57 @@ def _parse_trusted_remote(remote_url: str) -> tuple[str, str] | None:
     return host, owner
 
 
-def _trusted_mirror_owners(extra: list[str] | None = None) -> frozenset[str]:
-    owners = set(DEFAULT_TRUSTED_MIRROR_OWNERS)
+def _trusted_mirror_pairs(extra: list[str] | None = None) -> frozenset[tuple[str, str]]:
+    """Build explicit `(host, owner)` allowlist. Bare `owner` entries bind to `github.com`; `host/owner` binds explicitly."""
+    pairs = set(DEFAULT_TRUSTED_MIRROR_PAIRS)
+    items: list[str] = []
     env_raw = os.environ.get("ADE_TRUSTED_MIRROR_OWNERS", "")
-    for item in env_raw.split(","):
-        s = item.strip().lower()
-        if s:
-            owners.add(s)
-    for item in extra or []:
-        s = item.strip().lower()
-        if s:
-            owners.add(s)
-    return frozenset(owners)
+    items.extend(env_raw.split(","))
+    items.extend(extra or [])
+    for raw in items:
+        s = raw.strip().lower()
+        if not s:
+            continue
+        if "/" in s:
+            host, owner = s.split("/", 1)
+            if host and owner and "/" not in owner:
+                pairs.add((host, owner))
+        else:
+            pairs.add(("github.com", s))
+    return frozenset(pairs)
+
+
+def _remote_spec_is_trusted(root: Path, remote_spec: str, trusted_pairs: frozenset[tuple[str, str]]) -> bool:
+    """Check a branch remote value (remote name or direct URL as written by `gh pr checkout`) against `trusted_pairs`."""
+    spec = remote_spec.strip()
+    if not spec or spec == ".":
+        return False
+    parsed = _parse_trusted_remote(spec)
+    if parsed is not None:
+        return parsed in trusted_pairs
+    try:
+        resolved_url = run_git(root, "remote", "get-url", "--", spec)
+    except subprocess.CalledProcessError:
+        return False
+    parsed = _parse_trusted_remote(resolved_url)
+    return parsed is not None and parsed in trusted_pairs
 
 
 def _verify_mirror_trust(
     root: Path,
     mirror: Path,
     *,
-    trusted_owners: frozenset[str],
+    trusted_pairs: frozenset[tuple[str, str]],
 ) -> tuple[bool, str]:
-    """Authenticate an in-repo mirror before preferring it over state_root (Codex Security P2 / Opus F7).
+    """Authenticate an in-repo mirror before preferring it over state_root (Codex Security P2 / Opus R2 F1-F3).
 
     Requires:
     - `mirror` is a regular file (not a symlink) whose realpath stays under `<root>/agents/state/handoffs/`.
-    - `root` is a git checkout whose `origin` remote is host-anchored to a trusted host + owner.
-    - HEAD is on a named branch (not detached) and does not track a `refs/pull/` ref (`gh pr checkout`).
-    - `mirror` is git-tracked and clean in the working tree (no untracked or dirty local injections).
+    - `root` is a git checkout whose `origin` remote is host-anchored to an allowed `(host, owner)` pair (https/ssh/scp).
+    - HEAD is on a named branch (not detached), `branch.<b>.merge` does not start with `refs/pull/`,
+      and `branch.<b>.remote` / `branch.<b>.pushRemote` / `remote.pushDefault` (when set) all resolve to trusted `(host, owner)` pairs.
+    - The branch tracks an upstream ref under `refs/remotes/origin/` (`@{upstream}`), `mirror` is git-tracked and clean,
+      and `HEAD:<rel>` equals `@{upstream}:<rel>` (proving the exact mirror blob exists on the trusted `origin` remote).
     """
     if mirror.is_symlink():
         return False, "mirror file is a symlink"
@@ -263,10 +291,9 @@ def _verify_mirror_trust(
 
     parsed = _parse_trusted_remote(origin_url)
     if parsed is None:
-        return False, "unrecognized origin remote URL"
-    host, owner = parsed
-    if host not in DEFAULT_TRUSTED_MIRROR_HOSTS or owner not in trusted_owners:
-        return False, f"untrusted origin remote {host}/{owner}"
+        return False, "unrecognized or plaintext origin remote URL"
+    if parsed not in trusted_pairs:
+        return False, f"untrusted origin remote {parsed[0]}/{parsed[1]}"
 
     try:
         branch = run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -284,6 +311,27 @@ def _verify_mirror_trust(
     if mrg.returncode == 0 and mrg.stdout.strip().startswith("refs/pull/"):
         return False, f"branch {branch!r} tracks a pull-request ref"
 
+    # Opus R2 F1: reject fork-PR checkouts where gh sets branch.<b>.remote / pushRemote to the fork URL.
+    for cfg_key in (f"branch.{branch}.remote", f"branch.{branch}.pushRemote", "remote.pushDefault"):
+        rc_cfg = subprocess.run(
+            ["git", "-C", str(root), "config", "--get", cfg_key],
+            capture_output=True, text=True, check=False,
+        )
+        if rc_cfg.returncode not in (0, 1):
+            return False, f"unreadable git config {cfg_key}"
+        if rc_cfg.returncode == 0 and rc_cfg.stdout.strip():
+            val = rc_cfg.stdout.strip()
+            if not _remote_spec_is_trusted(root, val, trusted_pairs):
+                return False, f"{cfg_key} points to untrusted remote"
+
+    # Require a verified upstream under refs/remotes/origin/ (closes no-upstream pull/N/head fetch checkouts).
+    up = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--symbolic-full-name", "--verify", "@{upstream}"],
+        capture_output=True, text=True, check=False,
+    )
+    if up.returncode != 0 or not up.stdout.strip().startswith("refs/remotes/origin/"):
+        return False, f"branch {branch!r} has no verified refs/remotes/origin/ upstream"
+
     rel = mirror.relative_to(root).as_posix()
     tracked = subprocess.run(
         ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
@@ -297,6 +345,23 @@ def _verify_mirror_trust(
     )
     if dirty.returncode != 0 or dirty.stdout.strip():
         return False, "mirror file has uncommitted working-tree modifications"
+
+    # Verify the exact mirror blob at HEAD matches the trusted origin upstream ref.
+    head_blob = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"HEAD:{rel}"],
+        capture_output=True, text=True, check=False,
+    )
+    up_blob = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"@{{upstream}}:{rel}"],
+        capture_output=True, text=True, check=False,
+    )
+    if (
+        head_blob.returncode != 0
+        or up_blob.returncode != 0
+        or not head_blob.stdout.strip()
+        or head_blob.stdout.strip() != up_blob.stdout.strip()
+    ):
+        return False, "mirror blob does not match trusted origin upstream ref"
     return True, "ok"
 
 
@@ -332,7 +397,7 @@ def _find_repo_mirror(
     src_root: Path | None = None,
     fallback_tz: Any = None,
     now_utc: datetime | None = None,
-    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
+    trusted_pairs: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_MIRROR_PAIRS,
     rejected_notes: list[str] | None = None,
 ) -> Path | None:
     """Locate the freshest authenticated in-repo mirror at `<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md` (#1183)."""
@@ -371,7 +436,7 @@ def _find_repo_mirror(
         mirror = root / REPO_MIRROR_REL / chain_key / LOG_NAME
         if not mirror.exists():
             continue
-        trusted, why = _verify_mirror_trust(root, mirror, trusted_owners=trusted_owners)
+        trusted, why = _verify_mirror_trust(root, mirror, trusted_pairs=trusted_pairs)
         if not trusted:
             if rejected_notes is not None:
                 rejected_notes.append(f"ignored unverified repo mirror {mirror}: {why}")
@@ -563,7 +628,7 @@ def _resolve_freshest(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
-    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
+    trusted_pairs: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_MIRROR_PAIRS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Resolve the canonical Tier 1 log, preferring a fresher authenticated in-repo mirror when available (#1183)."""
@@ -601,7 +666,7 @@ def _resolve_freshest(
             src_root=src_root,
             fallback_tz=now_dt.tzinfo,
             now_utc=now_utc,
-            trusted_owners=trusted_owners,
+            trusted_pairs=trusted_pairs,
             rejected_notes=warnings,
         )
         if mirror_path is not None:
@@ -697,7 +762,7 @@ def read_command(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
-    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
+    trusted_pairs: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_MIRROR_PAIRS,
     strict_fresh: bool = False,
 ) -> int:
     resolved = _resolve_freshest(
@@ -706,7 +771,7 @@ def read_command(
         repo_dir=repo_dir,
         src_root=src_root,
         use_repo_mirror=use_repo_mirror,
-        trusted_owners=trusted_owners,
+        trusted_pairs=trusted_pairs,
     )
     if not resolved["exists"]:
         out_missing = {k: v for k, v in resolved.items() if k != "age_days_exact"}
@@ -774,7 +839,7 @@ def discover_command(
     repo_dir: Path | None = None,
     src_root: Path | None = None,
     use_repo_mirror: bool = True,
-    trusted_owners: frozenset[str] = DEFAULT_TRUSTED_MIRROR_OWNERS,
+    trusted_pairs: frozenset[tuple[str, str]] = DEFAULT_TRUSTED_MIRROR_PAIRS,
 ) -> int:
     """List chains with freshness filtering and authenticated repo-mirror resolution (#1183)."""
     now_dt = datetime.now().astimezone()
@@ -804,7 +869,7 @@ def discover_command(
                 repo_dir=repo_dir,
                 src_root=src_root,
                 use_repo_mirror=use_repo_mirror,
-                trusted_owners=trusted_owners,
+                trusted_pairs=trusted_pairs,
                 now=now_dt,
             )
         except (OSError, ValueError, yaml.YAMLError):
@@ -965,7 +1030,7 @@ def main() -> int:
     args = parser.parse_args()
     if not math.isfinite(args.max_age_days) or args.max_age_days < 0:
         raise ValueError("--max-age-days must be a finite number >= 0")
-    trusted_owners = _trusted_mirror_owners(args.trusted_mirror_owner)
+    trusted_pairs = _trusted_mirror_pairs(args.trusted_mirror_owner)
     state_root = args.state_root.expanduser()
     if args.command == "write":
         write_command(state_root, sys.stdin.read())
@@ -978,7 +1043,7 @@ def main() -> int:
             repo_dir=args.repo_dir,
             src_root=args.src_root,
             use_repo_mirror=not args.no_repo_mirror,
-            trusted_owners=trusted_owners,
+            trusted_pairs=trusted_pairs,
         )
     if args.dir is None:
         raise ValueError(f"--dir is required for {args.command}")
@@ -993,7 +1058,7 @@ def main() -> int:
             repo_dir=args.repo_dir,
             src_root=args.src_root,
             use_repo_mirror=not args.no_repo_mirror,
-            trusted_owners=trusted_owners,
+            trusted_pairs=trusted_pairs,
             strict_fresh=args.strict_fresh,
         )
     if not dir_.is_dir():

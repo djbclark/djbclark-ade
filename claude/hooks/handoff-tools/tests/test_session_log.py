@@ -307,10 +307,17 @@ def _make_mirror_repo(repo_root: Path, *, origin_url: str = "https://github.com/
     return repo_root
 
 
-def _commit_mirror(repo_root: Path, mirror_file: Path) -> None:
+def _commit_mirror(repo_root: Path, mirror_file: Path, *, set_upstream: bool = True,
+                   branch: str = "main") -> None:
     rel = mirror_file.relative_to(repo_root).as_posix()
     subprocess.run(["git", "-C", str(repo_root), "add", "--", rel], check=True)
     subprocess.run(["git", "-C", str(repo_root), "commit", "-q", "--no-verify", "-m", "mirror"], check=True)
+    if set_upstream:
+        sha = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo_root), "update-ref", f"refs/remotes/origin/{branch}", sha], check=True)
+        subprocess.run(["git", "-C", str(repo_root), "config", f"branch.{branch}.remote", "origin"], check=True)
+        subprocess.run(["git", "-C", str(repo_root), "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], check=True)
 
 
 def test_1183_read_prefers_fresher_maintained_repo_mirror(state, tmp_path):
@@ -491,6 +498,12 @@ def test_1183_untrusted_mirrors_are_rejected(state, tmp_path):
                            ws_dir=f"/remote/{name}", active_work="MIRROR COPY")
         if commit and not symlink:
             _commit_mirror(r_root, m_file)
+        elif not symlink:
+            # Make an initial committed file + refs/remotes/origin/main upstream so
+            # upstream verification passes and reaches the untracked-file check for m_file.
+            base = r_root / "README.md"
+            base.write_text("# base\n")
+            _commit_mirror(r_root, base)
         if dirty:
             m_file.write_text(m_file.read_text() + "\n# dirty\n")
         if pr_ref:
@@ -526,6 +539,64 @@ def test_1183_untrusted_mirrors_are_rejected(state, tmp_path):
     # 7. Path-traversal chain key ".." is rejected
     o_dot = _setup("dotdot", origin_url="https://github.com/djbclark/dotdot.git", chain_val="..")
     assert o_dot["source"] == "state_root" and o_dot["chain_key"] is None
+
+    # 8. Opus R2 F1: gh pr checkout fork-PR shape (origin=djbclark, branch.remote/pushRemote=fork URL) -> rejected!
+    ck_fork = "c-ghfork"
+    s_fork = state / "chains" / ck_fork
+    _write_raw_log(s_fork / "SESSION_LOG.md", updated_at=old_ts, chain=ck_fork,
+                   repo_name="ghfork", ws_dir="/remote/ghfork", active_work="STATE COPY")
+    r_fork = _make_mirror_repo(src_root / "ghfork", origin_url="https://github.com/djbclark/ghfork.git", branch="attacker-feature")
+    m_fork = r_fork / "agents" / "state" / "handoffs" / ck_fork / "SESSION_LOG.md"
+    _write_raw_log(m_fork, updated_at=fresh_ts, chain=ck_fork, repo_name="ghfork",
+                   ws_dir="/remote/ghfork", active_work="FORK PR INJECTION")
+    _commit_mirror(r_fork, m_fork, set_upstream=False, branch="attacker-feature")
+    subprocess.run(["git", "-C", str(r_fork), "config", "branch.attacker-feature.remote", "https://github.com/evil/ghfork.git"], check=True)
+    subprocess.run(["git", "-C", str(r_fork), "config", "branch.attacker-feature.pushRemote", "https://github.com/evil/ghfork.git"], check=True)
+    subprocess.run(["git", "-C", str(r_fork), "config", "branch.attacker-feature.merge", "refs/heads/feature"], check=True)
+    o_ghfork = json.loads(run(["read", "--state-root", str(state), "--dir", str(s_fork), "--src-root", str(src_root)]).stdout)
+    assert o_ghfork["source"] == "state_root" and any("untrusted remote" in w for w in o_ghfork["warnings"])
+
+    # 9. Opus R2 F1: no-upstream refspec checkout (git fetch origin pull/N/head:pr-N) -> rejected!
+    ck_noup = "c-noup"
+    s_noup = state / "chains" / ck_noup
+    _write_raw_log(s_noup / "SESSION_LOG.md", updated_at=old_ts, chain=ck_noup,
+                   repo_name="noup", ws_dir="/remote/noup", active_work="STATE COPY")
+    r_noup = _make_mirror_repo(src_root / "noup", origin_url="https://github.com/djbclark/noup.git", branch="pr-99")
+    m_noup = r_noup / "agents" / "state" / "handoffs" / ck_noup / "SESSION_LOG.md"
+    _write_raw_log(m_noup, updated_at=fresh_ts, chain=ck_noup, repo_name="noup",
+                   ws_dir="/remote/noup", active_work="NO UPSTREAM PR")
+    _commit_mirror(r_noup, m_noup, set_upstream=False, branch="pr-99")
+    o_noup = json.loads(run(["read", "--state-root", str(state), "--dir", str(s_noup), "--src-root", str(src_root)]).stdout)
+    assert o_noup["source"] == "state_root" and any("refs/remotes/origin/" in w for w in o_noup["warnings"])
+
+    # 10. Opus R2 F1: local-only commit whose mirror blob differs from origin/main -> rejected!
+    ck_unpushed = "c-unpushed"
+    s_unpushed = state / "chains" / ck_unpushed
+    _write_raw_log(s_unpushed / "SESSION_LOG.md", updated_at=old_ts, chain=ck_unpushed,
+                   repo_name="unpushed", ws_dir="/remote/unpushed", active_work="STATE COPY")
+    r_unp = _make_mirror_repo(src_root / "unpushed", origin_url="https://github.com/djbclark/unpushed.git")
+    m_unp = r_unp / "agents" / "state" / "handoffs" / ck_unpushed / "SESSION_LOG.md"
+    _write_raw_log(m_unp, updated_at=old_ts, chain=ck_unpushed, repo_name="unpushed",
+                   ws_dir="/remote/unpushed", active_work="OLD ORIGIN BLOB")
+    _commit_mirror(r_unp, m_unp, set_upstream=True)
+    # Overwrite & commit locally without advancing refs/remotes/origin/main
+    _write_raw_log(m_unp, updated_at=fresh_ts, chain=ck_unpushed, repo_name="unpushed",
+                   ws_dir="/remote/unpushed", active_work="UNPUSHED LOCAL BLOB")
+    _commit_mirror(r_unp, m_unp, set_upstream=False)
+    o_unp = json.loads(run(["read", "--state-root", str(state), "--dir", str(s_unpushed), "--src-root", str(src_root)]).stdout)
+    assert o_unp["source"] == "state_root" and any("does not match trusted origin upstream" in w for w in o_unp["warnings"])
+
+    # 11. Opus R2 F2: cross-product forgejo.mit.edu/frdminc rejected; forgejo.mit.edu/djbclark accepted!
+    o_fbad = _setup("fbad", origin_url="https://forgejo.mit.edu/frdminc/fbad.git")
+    assert o_fbad["source"] == "state_root" and any("untrusted origin" in w for w in o_fbad["warnings"])
+    o_fgood = _setup("fgood", origin_url="https://forgejo.mit.edu/djbclark/fgood.git")
+    assert o_fgood["source"] == "repo_mirror"
+
+    # 12. Opus R2 F3: plaintext http:// and git:// schemes rejected!
+    o_http = _setup("httpplain", origin_url="http://github.com/djbclark/httpplain.git")
+    assert o_http["source"] == "state_root" and any("plaintext" in w for w in o_http["warnings"])
+    o_git = _setup("gitplain", origin_url="git://github.com/djbclark/gitplain.git")
+    assert o_git["source"] == "state_root" and any("plaintext" in w for w in o_git["warnings"])
 
 
 def test_1183_rejects_invalid_max_age_days(state):
