@@ -45,16 +45,22 @@ SECURITY_PATHS = ("SECURITY.md", ".github/SECURITY.md", "docs/SECURITY.md")
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 WORKFLOW_DIR = ".github/workflows"
 TEMPLATE_DIR = ".github/ISSUE_TEMPLATE"
-RELEASE_RE = re.compile(r"(?i)release|publish|deploy|sign|dist|package")
+RELEASE_RE = re.compile(r"(?i)(?<![A-Za-z])(?:release|publish|deploy|sign|dist|package)s?(?![A-Za-z])")
 
 SHA40_PIN = re.compile(r"@[0-9a-f]{40}$")
 DOCKER_PIN = re.compile(r"@sha256:[0-9a-f]{64}$")
 KEY_RE = re.compile(r"""^(?P<lead>\s*(?:-\s+)*)(?P<q>["']?)(?P<key>[A-Za-z_][\w.-]*)(?P=q)\s*:(?:\s+(?P<value>.*))?$""")
 FLOW_USES_RE = re.compile(r"""[{,]\s*["']?uses["']?\s*:\s*["']?([^\s"',}]+)""")
+FLOW_RUN_RE = re.compile(r"""[{,]\s*["']?run["']?\s*:""")
 EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 UNTRUSTED_EXPR_RE = re.compile(
     r"""(?<![\w.-])(?:inputs\s*(?:\.|\[)"""
     r"""|github\s*(?:\.\s*(?:event|head_ref)(?![\w-])|\[\s*['"](?:event|head_ref)['"]\s*\]))"""
+)
+# Numeric/boolean/fixed-enum event metadata fields that cannot carry shell-injection payloads.
+# Deliberately excludes `github.event.action` because `repository_dispatch` populates it with caller-supplied `event_type`.
+SAFE_EVENT_EXPR_RE = re.compile(
+    r"""^\s*github\.event\.(?:number|(?:pull_request|issue)\.(?:number|id|draft|merged|state)|(?:workflow_run|repository|release)\.id)\s*$"""
 )
 PIP_RE = re.compile(r"(?<![\w-])(?:pip3?|pip\s*3\.\d+)\s+(?:(?:--?[\w-]+(?:=\S+)?)\s+)*install(?![\w-])")
 APT_RE = re.compile(r"(?<![\w-])apt(?:-get)?\s+(?:-\S+\s+)*install\s+(?P<args>[^;&|]*)")
@@ -76,7 +82,7 @@ ADB_DEVICE_COMMANDS = (
     "root|shell|sideload|sync|tcpip|uninstall|unroot|usb|wait-for-[\\w-]+"
 )
 ADB_SHELL_RE = re.compile(
-    rf"(?:^|[\s;&|(`{{/@])adb\s+(?P<opts>(?:-[HPL]\s+\S+\s+|-[ade]\s+)*)(?P<cmd>{ADB_DEVICE_COMMANDS})(?![\w-])"
+    rf"""(?:^|[\s;&|(`{{/@])(?:adb|["']?\$\{{?ADB\}}?["']?)\s+(?P<opts>(?:-[HPL]\s+\S+\s+|-[ade]\s+)*)(?P<cmd>{ADB_DEVICE_COMMANDS})(?![\w-])"""
 )
 ADB_ARGV_RE = re.compile(rf"""[\[(]\s*["']adb["']\s*,\s*["'](?P<cmd>{ADB_DEVICE_COMMANDS})["']""")
 ADB_RESOLVED_RE = re.compile(r"\bANDROID_SERIAL\b[\"'\]]*\s*(?::=|\?=|=(?!=)|:(?=\s)|:\?)")
@@ -351,12 +357,15 @@ def check_environments(report: Report, api: Api) -> None:
 
 
 def check_releases(report: Report, api: Api) -> None:
-    doc, err = api.get("/releases?per_page=3")
+    doc, err = api.get(f"/releases?per_page={MAX_ITEMS}")
     if not isinstance(doc, list):
         report.add("releases", "unknown", f"releases unreadable: {err or 'unusable answer'}")
         return
     published = [r for r in doc if isinstance(r, dict) and not r.get("draft") and isinstance(r.get("tag_name"), str)]
     if not published:
+        if len(doc) >= MAX_ITEMS:
+            report.add("releases", "unknown", f"first {MAX_ITEMS} releases are all drafts; published release status unknown")
+            return
         report.facts["latest_release"] = None
         report.add("releases", "info", "no published release")
         return
@@ -427,8 +436,11 @@ def check_security_policy(
         ):
             report.add("fork-security-policy", "medium",
                        f"this fork's security policy points to upstream ({safe(parent)})", rel)
-        upstream_text = api.read(rel, repo=parent)[0] if api else None
-        if upstream_text is not None and upstream_text.split() == text.split():
+        upstream_text, upstream_err = api.read(rel, repo=parent) if api else (None, None)
+        if upstream_err:
+            report.add("fork-security-policy", "unknown",
+                       f"could not read upstream {safe(parent)}/{safe(rel)}: {upstream_err}", rel)
+        elif upstream_text is not None and upstream_text.split() == text.split():
             report.add("fork-security-policy", "medium",
                        f"this fork's security policy is copied unchanged from {safe(parent)}", rel)
         elif EMAIL_RE.search(text):
@@ -443,11 +455,13 @@ def _strip_comment(value: str) -> str:
 
 
 def parse_workflow(text: str) -> dict[str, Any]:
-    """An indentation-aware line scan (no YAML library): every key outside `run:` values, and each `run:` value whole.
-    Flow-style `run:` inside `{...}` and YAML aliases are not followed."""
+    """An indentation-aware line scan (no YAML library): every key outside `run:`/`script:` values, each `run:` and
+    `script:` value whole (including next-line plain scalars), and flow-style `uses:`/`run:` markers."""
     keys: list[tuple[int, int, str, str]] = []     # (line, column, key, value)
     runs: list[tuple[int, str]] = []               # (first line, text)
+    scripts: list[tuple[int, str]] = []            # (first line, github-script text)
     flow_uses: list[tuple[int, str]] = []
+    flow_runs: list[int] = []
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -458,20 +472,28 @@ def parse_workflow(text: str) -> dict[str, Any]:
         m = KEY_RE.match(line)
         if not m:
             flow_uses.extend((i, u) for u in FLOW_USES_RE.findall(line))
+            if FLOW_RUN_RE.search(line):
+                flow_runs.append(i)
             continue
         column, key, value = len(m.group("lead")), m.group("key"), (m.group("value") or "").strip()
         keys.append((i, column, key, _strip_comment(value)))
         block = value[:1] in ("|", ">")
-        if (key == "run" and value) or block:
-            body, first = ([] if block else [value]), (i + 1 if block else i)
-            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > column):
-                body.append(lines[i].strip())
-                i += 1
-            if key == "run":
+        if key in ("run", "script") or block:
+            body, first = ([] if (block or not value) else [value]), (i + 1 if (block or not value) else i)
+            if block or value or (i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > column)):
+                while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > column):
+                    body.append(lines[i].strip())
+                    i += 1
+            if key == "run" and body:
                 runs.append((first, "\n".join(body)))
+            elif key == "script" and body:
+                scripts.append((first, "\n".join(body)))
         else:
-            flow_uses.extend((i, u) for u in FLOW_USES_RE.findall(_strip_comment(value)))
-    return {"keys": keys, "runs": runs, "flow_uses": flow_uses}
+            clean_val = _strip_comment(value)
+            flow_uses.extend((i, u) for u in FLOW_USES_RE.findall(clean_val))
+            if FLOW_RUN_RE.search(clean_val):
+                flow_runs.append(i)
+    return {"keys": keys, "runs": runs, "scripts": scripts, "flow_uses": flow_uses, "flow_runs": flow_runs}
 
 
 def _shell_commands(run: str) -> list[tuple[int, str]]:
@@ -525,13 +547,18 @@ def check_workflow(report: Report, rel: str, text: str, own: str | None) -> None
             check_uses(report, rel, line, value, own)
     for line, ref in parsed["flow_uses"]:
         check_uses(report, rel, line, ref, own)
+    for line in parsed["flow_runs"]:
+        report.add("workflows", "unknown", "flow-style `run:` mapping cannot be statically scanned", rel, line)
     hosted = bool(HOSTED_RE.search(text))
+    for kind, blocks in (("run", parsed["runs"]), ("script", parsed["scripts"])):
+        for first, body in blocks:
+            for m in EXPR_RE.finditer(body):
+                expr = m.group(1)
+                if UNTRUSTED_EXPR_RE.search(expr) and not SAFE_EVENT_EXPR_RE.match(expr):
+                    report.add("script-injection", "high",
+                               f"untrusted expression in `{kind}:` (pass it through `env:`): ${{{{ {safe(expr, 80)} }}}}",
+                               rel, first + body.count("\n", 0, m.start()))
     for first, run in parsed["runs"]:
-        for m in EXPR_RE.finditer(run):
-            if UNTRUSTED_EXPR_RE.search(m.group(1)):
-                report.add("script-injection", "high",
-                           f"untrusted expression in `run:` (pass it through `env:`): ${{{{ {safe(m.group(1), 80)} }}}}",
-                           rel, first + run.count("\n", 0, m.start()))
         for offset, command in _shell_commands(run):
             if PIP_RE.search(command) and "--require-hashes" not in command:
                 report.add("pip-hashes", "medium" if RELEASE_RE.search(rel + text[:300]) else "low",
@@ -558,7 +585,29 @@ def check_workflows(report: Report, tree: Any, own: str | None) -> dict[str, str
 
 
 def _has_dispatch(text: str) -> bool:
-    return bool(re.search(r"(?m)^[^#\n]*\bworkflow_dispatch\b", text))
+    """True iff the workflow's top-level `on:` trigger enables `workflow_dispatch` (ignores comments and `run:` text)."""
+    keys = parse_workflow(text)["keys"]
+    in_on = False
+    for _line, col, key, value in keys:
+        if col == 0:
+            in_on = key == "on"
+            if in_on and re.search(r"\bworkflow_dispatch\b", value):
+                return True
+        elif in_on and key == "workflow_dispatch":
+            return True
+    # Also handle YAML list form under top-level `on:` (e.g. `on:\n  - workflow_dispatch`).
+    lines = text.splitlines()
+    in_on_block = False
+    for raw in lines:
+        if raw.lstrip().startswith("#") or not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent == 0:
+            m = KEY_RE.match(raw)
+            in_on_block = bool(m and m.group("key") == "on")
+        elif in_on_block and re.match(r"^\s*-\s+[\"']?workflow_dispatch[\"']?(?:\s*#.*)?$", raw):
+            return True
+    return False
 
 
 def check_release_docs(report: Report, tree: LocalTree, files: list[str], workflows: Mapping[str, str]) -> None:
@@ -583,7 +632,7 @@ def check_dispatch_runs(report: Report, api: Api, workflows: Mapping[str, str]) 
     wanted = [r for r, t in sorted(workflows.items()) if RELEASE_RE.search(Path(r).stem) and _has_dispatch(t)]
     for rel in wanted[:MAX_ITEMS]:
         name = Path(rel).name
-        doc, err = api.get(f"/actions/workflows/{quote(name, safe='')}/runs?status=success&per_page=1")
+        doc, err = api.get(f"/actions/workflows/{quote(name, safe='')}/runs?event=workflow_dispatch&status=success&per_page=1")
         count = doc.get("total_count") if isinstance(doc, dict) else None
         if not isinstance(count, int):
             report.add("release-doc-drift", "unknown", f"runs unreadable: {err or 'unusable answer'}", rel)
@@ -638,19 +687,26 @@ def check_zizmor(
 
 # ---------------------------------------------------------------- ADB target disambiguation
 
-def _adb_scannable(rel: str, text: str) -> bool:
+def _adb_scannable_path(rel: str) -> bool | None:
+    """Path-only pre-filter: True (definitely scannable), False (never scannable), None (extensionless: check `#!`)."""
     path = Path(rel)
     if path.parts[0] in ("docs", "tests", "test", "graft", "node_modules", "changelog.d"):
         return False
     if path.name.lower() in ("justfile", "makefile") or path.suffix in (".sh", ".bash", ".zsh", ".just", ".mk", ".py"):
         return True
-    return not path.suffix and text.startswith("#!")
+    return None if not path.suffix else False
+
+
+def _adb_scannable(rel: str, text: str) -> bool:
+    dec = _adb_scannable_path(rel)
+    return dec if dec is not None else text.startswith("#!")
 
 
 def scan_adb(text: str, python: bool = False) -> list[tuple[int, str]]:
     """(line, subcommand) of every device command run through `adb` with no explicit target. A file that assigns or
-    requires ANDROID_SERIAL resolves its target; `adb -s S` / `adb -t ID` never match."""
-    if ADB_RESOLVED_RE.search(text):
+    requires ANDROID_SERIAL (outside `#` comments) resolves its target; `adb -s S` / `adb -t ID` never match."""
+    non_comments = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    if ADB_RESOLVED_RE.search(non_comments):
         return []
     found: list[tuple[int, str]] = []
     for number, line in enumerate(text.splitlines(), 1):
@@ -663,16 +719,51 @@ def scan_adb(text: str, python: bool = False) -> list[tuple[int, str]]:
     return found
 
 
-def check_adb(report: Report, tree: LocalTree, files: list[str]) -> None:
+def _workflow_top_env_has_serial(text: str) -> bool:
+    """True only when top-level workflow `env:` (indent 0) defines ANDROID_SERIAL (inherited by all jobs)."""
+    in_env = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            m = KEY_RE.match(raw)
+            if m and m.group("key") == "env":
+                val = (m.group("value") or "").strip()
+                if val and ADB_RESOLVED_RE.search(val):
+                    return True
+                in_env = not val or val.startswith("#")
+            else:
+                in_env = False
+        elif in_env and ADB_RESOLVED_RE.search(raw):
+            return True
+    return False
+
+
+def check_adb(report: Report, tree: LocalTree, files: list[str], workflows: Mapping[str, str] | None = None) -> None:
     for rel in files:
+        dec = _adb_scannable_path(rel)
+        if dec is False:
+            continue
         text = tree.read(rel)
-        if text is None or "adb" not in text or not _adb_scannable(rel, text):
+        if text is None or ("adb" not in text.lower()) or (dec is None and not text.startswith("#!")):
             continue
         python = rel.endswith(".py") or "python" in text.split("\n", 1)[0]
         for number, command in scan_adb(text, python):
             report.add("adb-target", "medium",
                        f"bare `adb {command}`: resolve a serial first (`-s`, ANDROID_SERIAL, `{TOOL} --adb-target`)",
                        rel, number)
+    for rel, text in (workflows or {}).items():
+        if "adb" not in text.lower():
+            continue
+        if _workflow_top_env_has_serial(text):
+            continue
+        for first, run in parse_workflow(text)["runs"]:
+            for offset, command in scan_adb(run, python=False):
+                report.add("adb-target", "medium",
+                           f"bare `adb {command}`: resolve a serial first (`-s`, ANDROID_SERIAL, `{TOOL} --adb-target`)",
+                           rel, first + offset - 1)
 
 
 def parse_adb_devices(output: str) -> list[tuple[str, str]]:
@@ -697,6 +788,8 @@ def resolve_adb_serial(
     configured = next(
         (s.strip() for s in (config_text or "").splitlines() if s.strip() and not s.strip().startswith("#")), None
     )
+    if explicit is not None and explicit == "":
+        raise AdbTargetError("--serial: empty device serial")
     for value, source in ((explicit, "--serial"), ((env or {}).get("ANDROID_SERIAL"), "ANDROID_SERIAL"),
                           (configured, ADB_CONFIG_FILE)):
         if value is None or value == "":
@@ -782,7 +875,7 @@ def run_preflight(
         if len(files) >= MAX_FILES:
             report.add("scan", "unknown", f"only the first {MAX_FILES} files were scanned")
         check_release_docs(report, local, files, workflows)
-        check_adb(report, local, files)
+        check_adb(report, local, files, workflows)
     if api and meta:
         perms = check_permissions(report, meta, require_permission)
         check_dependabot(report, api, perms)
