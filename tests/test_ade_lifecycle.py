@@ -1192,12 +1192,12 @@ def test_1164_probe_non_claude_context_and_unknown_reason_code():
     })
     assert (toks, ceil) == (183_321, 272_000)
 
-    # Antigravity: CachedTokens is cumulative across turns (17M) -> must NOT be added.
+    # Antigravity's aggregate cached usage cannot recover context without a transcript.
     toks, ceil = alc.probe_non_claude_context({
         "Provider": "antigravity", "Model": "gemini-4-neon",
         "LastUsage": {"InputTokens": 164_250, "OutputTokens": 46_062, "CachedTokens": 17_030_578},
     })
-    assert (toks, ceil) == (164_250, 512_000)
+    assert (toks, ceil) == (None, 512_000)
 
     # Explicit ContextWindow wins over defaults; zeroed InputTokens -> unknown (None, None).
     assert alc.probe_non_claude_context({
@@ -1206,7 +1206,7 @@ def test_1164_probe_non_claude_context_and_unknown_reason_code():
     }) == (100_000, 400_000)
     assert alc.probe_non_claude_context({
         "Provider": "antigravity", "LastUsage": {"InputTokens": 0, "CachedTokens": 500_000},
-    }) == (None, None)
+    }) == (None, 512_000)
     assert alc.probe_non_claude_context({
         "Provider": "claude", "LastUsage": {"InputTokens": 50_000},
     }) == (None, None)
@@ -1264,7 +1264,7 @@ def test_1164_service_lifecycle_probes_non_claude_and_strict_unreadable_claims(t
                 stdout=json.dumps({
                     "Id": actor, "Provider": "antigravity", "Model": "gemini-4-neon",
                     "Mode": "full-access", "Cwd": str(tmp_path),
-                    "LastUsage": {"InputTokens": 256_000, "OutputTokens": 1000, "CachedTokens": 9_000_000},
+                    "LastUsage": {"InputTokens": 256_000, "OutputTokens": 1000, "CachedTokens": 0},
                 }),
                 stderr="",
             )
@@ -1507,3 +1507,141 @@ def test_handoff_reads_gen1_disk_labels_and_falls_back_past_malformed_label(tmp_
 
 
 
+
+
+@pytest.fixture
+def agy_context(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    paseo = home / ".paseo"
+    actor = "55555555-5555-4555-8555-555555555555"
+    session = "82109089-d5fa-47d1-89da-74dd0e0cdc66"
+    agent_file = paseo / "agents" / "workspace" / f"{actor}.json"
+    agent_file.parent.mkdir(parents=True)
+    agent_file.write_text(json.dumps({
+        "id": actor, "provider": "antigravity", "persistence": {
+            "sessionId": "plugin:" + json.dumps({"version": 1, "data": {"sessionId": session}}),
+        },
+    }))
+    transcript = home / ".gemini" / "antigravity-cli" / "brain" / session / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    return actor, paseo, agent_file, transcript
+
+
+def _agy_line(source, kind, **fields):
+    row = {"source": source, "type": kind, "status": "DONE", **fields}
+    return json.dumps(row, ensure_ascii=False).encode() + b"\n"
+
+
+@pytest.mark.parametrize("has_call_usage", [True, False])
+def test_1243_lifecycle_uses_active_antigravity_transcript(agy_context, tmp_path, has_call_usage):
+    actor, paseo, _, transcript = agy_context
+    cached_usage = {"InputTokens": 10_067, "CachedTokens": 910_386}
+    checkpoint = _agy_line("SYSTEM", "SYSTEM_MESSAGE", content="<CONTEXT_SUMMARY> previous work")
+    prior_response = _agy_line(
+        "MODEL", "PLANNER_RESPONSE", input_tokens=30_000, cache_read_tokens=420_000,
+    )
+    active = _agy_line("MODEL", "GENERIC", content="")  # Pad a real-shaped JSONL row to the issue's byte count.
+    active = _agy_line("MODEL", "GENERIC", content="x" * (571_236 - len(checkpoint) - len(active)))
+    assert len(checkpoint + active) == 571_236
+    data = checkpoint + prior_response + checkpoint + active
+    if has_call_usage:
+        data += _agy_line("MODEL", "PLANNER_RESPONSE", input_tokens=4_377, cache_read_tokens=195_623)
+        # A user may mention the marker. It cannot reset the measurement.
+        data += _agy_line("USER_EXPLICIT", "USER_INPUT", content="<CONTEXT_SUMMARY> quoted marker")
+    transcript.write_bytes(data)
+
+    def runner(argv, **kwargs):
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+                "Id": actor, "Provider": "antigravity", "LastUsage": cached_usage,
+            }), stderr="")
+        if any("context-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+        if any("load-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(argv)
+
+    service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
+    decision = service.lifecycle(active_claims_count=0)
+    tokens, pct = (200_000, 39.1) if has_call_usage else (142_809, 27.9)
+    assert decision["context"]["tokens"] == tokens
+    assert decision["context"]["ceiling"] == 512_000
+    assert decision["context"]["pct"] == pytest.approx(pct, abs=0.05)
+
+    transcript.unlink()
+    decision = service.lifecycle(active_claims_count=0)
+    assert decision["context"]["tokens"] is None
+    assert decision["context"]["ceiling"] == 512_000
+    assert decision["context"]["pct"] is None
+    assert decision["context"]["compaction_risk"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "traversal", "file_symlink", "directory_symlink", "malformed", "oversized", "long_line"],
+)
+def test_1243_cached_fallback_rejects_unsafe_transcripts(agy_context, tmp_path, monkeypatch, problem):
+    actor, paseo, agent_file, transcript = agy_context
+    valid_data = _agy_line("MODEL", "PLANNER_RESPONSE", input_tokens=4_000, cache_read_tokens=200_000)
+    if problem == "traversal":
+        session_dir = transcript.parents[2].with_name("abc..def")
+        transcript.parents[2].rename(session_dir)
+        (session_dir / ".system_generated/logs/transcript.jsonl").write_bytes(valid_data)
+        state = json.loads(agent_file.read_text())
+        state["persistence"]["sessionId"] = "../brain/abc..def"
+        agent_file.write_text(json.dumps(state))
+    elif problem == "file_symlink":
+        target = tmp_path / "other.jsonl"
+        target.write_bytes(valid_data)
+        transcript.symlink_to(target)
+    elif problem == "directory_symlink":
+        logs = transcript.parent
+        target = logs.with_name("other")
+        logs.rename(target)
+        (target / transcript.name).write_bytes(valid_data)
+        logs.symlink_to(target, target_is_directory=True)
+    elif problem == "malformed":
+        transcript.write_bytes(valid_data + b"{partial")
+    elif problem == "oversized":
+        monkeypatch.setattr(alc, "_AGY_TRANSCRIPT_LIMIT", len(valid_data) - 1)
+        transcript.write_bytes(valid_data)
+    elif problem == "long_line":
+        monkeypatch.setattr(alc, "_AGY_LINE_LIMIT", len(valid_data) - 1)
+        transcript.write_bytes(valid_data)
+
+    assert alc.probe_non_claude_context({
+        "Provider": "antigravity",
+        "LastUsage": {"InputTokens": 10_067, "CachedTokens": 910_386},
+    }, agent_id=actor, paseo_home=paseo) == (None, 512_000)
+
+
+@pytest.mark.parametrize("cache", [{}, {"CachedTokens": 0}, {"CachedTokens": 1}])
+def test_1243_usage_fallback_without_transcript(cache):
+    expected = None if cache.get("CachedTokens") else 247_211
+    assert alc.probe_non_claude_context({
+        "Provider": "antigravity", "LastUsage": {"InputTokens": 247_211, **cache},
+    }) == (expected, 512_000)
+    assert alc.probe_non_claude_context({
+        "Provider": "codex", "LastUsage": {"InputTokens": 150_000, "CachedTokens": 120_000},
+    }) == (150_000, 272_000)
+
+
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+def test_1243_byte_estimate_with_native_checkpoint_or_uncompacted_log(agy_context, with_checkpoint):
+    actor, paseo, agent_file, transcript = agy_context
+    state = json.loads(agent_file.read_text())
+    state["runtimeInfo"] = {"sessionId": transcript.parents[2].name}
+    del state["persistence"]
+    agent_file.write_text(json.dumps(state))
+
+    active = _agy_line("MODEL", "GENERIC", content="é" * 400)
+    prior = b""
+    if with_checkpoint:
+        prior = _agy_line("MODEL", "PLANNER_RESPONSE", input_tokens=480_000, cache_read_tokens=0)
+        active = _agy_line(
+            "SYSTEM", "CHECKPOINT", content="summary", input_tokens=490_000, cache_read_tokens=0,
+        ) + active
+    transcript.write_bytes(prior + active)
+    assert alc.probe_non_claude_context(
+        {"Provider": "antigravity"}, agent_id=actor, paseo_home=paseo,
+    ) == ((len(active) + 3) // 4, 512_000)

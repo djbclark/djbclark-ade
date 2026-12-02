@@ -17,6 +17,7 @@ Implements operator requirements (2026-12-01, Issue #1143):
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import fcntl
 import json
@@ -711,31 +712,165 @@ def _non_claude_ceiling(provider: str | None, model: str | None, source: Mapping
     return None
 
 
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_AGY_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
+_AGY_LINE_LIMIT = 2 * 1024 * 1024
+_AGY_BYTES_PER_TOKEN = 4
+
+
+@contextlib.contextmanager
+def _open_directory_beneath(root: Path, relative: Path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, flags)
+    try:
+        for part in relative.parts:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _subdirectories(root: Path, relative: Path, prefix: str = "") -> list[str]:
+    with _open_directory_beneath(root, relative) as directory, os.scandir(directory) as entries:
+        return sorted(entry.name for entry in entries
+                      if entry.name.startswith(prefix) and entry.is_dir(follow_symlinks=False))
+
+
+def _open_regular_beneath(root: Path, relative: Path):
+    """Open a regular file without following symlinks below the trusted root."""
+    with _open_directory_beneath(root, relative.parent) as directory:
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("expected a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
+    if not agent_id or not _UUID.fullmatch(agent_id):
+        return None
+    agents = Path("agents")
+    for workspace in _subdirectories(paseo_home, agents):
+        try:
+            with _open_regular_beneath(paseo_home, agents / workspace / f"{agent_id}.json") as stream:
+                data = stream.read(262_145)
+        except FileNotFoundError:
+            continue
+        if len(data) > 262_144:
+            return None
+        state = json.loads(data)
+        if not isinstance(state, dict) or state.get("id") != agent_id or state.get("provider") != "antigravity":
+            return None
+        for key in ("persistence", "runtimeInfo"):
+            block = state.get(key)
+            session = block.get("sessionId") if isinstance(block, dict) else None
+            if isinstance(session, str) and session.startswith("plugin:"):
+                envelope = json.loads(session.removeprefix("plugin:"))
+                payload = envelope.get("data") if isinstance(envelope, dict) and envelope.get("version") == 1 else None
+                session = payload.get("sessionId") if isinstance(payload, dict) else None
+            if isinstance(session, str) and _UUID.fullmatch(session):
+                return session
+        return None
+    return None
+
+
+def _read_agy_context(stream) -> int | None:
+    if os.fstat(stream.fileno()).st_size > _AGY_TRANSCRIPT_LIMIT:
+        raise ValueError("Antigravity transcript exceeds the scan limit")
+    total_bytes = active_bytes = 0
+    prompt_tokens = None
+    while line := stream.readline(_AGY_LINE_LIMIT + 1):
+        total_bytes += len(line)
+        if len(line) > _AGY_LINE_LIMIT or total_bytes > _AGY_TRANSCRIPT_LIMIT:
+            raise ValueError("Antigravity transcript exceeds the scan limit")
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("expected an Antigravity transcript object")
+        content = row.get("content")
+        if row.get("source") == "SYSTEM" and row.get("status") == "DONE" and (
+            row.get("type") == "CHECKPOINT"
+            or (isinstance(content, str) and content.lstrip().startswith("<CONTEXT_SUMMARY>"))
+        ):
+            # The checkpoint's own usage counts the pre-compaction prompt.
+            active_bytes = 0
+            prompt_tokens = None
+        active_bytes += len(line)
+        if (row.get("source"), row.get("type"), row.get("status")) == ("MODEL", "PLANNER_RESPONSE", "DONE"):
+            # Each planner response carries its own uncached and cache-read tokens.
+            uncached, cached = row.get("input_tokens"), row.get("cache_read_tokens")
+            if type(uncached) is int and type(cached) is int and uncached >= 0 and cached >= 0:
+                prompt_tokens = uncached + cached
+            else:
+                prompt_tokens = None
+    return prompt_tokens or (math.ceil(active_bytes / _AGY_BYTES_PER_TOKEN) if active_bytes else None)
+
+
+def _agy_transcript_tokens(paseo_home: Path, agent_id: str | None) -> int | None:
+    session = _agy_session_id(paseo_home, agent_id)
+    if session is None:
+        return None
+
+    home = Path.home()
+    gemini = Path(".gemini")
+    measured = None
+    found = False
+    for variant in _subdirectories(home, gemini, prefix="antigravity"):
+        relative = gemini / variant / "brain" / session / ".system_generated/logs/transcript.jsonl"
+        try:
+            with _open_regular_beneath(home, relative) as stream:
+                if found:
+                    raise ValueError("multiple Antigravity transcripts for one session")
+                found = True
+                measured = _read_agy_context(stream)
+        except FileNotFoundError:
+            continue
+    return measured
+
+
 def probe_non_claude_context(
     source: Mapping[str, Any] | None,
     *,
     provider: str | None = None,
     model: str | None = None,
+    agent_id: str | None = None,
+    paseo_home: Path | None = None,
 ) -> tuple[int | None, int | None]:
-    """Extract `(context_tokens, context_ceiling)` for non-Claude Paseo agents from `paseo agent inspect` `LastUsage`.
-
-    Uses `InputTokens` (strictly > 0; never adds `CachedTokens`, which is a subset of `InputTokens` on Codex and
-    cumulative across turns on Antigravity/Pi). Returns `(None, None)` when provider is Claude or usage is absent/zero.
-    """
+    """Return context tokens and ceiling, preferring Antigravity's per-call transcript usage."""
     if not isinstance(source, Mapping):
         return None, None
     prov_raw = provider or (source.get("Provider") if isinstance(source.get("Provider"), str) else None)
     prov = (prov_raw or "").strip().lower().split("/", 1)[0]
     if not prov or prov == "claude":
         return None, None
+    mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
+    ceiling = _non_claude_ceiling(prov, mod_raw, source)
+    if prov == "antigravity":
+        state_home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+        try:
+            measured = _agy_transcript_tokens(state_home, agent_id)
+        except FileNotFoundError:
+            measured = None
+        except (OSError, ValueError, RecursionError):
+            return None, ceiling
+        if measured is not None:
+            return measured, ceiling
     usage = source.get("LastUsage") if isinstance(source.get("LastUsage"), Mapping) else source.get("lastUsage")
     if not isinstance(usage, Mapping):
-        return None, None
+        return None, ceiling if prov == "antigravity" else None
+    if prov == "antigravity":
+        # ACP reports uncached input and cache reads aggregated across the turn.
+        cached = usage.get("CachedTokens", usage.get("cachedTokens", 0))
+        if type(cached) is not int or cached != 0:
+            return None, ceiling
     raw_in = usage.get("InputTokens") if "InputTokens" in usage else usage.get("inputTokens")
     if not isinstance(raw_in, int) or isinstance(raw_in, bool) or raw_in <= 0:
-        return None, None
-    mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
-    return raw_in, _non_claude_ceiling(prov, mod_raw, source)
+        return None, ceiling if prov == "antigravity" else None
+    return raw_in, ceiling
 
 
 def evaluate_lifecycle(
