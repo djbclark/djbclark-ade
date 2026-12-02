@@ -177,6 +177,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v10.3.2
       - name: Go policy, native compaction and Claude nudges
         run: >-
@@ -186,40 +188,10 @@ jobs:
           tests/test_instruction_lint.py -q
       - name: Instruction-file lint (errors block, warnings report)
         run: uv run python bin/instruction-lint --root .
-      # bin/ade-lint's js module needs `node` and `oxlint` on PATH, outside the checkout (docs/lint-gate.md). Unpinned.
-      - uses: actions/setup-node@v6
-        with:
-          node-version: latest
-      - name: Install oxlint for the js lint
-        timeout-minutes: 5
-        run: |
-          set -eu
-          npm install --prefix "$RUNNER_TEMP/oxlint" --ignore-scripts --no-audit --no-fund oxlint
-          echo "$RUNNER_TEMP/oxlint/node_modules/.bin" >> "$GITHUB_PATH"
-      # Swift (docs/lint-gate.md): `swiftc` comes with the runner image, and is put on PATH when the image keeps it
-      # elsewhere. SwiftLint is not on the image: install it from Homebrew (preinstalled, not on PATH; unpinned), and
-      # when that fails the Swift check still runs `swiftc -parse` and says that the SwiftLint rules did not run.
-      - name: Swift tools for bin/ade-lint (best effort)
-        continue-on-error: true
-        run: |
-          if ! command -v swiftc >/dev/null 2>&1 && [ -x /usr/share/swift/usr/bin/swiftc ]; then
-            echo /usr/share/swift/usr/bin >> "$GITHUB_PATH"
-          fi
-          if ! command -v swiftlint >/dev/null 2>&1; then
-            brew=/home/linuxbrew/.linuxbrew/bin/brew
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew" install swiftlint
-            echo "$("$brew" --prefix swiftlint)/bin" >> "$GITHUB_PATH"
-          fi
-      # Every language module runs, new ones included. Swift needs a toolchain: without `swiftc` the module would
-      # exit 3, so only that language is skipped (`--skip`), with a visible warning.
       - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
-        run: |
-          skip=""
-          if ! command -v swiftc >/dev/null 2>&1; then
-            skip="--skip swift"
-            echo "::warning title=ade-lint swift::no swiftc on this runner: the Swift files were not linted"
-          fi
-          uv run --with ruff --with actionlint-py python bin/ade-lint $skip
+        uses: ./.github/actions/ade-lint
+        with:
+          repo: ${{ github.workspace }}
       - name: Roster generation succeeds (stored rows are published separately)
         run: python3 bin/ade-roster > /dev/null
 
