@@ -337,6 +337,12 @@ exit if no eligible alternative is available (pass `--provider PROVIDER/MODEL` o
 `--allow-scarce-pool` to override; an explicit `--provider` logs a warning if scarce and is never
 blocked).
 
+Include outstanding workers' absolute `.done` paths in the checkpoint. For
+background worker waits, give the successor an explicit deadline, for example
+`bin/wait-file --timeout 7000 /ABS/worker-report.md.done`. For enrolled leads,
+include the role and link to the
+[inbox pull and ack requests](../../docs/nats-coordination.md#pull-and-acknowledge-reports-as-the-current-lead).
+
 Follow [the acknowledged successor protocol](../../docs/self-session.md#c-self-handoff-to-a-new-session).
 **Per-handoff route/model/effort evaluation (operator requirement 2026-12-01, Issue #1143):** pass `--work-profile <external_waits|coordination|routine_code|complex_code|security_review>` (or `--auto-route`) to `bin/ade-self-session handoff` instead of blindly inheriting the predecessor's costly model. The helper evaluates eligible pools against their **effective router floor** (not merely `aiuse`'s display floor), prefers cheaper qualified leads for watch/external-wait tails, escalates only for `complex_code`/`security_review`, never inherits `astra` or `fable` automatically, preserves unattended mode, and persists `lifecycle_routing` on the handoff record. Keep any YAML frontmatter `goal:` as a single-line quoted string or YAML block scalar (`>` / `|`) — never a multiline unquoted plain scalar (`session_log.py` serializes single-line scalars without 80-col wrapping, and `ade-handoff-verify` + `ade-self-session` validate identically).
 Creation is pending, not completion: the exact successor reads and acknowledges the preserved

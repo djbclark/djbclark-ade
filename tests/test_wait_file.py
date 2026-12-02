@@ -70,3 +70,14 @@ def test_empty_done_marker_is_ready(tmp_path: Path) -> None:
     marker.touch()
     assert run("--timeout", "5", str(marker)).returncode == 0
     assert run("--timeout", "1", "--nonempty", str(marker)).returncode == 124
+
+
+def test_timeout_guidance_is_only_for_implicit_default(tmp_path: Path) -> None:
+    marker = tmp_path / "report.done"
+    marker.touch()
+    implicit = run(str(marker))
+    explicit = run("--timeout", "1200", str(marker))
+    assert implicit.returncode == explicit.returncode == 0
+    assert "1200s (default; pass --timeout <seconds>" in implicit.stderr
+    assert "waiting up to 1200s for" in explicit.stderr
+    assert "default" not in explicit.stderr

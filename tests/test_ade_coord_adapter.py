@@ -1,6 +1,7 @@
 """Adapter policy regressions; broker correctness is separately tested in Node CI."""
 import json
 import os
+import pty
 from pathlib import Path
 import sys
 import tempfile
@@ -82,6 +83,50 @@ class AdapterTests(unittest.TestCase):
                 result = subprocess.run([sys.executable,"-I",str(driver),group,command],input=payload,capture_output=True,text=True)
                 self.assertEqual(result.returncode,1)
                 self.assertEqual(json.loads(result.stdout),{"ok":False,"error":{"code":code}})
+
+    def test_cli_inbox_pull_blank_input_and_tty_do_not_require_json(self):
+        driver = Path(__file__).resolve().parents[1] / "bin/ade-coord"
+        argv = [sys.executable, "-I", str(driver), "inbox", "pull"]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "ADE_COORD_CONFIG": "", "ADE_COORD_ENROLLMENT_MARKER": str(Path(tmp) / "absent")}
+            for payload in ("", " \t\n", "{broken", "[]"):
+                with self.subTest(payload=payload):
+                    result = subprocess.run(argv, input=payload, capture_output=True, text=True, env=env, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    error = json.loads(result.stdout)["error"]
+                    code = {"{broken": "INVALID_JSON_REQUEST", "[]": "JSON_OBJECT_REQUIRED"}.get(payload, "ENROLLMENT_REQUIRED")
+                    self.assertEqual(error["code"], code)
+                    if code == "ENROLLMENT_REQUIRED":
+                        self.assertIn("enrolled lead", error["hint"])
+
+            master, slave = pty.openpty()
+            try:
+                result = subprocess.run(argv, stdin=slave, capture_output=True, text=True, env=env, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout)["error"]["code"], "ENROLLMENT_REQUIRED")
+            finally:
+                os.close(slave)
+                os.close(master)
+
+    def test_inbox_pull_resolves_empty_request_from_enrolled_lead_alias(self):
+        identity = {"host": "h", "server": "s"}
+        cfg = {"identity": identity, "roles": {"lead_ops": {}}, "aliases": {"successor": "lead_ops"}}
+        current = {
+            "record": {"owner": {**identity, "agent": "successor"}, "generation": "g", "ownership_epoch": 2},
+            "revision": 3,
+        }
+        with (
+            patch.dict(os.environ, {"PASEO_AGENT_ID": "successor", "ADE_COORD_ROLE": ""}),
+            patch.object(coord, "config", return_value=cfg),
+            patch.object(coord, "snapshot", return_value=current) as snapshot,
+            patch.object(coord, "call", return_value={"messages": []}) as call,
+        ):
+            self.assertEqual(coord.inbox_pull({}), {"messages": [], "authority": coord.authority(current)})
+            snapshot.assert_called_once_with("lead_ops", cfg=cfg)
+            call.assert_called_once_with(
+                "inbox pull", {"snapshot": current, "authority": coord.authority(current), "limit": None, "dry_run": False},
+                cfg=cfg,
+            )
 
     def test_generation_manifest_mismatch_is_closed_and_errors_do_not_echo_config(self):
         with tempfile.TemporaryDirectory() as tmp:

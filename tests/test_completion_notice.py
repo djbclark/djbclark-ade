@@ -44,6 +44,82 @@ def run_cli(*args: str, env=None) -> subprocess.CompletedProcess:
     )
 
 
+@pytest.mark.parametrize(
+    "supplied_id,pending_ids,error",
+    [
+        (None, [TEST_MSG_ID], None),
+        (None, [], "REPORT_NOT_FOUND"),
+        (None, [TEST_MSG_ID, "other-round"], "REPORT_SENDER_AMBIGUOUS"),
+        ("s1-agy-fastskip", [TEST_MSG_ID], "REPORT_SENDER_MISMATCH"),
+        ("other-worker-report", [TEST_MSG_ID], "REPORT_SENDER_MISMATCH"),
+        (TEST_MSG_ID, [TEST_MSG_ID, "other-round"], None),
+    ],
+)
+def test_enrolled_lead_ack_resolves_only_an_omitted_id(monkeypatch, tmp_path, capsys, supplied_id, pending_ids, error):
+    coord = mod._coord()
+    identity = {"host": "h", "server": "s"}
+    cfg = {"identity": identity, "roles": {"lead": {}}, "aliases": {REQUESTER: "lead"}}
+    current = {
+        "record": {"owner": {**identity, "agent": REQUESTER}, "generation": "g", "ownership_epoch": 1},
+        "revision": 2,
+    }
+
+    def report(message_id, sender):
+        return {"record": {"report": {"message_id": message_id, "payload": {"sender": sender}}}}
+
+    calls = []
+    other_worker = report("other-worker-report", "different-worker")
+
+    def call(command, request, *, cfg):
+        calls.append(command)
+        if command == "inbox list":
+            return [other_worker, *(report(message_id, SENDER) for message_id in pending_ids)]
+        if command == "report status":
+            return {
+                TEST_MSG_ID: report(TEST_MSG_ID, SENDER),
+                "other-worker-report": other_worker,
+            }.get(request["message_id"])
+        assert command == "inbox intake"
+        assert request["message_id"] == TEST_MSG_ID
+
+    validated = []
+    monkeypatch.setenv("PASEO_AGENT_ID", REQUESTER)
+    monkeypatch.setattr(coord, "config", lambda: cfg)
+    monkeypatch.setattr(coord, "snapshot", lambda *args, **kwargs: current)
+    monkeypatch.setattr(coord, "call", call)
+    monkeypatch.setattr(coord, "_validate_report_or_fetch_assignment", lambda report, *_: validated.append(report["message_id"]))
+    monkeypatch.setattr(coord, "metric", lambda *args, **kwargs: None)
+    done = tmp_path / "report.done"
+    args = ["--lead-ack", "--disk-only", "--worker", SENDER, "--done", str(done)]
+    if supplied_id is not None:
+        args.extend(["--msg-id", supplied_id])
+    rc = mod.main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert ("inbox list" in calls) == (supplied_id is None)
+    if error:
+        assert rc == 4
+        assert result["error"] == error
+        assert result["msg_id"] == supplied_id
+        assert result["worker"] == SENDER
+        assert "message_id" in result["hint"] and "ade-coord inbox pull" in result["hint"]
+        assert "inbox intake" not in calls and not validated
+        assert not done.with_suffix(".done.ack").exists()
+    else:
+        assert rc == 0 and result["msg_id"] == TEST_MSG_ID
+        assert calls[-2:] == ["report status", "inbox intake"]
+        assert validated == [TEST_MSG_ID]
+        assert mod.check_ack(done, msg_id=TEST_MSG_ID) is not None
+
+
+def test_legacy_lead_ack_still_requires_message_id(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod._coord(), "intake", lambda *args: None)
+    done = tmp_path / "report.done"
+    rc, result = mod.lead_ack(worker=SENDER, done=str(done), disk_only=True)
+    assert rc == 2
+    assert "--msg-id is required" in result["error"]
+    assert not done.with_suffix(".done.ack").exists()
+
+
 def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys):
     coord = mod._coord()
     role = "lead_example"

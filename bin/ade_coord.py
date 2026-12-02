@@ -748,11 +748,25 @@ def intake(worker, message_id):
     current = snapshot(role, cfg=cfg)
     if current["record"]["owner"] != {**cfg["identity"], "agent": actor}:
         raise CoordinationError("CURRENT_OWNER_REQUIRED")
+    request = {"snapshot": current, "authority": authority(current)}
+    if message_id is None:
+        reports = call("inbox list", request, cfg=cfg)
+        matches = [
+            report["message_id"]
+            for item in reports
+            if (report := item["record"]["report"])["payload"]["sender"] == worker
+        ]
+        if not matches:
+            raise CoordinationError("REPORT_NOT_FOUND")
+        if len(matches) != 1:
+            raise CoordinationError("REPORT_SENDER_AMBIGUOUS")
+        message_id = matches[0]
+    message_id = _safe_token(message_id)
     record = call("report status", {"role_id": role, "message_id": message_id}, cfg=cfg)
     if not record or record["record"]["report"]["payload"]["sender"] != worker:
         raise CoordinationError("REPORT_SENDER_MISMATCH")
     _validate_report_or_fetch_assignment(record["record"]["report"], role, cfg)
-    call("inbox intake", {"snapshot": current, "authority": authority(current), "message_id": message_id}, cfg=cfg)
+    call("inbox intake", {**request, "message_id": message_id}, cfg=cfg)
     metric("inbox intake", time.monotonic() - started, 0, 0, prompt_ack_suppressed=1)
     return {"status": "ADE-inbox-recorded", "worker": worker, "msg_id": message_id, "routes": ["ADE-inbox"], "processed": False}
 

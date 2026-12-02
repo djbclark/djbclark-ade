@@ -41,6 +41,12 @@ gitfile, unreadable `.git`, repository across a mount point, Apple git's
 `not a git repository: (null)`) still refuses (2026-11-13). Original worktree
 files remain in place; archiving an agent is never workspace deletion.
 
+For outstanding workers, record the absolute `.done` paths and an explicit
+timeout for the successor's background waits, for example
+`bin/wait-file --timeout 7000 /ABS/worker-report.md.done`.
+For enrolled leads, include the role and follow the
+[pull and ack instructions](nats-coordination.md#pull-and-acknowledge-reports-as-the-current-lead).
+
 The executable requires the full `PASEO_AGENT_ID` supplied by Paseo. Handoff also
 requires `PASEO_WORKSPACE_ID` in Paseo's `wks_` plus 16 lowercase hexadecimal
 digit format (verified against `paseo workspace ls --json`, 2026-11-12). Agent
