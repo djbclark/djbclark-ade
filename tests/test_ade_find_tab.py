@@ -157,18 +157,59 @@ def test_explicit_remote_host_reads_build9_inspect_history(monkeypatch, tmp_path
     monkeypatch.setenv("ADE_NAME_HISTORY_FILE", str(tmp_path / "absent"))
     entries = {
         ("status",): {"serverId": "srv_remote"},
-        ("ls", "-a", "-g"): [{"id": AGENT, "name": "New name", "workspaceId": "wks_remote"}],
+        ("ls", "-g", "--background"): [{"id": OTHER, "name": "Live remote", "workspaceId": "wks_remote"}],
+        ("ls", "-g", "--background", "-a"): [{"id": AGENT, "name": "New name", "workspaceId": "wks_remote"}],
         ("workspace", "ls", "--background"): [{"workspaceId": "wks_remote", "name": "New window"}],
+        ("agent", "inspect", "--", OTHER): {"Id": OTHER, "NameHistory": [], "Archived": False},
         ("agent", "inspect", "--", AGENT): {"Id": AGENT, "NameHistory": [{"name": "Old remote title"}],
                                            "Archived": True},
     }
     host = "remote.example:7263"
+    seen = []
 
     def run(argv, **kwargs):
         assert argv[:3] == ["paseo", f"--host={host}", "--json"]
+        seen.append(tuple(argv[3:]))
         return subprocess.CompletedProcess(argv, 0, json.dumps(entries[tuple(argv[3:])]), "")
 
     monkeypatch.setattr(finder.subprocess, "run", run)
+    # Without --archived: never pass -a, never inspect archived agents.
+    assert finder.main(["live remote", "--host", host, "--server", "srv_remote", "--json"]) == 0
+    [live_row] = json.loads(capsys.readouterr().out)
+    assert live_row["agentId"] == OTHER and live_row["archived"] is False
+    assert ("ls", "-g", "--background") in seen
+    assert ("ls", "-g", "--background", "-a") not in seen
+    assert ("agent", "inspect", "--", AGENT) not in seen
+
+    # With --archived: pass -a and inspect archived agent history.
     assert finder.main(["old remote", "--host", host, "--server", "srv_remote", "--archived", "--json"]) == 0
     [row] = json.loads(capsys.readouterr().out)
     assert row["matchedIn"] == "nameHistory" and row["archived"] is True
+
+
+def test_fetch_workspaces_follows_next_cursor_and_rejects_loops():
+    class FakeConn(finder.paseo.WsClient):
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.requests = []
+
+        def rpc(self, req, *, expected_type, timeout=None):
+            assert expected_type == "fetch_workspaces_response"
+            self.requests.append(req)
+            return self._responses.pop(0), None
+
+    conn = FakeConn([
+        {"entries": [{"id": "wks_1", "title": "First"}], "pageInfo": {"nextCursor": "cur_2"}},
+        {"entries": [{"workspace": {"id": "wks_2", "title": "Second"}}], "pageInfo": {"nextCursor": None}},
+    ])
+    got = conn.fetch_workspaces(include_background=True)
+    assert [w["id"] for w in got] == ["wks_1", "wks_2"]
+    assert "page" not in conn.requests[0]
+    assert conn.requests[1]["page"] == {"cursor": "cur_2"}
+
+    looping = FakeConn([
+        {"entries": [{"id": "wks_1"}], "pageInfo": {"nextCursor": "dup"}},
+        {"entries": [{"id": "wks_2"}], "pageInfo": {"nextCursor": "dup"}},
+    ])
+    with pytest.raises(finder.paseo.DaemonError, match="cursor loop"):
+        looping.fetch_workspaces()

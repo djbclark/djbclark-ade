@@ -328,16 +328,25 @@ def test_node_and_python_registry_validation_aligned(pin, tmp_path):
     "COMPAT(workspacePinning)",
     '{"error":{"code":"DAEMON_UPDATE_REQUIRED","message":"Update the host to pin workspaces."}}',
 ])
-def test_auto_falls_back_once_on_incompatible_cli(pin, client, monkeypatch, failure):
+def test_auto_falls_back_to_ws_then_shim_on_incompatible_cli(pin, client, monkeypatch, failure):
     monkeypatch.setattr(pin, "pin_cli", client.real_pin_cli)
     attempts = []
-    shim = []
 
     def run(argv, **kwargs):
         attempts.append(argv)
         return subprocess.CompletedProcess(argv, 1, "", failure)
 
     monkeypatch.setattr(pin.subprocess, "run", run)
+    # First fallback is the already-connected WebSocket daemon client (works on headless Linux without Electron).
+    assert pin.main(["pin"]) == 0
+    assert attempts == [["paseo", "workspace", "pin", "lead", "--json"]]
+    assert client.calls == ["lead", "custom", "bad-name"]
+
+    # When both native CLI and WebSocket RPC fail on the first target, fall back to the Electron shim.
+    attempts.clear()
+    client.calls.clear()
+    client.failures.add("lead")
+    shim = []
     monkeypatch.setattr(pin, "pin_legacy", lambda argv: shim.append(argv) or 0)
     assert pin.main(["pin"]) == 0
     assert attempts == [["paseo", "workspace", "pin", "lead", "--json"]]

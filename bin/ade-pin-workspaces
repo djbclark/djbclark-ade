@@ -150,9 +150,14 @@ def pin_workspaces(client: pc.PaseoClient, *, check: bool, pinned: bool, backend
                 pin_cli(workspace_id, pinned)
         except pc.DaemonError as exc:
             if backend == "auto" and index == 0 and isinstance(exc, PinUnavailable):
-                return pin_legacy(args)
-            print(f"{action} failed {workspace_id}: {exc}", file=sys.stderr)
-            continue
+                try:
+                    client.set_workspace_pinned(workspace_id, pinned)
+                    backend = "ws"
+                except pc.DaemonError:
+                    return pin_legacy(args)
+            else:
+                print(f"{action} failed {workspace_id}: {exc}", file=sys.stderr)
+                continue
         print(f"{completed} {workspace_id}  {effective_name(workspace)[:50]}")
         changed += 1
     print(f"{completed} {changed}/{len(todo)} window(s)")

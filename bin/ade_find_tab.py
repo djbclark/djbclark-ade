@@ -161,7 +161,7 @@ def cli_json(host: str, *args: str):
 def remote_snapshots(host: str, include_archived: bool) -> tuple[str, list[dict], list[dict]]:
     status = cli_json(host, "status")
     server = field(status, "serverId") if isinstance(status, dict) else None
-    agents = cli_json(host, "ls", "-a", *(("-g",) if include_archived else ()))
+    agents = cli_json(host, "ls", "-g", "--background", *(("-a",) if include_archived else ()))
     workspaces = cli_json(host, "workspace", "ls", "--background")
     if not server or not isinstance(agents, list) or not isinstance(workspaces, list):
         raise paseo.DaemonError("unexpected Paseo inventory")
