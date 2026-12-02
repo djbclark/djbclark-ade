@@ -2102,6 +2102,8 @@ def test_git_clean_requireforce_off_and_attached_c_are_held_at_home(command):
     "mcp__fief__apply",
     "tendcf_validate",
     "fiefdApply",
+    "fiefApply",
+    "fiefConsent",
     "fief_consent",
 ])
 def test_fiefd_tendcf_tool_names_are_held(tool_name):
@@ -2113,6 +2115,9 @@ def test_fiefd_tendcf_tool_names_are_held(tool_name):
 
 @pytest.mark.parametrize("title,description,metadata", [
     ("fiefd consent: approve capsule activation", "", None),
+    ("fiefd v1.2 consent required", "", None),
+    ("Apply capsule changes for tendcf", "", None),
+    ("Activate fiefd generation g2", "", None),
     ("tendcf-validate baseline approval required", "", None),
     ("", "Approve see-and-refuse convergence for tendcf capsule", None),
     ("Permission required", "", {"gate": "validator-held fiefd consent"}),
@@ -2127,21 +2132,40 @@ def test_fiefd_tendcf_consent_card_text_is_held(title, description, metadata):
 @pytest.mark.parametrize("command", [
     "tendcf apply",
     "/opt/homebrew/bin/tendcf-validate --approve",
+    "~/.local/bin/tendcf apply",
+    "/Users/tester/.local/bin/tendcf-validate --approve",
+    "/Users/tester/.cargo/bin/fiefd up",
+    "./.venv/bin/tendcf apply",
+    "./target/release/fiefd up",
+    "TENDCF apply",
+    "FIEFD up",
     "tendcf-agent converge",
     "fiefd up djbclark-ade",
     "fief rollback",
     "sudo-ask tendcf-validate goal.json",
     "env FOO=1 fiefd apply",
+    "env -S '~/.local/bin/fiefd up'",
     "sh -c 'tendcf apply'",
+    "bash -c '~/.local/bin/tendcf apply'",
     "python3 -m tendcf apply",
     "python3 -mtendcf.validate goal.json",
+    "python3 -Bm tendcf apply",
+    "python3 -Imtendcf.validate goal.json",
     "python -m fiefd.cli up",
+    "python3 -c 'import tendcf; tendcf.apply()'",
+    "python3 -c 'import fiefd.cli; fiefd.cli.main()'",
+    "python3 - <<'EOF'\nimport tendcf\nEOF",
     "uv run tendcf apply",
+    "uv run FIEFD up",
+    "uv run python3 -m tendcf.validate goal.json",
+    "uvx tendcf==1.0 apply",
     "pipx run fiefd apply",
+    "pipx run tendcf@latest apply",
+    "parallel tendcf ::: apply",
 ])
 def test_fiefd_tendcf_cli_invocations_are_held(command, tmp_path):
     dec = held(command)
-    assert not dec.allow and dec.rule.startswith(("denylist:", "gate:fiefd-tendcf")), (command, dec)
+    assert not dec.allow and dec.rule.startswith(("denylist:", "gate:fiefd-tendcf", "unreadable:")), (command, dec)
     assert not allowed_in(command, HOME), (command, dec)
     assert not allowed_in(command, SRC_X), (command, dec)
     grant = write_grant(tmp_path)
@@ -2154,6 +2178,12 @@ def test_fiefd_tendcf_cli_invocations_are_held(command, tmp_path):
 @pytest.mark.parametrize("path", [
     "~/.local/state/fiefd/baseline.json",
     "~/.local/state/fiefd/state.txt",
+    "$HOME/.local/state/fiefd/baseline.json",
+    "${HOME}/.local/state/tendcf/baseline.json",
+    "$HOME/.cfagent/inputs/promises.cf",
+    ".local/state/fiefd/baseline.json",
+    ".cfagent/promises.cf",
+    "$XDG_STATE_HOME/fiefd/baseline.json",
     "~/.local/state/tendcf/generations/g1/manifest.json",
     "~/.cfagent/inputs/promises.cf",
     "/var/db/tendcf/baseline.json",
@@ -2177,16 +2207,37 @@ def test_fiefd_tendcf_state_paths_are_held_for_file_tools_and_shell(path, tmp_pa
     assert HOOK.decision_for(payload, grant_path=grant, owner_uid=UID, log_path=log, home=HOME, now=NOW) is None
 
 
+def test_fiefd_tendcf_protected_cwd_blocks_bare_filename_writes():
+    assert not allowed_in("cp /tmp/x baseline.json", HOME + "/.local/state/fiefd")
+    assert not allowed_in("cp /tmp/x promises.cf", HOME + "/.cfagent")
+
+
 def test_normal_dev_work_in_tendcf_and_fiefd_checkouts_stays_allowed():
-    for cmd in ("git -C ~/src/tendcf status", "pytest tests/test_tendcf.py", "rg fiefd docs/", "echo tendcf-validate"):
+    for cmd in (
+        "git -C ~/src/tendcf status",
+        "git -C ~/src/fiefd apply fix.patch",
+        "rg baseline ~/src/tendcf",
+        "cat ~/src/tendcf/docs/capsule.md",
+        "pytest ~/src/fiefd/tests/baseline/test_a.py",
+        "pytest tests/test_tendcf.py",
+        "rg fiefd docs/",
+        "echo tendcf-validate",
+    ):
         assert allowed_in(cmd, HOME), (cmd, held(cmd).rule)
+        # Codex prefixes every command card title with "Run command: <cmd>".
+        codex_req = W.Request(
+            agent_id=AGENT, request_id="r-p6-codex-ok", provider="codex", name="CodexBash", kind="tool",
+            title="Run command: " + cmd, description="", input={"command": cmd, "cwd": HOME},
+            detail=None, metadata=None,
+        )
+        assert W.decide(codex_req, HOME).allow, (cmd, W.decide(codex_req, HOME))
     req_cwd = W.Request(agent_id=AGENT, request_id="r-p6-ok-cwd", provider="claude", name="Bash", kind="tool",
                         title="Run tests", description="", input={"command": "pytest -q"},
                         detail={"cwd": HOME + "/src/tendcf"}, metadata=None)
     assert W.decide(req_cwd, HOME).allow
     req_doc = W.Request(agent_id=AGENT, request_id="r-p6-ok-doc", provider="claude", name="Edit", kind="tool",
                         title="Edit doc", description="",
-                        input={"file_path": HOME + "/src/fiefd/docs/04-vmless-config-management.md",
+                        input={"file_path": HOME + "/src/fiefd/docs/capsule.md",
                                "old_string": "a", "new_string": "b"},
-                        detail=None, metadata=None)
+                        detail={"file_path": HOME + "/src/fiefd/docs/capsule.md"}, metadata=None)
     assert W.decide(req_doc, HOME).allow
