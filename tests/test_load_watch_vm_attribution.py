@@ -1,0 +1,146 @@
+"""Replay sampled Tart/Virtualization workloads without starting VMs or notifying live agents."""
+import json
+import struct
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from test_load_watch import load_module
+
+AGENT = "af3817ab-f93d-47a5-b65b-a9cc076e73c1"
+OTHER = "4fdc4d58-8208-42d5-937c-5f75a77424af"
+RUN = "20261202T015723Z-87529"
+HELPERS = ("61003", "36001", "51241", "46161", "57243", "54364", "66908", "91719")
+
+
+def procargs(path, argv, env):
+    fields = [path, "", *argv, *env, "", ""]
+    return struct.pack("=i", len(argv)) + "\0".join(fields).encode()
+
+
+def test_procargs_boundaries_and_vm_name(monkeypatch):
+    lw = load_module()
+    args = ["/opt/homebrew/bin/tart", "run", "--disk", "secret-path", "--no-graphics",
+            "test\x1b[31m\r\n\u202e\u2066vm" + "a" * 150, f"--dir=PASEO_AGENT_ID={OTHER}"]
+    raw = procargs(args[0], args, [f"PASEO_AGENT_ID={AGENT}", f"BGRUN_RUN_ID={RUN}", "TOKEN=other-secret"])
+    monkeypatch.setattr(lw, "procargs_data", lambda pid: raw)
+    arguments, env = lw.vm_process_metadata("33")
+    assert env == {b"PASEO_AGENT_ID": AGENT, b"BGRUN_RUN_ID": RUN}
+    name = lw.tart_vm_name(arguments)
+    assert name.startswith("test31mvm") and len(name) == 80
+    assert lw.tart_vm_name(["--unknown-option", "possible-secret"]) == ""
+    assert lw.tart_vm_name(["--disk", "secret-path"]) == ""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kernel process arguments")
+def test_darwin_procargs_reads_own_child():
+    lw = load_module()
+    env = {"PASEO_AGENT_ID": AGENT, "BGRUN_RUN_ID": RUN, "TOKEN": "other-secret"}
+    # Darwin withholds environment strings for protected system binaries such as /bin/sleep.
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env=env) as child:
+        try:
+            args, identifiers = lw.vm_process_metadata(str(child.pid))
+            assert args == []
+            assert identifiers == {b"PASEO_AGENT_ID": AGENT, b"BGRUN_RUN_ID": RUN}
+        finally:
+            child.terminate()
+
+
+@pytest.mark.parametrize("case,notice", [
+    ("unique", None),
+    ("multiple", "loose"),
+    ("no_tart", "loose"),
+    ("unreadable_tart", "loose"),
+    ("changed_owner", "loose"),
+    ("non_vm", "nocpu"),
+])
+def test_sample_window_vm_incident(monkeypatch, tmp_path, case, notice):
+    lw = load_module()
+    state = {"samples": [], "cooldown": {}}
+    tick = 0
+    notices, alerts, deliveries = [], [], []
+    helper_slots = {1 + i * 2: (pid,) for i, pid in enumerate(HELPERS[:6])}
+    helper_slots[15] = HELPERS[6:]
+
+    def table():
+        rows = {"87529": (1, lw.MY_UID, 0, "bgrun"),
+                "87530": (1, lw.MY_UID, 0, "bgrun")}
+        if case not in {"non_vm", "no_tart"}:
+            parent = 87530 if case == "changed_owner" and tick < 8 else 87529
+            rows["91717"] = (parent, lw.MY_UID, 0.01, "tart run --no-graphics reboot-vm")
+            if case in {"multiple", "unreadable_tart"}:
+                rows["91718"] = (87530, lw.MY_UID, 0.01, "tart run second-vm")
+        # Eight helper lifetimes at 0.20 cores apiece over 16 samples. The last two overlap.
+        for pid in helper_slots.get(tick, ()):
+            command = "ordinary-worker" if case == "non_vm" else f"/System/XPCServices/{lw.VM_XPC} secret-option"
+            rows[pid] = (1, lw.MY_UID, 3.2, command)
+            lw.PSTATE[pid] = ("R", 2 * 1024 * 1024)
+        return rows
+
+    def kernel_data(pid):
+        if pid == "91717":
+            return procargs("/bin/tart", ["tart", "run", "--no-graphics", "reboot\u202e-vm"], [])
+        if pid == "91718" and case != "unreadable_tart":
+            return procargs("/bin/tart", ["tart", "run", "second-vm"], [])
+        if pid in {"87529", "87530"}:
+            agent = AGENT if pid == "87529" else OTHER
+            return procargs("/bin/bash", ["bash"], [f"PASEO_AGENT_ID={agent}", f"BGRUN_RUN_ID={RUN}"])
+        return b""
+
+    agents = [{"id": agent, "cwd": str(tmp_path / agent), "provider": "codex", "name": name}
+              for agent, name in [(AGENT, "Tart owner"), (OTHER, "Other session")]]
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(lw, "SUSTAIN_S", 300)
+    monkeypatch.setattr(lw, "MIN_CORES", 1.5)
+    monkeypatch.setattr(lw, "CHURN_SUSTAIN_S", 60)
+    monkeypatch.setattr(lw.os, "getloadavg", lambda: (51.6, 50, 30))
+    monkeypatch.setattr(lw.os, "cpu_count", lambda: 10)
+    monkeypatch.setattr(lw, "now", lambda: 10_000 + 20 * tick)
+    monkeypatch.setattr(lw, "load_state", lambda: state)
+    monkeypatch.setattr(lw, "save_state", lambda _state: None)
+    monkeypatch.setattr(lw, "ps_table", table)
+    monkeypatch.setattr(lw, "procargs_data", kernel_data)
+    monkeypatch.setattr(lw, "churn_counter", lambda: 20 * tick * 89_368)
+    monkeypatch.setattr(lw, "paseo_agents", lambda: (agents, None))
+    monkeypatch.setattr(lw, "proc_cwds", lambda pids: {"91717": agents[0]["cwd"]} if "91717" in pids else {})
+    monkeypatch.setattr(lw, "git_top", lambda _path: "")
+    monkeypatch.setattr(lw, "log", lambda _msg: None)
+    monkeypatch.setattr(lw, "not_cpu", lambda *_args: "load summary")
+    monkeypatch.setattr(lw, "operator_notice", lambda _s, _t, key, msg: notices.append((key, msg)))
+    monkeypatch.setattr(lw, "hermes_ping", lambda msg: alerts.append(msg))
+    monkeypatch.setattr(lw, "tell_watcher", lambda *_args, **_kw: None)
+    monkeypatch.setattr(lw, "notify", lambda inc, g, *_args: (deliveries.append(g["session"]["id"]) or "sent", inc))
+    for hook in ("sample_calm", "guard", "gui_hog_thaw_due", "gui_hog_tick", "chrome_alert", "mds_probe"):
+        monkeypatch.setattr(lw, hook, lambda *_args: None)
+
+    for sample_index in range(16):
+        tick = sample_index
+        assert lw.cmd_sample(SimpleNamespace(dry_run=False, verbose=False)) == 0
+
+    use, span = lw.window(state)
+    assert all(use[pid][0] / span == pytest.approx(0.20) for pid in HELPERS)
+    assert [key for key, _ in notices] == ([notice] if notice else [])
+    incidents = tmp_path / "incidents.jsonl"
+    if case == "unique":
+        assert deliveries == [AGENT]
+        incident = json.loads(incidents.read_text())
+        assert incident["agent_id"] == AGENT and incident["cores"] == 1.6
+        assert incident["mem_churn_pages_s"] == 89_368
+        vm = incident["virtualization"]
+        assert vm["helper_pids"] == 8 and vm["pid"] == 91717
+        assert vm["peak_rss_kib"] == 4 * 1024 * 1024
+        assert vm["tart"][0]["name"] == "reboot-vm"
+        assert vm["tart"][0]["bgrun_run_id"] == RUN
+        brief = (tmp_path / "briefs" / (incident["id"] + ".md")).read_text()
+        assert "Host-wide compressor churn at this sample was 89,368 pages/s" in brief
+        assert "secret-option" not in incidents.read_text() + brief
+        assert any("Sampled alongside host-wide churn" in alert and "reboot-vm" in alert for alert in alerts)
+        assert lw.cmd_sample(SimpleNamespace(dry_run=False, verbose=False)) == 0
+        assert notices == []  # The incident cooldown must not reclassify the busy VM as nocpu.
+    else:
+        assert deliveries == [] and not incidents.exists()
+        if notice == "loose":
+            assert f"{lw.VM_XPC}: 1.60 cores across 8 sampled helper PIDs" in notices[0][1]
+            assert ("no live Tart run" if case == "no_tart" else "owner unresolved") in notices[0][1]
