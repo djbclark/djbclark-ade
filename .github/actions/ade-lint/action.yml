@@ -29,14 +29,15 @@ runs:
             shell) languages[shell]=true ;;
             js) languages[js]=true ;;
             swift) languages[swift]=true ;;
+            config) languages[config]=true ;;
           esac
         done < "$selected"
-        for language in python actionlint shell js swift; do
+        for language in python actionlint shell js swift config; do
           printf '%s=%s\n' "$language" "${languages[$language]:-false}" >> "$GITHUB_OUTPUT"
         done
 
     - name: Set up uv
-      if: steps.languages.outputs.python == 'true' || steps.languages.outputs.actionlint == 'true'
+      if: steps.languages.outputs.python == 'true' || steps.languages.outputs.actionlint == 'true' || steps.languages.outputs.config == 'true'
       uses: astral-sh/setup-uv@v10.3.2
       with:
         enable-cache: false
@@ -100,6 +101,7 @@ runs:
         ADE_LINT_PYTHON: ${{ steps.languages.outputs.python }}
         ADE_LINT_ACTIONLINT: ${{ steps.languages.outputs.actionlint }}
         ADE_LINT_SWIFT: ${{ steps.languages.outputs.swift }}
+        ADE_LINT_CONFIG: ${{ steps.languages.outputs.config }}
       run: |
         cd -- "$ADE_ACTION_PATH/../../.."
         packages=()
@@ -108,6 +110,9 @@ runs:
         fi
         if [ "$ADE_LINT_ACTIONLINT" = true ]; then
           packages+=(--with actionlint-py)
+        fi
+        if [ "$ADE_LINT_CONFIG" = true ]; then
+          packages+=(--with pyyaml)
         fi
 
         skip=()

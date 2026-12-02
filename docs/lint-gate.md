@@ -1,6 +1,6 @@
 # Lint gate: `bin/ade-lint`
 
-Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), GitHub Actions workflows (slice D2), JavaScript/TypeScript (slice D3) and Swift (slice D4, where a Swift toolchain is available). Other languages are queued in [queue.md](queue.md).
+Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), GitHub Actions workflows (slice D2), JavaScript/TypeScript (slice D3), Swift (slice D4, where a Swift toolchain is available) and config syntax (JSON/JSONC/TOML/YAML, slice D7). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
 with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
@@ -18,7 +18,7 @@ ade-lint --skip swift         # every language but that one (repeatable)
 ade-lint --lang swift         # Swift only (needs a Swift toolchain)
 ```
 
-`ade-update` links it as `~/.local/bin/ade-lint` (step 3d, `BIN_LINKS` in `bin/ade-update`). It needs Python 3.11 or newer and git; each language needs its linter, only in repos that have such files (python: `ruff`; js: `oxlint`, and `node` for `node --check`).
+`ade-update` links it as `~/.local/bin/ade-lint` (step 3d, `BIN_LINKS` in `bin/ade-update`). It needs Python 3.11 or newer (`tomllib` in `lang_python.py` and `lang_config.py`, plus `os.path.realpath(..., strict=True)` in `lang_python.py` and `lang_js.py`, which is 3.10+) and git; each language needs its linter, only in repos that have such files (python: `ruff`; js: `oxlint`, and `node` for `node --check`; config: `pyyaml` for YAML files, while JSON/JSONC use stdlib `json` and TOML uses stdlib `tomllib`). `lang_config.py` itself avoids 3.10+ syntax so `--lang config` can still check JSON/JSONC on Apple's Python 3.9 and exit 3 cleanly when a repo has `.toml` or `.yml`/`.yaml` files.
 
 | Exit | Meaning (the highest one that applies) |
 |---|---|
@@ -65,7 +65,7 @@ can load the companion action from the exact commit that defines the reusable wo
 the workflow can use it to keep those revisions together.
 
 The workflow detects languages from the caller's tracked files. It uses ShellCheck from the runner or
-installs it with apt, supplies ruff and `actionlint-py` through uv in the ADE checkout
+installs it with apt, supplies ruff, `actionlint-py`, and `pyyaml` through uv in the ADE checkout
 (`--no-project --no-config`), and installs oxlint for JavaScript and TypeScript through npm with
 `--ignore-scripts` in a runner temporary directory. Tool versions float. For Swift it tries to find
 `swiftc` and install SwiftLint from Homebrew. With a working `swiftc` alone, the gate runs the syntax
@@ -199,6 +199,40 @@ symlink and every `extends` target must be tracked.
 Tool results: oxlint exit 0 and 1 are read with its JSON report (a report that cannot be read, or any other exit
 status, is exit 2); a missing `oxlint`, or a missing `node` when a file needs `node --check`, is exit 3, and a tool
 that does not answer `--version` too. A failed oxlint run does not stop `node --check`.
+
+**Config** (`lib/ade_lint/lang_config.py`, slice D7): tracked `*.json`, `*.jsonc`, `*.toml`, `*.yml` and `*.yaml` files
+(including `.github/workflows/*.yml`, syntax-only here alongside `actionlint`), parsed in-process without running code
+or reading repo linter configs.
+
+- **Explicit lockfile exclusions:** `package-lock.json`, `npm-shrinkwrap.json` and `pnpm-lock.yaml` (exact basename,
+  case-insensitive) are excluded because they are machine-generated lockfiles owned by package managers and routinely
+  exceed safe size limits. No other `*lock*` file (such as `skills-lock.json`) or `tests/fixtures/` path is excluded by
+  guess.
+- **JSON vs JSONC:** `*.jsonc` and unambiguous JSON-with-comments names (`tsconfig.json`, `tsconfig.*.json`,
+  `jsconfig.json`, `jsconfig.*.json`, `devcontainer.json`, `.oxlintrc.json`, and direct children `.vscode/*.json`) are
+  parsed with an in-process, line- and column-preserving comment (`//`, `/* */`) and trailing-comma stripper over stdlib
+  `json` (malformed commas such as `[,]`, `{,}`, `[1,,]` and `{"a":,}` are still rejected). Every other `*.json` file
+  uses strict RFC 8259 JSON. Both modes reject duplicate object keys and Python's non-standard `NaN`/`Infinity`
+  constants, and require valid UTF-8 (a UTF-8 BOM is accepted). Any other project-specific JSON-with-comments file should
+  use `.jsonc` or standard JSON.
+- **TOML:** parsed with stdlib `tomllib` (Python 3.11+). If a repo has `.toml` files and `tomllib` is absent (Python
+  3.10 or older, such as Apple's `/usr/bin/python3` 3.9), JSON/YAML files still run and the check exits 3 (`NO_TOOL`)
+  with a clear stderr notice.
+- **YAML:** parsed in-process with PyYAML's `CSafeLoader` (else `SafeLoader`), supporting multi-document streams
+  (`safe_load_all` semantics), checking duplicate explicit mapping keys on the composed AST before merge flattening
+  (distinguishing `1` from `true` and allowing `<<: *base` merges, including anchored mappings inside sequences, while
+  rejecting duplicate `<<:`), and rejecting undefined aliases and unsafe tags (`!!python/...`, including MkDocs
+  `!!python/name:...` under the no-`!!python` policy). Local application tags (`!Ref`, `!Sub`, `!reference`, `!vault`,
+  `!include`, `!secret`, ...) are tolerated as opaque plain data without importing, executing, or fetching anything.
+  DECIDED 2026-12-02: if PyYAML is not installed and the repo has tracked YAML files, JSON/TOML still run and the check
+  exits 3 (`NO_TOOL`) rather than falling back to `yamllint` or skipping silently. Probed with `yamllint 1.38.0` on
+  2026-12-02: `yamllint -f parsable -d "rules: {}"` exited 0 on `# yamllint disable-file` followed by broken syntax,
+  exited 0 on `!!python/object/apply:os.system`, and exited 0 on undefined aliases (`a: *nope`); silently skipping YAML
+  would violate the fail-closed gate rule.
+- **Output and exit codes:** findings print one per line as `path:line:col: message` (`0:0` when the stdlib hook has no
+  position, e.g. a JSON duplicate key), with control characters cleaned. Exit 0 clean, 1 syntax/encoding/duplicate-key
+  findings, 2 unreadable/non-regular file or safety limit exceeded (file size, nesting depth, cyclic anchor, alias
+  expansion, event cap), 3 missing `tomllib` (Python < 3.11) or missing PyYAML for files the repo actually has.
 
 ## Running it on a repo you do not trust
 
@@ -367,6 +401,38 @@ default. oxlint's and node's output is printed by `ade-lint` with control charac
 (a config it cannot load) is printed after the same change, cut to its last 2,000 characters. Seen, not guarded:
 oxlint reads a `tsconfig.json` near each file for the `import` plugin's resolution (a bad one, even one that
 `extends` a file outside the repo, printed nothing in a probe); environment variables of oxlint and node (`NODE_OPTIONS`) and your own npm configuration are yours.
+
+### Config: what a target repo can influence
+
+`lang_config.py` is parse-only and in-process: it runs no program, loads no config file from the target repo, fetches
+nothing from the network, and never constructs arbitrary Python objects (`yaml.CSafeLoader` / `yaml.SafeLoader` only;
+`!!python/...` raises `ConstructorError`). Each file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with
+`stat.S_ISREG` before reading, so a raced symlink or FIFO is refused (exit 2) without following or blocking.
+
+Hard safety caps (all exit 2, never stopping the remaining files):
+
+- **File size and integer digits:** `MAX_FILE_BYTES = 5 MiB` (checked both via `fstat` and bounded `read(limit + 1)`),
+  and integer literals are explicitly capped at `MAX_INT_DIGITS = 4,300` digits before `int()` conversion in JSON/JSONC
+  (`parse_int`) and for all YAML `!!int` scalars (`construct_bounded_int`, on the unstripped value after removing `_`
+  and at most one leading sign/base prefix), in addition to catching Python 3.11+'s `int_max_str_digits` `ValueError`
+  across all formats — preventing quadratic integer conversion even on Apple's Python 3.9.
+- **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
+  (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
+  pre-pass before `yaml.load_all`.
+- **YAML alias bombs, cycles, and base-60 scalars:** the streaming `yaml.parse` pre-pass tracks each anchor's expanded
+  node weight and subtree depth before construction, refusing cyclic anchors (`&a [*a]`), alias-amplified nesting past
+  `MAX_NESTING`, alias expansion past `MAX_YAML_ALIAS_NODES = 100,000` nodes, and streams past
+  `MAX_YAML_EVENTS = 500,000` events. Custom `tag:yaml.org,2002:int` and `tag:yaml.org,2002:float` constructors also
+  refuse YAML 1.1 base-60 (`1:00:...`) scalars with more than `MAX_YAML_SEXAGESIMAL_COLONS = 8` colons (avoiding
+  quadratic bigint CPU and float `OverflowError`), and a per-file exception guard guarantees one bad file reports
+  exit 2 without stopping the remaining files while still letting `MemoryError`, `KeyboardInterrupt`, `SystemExit`,
+  and `core.Terminated` propagate.
+- **Terminal safety:** file paths and parser messages have all C0/DEL/C1 control characters, Unicode line separators
+  and bidi controls (`\x00-\x1f`, `\x7f-\x9f`, `\u200e`, `\u200f`, `\u2028-\u202e`, `\u2066-\u2069`) replaced with `?`
+  (newlines/tabs in messages collapsed to a single space), legacy `##[` sequences broken to `#?[` in both paths and
+  messages, paths whose trimmed start begins with `:` prefixed with `./`, and messages capped at 500 characters, so
+  neither a filename (including `::warning ...` or `##[warning]`) nor an echoed key can emit escape sequences or
+  inject a GitHub workflow command.
 
 ## Add a language
 

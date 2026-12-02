@@ -107,12 +107,15 @@ def test_unknown_schema_version_rejected(home):
         )
 
 
-def test_invalid_new_config_rejected_no_legacy_fallback(home):
+def test_invalid_new_config_rejected_no_legacy_fallback(home, tmp_path):
+    # Write the intentionally malformed TOML in tmp_path so no broken `.toml` stays tracked for `bin/ade-lint`.
+    invalid = tmp_path / "ade_invalid.toml"
+    invalid.write_text("\nschema_version = 1\n[routing]\nkinds = [\n", encoding="utf-8")
     with pytest.raises(ac.ConfigError, match="not valid TOML"):
         ac.load_effective(
             root=REPO,
             home=home,
-            new_config=FIX / "ade_invalid.toml",
+            new_config=invalid,
         )
 
 
