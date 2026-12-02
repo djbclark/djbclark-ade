@@ -349,7 +349,12 @@ def _oxlint(root: Path, oxlint: str, groups: dict[str | None, list[str]]) -> cor
 def _node_check(root: Path, node: str, files: Sequence[str]) -> int:
     result = core.CLEAN
     for rel in files:
-        rc = core.run_tool([node, "--check", "--", core.file_argument(rel)], root)
+        # Kept and shown through `_clean`: node quotes the offending source line, which may hold an escape sequence.
+        p = core.read_tool([node, "--check", "--", core.file_argument(rel)], root)
+        rc = p.returncode
+        text = (p.stdout + p.stderr).decode("utf-8", "replace").strip()
+        if text and rc != 0:
+            print(_clean(text[:OUTPUT_TAIL]), file=sys.stderr, flush=True)
         if rc == 1:
             result = max(result, core.FINDINGS)
         elif rc != 0:

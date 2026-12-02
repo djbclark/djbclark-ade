@@ -400,6 +400,15 @@ def test_a_node_syntax_error_is_a_finding_and_other_codes_are_failures(tmp_path,
     assert _lint(repo) == core.FAILED
 
 
+def test_node_output_never_sends_control_characters_to_the_terminal(tmp_path, tools, capfd, monkeypatch):
+    repo = make_repo(tmp_path / "repo", {"a.mjs": ""})
+    _script(tools.directory / "node", 'case "$*" in *--version*) echo v0; exit 0;; esac\n'
+            'printf "a.mjs:1\\nlet x = \\033]0;title\\007\\033[31m;\\n" >&2\nexit 1\n')
+    assert _lint(repo) == core.FINDINGS
+    err = capfd.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err and "let x = ?]0;title?" in err
+
+
 def test_a_failed_oxlint_run_does_not_stop_node(tmp_path, tools, monkeypatch):
     repo = make_repo(tmp_path / "repo", {"a.mjs": ""})
     monkeypatch.setenv("FAKE_RC", "2")

@@ -211,7 +211,7 @@ prevents all three:
 What the target repo can still do: choose its rules, severities and `ignorePatterns`/`.eslintignore`/`settings` (a clean
 run means "clean by that repo's rules"); make the run fail or slow (a rule oxlint does not know, a huge file); and
 suppress findings with `// oxlint-disable` and `eslint-disable` comments. `--no-ignore` applies only under the shipped
-default. oxlint's output is printed by `ade-lint` with control characters turned into `?`; oxlint's own failure text
+default. oxlint's and node's output is printed by `ade-lint` with control characters turned into `?` (node's cut to 2,000 characters per file); oxlint's own failure text
 (a config it cannot load) is printed after the same change, cut to its last 2,000 characters. Seen, not guarded:
 oxlint reads a `tsconfig.json` near each file for the `import` plugin's resolution (a bad one, even one that
 `extends` a file outside the repo, printed nothing in a probe); environment variables of oxlint and node (`NODE_OPTIONS`) and your own npm configuration are yours.

@@ -194,7 +194,7 @@ jobs:
         timeout-minutes: 5
         run: |
           set -eu
-          npm install --prefix "$RUNNER_TEMP/oxlint" --no-audit --no-fund oxlint
+          npm install --prefix "$RUNNER_TEMP/oxlint" --ignore-scripts --no-audit --no-fund oxlint
           echo "$RUNNER_TEMP/oxlint/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
         run: uv run --with ruff python bin/ade-lint
