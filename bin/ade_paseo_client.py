@@ -40,7 +40,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_LISTEN = "127.0.0.1:7263"
 DEFAULT_BASE_URL = f"http://{DEFAULT_LISTEN}"
@@ -60,6 +60,8 @@ MAX_CACHE_BYTES = 16_000_000
 MAX_FETCH_PAGES = 100
 AGENT_PAGE_LIMIT = 200
 TIMELINE_PAGE_LIMIT = 200
+# Leave room for decoded text, Python objects, and serialization on top of wire bytes.
+TIMELINE_STREAM_MESSAGE_BYTES = 2 * 1024 * 1024
 MAX_TIMELINE_PAGES = 200
 MAX_TIMELINE_CAPTURE_BYTES = 32_000_000
 MAX_TOOL_SUMMARY_CHARS = 200
@@ -74,6 +76,10 @@ PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id"
 
 class DaemonError(Exception):
     """Loopback daemon unreachable, unauthorized, malformed, or refused an operation."""
+
+
+class _WebSocketMessageTooLarge(DaemonError):
+    """The peer announced a message larger than the connection permits."""
 
 
 class _McpUnauthorizedError(DaemonError):
@@ -509,9 +515,8 @@ def _format_tool_call_entry(item: Mapping[str, Any]) -> str:
     return f"[{name}] {summary}" if summary else f"[{name}]"
 
 
-def _curate_timeline_entries(entries: Sequence[Mapping[str, Any]]) -> str:
+def iter_curated_timeline_lines(entries: Sequence[Mapping[str, Any]]) -> Iterator[str]:
     """Convert projected Paseo timeline entries into the concise activity text format."""
-    lines: List[str] = []
     for entry in entries:
         item = entry.get("item") if isinstance(entry.get("item"), Mapping) else entry
         if not isinstance(item, Mapping):
@@ -519,15 +524,15 @@ def _curate_timeline_entries(entries: Sequence[Mapping[str, Any]]) -> str:
         itype = item.get("type")
         if itype == "user_message":
             text = str(item.get("text") or "").strip()
-            lines.append(f"[User] {text}")
+            yield f"[User] {text}"
         elif itype == "assistant_message":
             text = str(item.get("text") or "").strip()
             if text:
-                lines.append(text)
+                yield text
         elif itype == "reasoning":
             text = str(item.get("text") or "").strip()
             if text:
-                lines.append(f"[Thought] {text}")
+                yield f"[Thought] {text}"
         elif itype == "tool_call":
             am = item.get("agentMessage")
             if isinstance(am, Mapping):
@@ -535,25 +540,43 @@ def _curate_timeline_entries(entries: Sequence[Mapping[str, Any]]) -> str:
                 summary = _format_tool_summary(
                     am.get("summary") or am.get("targetAgentTitle") or am.get("targetAgentId")
                 )
-                lines.append(f"[{kind}] {summary}" if summary else f"[{kind}]")
+                yield f"[{kind}] {summary}" if summary else f"[{kind}]"
                 body = str(am.get("text") or "").strip()
                 if body:
-                    lines.append(body)
+                    yield body
             else:
-                lines.append(_format_tool_call_entry(item))
+                yield _format_tool_call_entry(item)
         elif itype == "todo":
-            lines.append("[Tasks]")
+            yield "[Tasks]"
             raw_items = item.get("items")
             if isinstance(raw_items, list):
                 for todo in raw_items:
                     if isinstance(todo, Mapping):
                         box = "[x]" if todo.get("completed") else "[ ]"
-                        lines.append(f"- {box} {todo.get('text', '')}")
+                        yield f"- {box} {todo.get('text', '')}"
         elif itype == "error":
-            lines.append(f"[Error] {item.get('message', '')}")
+            yield f"[Error] {item.get('message', '')}"
         elif itype == "compaction":
-            lines.append("[Compacted]")
-    return "\n".join(lines) if lines else "No activity to display."
+            yield "[Compacted]"
+
+
+def timeline_activity_header(shown: int, limit: Optional[int], has_older: bool) -> str:
+    noun = "activity" if shown == 1 else "activities"
+    if limit is not None and has_older:
+        return f"Showing {shown} recent {noun} (limited to {limit})"
+    return f"Showing all {shown} {noun}"
+
+
+def validate_timeline_max_bytes(max_bytes: Optional[int]) -> None:
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError("max_bytes must be a positive integer")
+
+
+def _timeline_bytes(entries: Sequence[Mapping[str, Any]]) -> int:
+    # Compact ASCII JSON has one byte per encoded character. Count fragments to
+    # avoid allocating another copy of a whole page merely to enforce a cap.
+    encode = json.JSONEncoder(separators=(",", ":")).iterencode
+    return 2 + max(0, len(entries) - 1) + sum(len(part) for entry in entries for part in encode(entry))
 
 
 class McpClient:
@@ -821,9 +844,13 @@ class McpClient:
 class _StdlibWebSocket:
     """Minimal RFC 6455 client over a loopback TCP or AF_UNIX socket (stdlib only)."""
 
-    def __init__(self, target: DaemonTarget, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+    def __init__(
+        self, target: DaemonTarget, timeout: float = DEFAULT_TIMEOUT_S, *,
+        max_message_bytes: Optional[int] = None,
+    ) -> None:
         self.target = target
         self.timeout = timeout
+        self.max_message_bytes = max_message_bytes
         self._sock: Optional[socket.socket] = None
         self._buf = bytearray()
 
@@ -921,7 +948,7 @@ class _StdlibWebSocket:
             if not chunk:
                 raise DaemonError("daemon WebSocket closed unexpectedly")
             self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
+        out = bytes(memoryview(self._buf)[:n])
         del self._buf[:n]
         return out
 
@@ -951,8 +978,8 @@ class _StdlibWebSocket:
 
     def recv_json(self, deadline: Optional[float] = None) -> Dict[str, Any]:
         end = deadline if deadline is not None else time.monotonic() + self.timeout
-        chunks: List[bytes] = []
-        total = 0
+        fragmented: Optional[bytearray] = None
+        limit = MAX_WS_BYTES if self.max_message_bytes is None else min(MAX_WS_BYTES, self.max_message_bytes)
         while True:
             b1, b2 = self._recv_exact(2, end)
             fin = bool(b1 & 0x80)
@@ -968,8 +995,8 @@ class _StdlibWebSocket:
                     raise DaemonError("invalid WebSocket control frame")
             elif opcode not in (0x0, 0x1, 0x2):
                 raise DaemonError(f"unsupported WebSocket opcode {opcode:#x}")
-            if total + length > MAX_WS_BYTES:
-                raise DaemonError("daemon WebSocket message exceeded size limit")
+            if opcode in (0x0, 0x1, 0x2) and (len(fragmented or ()) + length) > limit:
+                raise _WebSocketMessageTooLarge("daemon WebSocket message exceeded size limit")
             mask = self._recv_exact(4, end) if masked else b""
             payload = self._recv_exact(length, end) if length else b""
             if masked:
@@ -987,16 +1014,19 @@ class _StdlibWebSocket:
             if opcode == 0x8:  # close
                 code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1000
                 raise DaemonError(f"daemon WebSocket closed (code {code})")
-            if opcode == 0x0 and not chunks:
-                raise DaemonError("unexpected WebSocket continuation frame")
-            if opcode in (0x1, 0x2) and chunks:
+            if opcode == 0x0:
+                if fragmented is None:
+                    raise DaemonError("unexpected WebSocket continuation frame")
+                fragmented.extend(payload)
+            elif fragmented is not None:
                 raise DaemonError("unexpected WebSocket data frame during fragmented message")
-            chunks.append(payload)
-            total += len(payload)
+            elif not fin:
+                fragmented = bytearray(payload)
             if fin:
+                message = payload if fragmented is None else fragmented
                 try:
-                    parsed = json.loads(b"".join(chunks).decode("utf-8", "replace"))
-                except ValueError as exc:
+                    parsed = json.loads(message.decode("utf-8", "replace"))
+                except (ValueError, RecursionError) as exc:
                     raise DaemonError("daemon WebSocket frame is not JSON") from exc
                 if not isinstance(parsed, dict):
                     raise DaemonError("daemon WebSocket message is not a JSON object")
@@ -1026,6 +1056,8 @@ class WsClient:
         auth: Optional[Tuple[str, str]] = None,
         ws_factory: Optional[Callable[[DaemonTarget, float], Any]] = None,
         client_id: Optional[str] = None,
+        *,
+        max_message_bytes: Optional[int] = None,
     ) -> None:
         target = parse_daemon_url(url)
         if target.mcp_only:
@@ -1033,7 +1065,8 @@ class WsClient:
         self.target = target
         self.timeout = timeout
         self._auth = auth
-        self._ws_factory = ws_factory or _StdlibWebSocket
+        self._ws_factory = ws_factory
+        self._max_message_bytes = max_message_bytes
         self._client_id = client_id or f"ade-client-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._ws: Any = None
         self.server_info: Dict[str, Any] = {}
@@ -1049,7 +1082,10 @@ class WsClient:
     def connect(self) -> Dict[str, Any]:
         if self._ws is not None:
             return self.server_info
-        ws = self._ws_factory(self.target, self.timeout)
+        if self._ws_factory is None:
+            ws = _StdlibWebSocket(self.target, self.timeout, max_message_bytes=self._max_message_bytes)
+        else:
+            ws = self._ws_factory(self.target, self.timeout)
         ws.connect()
         self._ws = ws
         hello: Dict[str, Any] = {
@@ -1331,7 +1367,10 @@ class WsClient:
         limit: Optional[int] = 200,
         cursor: Optional[Mapping[str, Any]] = None,
         timeout: Optional[float] = None,
+        max_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
+        """Fetch one timeline page. The WebSocket message limit always applies."""
+        validate_timeline_max_bytes(max_bytes)
         req: Dict[str, Any] = {
             "type": "fetch_agent_timeline_request",
             "agentId": agent_id,
@@ -1346,7 +1385,103 @@ class WsClient:
             expected_type="fetch_agent_timeline_response",
             timeout=timeout,
         )
+        if max_bytes is not None:
+            entries = self._timeline_entries(payload, agent_id)
+            if _timeline_bytes(entries) > max_bytes:
+                raise DaemonError(f"fetch_agent_timeline exceeded {max_bytes} byte cap")
         return payload
+
+    @staticmethod
+    def _timeline_entries(payload: Dict[str, Any], agent_id: str) -> List[Dict[str, Any]]:
+        resp_aid = payload.get("agentId")
+        if resp_aid is not None and resp_aid != agent_id:
+            raise DaemonError(f"fetch_agent_timeline_response agentId mismatch ({resp_aid!r} != {agent_id!r})")
+        entries = payload.get("entries")
+        if not isinstance(entries, list):
+            raise DaemonError("fetch_agent_timeline_response missing entries list")
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    def iter_agent_timeline_pages(
+        self,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        timeout: Optional[float] = None,
+        max_bytes: Optional[int] = None,
+    ) -> Iterator[Tuple[List[Dict[str, Any]], Optional[str], bool]]:
+        """Yield entries, current mode, and hasOlder from newest page to oldest.
+
+        Entries within each page keep their original chronological order. Consumers
+        should release each page before requesting the next. max_bytes caps the
+        sum of compact entry arrays. Every response has a separate wire size limit.
+        """
+        _validate_activity_args(agent_id, limit=limit)
+        validate_timeline_max_bytes(max_bytes)
+        cursor: Optional[Dict[str, Any]] = None
+        epoch: Optional[str] = None
+        remaining = limit
+        total_bytes = 0
+        page_size = TIMELINE_PAGE_LIMIT
+        for page_idx in range(MAX_TIMELINE_PAGES):
+            while True:
+                page_limit = page_size if remaining is None else min(remaining, page_size)
+                try:
+                    payload = self.fetch_agent_timeline(
+                        agent_id,
+                        direction="tail" if cursor is None else "before",
+                        limit=page_limit,
+                        cursor=cursor,
+                        timeout=timeout,
+                    )
+                    break
+                except _WebSocketMessageTooLarge:
+                    if self._max_message_bytes is None or page_limit <= 1:
+                        raise
+                    # The oversized payload is unread. Resume from the same cursor
+                    # on a new connection and keep the smaller size for this capture.
+                    self.close()
+                    page_size = page_limit // 2
+            if page_idx and (payload.get("staleCursor") is True or payload.get("reset") is True):
+                raise DaemonError("fetch_agent_timeline reset/staleCursor during pagination")
+            page_epoch = payload.get("epoch")
+            if epoch is not None and page_epoch not in (None, epoch):
+                raise DaemonError("fetch_agent_timeline epoch changed during pagination")
+            if isinstance(page_epoch, str) and page_epoch:
+                epoch = page_epoch
+            entries = self._timeline_entries(payload, agent_id)
+            if max_bytes is not None and entries:
+                total_bytes += _timeline_bytes(entries)
+                if total_bytes > max_bytes:
+                    raise DaemonError(f"fetch_agent_timeline exceeded {max_bytes} byte cap")
+            has_older = bool(payload.get("hasOlder"))
+            agent = payload.get("agent")
+            raw_mode = agent.get("currentModeId") if page_idx == 0 and isinstance(agent, dict) else None
+            mode = raw_mode if isinstance(raw_mode, str) else None
+            start = payload.get("startCursor")
+            if remaining is not None:
+                remaining -= len(entries)
+            finished = not has_older or (remaining is not None and remaining <= 0)
+            if (has_older and not finished) or (cursor is not None and start is not None):
+                if (
+                    not isinstance(start, dict)
+                    or not isinstance(start.get("epoch"), str)
+                    or not start["epoch"]
+                    or type(start.get("seq")) is not int
+                ):
+                    raise DaemonError("fetch_agent_timeline missing valid startCursor during pagination")
+                if epoch is not None and start["epoch"] != epoch:
+                    raise DaemonError("fetch_agent_timeline startCursor epoch mismatch during pagination")
+                if cursor is not None and start["seq"] >= cursor["seq"]:
+                    raise DaemonError("fetch_agent_timeline pagination cursor did not advance backward")
+                epoch = start["epoch"]
+                cursor = {"epoch": epoch, "seq": start["seq"]}
+            # Keep the entries only. Each new RPC can release the previous page.
+            del payload, agent, start
+            yield entries, mode, has_older
+            del entries
+            if finished:
+                return
+        raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_PAGES} pages")
 
     def fetch_agent_activity(
         self,
@@ -1354,114 +1489,41 @@ class WsClient:
         *,
         limit: Optional[int] = None,
         timeout: Optional[float] = None,
+        max_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Return curated agent activity feed over `/ws` (`fetch_agent_timeline_request`).
-
-        Works on both live and archived local agents (Paseo loads archived history via
-        `ensureAgentLoaded(..., { purpose: "history" })`) and accepts `localCredential` auth
-        when `/mcp/agents` rejects it with HTTP 401.
-        """
+        """Return the complete curated activity as a bounded in-memory result."""
         _validate_activity_args(agent_id, limit=limit)
-        pages: List[List[Dict[str, Any]]] = []
-        agent_snap: Optional[Dict[str, Any]] = None
+        validate_timeline_max_bytes(max_bytes)
+        cap = MAX_TIMELINE_CAPTURE_BYTES if max_bytes is None else max_bytes
+        mode = None
         has_older = False
-        total_bytes = 0
-
-        if limit is not None:
+        if limit is None:
+            pages = []
+            for entries, page_mode, _ in self.iter_agent_timeline_pages(
+                agent_id, timeout=timeout, max_bytes=cap,
+            ):
+                pages.append(entries)
+                if page_mode is not None:
+                    mode = page_mode
+        else:
             payload = self.fetch_agent_timeline(agent_id, direction="tail", limit=limit, timeout=timeout)
-            resp_aid = payload.get("agentId")
-            if resp_aid is not None and resp_aid != agent_id:
-                raise DaemonError(f"fetch_agent_timeline_response agentId mismatch ({resp_aid!r} != {agent_id!r})")
-            entries = payload.get("entries")
-            if not isinstance(entries, list):
-                raise DaemonError("fetch_agent_timeline_response missing entries list")
-            clean_entries = [e for e in entries if isinstance(e, dict)]
-            total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
-            if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
-                raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
-            pages.append(clean_entries)
-            if isinstance(payload.get("agent"), dict):
-                agent_snap = payload["agent"]
+            entries = self._timeline_entries(payload, agent_id)
+            if _timeline_bytes(entries) > cap:
+                raise DaemonError(f"fetch_agent_timeline exceeded {cap} byte cap")
+            pages = [entries]
+            agent = payload.get("agent")
+            if isinstance(agent, dict) and isinstance(agent.get("currentModeId"), str):
+                mode = agent["currentModeId"]
             has_older = bool(payload.get("hasOlder"))
-        else:
-            cursor: Optional[Dict[str, Any]] = None
-            first_epoch: Optional[str] = None
-            prev_start_seq: Optional[int] = None
-            seen_cursors: set = set()
-            for page_idx in range(MAX_TIMELINE_PAGES):
-                direction = "tail" if page_idx == 0 else "before"
-                payload = self.fetch_agent_timeline(
-                    agent_id,
-                    direction=direction,
-                    limit=TIMELINE_PAGE_LIMIT,
-                    cursor=cursor,
-                    timeout=timeout,
-                )
-                resp_aid = payload.get("agentId")
-                if resp_aid is not None and resp_aid != agent_id:
-                    raise DaemonError(
-                        f"fetch_agent_timeline_response agentId mismatch ({resp_aid!r} != {agent_id!r})"
-                    )
-                if page_idx > 0 and (payload.get("staleCursor") is True or payload.get("reset") is True):
-                    raise DaemonError("fetch_agent_timeline reset/staleCursor during pagination")
-                page_epoch = payload.get("epoch")
-                if page_idx == 0:
-                    if isinstance(page_epoch, str) and page_epoch:
-                        first_epoch = page_epoch
-                    if isinstance(payload.get("agent"), dict):
-                        agent_snap = payload["agent"]
-                elif first_epoch is not None and page_epoch not in (None, first_epoch):
-                    raise DaemonError("fetch_agent_timeline epoch changed during pagination")
-                entries = payload.get("entries")
-                if not isinstance(entries, list):
-                    raise DaemonError("fetch_agent_timeline_response missing entries list")
-                clean_entries = [e for e in entries if isinstance(e, dict)]
-                if clean_entries:
-                    total_bytes += len(json.dumps(clean_entries, separators=(",", ":")).encode("utf-8"))
-                    if total_bytes > MAX_TIMELINE_CAPTURE_BYTES:
-                        raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_CAPTURE_BYTES} byte cap")
-                    pages.append(clean_entries)
-                if not payload.get("hasOlder"):
-                    break
-                start_cursor = payload.get("startCursor")
-                if (
-                    not isinstance(start_cursor, dict)
-                    or not isinstance(start_cursor.get("epoch"), str)
-                    or not start_cursor["epoch"]
-                    or isinstance(start_cursor.get("seq"), bool)
-                    or not isinstance(start_cursor.get("seq"), int)
-                ):
-                    raise DaemonError("fetch_agent_timeline missing valid startCursor while hasOlder is true")
-                if first_epoch is not None and start_cursor["epoch"] != first_epoch:
-                    raise DaemonError("fetch_agent_timeline startCursor epoch mismatch during pagination")
-                seq = start_cursor["seq"]
-                if prev_start_seq is not None and seq >= prev_start_seq:
-                    raise DaemonError("fetch_agent_timeline pagination cursor did not advance backward")
-                ckey = (start_cursor["epoch"], seq)
-                if ckey in seen_cursors:
-                    raise DaemonError("fetch_agent_timeline pagination cursor loop")
-                seen_cursors.add(ckey)
-                prev_start_seq = seq
-                cursor = {"epoch": start_cursor["epoch"], "seq": seq}
-            else:
-                raise DaemonError(f"fetch_agent_timeline exceeded {MAX_TIMELINE_PAGES} pages")
 
-        all_entries = [entry for page in reversed(pages) for entry in page]
-        shown = len(all_entries)
-        noun = "activity" if shown == 1 else "activities"
-        if limit is not None and has_older:
-            header = f"Showing {shown} recent {noun} (limited to {limit})"
-        else:
-            header = f"Showing all {shown} {noun}"
-        body = _curate_timeline_entries(all_entries)
-        mode_id = None
-        if isinstance(agent_snap, dict) and isinstance(agent_snap.get("currentModeId"), str):
-            mode_id = agent_snap["currentModeId"]
+        shown = sum(len(page) for page in pages)
+        header = timeline_activity_header(shown, limit, has_older)
+        body = "\n".join(line for page in reversed(pages) for line in iter_curated_timeline_lines(page))
         return {
             "agentId": agent_id,
             "updateCount": shown,
-            "content": f"{header}\n\n{body}",
-            "currentModeId": mode_id,
+            "content": f"{header}\n\n{body or 'No activity to display.'}",
+            "currentModeId": mode,
         }
 
     def list_usage_reports(
@@ -1773,7 +1835,7 @@ class PaseoClient:
             raise DaemonError("MCP transport unavailable for WebSocket-only daemon URL")
         return self._mcp
 
-    def _ws(self) -> WsClient:
+    def _ws(self, *, max_message_bytes: Optional[int] = None) -> WsClient:
         if self.target.mcp_only:
             raise DaemonError("WebSocket transport unavailable for MCP-only daemon URL")
         return WsClient(
@@ -1781,6 +1843,7 @@ class PaseoClient:
             timeout=self.timeout,
             auth=self._auth,
             ws_factory=self._ws_factory,
+            max_message_bytes=max_message_bytes,
         )
 
     def health(self) -> Dict[str, Any]:
@@ -1878,6 +1941,19 @@ class PaseoClient:
             lambda ws: ws.fetch_agent(agent_id, timeout=self.timeout),
         )
         return snapshot_to_inspect_dict(snap) if cli_shape else snap
+
+    def iter_agent_timeline_pages(
+        self,
+        agent_id: str,
+        *,
+        limit: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+    ) -> Iterator[Tuple[List[Dict[str, Any]], Optional[str], bool]]:
+        """Stream local timeline pages within the capture transport's size budget."""
+        with self._ws(max_message_bytes=TIMELINE_STREAM_MESSAGE_BYTES) as ws:
+            yield from ws.iter_agent_timeline_pages(
+                agent_id, limit=limit, timeout=self.timeout, max_bytes=max_bytes,
+            )
 
     def get_agent_activity(
         self,

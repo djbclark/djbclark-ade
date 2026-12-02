@@ -1,13 +1,16 @@
 # Paseo transcript capture (`bin/ade-transcript-capture`)
 
-Deterministic local capture of Paseo agent activity feeds via Paseo's loopback MCP
-`get_agent_activity` tool (implemented in [bin/ade_transcript_capture.py](../bin/ade_transcript_capture.py)
-and [bin/ade_paseo_client.py](../bin/ade_paseo_client.py)).
+Deterministic capture of Paseo agent activity feeds. Local captures page backward
+over Paseo's loopback WebSocket using `startCursor` and spool activity to disk before
+publishing it in chronological order. Explicit remote and MCP-only captures use
+`get_agent_activity`. The implementation lives in
+[bin/ade_transcript_capture.py](../bin/ade_transcript_capture.py) and
+[bin/ade_paseo_client.py](../bin/ade_paseo_client.py).
 
 ## Why
 
 Archiving a Paseo agent removes it from default active listings even though the daemon
-still serves its full curated activity feed via `get_agent_activity`. Capturing the feed
+still serves its retained history. Capturing the feed
 before (or after) archival gives downstream tools—including deterministic handoff
 pointer/quote checkers—a stable, private local artifact without re-narrating transcripts.
 
@@ -27,6 +30,12 @@ pointer/quote checkers—a stable, private local artifact without re-narrating t
 - Concurrent captures serialize read/compare/replace under a private per-target flock
   (`.<filename>.lock`, `0o600`), then publish atomically (`O_CREAT | O_EXCL` temp file +
   `fsync` + `os.replace`, `0o600`).
+- Captures fitting the existing 16 MiB file limit keep the original JSON envelope
+  with a `content` string. Larger captures use schema 2 with an ordered
+  `content_chunks` array in the same atomic JSON file. Join the strings with no
+  separator to recover the content. `list` and `show` verify the content hash using
+  bounded reads for these larger files. `show --json` presents a `content` string
+  in either case.
 - Captures contain private conversation text: keep the store outside public git repos
   and never paste raw transcript content into public issues or PRs. On a TTY, `show`
   (unless `--raw` or `--json`) and plain-text `list` strip ANSI/C0/C1 control sequences.
@@ -38,15 +47,24 @@ pointer/quote checkers—a stable, private local artifact without re-narrating t
 
 ```bash
 # Capture one live or already-archived Paseo agent
-~/src/djbclark-ade/bin/ade-transcript-capture capture <agent-id> [--server-id ID] [--limit N] [--json]
+~/src/djbclark-ade/bin/ade-transcript-capture capture <agent-id> [--server-id ID] [--limit N] [--max-bytes N] [--json]
 
 # Batch-capture matching agents (paginated /ws; includes archived by default)
-~/src/djbclark-ade/bin/ade-transcript-capture batch [--cwd /path] [--no-background] [--since-hours 168] [--json]
+~/src/djbclark-ade/bin/ade-transcript-capture batch [--cwd /path] [--no-background] [--since-hours 168] [--max-bytes N] [--json]
 
 # Inspect captured transcripts
 ~/src/djbclark-ade/bin/ade-transcript-capture list [--json]
 ~/src/djbclark-ade/bin/ade-transcript-capture show <agent-id> [--server-id ID] [--raw] [--json]
 ```
+
+Set `ADE_TRANSCRIPT_CAPTURE_MAX_BYTES` or pass `--max-bytes N` on `capture` or
+`batch` to impose a positive per-agent total. The flag takes precedence. Local
+capture checks compact JSON timeline entries across pages. Both transports check
+the resulting UTF-8 activity text against the same cap. Local streaming has no aggregate cap by default.
+Each WebSocket message is limited to 2 MiB for capture, with smaller page requests
+retried from the same cursor. An oversized single-entry response, stale or
+nonadvancing cursor, or the 200-page safety limit aborts the capture without
+replacing the existing transcript.
 
 ## Self-handoff integration
 
