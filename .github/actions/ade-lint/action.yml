@@ -1,0 +1,122 @@
+name: ADE correctness lint
+description: Provision the selected linters and run the correctness gate
+inputs:
+  repo:
+    description: Absolute path to the Git checkout to lint
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Detect languages
+      id: languages
+      shell: bash
+      env:
+        ADE_ACTION_PATH: ${{ github.action_path }}
+        ADE_LINT_REPO: ${{ inputs.repo }}
+      run: |
+        cd -- "$ADE_ACTION_PATH/../../.."
+        selected=$(mktemp)
+        trap 'rm -f -- "$selected"' EXIT
+        python3 bin/ade-lint --repo "$ADE_LINT_REPO" --list --null > "$selected"
+
+        # Only emit fixed keys. The file names may contain tabs and newlines.
+        declare -A languages=()
+        while IFS= read -r -d '' entry; do
+          case "${entry%%$'\t'*}" in
+            python) languages[python]=true ;;
+            actionlint) languages[actionlint]=true ;;
+            shell) languages[shell]=true ;;
+            js) languages[js]=true ;;
+            swift) languages[swift]=true ;;
+          esac
+        done < "$selected"
+        for language in python actionlint shell js swift; do
+          printf '%s=%s\n' "$language" "${languages[$language]:-false}" >> "$GITHUB_OUTPUT"
+        done
+
+    - name: Set up uv
+      if: steps.languages.outputs.python == 'true' || steps.languages.outputs.actionlint == 'true'
+      uses: astral-sh/setup-uv@v10.3.2
+      with:
+        enable-cache: false
+
+    - name: Install ShellCheck if needed
+      if: steps.languages.outputs.shell == 'true' || steps.languages.outputs.actionlint == 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        if ! command -v shellcheck >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+        fi
+
+    - name: Set up Node.js
+      if: steps.languages.outputs.js == 'true'
+      uses: actions/setup-node@v6
+      with:
+        node-version: lts/*
+        package-manager-cache: false
+
+    - name: Install oxlint
+      if: steps.languages.outputs.js == 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        install_dir="$RUNNER_TEMP/oxlint"
+        mkdir -p -- "$install_dir"
+        cd -- "$install_dir"
+        npm init -y >/dev/null
+        if ! npm install --ignore-scripts --no-audit --no-fund --loglevel=notice oxlint ||
+          ! test -x node_modules/.bin/oxlint; then
+          echo "::error::npm did not install an executable oxlint"
+          ls -ld . node_modules node_modules/.bin node_modules/oxlint || true
+          npm config get global bin-links omit dry-run package-lock-only || true
+          exit 1
+        fi
+        echo "$install_dir/node_modules/.bin" >> "$GITHUB_PATH"
+
+    - name: Find Swift and install SwiftLint (best effort)
+      if: steps.languages.outputs.swift == 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        if ! command -v swiftc >/dev/null 2>&1 && [ -x /usr/share/swift/usr/bin/swiftc ]; then
+          echo /usr/share/swift/usr/bin >> "$GITHUB_PATH"
+        fi
+        brew=/home/linuxbrew/.linuxbrew/bin/brew
+        if ! command -v swiftlint >/dev/null 2>&1 && [ -x "$brew" ]; then
+          if HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew" install swiftlint &&
+            prefix=$("$brew" --prefix swiftlint); then
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          fi
+        fi
+
+    - name: Run bin/ade-lint
+      shell: bash
+      env:
+        ADE_ACTION_PATH: ${{ github.action_path }}
+        ADE_LINT_REPO: ${{ inputs.repo }}
+        ADE_LINT_PYTHON: ${{ steps.languages.outputs.python }}
+        ADE_LINT_ACTIONLINT: ${{ steps.languages.outputs.actionlint }}
+        ADE_LINT_SWIFT: ${{ steps.languages.outputs.swift }}
+      run: |
+        cd -- "$ADE_ACTION_PATH/../../.."
+        packages=()
+        if [ "$ADE_LINT_PYTHON" = true ]; then
+          packages+=(--with ruff)
+        fi
+        if [ "$ADE_LINT_ACTIONLINT" = true ]; then
+          packages+=(--with actionlint-py)
+        fi
+
+        skip=()
+        if [ "$ADE_LINT_SWIFT" = true ] && ! swiftc --version >/dev/null 2>&1; then
+          skip=(--skip swift)
+          echo "::warning title=ade-lint swift::no working swiftc on this runner: the Swift files were not linted"
+        fi
+
+        if [ "${#packages[@]}" -gt 0 ]; then
+          exec uv run --no-project --no-config "${packages[@]}" python bin/ade-lint --repo "$ADE_LINT_REPO" "${skip[@]}"
+        fi
+        exec python3 bin/ade-lint --repo "$ADE_LINT_REPO" "${skip[@]}"

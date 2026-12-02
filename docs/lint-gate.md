@@ -1,6 +1,6 @@
 # Lint gate: `bin/ade-lint`
 
-Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), GitHub Actions workflows (slice D2), JavaScript/TypeScript (slice D3) and Swift (slice D4, local only). Other languages are queued in [queue.md](queue.md).
+Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), GitHub Actions workflows (slice D2), JavaScript/TypeScript (slice D3) and Swift (slice D4, where a Swift toolchain is available). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
 with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
@@ -30,32 +30,52 @@ ade-lint --lang swift         # Swift only (needs a Swift toolchain)
 A failed command is never read as "nothing found". A language runs only when the repo has tracked files for it, and one
 language failing does not stop the others.
 
-### In another repo's CI
+### Using it from another repo
 
-Clone this (public) repo to a directory outside the checkout, then start `uv` **there** and point it at the target.
-`uv run` started inside the target reads that repo's project and virtual environment, which can run its code.
+Add a workflow like this to the calling repository:
 
 ```yaml
-- name: Lint (djbclark-ade bin/ade-lint)
-  run: |
-    git clone --depth 1 https://github.com/djbclark/djbclark-ade "$RUNNER_TEMP/ade"
-    uv run --directory "$RUNNER_TEMP/ade" --no-project --with ruff --with actionlint-py python bin/ade-lint --repo "$GITHUB_WORKSPACE"
+name: Correctness lint
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: djbclark/djbclark-ade/.github/workflows/ade-lint.yml@master
+    with:
+      ade-ref: master
 ```
 
-For a repo with JavaScript or TypeScript, put `oxlint` on PATH first (`npm install --global oxlint`, unpinned; the ubuntu
-runner has `node` and `npm`). `ade-lint` never starts `npx`, `bunx` or `pnpm dlx`: each runs a program from the target's
-own `node_modules/.bin` (probed 2026-12-02: `npx --no-install`, `bunx --no-install` and `pnpm exec` each ran a script planted at `node_modules/.bin/oxlint`).
+The reusable workflow checks out the caller's event revision and the ADE source into separate directories.
+Both checkouts disable persisted credentials. The job uses a GitHub-hosted Ubuntu runner and needs no
+additional secrets.
 
-`--with actionlint-py` puts `actionlint` on the PATH of that command (the GitHub `ubuntu` runner images do not carry it;
-they do carry `shellcheck`). Leave it out in a repo with no `.github/workflows`, or install `actionlint` another way.
+**To pin the lint code, pin both refs.** The optional `ade-ref` defaults to `master`. A caller that pins the
+workflow with `uses: ...@<sha>` and leaves out `ade-ref` still runs the companion action and `bin/ade-lint` from
+`master`. To use a fixed version of the lint code, put the same full commit SHA in `uses:` and `ade-ref: <sha>`.
+Use an ADE branch or tag containing the companion action, or a SHA you verified belongs to one. Keep `ade-ref`
+literal in the caller workflow and leave event data out of it.
 
-Nothing is version-pinned, here or in the tools: a new linter release can add findings.
+GitHub's [self-repository syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+can load the companion action from the exact commit that defines the reusable workflow via
+`uses: $/.github/actions/ade-lint`. Once [actionlint supports this syntax](https://github.com/rhysd/actionlint/issues/780),
+the workflow can use it to keep those revisions together.
 
-Every language runs by default, so a module added later is checked without editing the workflow. A language whose
-tool the runner lacks exits 3 and fails the job: leave only that language out with `--skip NAME` (repeatable). Swift
-needs a toolchain, so this repo's `context-policy` job passes `--skip swift` (with a `::warning::`) when `swiftc` is not on PATH (the
-Ubuntu runner image has it), and installs SwiftLint from Homebrew, best effort; without SwiftLint the Swift check
-still runs `swiftc -parse` and emits a `::warning::` that the rules did not run.
+The workflow detects languages from the caller's tracked files. It uses ShellCheck from the runner or
+installs it with apt, supplies ruff and `actionlint-py` through uv in the ADE checkout
+(`--no-project --no-config`), and installs oxlint for JavaScript and TypeScript through npm with
+`--ignore-scripts` in a runner temporary directory. Tool versions float. For Swift it tries to find
+`swiftc` and install SwiftLint from Homebrew. With a working `swiftc` alone, the gate runs the syntax
+check and warns that the SwiftLint rules did not run. Without a working `swiftc`, the workflow warns and
+passes `--skip swift`.
+
+The gate runs against the caller checkout with `bin/ade-lint --repo`. Exit 1, 2, or 3 fails the job.
+The caller checkout must satisfy the [trusted-clone assumptions](#running-it-on-a-repo-you-do-not-trust).
+Use an ordinary `pull_request` event for fork PRs and leave caller code and artifacts unexecuted before
+the lint step.
 
 ## What is checked
 
@@ -82,8 +102,7 @@ This repo's own `ruff.toml` is found by that discovery. A test (`tests/test_ade_
 is tracked here, because it would narrow the CI gate for its subtree.
 
 **Swift** (`lib/ade_lint/lang_swift.py`, slice D4): `*.swift`, **where a Swift toolchain exists** (the macOS machines,
-and a runner that has one). It is a local gate first: a Linux CI job without `swiftc` leaves Swift out (see "In another
-repo's CI") and never fails for the lack of it. Two tools, both from PATH, both optional on their own:
+and a runner that has one). It is a local gate first: a Linux CI job without `swiftc` leaves Swift out (see "Using it from another repo") and never fails for the lack of it. Two tools, both from PATH, both optional on their own:
 
 - `swiftc -parse FILE`, one file at a time (several files in one run would make a top-level statement in a second file
   an error). It is a syntax check only: no SDK, module, type or warning-as-error pass, because those need a project to

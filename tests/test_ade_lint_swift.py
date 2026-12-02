@@ -475,8 +475,9 @@ def test_skip_leaves_one_language_out_and_the_others_run(tmp_path, tools, capsys
     assert "swift\t" not in capsys.readouterr().out
 
 
-def test_the_ci_job_skips_swift_by_name_and_never_names_the_languages_it_checks():
-    text = (ROOT / ".github" / "workflows" / "test.yml").read_text()
-    step = text[text.index("Correctness lint (bin/ade-lint"):]
-    step = step[:step.index("Roster generation")]
-    assert "--skip swift" in step and "--lang" not in step
+def test_ci_shares_the_lint_step_and_only_skips_swift():
+    workflows = ROOT / ".github" / "workflows"
+    assert "uses: ./.github/actions/ade-lint" in (workflows / "test.yml").read_text()
+    assert "uses: ./ade/.github/actions/ade-lint" in (workflows / "ade-lint.yml").read_text()
+    action = (ROOT / ".github" / "actions" / "ade-lint" / "action.yml").read_text()
+    assert "--skip swift" in action and "--lang" not in action
