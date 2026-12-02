@@ -63,12 +63,18 @@ runs:
       shell: bash
       working-directory: ${{ runner.temp }}
       run: |
-        npm install --prefix "$RUNNER_TEMP/oxlint" --ignore-scripts --no-audit --no-fund oxlint
-        if ! test -x "$RUNNER_TEMP/oxlint/node_modules/.bin/oxlint"; then
+        install_dir="$RUNNER_TEMP/oxlint"
+        mkdir -p -- "$install_dir"
+        cd -- "$install_dir"
+        npm init -y >/dev/null
+        if ! npm install --ignore-scripts --no-audit --no-fund --loglevel=notice oxlint ||
+          ! test -x node_modules/.bin/oxlint; then
           echo "::error::npm did not install an executable oxlint"
+          ls -ld . node_modules node_modules/.bin node_modules/oxlint || true
+          npm config get global bin-links omit dry-run package-lock-only || true
           exit 1
         fi
-        echo "$RUNNER_TEMP/oxlint/node_modules/.bin" >> "$GITHUB_PATH"
+        echo "$install_dir/node_modules/.bin" >> "$GITHUB_PATH"
 
     - name: Find Swift and install SwiftLint (best effort)
       if: steps.languages.outputs.swift == 'true'
