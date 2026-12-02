@@ -1,19 +1,22 @@
-# Kobo E-Ink Web UI, Firmware 6.x & Cross-Compile Toolchains Reference
+# Kobo E-Ink Web UI, Firmware 6.0+ & Qt 6 Cross-Compile Reference
 
-## 1. Firmware 4.x (Legacy) vs Firmware 6.x (Current Target)
+Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Toolchains, packaging formats, and browser fallbacks for deprecated `< 6.0` (`4.x` / `5.x`) firmware — `QtWebKit` ES5 caps, `KoboRoot.tgz`, `NickelTC`, `kobuild:nickel-qt5`, Qt 5 `NickelMenu`, and `kobopatch` — are prohibited.
 
-| Component | Firmware `4.x` (Legacy) | Firmware `6.x` (`6.0.279225+`, Current Target) |
-|---|---|---|
-| **GUI & Web Engine** | Qt 5 (`qmake` / C++11) + `QtWebKit` | **Qt 6.5.2** (`CMake` / C++17+, RHI stack, `glibc 2.35`) + **Chromium** WebEngine |
-| **Update Archive** | `.kobo/KoboRoot.tgz` (extracts to `/`) | **`.kobo/Kobo.tgz`** (extracts into `/usr/local/Kobo/` plugins) |
-| **OTA Update Behavior** | Delta updates preserve most `/usr/local/` files | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/` (`/mnt/onboard/.adds/` persists) |
-| **Plugin Auto-Loading** | Explicit `libnm.so` / `NickelHook` load | Qt 6 auto-loads **every `.so`** in `/usr/local/Kobo/imageformats/` (failsafes go in `/usr/local/Kobo/`) |
-| **Menu / Mod Manager** | [`pgaskin/NickelMenu`](https://pgaskin.net/NickelMenu/) (`NickelHook`) | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) / [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) |
-| **Cross-Compile SDK** | [`pgaskin/NickelTC`](https://github.com/pgaskin/NickelTC) / `kobuild:nickel-qt5` | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (`kobuild:nickel-qt6` / `kobuild:qt6` + QEMU ARM harness) |
+## 1. Firmware `6.0+` Target Architecture
 
-## 2. E-Ink Picklist Web Pattern (`6.x` Chromium & `4.x` `QtWebKit` Safe)
+| Component | Firmware `6.0+` (`6.0.279225+`, Exclusive Target) |
+|---|---|
+| **OS & Userland** | ARMv7hf Yocto Linux (`4.9.77` on MT8113t Clara Colour `kobo12`), `glibc 2.35`, BusyBox, `PT_GNU_RELRO` + `DT_BIND_NOW` on `libnickel.so` |
+| **GUI & Web Engine** | **Qt 6.5.2** (`CMake` / C++17+, RHI graphics stack) + **Chromium** WebEngine |
+| **Update Archive** | **`.kobo/Kobo.tgz`** (extracts into `/usr/local/Kobo/` plugins; full OS updates use Zstd ext4 `update.tar`; `KoboRoot.tgz` prohibited) |
+| **OTA Update Behavior** | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/`, `/etc/`, `/opt/`, while `/mnt/onboard/.adds/` persists |
+| **Plugin Auto-Loading** | Qt 6 auto-loads **every `.so`** in `/usr/local/Kobo/imageformats/` — failsafes belong one level up in `/usr/local/Kobo/` |
+| **Menu / Mod Manager** | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) + [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) |
+| **Cross-Compile SDK** | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (`ghcr.io/nicoverbruggen/kobuild:nickel-qt6` / `kobuild:qt6` alias + QEMU ARM harness) |
 
-Nickel `6.x` renders `nickel_browser:modal` in Chromium WebEngine while `4.x` uses Qt5 `QtWebKit`. Writing core views in **server-rendered HTML + `<form method="POST">`** with optional strict ES5 keeps every flow deterministic, e-ink legible, and compatible across both generations:
+## 2. E-Ink Picklist Web Pattern (`6.0+` Chromium WebEngine)
+
+Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline every interactive view on **server-rendered HTML + `<form method="POST">`** so zero JS is required to read or submit decisions, while enhancing freely with clean standard DOM/Fetch JS supported by Chromium (no `QtWebKit` ES5 fallbacks needed):
 
 ```html
 <!DOCTYPE html>
@@ -28,7 +31,6 @@ Nickel `6.x` renders `nickel_browser:modal` in Chromium WebEngine while `4.x` us
     .opt { display: block; border: 2px solid #000; padding: 14px; margin: 10px 0; min-height: 48px; }
     .opt input { width: 24px; height: 24px; vertical-align: middle; margin-right: 10px; }
     .btn { display: inline-block; background: #000; color: #fff; border: 3px solid #000; padding: 14px 22px; font-size: 20px; font-weight: bold; min-height: 48px; }
-    .btn-alt { background: #fff; color: #000; }
   </style>
 </head>
 <body>
@@ -42,17 +44,14 @@ Nickel `6.x` renders `nickel_browser:modal` in Chromium WebEngine while `4.x` us
       <p><button type="submit" class="btn">Submit</button></p>
     </form>
   </div>
-  <script type="text/javascript">
-    /* ES5 ONLY (var, function, XMLHttpRequest) — keeps FW 4.x QtWebKit compatibility alongside FW 6.x Chromium */
-  </script>
 </body>
 </html>
 ```
 
 **Design checklist:**
-- No `position: sticky`, transitions, shadows, or background dithering (`#ccc`/`rgba`) that ghost on Kaleido 3 / e-ink; keep CSS compatible if legacy `4.x` devices also connect.
+- Pure `#000` on `#fff`, 2–3px solid borders, >=48px tap targets, pagination instead of scrollbars, and zero animations, shadows, or gradients that ghost on Kaleido 3 / e-ink.
 - Require explicit `POST` **Submit** (never auto-submit on tap or preselect a destructive default) and reject stale/duplicate `request_id`/`revision` tokens on the server.
-- Optional `Nickelite` / `NickelMenu` CSS injection hides browser nav chrome while keeping `modal:` close affordance (verify per firmware before hiding controls).
+- Optional `Nickelite` CSS injection (`nickel_browser:modal:<url> <css>`) hides extraneous browser chrome while preserving the modal close button (verify per firmware build before hiding controls).
 
 ## 3. Host Paseo Bridge (`djbclark-ade`)
 
@@ -61,11 +60,11 @@ Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, 
 - Check `~/ops/site-public-djbclark/registry/ports.yml` before binding any persistent HTTP port, or use `paseo.json` on-demand `type: "service"` scripts (`${HOST:-127.0.0.1}:${PASEO_PORT}`) per `~/src/djbclark-ade/docs/paseo-workspace-setup.md`. When the service listens only on `127.0.0.1:${PASEO_PORT}`, expose it to the Kobo via `ssh -N -R 127.0.0.1:<kobo-port>:127.0.0.1:${PASEO_PORT} root@<kobo-ip>` or Tailscale Serve / an authenticated LAN proxy.
 - Companion reference repository: [`frdminc/kobo-linux-ai-skill`](https://github.com/frdminc/kobo-linux-ai-skill).
 
-## 4. `kobuild` Qt 6 SDK & Active `6.x` Reference Toolchains
+## 4. `kobuild` Qt 6 SDK & Active `6.0+` Reference Codebases
 
-### Qt 6 Cross-Compilation Workflow (`kobuild`)
+### Qt 6 Cross-Compilation Workflow (`kobuild:nickel-qt6`)
 
-Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.x`, plus `kobuild:linux` for headless offscreen UI tests):
+Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests):
 
 ```sh
 # Pull canonical Qt 6 SDK (ghcr.io/nicoverbruggen/kobuild:qt6 is a compatibility alias)
@@ -81,15 +80,14 @@ file build/nickel-qt6/*.so
 # Expected: ELF 32-bit LSB shared object, ARM, EABI5 ...
 ```
 
-- When deploying Qt 6 plugins via `.kobo/Kobo.tgz`, install the `.so` cleanly into `/usr/local/Kobo/imageformats/` with zero backup/partial `.so` files in that directory, place failsafe markers in `/usr/local/Kobo/` (one level up), and store configs/assets in `/mnt/onboard/.adds/` so `6.x` `rootfs.img` OTAs do not delete user data.
+- When deploying Qt 6 plugins via `.kobo/Kobo.tgz`, install the `.so` cleanly into `/usr/local/Kobo/imageformats/` with zero backup/partial `.so` files in that directory, place failsafe markers one directory up in `/usr/local/Kobo/`, and store configs/assets in `/mnt/onboard/.adds/` so `6.0+` `rootfs.img` OTAs do not wipe user data.
 
-### Active `6.x` Open-Source Reference Codebases & Targets
+### Active `6.0+` Reference Codebases & Targets
 
 | Target / Repo | Purpose & Key Pattern |
 |---|---|
-| [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) | Canonical Docker/Podman SDK (`nickel-qt6` / `qt6`, `nickel-qt5` / `qt5`, `linux` offscreen Qt test runner, CMake presets) |
-| [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) | Native Qt 6 `NickelHook` plugin on `6.0.x`: custom soft keyboard integration from Qt 6 widgets, QEMU ARM userspace + VNC simulator tests, and `.kobo/Kobo.tgz` packaging |
-| [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) & [`nicoverbruggen/kobalt`](https://github.com/nicoverbruggen/kobalt) | Safe Qt 6 `libnickel.so` hooking with hash checks, 3s Home failsafe, **Restore after firmware updates**, and dual Qt 5 / Qt 6 + desktop CMake structure |
-| **KOReader (`koreader-kobov5`)** | Standalone LuaJIT / framebuffer / input stack installed in `/mnt/onboard/.adds/koreader` — immune to Qt 5→6 API churn and `6.x` rootfs OTAs |
-| **Static Go / Rust + `FBInk` (`armv7l`)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` or `arm-linux-musleabihf` + `NiLuJe/FBInk` in `/mnt/onboard/.adds/` for headless background services & CLI tools (needs `/etc/ssl/certs/ca-certificates.crt` for HTTPS) |
-| **Legacy Qt 5 `4.x` (`NickelTC` / `qndb`)** | `ghcr.io/pgaskin/nickeltc:1` (`qmake`) for Firmware `4.x` only |
+| [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) | Canonical Docker/Podman Qt 6 SDK (`nickel-qt6` / `qt6`, `linux` offscreen Qt test runner, CMake presets) |
+| [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) | Native Qt 6 `NickelHook` plugin on `6.0.x`: custom soft keyboard integration from Qt 6 widgets, QEMU ARM + VNC simulator tests, and `.kobo/Kobo.tgz` packaging (`nickel_extras` removed on Qt 6) |
+| [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) & [`nicoverbruggen/kobalt`](https://github.com/nicoverbruggen/kobalt) | Safe Qt 6 `libnickel.so` hooking with hash checks, 3s Home failsafe, **Restore after firmware updates**, and Qt 6 + desktop CMake structure |
+| **`KOReader` (`koreader-kobov5`)** | Standalone LuaJIT / framebuffer / input stack in `/mnt/onboard/.adds/koreader` (Terminal emulator, `hotspot.koplugin`; exit via `Reboot device` on `6.0.279225`) |
+| **Static Go / Rust + `FBInk` + `efbpad` (`armv7l`)** | `CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w"` or `arm-linux-musleabihf` + [`NiLuJe/FBInk`](https://github.com/NiLuJe/FBInk) (Kaleido 3 RGBA) or [`enthdegree/efbpad`](https://github.com/enthdegree/efbpad) binaries extracted cleanly to `/mnt/onboard/.adds/` (needs `/etc/ssl/certs/ca-certificates.crt` for HTTPS) |

@@ -1,3 +1,3 @@
 ### Changed
 
-- Updated `kobo` skill (`skills/kobo/`, `docs/skills.md`) to target Firmware `6.x` (`6.0.279225+`, Clara Colour `kobo12`) Qt 6 / `kobuild:nickel-qt6` (`kobuild:qt6`) / `Nickelite` / `NickelModManager` as the primary native & onboarding workflow while keeping Firmware `4.x` (`QtWebKit` / `KoboRoot.tgz` / `NickelMenu`) compatibility documented as legacy (#1198).
+- Updated `kobo` skill (`skills/kobo/`, `docs/skills.md`) to enforce Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`) Qt 6 / Chromium / `kobuild:nickel-qt6` (`kobuild:qt6`) / `Nickelite` / `NickelModManager` / `koreader-kobov5` exclusively while explicitly prohibiting deprecated `< 6.0` (`4.x` / `5.x`) workflows (#1198).
