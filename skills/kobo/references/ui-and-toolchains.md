@@ -64,16 +64,21 @@ Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, 
 
 ### Qt 6 Cross-Compilation Workflow (`kobuild:nickel-qt6`)
 
-Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests):
+Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6` / `:qt6`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
 
 ```sh
-# Pull canonical Qt 6 SDK (ghcr.io/nicoverbruggen/kobuild:qt6 is a compatibility alias)
-docker pull ghcr.io/nicoverbruggen/kobuild:nickel-qt6
-# Or build locally with Podman: CONTAINER_ENGINE=podman ./build.sh nickel-qt6
+# Audit upstream provenance first, then pin an immutable @sha256:<digest>
+# (or build locally from an audited commit: CONTAINER_ENGINE=podman ./build.sh nickel-qt6)
+KOBUILD_IMAGE="ghcr.io/nicoverbruggen/kobuild@sha256:<audited-64-hex-digest>"
+docker pull "$KOBUILD_IMAGE"
 
-# Cross-compile a Qt 6 CMake shared library / NickelHook plugin
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/nicoverbruggen/kobuild:nickel-qt6 \
-  sh -c 'cmake -S . -B build/nickel-qt6 -G Ninja && cmake --build build/nickel-qt6'
+# Cross-compile a Qt 6 CMake shared library with source mounted :ro and separate build output
+mkdir -p build/nickel-qt6
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src:ro" \
+  -v "$PWD/build/nickel-qt6:/build" \
+  "$KOBUILD_IMAGE" \
+  sh -c 'cmake -S /src -B /build -G Ninja && cmake --build /build'
 
 # Verify ARM32 shared-object ABI
 file build/nickel-qt6/*.so
