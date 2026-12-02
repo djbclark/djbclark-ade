@@ -329,6 +329,11 @@ Evaluated in order; the module docstring has every form.
    autostash, `rebase -x`, `!` aliases; also `stash show --output*` and `format-patch` file writes (rule `output-file`:
    no claim covers the target; plain `format-patch` uses `format.outputDirectory` when set). An abbreviated long option
    counts as the dangerous option it may stand for.
+   Staging and work-tree discard commands can run in a standalone, remoteless repository strictly inside an
+   OS temp directory (`/tmp`, `/var/tmp`, or the OS-assigned Darwin user temp directory). The guard resolves
+   the paths, verifies the repo has its own `.git` directory and no linked worktrees, and checks for active claims
+   on overlapping checkout paths or its common Git directory. Redirected Git metadata and submodule recursion
+   disqualify a repo from the exception. The caller's `TMPDIR` cannot extend it.
 4. **Linked worktree, even its owner's:** `stash`, `rebase -x`, `!` aliases.
 5. **Targets no hook sees:** `worktree remove|move|prune` of a claimed worktree; the destination of `branch -m|-M|-c|-C` (the
    files backend reports a rename's source deletion to the hook, never its destination, and a copy not at all: measured

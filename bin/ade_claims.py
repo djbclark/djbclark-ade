@@ -2012,7 +2012,106 @@ BANG_ALT = {"shell alias": "a `!` alias runs a shell that reaches the real git p
             "alias chain": "the alias chain is too deep (or loops) for the guard to resolve; spell the git command out"}
 
 
-def _ws_decision(call: GitCall, ws: Optional[Workspace], ident: Optional[str], bang: str) -> Optional[Decision]:
+def _under_os_temp_root(root: Path) -> bool:
+    # tempfile.gettempdir() accepts caller-controlled TMPDIR, TEMP and TMP.
+    for tmp in (Path("/tmp"), Path("/var/tmp")):
+        if tmp.resolve() in root.parents:
+            return True
+    if sys.platform != "darwin":
+        return False
+
+    import subprocess
+
+    try:
+        user_tmp = os.confstr("CS_DARWIN_USER_TEMP_DIR")
+    except ValueError:
+        # Some Python builds omit this selector even though Darwin provides it.
+        result = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+        user_tmp = result.stdout.strip()
+    if not user_tmp:
+        return False
+    darwin_tmp = Path(user_tmp).resolve(strict=True)
+    return (darwin_tmp.name == "T" and Path("/private/var/folders") in darwin_tmp.parents
+            and darwin_tmp in root.parents)
+
+
+def _has_symlinked_git_metadata(common: Path) -> bool:
+    """Check writable metadata without following links or ignoring read errors."""
+    pending = [common]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    return True
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return False
+
+
+def _claim_path_overlaps(root: Path, path: str) -> bool:
+    if not path:
+        return False
+    other = Path(path).resolve()
+    if len(other.parts) < len(root.parts):
+        root, other = other, root
+    # Compare the ancestor at root's depth by filesystem identity. On macOS
+    # realpath alone can preserve different casing for the same directory.
+    return _same_path(root, Path(*other.parts[:len(root.parts)]))
+
+
+def _is_disposable_temp_repo(ws: Workspace, call: GitCall) -> bool:
+    """Prove a sweep affects a standalone, unclaimed OS-temp checkout."""
+    import subprocess
+
+    if ws.linked or any(os.environ.get(key) for key in ("GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")):
+        return False
+    if call.sub in {"checkout", "reset", "restore", "switch"} and any(
+        len(arg) > 2 and arg.startswith("--") and "--recurse-submodules".startswith(arg.partition("=")[0])
+        for arg in call.args
+    ):
+        return False
+    try:
+        root = ws.root.resolve(strict=True)
+        if not _under_os_temp_root(root):
+            return False
+        common = _verified_common_dir(ws)
+        # A gitfile, symlink or redirected gitdir can share metadata with another checkout.
+        if common != root / ".git" or len(repo_worktrees(ws)) != 1:
+            return False
+        worktrees = root / ".git" / "worktrees"
+        try:
+            mode = worktrees.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISDIR(mode) or next(worktrees.iterdir(), None) is not None:
+                return False
+        if _workspace_remote_urls(ws) != ("remoteless", []):
+            return False
+        # The URL helper only sees local fetch URLs. Also exclude push-only
+        # remotes and effective remote config from other scopes or includes.
+        # Recursion could follow submodules' gitfiles into separate repositories.
+        rc, out = _run_git(
+            [*_globals(call), "config", "--includes", "--name-only", "--get-regexp",
+             r"^(remote\.|submodule\.recurse$)"],
+            3, {**call.env, "GIT_CONFIG": None},
+        )
+        if (rc, out) != (1, "") or _has_symlinked_git_metadata(common):
+            return False
+        return not any(
+            _claim_path_overlaps(root, str(c.get("path") or ""))
+            or _same_path(_claim_common_dir(c), common)
+            for c in list_claims("active", strict=True)
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _ws_decision(call: GitCall, ws: Optional[Workspace], ident: Optional[str], bang: str, *,
+                 allow_temp_sweep: bool) -> Optional[Decision]:
     claim = find_claim(ws) if ws else None
     if claim is not None and not is_readonly(call):
         authorize_claim = _coord().authorize_claim
@@ -2029,6 +2128,10 @@ def _ws_decision(call: GitCall, ws: Optional[Workspace], ident: Optional[str], b
     rule: Optional[Rule] = None
     if claim is None:
         rule = shared_destructive(call)
+        if (rule is not None and ws is not None and allow_temp_sweep
+                and call.sub in {"add", "checkout", "clean", "commit", "reset", "restore", "rm", "switch"}
+                and _is_disposable_temp_repo(ws, call)):
+            rule = None
     elif linked:
         rule = stash_rule(call) or _rebase_exec_rule(call)
     if rule is None and bang and (claim is None or linked):
@@ -2828,7 +2931,7 @@ def evaluate(call: GitCall, env: Optional[dict[str, str]] = None, *, _depth: int
     if deny is None:
         wss, unresolved = call_workspaces(call)
         for ws in wss:
-            deny = _ws_decision(call, ws, ident, bang)
+            deny = _ws_decision(call, ws, ident, bang, allow_temp_sweep=not unresolved)
             if deny is not None:
                 break
     if deny is None and unresolved and not is_readonly(call):

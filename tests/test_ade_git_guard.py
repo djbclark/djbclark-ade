@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,12 @@ def mk_repo(tmp_path, state_dir, name="r"):
     (repo / "g").write_text("other\n")
     plain(state_dir, ["add", "f", "g"], repo)
     plain(state_dir, ["commit", "-qm", "init"], repo)
+    return repo
+
+
+def mk_shared_repo(tmp_path, state_dir):
+    repo = mk_repo(tmp_path, state_dir)
+    plain(state_dir, ["remote", "add", "origin", "https://example.invalid/shared.git"], repo)
     return repo
 
 
@@ -356,12 +363,179 @@ def test_guard_help_documents_exit_77():
     ["merge", "--autostash", "main"],
 ], ids=lambda c: " ".join(c))
 def test_agent_destructive_git_is_refused_in_a_shared_checkout(tmp_path, state, cmd):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     r = run(state, cmd, repo, who="B")
     assert r.returncode == 77, r.stderr
     assert "no active claim" in r.stderr
     assert (repo / "f").read_text().endswith("uncommitted\n") and (repo / "u.txt").exists()
+
+
+def test_fresh_os_temp_repo_allows_staging_and_cleanup(tmp_path, state):
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+
+    def git(*args):
+        result = run(state, args, repo, who="B")
+        assert result.returncode == 0, (args, result.stderr)
+        return result.stdout
+
+    git("init", "-q", "-b", "main")
+    (repo / "f").write_text("initial\n")
+    git("add", "-A")
+    assert git("diff", "--cached", "--name-only") == "f\n"
+    git("commit", "-qm", "initial")
+    (repo / "g").write_text("another file\n")
+    git("add", ".")
+    assert git("diff", "--cached", "--name-only") == "g\n"
+    (repo / "f").write_text("edited\n")
+    git("commit", "-qam", "changes")
+    assert git("show", "HEAD:f") == "edited\n"
+    (repo / "g").unlink()
+    git("add", "-u")
+    assert git("diff", "--cached", "--name-status") == "D\tg\n"
+    dirty(repo)
+    git("reset", "--hard")
+    assert (repo / "f").read_text() == "edited\n"
+    git("clean", "-fd")
+    assert not (repo / "u.txt").exists()
+
+
+@pytest.mark.parametrize("setup", [
+    ["remote", "add", "origin", "https://example.invalid/origin.git"],
+    ["remote", "add", "upstream", "https://example.invalid/upstream.git"],
+    ["config", "remote.push-only.pushurl", "https://example.invalid/push.git"],
+])
+def test_os_temp_repo_with_remote_refuses_sweep(tmp_path, state, setup):
+    repo = mk_repo(tmp_path, state)
+    plain(state, setup, repo)
+    result = run(state, ["add", "-A"], repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+def test_os_temp_repo_with_linked_worktree_refuses_sweep_in_both(tmp_path, state):
+    repo = mk_repo(tmp_path, state)
+    linked = tmp_path / "linked"
+    plain(state, ["worktree", "add", "-q", "-b", "linked", str(linked)], repo)
+    for checkout in (repo, linked):
+        result = run(state, ["add", "-A"], checkout, who="B")
+        assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+@pytest.mark.parametrize("metadata", ["stale-entry", "unreadable-as-directory", "dangling-link"])
+def test_os_temp_repo_with_unverified_worktree_metadata_refuses_sweep(tmp_path, state, metadata):
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    plain(state, ["init", "-q", "-b", "main"], repo)
+    worktrees = repo / ".git" / "worktrees"
+    if metadata == "stale-entry":
+        worktrees.mkdir()
+        stale = worktrees / "stale"
+        stale.mkdir()
+        # Keep concurrent Git maintenance from pruning the malformed entry.
+        (stale / "locked").write_text("test fixture\n")
+    elif metadata == "unreadable-as-directory":
+        worktrees.touch()
+    else:
+        worktrees.symlink_to(tmp_path / "missing")
+    result = run(state, ["add", "-A"], repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+@pytest.mark.parametrize("metadata", ["objects", "refs/heads"])
+def test_os_temp_repo_with_symlinked_git_metadata_refuses_sweep(tmp_path, state, metadata):
+    repo = mk_repo(tmp_path, state)
+    original = repo / ".git" / metadata
+    moved = tmp_path / "shared-metadata"
+    original.rename(moved)
+    original.symlink_to(moved, target_is_directory=True)
+    result = run(state, ["add", "-A"], repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+@pytest.mark.parametrize("options", [
+    ["reset", "--hard", "--recurse-submodules"],
+    ["reset", "--hard", "--recurse-subm"],
+    ["-c", "submodule.recurse=true", "reset", "--hard"],
+])
+def test_os_temp_repo_refuses_recursive_discard(tmp_path, state, options):
+    repo = mk_repo(tmp_path, state)
+    result = run(state, options, repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+def test_os_temp_repo_refuses_sweep_when_claim_registry_is_unreadable(tmp_path, state):
+    repo = mk_repo(tmp_path, state)
+    registry = ade_claims.claims_dir()
+    registry.mkdir(parents=True)
+    (registry / "A.json").write_text("{")
+    result = run(state, ["add", "-A"], repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+@pytest.mark.parametrize("common_only", [False, True])
+def test_os_temp_repo_with_active_claim_refuses_sweep(tmp_path, state, common_only):
+    repo = mk_repo(tmp_path, state)
+    target = repo
+    if common_only:
+        target = tmp_path / "same-common"
+        target.mkdir()
+        (target / ".git").write_text(f"gitdir: {repo / '.git'}\n")
+    claim(target, "A")
+
+    result = run(state, ["add", "-A"], repo, who="B")
+    expected = "no active claim" if common_only else "foreign-claim"
+    assert result.returncode == 77 and expected in result.stderr
+
+
+@pytest.mark.parametrize("claimed_parent", [False, True])
+def test_os_temp_repo_with_overlapping_claim_refuses_cleanup(tmp_path, state, claimed_parent):
+    outer = mk_repo(tmp_path, state)
+    inner = mk_repo(outer, state, "nested")
+    claimed, unclaimed = (outer, inner) if claimed_parent else (inner, outer)
+    claim(claimed, "A")
+    result = run(state, ["clean", "-ffd"], unclaimed, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+    assert (inner / ".git").is_dir()
+
+
+def test_os_temp_repo_refuses_cleanup_with_differently_cased_nested_claim(tmp_path, state):
+    repo = mk_repo(tmp_path, state)
+    nested = mk_repo(repo, state, "nested")
+    alias = repo.with_name(repo.name.upper()) / nested.name
+    if not alias.exists() or not alias.samefile(nested):
+        pytest.skip("requires a case-insensitive filesystem")
+    record = claim(nested, "A")
+    # Use the alias as stored in the registry, independent of path normalization
+    # during claim creation.
+    record["path"] = str(alias)
+    ade_claims.write_claim(record)
+    result = run(state, ["clean", "-ffd"], repo, who="B")
+    assert result.returncode == 77 and "no active claim" in result.stderr
+    assert (nested / ".git").is_dir()
+
+
+def test_forged_tmpdir_and_os_temp_symlink_do_not_exempt_real_checkout(state):
+    with tempfile.TemporaryDirectory(dir=ROOT) as outside, tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        repo = mk_repo(Path(outside), state)
+        link = Path(temp) / "link"
+        link.symlink_to(repo, target_is_directory=True)
+        for args in (["add", "-A"], ["-C", str(link), "add", "-A"]):
+            result = run(state, args, repo, who="B", TMPDIR=str(repo))
+            assert result.returncode == 77 and "no active claim" in result.stderr
+
+
+def test_os_temp_repo_does_not_exempt_other_guard_rules(tmp_path, state):
+    repo = mk_repo(tmp_path, state)
+    plain(state, ["config", "alias.bang", "!echo must-not-run"], repo)
+    for args, rule in (
+        (["bang"], "shell alias"),
+        (["format-patch", "-o", ".", "-1"], "output-file"),
+        (["-c", "core.hooksPath=/dev/null", "commit", "-am", "edit"], "hook-config"),
+    ):
+        result = run(state, args, repo, who="B")
+        assert result.returncode == 77 and rule in result.stderr
+
 
 
 @pytest.mark.parametrize("cmd", [
@@ -379,7 +553,7 @@ def test_agent_ordinary_git_is_allowed_in_a_shared_checkout(tmp_path, state, cmd
 
 
 def test_alias_to_a_destructive_command_is_refused(tmp_path, state):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     plain(state, ["config", "alias.nuke", "reset --hard"], repo)
     dirty(repo)
     r = run(state, ["nuke"], repo, who="B")
@@ -407,7 +581,7 @@ def test_stash_is_allowed_in_the_owners_own_pasture(tmp_path, state):
 
 
 def test_a_released_claim_stops_protecting_the_workspace(tmp_path, state):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     claim(repo, "A")
     ade_claims.set_state("A", "released")
     r = run(state, ["commit", "--allow-empty", "-m", "x"], repo, who="B")
@@ -418,7 +592,7 @@ def test_a_released_claim_stops_protecting_the_workspace(tmp_path, state):
 
 def test_copied_pointer_does_not_confer_ownership(tmp_path, state):
     """cow clones .git, pointer included: the copy must not read as A's workspace, nor as B's."""
-    src = mk_repo(tmp_path, state, "src")
+    src = mk_shared_repo(tmp_path, state)
     claim(src, "A")
     cp = tmp_path / "copy"
     subprocess.run(["cp", "-R", str(src), str(cp)], check=True)
@@ -649,7 +823,7 @@ def setup_linked(tmp_path, state, claim_branch="wtb"):
     ["reset", "--keep"], ["switch", "-f", "main"], ["-c", "merge.autoStash=true", "merge", "main"],
 ], ids=lambda c: " ".join(c))
 def test_shared_checkout_discard_spellings_are_refused(tmp_path, state, cmd):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     r = run(state, cmd, repo, who="B")
     assert r.returncode == 77, r.stderr
@@ -930,7 +1104,7 @@ def test_stash_show_relative_output_uses_effective_work_tree(tmp_path, state):
     ["rm", "--forc", "f"], ["restore", "--work", "f"], ["restore", "f"],
 ], ids=lambda c: " ".join(c))
 def test_abbreviated_long_options_count_as_the_option_they_prefix(tmp_path, state, cmd):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     r = run(state, cmd, repo, who="B")
     assert r.returncode == 77, r.stderr
@@ -1011,7 +1185,7 @@ def test_worktree_remove_by_its_owner_and_force_on_unclaimed(tmp_path, state):
 # --- MEDIUM-1: aliases and config -------------------------------------------------------------
 
 def test_aliases_given_with_dash_c_or_config_env_are_resolved(tmp_path, state):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     for args in (["-c", "alias.zz=reset --hard", "zz"], ["-calias.zz=reset --hard", "zz"],
                  ["-c", "alias.zz=!git reset --hard", "zz"], ["-c", "alias.zz=!echo hi", "zz"]):
@@ -1277,7 +1451,7 @@ def test_absolute_dash_c_is_honored_when_the_cwd_is_gone(tmp_path, state, monkey
     ["checkout", "HEAD", "--pathspec-f=list"],
 ], ids=lambda c: " ".join(c))
 def test_option_state_is_evaluated_in_order_in_a_shared_checkout(tmp_path, state, cmd):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     (repo / "list").write_text("f\n")
     r = run(state, cmd, repo, who="B")
@@ -1297,7 +1471,7 @@ def test_a_later_safe_option_restores_the_safe_state(tmp_path, state, cmd):
 
 
 def test_alias_resolution_uses_the_calls_config_and_fails_closed(tmp_path, state):
-    repo = mk_repo(tmp_path, state)
+    repo = mk_shared_repo(tmp_path, state)
     dirty(repo)
     for k, v in (("a1", "a2"), ("a2", "a3"), ("a3", "a4"), ("a4", "reset --hard")):      # four links
         plain(state, ["config", f"alias.{k}", v], repo)

@@ -247,10 +247,12 @@ def test_git_internal_hook_and_pre_commit_context_are_exempt(world):
 
 @pytest.mark.parametrize("marker", [{"CLAUDECODE": "1"}, {"OMPCODE": "1"}, {"CODEX_SANDBOX": "x"}])
 def test_a_harness_marker_without_a_claim_may_write_nothing_claimed(world, marker):
-    r = git(world.state, ["branch", "-f", "cb", "main"], world.repo, **marker)
+    # An unset value lets the hook recover the surrounding Paseo agent from
+    # process ancestry. Model a harness marker with no identity explicitly.
+    r = git(world.state, ["branch", "-f", "cb", "main"], world.repo, PASEO_AGENT_ID="", **marker)
     assert refused(r), r.stderr
     assert "no claim id" in r.stderr
-    ok(world.state, ["branch", "-f", "free", "main"], world.repo, **marker)
+    ok(world.state, ["branch", "-f", "free", "main"], world.repo, PASEO_AGENT_ID="", **marker)
 
 
 def test_acp_run_agent_zero_is_not_an_agent(world):
