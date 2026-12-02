@@ -4,18 +4,20 @@
   ade-pin-workspaces pin [--check]
 
 Skips background, archiving, archived, WORKER/WORKERS and RETIRED windows.
-Already pinned windows are left alone. --check reports targets without writing.
+Already pinned windows are left alone. --check (or --dry-run) reports targets
+without writing. --unpin selects eligible windows that are already pinned.
 
-The default uses the stdlib Paseo WebSocket client. Set ADE_PASEO_TRANSPORT=cli
-to use the legacy bundled Electron client (PASEO_SET_MODEL_HELPER and
-PASEO_SET_MODEL_CLI_DIST). ADE_PASEO_URL takes precedence. PASEO_HOST
-can select a loopback or Unix socket endpoint when PASEO_HOME is unset.
-
+ADE_PASEO_PIN_BACKEND=auto (default) prefers the native Paseo pin command
+and falls back to the bundled Electron client on known compatibility errors.
+Use cli or shim to select either explicitly. ADE_PASEO_TRANSPORT=cli retains
+its legacy meaning (shim). ADE_PASEO_URL selects the stdlib WebSocket client.
 Exit 0 on success, 1 on error, 2 on usage error, 69 if the legacy helper is missing.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,7 +36,7 @@ MJS = Path(os.path.realpath(__file__)).with_name("ade-pin-workspaces.mjs")
 
 
 def usage() -> int:
-    print("usage: ade-pin-workspaces pin [--check]", file=sys.stderr)
+    print("usage: ade-pin-workspaces pin [--check | --dry-run] [--unpin]", file=sys.stderr)
     return 2
 
 
@@ -81,7 +83,46 @@ def is_excluded_workspace(workspace: dict, registered: dict[str, dict]) -> bool:
     return effective_name(workspace).startswith(("WORKER ", "WORKERS ", "RETIRED "))
 
 
-def pin_workspaces(client: pc.PaseoClient, *, check: bool) -> int:
+class PinUnavailable(pc.DaemonError):
+    """The CLI rejected the operation before sending a pin request."""
+
+
+def pin_cli(workspace_id: str, pinned: bool) -> None:
+    argv = ["paseo", "workspace", "pin", workspace_id, "--json"]
+    if not pinned:
+        argv.append("--unpin")
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+    except FileNotFoundError as exc:
+        raise PinUnavailable("paseo CLI not found") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise pc.DaemonError(f"paseo workspace pin: {exc}") from exc
+    if result.returncode == 0:
+        return
+
+    for stream in (result.stderr, result.stdout):
+        diagnostic = stream.strip()
+        if re.fullmatch(r"""(?:error: )?unknown command ['"]pin['"]""", diagnostic):
+            raise PinUnavailable(diagnostic)
+        if diagnostic == "COMPAT(workspacePinning)":
+            raise PinUnavailable(diagnostic)
+        try:
+            envelope = json.loads(diagnostic)
+        except ValueError:
+            continue
+        error = envelope.get("error") if isinstance(envelope, dict) else None
+        if isinstance(error, dict) and (
+            error.get("message") == "COMPAT(workspacePinning)"
+            or (error.get("code"), error.get("message")) == (
+                "DAEMON_UPDATE_REQUIRED", "Update the host to pin workspaces."
+            )
+        ):
+            raise PinUnavailable(error["message"])
+
+    raise pc.DaemonError((result.stderr or result.stdout).strip() or f"exit {result.returncode}")
+
+
+def pin_workspaces(client: pc.PaseoClient, *, check: bool, pinned: bool, backend: str, args: list[str]) -> int:
     registered = wsn.all_registered_windows()
     targets = [
         workspace
@@ -89,26 +130,38 @@ def pin_workspaces(client: pc.PaseoClient, *, check: bool) -> int:
         if not (workspace.get("background") or workspace.get("archivingAt") or workspace.get("archivedAt"))
         and not is_excluded_workspace(workspace, registered)
     ]
-    todo = [workspace for workspace in targets if not workspace.get("pinnedAt")]
+    todo = [workspace for workspace in targets if bool(workspace.get("pinnedAt")) != pinned]
+    action = "pin" if pinned else "unpin"
+    completed = f"{action}ned"
     if check:
         for workspace in targets:
-            status = "already-pinned" if workspace.get("pinnedAt") else "would-pin"
+            status = f"already-{completed}" if bool(workspace.get("pinnedAt")) == pinned else f"would-{action}"
             print(f"{status} {workspace['id']}  {effective_name(workspace)[:50]}")
-        print(f"{len(todo)}/{len(targets)} window(s) to pin")
+        print(f"{len(todo)}/{len(targets)} window(s) to {action}")
         return 0
 
-    pinned = 0
-    for workspace in todo:
+    changed = 0
+    for index, workspace in enumerate(todo):
         workspace_id = workspace["id"]
         try:
-            client.set_workspace_pinned(workspace_id)
+            if backend == "ws":
+                client.set_workspace_pinned(workspace_id, pinned)
+            else:
+                pin_cli(workspace_id, pinned)
         except pc.DaemonError as exc:
-            print(f"pin failed {workspace_id}: {exc}", file=sys.stderr)
-            continue
-        print(f"pinned {workspace_id}  {effective_name(workspace)[:50]}")
-        pinned += 1
-    print(f"pinned {pinned}/{len(todo)} window(s)")
-    return 0 if pinned == len(todo) else 1
+            if backend == "auto" and index == 0 and isinstance(exc, PinUnavailable):
+                try:
+                    client.set_workspace_pinned(workspace_id, pinned)
+                    backend = "ws"
+                except pc.DaemonError:
+                    return pin_legacy(args)
+            else:
+                print(f"{action} failed {workspace_id}: {exc}", file=sys.stderr)
+                continue
+        print(f"{completed} {workspace_id}  {effective_name(workspace)[:50]}")
+        changed += 1
+    print(f"{completed} {changed}/{len(todo)} window(s)")
+    return 0 if changed == len(todo) else 1
 
 
 def daemon_client() -> pc.PaseoClient:
@@ -136,12 +189,24 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
-    if argv[0] != "pin" or any(arg != "--check" for arg in argv[1:]):
+    if argv[0] != "pin" or any(arg not in ("--check", "--dry-run", "--unpin") for arg in argv[1:]):
         return usage()
-    if pc.transport_mode() == "cli":
+    backend = os.environ.get("ADE_PASEO_PIN_BACKEND") or ("shim" if pc.transport_mode() == "cli" else "auto")
+    if backend not in ("auto", "cli", "shim"):
+        print("ade-pin-workspaces: ADE_PASEO_PIN_BACKEND must be auto, cli or shim", file=sys.stderr)
+        return 2
+    if (os.environ.get("ADE_PASEO_URL") or "").strip():
+        if backend != "auto":
+            print("ade-pin-workspaces: ADE_PASEO_URL requires the auto backend", file=sys.stderr)
+            return 2
+        backend = "ws"
+    if backend == "shim":
         return pin_legacy(argv)
     try:
-        return pin_workspaces(daemon_client(), check="--check" in argv[1:])
+        return pin_workspaces(
+            daemon_client(), check=bool({"--check", "--dry-run"}.intersection(argv[1:])),
+            pinned="--unpin" not in argv[1:], backend=backend, args=argv,
+        )
     except (pc.DaemonError, KeyError) as exc:
         print(f"ade-pin-workspaces: {exc}", file=sys.stderr)
         return 1

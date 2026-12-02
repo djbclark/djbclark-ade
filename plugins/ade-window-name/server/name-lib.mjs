@@ -203,7 +203,13 @@ export async function handleAgentEvent(agent, context, deps = {}) {
       remember(settled, wid);
       return out("skip", { reason: "window was named while deciding" });
     }
-    await handle.setTitle(decision.name);
+    try {
+      await handle.setTitle(decision.name);
+    } catch (err) {
+      if (err?.code !== "title_locked" && err?.errorCode !== "title_locked") throw err;
+      remember(settled, wid);
+      return out("skip", { reason: "title_locked" });
+    }
     remember(settled, wid);
     return out("renamed", { name: decision.name, kind: decision.kind });
   } catch (err) {

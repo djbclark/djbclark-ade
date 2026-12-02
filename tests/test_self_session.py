@@ -1830,7 +1830,7 @@ def test_successor_keeps_predecessor_title_and_chain_labels_through_accept_and_f
     retired = f'RETIRED Lead tendcf (cfengine) (-> {SUCC})'
     assert native.updates == [
         [PRED, '--name=' + handing, '--label', f'ade.handed_off_to={SUCC}'],
-        [PRED, '--name=' + retired, '--label', 'ade.retired=1', '--label', f'ade.retired_to={SUCC}'],
+        [PRED, '--name=' + retired, '--label', 'ade.retired=1', '--label', f'ade.retired_to={SUCC}', '--force-user-title'],
     ]
     assert native.rows[SUCC]['Name'] == 'Lead tendcf (cfengine)'
     assert native.rows[PRED]['Name'] == retired and native.rows[PRED]['Archived'] is True
@@ -6135,3 +6135,30 @@ def test_duplicate_provider_in_registry_is_ambiguous(setup):
         service.handoff(checkpoint, quiesced=True, requested_provider='claude/sonnet')
     assert not list(service.state.glob('handoff-*.json'))
     assert not any(argv[4:6] == ['agent', 'run'] for argv, _ in native.calls)
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_archive_title_force_falls_back_only_for_unknown_option(setup, monkeypatch, unsupported):
+    service, native, checkpoint = setup
+    native.rows[PRED]["Name"] = "Lead with a human title"
+    service.env["PASEO_AGENT_ID"] = PRED
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record["record"])
+    accept(service, record, path)
+    native.rows[PRED]["Status"] = "idle"
+    forced = []
+
+    def runner(argv, **kwargs):
+        if "--force-user-title" in argv:
+            assert native.rows[PRED]["Archived"] is True
+            forced.append(argv)
+            message = "error: unknown option '--force-user-title'" if unsupported else "connection lost"
+            return subprocess.CompletedProcess(argv, 1, "", message)
+        return native(argv, **kwargs)
+
+    monkeypatch.setattr(service, "runner", runner)
+    finished = service.finish(path)
+    assert len(forced) == 1
+    assert all("--force-user-title" not in argv for argv in native.updates)
+    retries = [argv for argv in native.updates if any(arg.startswith("--name=RETIRED ") for arg in argv)]
+    assert len(retries) == int(unsupported)
+    assert finished["identity"]["checks"]["retire_rename"] == ("ok" if unsupported else "failed")

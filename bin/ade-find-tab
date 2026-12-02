@@ -1,0 +1,11 @@
+#!/usr/bin/env -S python3 -I
+# solves: Find a Paseo tab by its current or historical tab or window title and recover its full agent identity.
+"""Search Paseo tab and window titles without changing daemon or coordination state."""
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent))
+from ade_find_tab import main
+
+if __name__ == "__main__":
+    sys.exit(main())

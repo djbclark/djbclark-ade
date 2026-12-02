@@ -2,13 +2,12 @@
 // Electron node (ELECTRON_RUN_AS_NODE=1) and talks to the daemon through the bundled CLI's own
 // client, the same way bin/paseo-set-model.mjs does.
 //
-//   pin [--check]     pin every non-worker window (LEAD, OTHER, and any window not a WORKER box),
+//   pin [--check | --dry-run] [--unpin]     pin every non-worker window (LEAD, OTHER, and any window not a WORKER box),
 //                     so leads and operator-started agents sort to the top of the sidebar.
 //                     --check prints what would be pinned and pins nothing.
 //
-// The daemon's workspace.pin.set_request is what the Paseo UI's sidebar pin sends; the `paseo` CLI
-// has no command for it (docs/upstream-issues.md draft 23). setWorkspacePinned is the CLI client's
-// method for it.
+// Legacy fallback for builds without `paseo workspace pin`. The bundled client's
+// setWorkspacePinned sends the same RPC as the Paseo sidebar and the new CLI.
 //
 // Classification is by the WINDOW name, which the ADE window scheme makes unambiguous
 // (docs/workspace-layout.md): a window titled `WORKER <repo> (<work>)` is a worker box and is never
@@ -28,11 +27,14 @@ if (!DIST) { console.error("error: PASEO_SET_MODEL_CLI_DIST is not set"); proces
 const load = (rel) => import(pathToFileURL(path.join(DIST, rel)).href);
 
 const [cmd, ...rest] = process.argv.slice(2);
-if (cmd !== "pin" || rest.some((x) => x !== "--check")) {
-  console.error("usage: ade-pin-workspaces.mjs pin [--check]");
+if (cmd !== "pin" || rest.some((x) => !["--check", "--dry-run", "--unpin"].includes(x))) {
+  console.error("usage: ade-pin-workspaces.mjs pin [--check | --dry-run] [--unpin]");
   process.exit(2);
 }
-const check = rest.includes("--check");
+const check = rest.includes("--check") || rest.includes("--dry-run");
+const desired = !rest.includes("--unpin");
+const action = desired ? "pin" : "unpin";
+const completed = `${action}ned`;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WKS_RE = /^wks_[A-Za-z0-9]+$/;
@@ -164,26 +166,26 @@ async function work() {
   const entries = Array.isArray(ws?.entries) ? ws.entries : [];
   const targets = entries.filter((w) =>
     !w.background && !w.archivingAt && !w.archivedAt && !isExcluded(w, boxes));
-  const todo = targets.filter((w) => !w.pinnedAt);
+  const todo = targets.filter((w) => Boolean(w.pinnedAt) !== desired);
   if (check) {
     for (const w of targets) {
-      console.log(`${w.pinnedAt ? "already-pinned" : "would-pin"} ${w.id}  ${effectiveName(w).slice(0, 50)}`);
+      console.log(`${Boolean(w.pinnedAt) === desired ? `already-${completed}` : `would-${action}`} ${w.id}  ${effectiveName(w).slice(0, 50)}`);
     }
-    console.log(`${todo.length}/${targets.length} window(s) to pin`);
+    console.log(`${todo.length}/${targets.length} window(s) to ${action}`);
     return 0;
   }
-  let pinned = 0;
+  let changed = 0;
   for (const w of todo) {
     try {
-      await client.setWorkspacePinned(w.id, true);
-      console.log(`pinned ${w.id}  ${effectiveName(w).slice(0, 50)}`);
-      pinned += 1;
+      await client.setWorkspacePinned(w.id, desired);
+      console.log(`${completed} ${w.id}  ${effectiveName(w).slice(0, 50)}`);
+      changed += 1;
     } catch (e) {
-      console.error(`pin failed ${w.id}: ${e?.message ?? e}`);
+      console.error(`${action} failed ${w.id}: ${e?.message ?? e}`);
     }
   }
-  console.log(`pinned ${pinned}/${todo.length} window(s)`);
-  return pinned === todo.length ? 0 : 1;
+  console.log(`${completed} ${changed}/${todo.length} window(s)`);
+  return changed === todo.length ? 0 : 1;
 }
 
 try {

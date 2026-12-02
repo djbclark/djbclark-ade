@@ -1256,23 +1256,41 @@ class WsClient:
         return agent
 
     def fetch_workspaces(
-        self, *, include_background: bool = False, timeout: Optional[float] = None
+        self,
+        *,
+        include_background: bool = False,
+        cursor: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        req: Dict[str, Any] = {"type": "fetch_workspaces_request"}
-        if include_background:
-            req["includeBackground"] = True
-            req["filter"] = {"includeBackground": True}
-        payload, _ = self.rpc(req, expected_type="fetch_workspaces_response", timeout=timeout)
-        entries = payload.get("entries")
-        if not isinstance(entries, list):
-            raise DaemonError("fetch_workspaces_response missing entries list")
         out: List[Dict[str, Any]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            ws_item = entry.get("workspace") if isinstance(entry.get("workspace"), dict) else entry
-            if isinstance(ws_item, dict):
-                out.append(ws_item)
+        seen_cursors: set = set()
+        for _ in range(MAX_FETCH_PAGES):
+            req: Dict[str, Any] = {"type": "fetch_workspaces_request"}
+            if include_background:
+                req["includeBackground"] = True
+                req["filter"] = {"includeBackground": True}
+            if cursor:
+                req["page"] = {"cursor": cursor}
+            payload, _ = self.rpc(req, expected_type="fetch_workspaces_response", timeout=timeout)
+            entries = payload.get("entries")
+            if not isinstance(entries, list):
+                raise DaemonError("fetch_workspaces_response missing entries list")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                ws_item = entry.get("workspace") if isinstance(entry.get("workspace"), dict) else entry
+                if isinstance(ws_item, dict):
+                    out.append(ws_item)
+            page_info = payload.get("pageInfo") if isinstance(payload.get("pageInfo"), dict) else {}
+            nxt = page_info.get("nextCursor") or payload.get("nextCursor")
+            if not isinstance(nxt, str) or not nxt:
+                break
+            if nxt in seen_cursors:
+                raise DaemonError("fetch_workspaces pagination cursor loop")
+            seen_cursors.add(nxt)
+            cursor = nxt
+        else:
+            raise DaemonError(f"fetch_workspaces exceeded {MAX_FETCH_PAGES} pages")
         return out
 
     def set_workspace_pinned(
