@@ -2104,6 +2104,9 @@ def test_git_clean_requireforce_off_and_attached_c_are_held_at_home(command):
     "fiefdApply",
     "fiefApply",
     "fiefConsent",
+    "FiefApply",
+    "FiefConsent",
+    "myFiefApply",
     "fief_consent",
 ])
 def test_fiefd_tendcf_tool_names_are_held(tool_name):
@@ -2154,10 +2157,15 @@ def test_fiefd_tendcf_consent_card_text_is_held(title, description, metadata):
     "python -m fiefd.cli up",
     "python3 -c 'import tendcf; tendcf.apply()'",
     "python3 -c 'import fiefd.cli; fiefd.cli.main()'",
+    "python3 -c'import tendcf'",
+    "python3 -Bc'import fiefd'",
+    "python3 -ctendcf",
+    "python3 -c'from pathlib import Path; (Path.home()/\".local/state/fiefd/x\").write_text(\"a\")'",
     "python3 - <<'EOF'\nimport tendcf\nEOF",
     "uv run tendcf apply",
     "uv run FIEFD up",
     "uv run python3 -m tendcf.validate goal.json",
+    "uv run python3 -c'import tendcf'",
     "uvx tendcf==1.0 apply",
     "pipx run fiefd apply",
     "pipx run tendcf@latest apply",
@@ -2184,6 +2192,9 @@ def test_fiefd_tendcf_cli_invocations_are_held(command, tmp_path):
     ".local/state/fiefd/baseline.json",
     ".cfagent/promises.cf",
     "$XDG_STATE_HOME/fiefd/baseline.json",
+    "${XDG_STATE_HOME:-~/.local/state}/fiefd/baseline.json",
+    "${XDG_STATE_HOME:-$HOME/.local/state}/tendcf/gen.json",
+    "${XDG_STATE_HOME:-${HOME}/.local/state}/fiefd/baseline.json",
     "~/.local/state/tendcf/generations/g1/manifest.json",
     "~/.cfagent/inputs/promises.cf",
     "/var/db/tendcf/baseline.json",
@@ -2241,3 +2252,7 @@ def test_normal_dev_work_in_tendcf_and_fiefd_checkouts_stays_allowed():
                                "old_string": "a", "new_string": "b"},
                         detail={"file_path": HOME + "/src/fiefd/docs/capsule.md"}, metadata=None)
     assert W.decide(req_doc, HOME).allow
+    for ok_tool in ("fiefsLookup", "FiefsLookup", "BriefSummary", "ChiefReview"):
+        req_ok_tool = W.Request(agent_id=AGENT, request_id="r-p6-ok-tool", provider="claude", name=ok_tool, kind="tool",
+                                title="Read", description="", input={"path": "/tmp/x"}, detail=None, metadata=None)
+        assert W.decide(req_ok_tool, HOME).allow, (ok_tool, W.decide(req_ok_tool, HOME))

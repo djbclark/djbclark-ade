@@ -237,7 +237,7 @@ PROTECTED = (
     "/private/etc/ld.so.conf", "/private/var/db/tendcf", "/private/var/db/fiefd", "/var/db/tendcf", "/var/db/fiefd")
 PROTECTED_HOME_RELS = (".local/state/fiefd", ".local/state/tendcf", ".cfagent")
 _REL_PROTECTED_STATE_RE = re.compile(
-    r"(?:^|/)(?:\.local/state/(?:fiefd|tendcf)|\.cfagent|\$\{?XDG_STATE_HOME\}?/(?:fiefd|tendcf))(?:/|$)",
+    r"(?:^|/)(?:\.local/state/(?:fiefd|tendcf)|\.cfagent|\$(?:XDG_STATE_HOME|\{XDG_STATE_HOME(?:[^{}]|\{[^{}]*\})*\})/(?:fiefd|tendcf))(?:/|$)",
     re.I,
 )
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
@@ -1663,7 +1663,10 @@ class _Scan:
     def interpreter(self, st: Stmt, args: List[str]) -> None:
         """A python/perl/ruby/node/osascript one-liner (-c, -e, a here-document) that names a deletion or fiefd/tendcf."""
         one_liner = bool(st.heredocs) or st.herestring or any(
-            a in ("-", "--eval", "--print") or re.fullmatch(r"-[A-Za-z]*[cerp][A-Za-z]*", a) for a in args)
+            a in ("-", "--eval", "--print")
+            or re.fullmatch(r"-[A-Za-z]*[cerp][A-Za-z]*", a)
+            or re.match(r"-[A-Za-z]*[ce].+", a, re.S)
+            for a in args)
         if not one_liner:
             return
         text = " ".join(args) + " " + " ".join(h[2] for h in st.heredocs) + " " + " ".join(st.herewords)
@@ -1998,13 +2001,17 @@ def _python_fiefd_tendcf_hit(args: List[str]) -> Optional[str]:
             if mod in FIEFD_TENDCF_PROGRAMS:
                 return "python -m " + mod
         else:
-            m_att = re.fullmatch(r"-[A-Za-z]*m(.+)", a)
+            m_att = re.fullmatch(r"-[A-Za-z]*?m(.+)", a)
             if m_att:
                 mod = _norm_pkg_token(m_att.group(1))
                 if mod in FIEFD_TENDCF_PROGRAMS:
                     return "python -m " + mod
         if re.fullmatch(r"-[A-Za-z]*c", a) and k + 1 < len(args):
             if _INTERPRETER_FIEFD_TENDCF_RE.search(args[k + 1]):
+                return "python -c fiefd/tendcf"
+        else:
+            m_c = re.fullmatch(r"-[A-Za-z]*?c(.+)", a, re.S)
+            if m_c and _INTERPRETER_FIEFD_TENDCF_RE.search(m_c.group(1)):
                 return "python -c fiefd/tendcf"
     return None
 
@@ -2027,7 +2034,7 @@ def _runner_fiefd_tendcf_hit(runner: str, args: List[str]) -> Optional[str]:
 
 # Tool names and non-path card text belonging to fiefd/tendcf consent or privileged convergence (fiefd docs/04 §4.1, P6).
 _FIEFD_TENDCF_TOOL_RE = re.compile(r"(?:^|[^a-z0-9])(?:tendcf(?:-validate|-agent)?|fiefd?)(?:$|[^a-z0-9])", re.I)
-_FIEF_CAMEL_TOOL_RE = re.compile(r"(?:^|[^A-Za-z0-9])fief(?:$|[^a-z0-9])")
+_FIEF_CAMEL_TOOL_RE = re.compile(r"(?:^|[^A-Za-z0-9])[Ff]ief(?:$|[^a-z0-9])|(?<=[a-z0-9])Fief(?:$|[^a-z0-9])")
 _CONSENT_ACTIONS = (
     r"(?:consent|approv(?:al|e)|baseline|see-and-refuse|validator(?:-held)?|"
     r"apply|activat(?:e|ion)|converg(?:e|ence)|rollback|adopt|capsule|enforc(?:e|ement))"
