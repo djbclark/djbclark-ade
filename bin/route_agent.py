@@ -418,6 +418,40 @@ def _parse_repo_scoped(routing: dict[str, Any]) -> dict[str, RepoScope]:
     return out
 
 
+@dataclass(frozen=True)
+class KeeperReserve:
+    pools: frozenset[str]
+    min_headroom: float
+    model_families: tuple[str, ...]
+    separate_roles: frozenset[str]
+
+
+def _parse_keeper_reserve(routing: dict[str, Any]) -> KeeperReserve | None:
+    reserved = routing.get("reserved_pools", {})
+    if not isinstance(reserved, dict) or reserved.keys() - {"keeper"}:
+        raise ValueError("routing.reserved_pools must be a table with only the keeper key")
+    pools = reserved.get("keeper", [])
+    if not isinstance(pools, list) or not all(isinstance(p, str) and p.strip() for p in pools):
+        raise ValueError("routing.reserved_pools.keeper must be a list of non-empty pool names")
+    if not pools:
+        return None
+    cap = routing.get("keeper_low_bid", {})
+    if not isinstance(cap, dict) or cap.keys() - {"min_headroom", "model_families", "separate_roles"}:
+        raise ValueError("invalid routing.keeper_low_bid keys")
+    floor = cap.get("min_headroom", 60.0)
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 15 < floor <= 100:
+        raise ValueError("routing.keeper_low_bid.min_headroom must be above 15 and at most 100")
+    families = cap.get("model_families", ["sonnet", "haiku"])
+    if not isinstance(families, list) or not all(f in ("sonnet", "haiku") for f in families):
+        raise ValueError("routing.keeper_low_bid.model_families may only contain sonnet and haiku")
+    roles = cap.get("separate_roles", ["techno-euphora-lead"])
+    if not isinstance(roles, list) or not all(
+            isinstance(role, str) and role.strip() and role != "keeper" for role in roles):
+        raise ValueError("routing.keeper_low_bid.separate_roles must contain non-keeper role names")
+    return KeeperReserve(frozenset(pools), float(floor), tuple(families),
+                         frozenset(roles) | {"thought-thread"})
+
+
 def load_policy(path: Path | str) -> dict[str, Any]:
     """Parse and validate config/routing.toml (or ROUTING_POLICY).
 
@@ -547,7 +581,7 @@ def apply_policy(data: dict[str, Any]) -> None:
     global CALIBRATE_SUGGEST_WORSE_BELOW
     global CALIBRATE_SUGGEST_WORSE_DELTA, CALIBRATE_SUGGEST_BETTER_ABOVE
     global CALIBRATE_SUGGEST_BETTER_DELTA
-    global LEAD_FABLE_ALLOWED, CANARY_POOLS
+    global LEAD_FABLE_ALLOWED, CANARY_POOLS, KEEPER_RESERVE
 
     POLICY = data
     try:
@@ -561,6 +595,7 @@ def apply_policy(data: dict[str, Any]) -> None:
         if not isinstance(canary, list) or not all(isinstance(p, str) and p for p in canary):
             raise ValueError("routing.canary_pools must be a list of non-empty pool names")
         CANARY_POOLS = frozenset(canary)
+        KEEPER_RESERVE = _parse_keeper_reserve(routing)
         BURN_FIRST_MIN = float(routing["burn_first_min"])
         BURN_FIRST_BONUS = float(routing["burn_first_bonus"])
         BURN_FIRST_WASTE_MIN = float(routing["burn_first_waste_min"])
@@ -706,6 +741,11 @@ def policy_public() -> dict[str, Any]:
             "repo_scoped": {n: {"repos": sorted(v.repos), "min_headroom": v.min_headroom}
                             for n, v in sorted(REPO_SCOPED.items())},
             "aliases": dict(ALIASES),
+            **({"reserved_pools": {"keeper": sorted(KEEPER_RESERVE.pools)},
+                "keeper_low_bid": {"min_headroom": KEEPER_RESERVE.min_headroom,
+                                   "model_families": list(KEEPER_RESERVE.model_families),
+                                   "separate_roles": sorted(KEEPER_RESERVE.separate_roles)}}
+               if KEEPER_RESERVE else {}),
         },
         "calibrate": {
             "min_outcomes": CALIBRATE_MIN_OUTCOMES,
@@ -768,6 +808,10 @@ def policy_markdown() -> str:
     lines += ["", "## Gates and caps", ""]
     lines.append("| key | value |")
     lines.append("|---|---|")
+    if KEEPER_RESERVE:
+        lines.append(f"| keeper reserved pools | {', '.join(sorted(KEEPER_RESERVE.pools))} |")
+        lines.append(f"| keeper low-bid floor | {KEEPER_RESERVE.min_headroom:g}% |")
+        lines.append(f"| keeper low-bid families | {', '.join(KEEPER_RESERVE.model_families)} |")
     d = POLICY["dispatch"]
     lines.append(f"| routing.never_route | {', '.join(sorted(NEVER_ROUTE))} |")
     scoped = "; ".join(f"{n}: {', '.join(sorted(v.repos))} only" + (f", >= {v.min_headroom:g}% left" if v.min_headroom else "")
@@ -2752,7 +2796,7 @@ class Choice:
     model: str = ""                 # "<model> [--effort L]" for paseo run --thinking
     kind: str = ""                  # recorded as --label ade.kind=… on paseo run
     placement: Placement | None = None   # set by `plan` / `adjust`; None (the single-slice `route`) = a bare launch template
-    skipped: list[str] = field(default_factory=list)   # pools passed over for lacking a model profile for `kind` (rt-bulk)
+    skipped: list[str] = field(default_factory=list)   # profile and keeper-reservation refusals
     barred: list[str] = field(default_factory=list)    # pools `candidate_block` refused (never_route, repo scope, Pi acceptance), with why
     model_note: str = ""            # how a model family resolved (hold, state fallback, unresolved); empty for a literal id
 
@@ -3440,6 +3484,57 @@ def fallback_block(svc: Service, kind: str, quota: dict[str, Any], *, services: 
             f"{', '.join(ok)} can take --kind {kind} now; use it only when one is short of quota")
 
 
+def keeper_low_bid(
+    kind: str, quota: dict[str, Any], services: list[Service], role: str | None,
+) -> tuple[dict[str, str], set[str]]:
+    """Return reservation refusals and services eligible for a capped bid."""
+    reserve = KEEPER_RESERVE
+    if reserve is None:
+        return {}, set()
+    reserved = shared_pool_peers(reserve.pools, _known_services(quota))
+    blocked: dict[str, str] = {}
+    capped: set[str] = set()
+    for svc in services:
+        if kind not in svc.good_at:
+            continue
+        if svc.name not in reserved:
+            if role == "keeper":
+                blocked[svc.name] = f"{svc.name}: outside keeper's reserved pools"
+            continue
+        if role == "keeper":
+            continue
+        label = f"{svc.name}: keeper-reserve low-bid cap"
+        model = svc.models.get(kind, "").partition(" ")[0]
+        if role in reserve.separate_roles:
+            blocked[svc.name] = f"{label} excludes the {role} seat from the keeper pool"
+        elif kind in ("judgment", "frontier") or not any(
+            model == family or re.fullmatch(rf"claude-{family}-[0-9]+(?:[.-][0-9]+)*", model)
+            for family in reserve.model_families
+        ):
+            blocked[svc.name] = f"{label} rules out {kind} profile ({model or 'no model'})"
+        else:
+            # A peer's own reading can be tighter than its parent's, but it cannot raise the pool's headroom.
+            rows = [quota.get(name) or {} for name in (svc.name, svc.shares_pool) if name]
+            readings = [_pct(value) for info in rows
+                        for value in (info.get("remaining"), *(info.get("windows") or {}).values())]
+            ages = [_clean_age(info.get("age_s")) for info in rows]
+            floor = reserve.min_headroom
+            if None in readings or any(age is None or age > STALE_SOFT for age in ages):
+                blocked[svc.name] = f"{label} needs fresh headroom in every window (floor {floor:g}%)"
+            elif (left := min(readings)) < floor:
+                blocked[svc.name] = f"{label}: {left:g}% headroom is below the {floor:g}% floor"
+            else:
+                capped.add(svc.name)
+    return blocked, capped
+
+
+def keeper_skip_notes(kind: str, quota: dict[str, Any], role: str | None) -> list[str]:
+    if KEEPER_RESERVE is None:
+        return []
+    blocked, _ = keeper_low_bid(kind, quota, list(discover(quota)), role)
+    return list(blocked.values())
+
+
 def route(kind: str, *, quota: dict[str, Any] | None = None,
           min_headroom: float = 15.0,
           exclude: frozenset[str] | set[str] = frozenset(),
@@ -3475,14 +3570,16 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
     excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
-    best = quality_best(kind, services, frozenset(excluded) | barred.keys(), quota,
+    keeper_blocked, capped = keeper_low_bid(kind, quota, services, role)
+    best = quality_best(kind, services, excluded | barred.keys() | keeper_blocked.keys(), quota,
                         need_profile=need_profile, role_allowed=role_allowed)
     gap = QUALITY_MAX_RANK_GAP.get(kind)
-    by_name = {s.name: s for s in services}
+    by_name = {s.name: s for s in services if s.name not in keeper_blocked}
 
     scored: list[tuple[float, Service, float | None, list[str]]] = []
-    skipped: list[str] = []
+    skipped = [why for name, why in keeper_blocked.items() if name not in excluded and name not in avoid]
     barred_list: list[str] = []            # barred pools are named in Choice.barred and never re-open the unprofiled retry below
+    missing_profile = False
     profiled = False                       # some pool that can take `kind` has a model profile (headroom aside)
     for svc in services:
         if not svc.eligible(kind, quota, role_allowed=role_allowed):
@@ -3490,11 +3587,14 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if svc.name in barred:
             barred_list.append(barred[svc.name])   # never_route, repo scope or Pi acceptance: no candidate, does not make the kind "profiled"
             continue
+        if svc.name in keeper_blocked:
+            continue
         has_profile = bool(svc.models.get(kind))
         profiled = profiled or has_profile     # counted before exclude/avoid: a full, held or disabled profiled pool still queues
         if svc.name in excluded or svc.name in avoid:
             continue
         if need_profile and not has_profile:
+            missing_profile = True
             skipped.append(f"{svc.name}: no model profile for {kind}")
             continue
         if kind != "api-only" and not service_ready(svc):
@@ -3525,6 +3625,9 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
             pressure = (100.0 - remaining) * weight / 10.0
         rank = svc.rank_for(kind) + pressure
         tags: list[str] = []
+        if svc.name in capped:
+            tags.append(f"keeper-reserve low-bid cap: {KEEPER_RESERVE.min_headroom:g}% floor, "
+                        f"{svc.models[kind].split()[0]}")
         # A frontier slice is not spent to burn idle quota on a pool outside `frontier_models` (Neon r3, Carbon r4, cursor-grok r6): the
         # bonus (4.0) would lift it above the Astra/Fable tier the policy calls frontier (adversary PR 899 MED-1, 2026-11-21)
         burn_bonus_ok = not _frontier_slice_only(svc, kind)
@@ -3563,7 +3666,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         scored.append((rank, svc, remaining, tags))
 
     if not scored:
-        if need_profile and skipped and not profiled:
+        if need_profile and missing_profile and not profiled:
             # NO pool that can take the kind has a profile: an unprofiled one stays reachable, placeholder and warning intact.
             # A profiled pool that is merely full queues the slice instead (a placeholder line would only be blocked)
             return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude,
@@ -4554,7 +4657,7 @@ def main(argv: list[str] | None = None) -> int:
                    "never read for the never_route / repo scope, which follows --cwd")
     r.add_argument("--cwd", help="the directory the slice works in (a repo checkout or worktree): its repository decides [routing.repo_scoped] "
                    "and, without --repo, [dispatch.repo_overrides] (default: the caller's cwd)")
-    r.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
+    r.add_argument("--role", default=None, help="agent role for keeper reservations and per-role substrate constraints (e.g. keeper or thought-thread)")
     r.add_argument("--brief", help="the slice's brief file (accepted and ignored since 2026-11-06, when the "
                    "Jev shadow ask was removed)")
     pl = sub.add_parser("plan", help="assign a wave of slice kinds to services now")
@@ -4570,7 +4673,7 @@ def main(argv: list[str] | None = None) -> int:
                     "siblings; repeatable")
     pl.add_argument("--min-headroom", type=float, default=15.0)
     pl.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
-    pl.add_argument("--role", default=None, help="optional agent role label for per-role Pi pool grants and substrate constraints (config/pi-pool-acceptance.toml)")
+    pl.add_argument("--role", default=None, help="agent role for keeper reservations and per-role substrate constraints (e.g. keeper or thought-thread)")
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
@@ -4672,7 +4775,7 @@ def main(argv: list[str] | None = None) -> int:
                             "model": c.model if c else None,
                             "dispatch": c.dispatch if c else None,
                             "dispatch_warnings": c.dispatch_warnings if c else [],
-                            "skipped": c.skipped if c else [],
+                            "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role),
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
                             "model_note": c.model_note if c else "",
                             "remaining": c.remaining if c else None,
@@ -4694,6 +4797,8 @@ def main(argv: list[str] | None = None) -> int:
                 if c is None:
                     print(f"{i}. {k:10} -> (none: {unrouted_why(k, quota, skip)}; "
                           "re-plan at the next boundary)")
+                    for note in keeper_skip_notes(k, quota, args.role):
+                        print(f"   skipped {note}")
                 else:
                     rem = "" if c.remaining is None else f" {c.remaining:.0f}% left"
                     print(f"{i}. {k:10} -> {c.service.name}{rem}  [{c.service.cli}]"
@@ -4874,7 +4979,8 @@ def main(argv: list[str] | None = None) -> int:
     if choice is None:
         print(json.dumps({"kind": args.kind, "service": None,
                           "reason": unrouted_why(args.kind, quota, operator_disabled()),
-                          "skipped": profile_skips(args.kind, quota, operator_disabled()),
+                          "skipped": (profile_skips(args.kind, quota, operator_disabled())
+                                      + keeper_skip_notes(args.kind, quota, args.role)),
                           "barred": barred_notes(args.kind, quota, scope_repo_of(args), role=args.role)}))
         return 1
     if args.json:
@@ -4896,6 +5002,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  dispatch: {choice.dispatch}")
         if choice.model_note:
             print(f"  model: {choice.model_note}")
+        if KEEPER_RESERVE:
+            for note in choice.skipped:
+                print(f"  skipped {note}")
         if choice.alternatives:
             print(f"  alternatives: {', '.join(choice.alternatives)}")
     return 0

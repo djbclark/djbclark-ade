@@ -116,6 +116,17 @@ never_route = ["hermes", "clinepass", "go", "antigravity", "alibaba", "devin", "
 # Go pool). The retired TUIs have no alias: they are `never_route` above.
 aliases = { claude-agent-teams = "claude", openclaude = "claude", opencode = "opencode-go", kimi = "opencode-go" }
 
+# The keeper and thought-thread seats must use separate quota pools (#1209).
+[routing.reserved_pools]
+keeper = ["claude"]
+
+# Transient workers may use a reserved pool with fresh headroom at or above this floor.
+# An Opus or frontier profile is skipped; a Sonnet or Haiku profile keeps its model.
+[routing.keeper_low_bid]
+min_headroom = 60.0
+model_families = ["sonnet", "haiku"]
+separate_roles = ["techno-euphora-lead"]
+
 # Repo scope: a pool named here is a candidate ONLY for a slice whose --cwd resolves (git origin remote name, else the
 # git common dir's parent; `repo_of`) to one of its `repos`, lower case. It overrides `never_route` for that pool and nothing
 # else: the Pi pool acceptance (config/pi-pool-acceptance.toml) and the quota gates still apply. Fail closed: a cwd whose
