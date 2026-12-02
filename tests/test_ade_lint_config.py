@@ -1,0 +1,533 @@
+"""bin/ade-lint, the config module (`lib/ade_lint/lang_config.py`): file selection, JSON/JSONC/TOML/YAML syntax,
+missing-parser handling, and hostile inputs (bombs, deep nesting, unsafe YAML tags, control chars, FIFOs, symlinks).
+
+No network. Uses only temporary git repos and in-process parsers (plus an optional check under Apple Python 3.9
+when present).
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from ade_lint import core, lang_config  # noqa: E402 - needs the sys.path line above
+
+GIT = shutil.which("git")
+
+
+def _load():
+    loader = importlib.machinery.SourceFileLoader("ade_lint_cli", str(ROOT / "bin" / "ade-lint"))
+    spec = importlib.util.spec_from_loader("ade_lint_cli", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _lint(repo: Path, *argv: str) -> int:
+    return _load().main(["--lang", "config", "--repo", str(repo), *argv])
+
+
+def _git(repo: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run([GIT, "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+
+def make_repo(path: Path, files: dict[str, str | bytes]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    for rel, content in files.items():
+        f = path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            f.write_bytes(content)
+        else:
+            f.write_text(content, encoding="utf-8")
+    _git(path, "add", "-A")
+    return path
+
+
+# ── Selection and explicit exclusions ──────────────────────────────────────────────────────────
+
+
+def test_select_config_files_and_explicit_lockfile_exclusions(tmp_path):
+    tracked = [
+        "a.json",
+        "b.jsonc",
+        "c.toml",
+        "d.yml",
+        "e.yaml",
+        ".github/workflows/ci.yml",
+        "sub/UPPER.YAML",
+        "skills-lock.json",  # not in EXCLUDED_LOCKFILES: must NOT be excluded by guess
+        "my-lock.toml",
+        "package-lock.json",
+        "web/package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "notes.txt",
+        "script.py",
+        "a.json.bak",
+    ]
+    selected = lang_config.select(tmp_path, tracked)
+    assert selected == [
+        "a.json",
+        "b.jsonc",
+        "c.toml",
+        "d.yml",
+        "e.yaml",
+        ".github/workflows/ci.yml",
+        "sub/UPPER.YAML",
+        "skills-lock.json",
+        "my-lock.toml",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rel", "want"),
+    [
+        ("data.json", "json"),
+        ("sub/my-tsconfig.json", "json"),
+        (".vscode/nested/settings.json", "json"),
+        ("settings.jsonc", "jsonc"),
+        ("tsconfig.json", "jsonc"),
+        ("packages/app/tsconfig.build.json", "jsonc"),
+        ("jsconfig.json", "jsonc"),
+        ("jsconfig.test.json", "jsonc"),
+        ("devcontainer.json", "jsonc"),
+        (".devcontainer/devcontainer.json", "jsonc"),
+        (".oxlintrc.json", "jsonc"),
+        (".vscode/settings.json", "jsonc"),
+        ("sub/.vscode/launch.json", "jsonc"),
+        ("pyproject.toml", "toml"),
+        (".github/workflows/test.yml", "yaml"),
+        ("config.YAML", "yaml"),
+        ("package-lock.json", None),
+        ("sub/pnpm-lock.yaml", None),
+        ("readme.md", None),
+    ],
+)
+def test_file_kind_classification(rel, want):
+    assert lang_config.file_kind(rel) == want
+
+
+def test_list_and_null_list_only_tracked_regular_files(tmp_path, capsys):
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "ok.json": '{"a": 1}\n',
+            "package-lock.json": "{not valid json",
+            ".github/workflows/ci.yml": "on: push\n",
+            "pyproject.toml": "[project]\nname = 'x'\n",
+        },
+    )
+    (repo / "untracked.json").write_text("{broken", encoding="utf-8")
+    os.symlink(repo / "ok.json", repo / "link.json")
+    _git(repo, "add", "link.json")
+
+    assert _lint(repo, "--list") == core.CLEAN
+    assert capsys.readouterr().out.splitlines() == [
+        "config\t.github/workflows/ci.yml",
+        "config\tok.json",
+        "config\tpyproject.toml",
+    ]
+
+    assert _lint(repo, "--list", "--null") == core.CLEAN
+    assert capsys.readouterr().out == (
+        "config\t.github/workflows/ci.yml\0"
+        "config\tok.json\0"
+        "config\tpyproject.toml\0"
+    )
+
+
+# ── JSON and JSONC ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_valid_json_and_jsonc_pass(tmp_path, capsys):
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "plain.json": '{"a": [1, true, null, "/* not comment */", "// also string"]}\n',
+            "bom.json": b'\xef\xbb\xbf{"ok": true}\n',
+            "ext.jsonc": (
+                "// line comment\n"
+                "{\n"
+                "  /* multi-line\n"
+                "     block comment */\n"
+                '  "url": "https://example.com/*x*/",\n'
+                '  "esc": "quote \\" // still string",\n'
+                '  "slash": "end\\\\", // real comment\n'
+                '  "items": [1, 2, /* trailing */],\n'
+                "}\n"
+            ),
+            "tsconfig.json": '{\n  // ts comment\n  "compilerOptions": { "strict": true, },\n}\n',
+            ".devcontainer/devcontainer.json": '{\n  /* devcontainer */\n  "name": "box",\n}\n',
+            ".vscode/settings.json": '{\n  "editor.tabSize": 2,\n}\n',
+            ".oxlintrc.json": '{\n  // oxlint\n  "categories": {},\n}\n',
+        },
+    )
+    assert _lint(repo) == core.CLEAN
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "7 file(s), clean" in err
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "want_loc"),
+    [
+        ("trailing.json", '{"a": 1,}\n', "trailing.json:1:8:"),
+        ("comment.json", "// no comments in strict json\n{}\n", "comment.json:1:1:"),
+        ("empty.json", "   \n", "empty.json:2:1:"),
+        ("bad_token.json", '{\n  "a": broken\n}\n', "bad_token.json:2:8:"),
+        ("dup.json", '{"a": 1, "a": 2}\n', "dup.json:0:0:"),
+        ("nan.json", '{"a": NaN}\n', "nan.json:0:0:"),
+        ("inf.json", '{"a": Infinity}\n', "inf.json:0:0:"),
+        ("neg_inf.json", '{"a": -Infinity}\n', "neg_inf.json:0:0:"),
+        ("unterm.jsonc", '{\n  /* unclosed\n  "a": 1\n}\n', "unterm.jsonc:2:3:"),
+        ("leading_comma.jsonc", "[,]\n", "leading_comma.jsonc:1:2:"),
+        ("obj_comma.jsonc", "{,}\n", "obj_comma.jsonc:1:2:"),
+        ("double_comma.jsonc", "[1,,]\n", "double_comma.jsonc:1:4:"),
+        ("colon_comma.jsonc", '{"a":,}\n', "colon_comma.jsonc:1:6:"),
+        ("dup.jsonc", '{"a": 1, /* c */ "a": 2,}\n', "dup.jsonc:0:0:"),
+        ("nan.jsonc", '{"a": NaN,}\n', "nan.jsonc:0:0:"),
+    ],
+)
+def test_invalid_json_and_jsonc_findings(tmp_path, capsys, name, content, want_loc):
+    repo = make_repo(tmp_path / "repo", {name: content})
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out
+    assert want_loc in out
+
+
+def test_jsonc_preserves_line_and_col_after_multiline_comment(tmp_path, capsys):
+    content = (
+        "{\n"
+        "  /* line 2\n"
+        "     line 3\n"
+        "     line 4 */\n"
+        '  "ok": 1,\n'
+        '  "bad": nope\n'
+        "}\n"
+    )
+    repo = make_repo(tmp_path / "repo", {"tsconfig.json": content})
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("tsconfig.json:6:10:")
+
+
+def test_invalid_utf8_is_a_finding(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo", {"bad.json": b'{"a": "\xff\xfe"}\n'})
+    assert _lint(repo) == core.FINDINGS
+    assert "bad.json:1:1: invalid UTF-8" in capsys.readouterr().out
+
+
+# ── TOML ───────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_valid_toml_including_tricky_strings(tmp_path, capsys):
+    content = (
+        "# comment with [[[[[[[[[[[[[[[[[[[[[[[\n"
+        'title = "brackets [[[[ in string \\" still string"\n'
+        "literal = 'brackets {{{{ in literal string'\n"
+        'multi_basic = """\n'
+        '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\n'
+        'escaped \\""" still inside\n'
+        'trailing quotes """""\n'
+        "multi_lit = '''\n"
+        "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\n"
+        "'''''\n"
+        "\n"
+        "[[items]]\n"
+        'name = "one"\n'
+    )
+    repo = make_repo(tmp_path / "repo", {"ok.toml": content, "empty.toml": ""})
+    assert _lint(repo) == core.CLEAN
+    assert capsys.readouterr().out == ""
+
+
+def test_invalid_toml_reports_location(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo", {"bad.toml": "a = 1\nb = [\n"})
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("bad.toml:")
+    assert ": " in out
+
+
+def test_toml_duplicate_key_is_finding(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo", {"dup.toml": "a = 1\na = 2\n"})
+    assert _lint(repo) == core.FINDINGS
+    assert "dup.toml:2:" in capsys.readouterr().out
+
+
+def test_toml_error_location_handles_py311_style_message():
+    class FakeOldTOMLDecodeError(ValueError):
+        pass
+
+    err = FakeOldTOMLDecodeError("Expected '=' after a key in a key/value pair (at line 4, column 7)")
+    assert lang_config._toml_error_location(err, "a\nb\nc\nd\n") == (
+        4,
+        7,
+        "Expected '=' after a key in a key/value pair",
+    )
+    eof_err = FakeOldTOMLDecodeError("Invalid value (at end of document)")
+    assert lang_config._toml_error_location(eof_err, "a = 1\nb = [\n") == (
+        2,
+        1,
+        "Invalid value (at end of document)",
+    )
+
+
+def test_missing_tomllib_returns_no_tool_and_still_checks_json(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(lang_config, "_load_tomllib", lambda: None)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "bad.json": "{broken",
+            "cfg.toml": "a = 1\n",
+        },
+    )
+    assert _lint(repo) == core.NO_TOOL
+    out, err = capsys.readouterr()
+    assert "bad.json:1:2:" in out
+    assert "Python 3.11" in err
+    assert "1 of 2 file(s) checked" in err
+
+
+def test_missing_tomllib_does_not_affect_json_only_repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(lang_config, "_load_tomllib", lambda: None)
+    monkeypatch.setattr(lang_config, "_load_pyyaml", lambda: None)
+    repo = make_repo(tmp_path / "repo", {"ok.json": '{"a": 1}\n'})
+    assert _lint(repo) == core.CLEAN
+
+
+# ── YAML ───────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_valid_yaml_single_multi_anchors_merge_and_distinct_key_types(tmp_path, capsys):
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "empty.yml": "# only a comment\n",
+            "workflow.yml": "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "multidoc.yaml": "---\na: 1\n---\nb: 2\n",
+            "merge.yml": "base: &base\n  a: 1\n  b: 2\nchild:\n  <<: *base\n  a: 3\n",
+            "types.yml": "1: int_key\ntrue: bool_key\n",
+            "multidoc_anchors.yml": "---\na: &a [1, 2]\nb: *a\n---\nc: &a [3, 4]\nd: *a\n",
+        },
+    )
+    assert _lint(repo) == core.CLEAN
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "want_prefix"),
+    [
+        ("syntax.yml", "a: [1, 2\n", "syntax.yml:2:1:"),
+        ("tabs.yml", "a:\n\tb: 1\n", "tabs.yml:2:1:"),
+        ("dup.yml", "a: 1\nb: 2\na: 3\n", "dup.yml:3:1:"),
+        ("dup_merge.yml", "b: &b\n  x: 1\nc:\n  <<: *b\n  <<: *b\n", "dup_merge.yml:5:3:"),
+        ("undef_alias.yml", "a: *missing\n", "undef_alias.yml:1:4:"),
+    ],
+)
+def test_invalid_yaml_findings(tmp_path, capsys, name, content, want_prefix):
+    repo = make_repo(tmp_path / "repo", {name: content})
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out
+    assert want_prefix in out
+
+
+def test_missing_pyyaml_returns_no_tool_and_still_checks_json_and_toml(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(lang_config, "_load_pyyaml", lambda: None)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "ok.json": '{"a": 1}\n',
+            "bad.toml": "a = [\n",
+            "ci.yml": "on: push\n",
+        },
+    )
+    assert _lint(repo) == core.NO_TOOL
+    out, err = capsys.readouterr()
+    assert "bad.toml:" in out
+    assert "PyYAML is not installed" in err
+    assert "2 of 3 file(s) checked" in err
+
+
+# ── Hostile inputs & security ──────────────────────────────────────────────────────────────────
+
+
+def test_hostile_yaml_python_tags_never_execute(tmp_path, capsys):
+    marker = tmp_path / "pwned_marker"
+    payload = (
+        f"!!python/object/apply:pathlib.Path ['{marker}']\n"
+    )
+    payload_os = (
+        f"a: !!python/object/apply:os.system ['touch {marker}']\n"
+    )
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "exec1.yml": payload,
+            "exec2.yaml": payload_os,
+        },
+    )
+    assert _lint(repo) == core.FINDINGS
+    assert not marker.exists()
+    out = capsys.readouterr().out
+    assert "exec1.yml:1:1:" in out
+    assert "exec2.yaml:1:4:" in out
+
+
+def test_hostile_yaml_billion_laughs_stopped_fast(tmp_path, capsys):
+    lines = ["a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"]
+    for prev, cur in zip("abcdefgh", "bcdefghi"):
+        refs = ", ".join(f"*{prev}" for _ in range(10))
+        lines.append(f"{cur}: &{cur} [{refs}]")
+    bomb = "\n".join(lines) + "\n"
+    repo = make_repo(tmp_path / "repo", {"bomb.yml": bomb})
+
+    t0 = time.monotonic()
+    rc = _lint(repo)
+    elapsed = time.monotonic() - t0
+
+    assert rc == core.FAILED
+    assert elapsed < 2.0
+    out = capsys.readouterr().out
+    assert "bomb.yml:" in out
+    assert "alias expansion exceeds limit" in out
+
+
+def test_hostile_yaml_cyclic_anchor_refused(tmp_path, capsys):
+    repo = make_repo(tmp_path / "repo", {"cycle.yml": "a: &a\n  - 1\n  - *a\n"})
+    assert _lint(repo) == core.FAILED
+    out = capsys.readouterr().out
+    assert "cycle.yml:3:5:" in out
+    assert "cyclic YAML anchor" in out
+
+
+def test_hostile_yaml_alias_nesting_bomb_refused(tmp_path, capsys):
+    half = lang_config.MAX_NESTING // 2 + 5
+    anchor_def = "deep: &deep " + "[" * half + "1" + "]" * half + "\n"
+    alias_use = "outer: " + "[" * half + "*deep" + "]" * half + "\n"
+    repo = make_repo(tmp_path / "repo", {"alias_deep.yml": anchor_def + alias_use})
+    assert _lint(repo) == core.FAILED
+    out = capsys.readouterr().out
+    assert "alias_deep.yml:2:" in out
+    assert "nesting depth via alias exceeds limit" in out
+
+
+def test_hostile_deep_nesting_refused_in_all_formats(tmp_path, capsys):
+    too_deep = lang_config.MAX_NESTING + 40
+    deep_block_yaml = "".join(" " * (2 * i) + f"k{i}:\n" for i in range(too_deep)) + " " * (2 * too_deep) + "1\n"
+    deep_dotted_toml = ".".join(f"k{i}" for i in range(too_deep)) + " = 1\n"
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "deep.json": "[" * 500 + "]" * 500,
+            "deep.jsonc": "/* c */\n" + "[" * 500 + "]" * 500,
+            "deep_arr.toml": "a = " + "[" * 500 + "]" * 500 + "\n",
+            "deep_dot.toml": deep_dotted_toml,
+            "deep_flow.yml": "[" * 500 + "]" * 500 + "\n",
+            "deep_block.yml": deep_block_yaml,
+        },
+    )
+    assert _lint(repo) == core.FAILED
+    out = capsys.readouterr().out
+    for name in ("deep.json", "deep.jsonc", "deep_arr.toml", "deep_dot.toml", "deep_flow.yml", "deep_block.yml"):
+        assert f"{name}:" in out
+        assert "nesting depth exceeds limit" in out
+
+
+def test_hostile_oversized_file_refused_without_stopping_others(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(lang_config, "MAX_FILE_BYTES", 256)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "huge.json": '{"pad": "' + ("x" * 1024) + '"}\n',
+            "ok.json": '{"a": 1}\n',
+        },
+    )
+    assert _lint(repo) == core.FAILED
+    out, err = capsys.readouterr()
+    assert "huge.json:0:0: file exceeds size limit (256 bytes)" in out
+    assert "1 of 2 file(s) checked" in err
+
+
+def test_control_characters_cleaned_in_paths_and_messages(tmp_path, capsys):
+    # Duplicate key with ANSI ESC, BEL, and injected GitHub workflow command newline.
+    evil_key = "k\\u001b[31m\\u0007\\n::error::spoof"
+    content = f'{{"{evil_key}": 1, "{evil_key}": 2}}\n'
+    weird_name = "bad\x1b[31m\x07\n::error::fake.json"
+    repo = make_repo(tmp_path / "repo", {weird_name: content})
+
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 1
+    assert "\x1b" not in out
+    assert "\x07" not in out
+    assert "bad?[31m??::error::fake.json:0:0:" in lines[0]
+
+
+def test_direct_check_refuses_symlink_and_fifo_without_blocking(tmp_path, capsys):
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"secret": true}\n', encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    os.symlink(outside, work / "link.json")
+    os.mkfifo(work / "pipe.json")
+
+    t0 = time.monotonic()
+    rc = lang_config.check(work, ["link.json", "pipe.json"])
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 2.0
+    assert isinstance(rc, core.Checked)
+    assert rc == core.Checked(core.FAILED, 0)
+    out = capsys.readouterr().out
+    assert "link.json:0:0: refused symlink" in out
+    assert "pipe.json:0:0: not a regular file" in out
+
+
+def test_direct_check_unreadable_file_is_failed(tmp_path, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores chmod 0o000")
+    work = tmp_path / "work"
+    work.mkdir()
+    secret = work / "nope.json"
+    secret.write_text('{"a": 1}\n', encoding="utf-8")
+    secret.chmod(0o000)
+    try:
+        rc = lang_config.check(work, ["nope.json"])
+    finally:
+        secret.chmod(0o600)
+    assert rc == core.Checked(core.FAILED, 0)
+    assert "nope.json:0:0:" in capsys.readouterr().out
+
+
+# ── Python 3.9 compatibility check ─────────────────────────────────────────────────────────────
+
+
+def test_apple_python39_can_run_config_on_json_repo(tmp_path):
+    py39 = Path("/usr/bin/python3")
+    if not py39.exists():
+        pytest.skip("/usr/bin/python3 not present")
+    repo = make_repo(tmp_path / "repo", {"ok.json": '{"a": 1}\n', "tsconfig.json": '{/* c */ "x": 1,}\n'})
+    proc = subprocess.run(
+        [str(py39), str(ROOT / "bin" / "ade-lint"), "--lang", "config", "--repo", str(repo)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == core.CLEAN, proc.stderr
