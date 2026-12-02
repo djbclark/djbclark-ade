@@ -93,3 +93,14 @@ strategy = "merge"
 compatibility_group = "pi-runtime"
 catalog_ids = ["pi-goal"]
 required_features = ["continuation-pacing"]
+
+[[component]]
+id = "better-paseo"
+owner = "djbclark-ade"
+upstream = "https://github.com/RoundRedDot/better-paseo"
+fork = "https://github.com/frdminc/better-paseo"
+channel = "main"
+strategy = "merge"
+compatibility_group = "paseo-runtime"
+catalog_ids = ["paseo-plugin-better-paseo"]
+required_features = ["turn-reference-ids"]

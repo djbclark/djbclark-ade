@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Usage: ref [--dir DIR] [--skip-id ID]... <BOT>
+"""Usage: ref [--dir DIR] [--skip-id ID]... [--turn TURN_ID] <BOT>
        ref [--dir DIR] lookup <ID>
 
 Prints the next Ref line, e.g. "Ref: ADE-2s". One GLOBAL counter is shared by
@@ -16,16 +16,18 @@ copy without consuming real ids.
 
 issued.log is append-only. New lines are tab-separated:
 
-    <id>\t<BOT>\t<ISO-8601 timestamp with offset>\t<agent hint or empty>
+    <id>\t<BOT>\t<ISO-8601 timestamp with offset>\t<agent hint or empty>[\t<turn id>]
 
-Older 2-column lines (<id>\t<BOT>) must be left as-is.
+The optional 5th column (<turn id>, via --turn or REF_TURN_ID) binds a Ref to a
+specific turn (matching Better Paseo's turn-refs contract). Older 2-, 3-, and
+4-column lines must be left as-is.
 
 `ref lookup <ID>` is the read side: ID is "CLAUDE-74" or just "74" (base 36,
-case-insensitive). It prints the bot, the issue time and the agent hint from
-issued.log (a shared flock, never creating anything) and exits 1 when the id was
-never issued or, for the "BOT-id" form, was issued to a different bot. A Ref
-stores no post content, so lookup says who and when, not what. "lookup" is
-therefore a reserved word: it cannot be a bot name.
+case-insensitive). It prints the bot, the issue time, the agent hint, and (when
+recorded) the turn id from issued.log (a shared flock, never creating anything)
+and exits 1 when the id was never issued or, for the "BOT-id" form, was issued
+to a different bot. A Ref stores no post content, so lookup says who and when,
+not what. "lookup" is therefore a reserved word: it cannot be a bot name.
 """
 import fcntl
 import os
@@ -41,8 +43,8 @@ ET = ZoneInfo("America/New_York")
 DEFAULT_DIR = os.path.expanduser("~/.local/state/djbclark-ade/refs")
 DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 USAGE = (
-    "usage: ref [--dir DIR] [--skip-id ID] <BOT>  (prints next global base-36 Ref line)\n"
-    "       ref [--dir DIR] lookup <ID>           (ID: CLAUDE-74 or 74; who and when it was issued)"
+    "usage: ref [--dir DIR] [--skip-id ID] [--turn TURN_ID] <BOT>  (prints next global base-36 Ref line)\n"
+    "       ref [--dir DIR] lookup <ID>                            (ID: CLAUDE-74 or 74; who and when it was issued)"
 )
 
 
@@ -50,9 +52,14 @@ def normalize_bot(name: str) -> str:
     return name.upper().replace(" ", "").replace("-", "")
 
 
+def sanitize_field(value: str) -> str:
+    return re.sub(r"[\t\n\r\0]+", " ", value).strip()[:120]
+
+
 def parse_args(argv):
     d = os.environ.get("REFS_DIR") or DEFAULT_DIR
     skip_ids = set()
+    turn_id = None
     args = list(argv[1:])
     while args:
         if args[0] in ("--dir", "-d"):
@@ -76,22 +83,29 @@ def parse_args(argv):
                 sys.exit(f"ref: invalid --skip-id {val!r}")
             skip_ids.add(parsed[1])
             args = args[1:]
+        elif args[0] == "--turn":
+            if len(args) < 2:
+                sys.exit(USAGE)
+            turn_id, args = args[1], args[2:]
+        elif args[0].startswith("--turn="):
+            turn_id, args = args[0].split("=", 1)[1], args[1:]
         else:
             break
     if args and args[0].lower() == "lookup":
-        if skip_ids or len(args) != 2 or args[1].startswith("-"):
+        if skip_ids or turn_id is not None or len(args) != 2 or args[1].startswith("-"):
             sys.exit(USAGE)
-        return d, ("lookup", args[1]), skip_ids
+        return d, ("lookup", args[1]), skip_ids, ""
     if not args or args[0].startswith("-") or len(args) > 1:
         sys.exit(USAGE)
-    return d, normalize_bot(args[0]), skip_ids
+    raw_turn = turn_id if turn_id is not None else os.environ.get("REF_TURN_ID", "")
+    return d, normalize_bot(args[0]), skip_ids, sanitize_field(raw_turn)
 
 
 def agent_hint() -> str:
     for key in ("REF_AGENT", "PASEO_AGENT_ID", "AGENT_ID", "CURSOR_CONVERSATION_ID"):
         val = os.environ.get(key)
         if val and val.strip():
-            return re.sub(r"[\t\n\r]+", " ", val).strip()[:120]
+            return sanitize_field(val)
     return ""
 
 
@@ -140,8 +154,10 @@ def split_ref_id(text: str):
 
 
 def find_issued(d: str, ident: str):
-    """The issued.log fields for `ident` as (bot, time, hint), or None. Read-only: takes a
-    shared flock on an existing .lock (so it never sees a half-written line) and creates nothing."""
+    """The issued.log fields for `ident` as (bot, time, hint, turn), or None. Read-only: takes a
+    shared flock on an existing .lock (so it never sees a half-written line) and creates nothing.
+    When an adopted-ref binding row later appends a 5th <turn_id> column for the same id/bot,
+    preserves the original issue timestamp while merging non-empty agent/turn bindings."""
     log_path = os.path.join(d, "issued.log")
     lock_fd = None
     try:
@@ -157,6 +173,7 @@ def find_issued(d: str, ident: str):
                 time.sleep(0.05)
     except OSError:
         lock_fd = None  # no lock file means ref never ran here: the log read below says so
+    hit = None
     try:
         fd = os.open(log_path, os.O_RDONLY | os.O_NONBLOCK)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -166,13 +183,25 @@ def find_issued(d: str, ident: str):
             for line in log:
                 cols = line.rstrip("\n").split("\t")
                 if cols[0] == ident and len(cols) >= 2:
-                    return (cols[1], cols[2] if len(cols) > 2 else "", cols[3] if len(cols) > 3 else "")
+                    row_bot = cols[1]
+                    row_ts = cols[2] if len(cols) > 2 else ""
+                    row_hint = cols[3] if len(cols) > 3 else ""
+                    row_turn = cols[4] if len(cols) > 4 else ""
+                    if hit is None:
+                        hit = [row_bot, row_ts, row_hint, row_turn]
+                    elif row_bot == hit[0]:
+                        if not hit[1] and row_ts:
+                            hit[1] = row_ts
+                        if row_hint:
+                            hit[2] = row_hint
+                        if row_turn:
+                            hit[3] = row_turn
     except OSError:
         return None
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
-    return None
+    return tuple(hit) if hit is not None else None
 
 
 def lookup(d: str, text: str) -> int:
@@ -185,7 +214,7 @@ def lookup(d: str, text: str) -> int:
     if hit is None:
         print(f"ref lookup: id {ident} was never issued in {d}", file=sys.stderr)
         return 1
-    bot, ts, hint = hit
+    bot, ts, hint, turn = hit
     if want_bot and want_bot != bot:
         print(f"ref lookup: id {ident} was issued to {bot}, not {want_bot}", file=sys.stderr)
         return 1
@@ -193,11 +222,13 @@ def lookup(d: str, text: str) -> int:
     print(f"bot: {bot}")
     print(f"issued: {ts or 'unknown (old 2-column log line)'}")
     print(f"agent: {hint or 'none recorded'}")
+    if turn:
+        print(f"turn: {turn}")
     return 0
 
 
 def main() -> None:
-    d, bot, skip_ids = parse_args(sys.argv)
+    d, bot, skip_ids, turn_id = parse_args(sys.argv)
     if isinstance(bot, tuple):
         sys.exit(lookup(d, bot[1]))
     os.makedirs(d, exist_ok=True)
@@ -217,7 +248,8 @@ def main() -> None:
         ident = base36(n)
         atomic_write(count_path, str(n) + "\n")
         ts = datetime.now(ET).isoformat(timespec="seconds")
-        line = f"{ident}\t{bot}\t{ts}\t{agent_hint()}\n"
+        hint = agent_hint()
+        line = f"{ident}\t{bot}\t{ts}\t{hint}\t{turn_id}\n" if turn_id else f"{ident}\t{bot}\t{ts}\t{hint}\n"
         with open(log_path, "a") as log:
             log.write(line)
             log.flush()

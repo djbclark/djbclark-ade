@@ -105,3 +105,37 @@ def test_ref_skip_id_advances_counter_without_recording_excluded_id(tmp_path):
     # Rejects malformed --skip-id and --skip-id with lookup.
     assert run(["ref", "--skip-id", "bad id!", "CLAUDE"], e).returncode != 0
     assert run(["ref", "--skip-id", "1", "lookup", "2"], e).returncode != 0
+
+
+def test_ref_optional_turn_column_and_adopted_binding_row(tmp_path):
+    d = tmp_path / "refs"
+    e = env_with(d)
+    # 1. --turn writes 5th column and ref lookup prints turn:
+    r1 = run(["ref", "--turn", "turn-abc-123", "CLAUDE"], e)
+    assert r1.returncode == 0 and r1.stdout.strip() == "Ref: CLAUDE-1"
+    lines = (d / "issued.log").read_text().splitlines()
+    cols = lines[0].split("\t")
+    assert len(cols) == 5 and cols[0] == "1" and cols[1] == "CLAUDE" and cols[3] == "test-agent" and cols[4] == "turn-abc-123"
+    lk1 = run(["ref", "lookup", "CLAUDE-1"], e)
+    assert lk1.returncode == 0 and "turn: turn-abc-123" in lk1.stdout
+
+    # 2. REF_TURN_ID env var also writes 5th column (sanitizing control chars).
+    e_turn = dict(e, REF_TURN_ID="turn\twith\nws")
+    r2 = run(["ref", "CODEX"], e_turn)
+    assert r2.returncode == 0 and r2.stdout.strip() == "Ref: CODEX-2"
+    lk2 = run(["ref", "lookup", "2"], e)
+    assert lk2.returncode == 0 and "turn: turn with ws" in lk2.stdout
+
+    # 3. 4-column row followed by Better Paseo adopted-ref 5-column binding row preserves ts and merges turn.
+    r3 = run(["ref", "ADE"], e)
+    assert r3.returncode == 0 and r3.stdout.strip() == "Ref: ADE-3"
+    orig_lines = (d / "issued.log").read_text().splitlines()
+    assert len(orig_lines[2].split("\t")) == 4
+    with (d / "issued.log").open("a") as fh:
+        fh.write("3\tADE\t2026-12-01T22:00:00-05:00\ttest-agent\tturn-adopted-9\n")
+    lk3 = run(["ref", "lookup", "ADE-3"], e)
+    assert lk3.returncode == 0 and "turn: turn-adopted-9" in lk3.stdout
+    assert orig_lines[2].split("\t")[2] in lk3.stdout
+
+    # 4. --turn is rejected with lookup.
+    assert run(["ref", "--turn", "t1", "lookup", "1"], e).returncode != 0
