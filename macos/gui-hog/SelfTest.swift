@@ -212,7 +212,8 @@ func runSelfTest() -> Int32 {
     check(!g.allowed("row:never-drawn", now: 200.0), "a key that was never laid out is never allowed")
     g.keepOnly(["row:b"])
     check(g.allowed("row:b", now: 200.0) && !g.allowed("row:a", now: 200.0), "a group that left the screen is forgotten")
-    check(rowLayoutSig(row, index: 2, snap0) == rowLayoutSig(row, index: 2, snap0) && rowLayoutSig(row, index: 2, snap0) != rowLayoutSig(row, index: 3, snap0), "a row's layout signature changes with its position")
+    let sigAtTwo = rowLayoutSig(row, index: 2, snap0)
+    check(sigAtTwo == rowLayoutSig(row, index: 2, snap0) && sigAtTwo != rowLayoutSig(row, index: 3, snap0), "a row's layout signature changes with its position")
     let keptJson = """
     {"v":1,"entries":[{"id":"k1","state":"frozen","app":{"name":"CodexBar"},"mode":"timed","by":"auto","thaw_at":1000,"root_pid":5,"members":1,"alive":true,"kept":["CodexBarCLI","x\\u202ey"]},
                       {"id":"k2","state":"frozen","app":{"name":"Plain"},"mode":"timed","by":"dialog","thaw_at":1000,"root_pid":6,"members":1,"alive":true}]}
