@@ -770,6 +770,7 @@ def _github_repo_slug(remote_url: str) -> Optional[str]:
     if "://" in raw:
         try:
             parts = urlsplit(raw)
+            _ = parts.port
         except ValueError:
             return None
         if parts.scheme.lower() not in ("https", "http", "ssh", "git"):
@@ -795,56 +796,165 @@ def _github_repo_slug(remote_url: str) -> Optional[str]:
     return slug.lower()
 
 
+_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*\s*$")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip unquoted `# ...` comment from a YAML line."""
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _is_block_scalar_header(code_part: str) -> bool:
+    if ":" not in code_part:
+        return False
+    val = code_part.split(":", 1)[1].strip()
+    return bool(_BLOCK_SCALAR_RE.fullmatch(val))
+
+
 def verify_workflow_dispatch_contract(workflow_text: str) -> Tuple[bool, Tuple[str, ...]]:
-    """Verify a workflow YAML string declares `workflow_dispatch:` with all 4 `ade-ci-fallback-dispatch/v1` inputs (#1179)."""
+    """Verify a workflow YAML string declares top-level `on.workflow_dispatch.inputs` with all 4
+    `ade-ci-fallback-dispatch/v1` inputs, skipping block scalars and non-`on:` sections (#1179)."""
     lines = str(workflow_text or "").splitlines()
-    found_inputs: set[str] = set()
     n = len(lines)
     i = 0
     while i < n:
-        stripped = lines[i].lstrip(" ")
+        raw_line = lines[i]
+        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
+            i += 1
+            continue
+        stripped = raw_line.lstrip(" ")
         if not stripped or stripped.startswith("#"):
             i += 1
             continue
-        indent = len(lines[i]) - len(stripped)
-        key_part = stripped.split("#", 1)[0].rstrip()
-        if key_part == "workflow_dispatch:":
-            j = i + 1
-            while j < n:
-                s2 = lines[j].lstrip(" ")
-                if not s2 or s2.startswith("#"):
-                    j += 1
-                    continue
-                ind2 = len(lines[j]) - len(s2)
-                if ind2 <= indent:
+        indent = len(raw_line) - len(stripped)
+        code = _strip_yaml_comment(stripped).rstrip()
+        if indent != 0:
+            i += 1
+            continue
+        # Top-level key (indent == 0). Skip any top-level block scalar cleanly.
+        if _is_block_scalar_header(code):
+            i += 1
+            while i < n:
+                s = lines[i].lstrip(" ")
+                if s and (len(lines[i]) - len(s)) <= 0:
                     break
-                k2 = s2.split("#", 1)[0].rstrip()
-                if k2 == "inputs:":
+                i += 1
+            continue
+        if ":" not in code:
+            i += 1
+            continue
+        top_key, top_rest = code.split(":", 1)
+        if top_key.strip().strip("\"'") != "on" or top_rest.strip():
+            i += 1
+            continue
+
+        # Inside top-level `on:` block mapping.
+        j = i + 1
+        on_child_indent: Optional[int] = None
+        while j < n:
+            l2 = lines[j]
+            if "\t" in l2[: len(l2) - len(l2.lstrip(" \t"))]:
+                j += 1
+                continue
+            s2 = l2.lstrip(" ")
+            if not s2 or s2.startswith("#"):
+                j += 1
+                continue
+            ind2 = len(l2) - len(s2)
+            if ind2 <= 0:
+                break
+            c2 = _strip_yaml_comment(s2).rstrip()
+            if on_child_indent is None:
+                on_child_indent = ind2
+            if ind2 == on_child_indent and ":" in c2:
+                k2, rest2 = c2.split(":", 1)
+                if k2.strip().strip("\"'") == "workflow_dispatch" and not rest2.strip():
+                    # Found top-level `on.workflow_dispatch:` mapping; inspect its direct `inputs:`.
+                    found_inputs: set[str] = set()
                     k = j + 1
-                    input_key_indent: Optional[int] = None
+                    wd_child_indent: Optional[int] = None
                     while k < n:
-                        s3 = lines[k].lstrip(" ")
+                        l3 = lines[k]
+                        if "\t" in l3[: len(l3) - len(l3.lstrip(" \t"))]:
+                            k += 1
+                            continue
+                        s3 = l3.lstrip(" ")
                         if not s3 or s3.startswith("#"):
                             k += 1
                             continue
-                        ind3 = len(lines[k]) - len(s3)
+                        ind3 = len(l3) - len(s3)
                         if ind3 <= ind2:
                             break
-                        if input_key_indent is None:
-                            input_key_indent = ind3
-                        if ind3 == input_key_indent and ":" in s3:
-                            name = s3.split(":", 1)[0].strip().strip("\"'")
-                            if name:
-                                found_inputs.add(name)
+                        c3 = _strip_yaml_comment(s3).rstrip()
+                        if wd_child_indent is None:
+                            wd_child_indent = ind3
+                        if ind3 == wd_child_indent and ":" in c3:
+                            k3, rest3 = c3.split(":", 1)
+                            if k3.strip().strip("\"'") == "inputs" and not rest3.strip():
+                                m = k + 1
+                                input_key_indent: Optional[int] = None
+                                while m < n:
+                                    l4 = lines[m]
+                                    if "\t" in l4[: len(l4) - len(l4.lstrip(" \t"))]:
+                                        m += 1
+                                        continue
+                                    s4 = l4.lstrip(" ")
+                                    if not s4 or s4.startswith("#"):
+                                        m += 1
+                                        continue
+                                    ind4 = len(l4) - len(s4)
+                                    if ind4 <= ind3:
+                                        break
+                                    c4 = _strip_yaml_comment(s4).rstrip()
+                                    if input_key_indent is None:
+                                        input_key_indent = ind4
+                                    if ind4 == input_key_indent and ":" in c4:
+                                        inp_name = c4.split(":", 1)[0].strip().strip("\"'")
+                                        if inp_name:
+                                            found_inputs.add(inp_name)
+                                    if _is_block_scalar_header(c4):
+                                        m += 1
+                                        while m < n:
+                                            bs = lines[m].lstrip(" ")
+                                            if bs and (len(lines[m]) - len(bs)) <= ind4:
+                                                break
+                                            m += 1
+                                        continue
+                                    m += 1
+                                k = m
+                                continue
+                        if _is_block_scalar_header(c3):
+                            k += 1
+                            while k < n:
+                                bs = lines[k].lstrip(" ")
+                                if bs and (len(lines[k]) - len(bs)) <= ind3:
+                                    break
+                                k += 1
+                            continue
                         k += 1
-                    j = k
-                    continue
+                    missing = tuple(inp for inp in REQUIRED_DISPATCH_INPUTS if inp not in found_inputs)
+                    return len(missing) == 0, missing
+            if _is_block_scalar_header(c2):
                 j += 1
-            i = j
-            continue
-        i += 1
-    missing = tuple(inp for inp in REQUIRED_DISPATCH_INPUTS if inp not in found_inputs)
-    return len(missing) == 0, missing
+                while j < n:
+                    bs = lines[j].lstrip(" ")
+                    if bs and (len(lines[j]) - len(bs)) <= ind2:
+                        break
+                    j += 1
+                continue
+            j += 1
+        i = j
+        continue
+    return False, REQUIRED_DISPATCH_INPUTS
 
 
 def plan_trusted_dispatch(policy: CapacityPolicy, *, repo: str, head_sha: str, branch: str, workflow: str,

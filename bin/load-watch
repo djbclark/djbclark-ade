@@ -2139,6 +2139,8 @@ def ci_route_local_denied(top, job, branch=None):
                 return True
 
         opted_in = policy.has_opt_in(targets)
+        if opted_in and not in_git_repo:
+            return True  # L4 (#1179): non-git directory named after an opted-in repo cannot prove upstream trust
         if in_git_repo:
             for ref_branch in branches_to_check:
                 b_norm = ref_branch[len("refs/heads/"):] if ref_branch.startswith("refs/heads/") else ref_branch

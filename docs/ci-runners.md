@@ -132,12 +132,13 @@ move to another runner. A repository opts in by (1) adding the contract below to
 (`local_allowed = false`), all on `warp-macos-26-arm64-6x`, with `main` and `sudo-main` hosted-only.
 
 ```bash
-bin/ci-capacity-fallback dispatch-plan --repo OWNER/REPO --head <40-hex> --branch BRANCH --workflow test.yml \
-  --job tests-macos --runner-label warp-macos-26-arm64-6x --timeout-minutes 20 [--source-sha <40-hex>] \
-  [--workflow-file .github/workflows/test.yml]
+git show origin/BRANCH:.github/workflows/test.yml | \
+  bin/ci-capacity-fallback dispatch-plan --repo OWNER/REPO --head <40-hex> --branch BRANCH --workflow test.yml \
+    --job tests-macos --runner-label warp-macos-26-arm64-6x --timeout-minutes 20 [--source-sha <40-hex>] \
+    --workflow-file -
 ```
 
-It validates the request and prints the `gh workflow run` argv (`"executes": false`). Pass `--workflow-file PATH` (or `-` for stdin) to verify the target branch's workflow file declares `workflow_dispatch:` with all four `ade-ci-fallback-dispatch/v1` inputs before claiming a dispatch slot (preventing HTTP 422 errors on pre-opt-in branch heads). It checks no spend approval: run the argv only after section F's gate (`dispatch_warpbuild_auto`, or the operator's pick) allows the spend. If a live `gh workflow run` fails before GitHub accepts the run (for example HTTP 422 on a pre-opt-in branch head), release the recorded claim immediately so the `(repo, head_sha, job)` slot and monthly budget are not stranded:
+It validates the request and prints the `gh workflow run` argv (`"executes": false`). Pass `--workflow-file PATH` (or `-` for stdin from `git show origin/BRANCH:...`) to verify the pushed branch's workflow file declares top-level `on.workflow_dispatch.inputs` with all four `ade-ci-fallback-dispatch/v1` inputs before claiming a dispatch slot (preventing HTTP 422 errors on pre-opt-in branch heads). It checks no spend approval: run the argv only after section F's gate (`dispatch_warpbuild_auto`, or the operator's pick) allows the spend. If a live `gh workflow run` fails before GitHub accepts the run (for example HTTP 422 on a pre-opt-in branch head) **and** you have confirmed no run started for that exact `head_sha` (`gh run list --workflow <workflow> --commit <40-hex>` is empty), release the recorded claim so the `(repo, head_sha, job)` slot and monthly budget are not stranded:
 
 ```bash
 bin/ci-capacity-fallback release-dispatch --repo OWNER/REPO --head <40-hex> --job tests-macos --reason "gh-workflow-run-422"

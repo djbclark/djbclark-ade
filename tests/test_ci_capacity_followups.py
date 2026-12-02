@@ -317,6 +317,7 @@ def test_decide_refuses_local_for_untrusted_or_hosted_only_heads(tmp_path, overr
     ("https://github.com/fork-user/sudo-secretspec.git", False),
     ("https://github.com/frdminc/sudo-secretspec/extra", False),
     ("https://github.com/frdminc/sudo-secretspec?foo=1", False),
+    ("https://github.com:evil/frdminc/sudo-secretspec", False),
 ])
 def test_n2_trusted_local_remote_is_strictly_host_anchored(url, expected):
     assert POLICY.trusted_local_remote(["frdminc/sudo-secretspec"], url) is expected
@@ -390,6 +391,11 @@ def test_n1_n4_ci_route_local_denied_refs_pull_no_upstream_and_detached_head(tmp
     _init_repo_with_commit(main_dir, "main", origin_ok, track_remote="origin", track_merge="refs/heads/main")
     assert lw.ci_route_local_denied(main_dir, "tests-macos", branch="feat/ok") is True
     assert lw.ci_route_local_denied(ok_dir, "tests-macos", branch="main") is True
+
+    # 8. L4: non-git directory named after an opted-in repo cannot prove upstream trust -> denied!
+    plain_dir = tmp_path / "sudo-secretspec"
+    plain_dir.mkdir()
+    assert lw.ci_route_local_denied(plain_dir, "tests-macos") is True
 
 
 @pytest.mark.parametrize("overrides,expected_reason", [
@@ -474,6 +480,53 @@ def test_1179_dispatch_plan_workflow_file_verification(tmp_path):
     )
     assert r_bad.returncode == 2
     assert "ade-ci-fallback-dispatch/v1" in r_bad.stderr
+
+    # Codex P2 / Opus L1: workflow_dispatch inside run: | block scalar, jobs.*.with, or non-on: key must be rejected!
+    block_scalar_wf = (
+        "on:\n"
+        "  push:\n"
+        "jobs:\n"
+        "  test:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          workflow_dispatch:\n"
+        "            inputs:\n"
+        "              expected_sha: {type: string}\n"
+        "              runner_label: {type: string}\n"
+        "              timeout_minutes: {type: string}\n"
+        "              fallback_job: {type: string}\n"
+    )
+    ok_bs, missing_bs = cc.verify_workflow_dispatch_contract(block_scalar_wf)
+    assert not ok_bs and len(missing_bs) == 4
+
+    split_blocks_wf = (
+        "on:\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      expected_sha: {type: string}\n"
+        "jobs:\n"
+        "  x:\n"
+        "    with:\n"
+        "      workflow_dispatch:\n"
+        "        inputs:\n"
+        "          runner_label: a\n"
+        "          timeout_minutes: b\n"
+        "          fallback_job: c\n"
+    )
+    ok_sp, missing_sp = cc.verify_workflow_dispatch_contract(split_blocks_wf)
+    assert not ok_sp and set(missing_sp) == {"runner_label", "timeout_minutes", "fallback_job"}
+
+    non_on_wf = (
+        "true:\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      expected_sha: {type: string}\n"
+        "      runner_label: {type: string}\n"
+        "      timeout_minutes: {type: string}\n"
+        "      fallback_job: {type: string}\n"
+    )
+    ok_non, _ = cc.verify_workflow_dispatch_contract(non_on_wf)
+    assert not ok_non
 
 
 def test_1179_release_dispatch_unstrands_failed_422_claim_and_restores_budget(tmp_path):
