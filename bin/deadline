@@ -8,7 +8,7 @@
     deadline done NAME [--rc N]                                 deregister
     deadline ls [--json] [--agents]                             records (and, with --agents, the Paseo no-progress reading)
     deadline sweep [--dry-run] [--json] [--no-agents] [--agents-now]    THE ENFORCER (the installed job runs it every 60 s)
-    deadline run --budget DUR [--heartbeat DUR] [--grace DUR] [--name NAME] [--owner ID] [--on-expire ...] -- CMD...
+    deadline run --budget DUR [--heartbeat DUR] [--grace DUR] [--name NAME] [--owner ID] [--on-expire ...] [--stateless] -- CMD...
     deadline install [--ade DIR] [--dry-run] [--backend auto|launchd|systemd|cron] [--agents auto|on|off] [--allow-no-linger]
     deadline uninstall [--backend ...]                          the sweep job: launchd (macOS), a systemd user timer or cron (Linux)
 
@@ -26,6 +26,10 @@ does not apply to it. If the holder is gone (same pid AND start time, as for eve
 was ABANDONED, not overdue: the sweep retires it as state `abandoned` with one `abandoned (holder N gone)` line in sweep.log, and
 tells nobody (no owner notice, no Hermes ping, no recovery). A record without --holder behaves as before: an announce-only wait
 with no heartbeating process still announces when it expires.
+
+--stateless (`deadline run` only, for stateless waiters holding no work or checkpoint): budget or heartbeat expiry still stops the
+command and runs normal expiry recovery, while a process group + registrar already `gone` or `reused` before `done` (e.g. a whole
+waiter tree killed by SIGKILL) retires silently as `abandoned` (`abandoned (stateless waiter gone)`) instead of emitting a `lost` notice.
 
 Rule (docs/deadline.md): before any command or wait that may run longer than ~2 min, register a deadline, or use `deadline run`.
 
@@ -806,7 +810,10 @@ def step(rec: dict, dry: bool = False) -> str:
     if st == "starting":   # a `deadline run` has reserved the name and is about to start its command
         if n - rec["started"] > 60:
             if not dry:
-                save(finish(rec, "lost", n, reason="a run reserved this name and never registered its command"))
+                state = "abandoned" if rec.get("stateless") else "lost"
+                reason = ("a stateless run reserved this name and never registered its command"
+                          if rec.get("stateless") else "a run reserved this name and never registered its command")
+                save(finish(rec, state, n, reason=reason))
             return "starting: reservation abandoned"
         return "ok"
     n = now()
@@ -828,6 +835,12 @@ def step(rec: dict, dry: bool = False) -> str:
         if ts in ("gone", "reused", "unverified"):
             if ts != "reused" and registrar_alive(rec):
                 return "ok"   # a `run` child that exited a moment ago: its registrar records the rc on its next poll
+            if rec.get("stateless") and ts in ("gone", "reused"):
+                why = "stateless waiter gone (pid reused)" if ts == "reused" else "stateless waiter gone"
+                if dry:
+                    return f"would retire: abandoned ({why})"
+                save(finish(rec, "abandoned", n, reason=why))
+                return f"abandoned ({why})"
             if dry:
                 return f"would mark lost ({ts})"
             why = {"reused": "pid reuse: the pid now has another start time, not signalled",
@@ -1160,6 +1173,8 @@ def make_record(a, pid=None, pgid=None, kind: str = "start", fresh_child: bool =
            "registrar_pid": os.getpid(), "registrar_start": reg[0] if reg else None, "reg_id": uuid.uuid4().hex}
     if holder:
         rec.update(holder_pid=holder, holder_start=holder_start)
+    if getattr(a, "stateless", False):
+        rec["stateless"] = True
     if pgid:
         try:
             refresh_anchor(rec)   # a verified member NOW, while the leader's identity is still readable: the leader may exit before the first pass
@@ -1382,8 +1397,11 @@ def cmd_run(a) -> int:
     reg_id = uuid.uuid4().hex
     # Reserve the name BEFORE the command starts: a refused name must never have run the command (it may be irreversible).
     # `starting` is a non-terminal placeholder the sweep leaves alone for 60 s.
-    if register({"name": a.name, "owner": a.owner, "state": "starting", "started": now(), "budget_s": a.budget,
-                 "reg_id": reg_id, "kind": "run"}) != 0:
+    start_rec = {"name": a.name, "owner": a.owner, "state": "starting", "started": now(), "budget_s": a.budget,
+                 "reg_id": reg_id, "kind": "run"}
+    if a.stateless:
+        start_rec["stateless"] = True
+    if register(start_rec) != 0:
         return 2
 
     def release() -> None:
@@ -1716,6 +1734,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(s)
     s.add_argument("--name")
     s.add_argument("--owner")
+    s.add_argument("--stateless", action="store_true",
+                   help="stateless waiter: retire as abandoned (no lost notice) if gone with its registrar before done")
     s.add_argument("cmd", nargs=argparse.REMAINDER)
     s.set_defaults(fn=cmd_run)
 

@@ -1396,3 +1396,68 @@ def test_ps_pins_tz_utc_and_same_start_handles_legacy_tz(inproc, monkeypatch):
     assert dl.registrar_alive(rec) is True
     assert dl.holder_gone(rec) is None
 
+
+def test_stateless_run_retires_abandoned_when_gone_but_keeps_expiry_and_unverified(env, inproc):
+    dl = inproc
+    # 1. `starting` reservation left behind by a killed stateless run retires as `abandoned`
+    st_rec = {"name": "sl-start", "owner": "owner-1", "state": "starting", "started": T0, "budget_s": 60,
+              "reg_id": "reg1", "kind": "run", "stateless": True}
+    dl.save(st_rec)
+    assert "starting: reservation abandoned" in env.run("sweep", "--no-agents", now=T0 + 61).stdout
+    assert env.record("sl-start")["state"] == "abandoned"
+    assert env.calls("RELAY") == [] and env.calls("PING") == []
+
+    # 2. Alive `run --stateless` over budget still enforces kill -> expired
+    run_env = {**env.base, "DEADLINE_RUN_POLL": "0.05", "DEADLINE_SETTLE_S": "0.2"}
+    exp_p = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "run", "--stateless", "--budget", "1.5", "--grace", "0.3",
+         "--name", "sl-exp", "--owner", "owner-1", "--", "sleep", "60"],
+        env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    try:
+        out, err = exp_p.communicate(timeout=30)
+        assert exp_p.returncode == 124, (out, err)
+        assert env.record("sl-exp")["state"] == "expired"
+    finally:
+        if exp_p.poll() is None:
+            os.killpg(exp_p.pid, signal.SIGKILL)
+            exp_p.wait()
+
+    # 3. Killed `run --stateless` (both child and registrar gone before `done`) retires silently as `abandoned` once
+    run_p = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "run", "--stateless", "--budget", "600",
+         "--name", "sl-kill", "--owner", "owner-1", "--", "sleep", "60"],
+        env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    try:
+        deadline_t = time.monotonic() + 15
+        while time.monotonic() < deadline_t:
+            cur = dl.load("sl-kill")
+            if cur and cur.get("state") == "running" and cur.get("pgid"):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("sl-kill never became running")
+        assert cur.get("stateless") is True
+        os.killpg(cur["pgid"], signal.SIGKILL)
+        os.killpg(run_p.pid, signal.SIGKILL)
+        run_p.wait(timeout=15)
+        env.log.unlink(missing_ok=True)
+        r = env.run("sweep", "--no-agents", now=cur["started"] + 5)
+        assert "sl-kill: abandoned (stateless waiter gone)" in r.stdout
+        assert env.record("sl-kill")["state"] == "abandoned"
+        assert env.calls("RELAY") == [] and env.calls("PING") == []
+        assert env.run("sweep", "--no-agents", now=cur["started"] + 80).stdout == ""
+    finally:
+        if run_p.poll() is None:
+            os.killpg(run_p.pid, signal.SIGKILL)
+            run_p.wait()
+
+    # 4. Unverified target with stateless=True still refuses silent abandon and marks `lost`
+    unv = {"name": "sl-unv", "owner": "owner-1", "pid": 999999, "pgid": None, "pid_start": None,
+           "started": T0, "last_beat": T0, "budget_s": 600, "grace_s": 5, "on_expire": "kill",
+           "state": "running", "kind": "run", "stateless": True}
+    dl.save(unv)
+    assert "lost (unverified)" in env.run("sweep", "--no-agents", now=T0 + 5).stdout
+    assert env.record("sl-unv")["state"] == "lost"
+

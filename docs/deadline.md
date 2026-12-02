@@ -66,31 +66,32 @@ exits between two `run` polls is not `lost`: while its `run` registrar is alive 
    would otherwise grow every minute; `deadline ls` still lists it, and it is removed after 7 days). Each subprocess the sweep runs has a timeout; a
    record being advanced by another enforcer (`run` loop) is skipped (per-record `flock`). `sweep.log` is truncated past 1 MB. Names must match
    `[A-Za-z0-9_][A-Za-z0-9._-]{0,99}` and not be `agents` (the agent-check state file).
-5. A watched process that is gone without `done` becomes `lost` and the owner is told. A `--holder` that is gone without `done` makes the record `abandoned`, silently (above).
+5. A watched process that is gone without `done` becomes `lost` and the owner is told. A `--holder` that is gone without `done`, or a `deadline run --stateless` waiter that vanishes together with its registrar before `done`, makes the record `abandoned`, silently (above and below).
 6. Terminal records are pruned after 7 days, with orphan lock files. State: `~/.local/state/deadlines/` (`DEADLINE_STATE_DIR`), one JSON file per name.
 
 ## Waiters register themselves (2026-11-02)
 
-`bin/load-watch admit --wait S` (S > 0; a pure check waits for nothing) registers a deadline for its own
-wait by default, through `deadline run` (B9 rule 2; budgets are the plan's B9 rule 3). A waiter holds no work, so on expiry the action is `kill` of
-**its own process group** and nothing else: nothing is lost, and the caller sees exit 124 (re-run it).
+`bin/load-watch admit --wait S` (S > 0; a pure check waits for nothing) and `bin/gh-pr-wait` register a deadline for their own
+wait by default, through `deadline run --stateless` (B9 rule 2; budgets are the plan's B9 rule 3). A waiter holds no work or checkpoint, so on expiry the action is `kill` of
+**its own process group** and nothing else: nothing is lost, and the caller sees exit 124 (re-run it). Passing `--stateless` ensures that if a TUI task killer `SIGKILL`s the whole waiter tree (supervisor, `deadline run` registrar, and inner waiter) before `done` is recorded, the sweep retires the vanished record silently as `abandoned` (`abandoned (stateless waiter gone)` in `sweep.log`, no owner notice or Hermes ping) while budget or heartbeat expiry of a still-running waiter still runs `kill` -> `expired` normally.
 One exception: `load-watch admit`'s callers (`bg`, any launcher) fail OPEN on an exit they do not know, so a deadline stop is
 answered as **exit 75, "still too hot"** (with a stderr line), the answer the wait would have given had it run out.
 
 |waiter|name|budget|heartbeat|
 |---|---|---|---|
 |`load-watch admit --wait S`|`admit-wait-<pid>`|min(S, 30 min) + 60 s (the admission class maximum)|per poll; timeout 5 min|
+|`gh-pr-wait`|`gh-pr-wait-<pid>`|`--timeout` (default 35 min) + 60 s|per event/poll; `max(5 min, --safety-interval + 60 s)`|
 
 The 60 s margin lets the waiter's own timeout path (it writes its result files) finish before the enforcer can fire; a registered waiter therefore
 never outlives its own `--timeout`/`--wait` by more than the margin plus the sweep's worst overrun (about two minutes). Owner: the caller's
-`PASEO_AGENT_ID`, else none (`-`: the sweep pings Hermes). The record is the same `kind: run` record as any `deadline run`.
+`PASEO_AGENT_ID`, else none (`-`: the sweep pings Hermes). `deadline run --stateless` sets `"stateless": true` on the record; otherwise it is the same `kind: run` record as any `deadline run`.
 
-`bin/acp-dispatch-wait` (bash; exit **76** vs 124) was deleted 2026-11-14 with the `acp-dispatch` shim (Wave 6 follow-up); only `load-watch admit --wait` self-registers now.
+`bin/acp-dispatch-wait` (bash; exit **76** vs 124) was deleted 2026-11-14 with the `acp-dispatch` shim (Wave 6 follow-up), and the older PR waiter was removed 2026-11-06 (E8); `load-watch admit --wait` and `gh-pr-wait` share `bin/deadline_wait.py`.
 
 1. **Why a supervisor.** `deadline start --pid` refuses the registrar's own parent (safety rule 3), so a process cannot register itself. The waiter
-   runs *itself* under `deadline run --name N --budget B --heartbeat H --on-expire kill -- SELF ARGS` and returns its exit code; the inner copy
-   waits. `bin/deadline` is unchanged, and `done` on every exit path (success, failure, signals: the supervisor forwards SIGTERM/SIGINT/SIGHUP
-   once) is `deadline run`'s own bounded stop. `bin/deadline_wait.py` is the Python waiter's code (the PR waiter that shared it was removed 2026-11-06, slim-down E8). The price is one resident `deadline run` Python process per registered waiter (`--no-deadline` skips registration).
+   runs *itself* under `deadline run --stateless --name N --budget B --heartbeat H --on-expire kill -- SELF ARGS` and returns its exit code; the inner copy
+   waits. `done` on every exit path (success, failure, signals: the supervisor forwards SIGTERM/SIGINT/SIGHUP
+   once) is `deadline run`'s own bounded stop, while `--stateless` prevents false `lost` alerts if an uncatchable `SIGKILL` kills both the supervisor and `deadline run`. `bin/deadline_wait.py` is the Python waiter's code. The price is one resident `deadline run` Python process per registered waiter (`--no-deadline` skips registration).
    Names carry the supervisor's pid (each run leaves one terminal record file until `prune` removes it after 7 days), so a second admission wait is never refused as "name already live".
 2. **Opt out and nesting.** `--no-deadline` on the waiter. A waiter started under `deadline run` (env `DEADLINE_NAME` set, even empty) does not register
    again and does not beat the caller's record; the inner copy of a supervised waiter sees the same variable, which is also what stops a loop. The inner
