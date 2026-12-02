@@ -1,6 +1,6 @@
 # Lint gate: `bin/ade-lint`
 
-Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), JavaScript/TypeScript (slice D3) and Swift (slice D4, local only). Other languages are queued in [queue.md](queue.md).
+Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), GitHub Actions workflows (slice D2), JavaScript/TypeScript (slice D3) and Swift (slice D4, local only). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
 with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
@@ -39,12 +39,15 @@ Clone this (public) repo to a directory outside the checkout, then start `uv` **
 - name: Lint (djbclark-ade bin/ade-lint)
   run: |
     git clone --depth 1 https://github.com/djbclark/djbclark-ade "$RUNNER_TEMP/ade"
-    uv run --directory "$RUNNER_TEMP/ade" --no-project --with ruff python bin/ade-lint --repo "$GITHUB_WORKSPACE"
+    uv run --directory "$RUNNER_TEMP/ade" --no-project --with ruff --with actionlint-py python bin/ade-lint --repo "$GITHUB_WORKSPACE"
 ```
 
 For a repo with JavaScript or TypeScript, put `oxlint` on PATH first (`npm install --global oxlint`, unpinned; the ubuntu
 runner has `node` and `npm`). `ade-lint` never starts `npx`, `bunx` or `pnpm dlx`: each runs a program from the target's
 own `node_modules/.bin` (probed 2026-12-02: `npx --no-install`, `bunx --no-install` and `pnpm exec` each ran a script planted at `node_modules/.bin/oxlint`).
+
+`--with actionlint-py` puts `actionlint` on the PATH of that command (the GitHub `ubuntu` runner images do not carry it;
+they do carry `shellcheck`). Leave it out in a repo with no `.github/workflows`, or install `actionlint` another way.
 
 Nothing is version-pinned, here or in the tools: a new linter release can add findings.
 
@@ -106,6 +109,32 @@ diagnostics (which quote source lines) are captured and printed the same way, ne
 contents of" (it exits 0 for a file it could not read) is exit 2.
 
 `swiftc` ships with the toolchain. SwiftLint is `brew install swiftlint` (macOS and Linux bottles, unpinned).
+
+**Workflows** (`lib/ade_lint/lang_actionlint.py`): tracked `.github/workflows/<name>.yml` and `.yaml`, directly in that
+directory (GitHub reads no other), through `actionlint` (from PATH, else `uvx --from actionlint-py actionlint`).
+
+- **Not selected: `.forgejo/workflows` and `.gitea/workflows`.** actionlint knows GitHub's contexts and runner labels
+  only: a valid Forgejo workflow gets `undefined variable "forgejo"` and, for `runs-on: ubuntu`, `label "ubuntu" is
+  unknown` (seen with actionlint 1.7.12). Nested directories under `.github/workflows` are not workflows to GitHub and
+  are not selected either.
+- **Config:** the repo's own `.github/actionlint.yaml` (else `.yml`) applies when it is a tracked regular file; there is no
+  shipped default, because actionlint's built-in checks are correctness checks. An untracked config is not applied (as in
+  CI). Through it the repo can add runner labels (`self-hosted-runner.labels`), declare `config-variables`, and
+  suppress findings by regular expression per path glob (`paths.<glob>.ignore`; Go regular expressions, so no
+  catastrophic backtracking): a clean run means "clean by that repo's rules". A config actionlint cannot read is exit 2.
+- **Where it runs:** in a temporary copy that holds only the selected workflows and that config, with no `.git`. Local
+  actions (`uses: ./dir`) and local reusable workflows (`uses: ./.github/workflows/x.yml`) are therefore **not
+  resolved**: the `with:` inputs and `needs.*.outputs` of such calls are not validated. This is the price of the
+  guarantee below, and a gap to close with a YAML-aware pre-check, not a feature.
+- **shellcheck and pyflakes:** actionlint runs them on `run:` scripts when it can find them. Here that is when they are on
+  PATH outside the target repo, named by absolute path (the summary line says which, or that `run:` scripts are not
+  checked). shellcheck goes through a wrapper (written in the temporary directory) that adds `--severity=warning`, so only
+  errors and warnings count and style notes (SC2086 and the like) do not, and `--norc`. pyflakes has no config.
+  Which of them ran decides what a clean run means: CI (`ubuntu`: shellcheck 0.9.0, no pyflakes) and your machine can
+  differ.
+- Summary and exit codes: 0 clean, 1 findings (`actionlint` exit 1), 2 any other `actionlint` exit (2 usage, 3 a fatal
+  error such as an unreadable config or file), 3 neither `actionlint` nor `uvx` on PATH, or one that cannot answer
+  `-version`.
 
 `bin/py-lint` stays as the alias for **this repo only**, with its config pinned and ruff's own flags and exit codes
 (`bin/py-lint --fix`); see [post-edit-check.md](post-edit-check.md).
@@ -176,6 +205,44 @@ The target repo can still influence the result and the output:
   through the permitted config and native inline directives. Scripts may redirect source lookup and suppress
   individual diagnostics with inline annotations. Blanket, range and parser-error suppressions are refused in scripts as
   well, because ShellCheck can return clean after giving up on a file when its parse errors are hidden.
+
+
+### Workflows: what the target repo can influence
+
+- It decides which findings count, through its `.github/actionlint.yaml` (labels, variables, `paths` ignore rules) and
+  the workflows' own content: a finding is only as good as the workflow it is about. A config can also make the run fail
+  (bad YAML, a regular expression that does not compile).
+- It cannot run a program: `actionlint`, `shellcheck`, `pyflakes` and `uvx` come from PATH entries outside the repo, the
+  tool runs in a temporary copy, and its PATH has no entry from the repo.
+- It cannot make `actionlint` read a file of this machine into the output. Without a `.git`, actionlint resolves no
+  `uses: ./...` path, so `uses: ./../../x` (which, with a project root, reads `x/action.yml` anywhere and quotes parse
+  errors; seen with 1.7.12) reads nothing. A config that is a symlink (it could name any file, and actionlint quotes a
+  config it cannot parse) stops the run, and the copy never follows a link. A temporary directory inside a git
+  repository (`TMPDIR`) stops the run, because actionlint would take that repo as the project root.
+  The shellcheck wrapper drops `-x` (actionlint always passes it) and clears `SHELLCHECK_OPTS`, so shellcheck follows
+  no `source`: without that, `source /dev/zero` grew shellcheck past 2 GB in 3 s, `source /dev/tty` read the
+  operator's terminal, and any `source`/`# shellcheck source=` path was a yes/no probe of host files (actionlint 1.7.12,
+  shellcheck 0.11.0). It now says "SC1091 Not following", which actionlint ignores.
+- It cannot make a selected file look checked when it was not: every selected file is copied or the run stops
+  (exit 2), and actionlint has no exclude list of its own. A tracked symlink is not a workflow (the dispatcher leaves
+  symlinks out, here as for python). An untracked or ignored workflow is not checked, because git does not list it.
+- A workflow can still make the tool slow (a huge file, many steps); the limit is `core.TOOL_TIMEOUT` (15 minutes).
+  Every tool runs in its own session (no controlling terminal), and on a timeout, an error, Ctrl-C, SIGTERM or SIGHUP
+  (ade-lint turns the last two into an exit with status 128 + the signal) the whole process group is killed, so helpers
+  (`uvx` -> actionlint -> shellcheck/pyflakes) do not outlive the run. SIGKILL of ade-lint itself cannot be caught:
+  the tool and its helpers then run on until they end.
+- A tracked file name with a control character (a newline, ESC, DEL, C1) stops the run (exit 2, name shown with
+  `repr`): in actionlint's output a name such as `b\n::error ...` would start a line that GitHub treats as a workflow
+  command. The python module has the same weakness for ruff's output (follow-up).
+- `actionlint-py`, which `uv --with` and the `uvx` fallback fetch, is a repackaging with an sdist only (1.7.12.25,
+  checked 2026-12-02): its build code runs at install time and downloads rhysd's release binary, checked against a
+  checksum file shipped in the same sdist. The trust root is that package's maintainers, wider than ruff's wheels. Prefer
+  a release binary of `rhysd/actionlint` on PATH where that matters.
+- On a shared, world-writable temporary directory another local user could plant `.git` and `.github/workflows` there
+  between the check and the run (macOS per-user `TMPDIR` and CI runners are not exposed).
+- `shellcheck` missing: the run still exits 0 and only the summary line says `run:` scripts were not checked.
+- **Known limit:** local actions and local reusable workflows are not resolved (see "Where it runs"); queued as a
+  follow-up.
 
 Not covered, because it happens before `ade-lint` starts or is yours: the `python3` your PATH gives the shebang, `RUFF_*`
 and other environment variables, and your own git and uv configuration. Give it a checkout you cloned: in a directory

@@ -219,7 +219,7 @@ jobs:
             skip="--skip swift"
             echo "::warning title=ade-lint swift::no swiftc on this runner: the Swift files were not linted"
           fi
-          uv run --with ruff python bin/ade-lint $skip
+          uv run --with ruff --with actionlint-py python bin/ade-lint $skip
       - name: Roster generation succeeds (stored rows are published separately)
         run: python3 bin/ade-roster > /dev/null
 
