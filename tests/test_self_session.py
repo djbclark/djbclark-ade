@@ -72,6 +72,17 @@ class Native:
         self.rename_unarchives = False  # an `agent update` of the predecessor flips it back to unarchived
         self.rename_ignored = False     # an `agent update` of the predecessor answers ok but changes nothing
         self.providers = None           # optional full `provider ls` list for cross-provider tests
+        self.model_catalogs = {
+            'claude': ['sonnet', 'claude-opus-5-5', 'claude-sonnet-5-5'],
+            'antigravity': ['gemini-4-neon', 'gemini-4-carbon'],
+            'codex': ['gpt-6-astra'],
+            'pi': ['test-model', 'opencode-go-t-e/deepseek-v4.1-flash', 'clinepass/cline-pass/deepseek-v4.1-flash'],
+            'cursor': ['composer-2.5'],
+            'hermes': ['hermes-4'],
+        }
+        self.model_probe = None
+        self.goal_armed = set()
+        self.goal_clear_result = None
         self.successor_modes = None     # optional `AvailableModes` list assigned to SUCC on `agent run`
         self.route_plan_fn = None       # optional callable(argv, kwargs) -> CompletedProcess for route_agent.py
         self.launchctl_calls = []       # argv lists passed to launchctl
@@ -112,6 +123,10 @@ class Native:
         if args == ['provider', 'ls']:
             data = (copy.deepcopy(self.providers) if self.providers is not None else
                     [{'provider': self.rows[PRED]['Provider'], 'enabled': 'Enabled', 'status': 'available', 'modes': 'display labels only'}])
+        elif args[:2] == ['provider', 'models']:
+            if self.model_probe is not None:
+                return subprocess.CompletedProcess(argv, *self.model_probe)
+            data = [{'id': model} for model in self.model_catalogs[args[2]]]
         elif args == ['workspace', 'ls']:
             data = self.workspaces
         elif args[:2] == ['agent', 'inspect']:
@@ -178,6 +193,13 @@ class Native:
             if self.archive_error:
                 raise self.archive_error
             data = {'agentId': PRED, 'status': 'archived'}
+        elif args[:2] == ['agent', 'send'] and args[-1] == '/goal clear':
+            assert args[2:] == [PRED, '--no-wait', '--behavior', 'steer', '--', '/goal clear']
+            assert 'PASEO_AGENT_ID' not in kwargs['env']
+            if self.goal_clear_result is not None:
+                return subprocess.CompletedProcess(argv, *self.goal_clear_result)
+            self.goal_armed.discard(PRED)
+            data = {'agentId': PRED, 'status': 'sent'}
         elif args[:2] == ['agent', 'send']:
             assert args == ['agent', 'send', PRED, '--no-wait', '--behavior', 'steer', '--', '/compact']
             if self.send_error:
@@ -324,7 +346,7 @@ def test_create_intent_persisted_before_effect_and_never_replayed(setup):
     assert native.created == 1
 
 
-@pytest.mark.parametrize('rows', [[], [{'id': SUCC}, {'id': OTHER}]])
+@pytest.mark.parametrize('rows', [None, [{'id': SUCC}, {'id': OTHER}]])
 def test_ambiguous_creation_requires_unique_native_label(setup, rows):
     service, native, checkpoint = setup
     native.create_error = subprocess.TimeoutExpired('paseo', 30)
@@ -972,8 +994,7 @@ def test_refused_creation_never_reconciles_and_a_new_handoff_replaces_it(setup):
 
 
 @pytest.mark.parametrize('result', [
-    (1, '', 'boom: no envelope here'),                              # no error code
-    (1, '', json.dumps({'error': {'message': 'no code'}})),          # envelope without a code
+    (-9, '', 'terminated'),                                       # signalled, no exit status
     (1, '', envelope('AGENT_CREATE_FAILED', 'prompt stage failed after the agent existed')),  # outcome unknown (adversary A1)
     (1, '', envelope('DAEMON_CONNECTION_LOST', 'lost')), (1, '', envelope('UNKNOWN_ERROR', 'x')),
     (1, '', envelope('INVALID_CODE', 'unreadable code')),
@@ -3867,6 +3888,7 @@ def test_creation_refused_replay_after_fixing_provider_works_cleanly(setup):
     service, native, checkpoint = _cross_setup(
         setup, succ_modes=[{'id': 'default'}, {'id': 'full-access'}],
     )
+    native.model_catalogs['antigravity'].append('bad-model')  # catalog was stale at create time
     native.run_result = (1, '', envelope('INVALID_MODEL', 'Unknown model bad-model'))
     native.labelled = []
     refused = service.handoff(checkpoint, quiesced=True, requested_provider='antigravity/bad-model')
@@ -5959,3 +5981,89 @@ def test_enrolled_finish_retries_prearchived_and_stale_epoch_list_contracts(setu
     assert cli_mod._parse_json_object(json.dumps(reconcile_proof)) == reconcile_proof
     with pytest.raises(argparse.ArgumentTypeError):
         cli_mod._parse_json_object('[]')
+
+
+@pytest.mark.parametrize('stderr', [
+    '{"error":{"code":null,"message":null}}',
+    '{"error":{"code":""}}',
+    '{"error":{"message":"no code"}}',
+    'Ambiguous model: specify the model namespace',
+])
+@pytest.mark.parametrize('probe', ['absent', 'present', 'malformed', 'offline'])
+def test_codeless_creation_refusal_requires_positive_token_absence(setup, stderr, probe):
+    service, native, checkpoint = setup
+    native.run_result = (1, '', stderr)
+    if probe == 'present':
+        native.labelled = [{'id': SUCC}]
+    elif probe == 'malformed':
+        native.probe = (0, '{}', '')
+    elif probe == 'offline':
+        native.probe = subprocess.TimeoutExpired('paseo', 30)
+
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['status'] == ('creation-refused' if probe == 'absent' else 'creation-unknown')
+    assert record['successor'] is None
+    assert record['native_error']['code'] is None
+    assert native.created == 0
+
+
+def test_reconcile_closes_uncreated_transaction_and_allows_new_handoff(setup):
+    service, native, checkpoint = setup
+    native.run_result = (1, '', 'old Paseo error without an envelope')
+    native.probe = subprocess.TimeoutExpired('paseo', 30)
+    record = service.handoff(checkpoint, quiesced=True)
+    assert record['status'] == 'creation-unknown'
+    path = Path(record['record'])
+    with pytest.raises(ss.SessionError, match='timed out'):
+        service.reconcile(path)
+    assert service.status(path)['status'] == 'creation-unknown'
+
+    native.probe = None
+    refused = service.reconcile(path)
+    assert refused['status'] == 'creation-refused'
+    assert refused['native_error'] == record['native_error']
+    assert native.created == 0
+
+    native.run_result = None
+    replacement = service.handoff(checkpoint, quiesced=True)
+    assert replacement['status'] == 'awaiting-ack'
+    assert replacement['token'] != record['token']
+    assert native.created == 1
+
+
+def test_reconcile_cannot_close_when_successor_is_already_recorded(setup):
+    service, native, checkpoint = setup
+    native.run_result = (0, 'unparseable receipt', '')
+    record = service.handoff(checkpoint, quiesced=True)
+    path = Path(record['record'])
+    record['successor'] = SUCC
+    service.save(path, record)
+
+    with pytest.raises(ss.SessionError, match='exactly one'):
+        service.reconcile(path)
+    assert service.status(path)['status'] == 'creation-unknown'
+
+
+@pytest.mark.parametrize(('target', 'probe', 'message'), [
+    ('pi/deepseek-v4.1-flash', None, 'ambiguous model pi/deepseek-v4.1-flash'),
+    ('claude/missing-model', None, 'unknown model claude/missing-model'),
+    ('claude/sonnet', (1, '', '{"error":{"code":"DAEMON_ERROR"}}'), 'cannot read Paseo model catalog'),
+    ('claude/sonnet', (0, '[{}]', ''), 'malformed Paseo model catalog'),
+])
+def test_explicit_target_model_preflight_blocks_before_creation(setup, target, probe, message):
+    service, native, checkpoint = _cross_setup(setup)
+    native.model_probe = probe
+
+    with pytest.raises(ss.SessionError, match=message):
+        service.handoff(checkpoint, quiesced=True, requested_provider=target)
+    assert not list(service.state.glob('handoff-*.json'))
+    assert not any(argv[4:6] == ['agent', 'run'] for argv, _ in native.calls)
+
+
+def test_duplicate_provider_in_registry_is_ambiguous(setup):
+    providers = [*LIVE_PROVIDERS, LIVE_PROVIDERS[0]]
+    service, native, checkpoint = _cross_setup(setup, providers=providers)
+    with pytest.raises(ss.SessionError, match='ambiguous Paseo provider claude'):
+        service.handoff(checkpoint, quiesced=True, requested_provider='claude/sonnet')
+    assert not list(service.state.glob('handoff-*.json'))
+    assert not any(argv[4:6] == ['agent', 'run'] for argv, _ in native.calls)
