@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = ROOT / "config" / "ci-capacity.toml"
@@ -203,17 +204,19 @@ class CapacityPolicy:
                 patterns.extend(o.hosted_only_branches)
         return any(fnmatch.fnmatchcase(norm, p) for p in patterns)
 
+    def has_opt_in(self, repo_names: Sequence[str]) -> bool:
+        """True when any repo name matches a configured [[dispatch.opt_in]] repository."""
+        names = {str(n).strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".git") for n in repo_names}
+        return any(o.repo.rsplit("/", 1)[-1].lower() in names for o in self.opt_ins)
+
     def trusted_local_remote(self, repo_names: Sequence[str], remote_url: str) -> bool:
         """For opted-in repos, require a GitHub tracking remote to match an opted-in OWNER/REPO (never a fork)."""
         names = {str(n).strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".git") for n in repo_names}
         matched_opt_ins = [o.repo.lower() for o in self.opt_ins if o.repo.rsplit("/", 1)[-1].lower() in names]
         if not matched_opt_ins:
             return True
-        m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", str(remote_url or "").strip(), re.I)
-        if not m:
-            return False
-        slug = f"{m.group(1)}/{m.group(2)}".lower()
-        return slug in matched_opt_ins
+        slug = _github_repo_slug(remote_url)
+        return slug is not None and slug in matched_opt_ins
 
     def pool_for(self, label: str) -> str:
         low = str(label or "").strip().lower()
@@ -755,10 +758,99 @@ def estimate_app_closure_savings(state_dir: Path, apps: Sequence[str], days: int
 
 # ------------------------------------------------------------------ repo opt-in trusted dispatch (docs/ci-runners.md section G)
 
+REQUIRED_DISPATCH_INPUTS: Tuple[str, ...] = ("expected_sha", "runner_label", "timeout_minutes", "fallback_job")
+_SCP_GITHUB_RE = re.compile(r"^(?:[^/@\s:]+@)?github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
+
+
+def _github_repo_slug(remote_url: str) -> Optional[str]:
+    """Host-anchored GitHub OWNER/REPO parser for HTTPS/SSH/git URLs and SCP-style git@github.com:OWNER/REPO (#1179)."""
+    raw = str(remote_url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return None
+        if parts.scheme.lower() not in ("https", "http", "ssh", "git"):
+            return None
+        if (parts.hostname or "").lower() != "github.com":
+            return None
+        if parts.query or parts.fragment:
+            return None
+        segs = [s for s in parts.path.strip("/").split("/") if s]
+        if len(segs) != 2:
+            return None
+        owner, repo = segs[0], segs[1].removesuffix(".git")
+    else:
+        m = _SCP_GITHUB_RE.fullmatch(raw)
+        if not m:
+            return None
+        owner, repo = m.group(1), m.group(2)
+    if not owner or not repo or ".." in owner or ".." in repo:
+        return None
+    slug = f"{owner}/{repo}"
+    if not REPO_RE.fullmatch(slug):
+        return None
+    return slug.lower()
+
+
+def verify_workflow_dispatch_contract(workflow_text: str) -> Tuple[bool, Tuple[str, ...]]:
+    """Verify a workflow YAML string declares `workflow_dispatch:` with all 4 `ade-ci-fallback-dispatch/v1` inputs (#1179)."""
+    lines = str(workflow_text or "").splitlines()
+    found_inputs: set[str] = set()
+    n = len(lines)
+    i = 0
+    while i < n:
+        stripped = lines[i].lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(lines[i]) - len(stripped)
+        key_part = stripped.split("#", 1)[0].rstrip()
+        if key_part == "workflow_dispatch:":
+            j = i + 1
+            while j < n:
+                s2 = lines[j].lstrip(" ")
+                if not s2 or s2.startswith("#"):
+                    j += 1
+                    continue
+                ind2 = len(lines[j]) - len(s2)
+                if ind2 <= indent:
+                    break
+                k2 = s2.split("#", 1)[0].rstrip()
+                if k2 == "inputs:":
+                    k = j + 1
+                    input_key_indent: Optional[int] = None
+                    while k < n:
+                        s3 = lines[k].lstrip(" ")
+                        if not s3 or s3.startswith("#"):
+                            k += 1
+                            continue
+                        ind3 = len(lines[k]) - len(s3)
+                        if ind3 <= ind2:
+                            break
+                        if input_key_indent is None:
+                            input_key_indent = ind3
+                        if ind3 == input_key_indent and ":" in s3:
+                            name = s3.split(":", 1)[0].strip().strip("\"'")
+                            if name:
+                                found_inputs.add(name)
+                        k += 1
+                    j = k
+                    continue
+                j += 1
+            i = j
+            continue
+        i += 1
+    missing = tuple(inp for inp in REQUIRED_DISPATCH_INPUTS if inp not in found_inputs)
+    return len(missing) == 0, missing
+
 
 def plan_trusted_dispatch(policy: CapacityPolicy, *, repo: str, head_sha: str, branch: str, workflow: str,
                           runner_label: str, timeout_minutes: int, job: str,
-                          source_sha: Optional[str] = None) -> Dict[str, Any]:
+                          source_sha: Optional[str] = None,
+                          workflow_text: Optional[str] = None) -> Dict[str, Any]:
     """Validate one fallback `workflow_dispatch` against the opt-in list and return its argv. Runs nothing and
     authorizes no spend: `decide` (approval window, budget, dedup) stays the spend gate."""
     repo, head_sha = validate_repo(repo), validate_head_sha(head_sha)
@@ -780,6 +872,12 @@ def plan_trusted_dispatch(policy: CapacityPolicy, *, repo: str, head_sha: str, b
         raise ValueError(f"runner label is not in this repository's allowlist: {runner_label!r}")
     if any(fnmatch.fnmatchcase(branch, p) for p in policy.hosted_only_branches + entry.hosted_only_branches):
         raise ValueError(f"branch is hosted-only: {branch}")
+    if workflow_text is not None:
+        ok_wf, missing_inputs = verify_workflow_dispatch_contract(workflow_text)
+        if not ok_wf:
+            raise ValueError(
+                f"target workflow lacks ade-ci-fallback-dispatch/v1 workflow_dispatch inputs: {', '.join(missing_inputs)}"
+            )
     max_minutes = max((int(policy.max_single_job_usd / s.rate_per_min_usd + 1e-9) if s.rate_per_min_usd else 360
                        for s in policy.skus if s.sku == runner_label), default=0)
     if isinstance(timeout_minutes, bool) or not 1 <= timeout_minutes <= min(max_minutes, 360):
@@ -792,6 +890,7 @@ def plan_trusted_dispatch(policy: CapacityPolicy, *, repo: str, head_sha: str, b
     for k, v in inputs.items():
         argv += ["-f", f"{k}={v}"]
     return {"contract": "ade-ci-fallback-dispatch/v1", "contract_version": 1, "repo": repo, "head_sha": head_sha, "ref": branch, "workflow": workflow, "job": job, "local_allowed": entry.local_allowed,
+            "workflow_contract_verified": workflow_text is not None,
             "inputs": inputs, "argv": argv, "executes": False}
 
 
@@ -842,8 +941,11 @@ def evaluate_warpbuild_quote(spec: JobSpec, policy: CapacityPolicy) -> WarpBuild
     if event not in policy.allowed_events:
         reasons.append(f"ineligible:event-not-allowed:{event or 'empty'}")
 
-    if spec.branch and policy.branch_hosted_only([repo], spec.branch):
-        reasons.append(f"ineligible:hosted-only-branch:{_clean(spec.branch, 80)}")
+    branch_s = (spec.branch or "").strip()
+    if not branch_s:
+        reasons.append("ineligible:branch-missing")
+    elif policy.branch_hosted_only([repo], branch_s):
+        reasons.append(f"ineligible:hosted-only-branch:{_clean(branch_s, 80)}")
 
     label = (spec.runner_label or "").strip().lower()
     matched: Optional[WarpSku] = None
@@ -1265,6 +1367,35 @@ class CapacityStore:
 
         return self._with_lock(_claim)
 
+    def release_warpbuild_dispatch(
+        self,
+        *,
+        repo: str,
+        head_sha: str,
+        job: str,
+        reason: str = "",
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically release a recorded WarpBuild dispatch claim (e.g. rollback on HTTP 422 before run starts, #1179)."""
+        key = job_key_str(repo, head_sha, job)
+        digest = dedup_digest(repo, head_sha, job)
+
+        def _release() -> Tuple[bool, str, Dict[str, Any]]:
+            data, err = self._read_dispatch_ledger()
+            if err is not None or data is None:
+                return False, "dispatch-ledger-unreadable", {"path": str(self.dispatches_path)}
+            existing = data.get(key)
+            if not isinstance(existing, dict):
+                return False, "not-found", {"dedup_digest": digest}
+            del data[key]
+            self._write_json_atomic(self.dispatches_path, data)
+            return True, "released", {
+                "dedup_digest": digest,
+                "released_dispatch": existing,
+                "reason": _clean(reason, 200),
+            }
+
+        return self._with_lock(_release)
+
 
 # ------------------------------------------------------------------ main decision router
 
@@ -1401,13 +1532,27 @@ def decide_capacity_fallback(
     extra_local_blocks: List[str] = []
     if spec.from_fork is True:
         extra_local_blocks.append("fork-pr-not-local")
-    elif spec.from_fork is None:
+    elif spec.from_fork is not False:
         extra_local_blocks.append("unattested-fork-status")
-    if (spec.event or "").strip().lower() == "pull_request_target":
+    event_s = (spec.event or "").strip().lower()
+    if event_s == "pull_request_target":
         extra_local_blocks.append("pull-request-target-not-local")
+    elif not event_s:
+        extra_local_blocks.append("missing-event")
+    elif event_s not in pol.allowed_events:
+        extra_local_blocks.append(f"event-not-allowed:{_clean(event_s, 40)}")
     if spec.uses_secrets is True or spec.has_environment is True or spec.has_write_permissions is True:
         extra_local_blocks.append("hosted-only-job")
-    if spec.branch and pol.branch_hosted_only([repo], spec.branch):
+    if spec.uses_secrets is None:
+        extra_local_blocks.append("unattested-secrets")
+    if spec.has_environment is None:
+        extra_local_blocks.append("unattested-environment")
+    if spec.has_write_permissions is None:
+        extra_local_blocks.append("unattested-write-permissions")
+    branch_s = (spec.branch or "").strip()
+    if not branch_s:
+        extra_local_blocks.append("missing-branch")
+    elif pol.branch_hosted_only([repo], branch_s):
         extra_local_blocks.append("hosted-only-branch")
     if pol.local_denied([repo], job):
         extra_local_blocks.append("local-not-allowed")
@@ -1671,6 +1816,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_plan.add_argument("--timeout-minutes", type=int, required=True)
     p_plan.add_argument("--job", required=True, help="the one fallback job to run")
     p_plan.add_argument("--source-sha", default=None, help="merge commit of --head to test instead of --head")
+    p_plan.add_argument(
+        "--workflow-file",
+        default=None,
+        help="optional path to target branch workflow YAML (or '-' for stdin) to verify ade-ci-fallback-dispatch/v1 inputs before dispatch",
+    )
+
+    p_rel = sub.add_parser(
+        "release-dispatch",
+        help="Release a recorded WarpBuild dispatch claim (e.g. rollback on HTTP 422 before workflow starts)",
+    )
+    p_rel.add_argument("--repo", required=True)
+    p_rel.add_argument("--head", required=True, dest="head_sha")
+    p_rel.add_argument("--job", required=True)
+    p_rel.add_argument("--reason", default="")
 
     p_dec = sub.add_parser("decide", help="Compute the capacity fallback decision for an exact (repo, head_sha, job)")
     p_dec.add_argument("--repo", required=True)
@@ -1710,13 +1869,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(estimate_app_closure_savings(args.gui_state_dir, args.app, args.days), indent=2, sort_keys=True))
             return 0
         if args.cmd == "dispatch-plan":
+            wf_text: Optional[str] = None
+            if args.workflow_file is not None:
+                if args.workflow_file == "-":
+                    wf_text = sys.stdin.read()
+                else:
+                    wf_text = Path(args.workflow_file).read_text(encoding="utf-8")
             plan = plan_trusted_dispatch(load_policy(args.config), repo=args.repo, head_sha=args.head_sha, branch=args.branch,
                                          workflow=args.workflow, runner_label=args.runner_label,
                                          timeout_minutes=args.timeout_minutes, job=args.job,
-                                         source_sha=args.source_sha)
+                                         source_sha=args.source_sha, workflow_text=wf_text)
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
         store = CapacityStore(args.state_dir)
+        if args.cmd == "release-dispatch":
+            ok, status, detail = store.release_warpbuild_dispatch(
+                repo=args.repo,
+                head_sha=args.head_sha,
+                job=args.job,
+                reason=args.reason,
+            )
+            payload = {"released": ok, "status": status, **detail}
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            if ok:
+                return 0
+            return 2 if status == "dispatch-ledger-unreadable" else 1
         if args.cmd == "record":
             rec = store.record_attempt(
                 repo=args.repo,

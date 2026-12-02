@@ -173,6 +173,7 @@ def _init_repo(repo_dir: Path, branch: str, remote_url: str, *, track_remote: st
     subprocess.run(["git", "-C", str(repo_dir), "remote", "add", track_remote, remote_url], check=True, capture_output=True, text=True)
     if track_remote:
         subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.remote", track_remote], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(repo_dir), "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], check=True, capture_output=True, text=True)
     if detach:
         sha = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         subprocess.run(["git", "-C", str(repo_dir), "checkout", "--detach", sha], check=True, capture_output=True, text=True)

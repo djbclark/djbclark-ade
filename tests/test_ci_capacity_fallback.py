@@ -52,6 +52,7 @@ def _make_spec(**overrides) -> ccf.JobSpec:
         has_write_permissions=False,
         from_fork=False,
         event="pull_request",
+        branch="feat/test",
     )
     base.update(overrides)
     return ccf.JobSpec(**base)
@@ -463,7 +464,7 @@ def test_load_watch_ci_record_and_fallback_cli_end_to_end(tmp_path):
     assert r_route.returncode == 0
     assert r_route.stdout.strip() == "ci\t-\t0"
 
-    # Without --attested-not-fork, fail-closed trust policy refuses local admission.
+    # Without positive attestations + branch + event, fail-closed trust policy refuses local admission (#1179).
     r_unatt = subprocess.run(
         [lw, "ci", "fallback", "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A,
          "--job", "macos-install-purge", "--runner-label", "macos-26",
@@ -472,14 +473,25 @@ def test_load_watch_ci_record_and_fallback_cli_end_to_end(tmp_path):
         capture_output=True, text=True, env=env, timeout=20, check=False,
     )
     assert r_unatt.returncode == 0, r_unatt.stderr
-    assert "unattested-fork-status" in json.loads(r_unatt.stdout)["local_ui_prediction"]["reasons"]
+    unatt_reasons = json.loads(r_unatt.stdout)["local_ui_prediction"]["reasons"]
+    for want_reason in (
+        "unattested-fork-status",
+        "unattested-secrets",
+        "unattested-environment",
+        "unattested-write-permissions",
+        "missing-event",
+        "missing-branch",
+    ):
+        assert want_reason in unatt_reasons
 
-    # With --attested-not-fork, `load-watch ci fallback` reads those 2 exact-head capacity attempts and admits isolated local VM!
+    # With full positive attestations + allowed event + non-hosted-only branch, `load-watch ci fallback` admits isolated local VM!
     # (`--now` requires `--dry-run` on CLI; tested separately for M3.)
     r_fb = subprocess.run(
         [lw, "ci", "fallback", "--repo", "frdminc/sudo-secretspec", "--head", HEAD_A,
          "--job", "macos-install-purge", "--runner-label", "macos-26",
-         "--vm-kind", "tart", "--vm-available", "--attested-not-fork",
+         "--vm-kind", "tart", "--vm-available",
+         "--attested-not-fork", "--attested-no-secrets", "--attested-no-environment", "--attested-read-only",
+         "--event", "pull_request", "--branch", "feat/test",
          "--pressure-json", str(pressure_file),
          "--dry-run", "--now", "1070.0"],
         capture_output=True, text=True, env=env, timeout=20, check=False,

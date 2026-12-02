@@ -281,11 +281,15 @@ may run locally through `~/ops/site-private-djbclark/bin/bgrun` only at 1-minute
 machine load <=16 **and** without host memory pressure. Linux/other heavy jobs stay on CI;
 a macOS PR leg still requires an explicit request. Slots and parallelism caps remain in force.
 
-**Host pressure, trust, and two-failure threshold (2026-12-01, issue #1144; replaces the 2026-11-12 "one failure / two failures bypass"
+**Host pressure, trust, and two-failure threshold (2026-12-01, issues #1144 & #1179; replaces the 2026-11-12 "one failure / two failures bypass"
 steps).** `ci route` never answers `bypass`: `bgrun` turned that into no load wait at all, so a runner-capacity
-outage (two failed or cancelled runs) started local builds on a starving host. `ci route` now requires at least `2`
-recorded hosted failures/cancellations (a single failure stays `ci`) or `slow`, denies `local_allowed = false` jobs,
-hosted-only branches/tags, detached HEADs, and opted-in branches tracking non-opted-in (fork) remotes (`wait denied`),
+outage (two failed or cancelled runs) started local builds on a starving host. `capacity`-classified attempts
+intentionally stay out of legacy `load-watch ci route` and route strictly through `ci-capacity-fallback decide`
+(`load-watch ci fallback`, `docs/ci-runners.md` sections F–G). Legacy `ci route` requires at least `2`
+recorded hosted failures/cancellations (a single failure stays `ci`) or `slow`, always checks detached HEAD even when
+`--branch` is passed (enforcing the stricter of observed and claimed branches), denies `local_allowed = false` jobs,
+hosted-only branches/tags, `refs/pull/` tracking refs (`gh pr checkout`), and opted-in branches without a trusted
+host-anchored `github.com` `refs/heads/` upstream tracking remote (`wait denied`),
 and reads `admit`'s memory gates (compressor churn, available memory, swap-ins, page-ins) itself, because `bgrun`'s
 `16` gate looks at the load alone; a reading that cannot be taken counts as pressure. A withheld fallback prints
 `wait denied`, `wait load`, or `wait pressure`, which `bgrun` does not accept: it carries on CI-first (a targeted test
