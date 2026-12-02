@@ -134,6 +134,9 @@ concurrent `syncRegistryAfterCommand` writes are never overwritten by a stale
 `resource_free`, `successors`, static aliases/assignments/claims) cannot be widened
 or overridden dynamically, and remote-host claim bindings stay host-scoped so they
 never block unrelated local legacy claims (`/` and `$HOME` bindings are refused).
+Registry synchronization omits aliases and worker assignments that target retired
+roles. Existing broker bindings can still be revoked using the current retired
+role snapshot and, for a worker assignment, the original enrollment message ID.
 
 New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 - `role enroll`: atomically creates an active role and owner alias (`ade.v1.role.<r>`, `ade.v1.alias.<a>`).
