@@ -182,7 +182,8 @@ def read_config(root: Path, tracked: Collection[str], path: Path) -> None:
             raise refused("its `extends` tree has a cycle")
         if len(seen) >= CONFIG_FILE_LIMIT:
             raise refused(f"its `extends` tree has more than {CONFIG_FILE_LIMIT} files")
-        if not _tracked(root, tracked, current):
+        # A config of your own, untracked, is allowed (as for ruff); a symlink and every `extends` target must be tracked.
+        if (ancestors or os.path.realpath(current) != current) and not _tracked(root, tracked, current):
             raise refused("a config file of its `extends` tree is not a git-tracked regular file of this repo "
                           "(a symlink must lead to one)")
         seen.append(current)

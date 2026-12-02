@@ -107,6 +107,10 @@ root, never with `--fix`, and `ade-lint` prints its diagnostics itself (`file:li
   modules is no bug. `.ts` files are not given to node. The summary line names how many `.js` files were left out.
   A syntax error is a finding (exit 1); any other node exit status is exit 2.
 
+This repo's own `.oxlintrc.json` sets the same category and ignores the two copies of the hook helper that `graft init` writes
+(upstream's layout; the next `graft init` would undo an edit). A config of your own may be untracked (as for ruff); a
+symlink and every `extends` target must be tracked.
+
 Tool results: oxlint exit 0 and 1 are read with its JSON report (a report that cannot be read, or any other exit
 status, is exit 2); a missing `oxlint`, or a missing `node` when a file needs `node --check`, is exit 3, and a tool
 that does not answer `--version` too. A failed oxlint run does not stop `node --check`.

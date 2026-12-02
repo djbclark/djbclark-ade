@@ -184,6 +184,16 @@ def test_jsonc_comments_and_trailing_commas_are_accepted(tmp_path, tools):
     assert len(tools.oxlint()) == 1
 
 
+def test_a_config_of_your_own_may_be_untracked_but_what_it_extends_must_not_be(tmp_path, tools, capsys):
+    repo = make_repo(tmp_path / "repo", {"a.js": "", "base.json": "{}"})
+    (repo / ".oxlintrc.json").write_text("{}")
+    assert _lint(repo) == core.CLEAN
+    (repo / ".oxlintrc.json").write_text('{"extends": ["./own.json"]}')
+    (repo / "own.json").write_text("{}")
+    tools.reset()
+    _refused(repo, tools, capsys, "extends")
+
+
 def test_a_config_may_extend_a_tracked_json_file(tmp_path, tools):
     repo = make_repo(tmp_path / "repo", {".oxlintrc.json": '{"extends": ["./cfg/base.json"]}',
                                          "cfg/base.json": '{"extends": ["../cfg/more.jsonc"]}', "cfg/more.jsonc": "{}",
