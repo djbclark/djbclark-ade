@@ -573,6 +573,14 @@ def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
     return SafeConfigLoader
 
 
+def _is_unsafe_python_tag(tag: str | None) -> bool:
+    """True for `!!python/...` (`tag:yaml.org,2002:python/...`) or local `!python/...` / `!python:...` tags."""
+    if not tag:
+        return False
+    low = tag.lower()
+    return low.startswith(("tag:yaml.org,2002:python/", "tag:yaml.org,2002:python:", "!python/", "!python:"))
+
+
 def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tuple[int, int, str, int] | None:
     """Check duplicate explicit mapping keys on the composed AST before `flatten_mapping` mutates nodes in place.
 
@@ -606,10 +614,14 @@ def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tu
                     # Mirror SafeLoader.flatten_mapping (which normalizes key tag `=` to str) without mutating key_node.
                     constructed = loader.construct_scalar(key_node)
                 else:
+                    prev_deep = loader.deep_construct
                     try:
                         constructed = loader.construct_object(key_node, deep=True)
                     except yaml_mod.constructor.ConstructorError:
-                        # Defer to construct_document so the pre-pass never rejects input yaml.safe_load accepts.
+                        # Restore loader state left behind when construct_object fails so construct_document raises
+                        # the true ConstructorError rather than "found unconstructable recursive node".
+                        loader.recursive_objects.pop(key_node, None)
+                        loader.deep_construct = prev_deep
                         continue
                 typed_key = (type(constructed), constructed)
                 try:
@@ -659,6 +671,10 @@ def _check_yaml_stream(
                 continue
 
             if isinstance(ev, (yaml_mod.SequenceStartEvent, yaml_mod.MappingStartEvent)):
+                tag = getattr(ev, "tag", None)
+                if _is_unsafe_python_tag(tag):
+                    line, col = _yaml_mark_loc(getattr(ev, "start_mark", None))
+                    return line, col, f"refused unsafe Python YAML tag {tag!r}", core.FINDINGS
                 depth += 1
                 if depth > max_depth:
                     line, col = _yaml_mark_loc(getattr(ev, "start_mark", None))
@@ -688,6 +704,10 @@ def _check_yaml_stream(
                 continue
 
             if isinstance(ev, yaml_mod.ScalarEvent):
+                tag = getattr(ev, "tag", None)
+                if _is_unsafe_python_tag(tag):
+                    line, col = _yaml_mark_loc(getattr(ev, "start_mark", None))
+                    return line, col, f"refused unsafe Python YAML tag {tag!r}", core.FINDINGS
                 anchor = getattr(ev, "anchor", None)
                 if anchor is not None:
                     anchor_gen += 1

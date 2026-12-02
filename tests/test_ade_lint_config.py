@@ -396,10 +396,45 @@ def test_yaml_value_key_parity_with_safe_load_and_unsafe_key_still_refused(tmp_p
     assert _lint(bad_val_repo) == core.FINDINGS
     assert "v.yml:1:4:" in capsys.readouterr().out
 
-    # An unsafe !!python tag in a mapping key is deferred by the pre-pass and still refused by construct_document.
+    # An unsafe !!python tag in a mapping key reports the true python-tag refusal (never "recursive node").
     py_key_repo = make_repo(tmp_path / "py_key", {"k.yml": "!!python/name:os.system : 1\n"})
     assert _lint(py_key_repo) == core.FINDINGS
-    assert "k.yml:1:1:" in capsys.readouterr().out
+    py_out = capsys.readouterr().out
+    assert "k.yml:1:1: refused unsafe Python YAML tag 'tag:yaml.org,2002:python/name:os.system'" in py_out
+    assert "recursive node" not in py_out
+
+    # An unknown non-python tag in a mapping key restores loader state so construct_document reports the true error.
+    unk_key_repo = make_repo(tmp_path / "unk_key", {"u.yml": "!!foo a: 1\n"})
+    assert _lint(unk_key_repo) == core.FINDINGS
+    unk_out = capsys.readouterr().out
+    assert "u.yml:1:1: could not determine a constructor for the tag 'tag:yaml.org,2002:foo'" in unk_out
+    assert "recursive node" not in unk_out
+
+
+def test_hostile_yaml_python_tags_inside_scalar_value_mapping_refused(tmp_path, capsys):
+    # SafeConstructor.construct_scalar short-circuits `{=: ...}` mappings without constructing sibling entries;
+    # the stream pre-pass must still refuse every python tag regardless of whether it is constructed.
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "str_val.yml": "a: !!str {=: hello, k: !!python/object/apply:os.getpid []}\n",
+            "str_key.yml": "a: !!str {=: hello, !!python/name:os.getpid : 1}\n",
+            "int_val.yml": "a: !!int {=: 5, k: !!python/object/apply:os.getpid []}\n",
+            "root_str.yml": "!!str {=: hello, k: !!python/object/apply:os.getpid []}\n",
+            "local_py.yml": "a: !!str {=: x, k: !python/x 1}\n",
+            "local_colon_py.yml": "a: !!str {=: x, k: !python:x 1}\n",
+            "pct_py.yml": "a: !!str {=: x, k: !%70ython/x 1}\n",
+            "clean_eq.yml": "=: foo\n",
+            "clean_str_eq.yml": "a: !!str {=: hello, k: 1}\n",
+        },
+    )
+    assert _lint(repo) == core.FINDINGS
+    out = capsys.readouterr().out
+    for bad in ("str_val.yml", "str_key.yml", "int_val.yml", "root_str.yml", "local_py.yml", "local_colon_py.yml", "pct_py.yml"):
+        assert f"{bad}:" in out
+        assert "refused unsafe Python YAML tag" in out
+    assert "clean_eq.yml" not in out
+    assert "clean_str_eq.yml" not in out
 
 
 def test_valid_yaml_local_application_tags_tolerated_as_opaque(tmp_path, capsys):
