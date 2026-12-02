@@ -12,9 +12,9 @@ USAGE
   ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
 
-A language runs only when the repo has tracked files for it. Languages today: python (ruff; the repo's own ruff
-config where it has one, else config/lint/ruff-default.toml). The linter never fixes anything, and no program from
-the target repo is run. Each language is one file, lib/ade_lint/lang_<name>.py. Details: docs/lint-gate.md.
+A language runs only when the repo has tracked files for it. Each language is discovered from its
+lib/ade_lint/lang_<name>.py module. The linter never fixes anything, and no program from the target repo is run.
+Details: docs/lint-gate.md.
 
 EXIT CODES (the highest one that applies)
   0  clean, or the repo has no file of any language checked
