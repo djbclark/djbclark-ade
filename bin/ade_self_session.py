@@ -1101,7 +1101,9 @@ class Service:
             raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
         raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')
 
-    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None):
+    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+        if target_model is None and explicit_pi_model is not None:
+            target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
         # Cross-provider succession evaluates the target provider's own `provider ls` row (never
         # the predecessor's AvailableModes), deferring exact ID readback to `verify_successor`
@@ -1119,8 +1121,13 @@ class Service:
         if (not row or row.get('status') not in ('available', 'ready')
                 or row.get('enabled') not in (True, 'Enabled') or row.get('error')):
             raise SessionError(f'provider unavailable: {provider}')
+        defer_bare_pi_unknown = (provider == 'pi' and not same_provider and target_model is not None and '/' not in target_model)
         if target_model is not None:
-            self.validate_target_model(provider, target_model)
+            try:
+                self.validate_target_model(provider, target_model)
+            except SessionError as err:
+                if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
+                    raise
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
@@ -1170,6 +1177,8 @@ class Service:
                 or not (has_exact_modes or has_label_modes)
                 or (has_exact_modes and not any(isinstance(m, dict) and m.get('id') == plan['mode_id'] for m in modes))):
             raise SessionError('supported unattended successor mode unavailable: ' + str(plan.get('reason') or 'no reason'))
+        if defer_bare_pi_unknown:
+            self.validate_target_model(provider, target_model)
         return plan
 
     def verify_successor(self, record, *, allow_failed=False):

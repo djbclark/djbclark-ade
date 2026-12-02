@@ -76,7 +76,13 @@ class Native:
             'claude': ['sonnet', 'claude-opus-5-5', 'claude-sonnet-5-5'],
             'antigravity': ['gemini-4-neon', 'gemini-4-carbon'],
             'codex': ['gpt-6-astra'],
-            'pi': ['test-model', 'opencode-go-t-e/deepseek-v4.1-flash', 'clinepass/cline-pass/deepseek-v4.1-flash'],
+            'pi': [
+                'test-model',
+                'ade/auto',
+                'opencode-go-djbclark/deepseek-v4.1-flash',
+                'opencode-go-t-e/deepseek-v4.1-flash',
+                'clinepass/cline-pass/deepseek-v4.1-flash',
+            ],
             'cursor': ['composer-2.5'],
             'hermes': ['hermes-4'],
         }
