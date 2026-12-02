@@ -70,6 +70,8 @@ uv_run() {  # uv independent of the caller's directory and config (no cwd venv, 
 }
 
 is_stub() {  # macOS /usr/bin/python3 (CLT stub), through any spelling or symlink
+    # POSIX.1-2024 specifies -ef; ShellCheck 0.9 still warns.
+    # shellcheck disable=SC3013
     [ "$(uname -s)" = Darwin ] && [ "$1" -ef /usr/bin/python3 ]
 }
 
