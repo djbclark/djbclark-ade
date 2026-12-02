@@ -75,7 +75,7 @@ Each doc carries its own summary.
 | [docs/upstream-issues.md](docs/upstream-issues.md), [docs/tui-lessons-learned.md](docs/tui-lessons-learned.md) | unfiled bug drafts for third-party projects; what each retired TUI was for and taught |
 | [.claude/workflows/graph-audit.js](.claude/workflows/graph-audit.js) | runnable micro-graph example, `/graph-audit` |
 | [skills/self-handoff/](skills/self-handoff/SKILL.md) | whole-session acknowledged self-handoff (`bin/ade-self-session`) and tab lifecycle (2026-11-24 split): the successor (a new lead, not a worker: its own placement, not the WORKER box of `docs/workspace-layout.md`) starts top-level (`env -u PASEO_AGENT_ID -u PASEO_AGENT_CWD -u PASEO_WORKSPACE_ID paseo run …`), reuses the chain's WORKER/OTHER boxes, archives its predecessor once it answers, and tells every sibling the new id; `skills/handoff/` and `skills/hand/` are now deprecated aliases to `/paseo-handoff` |
-| [skills/paseo-screen/](skills/paseo-screen/SKILL.md) | DEPRECATED 2026-11-13 (plugin disabled, "super-buggy"): headless Playwright against the daemon web UI `http://127.0.0.1:7263/` is the route for Paseo GUI checks; safety rules |
+| [skills/ade-paseo-gui/](skills/ade-paseo-gui/SKILL.md) | Renamed from `paseo-screen` (2026-12-02, tendcf Ruling D4; plugin disabled 2026-11-13, "super-buggy"): headless Playwright against the daemon web UI `http://127.0.0.1:7263/` is the route for Paseo GUI checks; safety rules |
 | [skills/tidy/](skills/tidy/SKILL.md) | `bin/ade-tidy` (2026-11-13): one repo's agents and windows: reconnect agents with no proven contact, list workers waiting on the lead and the operator, rename windows to `LEAD\|WORKER\|OTHER <repo> (<work>)`, report misplaced tabs (Paseo cannot move an agent) and windows beyond the three boxes (section H), archive finished workers and empty or extra windows of the lead's chain; observe-only unless `--apply` |
 | [skills/gh-event-streams/](skills/gh-event-streams/SKILL.md) | `bin/gh-pr-wait` (2026-11-25): wait for `github.com` PR checks, reviews, merges, or events via GitHub Event Streams (`gh event listen`, event-driven with slow safety-net re-checks, attach-then-read, safe keep-on-exit reuse relying on 24h TTL + `gh-pr-wait cleanup` with opt-in `--delete-on-exit`, and `>= 60 s` polling fallback); leads only — workers still report "CI running" and stop |
 | [vendor/README.md](vendor/README.md) | what this repo references that lives elsewhere (`fleet-watch`, the launchd fleet notices to Hermes, is site-djbclark's `bin/fleet-watch`; vendor/README.md lists it) |
@@ -295,7 +295,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
 ## Machine context
 
 - **Paseo is the only harness (2026-10-31).** `paseo ls -a -g --json` / `paseo run` /
-  `paseo permit ls`; Paseo GUI checks via headless Playwright (`skills/paseo-screen`; the plugin is disabled). Registry:
+  `paseo permit ls`; Paseo GUI checks via headless Playwright (`skills/ade-paseo-gui`; the `paseo-screen` plugin is disabled). Registry:
   `paseo provider ls --json` (docs/model-routing.md).
 - **No shims (2026-11-14).** The session-finder relay, `bin/acp-dispatch` and `tools/acp-run` were deleted in the Wave 6
   follow-up (operator: "Let's get rid of that shim"); agents launch with native `paseo run` / `bin/ade-worker-run`

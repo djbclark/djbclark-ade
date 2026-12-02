@@ -1,19 +1,19 @@
 ---
-name: paseo-screen
+name: ade-paseo-gui
 description: >-
-  DEPRECATED (2026-11-13): the Paseo plugin `paseo-screen` is disabled ("super-buggy").
-  Route for checking Paseo's own GUI: headless Playwright Chromium against the daemon
-  web UI at http://127.0.0.1:7263/. Use for "verify it in the Paseo UI", plugin screens,
-  settings switches. Host-desktop control is not available to CLI sessions (Claude
-  computer-use tools exist only inside the Claude desktop app). Read the safety rules first.
+  Route for checking Paseo's own GUI via headless Playwright Chromium against the
+  daemon web UI at http://127.0.0.1:7263/ (renamed from `paseo-screen` on
+  2026-12-02 per tendcf Ruling D4 so ADE skills stay disjoint from Paseo's
+  `paseo*` prefix; the `paseo-screen` plugin itself remains DEPRECATED/disabled
+  since 2026-11-13, "super-buggy"). Use for "verify it in the Paseo UI", plugin
+  screens, settings switches. Host-desktop control is not available to CLI
+  sessions (Claude computer-use tools exist only inside the Claude desktop app).
+  Read the safety rules first.
 ---
 
-# paseo-screen — DEPRECATED plugin; headless Playwright is the route for Paseo GUI checks
+# ade-paseo-gui — headless Playwright route for Paseo GUI checks (formerly `paseo-screen`)
 
-**Status (2026-11-13): the `paseo-screen` plugin is DISABLED.** Operator ruling, relayed by agent 5fd0bef1:
-"paseo-screen is super-buggy". It is no longer "THE screen-control tool" (the 2026-10-31 ruling) and no longer
-"stays enabled when idle". Do not re-enable, reinstall or call its RPCs (`screen.*`); only the operator
-re-enables it. The plugin sections below are kept as history and for that case.
+**Status (2026-11-13; skill renamed 2026-12-02 per tendcf Ruling D4):** the `paseo-screen` plugin is **DISABLED** ("super-buggy", operator ruling relayed by agent 5fd0bef1), and this skill was renamed from `paseo-screen` to `ade-paseo-gui` so ADE-owned skills stay disjoint from Paseo's `paseo*` link-writer prefix. The plugin is no longer "THE screen-control tool" (the 2026-10-31 ruling) and no longer "stays enabled when idle". Do not re-enable, reinstall or call its RPCs (`screen.*`); only the operator re-enables it. The plugin sections below are kept as history and for that case.
 
 ## The working route: headless Playwright against the daemon web UI
 
