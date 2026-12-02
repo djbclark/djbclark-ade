@@ -49,7 +49,7 @@ def runtime_root():
 def _sibling(name):
     import importlib.util
     import sys
-    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake"}:
+    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake", "ade_lead_succession"}:
         raise CoordinationError("UNSUPPORTED_SIBLING")
     path = Path(__file__).resolve().with_name(name + ".py")
     found = sys.modules.get(name)
@@ -688,6 +688,15 @@ def _assignment_matches(report, assignment, expected_role):
 def notice(requester, sender, *, title, detail, report, msg_id):
     cfg = config()
     role = role_for(requester, cfg=cfg)
+    if cfg and role is None:
+        # A predecessor who handed off before enrollment has no broker alias.
+        succession = _sibling("ade_lead_succession")
+        if requester and succession.UUID_RE.fullmatch(requester):
+            try:
+                current_lead = succession.chain(requester)[-1]
+            except succession.SuccessionError:
+                raise CoordinationError("INVALID_LEAD_SUCCESSION") from None
+            role = role_for(current_lead, cfg=cfg)
     if role is None:
         return None
     assignment = cfg["assignments"].get(sender)
@@ -996,6 +1005,7 @@ def flush_pending_assignments(cfg):
 
 
 def enroll_role(request, *, cfg=None):
+    explicit_cfg = cfg
     cfg = cfg or config()
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
@@ -1021,7 +1031,197 @@ def enroll_role(request, *, cfg=None):
         "bindings": request.get("bindings", []),
         "successors": request.get("successors", []),
     }
-    return call("role enroll", payload, cfg=cfg)
+    result = call("role enroll", payload, cfg=cfg)
+    result["worker_rebind"] = rebind_chain_workers(
+        role_id, os.environ.get("PASEO_AGENT_ID"), cfg=explicit_cfg,
+    )
+    return result
+
+
+def _list_chain_agents(home):
+    result = subprocess.run(
+        ["paseo", "--home", str(home), "--json", "agent", "ls", "-g"],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+def _read_disk_agent_labels(home, agent_id):
+    """Fallback for Paseo builds whose `agent ls -g` omits labels: read `$PASEO_HOME/agents/*/<id>.json` symlink-safely."""
+    if not home:
+        return {}
+    agents_dir = Path(home) / "agents"
+    try:
+        if agents_dir.is_symlink() or not agents_dir.is_dir():
+            return {}
+        base = agents_dir.resolve()
+        for child in agents_dir.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            cand = child / f"{agent_id}.json"
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(base):
+                continue
+            data = json.loads(resolved.read_text(encoding="utf-8"))
+            raw = data.get("labels", data.get("Labels")) if isinstance(data, dict) else None
+            if isinstance(raw, dict):
+                return raw
+    except (OSError, ValueError):
+        return {}
+    return {}
+
+
+def _is_recent_launch(row, *, window_s=15.0):
+    """True if row carries an ISO `created` timestamp within `window_s` seconds of now."""
+    raw = row.get("created", row.get("createdAt", row.get("CreatedAt")))
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        from datetime import datetime, timezone
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        return -5.0 <= age < window_s
+    except ValueError:
+        return False
+
+
+def _live_agent_labels(rows, uuid_re, *, home=None):
+    """Use the non-archived Paseo listing (with disk-label fallback) and exclude terminal rows."""
+    live = {}
+    recent = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        agent = row.get("id", row.get("Id"))
+        labels = row.get("labels", row.get("Labels"))
+        status = row.get("status", row.get("Status"))
+        if not (isinstance(agent, str) and uuid_re.fullmatch(agent)
+                and isinstance(status, str) and status.lower() not in {"", "closed", "error", "archived"}
+                and row.get("archived", row.get("Archived", False)) is False):
+            continue
+        if not isinstance(labels, dict) or not labels:
+            labels = _read_disk_agent_labels(home, agent)
+        if not isinstance(labels, dict) or labels.get("ade.retired"):
+            continue
+        live[agent] = labels
+        if _is_recent_launch(row):
+            recent.add(agent)
+    return live, recent
+
+
+def _pending_rebind_ids(cfg, role_id):
+    """Retain IDs already printed in enrolled workers' dispatch footers."""
+    path = _pending_assignments_path(cfg)
+    if not _verify_private_regular_file(path):
+        return {}
+    with _registry_lock(cfg["state_dir"]):
+        if not _verify_private_regular_file(path):
+            return {}
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list):
+        raise CoordinationError("INVALID_PENDING_ASSIGNMENTS")
+    pending = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise CoordinationError("INVALID_PENDING_ASSIGNMENTS")
+        worker = _safe_token(row.get("worker_id"))
+        key = (row.get("role_id") == role_id, _safe_token(row.get("message_id")))
+        pending.setdefault(worker, set()).add(key)
+    return pending
+
+
+def rebind_chain_workers(role_id, actor, *, cfg=None, state_dir=None, home=None, list_agents=None):
+    """Backfill missing producers after enrollment or a committed local handoff."""
+    result = {"bound": [], "skipped": {}, "warnings": []}
+    succession = _sibling("ade_lead_succession")
+    home = home or succession.default_home()
+    try:
+        cfg = cfg or config()
+        if not cfg or not actor:
+            raise CoordinationError("CURRENT_OWNER_REQUIRED")
+        current = snapshot(role_id, cfg=cfg)["record"]
+        if current["owner"] != {**cfg["identity"], "agent": actor}:
+            raise CoordinationError("CURRENT_OWNER_REQUIRED")
+        epoch = current["ownership_epoch"]
+        static = (config(include_registry=False) or cfg)["assignments"]
+    except (CoordinationError, KeyError, TypeError):
+        result["warnings"].append("Cannot verify active local role owner or static policy")
+        return result
+    try:
+        if succession.successor_of(actor, state_dir, home):
+            raise succession.SuccessionError("Owner has already handed off")
+        lineage = succession.lineage(actor, state_dir, home)
+    except succession.SuccessionError:
+        result["warnings"].append("Cannot verify active lead succession")
+        return result
+    try:
+        rows = list_agents() if list_agents is not None else _list_chain_agents(home)
+        if not isinstance(rows, list):
+            raise ValueError("Expected agent list")
+        live, recent = _live_agent_labels(rows, succession.UUID_RE, home=home)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        result["warnings"].append("Cannot list live Paseo agents")
+        return result
+    if actor not in live:
+        result["warnings"].append("Role owner is absent from the live Paseo listing")
+        return result
+    try:
+        pending = _pending_rebind_ids(cfg, role_id)
+    except (OSError, ValueError):
+        result["warnings"].append("Cannot read pending producer assignments")
+        return result
+    skipped = result["skipped"]
+    for worker, labels in sorted(live.items()):
+        lead = labels.get("ade.lead")
+        if (worker in lineage or not isinstance(lead, str) or lead not in lineage
+                or labels.get("ade.box") == "LEAD" or labels.get("ade.role") or labels.get("ade.predecessor")):
+            continue
+        if labels.get("ade.kind") == "external-review":
+            skipped[worker] = "external-review"
+            continue
+        if worker in static:
+            skipped[worker] = ("static" if static[worker].get("recipient_role") == role_id
+                               else "static-other-role")
+            continue
+        known = cfg["assignments"].get(worker)
+        if known and known.get("recipient_role") != role_id:
+            skipped[worker] = "assigned-to-other-role"
+            continue
+        try:
+            existing = call("assignment get", {
+                "role_id": role_id, "worker_id": worker, "include_revoked": True,
+            }, cfg=cfg)
+            if existing is not None:
+                skipped[worker] = "revoked" if existing["record"].get("revoked") else "already-assigned"
+                continue
+            pending = _pending_rebind_ids(cfg, role_id)
+            queued = pending.get(worker, set())
+            if not queued and lead == actor and worker in recent:
+                skipped[worker] = "launch-in-flight"
+                continue
+            if len(queued) > 1 or any(not same_role for same_role, _ in queued):
+                skipped[worker] = "conflicting-pending-assignment"
+                continue
+            message_id = next(iter(queued))[1] if queued else str(uuid.uuid5(
+                uuid.NAMESPACE_URL, f"ade-coord/chain-worker/{cfg['generation']}/{role_id}/{worker}"
+            ))
+            assign_worker(role_id, worker, message_id, cfg=cfg, expected_owner=actor,
+                          expected_epoch=epoch)
+            result["bound"].append(worker)
+        except CoordinationError as exc:
+            if str(exc) in {"CONFLICT", "IMMUTABLE"}:
+                skipped[worker] = str(exc)
+                continue
+            result["warnings"].append(f"Could not verify or bind producer for {worker}")
+            break
+        except (KeyError, TypeError, OSError, ValueError):
+            result["warnings"].append(f"Invalid broker or pending-assignment state for producer {worker}")
+            break
+    return result
 
 
 def update_role_policy(request, *, cfg=None):
@@ -1047,7 +1247,8 @@ def update_role_policy(request, *, cfg=None):
 
 
 def assign_worker(
-    role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False, expected_owner=None, new_round=False
+    role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False, expected_owner=None, new_round=False,
+    expected_epoch=None,
 ):
     cfg = cfg or config()
     if not cfg:
@@ -1065,6 +1266,8 @@ def assign_worker(
         actor = expected_owner or os.environ.get("PASEO_AGENT_ID")
         if (actor or new_round) and owner["agent"] != actor:
             raise CoordinationError("CURRENT_OWNER_REQUIRED")
+        if expected_epoch is not None and current["record"]["ownership_epoch"] != expected_epoch:
+            raise CoordinationError("STALE_OWNER_EPOCH")
         request = {"snapshot": current, "worker_id": worker_id, "message_id": msg_id}
         if new_round:
             request.update(new_round=True, actor=actor)

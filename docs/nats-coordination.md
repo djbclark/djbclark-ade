@@ -97,6 +97,23 @@ existing corruption is visible. Offline returns `local-buffered` (exit 5) only
 after verifying that durable row exists. `broker-accepted` exits 0 and means
 broker publication, not model understanding. Conflicting IDs fail.
 
+`ade-coord role enroll` and enrolled `ade-self-session finish` backfill
+producer assignments for live Paseo workers labelled `ade.lead` with the
+current local role owner or a predecessor verified by completed handoff records
+on that daemon home. The backfill checks the active owner and ownership epoch.
+It preserves static policy, existing broker assignments and revocations. It
+reuses a matching pending dispatch ID when present and otherwise uses a stable
+ID that a worker can pick up by omitting `--msg-id`. Enrolled workers with a
+dispatch footer continue to use their explicit assigned ID. A notice addressed
+to a predecessor that handed off before enrollment follows the completed
+lineage to the enrolled role and still requires a matching producer assignment.
+
+Enrollment reports the outcome under `worker_rebind`. Self-handoff records it
+under `coord_worker_rebind` after saving the completed handoff. The result lists
+`bound` workers, `skipped` workers with reasons, and non-secret `warnings`.
+A failed inventory or broker call leaves enrollment or handoff complete.
+The current owner can rerun the same command to retry backfill.
+
 Enrolled `--lead-ack` performs durable `ADE-inbox-recorded` under the current
 role owner and writes the existing `<done>.ack` projection. It sends no routine
 prompt ack and does not infer processed. Paths and legacy footer contracts stay

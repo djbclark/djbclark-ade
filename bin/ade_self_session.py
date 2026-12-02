@@ -2938,6 +2938,23 @@ class Service:
                 raise IdleTimeout('predecessor never stayed idle', row)
             self.sleep(min(poll, deadline - now))
 
+    def rebind_coord_workers(self, record, target, role=None):
+        """Repair producer assignments after saving the completed handoff edge."""
+        coord = _coord()
+        try:
+            actor = self.actor()
+            role = role or record.get('coord_role') or coord.role_for(actor)
+            if role is None:
+                return
+            result = coord.rebind_chain_workers(
+                role, actor, state_dir=self.state, home=self.home,
+                list_agents=lambda: self.native('agent', 'ls', '-g'),
+            )
+        except (OSError, ValueError, SessionError):
+            result = {'bound': [], 'skipped': {}, 'warnings': ['Cannot check coordination worker assignments']}
+        record['coord_worker_rebind'] = result
+        self.save(target, record)
+
     def finish(self, path, *, stable=FINISH_STABLE, timeout=FINISH_TIMEOUT, poll=FINISH_POLL, archive_reconciliation=None):
         if archive_reconciliation is not None and not isinstance(archive_reconciliation, dict):
             raise SessionError('archive reconciliation must be a JSON object')
@@ -2953,6 +2970,7 @@ class Service:
             if self.actor() != record.get('successor') or not record.get('ack'):
                 raise SessionError('recorded successor acknowledgement required before retirement')
             if record['status'] == 'archived':
+                self.rebind_coord_workers(record, target)
                 self.capture_predecessor_transcript(record, target)  # idempotent: captures post-archive if missed earlier
                 self.rebind_claims(record, target)  # idempotent: a re-run after a failed rebind retries it
                 self.repoint_supervisor_lead(record, target)  # idempotent: a re-run after a failed write retries it
@@ -3221,6 +3239,7 @@ class Service:
             })
             self.resolve_native_error(record)
             self.save(target, record)
+            self.rebind_coord_workers(record, target, coord_role)
             self.rebind_claims(record, target)
             self.repoint_supervisor_lead(record, target)
             self.repoint_net_resume_plist(record, target)

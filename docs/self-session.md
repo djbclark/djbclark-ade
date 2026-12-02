@@ -230,9 +230,15 @@ never touched by the readback. A record's labels are re-validated (only `ade.cha
 each a UUID or role identifier) before any argv, and a malformed or forged `identity` is recorded as an error, never
 sent. `ade.kind` (the peer-trust marker) is **not** carried: a successor of an `ade.kind=external-review` agent starts
 unmarked, as before. A duplicate `handoff` with a different `--title` or `--role` is refused, like a different mode.
-Predecessor and successor share a title from creation until `finish` archives the predecessor;
-`finish` still archives by exact id and refuses when the predecessor is missing from the listing (paseo#9668), so the
+Predecessor and successor share a title from creation until `finish` archives the predecessor.
+`finish` archives by exact id and refuses when the predecessor is missing from the listing (paseo#9668), so the
 shared title cannot steer the archive.
+
+For a NATS-enrolled role, `finish` then fills missing producer assignments for
+live workers of the successor and its verified predecessors. The handoff
+record's `coord_worker_rebind` field reports bindings, skips, and warnings.
+Rerunning `finish` retries the repair under the current role authority.
+See [NATS coordination](nats-coordination.md#json-driver-and-completion).
 
 Creation is not acceptance. The successor reads the preserved checkpoint and
 transaction, writes its own nonsecret acknowledgement JSON, then runs:

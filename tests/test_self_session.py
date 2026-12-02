@@ -5795,7 +5795,8 @@ def test_rename_abandoned_successor_skips_missing_and_already_retired_and_never_
     assert record['abandoned_successor_rename']['reason'] == 'native-error'
 
 
-def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup, tmp_path, monkeypatch):
+@pytest.mark.parametrize('listing_fails', [False, True])
+def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup, tmp_path, monkeypatch, listing_fails):
     from types import SimpleNamespace
     import ade_coord as coord_mod
     import ade_coord_handoff as handoff_mod
@@ -5824,8 +5825,7 @@ def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup,
     }
     snap = {'record': {'role_id': 'lead_p', 'owner': {'host': 'h1', 'server': 's1', 'agent': PRED}, 'ownership_epoch': 3, 'state': 'active'}, 'revision': 7}
 
-    monkeypatch.setattr(coord_mod, 'role_for', lambda agent: 'lead_p' if agent == PRED else None)
-    monkeypatch.setattr(coord_mod, 'config', lambda: coord_cfg)
+    monkeypatch.setattr(coord_mod, 'config', lambda **kw: coord_cfg)
     monkeypatch.setattr(coord_mod, 'snapshot', lambda role, cfg=None, active=True: snap)
 
     # Requires --quiesced and blocks > 8 MiB
@@ -5848,11 +5848,31 @@ def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup,
     accept(service, record, path)
     native.rows[PRED]['Status'] = 'idle'
     transfer_calls = []
+    bound = []
+    producers = {}
+    worker = 'd0d0d0d0-1111-4444-8888-222222222222'
+
+    def broker_call(command, request, *, cfg):
+        if command == 'assignment get':
+            return producers.get(request['worker_id'])
+        if command == 'report publish':
+            report = request['report']
+            assert report['message_id'] == producers[worker]['record']['message_id']
+            return {'revision': 10}
+        assert command == 'role assign-worker'
+        assert request['snapshot']['record']['owner']['agent'] == SUCC
+        assert request['snapshot']['record']['ownership_epoch'] == 4
+        bound.append(request['worker_id'])
+        producers[worker] = {'revision': 8, 'record': {
+            'recipient_role': 'lead_p', 'message_id': request['message_id'], 'ownership_epoch': 4,
+        }}
+        return producers[worker]
 
     def fake_transfer(req, *, cfg=None, native_call=None, _authorized_self_handoff=False, **kw):
         transfer_calls.append((req, _authorized_self_handoff))
         assert native_call('daemon-status') == {'daemonVersion': '0.14.0', 'serverId': 's1'}
         native_call('archive', PRED)
+        snap['record'].update(owner=req['next_owner'], ownership_epoch=4)
         return {'status': 'transferred', 'role': {'record': {'role_id': 'lead_p', 'ownership_epoch': 4, 'owner': req['next_owner']}}}
 
     base_runner = service.runner
@@ -5860,16 +5880,24 @@ def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup,
     def runner_with_daemon(argv, **kwargs):
         if len(argv) >= 6 and argv[4:6] == ['daemon', 'status']:
             return subprocess.CompletedProcess(argv, 0, json.dumps({'daemonVersion': '0.14.0', 'serverId': 's1'}), '')
+        if argv[4:] == ['agent', 'ls', '-g'] and snap['record']['owner']['agent'] == SUCC:
+            if listing_fails:
+                return subprocess.CompletedProcess(argv, 1, '', 'private native diagnostics')
+            rows = [{'id': SUCC, 'status': 'idle'},
+                    {'id': worker, 'status': 'running', 'labels': {'ade.lead': PRED}}]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(rows), '')
         return base_runner(argv, **kwargs)
 
     service.runner = runner_with_daemon
     monkeypatch.setattr(handoff_mod, 'transfer', fake_transfer)
+    monkeypatch.setattr(coord_mod, 'call', broker_call)
     monkeypatch.setattr(ss, '_coord', lambda: SimpleNamespace(
         role_for=lambda agent: 'lead_p' if agent == PRED else None,
         config=lambda: coord_cfg,
         snapshot=lambda r, cfg=None, active=True: snap,
         _sibling=lambda name: handoff_mod if name == 'ade_coord_handoff' else coord_mod._sibling(name),
         CoordinationError=coord_mod.CoordinationError,
+        rebind_chain_workers=coord_mod.rebind_chain_workers,
     ))
 
     done = service.finish(path)
@@ -5880,6 +5908,20 @@ def test_enrolled_handoff_quiesced_and_finish_delegates_to_coord_transfer(setup,
     assert transfer_calls[0][1] is True
     assert transfer_calls[0][0]['bind_successor_alias'] is True
     assert transfer_calls[0][0]['next_owner']['agent'] == SUCC
+    repair = json.loads(path.read_text())['coord_worker_rebind']
+    if listing_fails:
+        assert bound == []
+        assert repair['warnings'] == ['Cannot list live Paseo agents']
+    else:
+        assert bound == repair['bound'] == [worker]
+        assert repair['warnings'] == []
+        assert coord_mod.notice(PRED, worker, title='work', detail='done', report=None, msg_id=None)['status'] == 'broker-accepted'
+
+    listing_fails = False
+    again = service.finish(path)['coord_worker_rebind']
+    assert again['warnings'] == []
+    assert bound == [worker]
+    assert len(transfer_calls) == 1
 
 
 def test_enrolled_finish_retries_prearchived_and_stale_epoch_list_contracts(setup, tmp_path, monkeypatch):
@@ -5958,6 +6000,7 @@ def test_enrolled_finish_retries_prearchived_and_stale_epoch_list_contracts(setu
         snapshot=lambda r, cfg=None, active=True: snap,
         _sibling=lambda name: handoff_mod if name == 'ade_coord_handoff' else (res_mod if name == 'ade_coord_resources' else coord_mod._sibling(name)),
         CoordinationError=coord_mod.CoordinationError,
+        rebind_chain_workers=lambda *args, **kwargs: {'bound': [], 'skipped': {}, 'warnings': []},
     ))
 
     done = service.finish(path)
