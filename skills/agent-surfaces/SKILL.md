@@ -7,7 +7,7 @@ description: >-
   is not this one. Check Paseo workspaces/agents/tabs AND herdr
   workspace/tab/pane names together; then route by harness. Not for dispatching
   new work (fan-out), tidying Paseo windows (tidy), or GUI screenshots
-  (paseo-screen).
+  (ade-paseo-gui).
 ---
 
 # agent-surfaces — find and drive an agent across Paseo and herdr

@@ -29,3 +29,12 @@ def test_skill_frontmatter_is_valid_yaml(path):
     assert isinstance(data, dict)
     assert isinstance(data.get("name"), str) and data["name"]
     assert isinstance(data.get("description"), str) and data["description"]
+    assert not data["name"].startswith("paseo"), (
+        f"{path}: ADE skill name {data['name']!r} collides with Paseo's paseo* prefix (tendcf Ruling D4)"
+    )
+
+
+def test_no_paseo_prefixed_skill_dirs():
+    """Operator Ruling D4 (frdminc/tendcf#156): ADE skills must stay disjoint from Paseo's paseo* prefix."""
+    collisions = [p.parent.name for p in SKILLS if p.parent.name.startswith("paseo")]
+    assert not collisions, f"ADE skill dirs must not start with 'paseo': {collisions}"

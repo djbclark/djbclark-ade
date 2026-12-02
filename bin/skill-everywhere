@@ -734,6 +734,7 @@ paseo_step
 retired_skills=(
   old-handoff-use-paseo-handoff
   old-hand-use-paseo-handoff
+  paseo-screen
 )
 paseo_only=0
 ((paseo_named)) && [[ $# == 1 ]] && paseo_only=1

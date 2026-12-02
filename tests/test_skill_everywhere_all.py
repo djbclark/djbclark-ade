@@ -729,6 +729,7 @@ def test_retired_handoff_skills_cleaned_across_targets_and_gemini(catalog, tmp_p
     for d in (claude_dir, agents_dir, hermes_dir, gemini_dir):
         (d / "old-handoff-use-paseo-handoff").symlink_to(public / "old-handoff-use-paseo-handoff")
         (d / "old-hand-use-paseo-handoff").symlink_to(public / "old-hand-use-paseo-handoff")
+        (d / "paseo-screen").symlink_to(public / "paseo-screen")
 
     # Managed Grok Bot copy of a retired skill should also be removed.
     grok_copy = grok_dir / "ade-old-handoff-use-paseo-handoff"
@@ -782,6 +783,7 @@ def test_retired_handoff_skills_cleaned_across_targets_and_gemini(catalog, tmp_p
     for d in (claude_dir, agents_dir, hermes_dir, gemini_dir):
         assert not os.path.lexists(d / "old-handoff-use-paseo-handoff")
         assert not os.path.lexists(d / "old-hand-use-paseo-handoff")
+        assert not os.path.lexists(d / "paseo-screen")
     assert not grok_copy.exists()
     assert (foreign_grok / "SKILL.md").read_text() == "foreign copy"
 
