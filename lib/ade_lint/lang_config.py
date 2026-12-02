@@ -10,8 +10,10 @@ syntax-only here alongside `actionlint`). Never executes code or fetches externa
   `NaN`/`Infinity`, duplicate keys).
 - TOML (`*.toml`): stdlib `tomllib` (Python 3.11+).
 - YAML (`*.yml`, `*.yaml`): PyYAML `CSafeLoader` (else `SafeLoader`) only, preceded by a streaming `yaml.parse` pre-pass
-  that bounds nesting depth, cyclic anchors, and alias expansion (billion-laughs defense) before safe construction, and
-  rejects duplicate mapping keys and unsafe tags (`!!python/...`).
+  that bounds nesting depth, cyclic anchors, and alias expansion (billion-laughs defense) before safe construction;
+  checks duplicate mapping keys on the composed AST before merge flattening, bounds YAML 1.1 base-60 scalars,
+  tolerates non-python local application tags (`!Ref`, `!Sub`, `!reference`, `!vault`, ...) as opaque plain data, and
+  rejects unsafe tags (`!!python/...`).
 
 Explicitly excluded machine-generated lockfiles (never by guess): `package-lock.json`, `npm-shrinkwrap.json`,
 `pnpm-lock.yaml`.
@@ -51,21 +53,24 @@ JSONC_BASENAMES = frozenset({
 })
 JSONC_NAME_RE = re.compile(r"^(?:tsconfig|jsconfig)\..+\.json$", re.IGNORECASE)
 
-# Safety caps against hostile inputs (memory, stack, and alias-expansion bombs).
+# Safety caps against hostile inputs (memory, stack, base-60, and alias-expansion bombs).
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB
 MAX_NESTING = 128
 MAX_YAML_ALIAS_NODES = 100_000
 MAX_YAML_EVENTS = 500_000
+MAX_YAML_SEXAGESIMAL_COLONS = 8
 MAX_MESSAGE_CHARS = 500
 
-# Terminal-safety cleaning: strip C0, DEL, C1 and Unicode line separators so no repo string can inject escape sequences
-# or fake lines (e.g. GitHub workflow commands).
-CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# Terminal-safety cleaning: strip C0, DEL, C1, Unicode line separators and bidi controls so no repo string can inject
+# escape sequences, reorder text, or forge fake lines (e.g. GitHub workflow commands).
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 WHITESPACE_RUN = re.compile(r"[\t\r\n]+")
 TOML_LOC_RE = re.compile(r"\s*\(at line (\d+), column (\d+)\)\s*$")
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+YAML_INT_TAG = "tag:yaml.org,2002:int"
+YAML_FLOAT_TAG = "tag:yaml.org,2002:float"
 
-_YAML_LOADER_CACHE: dict[int, type[Any]] = {}
+_YAML_LOADER_CACHE: dict[tuple[int, type[Any]], type[Any]] = {}
 
 
 class _FileReadError(Exception):
@@ -74,6 +79,16 @@ class _FileReadError(Exception):
 
 class _FileLimitError(Exception):
     """File exceeded a safety limit before or during parsing (exit 2)."""
+
+
+class _YamlLimitError(Exception):
+    """YAML scalar or structure exceeded a safety limit during construction (exit 2)."""
+
+    def __init__(self, line: int, col: int, message: str):
+        super().__init__(message)
+        self.line = line
+        self.col = col
+        self.message = message
 
 
 class _JsoncSyntaxError(Exception):
@@ -111,7 +126,10 @@ def _clean_message(text: str) -> str:
 
 
 def _format_finding(rel: str, line: int, col: int, message: str) -> str:
-    return f"{_clean_path(rel)}:{line}:{col}: {_clean_message(message)}"
+    shown = _clean_path(rel)
+    if shown.lstrip().startswith(":"):
+        shown = f"./{shown}"
+    return f"{shown}:{line}:{col}: {_clean_message(message)}"
 
 
 def _line_col(text: str, index: int) -> tuple[int, int]:
@@ -325,7 +343,7 @@ def _check_json(
         return 0, 0, f"non-standard JSON constant {e.token!r}", core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
-    except ValueError as e:
+    except (ArithmeticError, ValueError) as e:
         return 0, 0, str(e), core.FAILED
     return None
 
@@ -444,7 +462,7 @@ def _check_toml(
         return line, col, msg, core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
-    except ValueError as e:
+    except (ArithmeticError, ValueError) as e:
         return 0, 0, str(e), core.FAILED
     if _exceeds_container_depth(parsed, depth_limit):
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
@@ -465,53 +483,111 @@ def _yaml_error_location(err: Exception) -> tuple[int, int, str]:
     return line, col, msg
 
 
-def _yaml_unique_safe_loader(yaml_mod: Any) -> type[Any]:
-    """Build and cache a `CSafeLoader` (else `SafeLoader`) subclass that rejects duplicate explicit mapping keys."""
-    key = id(yaml_mod)
+def _yaml_safe_loader(yaml_mod: Any) -> type[Any]:
+    """Build and cache a `CSafeLoader` (else `SafeLoader`) subclass with bounded base-60 scalars and opaque local tags.
+
+    - Bounds YAML 1.1 sexagesimal (`1:00:...`) int/float scalars (both implicit and explicit `!!int`/`!!float`) so
+      quadratic bigint multiplication and float `OverflowError` cannot DoS or crash checking.
+    - Tolerates local application tags (`!Ref`, `!Sub`, `!reference`, `!vault`, `!include`, `!secret`, ...) as opaque
+      plain data without importing, executing, or fetching anything.
+    - Refuses `!!python/...` (`tag:yaml.org,2002:python/...`) and `!python/...` tags.
+    """
+    base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+    key = (id(yaml_mod), base)
     cached = _YAML_LOADER_CACHE.get(key)
     if cached is not None:
         return cached
-    base = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
 
-    class UniqueSafeLoader(base):
+    class SafeConfigLoader(base):
         pass
 
-    def construct_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
-        seen: set[tuple[type[Any], Any]] = set()
-        seen_merge = False
-        for key_node, _ in node.value:
-            if getattr(key_node, "tag", None) == YAML_MERGE_TAG:
-                if seen_merge:
-                    raise yaml_mod.constructor.ConstructorError(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        "found duplicate merge key '<<'",
-                        key_node.start_mark,
-                    )
-                seen_merge = True
-                continue
-            constructed = loader.construct_object(key_node, deep=True)
-            typed_key = (type(constructed), constructed)
-            try:
-                hash(typed_key)
-            except TypeError:
-                continue  # let SafeLoader.construct_mapping raise its standard unhashable-key error
-            if typed_key in seen:
-                raise yaml_mod.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {constructed!r}",
-                    key_node.start_mark,
-                )
-            seen.add(typed_key)
-        return loader.construct_mapping(node, deep=deep)
+    def construct_bounded_int(loader: Any, node: Any) -> Any:
+        raw = loader.construct_scalar(node)
+        if raw.count(":") > MAX_YAML_SEXAGESIMAL_COLONS:
+            line, col = _yaml_mark_loc(getattr(node, "start_mark", None))
+            raise _YamlLimitError(
+                line,
+                col,
+                f"YAML base-60 integer exceeds limit ({MAX_YAML_SEXAGESIMAL_COLONS} colons)",
+            )
+        return base.construct_yaml_int(loader, node)
 
-    UniqueSafeLoader.add_constructor(
-        yaml_mod.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-        construct_mapping,
-    )
-    _YAML_LOADER_CACHE[key] = UniqueSafeLoader
-    return UniqueSafeLoader
+    def construct_bounded_float(loader: Any, node: Any) -> Any:
+        raw = loader.construct_scalar(node)
+        if raw.count(":") > MAX_YAML_SEXAGESIMAL_COLONS:
+            line, col = _yaml_mark_loc(getattr(node, "start_mark", None))
+            raise _YamlLimitError(
+                line,
+                col,
+                f"YAML base-60 float exceeds limit ({MAX_YAML_SEXAGESIMAL_COLONS} colons)",
+            )
+        return base.construct_yaml_float(loader, node)
+
+    def construct_opaque_local_tag(loader: Any, suffix: str, node: Any) -> Any:
+        if suffix.lower().startswith(("python/", "python:")):
+            raise yaml_mod.constructor.ConstructorError(
+                None,
+                None,
+                f"refused unsafe Python YAML tag '!{suffix}'",
+                node.start_mark,
+            )
+        if isinstance(node, yaml_mod.ScalarNode):
+            return (node.tag, loader.construct_scalar(node))
+        if isinstance(node, yaml_mod.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        if isinstance(node, yaml_mod.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        return None
+
+    SafeConfigLoader.add_constructor(YAML_INT_TAG, construct_bounded_int)
+    SafeConfigLoader.add_constructor(YAML_FLOAT_TAG, construct_bounded_float)
+    SafeConfigLoader.add_multi_constructor("!", construct_opaque_local_tag)
+    _YAML_LOADER_CACHE[key] = SafeConfigLoader
+    return SafeConfigLoader
+
+
+def _check_yaml_duplicate_keys(loader: Any, root_node: Any, yaml_mod: Any) -> tuple[int, int, str, int] | None:
+    """Check duplicate explicit mapping keys on the composed AST before `flatten_mapping` mutates nodes in place.
+
+    Visits each node once (by object identity) so anchored mappings merged in multiple places are checked cleanly
+    without false positives from merged keys.
+    """
+    visited: set[int] = set()
+    stack: list[Any] = [root_node]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if isinstance(node, yaml_mod.MappingNode):
+            seen: set[tuple[type[Any], Any]] = set()
+            seen_merge = False
+            for key_node, val_node in node.value:
+                stack.append(val_node)
+                stack.append(key_node)
+                if getattr(key_node, "tag", None) == YAML_MERGE_TAG:
+                    if seen_merge:
+                        line, col = _yaml_mark_loc(getattr(key_node, "start_mark", None))
+                        return line, col, "found duplicate merge key '<<'", core.FINDINGS
+                    seen_merge = True
+                    continue
+                if not isinstance(key_node, yaml_mod.ScalarNode):
+                    continue  # non-scalar keys are unhashable; SafeLoader rejects them in construct_document
+                constructed = loader.construct_object(key_node, deep=True)
+                typed_key = (type(constructed), constructed)
+                try:
+                    hash(typed_key)
+                except TypeError:
+                    continue
+                if typed_key in seen:
+                    line, col = _yaml_mark_loc(getattr(key_node, "start_mark", None))
+                    return line, col, f"found duplicate key {constructed!r}", core.FINDINGS
+                seen.add(typed_key)
+        elif isinstance(node, yaml_mod.SequenceNode):
+            for item_node in node.value:
+                stack.append(item_node)
+    return None
 
 
 def _check_yaml_stream(
@@ -634,17 +710,28 @@ def _check_yaml(
     )
     if pre is not None:
         return pre
-    safe_loader = _yaml_unique_safe_loader(yaml_mod)
+    safe_loader = _yaml_safe_loader(yaml_mod)
+    loader = safe_loader(text)
     try:
-        for _doc in yaml_mod.load_all(text, Loader=safe_loader):
-            pass
+        while loader.check_node():
+            root_node = loader.get_node()
+            if root_node is None:
+                continue
+            dup = _check_yaml_duplicate_keys(loader, root_node, yaml_mod)
+            if dup is not None:
+                return dup
+            loader.construct_document(root_node)
+    except _YamlLimitError as e:
+        return e.line, e.col, e.message, core.FAILED
     except yaml_mod.YAMLError as e:
         line, col, msg = _yaml_error_location(e)
         return line, col, msg, core.FINDINGS
     except RecursionError:
         return 0, 0, f"nesting depth exceeds limit ({depth_limit})", core.FAILED
-    except ValueError as e:
+    except (ArithmeticError, ValueError) as e:
         return 0, 0, str(e), core.FAILED
+    finally:
+        loader.dispose()
     return None
 
 
@@ -699,14 +786,17 @@ def check(root: Path, files: Sequence[str]) -> int | core.Checked:
             result = max(result, core.FINDINGS)
             continue
 
-        if kind == "json":
-            outcome = _check_json(text, allow_comments=False)
-        elif kind == "jsonc":
-            outcome = _check_json(text, allow_comments=True)
-        elif kind == "toml":
-            outcome = _check_toml(text, tomllib_mod)
-        else:
-            outcome = _check_yaml(text, yaml_mod)
+        try:
+            if kind == "json":
+                outcome = _check_json(text, allow_comments=False)
+            elif kind == "jsonc":
+                outcome = _check_json(text, allow_comments=True)
+            elif kind == "toml":
+                outcome = _check_toml(text, tomllib_mod)
+            else:
+                outcome = _check_yaml(text, yaml_mod)
+        except Exception as e:  # noqa: BLE001 - one bad file must fail closed without hiding later files
+            outcome = (0, 0, f"parser error ({type(e).__name__}): {e}", core.FAILED)
 
         if outcome is None:
             checked += 1

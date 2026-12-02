@@ -321,6 +321,8 @@ def test_valid_yaml_single_multi_anchors_merge_and_distinct_key_types(tmp_path, 
             "workflow.yml": "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
             "multidoc.yaml": "---\na: 1\n---\nb: 2\n",
             "merge.yml": "base: &base\n  a: 1\n  b: 2\nchild:\n  <<: *base\n  a: 3\n",
+            "merge_in_seq.yml": "x: &x {k: 1}\nseq:\n  - &i {k: 2, <<: *x}\nother: {<<: *i, k: 3}\n",
+            "time_base60.yml": "duration: 12:34:56\n",
             "types.yml": "1: int_key\ntrue: bool_key\n",
             "multidoc_anchors.yml": "---\na: &a [1, 2]\nb: *a\n---\nc: &a [3, 4]\nd: *a\n",
         },
@@ -336,6 +338,8 @@ def test_valid_yaml_single_multi_anchors_merge_and_distinct_key_types(tmp_path, 
         ("tabs.yml", "a:\n\tb: 1\n", "tabs.yml:2:1:"),
         ("dup.yml", "a: 1\nb: 2\na: 3\n", "dup.yml:3:1:"),
         ("dup_merge.yml", "b: &b\n  x: 1\nc:\n  <<: *b\n  <<: *b\n", "dup_merge.yml:5:3:"),
+        ("dup_in_seq_merge.yml", "x: &x {k: 1}\nseq:\n  - &i {k: 2, k: 3, <<: *x}\nother: {<<: *i}\n", "dup_in_seq_merge.yml:3:15:"),
+        ("dup_in_tagged_map.yml", "cfg: !Custom {a: 1, a: 2}\n", "dup_in_tagged_map.yml:1:21:"),
         ("undef_alias.yml", "a: *missing\n", "undef_alias.yml:1:4:"),
     ],
 )
@@ -366,6 +370,30 @@ def test_missing_pyyaml_returns_no_tool_and_still_checks_json_and_toml(tmp_path,
 # ── Hostile inputs & security ──────────────────────────────────────────────────────────────────
 
 
+def test_valid_yaml_local_application_tags_tolerated_as_opaque(tmp_path, capsys):
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "cfn.yml": (
+                "Resources:\n"
+                "  Bucket:\n"
+                "    Arn: !Sub 'arn:aws:s3:::${MyBucket}'\n"
+                "    Ref: !Ref MyBucket\n"
+                "    Attr: !GetAtt [MyRes, Arn]\n"
+                "    Mapped: !FindInMap {a: 1, b: 2}\n"
+            ),
+            "gitlab.yml": "job:\n  script:\n    - !reference [.base, script]\n",
+            "ansible_ha.yaml": (
+                "pw: !vault |\n  $ANSIBLE_VAULT;1.1;AES256\n"
+                "inc: !include /etc/passwd\n"
+                "tok: !secret api_key\n"
+            ),
+        },
+    )
+    assert _lint(repo) == core.CLEAN
+    assert capsys.readouterr().out == ""
+
+
 def test_hostile_yaml_python_tags_never_execute(tmp_path, capsys):
     marker = tmp_path / "pwned_marker"
     payload = (
@@ -374,11 +402,19 @@ def test_hostile_yaml_python_tags_never_execute(tmp_path, capsys):
     payload_os = (
         f"a: !!python/object/apply:os.system ['touch {marker}']\n"
     )
+    payload_nested = (
+        f"a: !Sub [!!python/object/apply:os.system ['touch {marker}']]\n"
+    )
+    payload_local_py = "a: !python/object/apply:os.system ['echo hi']\n"
+    payload_mkdocs = "fn: !!python/name:material.extensions.emoji.twemoji\n"
     repo = make_repo(
         tmp_path / "repo",
         {
             "exec1.yml": payload,
             "exec2.yaml": payload_os,
+            "exec3.yml": payload_nested,
+            "exec4.yml": payload_local_py,
+            "exec5.yml": payload_mkdocs,
         },
     )
     assert _lint(repo) == core.FINDINGS
@@ -386,6 +422,68 @@ def test_hostile_yaml_python_tags_never_execute(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "exec1.yml:1:1:" in out
     assert "exec2.yaml:1:4:" in out
+    assert "exec3.yml:1:10:" in out
+    assert "exec4.yml:1:4:" in out
+    assert "exec5.yml:1:5:" in out
+
+
+def test_hostile_yaml_sexagesimal_float_and_int_do_not_crash_or_stall(tmp_path, capsys):
+    float_bomb = "n: 1" + (":00" * 180) + ".5\n"
+    int_bomb = "n: 1" + (":00" * 100_000) + "\n"
+    explicit_int = "n: !!int 1" + (":00" * 20) + "\n"
+    explicit_float = "n: !!float 1" + (":00" * 20) + ".5\n"
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "a_float.yml": float_bomb,
+            "b_int.yml": int_bomb,
+            "c_explicit_int.yml": explicit_int,
+            "d_explicit_float.yml": explicit_float,
+            "z_bad.json": "{broken\n",
+        },
+    )
+
+    t0 = time.monotonic()
+    rc = _lint(repo)
+    elapsed = time.monotonic() - t0
+
+    assert rc == core.FAILED
+    assert elapsed < 2.0
+    out, err = capsys.readouterr()
+    assert "a_float.yml:1:4:" in out
+    assert "base-60 float exceeds limit" in out
+    assert "b_int.yml:1:4:" in out
+    assert "base-60 integer exceeds limit" in out
+    assert "c_explicit_int.yml:1:4:" in out
+    assert "d_explicit_float.yml:1:4:" in out
+    # Later files MUST still be checked and reported even after a FAILED YAML file.
+    assert "z_bad.json:1:2:" in out
+    assert "1 of 5 file(s) checked" in err
+    assert "the check crashed" not in err
+
+
+def test_unexpected_parser_exception_does_not_abort_remaining_files(tmp_path, monkeypatch, capsys):
+    real_check_json = lang_config._check_json
+
+    def boom_first(text, *, allow_comments, max_depth=None):
+        if "TRIGGER_BOOM" in text:
+            raise RuntimeError("simulated unexpected failure")
+        return real_check_json(text, allow_comments=allow_comments, max_depth=max_depth)
+
+    monkeypatch.setattr(lang_config, "_check_json", boom_first)
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            "a_boom.json": '{"k": "TRIGGER_BOOM"}\n',
+            "z_bad.json": "{broken\n",
+        },
+    )
+    assert _lint(repo) == core.FAILED
+    out, err = capsys.readouterr()
+    assert "a_boom.json:0:0: parser error (RuntimeError): simulated unexpected failure" in out
+    assert "z_bad.json:1:2:" in out
+    assert "1 of 2 file(s) checked" in err
+    assert "the check crashed" not in err
 
 
 def test_hostile_yaml_billion_laughs_stopped_fast(tmp_path, capsys):
@@ -482,20 +580,34 @@ def test_hostile_huge_integer_handled_cleanly_in_all_formats(tmp_path, capsys):
     assert "the check crashed" not in err
 
 
-def test_control_characters_cleaned_in_paths_and_messages(tmp_path, capsys):
-    # Duplicate key with ANSI ESC, BEL, and injected GitHub workflow command newline.
-    evil_key = "k\\u001b[31m\\u0007\\n::error::spoof"
+def test_control_characters_and_leading_workflow_commands_cleaned(tmp_path, capsys):
+    # Duplicate key with ANSI ESC, BEL, bidi override, and injected GitHub workflow command newline.
+    evil_key = "k\\u001b[31m\\u0007\\u202e\\n::error::spoof"
     content = f'{{"{evil_key}": 1, "{evil_key}": 2}}\n'
     weird_name = "bad\x1b[31m\x07\n::error::fake.json"
-    repo = make_repo(tmp_path / "repo", {weird_name: content})
+    workflow_cmd_name = "::warning title=spoof::fake annotation.json"
+    spaced_cmd_name = "  ::error::spaced spoof.json"
+    repo = make_repo(
+        tmp_path / "repo",
+        {
+            weird_name: content,
+            workflow_cmd_name: "{broken\n",
+            spaced_cmd_name: "{broken\n",
+        },
+    )
 
     assert _lint(repo) == core.FINDINGS
     out = capsys.readouterr().out
     lines = out.splitlines()
-    assert len(lines) == 1
+    assert len(lines) == 3
     assert "\x1b" not in out
     assert "\x07" not in out
-    assert "bad?[31m??::error::fake.json:0:0:" in lines[0]
+    assert "\u202e" not in out
+    for line in lines:
+        assert not line.lstrip().startswith("::"), f"workflow command prefix leaked: {line!r}"
+    assert any(line.startswith("./::warning title=spoof::fake annotation.json:1:2:") for line in lines)
+    assert any(line.startswith("./  ::error::spaced spoof.json:1:2:") for line in lines)
+    assert any(line.startswith("bad?[31m??::error::fake.json:0:0:") for line in lines)
 
 
 def test_direct_check_refuses_symlink_and_fifo_without_blocking(tmp_path, capsys):

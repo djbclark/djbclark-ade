@@ -219,8 +219,11 @@ or reading repo linter configs.
   3.10 or older, such as Apple's `/usr/bin/python3` 3.9), JSON/YAML files still run and the check exits 3 (`NO_TOOL`)
   with a clear stderr notice.
 - **YAML:** parsed in-process with PyYAML's `CSafeLoader` (else `SafeLoader`), supporting multi-document streams
-  (`safe_load_all` semantics) and rejecting duplicate explicit mapping keys (distinguishing `1` from `true` and
-  allowing `<<: *base` merges while rejecting duplicate `<<:`), undefined aliases, and unsafe tags (`!!python/...`).
+  (`safe_load_all` semantics), checking duplicate explicit mapping keys on the composed AST before merge flattening
+  (distinguishing `1` from `true` and allowing `<<: *base` merges, including anchored mappings inside sequences, while
+  rejecting duplicate `<<:`), and rejecting undefined aliases and unsafe tags (`!!python/...`, including MkDocs
+  `!!python/name:...` under the no-`!!python` policy). Local application tags (`!Ref`, `!Sub`, `!reference`, `!vault`,
+  `!include`, `!secret`, ...) are tolerated as opaque plain data without importing, executing, or fetching anything.
   DECIDED 2026-12-02: if PyYAML is not installed and the repo has tracked YAML files, JSON/TOML still run and the check
   exits 3 (`NO_TOOL`) rather than falling back to `yamllint` or skipping silently. Probed with `yamllint 1.38.0` on
   2026-12-02: `yamllint -f parsable -d "rules: {}"` exited 0 on `# yamllint disable-file` followed by broken syntax,
@@ -413,13 +416,18 @@ Hard safety caps (all exit 2, never stopping the remaining files):
 - **Nesting depth:** `MAX_NESTING = 128`, enforced by linear pre-scanners before `json.loads` and `tomllib.loads`
   (plus an iterative post-parse depth walk for TOML dotted keys like `a.b.c... = 1`) and by a streaming `yaml.parse`
   pre-pass before `yaml.load_all`.
-- **YAML alias bombs and cycles:** the streaming `yaml.parse` pre-pass tracks each anchor's expanded node weight and
-  subtree depth before construction, refusing cyclic anchors (`&a [*a]`), alias-amplified nesting past `MAX_NESTING`,
-  alias expansion past `MAX_YAML_ALIAS_NODES = 100,000` nodes, and streams past `MAX_YAML_EVENTS = 500,000` events.
-- **Terminal safety:** file paths and parser messages have all C0/DEL/C1 control characters and Unicode line separators
-  (`\x00-\x1f`, `\x7f-\x9f`, `\u2028`, `\u2029`) replaced with `?` (newlines/tabs in messages collapsed to a single
-  space) and messages capped at 500 characters, so neither a filename nor a key can emit escape sequences or inject a
-  fake line (`::error::`).
+- **YAML alias bombs, cycles, and base-60 scalars:** the streaming `yaml.parse` pre-pass tracks each anchor's expanded
+  node weight and subtree depth before construction, refusing cyclic anchors (`&a [*a]`), alias-amplified nesting past
+  `MAX_NESTING`, alias expansion past `MAX_YAML_ALIAS_NODES = 100,000` nodes, and streams past
+  `MAX_YAML_EVENTS = 500,000` events. Custom `tag:yaml.org,2002:int` and `tag:yaml.org,2002:float` constructors also
+  refuse YAML 1.1 base-60 (`1:00:...`) scalars with more than `MAX_YAML_SEXAGESIMAL_COLONS = 8` colons (avoiding
+  quadratic bigint CPU and float `OverflowError`), and a per-file exception guard guarantees one bad file reports
+  exit 2 without stopping the remaining files.
+- **Terminal safety:** file paths and parser messages have all C0/DEL/C1 control characters, Unicode line separators
+  and bidi controls (`\x00-\x1f`, `\x7f-\x9f`, `\u200e`, `\u200f`, `\u2028-\u202e`, `\u2066-\u2069`) replaced with `?`
+  (newlines/tabs in messages collapsed to a single space), paths whose trimmed start begins with `:` are prefixed with
+  `./`, and messages are capped at 500 characters, so neither a filename (including `::warning ...`) nor a key can
+  emit escape sequences or inject a GitHub workflow command line.
 
 ## Add a language
 
