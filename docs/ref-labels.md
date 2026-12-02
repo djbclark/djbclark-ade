@@ -146,6 +146,20 @@ all four fields (see also [docs/agent-identity.md](agent-identity.md) and `bin/a
    `{d4ab1e4 (d4ab1e4f-4334-4056-b09e-b9480e3e1f70) plektra-djbclark/WORKER plektra-djbclark (workers)/worker HandQA Neon qualification}`, workspace `wks_b06299d82e6672e7` (interaction occurs in the phone overlay / Paseo tab).
 2. Reserve `WORKER` nomenclature strictly for subagents the operator will **never** need to interact with directly. When a child session requires human attention (e.g., HandQA), open it as a descriptively named tab in the **launching agent's window** when practical, keeping the parent relationship in Paseo metadata and still providing the full designation, workspace ID, and interaction venue. If a separate workspace is needed, `INTERACTIVE <repo> (<task>)` is a proposed human-facing label (proposed only; reserving `WORKER` for non-interactive subagents is the operator's ruling; see [docs/workspace-layout.md](workspace-layout.md)).
 
+## Local file links (operator ruling 2026-12-01)
+
+Always format local file references in operator-facing replies as explicit
+absolute markdown links (`[label](file:///abs/path)` or
+`[label](file:///abs/path#L10-L20)`), and avoid bare or relative filenames
+inside `ask_question` prompts (put clickable links in the single-line prose
+before the question card, per `skills/steps/SKILL.md` rule 2.5).
+
+Why: Paseo's `assistant-file-links` resolves bare or relative filename tokens
+against the agent's `cwd`. For `cwd: ~` leads (and any lead working in a
+different repo or worktree), clicking a bare/relative filename triggers Paseo's
+red toast `No file found for …`. See also
+`site-private-djbclark/memory/feedback_links_clickable_markdown.md`.
+
 ## Install
 
 - `bin/ref` (issues, with optional `--skip-id ID` to skip an excluded counter value during that issuance without recording it; `ref lookup ID` reads), `bin/ref-append` — the issuing scripts.

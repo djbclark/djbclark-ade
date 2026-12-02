@@ -166,10 +166,16 @@ Shared rules for every prompt, whichever tool:
    then one or two sentences: what the item is, what it does, and why a choice
    is needed. Longer background is a short prose line *before* the call.
 5. **Anything he may click, copy or paste goes in that prose line, as a
-   markdown link** (`[label](url)`), never inside the question or an option:
+   markdown link** (`[label](url)` for web URLs, `[label](file:///abs/path)` for
+   local files), never inside the question or an option:
    Paseo's question card is neither selectable nor linkified
    ([getpaseo/paseo#3164](https://github.com/getpaseo/paseo/issues/3164);
-   djbclark, 2026-10-19). The card carries only the decision text.
+   djbclark, 2026-10-19). **Never put bare or relative filenames in `ask_question`
+   prompts or replies** — Paseo's `assistant-file-links` resolves bare/relative
+   tokens against the agent's `cwd`, which triggers a red `No file found for …`
+   toast on `cwd: ~` leads (djbclark, 2026-12-01; see `docs/ref-labels.md` and
+   `site-private-djbclark/memory/feedback_links_clickable_markdown.md`). The card
+   carries only the decision text.
 6. **Text he must read before deciding goes in the reply as wrapped markdown**
    (a PR or issue body, a draft message, a quoted document): a blockquote or
    plain prose, never `cat` output. Tool-output blocks do not word-wrap
