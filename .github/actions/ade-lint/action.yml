@@ -55,7 +55,7 @@ runs:
       if: steps.languages.outputs.js == 'true'
       uses: actions/setup-node@v6
       with:
-        node-version: latest
+        node-version: lts/*
         package-manager-cache: false
 
     - name: Install oxlint
@@ -64,6 +64,10 @@ runs:
       working-directory: ${{ runner.temp }}
       run: |
         npm install --prefix "$RUNNER_TEMP/oxlint" --ignore-scripts --no-audit --no-fund oxlint
+        if ! test -x "$RUNNER_TEMP/oxlint/node_modules/.bin/oxlint"; then
+          echo "::error::npm did not install an executable oxlint"
+          exit 1
+        fi
         echo "$RUNNER_TEMP/oxlint/node_modules/.bin" >> "$GITHUB_PATH"
 
     - name: Find Swift and install SwiftLint (best effort)
