@@ -12,7 +12,7 @@ Strictly targets **Firmware `6.0+` (`6.0.279225+`, Clara Colour `kobo12`)**. Too
 | **OTA Update Behavior** | **Full `rootfs.img` replacement** wipes `/usr/local/Kobo/`, `/etc/`, `/opt/`, while FAT32 `/mnt/onboard/.adds/` persists |
 | **Plugin Auto-Loading** | Qt 6 auto-loads **every `.so`** in `/usr/local/Kobo/imageformats/` — failsafes belong one level up in `/usr/local/Kobo/` |
 | **Menu / Mod Manager** | [`open-source-arena/Nickelite`](https://github.com/open-source-arena/Nickelite) + [`nicoverbruggen/NickelModManager`](https://github.com/nicoverbruggen/NickelModManager) |
-| **Cross-Compile SDK** | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (`ghcr.io/nicoverbruggen/kobuild:nickel-qt6` / `kobuild:qt6` alias + QEMU ARM harness) |
+| **Cross-Compile SDK** | [`nicoverbruggen/kobuild`](https://github.com/nicoverbruggen/kobuild) (pinned `ghcr.io/nicoverbruggen/kobuild@sha256:<audited-64-hex-digest>` for `nickel-qt6` + QEMU ARM harness) |
 
 ## 2. E-Ink Picklist Web Pattern (`6.0+` Chromium WebEngine)
 
@@ -62,9 +62,9 @@ Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, 
 
 ## 4. `kobuild` Qt 6 SDK & Active `6.0+` Reference Codebases
 
-### Qt 6 Cross-Compilation Workflow (`kobuild:nickel-qt6`)
+### Qt 6 Cross-Compilation Workflow (`kobuild` Digest-Pinned `nickel-qt6`)
 
-Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus `kobuild:linux` for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6` / `:qt6`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
+Pull Nico Verbruggen's maintained OCI SDK container (supports Linux `amd64` and Apple Silicon/`arm64` hosts; produces ARM32 EABI5 binaries for Kobo `6.0+`, plus the digest-pinned `linux` image for headless offscreen UI tests). Because upstream mutable tags (`:nickel-qt6`, `:qt6`, `:linux`) can move or be retagged, **audit upstream provenance first, pin an immutable `@sha256:` digest** (or build locally from an audited commit), and mount the repository **read-only (`:ro`)** with a separate build output volume so the container cannot alter source files:
 
 ```sh
 # Audit upstream provenance first, then pin an immutable @sha256:<digest>
@@ -105,7 +105,8 @@ Despite signature-verified boot (`CONFIG_FIT_SIGNATURE=y`), stock Kobo kernel `4
 
 ```sh
 # Prerequisites on Firmware 6.0+: enable stock OpenSSH via .kobo/ssh-enabled (ignore KoboRoot.tgz notes),
-# and install host `fwup` (plus key auth or `sshpass` via sudo-secretspec).
+# and install host `fwup`. Provision SSH key auth (`/.ssh/authorized_keys`) on first interactive SSH login,
+# then omit upstream `kobo.setup`/`kobo.install` `--password` (avoid passing secrets in argv or `sshpass`).
 MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host <kobo-ip> --device spa_colour
 MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host <kobo-ip> --device spa_colour
 # Reboot, tap within 10s for Nerves; iterate afterwards with:
