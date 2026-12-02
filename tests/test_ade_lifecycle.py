@@ -1434,5 +1434,76 @@ def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_
     assert captured == {"work_profile": "external_waits", "role": "lead"}
 
 
+def test_handoff_reads_gen1_disk_labels_and_falls_back_past_malformed_label(tmp_path, monkeypatch):
+    """Gen-1 disk-labeled lead (no chain record, inspect omits Labels) must preserve ade.role=lead."""
+    pred = "12345678-1234-4123-8123-123456789abc"
+    origin = "87654321-4321-4321-8321-cba987654321"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    agent_dir = paseo_home / "agents" / "wks_0123456789abcdef"
+    state_dir.mkdir()
+    agent_dir.mkdir(parents=True)
+    chk = tmp_path / "checkpoint.md"
+    chk.write_text("# checkpoint\n", encoding="utf-8")
+
+    # 1. Gen-1 lead: ade.role=lead lives only on disk in $PASEO_HOME/agents/<wks>/<pred>.json.
+    (agent_dir / f"{pred}.json").write_text(
+        json.dumps({"id": pred, "labels": {"ade.role": "lead"}}),
+        encoding="utf-8",
+    )
+
+    captured: list[object] = []
+
+    def fake_eval(work_profile, **kwargs):
+        captured.append(kwargs.get("role"))
+        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": "stop-for-test"}
+
+    monkeypatch.setattr(alc, "evaluate_handoff_route", fake_eval)
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": pred, "Provider": "claude", "Model": "opus", "Thinking": "high",
+                    "Mode": "bypassPermissions", "Cwd": str(tmp_path), "Status": "idle",
+                    "Archived": False, "PendingPermissions": [],
+                }),
+                stderr="",
+            )
+        if "workspace" in argv and "ls" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([{"id": "wks_0123456789abcdef"}]), stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": pred, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef", "PASEO_HOME": str(paseo_home)},
+    )
+    with pytest.raises(ass.SessionError, match="stop-for-test"):
+        svc.handoff(checkpoint=chk, quiesced=True, work_profile="external_waits", allow_public_checkpoint=True)
+    assert captured == ["lead"]
+
+    # 2. Malformed disk label falls through cleanly to valid chain_role instead of short-circuiting to None.
+    (agent_dir / f"{pred}.json").write_text(
+        json.dumps({"id": pred, "labels": {"ade.role": "bad role with spaces!!!"}}),
+        encoding="utf-8",
+    )
+    (state_dir / f"handoff-{origin}.json").write_text(
+        json.dumps({
+            "kind": "handoff",
+            "home": str(paseo_home),
+            "predecessor": origin,
+            "successor": pred,
+            "status": "finished",
+            "identity": {"labels": {"ade.chain": origin, "ade.role": "secretspec-lead"}},
+        }),
+        encoding="utf-8",
+    )
+    captured.clear()
+    with pytest.raises(ass.SessionError, match="stop-for-test"):
+        svc.handoff(checkpoint=chk, quiesced=True, work_profile="external_waits", allow_public_checkpoint=True)
+    assert captured == ["secretspec-lead"]
+
+
 
 
