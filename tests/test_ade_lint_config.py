@@ -390,7 +390,7 @@ def test_hostile_yaml_python_tags_never_execute(tmp_path, capsys):
 
 def test_hostile_yaml_billion_laughs_stopped_fast(tmp_path, capsys):
     lines = ["a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"]
-    for prev, cur in zip("abcdefgh", "bcdefghi"):
+    for prev, cur in zip("abcdefgh", "bcdefghi", strict=True):
         refs = ", ".join(f"*{prev}" for _ in range(10))
         lines.append(f"{cur}: &{cur} [{refs}]")
     bomb = "\n".join(lines) + "\n"
