@@ -45,7 +45,7 @@ SECURITY_PATHS = ("SECURITY.md", ".github/SECURITY.md", "docs/SECURITY.md")
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 WORKFLOW_DIR = ".github/workflows"
 TEMPLATE_DIR = ".github/ISSUE_TEMPLATE"
-RELEASE_RE = re.compile(r"(?i)\b(?:release|publish|deploy|sign|dist|package)s?\b")
+RELEASE_RE = re.compile(r"(?i)(?<![A-Za-z])(?:release|publish|deploy|sign|dist|package)s?(?![A-Za-z])")
 
 SHA40_PIN = re.compile(r"@[0-9a-f]{40}$")
 DOCKER_PIN = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -57,9 +57,10 @@ UNTRUSTED_EXPR_RE = re.compile(
     r"""(?<![\w.-])(?:inputs\s*(?:\.|\[)"""
     r"""|github\s*(?:\.\s*(?:event|head_ref)(?![\w-])|\[\s*['"](?:event|head_ref)['"]\s*\]))"""
 )
-# Numeric/boolean/enum event metadata fields that cannot carry shell-injection payloads.
+# Numeric/boolean/fixed-enum event metadata fields that cannot carry shell-injection payloads.
+# Deliberately excludes `github.event.action` because `repository_dispatch` populates it with caller-supplied `event_type`.
 SAFE_EVENT_EXPR_RE = re.compile(
-    r"""^\s*github\.event\.(?:number|action|(?:pull_request|issue)\.(?:number|id|draft|merged|state)|(?:workflow_run|repository|release)\.id)\s*$"""
+    r"""^\s*github\.event\.(?:number|(?:pull_request|issue)\.(?:number|id|draft|merged|state)|(?:workflow_run|repository|release)\.id)\s*$"""
 )
 PIP_RE = re.compile(r"(?<![\w-])(?:pip3?|pip\s*3\.\d+)\s+(?:(?:--?[\w-]+(?:=\S+)?)\s+)*install(?![\w-])")
 APT_RE = re.compile(r"(?<![\w-])apt(?:-get)?\s+(?:-\S+\s+)*install\s+(?P<args>[^;&|]*)")
@@ -718,6 +719,28 @@ def scan_adb(text: str, python: bool = False) -> list[tuple[int, str]]:
     return found
 
 
+def _workflow_top_env_has_serial(text: str) -> bool:
+    """True only when top-level workflow `env:` (indent 0) defines ANDROID_SERIAL (inherited by all jobs)."""
+    in_env = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            m = KEY_RE.match(raw)
+            if m and m.group("key") == "env":
+                val = (m.group("value") or "").strip()
+                if val and ADB_RESOLVED_RE.search(val):
+                    return True
+                in_env = not val or val.startswith("#")
+            else:
+                in_env = False
+        elif in_env and ADB_RESOLVED_RE.search(raw):
+            return True
+    return False
+
+
 def check_adb(report: Report, tree: LocalTree, files: list[str], workflows: Mapping[str, str] | None = None) -> None:
     for rel in files:
         dec = _adb_scannable_path(rel)
@@ -734,8 +757,7 @@ def check_adb(report: Report, tree: LocalTree, files: list[str], workflows: Mapp
     for rel, text in (workflows or {}).items():
         if "adb" not in text.lower():
             continue
-        non_comments = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-        if ADB_RESOLVED_RE.search(non_comments):
+        if _workflow_top_env_has_serial(text):
             continue
         for first, run in parse_workflow(text)["runs"]:
             for offset, command in scan_adb(run, python=False):

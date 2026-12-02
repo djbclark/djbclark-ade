@@ -546,6 +546,8 @@ def test_1170_workflow_parser_release_re_dispatch_and_unexpected_exit3(tmp_path:
     """#1170: word-boundary RELEASE_RE, safe event fields, flow-style run unknown, script: scan, on: dispatch, exit 3."""
     assert not pf.RELEASE_RE.search("design-distinct.yml")
     assert pf.RELEASE_RE.search("release-package.yml")
+    assert pf.RELEASE_RE.search("release_package.yml")
+    assert pf.RELEASE_RE.search("publish_release.yml")
 
     wf = (
         "permissions: read-all\n"
@@ -565,6 +567,33 @@ def test_1170_workflow_parser_release_re_dispatch_and_unexpected_exit3(tmp_path:
     assert any(f.check == "workflows" and f.severity == "unknown" for f in rep.findings)
     inj = [f for f in rep.findings if f.check == "script-injection"]
     assert len(inj) == 1 and "pull_request.title" in inj[0].message
+
+    # repository_dispatch populates github.event.action with untrusted caller event_type: must remain flagged.
+    wf_action = (
+        "permissions: read-all\n"
+        "on: repository_dispatch\n"
+        "jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - run: echo \"${{ github.event.action }}\"\n"
+    )
+    rep_action = pf.Report()
+    pf.check_workflow(rep_action, ".github/workflows/disp.yml", wf_action, own="o/r")
+    assert any(f.check == "script-injection" and "github.event.action" in f.message for f in rep_action.findings)
+
+    # Job-scoped ANDROID_SERIAL in job B must NOT suppress bare adb in job A; top-level workflow env does.
+    wf_mixed = (
+        "on: push\n"
+        "jobs:\n"
+        "  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: adb shell id\n"
+        "  b:\n    runs-on: ubuntu-latest\n    env:\n      ANDROID_SERIAL: device-b\n    steps:\n      - run: echo ok\n"
+    )
+    rep_mixed = pf.Report()
+    pf.check_adb(rep_mixed, pf.LocalTree(tmp_path), [], workflows={".github/workflows/mixed.yml": wf_mixed})
+    assert len([f for f in rep_mixed.findings if f.check == "adb-target"]) == 1
+
+    wf_top_env = "on: push\nenv:\n  ANDROID_SERIAL: device-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: adb shell id\n"
+    rep_top = pf.Report()
+    pf.check_adb(rep_top, pf.LocalTree(tmp_path), [], workflows={".github/workflows/top.yml": wf_top_env})
+    assert rep_top.findings == []
 
     # Top-level unexpected exception in CLI exits 3.
     cli = load_cli()
