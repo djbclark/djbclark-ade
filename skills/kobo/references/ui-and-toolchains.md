@@ -46,8 +46,9 @@ Firmware `4.x` Nickel's built-in browser uses **Qt5 `QtWebKit`** (and `6.x` uses
 ## 2. Host Paseo Bridge (`djbclark-ade`)
 
 Reuse `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `McpClient`, `WsClient`) and `~/src/djbclark-ade/bin/ade_send_guard.py` rather than hand-rolling daemon socket discovery or auth headers:
-- `PaseoClient.list_agents(...)`, `list_pending_permissions(...)`, `respond_to_permission(...)`, `send_agent_prompt(...)`.
-- Check `~/ops/site-public-djbclark/registry/ports.yml` before binding any persistent HTTP port, or use `paseo.json` on-demand `type: "service"` scripts (`${HOST:-127.0.0.1}:${PASEO_PORT}`) per `~/src/djbclark-ade/docs/paseo-workspace-setup.md`.
+- `PaseoClient().list_agents(...)`, `list_pending_permissions(...)`, `respond_to_permission(...)` (with automatic `/ws` fallback on local-credential MCP 401), and `McpClient.send_agent_prompt(...)` / `PaseoClient().mcp.send_agent_prompt(...)` (note `mcp` is a property; MCP prompt sending requires `http://`/`unix://` `/mcp/agents` and fails on `ws://`-only targets or `local-credential`-only auth without `/ws` fallback, so prefer `paseo send --json --no-wait` or `ade_send_guard.py` when sending guarded peer/prompt replies).
+- Check `~/ops/site-public-djbclark/registry/ports.yml` before binding any persistent HTTP port, or use `paseo.json` on-demand `type: "service"` scripts (`${HOST:-127.0.0.1}:${PASEO_PORT}`) per `~/src/djbclark-ade/docs/paseo-workspace-setup.md`. When the service listens only on `127.0.0.1:${PASEO_PORT}`, expose it to the Kobo via `ssh -N -R 127.0.0.1:<kobo-port>:127.0.0.1:${PASEO_PORT} root@<kobo-ip>` or Tailscale Serve / an authenticated LAN proxy.
+- Companion reference repository: [`frdminc/kobo-linux-ai-skill`](https://github.com/frdminc/kobo-linux-ai-skill).
 
 ## 3. Native & KOReader Cross-Compilation Targets
 

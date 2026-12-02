@@ -35,12 +35,14 @@ reports, it never overwrites. `REPO` is the repo's shared checkout under `~/src/
      initial seed commit with `git-commit-own --no-push "chore: initialize repository" .gitignore .ignore`
      in `REPO` (`ade-git-guard`'s `claims_for_workspace_branch` scopes remote-less repos
      by common git dir so unrelated active `main` claims do not block `refs/heads/main`).
-  3. Create `WT` from `main` (`git -C REPO worktree add -b ade-onboard WT main`) and claim
-     `WT` with `ade_claims.py new --path WT --purpose "ade onboard"`. Keep commits local
-     (`--no-push`) until the operator chooses a public (`frdminc/<name>`) or private
-     (`djbclark/<name>`) GitHub remote (skip Step 4 override unless needed; in Step 9,
-     fast-forward `REPO` `main` cleanly with `git -C REPO merge --ff-only ade-onboard`
-     before releasing the claim and removing `WT`).
+  3. Reuse an existing `ade-onboard` worktree/claim if present (`git -C REPO worktree list` and
+     `python3 ~/src/djbclark-ade/bin/ade_claims.py list --state active`; exit `4` if held by
+     another owner). Otherwise create `WT` from `main`
+     (`git -C REPO worktree add -b ade-onboard WT main`) and claim `WT` with
+     `ade_claims.py new --path WT --purpose "ade onboard"`. Keep commits local (`--no-push`)
+     until the operator chooses a public (`frdminc/<name>`) or private (`djbclark/<name>`)
+     GitHub remote (skip Step 4 override unless needed, and follow the local-only completion
+     path in Step 9).
 - **Existing repo — fork or own repo?** Read the origin with `git -C REPO remote get-url origin`, then ask
   GitHub about **that** repo by name: `gh repo view OWNER/NAME --json isFork,parent`
   (never without the argument: it would describe the repo of your cwd). Treat it as a
@@ -133,15 +135,17 @@ body as the baseline. `--since GIT_REF` limits a later run to new lines.
 
 ## 6. qa/ harness (only for device/HITL QA)
 
-Skip unless the repo is tested on real devices or with a human in the loop. Otherwise
-follow djbclark-ade `docs/qa-harness.md`: `qa/README.md` and `qa/SETUP.md` required,
+Skip the `qa/` scaffold unless the repo is tested on real devices or with a human in the loop.
+Otherwise follow djbclark-ade `docs/qa-harness.md`: `qa/README.md` and `qa/SETUP.md` required,
 `qa/Justfile` recommended, `qa/AGENTS.md` optional (recommended on forks). Real Android
 devices go through `handqa` (`docs/handqa.md`); non-Android SSH/embedded-Linux devices
 (such as Rakuten Kobo via `skills/kobo`) use the same `qa/` discovery pair with explicit
-target host/IP parameters and `sudo-secretspec` credential names. For owned HTTP/web
-repos considering Paseo workspace `scripts`, follow `docs/paseo-workspace-setup.md`
-(on-demand `type: "service"` with OS ephemeral `PASEO_PORT` only; skip `worktree.setup`,
-`worktree.teardown`, and `worktree.terminals`).
+target host/IP parameters and `sudo-secretspec` credential names.
+
+- **Web / HTTP services (unrelated to device-QA skip):** For any owned HTTP/web repo
+  considering Paseo workspace `scripts`, follow `docs/paseo-workspace-setup.md`
+  (on-demand `type: "service"` with OS ephemeral `PASEO_PORT` only; skip `worktree.setup`,
+  `worktree.teardown`, and `worktree.terminals`).
 
 ## 7. Fork enrollment (only for a maintained fork)
 
@@ -172,9 +176,17 @@ Every line only reads; all must hold before you open the PR:
 4. The step 5 lint has no errors in files you changed.
 5. `just -f ~/s/justfile plan` lists no `~/src` entry other than your `WT`.
 
-Then commit with `git-commit-own` and push the branch. Open the PR **in the repo you
-onboarded**: for a fork, first run `gh repo set-default OWNER/NAME` with the fork's own name
-from inside `WT` (check with `gh repo set-default --view`), so the PR targets the fork and
-never the upstream parent. That setting is stored in the shared repository's `.git/config`
-and stays after `WT` is removed, which is what a fork needs; filing upstream is the separate order-8 step. After the merge, release the
-claim: `python3 ~/src/djbclark-ade/bin/ade_claims.py release --id CLAIM_ID`.
+Then finish according to whether `REPO` has a GitHub remote:
+
+- **With remote (`origin` configured):** Commit with `git-commit-own` and push the branch.
+  Open the PR **in the repo you onboarded**: for a fork, first run `gh repo set-default OWNER/NAME`
+  with the fork's own name from inside `WT` (check with `gh repo set-default --view`), so the PR
+  targets the fork and never the upstream parent. That setting is stored in the shared
+  repository's `.git/config` and stays after `WT` is removed, which is what a fork needs;
+  filing upstream is the separate order-8 step. After the merge, release the claim:
+  `python3 ~/src/djbclark-ade/bin/ade_claims.py release --id CLAIM_ID`.
+- **Greenfield local-only repo (no remote yet):** Commit locally with
+  `git-commit-own --no-push`, fast-forward `REPO`'s `main` cleanly (`git -C REPO merge --ff-only ade-onboard`),
+  release the claim (`python3 ~/src/djbclark-ade/bin/ade_claims.py release --id CLAIM_ID`),
+  then clean up `WT` and the temporary branch (`git -C REPO worktree remove WT` and
+  `git -C REPO branch -d ade-onboard`).

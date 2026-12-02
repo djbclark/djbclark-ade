@@ -1062,10 +1062,29 @@ def _claim_disk_origin(claim: dict[str, Any]) -> str:
         return ""
 
 
+def _verified_common_dir(ws: Workspace) -> Optional[Path]:
+    """Resolved common git dir for `ws`, verified to exist and contain minimal git metadata.
+    Returns None when gitdir or resolved commondir is missing/incomplete or a linked worktree's
+    commondir resolution collapses back onto its own per-worktree gitdir (Issue #1114)."""
+    try:
+        if not ws.gitdir.is_dir():
+            return None
+        if ws.linked and not (ws.gitdir / "HEAD").is_file():
+            return None
+        common = _common_dir(ws.gitdir).resolve()
+        if ws.linked and common == ws.gitdir.resolve():
+            return None
+        if not (common.is_dir() and (common / "HEAD").is_file() and (common / "objects").is_dir()):
+            return None
+        return common
+    except OSError:
+        return None
+
+
 def _claim_common_dir(claim: dict[str, Any]) -> Optional[Path]:
     """Resolved common git dir of the workspace whose ROOT is `claim['path']` (Issue #1114 / remoteless guard).
-    Requires `_same_path(cws.root, p)` so a deleted/corrupted nested path never adopts an enclosing repo's
-    common dir. Returns None when missing, unreadable, non-root, or when a linked worktree's commondir fails."""
+    Requires `_same_path(cws.root, p)` and a verified common dir so a deleted/corrupted nested path or
+    dangling `.git` pointer never adopts an enclosing repo's common dir or compares a nonexistent path."""
     raw_path = str(claim.get("path") or "").strip()
     if not raw_path:
         return None
@@ -1076,10 +1095,7 @@ def _claim_common_dir(claim: dict[str, Any]) -> Optional[Path]:
         cws = find_workspace(p)
         if cws is None or not _same_path(cws.root, p):
             return None
-        common = _common_dir(cws.gitdir).resolve()
-        if cws.linked and common == cws.gitdir.resolve():
-            return None
-        return common
+        return _verified_common_dir(cws)
     except OSError:
         return None
 
@@ -1113,25 +1129,32 @@ def claims_for_branch(branch: str, origin: str | Iterable[str] = "") -> list[dic
 
 def claims_for_workspace_branch(branch: str, ws: Optional[Workspace]) -> list[dict[str, Any]]:
     """Active claims on `branch` scoped to `ws`:
-    - When `ws` has configured remote URLs, matches by repository origin (`claims_for_branch`).
+    - When `ws` has configured remote URLs, matches by repository origin (`claims_for_branch`) AND
+      verified common git dir (so repos with only non-`origin` remotes still catch same-repo worktree claims).
     - When `ws` cleanly reports no remotes (`remoteless`), scopes by verified common git dir (catching
       claims in any worktree of the same repository, and failing closed for orphan empty-origin missing-path
-      claims) without letting unrelated remote repositories block local branches like `main`.
-    - When `ws` is None or config/commondir fails, fails closed (`claims_for_branch(branch, "")`)."""
+      or dangling `.git` claims) without letting unrelated remote repositories block local branches like `main`.
+    - When `ws` is None or config/commondir verification fails, fails closed (`claims_for_branch(branch, "")`)."""
     if ws is None:
+        return claims_for_branch(branch, "")
+    ws_common = _verified_common_dir(ws)
+    if ws_common is None:
         return claims_for_branch(branch, "")
     state, urls = _workspace_remote_urls(ws)
     if state == "set":
-        return claims_for_branch(branch, urls)
+        matched = list(claims_for_branch(branch, urls))
+        seen = {(c.get("id"), c.get("path"), c.get("branch")) for c in matched}
+        for c in list_claims("active"):
+            if c.get("branch") != branch:
+                continue
+            key = (c.get("id"), c.get("path"), c.get("branch"))
+            if key not in seen and _claim_common_dir(c) == ws_common:
+                matched.append(c)
+                seen.add(key)
+        return matched
     if state != "remoteless":
         return claims_for_branch(branch, "")
-    try:
-        ws_common = _common_dir(ws.gitdir).resolve()
-        if ws.linked and ws_common == ws.gitdir.resolve():
-            return claims_for_branch(branch, "")
-    except OSError:
-        return claims_for_branch(branch, "")
-    matched: list[dict[str, Any]] = []
+    matched = []
     for c in list_claims("active"):
         if c.get("branch") != branch:
             continue
