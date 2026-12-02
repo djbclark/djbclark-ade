@@ -4478,12 +4478,11 @@ class Service:
                                     break
         if context_pct is None and context_tokens is None and isinstance(source, dict):
             probed_tokens, probed_ceiling = ade_lifecycle.probe_non_claude_context(
-                source, provider=current_provider, model=current_model,
+                source, provider=current_provider, model=current_model, agent_id=actor_id, paseo_home=self.home,
             )
-            if probed_tokens is not None:
-                context_tokens = probed_tokens
-                if context_ceiling is None and probed_ceiling is not None:
-                    context_ceiling = probed_ceiling
+            context_tokens = probed_tokens
+            if context_ceiling is None:
+                context_ceiling = probed_ceiling
 
         # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
         claims_unreadable = False
