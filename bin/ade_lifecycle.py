@@ -646,6 +646,63 @@ def evaluate_handoff_route(
     }
 
 
+# Conservative default context ceilings for non-Claude Paseo providers when `ContextWindow` is not explicitly reported.
+# Antigravity Gemini models expose up to 512k context in Antigravity (`docs/model-routing.md`); Codex defaults to ~272k.
+NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
+    "antigravity": 512_000,
+    "codex": 272_000,
+}
+
+
+def _non_claude_ceiling(provider: str | None, model: str | None, source: Mapping[str, Any] | None) -> int | None:
+    if isinstance(source, Mapping):
+        for key in ("ContextWindow", "contextWindow", "context_window"):
+            raw = source.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                return raw
+    prov = (provider or "").strip().lower().split("/", 1)[0]
+    if prov in NON_CLAUDE_CONTEXT_WINDOWS:
+        return NON_CLAUDE_CONTEXT_WINDOWS[prov]
+    mod = (model or "").strip().lower()
+    if prov == "pi" and mod:
+        if "gemini" in mod:
+            return 512_000
+        if "claude" in mod:
+            return 200_000
+        if "grok" in mod:
+            return 256_000
+        if "gpt-5" in mod or "gpt-6" in mod:
+            return 272_000
+    return None
+
+
+def probe_non_claude_context(
+    source: Mapping[str, Any] | None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+) -> tuple[int | None, int | None]:
+    """Extract `(context_tokens, context_ceiling)` for non-Claude Paseo agents from `paseo agent inspect` `LastUsage`.
+
+    Uses `InputTokens` (strictly > 0; never adds `CachedTokens`, which is a subset of `InputTokens` on Codex and
+    cumulative across turns on Antigravity/Pi). Returns `(None, None)` when provider is Claude or usage is absent/zero.
+    """
+    if not isinstance(source, Mapping):
+        return None, None
+    prov_raw = provider or (source.get("Provider") if isinstance(source.get("Provider"), str) else None)
+    prov = (prov_raw or "").strip().lower().split("/", 1)[0]
+    if not prov or prov == "claude":
+        return None, None
+    usage = source.get("LastUsage") if isinstance(source.get("LastUsage"), Mapping) else source.get("lastUsage")
+    if not isinstance(usage, Mapping):
+        return None, None
+    raw_in = usage.get("InputTokens") if "InputTokens" in usage else usage.get("inputTokens")
+    if not isinstance(raw_in, int) or isinstance(raw_in, bool) or raw_in <= 0:
+        return None, None
+    mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
+    return raw_in, _non_claude_ceiling(prov, mod_raw, source)
+
+
 def evaluate_lifecycle(
     *,
     work_profile: str = "coordination",
@@ -920,12 +977,22 @@ def evaluate_lifecycle(
             extra = " (finish_archive blocked: ade_claims unreadable)"
         elif work_profile == "done" and standing is not None:
             extra = f" (finish_archive blocked: standing role {standing!r})"
+        if pct is None:
+            return {
+                **base,
+                "decision": "keep_working",
+                "reason_code": "context-unknown-keep-working",
+                "reason": (
+                    f"context unknown (risk={compaction_risk}) "
+                    f"for {work_profile}{extra}; keep working"
+                ),
+            }
         return {
             **base,
             "decision": "keep_working",
             "reason_code": "healthy-context-keep-working",
             "reason": (
-                f"context healthy ({'unknown' if pct is None else f'{pct:.1f}%'}, risk={compaction_risk}) "
+                f"context healthy ({pct:.1f}%, risk={compaction_risk}) "
                 f"for {work_profile}{extra}; keep working"
             ),
         }

@@ -446,6 +446,10 @@ def shown_state(claim: dict[str, Any]) -> str:
     return "expired" if st == "active" and is_expired(claim) else st
 
 
+class ClaimsUnreadableError(RuntimeError):
+    """Raised in strict mode when the claims directory cannot be read or any claim JSON file is unreadable/corrupt."""
+
+
 def read_claim(claim_id: str) -> Optional[dict[str, Any]]:
     """The claim dict (fields forced to their schema types), or None when the id is invalid, the file is
     missing, unreadable, hostile (deeply nested JSON raises RecursionError, bad UTF-8 raises ValueError) or not
@@ -459,14 +463,30 @@ def read_claim(claim_id: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def list_claims(state: Optional[str] = None) -> list[dict[str, Any]]:
+def list_claims(state: Optional[str] = None, *, strict: bool = False) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    cdir = claims_dir()
     try:
-        names = sorted(p for p in claims_dir().iterdir() if p.suffix == ".json" and not p.name.startswith("."))
-    except OSError:
+        names = sorted(p for p in cdir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+    except FileNotFoundError:
+        return out
+    except OSError as exc:
+        if strict:
+            raise ClaimsUnreadableError(f"cannot list claims directory {cdir}: {exc}") from exc
         return out
     for p in names:
-        c = read_claim(p.stem)
+        if strict:
+            if not valid_id(p.stem):
+                raise ClaimsUnreadableError(f"invalid claim filename {p.name!r}")
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ClaimsUnreadableError(f"unreadable or corrupt claim file {p.name}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ClaimsUnreadableError(f"claim file {p.name} does not contain a JSON object")
+            c: Optional[dict[str, Any]] = _sanitize(data, p.stem)
+        else:
+            c = read_claim(p.stem)
         if c is not None and (state is None or shown_state(c) == state):
             out.append(c)
     return out
@@ -644,10 +664,11 @@ def _owned_by_agent(claim: dict[str, Any], agent: str) -> bool:
     return bool(agent) and (owner.get("agent") == agent or (not owner.get("agent") and agent in _owner_keys(claim)))
 
 
-def active_claim_ids_of(agent: str) -> list[str]:
+def active_claim_ids_of(agent: str, *, strict: bool = False) -> list[str]:
     """Ids of the ACTIVE (unexpired) claims `agent` owns, exactly the set rebind_successor would take for it. ade-self-session
-    finish records this just before it archives the predecessor (M2) and compares it with what it rebound afterwards."""
-    return sorted(str(c["id"]) for c in list_claims("active") if _owned_by_agent(c, agent))
+    finish records this just before it archives the predecessor (M2) and compares it with what it rebound afterwards.
+    With `strict=True`, raises `ClaimsUnreadableError` if the claims dir cannot be read or any claim JSON is corrupt."""
+    return sorted(str(c["id"]) for c in list_claims("active", strict=strict) if _owned_by_agent(c, agent))
 
 
 def claim_ids_rebound_from(agent: str) -> list[str]:

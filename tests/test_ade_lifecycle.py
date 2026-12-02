@@ -1183,3 +1183,124 @@ def test_r2_l2_model_spec_strictness_and_contraction_quote_goal(tmp_path):
     assert ass.checkpoint_frontmatter_goal(str(doc)) == goal_text
 
 
+def test_1164_probe_non_claude_context_and_unknown_reason_code():
+    """#1164: probe LastUsage.InputTokens (never cumulative CachedTokens) and distinguish unknown context."""
+    # Codex: CachedTokens is a subset of InputTokens -> InputTokens / 272_000.
+    toks, ceil = alc.probe_non_claude_context({
+        "Provider": "codex", "Model": "gpt-6.2-astra",
+        "LastUsage": {"InputTokens": 183_321, "OutputTokens": 233, "CachedTokens": 183_168},
+    })
+    assert (toks, ceil) == (183_321, 272_000)
+
+    # Antigravity: CachedTokens is cumulative across turns (17M) -> must NOT be added.
+    toks, ceil = alc.probe_non_claude_context({
+        "Provider": "antigravity", "Model": "gemini-4-neon",
+        "LastUsage": {"InputTokens": 164_250, "OutputTokens": 46_062, "CachedTokens": 17_030_578},
+    })
+    assert (toks, ceil) == (164_250, 512_000)
+
+    # Explicit ContextWindow wins over defaults; zeroed InputTokens -> unknown (None, None).
+    assert alc.probe_non_claude_context({
+        "Provider": "codex", "ContextWindow": 400_000,
+        "LastUsage": {"InputTokens": 100_000},
+    }) == (100_000, 400_000)
+    assert alc.probe_non_claude_context({
+        "Provider": "antigravity", "LastUsage": {"InputTokens": 0, "CachedTokens": 500_000},
+    }) == (None, None)
+    assert alc.probe_non_claude_context({
+        "Provider": "claude", "LastUsage": {"InputTokens": 50_000},
+    }) == (None, None)
+
+    # Pi known model vs unknown model ceiling.
+    assert alc.probe_non_claude_context({
+        "Provider": "pi", "Model": "xai/grok-4.7", "LastUsage": {"InputTokens": 120_000},
+    }) == (120_000, 256_000)
+    assert alc.probe_non_claude_context({
+        "Provider": "pi", "Model": "opencode-go/deepseek-v4.1-flash",
+        "LastUsage": {"InputTokens": 252_048, "CachedTokens": 27_589_760},
+    }) == (252_048, None)
+
+    # Reason code distinguishes unknown context from measured healthy context.
+    dec_unknown = alc.evaluate_lifecycle(work_profile="coordination", context_pct=None)
+    assert dec_unknown["decision"] == "keep_working"
+    assert dec_unknown["reason_code"] == "context-unknown-keep-working"
+
+    dec_healthy = alc.evaluate_lifecycle(work_profile="coordination", context_pct=30.0)
+    assert dec_healthy["decision"] == "keep_working"
+    assert dec_healthy["reason_code"] == "healthy-context-keep-working"
+
+
+def test_1164_service_lifecycle_probes_non_claude_and_strict_unreadable_claims(tmp_path, monkeypatch):
+    """#1164: Service.lifecycle probes LastUsage for non-Claude agents and fails closed on corrupt claims."""
+    import ade_claims
+
+    actor = "55555555-5555-4555-8555-555555555555"
+    state_dir = tmp_path / "state"
+    paseo_home = tmp_path / "paseo"
+    lw_state = tmp_path / "lw"
+    ade_state = tmp_path / "ade-state"
+    claims_dir = ade_state / "claims"
+    for d in (state_dir, paseo_home, lw_state, claims_dir):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("ADE_STATE_DIR", str(ade_state))
+
+    # 1. Corrupt claim JSON raises ClaimsUnreadableError under strict=True (non-strict still returns []).
+    (claims_dir / "corrupt-claim.json").write_text("{not valid json", encoding="utf-8")
+    assert ade_claims.active_claim_ids_of(actor) == []
+    with pytest.raises(ade_claims.ClaimsUnreadableError):
+        ade_claims.active_claim_ids_of(actor, strict=True)
+
+    # 2. Missing claims dir is empty (0 claims), not unreadable.
+    missing_state = tmp_path / "does-not-exist"
+    monkeypatch.setenv("ADE_STATE_DIR", str(missing_state))
+    assert ade_claims.active_claim_ids_of(actor, strict=True) == []
+    monkeypatch.setenv("ADE_STATE_DIR", str(ade_state))
+
+    def runner(argv, env=None, capture_output=True, text=True, timeout=60):
+        cmd = " ".join(str(x) for x in argv)
+        if "agent" in argv and "inspect" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "Id": actor, "Provider": "antigravity", "Model": "gemini-4-neon",
+                    "Mode": "full-access", "Cwd": str(tmp_path),
+                    "LastUsage": {"InputTokens": 256_000, "OutputTokens": 1000, "CachedTokens": 9_000_000},
+                }),
+                stderr="",
+            )
+        if "context-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+        if "load-watch" in cmd:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    svc = ass.Service(
+        state_dir, paseo_home, runner=runner,
+        env={"PASEO_AGENT_ID": actor, "PASEO_HOME": str(paseo_home), "LW_STATE_DIR": str(lw_state)},
+    )
+    dec = svc.lifecycle(work_profile="done", open_items_count=0)
+    # Non-Claude LastUsage probed: 256_000 / 512_000 = 50.0%
+    assert dec["context"]["tokens"] == 256_000
+    assert dec["context"]["ceiling"] == 512_000
+    assert dec["context"]["pct"] == 50.0
+    # Strict corrupt claims file blocks finish_archive deterministically!
+    assert dec["state"]["claims_unreadable"] is True
+    assert dec["safety_invariants"]["claims_verified"] is False
+    assert dec["decision"] == "keep_working"
+    assert "claims" in dec["reason"].lower()
+
+    # 3. Unreadable claims directory (chmod 000) raises ClaimsUnreadableError under strict=True (if non-root).
+    if os.geteuid() != 0:
+        bad_state = tmp_path / "unreadable-state"
+        bad_claims = bad_state / "claims"
+        bad_claims.mkdir(parents=True)
+        os.chmod(bad_claims, 0o000)
+        try:
+            monkeypatch.setenv("ADE_STATE_DIR", str(bad_state))
+            with pytest.raises(ade_claims.ClaimsUnreadableError):
+                ade_claims.active_claim_ids_of(actor, strict=True)
+        finally:
+            os.chmod(bad_claims, 0o700)
+
+
+
