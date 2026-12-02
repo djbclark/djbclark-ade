@@ -123,6 +123,10 @@ memory readings stay required).
 gui-hog history (`bin/gui_hog_savings.py`): median CPU cores, and the memory the app held (an upper bound; a freeze itself frees
 none). It closes nothing.
 
+### Local CI substitutes and Cargo `target-dir`
+
+On this machine, `~/.cargo/config.toml` sets a shared `target-dir` (`/Users/djbclark/.cargo/target-shared`), which breaks CI scripts and local CI substitutes that hardcode `./target` (for example Swift xcframework packaging paths or `trybuild` snapshot paths). Any local CI substitute running Cargo must either resolve the active target directory dynamically via `cargo metadata --format-version 1 --no-deps | jq -r .target_directory` or override it with `CARGO_TARGET_DIR=target` for that run.
+
 ## G. Repo opt-in trusted dispatch
 
 `gh run rerun` replays the same workflow with the same `runs-on`, so a workflow that hardwires `runs-on: ${{ matrix.os }}` cannot
