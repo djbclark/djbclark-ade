@@ -11,6 +11,7 @@ USAGE
                               own excludes); run no linter
   ade-lint --list --null      the same, each line ended by NUL instead of a newline (a file name may hold a newline)
   ade-lint --lang python      only that language (repeatable)
+  ade-lint --skip swift       every language except that one (repeatable); for a runner without its tool
 
 A language runs only when the repo has tracked files for it. Each language is discovered from its
 lib/ade_lint/lang_<name>.py module. The linter never fixes anything, and no program from the target repo is run.
@@ -85,6 +86,8 @@ def main(argv: list[str]) -> int:
                                      allow_abbrev=False)
     parser.add_argument("--repo", metavar="DIR", help="a directory in the target repo (default: the current one)")
     parser.add_argument("--lang", action="append", metavar="NAME", help="check only this language (repeatable)")
+    parser.add_argument("--skip", action="append", metavar="NAME",
+                        help="leave this language out (repeatable); for a CI runner that lacks its tool")
     parser.add_argument("--list", action="store_true", help="print the files per language and run no linter")
     parser.add_argument("--null", action="store_true", help="with --list: end each line with NUL, not a newline")
     args = parser.parse_args(argv)
@@ -95,7 +98,7 @@ def main(argv: list[str]) -> int:
         print(f"ade-lint: no language module in {LIB / 'ade_lint'}", file=sys.stderr)
         return core.FAILED
     wanted = args.lang or known
-    unknown = sorted(set(wanted) - set(known))
+    unknown = sorted((set(wanted) | set(args.skip or [])) - set(known))
     if unknown:
         print(f"ade-lint: unknown language: {', '.join(unknown)} (known: {', '.join(known)})", file=sys.stderr)
         return core.FAILED
@@ -113,7 +116,11 @@ def main(argv: list[str]) -> int:
     if not args.list:
         print(f"ade-lint: {root}", file=sys.stderr, flush=True)
     end = "\0" if args.null else "\n"
-    return max(run_language(name, root, tracked, args.list, end) for name in known if name in wanted)
+    skipped = sorted(set(args.skip or []) & set(wanted))
+    if skipped and not args.list:
+        print(f"ade-lint: skipped (--skip): {', '.join(skipped)}", file=sys.stderr, flush=True)
+    return max((run_language(name, root, tracked, args.list, end) for name in known
+                if name in wanted and name not in skipped), default=core.CLEAN)
 
 
 if __name__ == "__main__":

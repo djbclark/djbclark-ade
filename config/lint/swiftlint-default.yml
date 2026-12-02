@@ -1,0 +1,21 @@
+# Default SwiftLint rules of bin/ade-lint (docs/lint-gate.md, "Swift"): code that is wrong, not code that is untidy.
+# Used by `lib/ade_lint/lang_swift.py` as `--config`, so a `.swiftlint.yml` in the target repo is never read. No style,
+# naming, length, spacing, ordering or "prefer X" rule; none of the rules needs SourceKit or a build, so it works on
+# files read alone. A rule name SwiftLint does not know makes ade-lint exit 2 (SwiftLint itself only warns).
+only_rules:
+  - class_delegate_protocol              # a delegate protocol that is not class-bound cannot be held weakly: a retain cycle
+  - discarded_notification_center_observer  # the observer token is dropped, so the observer can never be removed
+  - duplicate_conditions                 # the same condition twice in one if / else-if chain or switch: dead branch
+  - duplicate_enum_cases                 # the same case name twice in an enum
+  - duplicated_key_in_dictionary_literal # crashes at run time
+  - identical_operands                   # `a == a`, `a < a`: always the same answer
+  - invalid_swiftlint_command            # a `swiftlint:` comment that is malformed and silently does nothing
+  - invisible_character                  # a zero-width or other invisible character inside a string literal
+  - notification_center_detachment       # `removeObserver(self)` outside `deinit`
+  - ns_number_init_as_function_reference # `NSNumber.init` as a function reference picks a wrong initializer
+  - nsobject_prefer_isequal              # an NSObject subclass that defines `==` rather than `isEqual`: ignored by Foundation
+  - override_in_extension                # an override in an extension is not reliably called
+  - self_in_property_initialization      # `self` inside a stored-property initializer is not the object
+  - unhandled_throwing_task              # a throwing `Task` whose error is dropped
+  - unused_setter_value                  # a setter that never reads `newValue`
+  - valid_ibinspectable                  # an @IBInspectable of a type Interface Builder cannot show

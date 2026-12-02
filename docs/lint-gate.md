@@ -1,6 +1,6 @@
 # Lint gate: `bin/ade-lint`
 
-The dispatcher checks Python (slice D0), shell (slice D1) and JavaScript/TypeScript (slice D3). Other languages are queued in [queue.md](queue.md).
+Status 2026-12-02: the dispatcher checks Python (slice D0), shell (slice D1), JavaScript/TypeScript (slice D3) and Swift (slice D4, local only). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
 with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
@@ -14,6 +14,8 @@ ade-lint --repo ~/src/NAME    # another repo (a subdirectory means its whole rep
 ade-lint --list               # "<language><TAB><file>" for each file selected for checking (before ruff's own excludes)
 ade-lint --list --null        # the same, each line ended by NUL: a file name may hold a newline
 ade-lint --lang python        # one language (repeatable)
+ade-lint --skip swift         # every language but that one (repeatable)
+ade-lint --lang swift         # Swift only (needs a Swift toolchain)
 ```
 
 `ade-update` links it as `~/.local/bin/ade-lint` (step 3d, `BIN_LINKS` in `bin/ade-update`). It needs Python 3.11 or newer and git; each language needs its linter, only in repos that have such files (python: `ruff`; js: `oxlint`, and `node` for `node --check`).
@@ -46,6 +48,12 @@ own `node_modules/.bin` (probed 2026-12-02: `npx --no-install`, `bunx --no-insta
 
 Nothing is version-pinned, here or in the tools: a new linter release can add findings.
 
+Every language runs by default, so a module added later is checked without editing the workflow. A language whose
+tool the runner lacks exits 3 and fails the job: leave only that language out with `--skip NAME` (repeatable). Swift
+needs a toolchain, so this repo's `context-policy` job passes `--skip swift` (with a `::warning::`) when `swiftc` is not on PATH (the
+Ubuntu runner image has it), and installs SwiftLint from Homebrew, best effort; without SwiftLint the Swift check
+still runs `swiftc -parse` and emits a `::warning::` that the rules did not run.
+
 ## What is checked
 
 **Files:** `git ls-files` in the target. Untracked files, deleted files, symlinks and submodules are not checked. The
@@ -69,6 +77,35 @@ machine) or the index lists a path git never checks out (absolute, or with a `..
 
 This repo's own `ruff.toml` is found by that discovery. A test (`tests/test_ade_lint.py`) fails if a second ruff config
 is tracked here, because it would narrow the CI gate for its subtree.
+
+**Swift** (`lib/ade_lint/lang_swift.py`, slice D4): `*.swift`, **where a Swift toolchain exists** (the macOS machines,
+and a runner that has one). It is a local gate first: a Linux CI job without `swiftc` leaves Swift out (see "In another
+repo's CI") and never fails for the lack of it. Two tools, both from PATH, both optional on their own:
+
+- `swiftc -parse FILE`, one file at a time (several files in one run would make a top-level statement in a second file
+  an error). It is a syntax check only: no SDK, module, type or warning-as-error pass, because those need a project to
+  build, and a file read alone has no project. Exit 1 is a finding, any other non-zero status could not check (2).
+- `swiftlint lint --no-cache --quiet --strict --reporter json --config config/lint/swiftlint-default.yml`: **correctness
+  rules only**, chosen with `only_rules`: `class_delegate_protocol`, `discarded_notification_center_observer`,
+  `duplicate_conditions`, `duplicate_enum_cases`, `duplicated_key_in_dictionary_literal`, `identical_operands`,
+  `invalid_swiftlint_command`, `invisible_character`, `notification_center_detachment`,
+  `ns_number_init_as_function_reference`, `nsobject_prefer_isequal`, `override_in_extension`,
+  `self_in_property_initialization`, `unhandled_throwing_task`, `unused_setter_value`, `valid_ibinspectable`. Each finds
+  code that is wrong (a crash, a dead branch, a leak, a callback that never fires), not code that is untidy, and none
+  needs SourceKit or a build. No style, naming, length, ordering or "prefer X" rule (SwiftLint's own default set is mostly
+  those); `force_cast`, `force_try`, `force_unwrapping`, `unused_import` and the analyzer rules are left out on purpose.
+  SwiftLint does not parse for syntax errors (it exits 0 on a file that does not parse), which is why `swiftc -parse`
+  runs too. A rule name SwiftLint does not know makes the run exit 2 (SwiftLint itself only warns), so a rule it drops in
+  a later release stops the gate instead of quietly shrinking it.
+
+Which tools are present decides what runs: both give both checks; one gives its check and a warning that the other did
+not run (the summary line is then not a full "clean"); neither exits 3. A tool that is found but cannot answer
+`--version` (the Xcode shim without developer tools) counts as not present. The findings are printed one per line as
+`path:line:col: severity: reason (rule)`, relative to the repo, with control characters replaced. `swiftc`'s own
+diagnostics (which quote source lines) are captured and printed the same way, never raw. SwiftLint's "Could not read
+contents of" (it exits 0 for a file it could not read) is exit 2.
+
+`swiftc` ships with the toolchain. SwiftLint is `brew install swiftlint` (macOS and Linux bottles, unpinned).
 
 `bin/py-lint` stays as the alias for **this repo only**, with its config pinned and ruff's own flags and exit codes
 (`bin/py-lint --fix`); see [post-edit-check.md](post-edit-check.md).
@@ -144,6 +181,35 @@ Not covered, because it happens before `ade-lint` starts or is yours: the `pytho
 and other environment variables, and your own git and uv configuration. Give it a checkout you cloned: in a directory
 whose `.git` someone else made (an unpacked archive), the git config there can move the repo root (`core.worktree`),
 and a hardlink to a file elsewhere is an ordinary file. Nothing guards against files changing during the run.
+
+### Swift: what a target repo can influence
+
+`swiftc` and `swiftlint` come from absolute PATH entries outside the repo and get the same trimmed PATH. Neither is given
+a config of the repo's, and neither can run code the repo supplies: `swiftc -parse` stops after parsing, so no macro,
+plugin, build script or `Package.swift` manifest is evaluated (a `Package.swift` is parsed as a source file, never run);
+SwiftLint reads YAML, and its `custom_rules` are regular expressions (a Swift custom rule needs a SwiftLint built with
+Bazel, never an official build; its README), and no repo config is read in the first place. Seen with swiftc 6.4 and SwiftLint 0.65.1:
+
+- **The repo's `.swiftlint.yml`, and a nested one in a subdirectory, do not apply.** `--config FILE` makes that file the
+  whole configuration (SwiftLint's README: "treated as an override ... you can't use nested configurations"), and a probe
+  confirmed that a nested config disabling a rule and a root config naming `parent_config`/`child_config` (a local path, or a URL
+  that SwiftLint fetches) changed nothing. DECIDED 2026-12-02: ignoring it is the one deviation from "the repo's own
+  config wins", because SwiftLint's default rules are style rules and a repo config is by nature a style config, so
+  applying it would make the gate not correctness-only; it can narrow the check with `excluded`/`only_rules`, make it
+  fetch a remote file, and SwiftLint quotes a config it cannot parse. Parsing the YAML here to vet it would need a YAML
+  library that this stdlib-only tool does not have. The cost: a repo's custom regex rules and excludes are not honoured.
+- **Comments in the Swift files can suppress findings:** `// swiftlint:disable ...` (and `:next`, `:this`, `:previous`)
+  switch a rule off for the lines they name. A clean run means "clean unless the file says otherwise".
+- A file can make the run fail or take long (a parser or lint crash, a very large file): exit 2.
+- `swiftc` reports an error with the source line quoted from the file it reads, which is the repo's own file; no other
+  file is read. That output is captured and has control characters (ESC, BEL, ...) replaced before it is shown. A file named `-x.swift` or `@x.swift` is passed as `./-x.swift`, since `swiftc` and `swiftlint` take `@file`
+  as a response file and `-` as an option.
+- Output text that comes from a repo (a file name, a rule's message that names a key) has control characters replaced
+  before it is printed.
+
+Not covered, because it is yours: `swiftc`'s own environment (`SDKROOT`, `DEVELOPER_DIR`, `SWIFT_*`), SwiftLint's
+`SWIFTLINT_*` variables, and your user-level toolchain settings. SwiftLint is run without `--fix`, without `--format`
+and without the `--use-script-input-files` options.
 
 ### Refused ruff configs
 
