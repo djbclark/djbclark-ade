@@ -3,7 +3,7 @@ is ambiguous. Run: .venv/bin/python -m pytest tests/ -q"""
 import json
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -261,3 +261,140 @@ def test_side_must_be_boolean(state, repo):
     bad["workspaces"][0]["side"] = "yes"
     p = run(["write", "--state-root", str(state)], stdin=json.dumps(bad))
     assert p.returncode != 0
+
+
+# --- #1183 (TIER1-MAC-CLIENT-STALE): reader freshness, repo-mirror preference, discover ---------------------
+
+
+def _write_raw_log(path: Path, *, updated_at: str | None, chain: str, repo_name: str, ws_dir: str,
+                   active_work: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp_line = f"updated_at: {updated_at}\n" if updated_at is not None else ""
+    path.write_text(
+        "---\n"
+        "schema_version: 2\n"
+        f"{stamp_line}"
+        "session_id: s1\n"
+        "writer: host-seat\n"
+        f"chain: [{chain}]\n"
+        "latest_handoff: none\n"
+        "workspaces:\n"
+        f"- repo: {repo_name}\n"
+        "  task: main\n"
+        f"  dir: {ws_dir}\n"
+        "  branch: main\n"
+        "  head_sha: deadbeef\n"
+        "  dirty: false\n"
+        "---\n\n"
+        "## Current State\n"
+        f"- Active work: {active_work}\n"
+        "- Blockers: None\n"
+        "- Next steps:\n"
+        "  - verify\n\n"
+        "## Recent History\n"
+    )
+
+
+def test_1183_read_prefers_fresher_maintained_repo_mirror(state, tmp_path):
+    """When out-of-tree state root is stale and <src-root>/<repo>/agents/state/handoffs/<chain> is newer, prefer the mirror."""
+    src_root = tmp_path / "src"
+    repo_mirror_dir = src_root / "techno-euphora" / "agents" / "state" / "handoffs" / "standalone-a276"
+    now_utc = datetime.now(timezone.utc)
+    old_ts = (now_utc - timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    fresh_ts = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+    state_chain = state / "chains" / "standalone-a276"
+    # Workspace dir is a Linux host path that does not exist on Mac; mirror resolves via --src-root/<repo>.
+    _write_raw_log(state_chain / "SESSION_LOG.md", updated_at=old_ts, chain="standalone-a276",
+                   repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="MONTH OLD")
+    _write_raw_log(repo_mirror_dir / "SESSION_LOG.md", updated_at=fresh_ts, chain="standalone-a276",
+                   repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="FRESH MIRROR")
+
+    p = run(["read", "--state-root", str(state), "--dir", str(state_chain), "--src-root", str(src_root)])
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["exists"] is True
+    assert out["source"] == "repo_mirror"
+    assert out["mirror_newer"] is True
+    assert out["age_stale"] is False
+    assert out["canonical_path"] == str(repo_mirror_dir / "SESSION_LOG.md")
+    assert out["state_root_path"] == str(state_chain / "SESSION_LOG.md")
+    assert "FRESH MIRROR" in out["body"]
+    assert any("behind maintained repo mirror" in w for w in out["warnings"])
+
+    # With --no-repo-mirror, reads the stale state-root copy and flags age_stale + exit 3 under --strict-fresh.
+    p_strict = run(["read", "--state-root", str(state), "--dir", str(state_chain),
+                    "--src-root", str(src_root), "--no-repo-mirror", "--strict-fresh"])
+    assert p_strict.returncode == 3
+    out_strict = json.loads(p_strict.stdout)
+    assert out_strict["source"] == "state_root"
+    assert out_strict["age_stale"] is True
+    assert out_strict["age_days"] >= 30.0
+    assert "MONTH OLD" in out_strict["body"]
+
+
+def test_1183_read_missing_state_root_falls_back_to_explicit_repo_dir_mirror(state, tmp_path):
+    """A fresh Mac client with no state-root copy still reads the repo mirror via --repo-dir."""
+    repo_root = tmp_path / "techno-euphora"
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    mirror_file = repo_root / "agents" / "state" / "handoffs" / "standalone-a276" / "SESSION_LOG.md"
+    _write_raw_log(mirror_file, updated_at=fresh_ts, chain="standalone-a276",
+                   repo_name="techno-euphora", ws_dir="/home/dann/src/techno-euphora", active_work="MIRROR ONLY")
+
+    missing_dir = state / "chains" / "standalone-a276"
+    p = run(["read", "--state-root", str(state), "--dir", str(missing_dir), "--repo-dir", str(repo_root)])
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["exists"] is True
+    assert out["source"] == "repo_mirror"
+    assert out["age_stale"] is False
+    assert "MIRROR ONLY" in out["body"]
+
+
+def test_1183_discover_filters_stale_chains_and_reports_buckets(state, tmp_path):
+    """discover hides stale chains by default, resolves fresher repo mirrors, and summarizes all buckets."""
+    src_root = tmp_path / "src"
+    now = datetime.now().astimezone()
+    _write_raw_log(state / "chains" / "fresh-1" / "SESSION_LOG.md",
+                   updated_at=(now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   chain="fresh-1", repo_name="r1", ws_dir=str(tmp_path / "r1"), active_work="active one")
+    _write_raw_log(state / "chains" / "stale-old" / "SESSION_LOG.md",
+                   updated_at=(now - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   chain="stale-old", repo_name="r2", ws_dir=str(tmp_path / "r2"), active_work="ancient")
+    _write_raw_log(state / "chains" / "unstamped-1" / "SESSION_LOG.md",
+                   updated_at=None,
+                   chain="unstamped-1", repo_name="r3", ws_dir=str(tmp_path / "r3"), active_work="no stamp")
+    # State copy is stale (30d), but repo mirror is fresh (1h) -> should appear as fresh via repo_mirror!
+    _write_raw_log(state / "chains" / "mirrored-1" / "SESSION_LOG.md",
+                   updated_at=(now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S%z"),
+                   chain="mirrored-1", repo_name="mirrored-repo", ws_dir="/remote/mirrored-repo", active_work="old state")
+    _write_raw_log(src_root / "mirrored-repo" / "agents" / "state" / "handoffs" / "mirrored-1" / "SESSION_LOG.md",
+                   updated_at=(datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                   chain="mirrored-1", repo_name="mirrored-repo", ws_dir="/remote/mirrored-repo", active_work="fresh mirror")
+
+    p = run(["discover", "--state-root", str(state), "--src-root", str(src_root)])
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["total"] == 4
+    assert out["fresh_count"] == 2
+    assert out["stale_count"] == 2
+    assert out["buckets"]["<=1d"] == 2
+    assert out["buckets"]["31-90d"] == 1
+    assert out["buckets"]["unstamped"] == 1
+    keys = [c["chain_key"] for c in out["chains"]]
+    assert keys == ["mirrored-1", "fresh-1"]  # newest first
+    assert out["chains"][0]["source"] == "repo_mirror"
+    assert out["chains"][0]["active_work"] == "fresh mirror"
+
+    p_all = run(["discover", "--state-root", str(state), "--src-root", str(src_root), "--include-stale"])
+    assert p_all.returncode == 0, p_all.stderr
+    out_all = json.loads(p_all.stdout)
+    assert len(out_all["chains"]) == 4
+
+
+def test_1183_rejects_invalid_max_age_days(state):
+    for bad in ("-1", "inf", "nan"):
+        p = run(["discover", "--state-root", str(state), "--max-age-days", bad])
+        assert p.returncode == 1
+        assert "--max-age-days" in p.stderr
+

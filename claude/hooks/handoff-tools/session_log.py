@@ -23,13 +23,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,8 @@ import yaml
 
 
 LOG_NAME = "SESSION_LOG.md"
+DEFAULT_MAX_AGE_DAYS = 7.0
+REPO_MIRROR_REL = Path("agents") / "state" / "handoffs"
 HISTORY_HEADING = "## Recent History"
 CURRENT_HEADING = "## Current State"
 POINTER_NOTE = (
@@ -113,14 +116,139 @@ def parse_history(body: str) -> list[HistoryEntry]:
     return entries
 
 
-def parse_timestamp(value: str) -> datetime | None:
+def parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S%z")
     except ValueError:
         try:
-            return datetime.fromisoformat(value)
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
+
+
+def _aware_utc(stamp: datetime | None, fallback_tz: Any) -> datetime | None:
+    if stamp is None:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=fallback_tz)
+    return stamp.astimezone(timezone.utc)
+
+
+def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def _age_bucket(age_days: float | None) -> str:
+    if age_days is None:
+        return "unstamped"
+    if age_days <= 1.0:
+        return "<=1d"
+    if age_days <= 7.0:
+        return "2-7d"
+    if age_days <= 30.0:
+        return "8-30d"
+    if age_days <= 90.0:
+        return "31-90d"
+    return ">90d"
+
+
+def _extract_active_work(body: str) -> str:
+    for line in body.splitlines():
+        s = line.strip()
+        if s.lower().startswith("- active work:"):
+            return s.split(":", 1)[1].strip()
+    return ""
+
+
+def _safe_repo_name(name: Any) -> str | None:
+    if not isinstance(name, str):
+        return None
+    clean = name.strip()
+    if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
+        return None
+    return clean
+
+
+def _infer_chain_key(canonical_path: Path | None, frontmatter: dict[str, Any], dir_: Path) -> str | None:
+    chain = frontmatter.get("chain")
+    if isinstance(chain, list) and chain and isinstance(chain[0], str) and chain[0].strip():
+        return safe_slug(chain[0].strip())
+    if isinstance(chain, str) and chain.strip():
+        return safe_slug(chain.strip())
+    for candidate in (canonical_path.parent if canonical_path else None, dir_):
+        if candidate is not None and candidate.parent.name == "chains" and candidate.name:
+            return safe_slug(candidate.name)
+    return None
+
+
+def _find_repo_mirror(
+    chain_key: str | None,
+    frontmatter: dict[str, Any],
+    *,
+    repo_dir: Path | None = None,
+    src_root: Path | None = None,
+    fallback_tz: Any = None,
+) -> Path | None:
+    """Locate the freshest maintained in-repo mirror at `<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md` (#1183)."""
+    if not chain_key:
+        return None
+    candidate_roots: list[Path] = []
+    if repo_dir is not None:
+        candidate_roots.append(repo_dir.expanduser())
+    workspaces = frontmatter.get("workspaces")
+    if isinstance(workspaces, list):
+        for ws in workspaces:
+            if not isinstance(ws, dict):
+                continue
+            ws_dir = ws.get("dir")
+            if isinstance(ws_dir, str) and ws_dir.strip():
+                candidate_roots.append(Path(ws_dir).expanduser())
+            repo_name = _safe_repo_name(ws.get("repo"))
+            if repo_name and src_root is not None:
+                candidate_roots.append(src_root.expanduser() / repo_name)
+    seen_real: set[str] = set()
+    best_path: Path | None = None
+    best_stamp: datetime | None = None
+    tz = fallback_tz or datetime.now().astimezone().tzinfo
+    for root in candidate_roots:
+        try:
+            if not root.is_dir():
+                continue
+            key_real = os.path.realpath(root)
+        except OSError:
+            continue
+        if key_real in seen_real:
+            continue
+        seen_real.add(key_real)
+        mirror = root / REPO_MIRROR_REL / chain_key / LOG_NAME
+        if not mirror.is_file():
+            continue
+        try:
+            m_fm, _ = split_document(mirror.read_text())
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        m_stamp = _aware_utc(parse_timestamp(m_fm.get("updated_at")), tz)
+        if best_path is None or (m_stamp is not None and (best_stamp is None or m_stamp > best_stamp)):
+            best_path = mirror
+            best_stamp = m_stamp
+    return best_path
 
 
 def retain(entries: list[HistoryEntry]) -> list[HistoryEntry]:
@@ -286,13 +414,140 @@ def resolve_canonical(state_root: Path, dir_: Path) -> tuple[Path | None, dict[s
     return canonical_path, canonical_frontmatter, canonical_body, True
 
 
-def read_command(state_root: Path, dir_: Path) -> None:
-    canonical_path, frontmatter, body, existed = resolve_canonical(state_root, dir_)
-    if not existed:
-        print(json.dumps({"exists": False, "frontmatter": None, "body": "",
-                          "canonical_path": str(canonical_path) if canonical_path else None,
-                          "workspaces": None, "stale": None}))
-        return
+def _resolve_freshest(
+    state_root: Path,
+    dir_: Path,
+    *,
+    repo_dir: Path | None = None,
+    src_root: Path | None = None,
+    use_repo_mirror: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Resolve the canonical Tier 1 log, preferring a fresher maintained in-repo mirror when available (#1183)."""
+    now_dt = now if now is not None else datetime.now().astimezone()
+    now_utc = _aware_utc(now_dt, now_dt.tzinfo)
+    assert now_utc is not None
+
+    state_path: Path | None = None
+    state_fm: dict[str, Any] = {}
+    state_body = ""
+    state_existed = False
+    if dir_.is_dir():
+        state_path, state_fm, state_body, state_existed = resolve_canonical(state_root, dir_)
+
+    chain_key = _infer_chain_key(state_path, state_fm, dir_)
+    state_stamp = _aware_utc(parse_timestamp(state_fm.get("updated_at")), now_dt.tzinfo) if state_existed else None
+
+    mirror_path: Path | None = None
+    mirror_fm: dict[str, Any] = {}
+    mirror_body = ""
+    mirror_stamp: datetime | None = None
+    if use_repo_mirror:
+        mirror_path = _find_repo_mirror(
+            chain_key,
+            state_fm,
+            repo_dir=repo_dir,
+            src_root=src_root,
+            fallback_tz=now_dt.tzinfo,
+        )
+        if mirror_path is not None:
+            mirror_fm, mirror_body = split_document(mirror_path.read_text())
+            mirror_stamp = _aware_utc(parse_timestamp(mirror_fm.get("updated_at")), now_dt.tzinfo)
+
+    warnings: list[str] = []
+    use_mirror = False
+    if mirror_path is not None:
+        if not state_existed:
+            use_mirror = True
+            warnings.append(
+                f"state-root copy missing; reading maintained repo mirror {mirror_path} (read-only for client seats)"
+            )
+        elif mirror_stamp is not None and (state_stamp is None or mirror_stamp > state_stamp):
+            use_mirror = True
+            if state_stamp is not None:
+                behind_days = round((mirror_stamp - state_stamp).total_seconds() / 86400.0, 1)
+                warnings.append(
+                    f"state-root copy {state_path} is {behind_days}d behind maintained repo mirror {mirror_path}; "
+                    "preferring repo mirror (read-only for client seats)"
+                )
+            else:
+                warnings.append(
+                    f"state-root copy {state_path} has no valid updated_at; preferring maintained repo mirror {mirror_path}"
+                )
+
+    if use_mirror:
+        chosen_path = mirror_path
+        chosen_fm = mirror_fm
+        chosen_body = mirror_body
+        chosen_stamp = mirror_stamp
+        source = "repo_mirror"
+        existed = True
+    elif state_existed:
+        chosen_path = state_path
+        chosen_fm = state_fm
+        chosen_body = state_body
+        chosen_stamp = state_stamp
+        source = "state_root"
+        existed = True
+    else:
+        return {
+            "exists": False,
+            "frontmatter": None,
+            "body": "",
+            "canonical_path": str(state_path) if state_path else None,
+            "source": None,
+            "state_root_path": str(state_path) if state_path else None,
+            "mirror_path": None,
+            "mirror_newer": False,
+            "updated_at": None,
+            "age_days": None,
+            "age_stale": None,
+            "workspaces": None,
+            "stale": None,
+            "warnings": warnings,
+        }
+
+    age_days: float | None = None
+    if chosen_stamp is not None:
+        age_days = round(max(0.0, (now_utc - chosen_stamp).total_seconds() / 86400.0), 2)
+
+    return {
+        "exists": existed,
+        "frontmatter": _json_safe(chosen_fm),
+        "body": chosen_body,
+        "canonical_path": str(chosen_path) if chosen_path else None,
+        "source": source,
+        "state_root_path": str(state_path) if state_existed and state_path else None,
+        "mirror_path": str(mirror_path) if mirror_path else None,
+        "mirror_newer": use_mirror,
+        "updated_at": _json_safe(chosen_fm.get("updated_at")),
+        "age_days": age_days,
+        "chain_key": chain_key,
+        "warnings": warnings,
+    }
+
+
+def read_command(
+    state_root: Path,
+    dir_: Path,
+    *,
+    max_age_days: float = DEFAULT_MAX_AGE_DAYS,
+    repo_dir: Path | None = None,
+    src_root: Path | None = None,
+    use_repo_mirror: bool = True,
+    strict_fresh: bool = False,
+) -> int:
+    resolved = _resolve_freshest(
+        state_root,
+        dir_,
+        repo_dir=repo_dir,
+        src_root=src_root,
+        use_repo_mirror=use_repo_mirror,
+    )
+    if not resolved["exists"]:
+        print(json.dumps(resolved))
+        return 0
+    frontmatter = resolved["frontmatter"]
     workspaces = frontmatter.get("workspaces")
     staleness = None
     if isinstance(workspaces, list):
@@ -310,10 +565,127 @@ def read_command(state_root: Path, dir_: Path) -> None:
     # chain: report them, but only owned workspaces make the log stale.
     owned = [w for w in staleness or [] if not w["side"]]
     overall_stale = any(w["stale"] for w in owned) if staleness else None
-    print(json.dumps({"exists": True, "frontmatter": frontmatter, "body": body,
-                      "canonical_path": str(canonical_path), "workspaces": staleness,
-                      "stale": overall_stale,
-                      "legacy_unmigrated": staleness is None}))
+
+    age_days = resolved["age_days"]
+    age_stale = age_days is None or age_days > max_age_days
+    warnings = list(resolved["warnings"])
+    if age_stale:
+        if age_days is None:
+            warnings.append("Tier 1 log has no valid updated_at timestamp; treat as stale and verify against repo state")
+        else:
+            warnings.append(
+                f"Tier 1 log is {age_days:.1f}d old (exceeds {max_age_days:g}d freshness threshold); "
+                "verify against repo state or maintained repo mirror before trusting"
+            )
+
+    out = {
+        "exists": True,
+        "frontmatter": frontmatter,
+        "body": resolved["body"],
+        "canonical_path": resolved["canonical_path"],
+        "source": resolved["source"],
+        "state_root_path": resolved["state_root_path"],
+        "mirror_path": resolved["mirror_path"],
+        "mirror_newer": resolved["mirror_newer"],
+        "updated_at": resolved["updated_at"],
+        "age_days": age_days,
+        "age_stale": age_stale,
+        "workspaces": staleness,
+        "stale": overall_stale,
+        "legacy_unmigrated": staleness is None,
+        "warnings": warnings,
+    }
+    print(json.dumps(out))
+    return 3 if (strict_fresh and age_stale) else 0
+
+
+def discover_command(
+    state_root: Path,
+    *,
+    max_age_days: float = DEFAULT_MAX_AGE_DAYS,
+    include_stale: bool = False,
+    repo_dir: Path | None = None,
+    src_root: Path | None = None,
+    use_repo_mirror: bool = True,
+) -> int:
+    """List chains with freshness filtering and maintained repo-mirror resolution (#1183)."""
+    now_dt = datetime.now().astimezone()
+    chain_dirs: dict[str, Path] = {}
+    chains_root = state_root / "chains"
+    if chains_root.is_dir():
+        for entry in sorted(chains_root.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and (entry / LOG_NAME).is_file():
+                chain_dirs[entry.name] = entry
+    if use_repo_mirror and repo_dir is not None:
+        mirror_root = repo_dir.expanduser() / REPO_MIRROR_REL
+        if mirror_root.is_dir():
+            for entry in sorted(mirror_root.iterdir(), key=lambda p: p.name):
+                if entry.is_dir() and (entry / LOG_NAME).is_file() and entry.name not in chain_dirs:
+                    chain_dirs[entry.name] = chains_root / entry.name
+
+    buckets = {"<=1d": 0, "2-7d": 0, "8-30d": 0, "31-90d": 0, ">90d": 0, "unstamped": 0}
+    rows: list[tuple[float, dict[str, Any]]] = []
+    fresh_count = 0
+    stale_count = 0
+
+    for chain_key, cdir in chain_dirs.items():
+        try:
+            resolved = _resolve_freshest(
+                state_root,
+                cdir,
+                repo_dir=repo_dir,
+                src_root=src_root,
+                use_repo_mirror=use_repo_mirror,
+                now=now_dt,
+            )
+        except (OSError, ValueError, yaml.YAMLError):
+            buckets["unstamped"] += 1
+            stale_count += 1
+            continue
+        if not resolved["exists"]:
+            continue
+        age_days = resolved["age_days"]
+        age_stale = age_days is None or age_days > max_age_days
+        buckets[_age_bucket(age_days)] += 1
+        if age_stale:
+            stale_count += 1
+        else:
+            fresh_count += 1
+        if age_stale and not include_stale:
+            continue
+        fm = resolved["frontmatter"] or {}
+        ws_list = fm.get("workspaces") if isinstance(fm.get("workspaces"), list) else []
+        ws_summary = [
+            {"repo": w.get("repo"), "task": w.get("task"), "side": bool(w.get("side"))}
+            for w in ws_list if isinstance(w, dict)
+        ]
+        row = {
+            "chain_key": chain_key,
+            "canonical_path": resolved["canonical_path"],
+            "source": resolved["source"],
+            "mirror_newer": resolved["mirror_newer"],
+            "updated_at": resolved["updated_at"],
+            "age_days": age_days,
+            "age_stale": age_stale,
+            "active_work": _extract_active_work(resolved["body"]),
+            "workspaces": ws_summary,
+            "warnings": resolved["warnings"],
+        }
+        sort_key = age_days if age_days is not None else float("inf")
+        rows.append((sort_key, row))
+
+    rows.sort(key=lambda item: (item[0], item[1]["chain_key"]))
+    payload = {
+        "state_root": str(state_root),
+        "max_age_days": max_age_days,
+        "total": fresh_count + stale_count,
+        "fresh_count": fresh_count,
+        "stale_count": stale_count,
+        "buckets": buckets,
+        "chains": [r for _, r in rows],
+    }
+    print(json.dumps(payload))
+    return 0
 
 
 def write_command(state_root: Path, raw: str) -> None:
@@ -400,25 +772,58 @@ def fold_command(state_root: Path, dir_: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("read", "write", "fold"))
+    parser.add_argument("command", choices=("read", "write", "fold", "discover"))
     parser.add_argument("--state-root", required=True, type=Path)
     parser.add_argument("--dir", type=Path,
                         help="workspace pointer directory (<state-root>/<repo>/<task>); "
-                             "required for read/fold, unused for write")
+                             "required for read/fold, unused for write/discover")
+    parser.add_argument("--repo-dir", type=Path, default=None,
+                        help="optional repo checkout to check for maintained in-repo mirror "
+                             "(<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md)")
+    parser.add_argument("--src-root", type=Path, default=Path.home() / "src",
+                        help="parent directory for resolving local repo mirrors by workspace repo name (default: ~/src)")
+    parser.add_argument("--no-repo-mirror", action="store_true",
+                        help="disable maintained in-repo mirror resolution and read state-root only")
+    parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS,
+                        help=f"freshness threshold in days for read/discover (default: {DEFAULT_MAX_AGE_DAYS:g})")
+    parser.add_argument("--strict-fresh", action="store_true",
+                        help="with read, exit 3 when the resolved Tier 1 log exceeds --max-age-days or lacks updated_at")
+    parser.add_argument("--include-stale", action="store_true",
+                        help="with discover, include stale chains (> --max-age-days) in the output list")
     args = parser.parse_args()
+    if not math.isfinite(args.max_age_days) or args.max_age_days < 0:
+        raise ValueError("--max-age-days must be a finite number >= 0")
     state_root = args.state_root.expanduser()
     if args.command == "write":
         write_command(state_root, sys.stdin.read())
         return 0
+    if args.command == "discover":
+        return discover_command(
+            state_root,
+            max_age_days=args.max_age_days,
+            include_stale=args.include_stale,
+            repo_dir=args.repo_dir,
+            src_root=args.src_root,
+            use_repo_mirror=not args.no_repo_mirror,
+        )
     if args.dir is None:
         raise ValueError(f"--dir is required for {args.command}")
     dir_ = args.dir.expanduser()
+    if args.command == "read":
+        if not dir_.is_dir() and (args.no_repo_mirror or args.repo_dir is None):
+            raise NotADirectoryError(dir_)
+        return read_command(
+            state_root,
+            dir_,
+            max_age_days=args.max_age_days,
+            repo_dir=args.repo_dir,
+            src_root=args.src_root,
+            use_repo_mirror=not args.no_repo_mirror,
+            strict_fresh=args.strict_fresh,
+        )
     if not dir_.is_dir():
         raise NotADirectoryError(dir_)
-    if args.command == "read":
-        read_command(state_root, dir_)
-    else:
-        fold_command(state_root, dir_)
+    fold_command(state_root, dir_)
     return 0
 
 

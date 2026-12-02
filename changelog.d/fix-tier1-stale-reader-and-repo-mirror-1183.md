@@ -1,0 +1,2 @@
+### Fixed
+- `claude/hooks/handoff-tools/session_log.py`, `skills/session-handoff/SKILL.md`: closed `TIER1-MAC-CLIENT-STALE` at the reader layer by preferring fresher maintained in-repo mirrors (`<repo>/agents/state/handoffs/<chain-key>/SESSION_LOG.md`) over stale `~/.local/state/handoffs/` copies on `read`, computing `age_days`/`age_stale` (`--max-age-days`, `--strict-fresh` exit 3) and normalizing YAML `datetime` timestamps safely for JSON output, and adding freshness-filtered `discover` to replace raw `ls ~/.local/state/handoffs/chains/` (#1183).
