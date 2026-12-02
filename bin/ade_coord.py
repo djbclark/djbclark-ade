@@ -667,6 +667,9 @@ def _assignment_matches(report, assignment, expected_role):
     pa = report.get("producer_assignment")
     if not isinstance(pa, dict):
         return False
+    is_dynamic = "assignment_revision" in assignment or "ownership_epoch" in assignment
+    if is_dynamic and assignment.get("message_id") and assignment["message_id"] != report.get("message_id"):
+        return False
     if pa == assignment:
         return True
     if pa.get("recipient_role") != expected_role or pa.get("message_id") != report.get("message_id"):
@@ -693,18 +696,18 @@ def notice(requester, sender, *, title, detail, report, msg_id):
             flush_pending_assignments(cfg)
             cfg = config()
             assignment = cfg["assignments"].get(sender)
-    if not assignment or assignment.get("recipient_role") != role:
+    static_cfg = config(include_registry=False)
+    is_static = sender in (static_cfg or {}).get("assignments", {})
+    if assignment and (
+        assignment.get("recipient_role") != role or
+        (not is_static and msg_id and assignment.get("message_id") and assignment["message_id"] != msg_id)
+    ):
+        assignment = None
+    if not assignment and not is_static:
+        # A broker lookup cannot override static policy.
         with contextlib.suppress(CoordinationError):
-            remote = call("assignment get", {"role_id": role, "worker_id": sender}, cfg=cfg)
-            if isinstance(remote, dict) and isinstance(remote.get("record"), dict) and not remote["record"].get("revoked"):
-                rec = remote["record"]
-                assignment = {
-                    "recipient_role": rec["recipient_role"],
-                    "message_id": rec["message_id"],
-                    "assignment_revision": remote.get("revision"),
-                    "ownership_epoch": rec.get("ownership_epoch"),
-                }
-    if not assignment or assignment["recipient_role"] != role:
+            assignment = _remote_assignment_entry(role, sender, cfg, message_id=msg_id)
+    if not assignment:
         raise CoordinationError("PRODUCER_ASSIGNMENT_REQUIRED")
     msg_id = msg_id or assignment.get("message_id")
     if not msg_id:
@@ -739,7 +742,7 @@ def intake(worker, message_id):
     record = call("report status", {"role_id": role, "message_id": message_id}, cfg=cfg)
     if not record or record["record"]["report"]["payload"]["sender"] != worker:
         raise CoordinationError("REPORT_SENDER_MISMATCH")
-    validate_assignment(record["record"]["report"], cfg)
+    _validate_report_or_fetch_assignment(record["record"]["report"], role, cfg)
     call("inbox intake", {"snapshot": current, "authority": authority(current), "message_id": message_id}, cfg=cfg)
     metric("inbox intake", time.monotonic() - started, 0, 0, prompt_ack_suppressed=1)
     return {"status": "ADE-inbox-recorded", "worker": worker, "msg_id": message_id, "routes": ["ADE-inbox"], "processed": False}
@@ -771,7 +774,7 @@ def pump(role):
     reports = call("inbox list", request, cfg=cfg)
     count = 0
     for item in reports:
-        validate_assignment(item["record"]["report"], cfg)
+        _validate_report_or_fetch_assignment(item["record"]["report"], role, cfg)
         call("inbox intake", {**request, "message_id": item["record"]["report"]["message_id"]}, cfg=cfg)
         count += 1
     notification = _sibling("ade_coord_wake").wake(cfg,role)
@@ -1043,12 +1046,16 @@ def update_role_policy(request, *, cfg=None):
     return call("role update-policy", {"snapshot": current, **patch}, cfg=cfg)
 
 
-def assign_worker(role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False, expected_owner=None):
+def assign_worker(
+    role_id, worker_id, message_id=None, *, cfg=None, allow_queue=False, expected_owner=None, new_round=False
+):
     cfg = cfg or config()
     if not cfg:
         raise CoordinationError("ENROLLMENT_REQUIRED")
     _safe_token(role_id)
     _safe_token(worker_id)
+    if type(new_round) is not bool or (new_round and allow_queue):
+        raise CoordinationError("INVALID")
     msg_id = _safe_token(message_id or str(uuid.uuid4()))
     try:
         current = snapshot(role_id, cfg=cfg)
@@ -1056,9 +1063,12 @@ def assign_worker(role_id, worker_id, message_id=None, *, cfg=None, allow_queue=
         if owner["host"] != cfg["identity"]["host"] or owner["server"] != cfg["identity"]["server"]:
             raise CoordinationError("REMOTE_OWNER_REQUIRES_REMOTE_ASSIGNMENT")
         actor = expected_owner or os.environ.get("PASEO_AGENT_ID")
-        if actor and owner["agent"] != actor:
+        if (actor or new_round) and owner["agent"] != actor:
             raise CoordinationError("CURRENT_OWNER_REQUIRED")
-        return call("role assign-worker", {"snapshot": current, "worker_id": worker_id, "message_id": msg_id}, cfg=cfg)
+        request = {"snapshot": current, "worker_id": worker_id, "message_id": msg_id}
+        if new_round:
+            request.update(new_round=True, actor=actor)
+        return call("role assign-worker", request, cfg=cfg)
     except CoordinationError as exc:
         transient = {"UNKNOWN", "UNKNOWN_COORDINATION_OUTCOME", "MANAGED_BOUNDARY_UNAVAILABLE", "CREDENTIAL_MISSING"}
         if allow_queue and str(exc) in transient:
@@ -1102,10 +1112,17 @@ def _resolve_local_role_snapshot(request, cfg):
     return role_id, current
 
 
-def _remote_assignment_entry(role_id, worker_id, cfg):
-    remote = call("assignment get", {"role_id": role_id, "worker_id": worker_id}, cfg=cfg) if worker_id else None
+def _remote_assignment_entry(role_id, worker_id, cfg, *, message_id=None):
+    if not worker_id:
+        return None
+    request = {"role_id": role_id, "worker_id": worker_id}
+    if message_id is not None:
+        request["message_id"] = message_id
+    remote = call("assignment get", request, cfg=cfg)
     if isinstance(remote, dict) and isinstance(remote.get("record"), dict) and not remote["record"].get("revoked"):
         rec = remote["record"]
+        if rec.get("recipient_role") != role_id or (message_id is not None and rec.get("message_id") != message_id):
+            return None
         return {
             "recipient_role": rec["recipient_role"],
             "message_id": rec["message_id"],
@@ -1120,7 +1137,10 @@ def _validate_report_or_fetch_assignment(report, role_id, cfg):
         validate_assignment(report, cfg)
     except CoordinationError:
         sender = report.get("payload", {}).get("sender")
-        entry = _remote_assignment_entry(role_id, sender, cfg)
+        static_cfg = config(include_registry=False)
+        if sender in (static_cfg or {}).get("assignments", {}):
+            raise
+        entry = _remote_assignment_entry(role_id, sender, cfg, message_id=report["message_id"])
         if not entry:
             raise
         validate_assignment(report, {**cfg, "assignments": {**cfg["assignments"], sender: entry}})

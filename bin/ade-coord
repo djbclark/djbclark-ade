@@ -67,6 +67,7 @@ try:
             request.get("worker_id"),
             request.get("message_id"),
             allow_queue=bool(request.get("allow_queue")),
+            new_round=request.get("new_round", False),
         )
     elif command == "role bind-resources":
         result = _coord().bind_resources(

@@ -44,6 +44,116 @@ def run_cli(*args: str, env=None) -> subprocess.CompletedProcess:
     )
 
 
+def test_enrolled_worker_completion_across_rounds(monkeypatch, tmp_path, capsys):
+    coord = mod._coord()
+    role = "lead_example"
+    r1, r2 = "round-one", "round-two"
+    lead = {"record": {"owner": {"host": "h", "server": "s", "agent": REQUESTER}}, "revision": 1}
+    assignments = {
+        r1: {"record": {"recipient_role": role, "message_id": r1, "ownership_epoch": 1}, "revision": 2}
+    }
+    cfg = {
+        "roles": {role: {}},
+        "aliases": {REQUESTER: role},
+        "assignments": {
+            SENDER: {"recipient_role": role, "message_id": r1, "assignment_revision": 2, "ownership_epoch": 1}
+        },
+        "identity": {"host": "h", "server": "s"},
+        "state_dir": str(tmp_path),
+    }
+    reports = {}
+
+    def call(command, request, *, cfg):
+        if command == "assignment get":
+            assert request["role_id"] == role
+            if request["worker_id"] != SENDER:
+                return None
+            return assignments.get(request["message_id"])
+        if command == "role assign-worker":
+            assert request == {
+                "snapshot": lead, "worker_id": SENDER, "message_id": r2, "new_round": True, "actor": REQUESTER
+            }
+            assignments[r2] = {
+                "record": {"recipient_role": role, "message_id": r2, "ownership_epoch": 1}, "revision": 3
+            }
+            return assignments[r2]
+        assert command == "report publish"
+        report = request["report"]
+        message_id = report["message_id"]
+        assert report["producer_assignment"]["message_id"] == message_id
+        if message_id in reports and reports[message_id] != request:
+            raise coord.CoordinationError("IMMUTABLE")
+        reports[message_id] = request
+        return {"revision": 10 + len(reports)}
+
+    monkeypatch.setattr(coord, "config", lambda *, include_registry=True: cfg if include_registry else {"assignments": {}})
+    monkeypatch.setattr(coord, "snapshot", lambda *args, **kwargs: lead)
+    monkeypatch.setattr(coord, "call", call)
+    monkeypatch.setattr(mod, "run_send", lambda argv: pytest.fail("enrolled completion fell back to Paseo"))
+    report_path = tmp_path / "worker.md"
+
+    def send(markdown, message_id=None, *, sender=SENDER):
+        report_path.write_text(markdown)
+        args = [
+            "--send", "--requester", REQUESTER, "--sender", sender, "--title", "Worker task",
+            "--status", "DONE", "--report", str(report_path),
+        ]
+        if message_id is not None:
+            args += ["--msg-id", message_id]
+        rc = mod.main(args)
+        return rc, json.loads(capsys.readouterr().out)
+
+    # Omitting the ID still works against a legacy single-record assignment.
+    assert send("first round")[0] == 0
+    initial = reports[r1]
+    assert send("first round", r1)[0] == 0
+    assert send("second round", r1) == (4, {"status": "failed", "error": "IMMUTABLE"})
+    denied = (4, {"status": "failed", "error": "PRODUCER_ASSIGNMENT_REQUIRED"})
+    assert send("second round", r2) == denied
+    assert send("unassigned worker", r1, sender="unknown") == denied
+    assert list(reports) == [r1]
+
+    monkeypatch.setenv("PASEO_AGENT_ID", "old-lead")
+    with pytest.raises(coord.CoordinationError, match="CURRENT_OWNER_REQUIRED"):
+        coord.assign_worker(role, SENDER, r2, new_round=True)
+    monkeypatch.delenv("PASEO_AGENT_ID")
+    with pytest.raises(coord.CoordinationError, match="CURRENT_OWNER_REQUIRED"):
+        coord.assign_worker(role, SENDER, r2, new_round=True)
+    monkeypatch.setenv("PASEO_AGENT_ID", REQUESTER)
+    assert coord.assign_worker(role, SENDER, r2, new_round=True) == assignments[r2]
+
+    assert send("second round", r2)[0] == 0
+    assert send("second round", r2)[0] == 0
+    assert send("changed second round", r2) == (4, {"status": "failed", "error": "IMMUTABLE"})
+    assert send("second round", r1) == (4, {"status": "failed", "error": "IMMUTABLE"})
+    assert send("first round", r1)[0] == 0
+    assert reports[r1] == initial
+    assert set(reports) == {r1, r2}
+
+    # The lead's cache still contains round 1. Intake resolves round 2 exactly.
+    coord._validate_report_or_fetch_assignment(reports[r2]["report"], role, cfg)
+    wrong_id = {**reports[r2]["report"], "message_id": "unassigned-id"}
+    with pytest.raises(coord.CoordinationError, match="REPORT_ASSIGNMENT_MISMATCH"):
+        coord._validate_report_or_fetch_assignment(wrong_id, role, cfg)
+    # A static assignment for another role still takes precedence and is never overridden by broker lookup.
+    static_other = {**cfg, "assignments": {SENDER: {"id": "static-other", "recipient_role": "lead_other", "message_id": r1}}}
+    monkeypatch.setattr(coord, "config", lambda **kwargs: static_other)
+    assert send("second round", r2) == denied
+    # A static pilot assignment for the same role preserves backwards-compatible explicit --msg-id overrides.
+    static_same = {**cfg, "assignments": {SENDER: {"id": "static-pilot", "recipient_role": role, "message_id": r1}}}
+    monkeypatch.setattr(coord, "config", lambda **kwargs: static_same)
+    static_override_seen = {}
+
+    def call_static(command, request, *, cfg):
+        assert command == "report publish"
+        static_override_seen["report"] = request["report"]
+        return {"revision": 99}
+
+    monkeypatch.setattr(coord, "call", call_static)
+    assert send("static explicit id", "explicit-static-id")[0] == 0
+    coord._validate_report_or_fetch_assignment(static_override_seen["report"], role, static_same)
+
+
 def test_build_and_parse_pr_shape_with_msg_id():
     text = mod.build_message(
         title="queue item 5",

@@ -224,6 +224,14 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   their turn (`docs/dispatch-footer.md` item 20).
 - **Re-tasking a worker whose round is finished:** rename its `<report>.done` to `<report>.done.rN` before the `paseo send`
   (`skills/tidy` archives a worker only on a current `.done`; a re-task it cannot see could be archived mid-round).
+  For an enrolled worker, the current lead first registers a fresh completion ID with
+  `bin/ade-coord role assign-worker` using JSON input
+  `{"role_id":"<lead-role>","worker_id":"<full-worker-id>","new_round":true}`.
+  Take `record.message_id` from the successful response. For round 2, rename the existing marker to
+  `<report>.done.r1`; for round N, use `.done.r<N-1>`. Include the new ID and
+  `bin/completion-notice --send … --msg-id <new-id>` in the re-task prompt. The worker writes a fresh
+  `<report>.done` after finishing and uses that explicit ID for every retry of the round's completion.
+  See [NATS coordination](../../docs/nats-coordination.md) for retries and assignment lookup.
 - **Re-tasking an ARCHIVED worker of yours (operator ruling 2026-11-21, no operator yes needed):** when resuming it with its
   context is cheaper than routing a fresh worker, `paseo send` to its full id: the guard (docs/archived-send-guard.md) lets a
   send from the lead that launched it (its `ade.lead=<you or a lead you replaced>` label, or you as its Paseo parent) through
