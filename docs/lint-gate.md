@@ -1,9 +1,9 @@
 # Lint gate: `bin/ade-lint`
 
-Status 2026-12-01: the dispatcher and the python module (slice D0). Other languages are queued in [queue.md](queue.md).
+The dispatcher checks Python (slice D0) and shell (slice D1). Other languages are queued in [queue.md](queue.md).
 
 `bin/ade-lint` is one correctness-only lint gate for any git repo. It lints the tracked files of each language it knows,
-with the repo's own linter config where there is one and a shipped default where there is none. It is not a style,
+with the repo's own linter config where there is one and a per-language default where there is none. It is not a style,
 formatting or type check. This repo runs it in the `context-policy` job of `.github/workflows/test.yml`.
 
 ## Run it
@@ -69,6 +69,16 @@ is tracked here, because it would narrow the CI gate for its subtree.
 `bin/py-lint` stays as the alias for **this repo only**, with its config pinned and ruff's own flags and exit codes
 (`bin/py-lint --fix`); see [post-edit-check.md](post-edit-check.md).
 
+**Shell** (`lib/ade_lint/lang_shell.py`) checks tracked `*.sh`, `*.bash`, and extensionless files with a first-line
+`sh`, `bash`, or `dash` shebang, including common `env` forms. ShellCheck comes from PATH and runs with
+`-S warning` for warnings and errors. Ubuntu's hosted `ubuntu-latest` runner already provides it.
+
+The nearest regular `.shellcheckrc` at or below the repo root applies to each script. The gate translates
+`disable` (individual numeric check IDs), `enable`, `shell`, and `source-path` (one directory per directive,
+including `SCRIPTDIR`) into ShellCheck flags. It accepts `external-sources=false`. Unknown or malformed directives,
+`external-sources=true`, blanket disables, ranges, suppression of parsing diagnostics, and non-regular configs fail the check. Without a repo config,
+ShellCheck's built-in rules apply at the same severity. No default config file is needed.
+
 ## Running it on a repo you do not trust
 
 `ade-lint` runs no program from the target repo: tools come only from absolute PATH entries outside it (the linter gets
@@ -85,6 +95,14 @@ The target repo can still influence the result and the output:
   means "clean by that repo's rules".
 - A config can make the run fail (bad TOML, unknown rule, `required-version`) or slow (a wide `src` glob).
 - `requires-python` changes the Python version the default rules assume.
+
+- ShellCheck always runs with `--norc`, and the gate passes only the settings it validated. ShellCheck skips
+  ambient rc files and EditorConfig, receives no `SHELLCHECK_OPTS`, and has closed input. Its source allowlist
+  is the selected scripts in the same invocation. Untracked files, symlink aliases resolving outside that
+  allowlist, and paths outside the checkout cannot become source inputs. A repo can choose dialect and checks
+  through the permitted config and native inline directives. Scripts may redirect source lookup and suppress
+  individual diagnostics with inline annotations. Blanket, range and parser-error suppressions are refused in scripts as
+  well, because ShellCheck can return clean after giving up on a file when its parse errors are hidden.
 
 Not covered, because it happens before `ade-lint` starts or is yours: the `python3` your PATH gives the shebang, `RUFF_*`
 and other environment variables, and your own git and uv configuration. Give it a checkout you cloned: in a directory

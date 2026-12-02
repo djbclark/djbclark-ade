@@ -125,6 +125,8 @@ is_shim() {
 
 # the real paseo: ADE_REAL_PASEO, else the first `paseo` on PATH that is an executable file and not a shim
 real=""
+# POSIX.1-2024 specifies -ef; ShellCheck 0.9 still warns.
+# shellcheck disable=SC3013
 if [ -n "${ADE_REAL_PASEO:-}" ] && [ -f "$ADE_REAL_PASEO" ] && [ -x "$ADE_REAL_PASEO" ] && ! [ "$ADE_REAL_PASEO" -ef "$self" ] \
   && ! is_shim "$ADE_REAL_PASEO"; then
   real="$ADE_REAL_PASEO"

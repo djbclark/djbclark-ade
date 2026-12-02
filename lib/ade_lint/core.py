@@ -167,21 +167,25 @@ def batches(files: Sequence[str], limit: int = BATCH_CHARS) -> Iterator[list[str
         yield batch
 
 
-def _tool(argv: Sequence[str], root: Path, capture: bool) -> subprocess.CompletedProcess[bytes]:
+def _tool(argv: Sequence[str], root: Path, capture: bool, *, omit_env: Sequence[str] = (),
+          stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a linter at the repo root. The child's PATH is the safe one, so a tool that starts a helper (by name)
     cannot pick one up from the repo either."""
-    env = {**os.environ, "PATH": os.pathsep.join(safe_path_entries(root))}
+    env = {k: v for k, v in os.environ.items() if k not in omit_env}
+    env["PATH"] = os.pathsep.join(safe_path_entries(root))
     try:
-        return subprocess.run(list(argv), cwd=root, env=env, capture_output=capture, timeout=TOOL_TIMEOUT, check=False)
+        return subprocess.run(list(argv), cwd=root, env=env, stdin=stdin, capture_output=capture,
+                              timeout=TOOL_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise LintError(f"{argv[0]} did not run: {e}") from e
 
 
-def run_tool(argv: Sequence[str], root: Path) -> int:
+def run_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (), stdin: int | None = None) -> int:
     """Run a linter, its output going straight to ours. Returns its exit status."""
-    return _tool(argv, root, capture=False).returncode
+    return _tool(argv, root, capture=False, omit_env=omit_env, stdin=stdin).returncode
 
 
-def read_tool(argv: Sequence[str], root: Path) -> subprocess.CompletedProcess[bytes]:
+def read_tool(argv: Sequence[str], root: Path, *, omit_env: Sequence[str] = (),
+              stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a linter and keep its output, which is not shown unless the caller shows it."""
-    return _tool(argv, root, capture=True)
+    return _tool(argv, root, capture=True, omit_env=omit_env, stdin=stdin)

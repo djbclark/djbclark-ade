@@ -41,7 +41,7 @@ fi
 target_sha=$(git rev-parse --verify "$ref^{commit}")
 short=$(git rev-parse --short=8 "$target_sha")
 slug=$(echo "$ref" | gtr '/:' '--' | gtr -c 'A-Za-z0-9._-' '-' | gsed 's/-\+/-/g; s/^-//; s/-$//')
-[ -n "$slug" ] || slug=head
+[ -n "$slug" ] || slug='head'
 run_branch="ci/run/${slug}-${short}"
 
 work=$(gmktemp -d)

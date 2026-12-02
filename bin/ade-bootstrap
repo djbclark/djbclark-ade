@@ -29,7 +29,12 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $STATE in "~") STATE=$HOME ;; "~/"*) STATE=$HOME/${STATE#"~/"} ;; "~"*) echo "ade-bootstrap: --state-dir/ADE_INSTALL_STATE_DIR must not start with ~user; give a path or ~/path" >&2; exit 2 ;; esac
+case $STATE in
+    \~) STATE=$HOME ;;
+    \~/*) STATE=$HOME/${STATE#\~/} ;;
+    \~*) echo "ade-bootstrap: --state-dir/ADE_INSTALL_STATE_DIR must not start with ~user; give a path or ~/path" >&2
+         exit 2 ;;
+esac
 SENT=$STATE/python-acquire.pending
 BS_TOKEN=
 PY=
@@ -65,6 +70,8 @@ uv_run() {  # uv independent of the caller's directory and config (no cwd venv, 
 }
 
 is_stub() {  # macOS /usr/bin/python3 (CLT stub), through any spelling or symlink
+    # POSIX.1-2024 specifies -ef; ShellCheck 0.9 still warns.
+    # shellcheck disable=SC3013
     [ "$(uname -s)" = Darwin ] && [ "$1" -ef /usr/bin/python3 ]
 }
 

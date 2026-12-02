@@ -1028,10 +1028,10 @@ if [[ $mode == link ]] && ((!dry)) && wanted hermes && has_cli hermes; then
   for _ in 1 2 3; do
     shebang="$(ghead -1 "$hfile")"; shebang="${shebang#\#!}"; shebang="${shebang%% *}"
     if [[ $(basename "$shebang") == python* && -x $shebang ]]; then hpy=$shebang; break; fi
-    next="$(ggrep -oE "exec +/[^ \"']+" "$hfile" | ghead -1 | gsed -E 's/^exec +//' || true)"
-    if [[ $(basename "$next") == python* && -x $next ]]; then hpy=$next; break; fi
-    [[ -n $next && -f $next ]] || break
-    hfile=$next
+    next_launcher="$(ggrep -oE "exec +/[^ \"']+" "$hfile" | ghead -1 | gsed -E 's/^exec +//' || true)"
+    if [[ $(basename "$next_launcher") == python* && -x $next_launcher ]]; then hpy=$next_launcher; break; fi
+    [[ -n $next_launcher && -f $next_launcher ]] || break
+    hfile=$next_launcher
   done
   if [[ -z $hpy ]]; then hpy="$(command -v python3)"; fi
   # Pipeline through python must run from a cwd inside the agent project, else
