@@ -724,7 +724,7 @@ sets its own), keeps the matching processes and every descendant of one, never t
 `vet_app`, the rescan and the signals never see them; the entry records their names (`kept`), `gui-hog frozen --json` and the freeze result report them, the
 event log lists them, and the dialog's Frozen line says "keeps running: CodexBarCLI". Applies to manual and auto freezes alike. **Measured (the lead, 2026-11-21
 ~13:15Z, live):** with only CodexBar's main pid SIGSTOPped and the helper running, `/health` answered 200 in 0.002 s and `/usage?provider=clinepass` 200 in 0.18 s
-with live data: the server does not need the UI process, so CodexBar was first in the list until the M2 ruling (P7: now on `skip`). (A freeze still stops `CodexBarClaudeWatchdog`, a second helper
+with live data: the server does not need the UI process, so CodexBar was first in the list until the M2 ruling (P7: on `skip`, and **protected outright on 2026-12-02**: quitting `CodexBar.app` calls `HTTPServerController.stopForTermination()` in `applicationShouldTerminate`, which `SIGTERM`/`SIGKILL`s its child `CodexBarCLI serve` HTTP server on `127.0.0.1:10546`, and freezing it stops `aiuse` Antigravity quota readings — so `com.steipete.codexbar` and `/Applications/CodexBar.app` now live in `[protected]` to exclude CodexBar from both Freeze and Quit). (A freeze still stops `CodexBarClaudeWatchdog`, a second helper
 not named by the rule; add it if it must run.)
 
 P3. **Chrome (Carried 116).** `bin/gui-hog status` showed "Google Chrome ... has a build or terminal inside: no actions". The probe (read-only, 2026-11-21):

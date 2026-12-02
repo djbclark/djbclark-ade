@@ -32,6 +32,7 @@ bundle_ids = [
   "com.apple.Virtualization.VirtualMachine", "com.github.cirruslabs.tart",   # VM hosts
   "com.1password.1password",                                           # password manager
   "us.zoom.xos",                                                       # conferencing
+  "com.steipete.codexbar",                                             # CodexBar (quitting kills child CodexBarCLI HTTP server on 127.0.0.1:10546; freezing stops aiuse Antigravity quota readings — operator ruling 2026-12-02)
 ]
 # JetBrains IDEs bundle a JDK (C4b); `com.jetbrains.` is JetBrains' own namespace.
 bundle_id_prefixes = ["com.jetbrains."]
@@ -41,6 +42,7 @@ bundle_paths = [
   "/Applications/Docker.app", "/Applications/OrbStack.app",
   "/Applications/Xcode.app", "/Applications/Android Studio.app", "/Applications/Simulator.app",
   "/Applications/Paseo.app", "/Applications/Hermes.app", "/Applications/HermesDesktop.app",
+  "/Applications/CodexBar.app",
 ]
 exe_paths = []
 
