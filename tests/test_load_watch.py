@@ -102,7 +102,7 @@ def _sampler(tmp_path, monkeypatch):
     monkeypatch.setattr(lw.os, "getloadavg", lambda: (40.0, 40.0, 40.0))
     monkeypatch.setattr(lw.os, "cpu_count", lambda: 8)
     monkeypatch.setattr(lw, "ps_table", lambda: {"1": (0, 0, 0.1, "x")})
-    monkeypatch.setattr(lw, "attribute", lambda use, span, parent, cmds=None: ({}, [], [], None))
+    monkeypatch.setattr(lw, "attribute", lambda use, span, parent, cmds=None, vm=None: ({}, [], [], None))
     monkeypatch.setattr(lw, "guard", lambda *args: None)
 
     class A:
