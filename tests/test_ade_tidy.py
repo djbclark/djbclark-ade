@@ -92,7 +92,7 @@ class Env:
                      "ADE_STATE_DIR": str(tmp_path / "ade-state"), "ADE_SELF_SESSION_STATE": str(tmp_path / "self-session")}.items():
             monkeypatch.setenv(k, v)
         monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
-        self.window(W_MAIN, "LEAD myrepo (Wave 7)", str(self.repo))
+        self.window(W_MAIN, "LEAD myrepo", str(self.repo))
         self.window(W_WORK, "workers myrepo Wave 7 " + LEAD, str(self.repo))
         self.window(W_USER, "scratch", str(self.repo))
 
@@ -346,12 +346,12 @@ def test_windows_renamed_lead_kept_empty_archived(env):
     env.record("0000000b-0000-0000-0000-000000000000", W_EMPTY)           # only this lead's archived worker ever lived there
     p = env.plan()
     ren = {r["windowId"]: r["to"] for r in p["renames"]}
-    assert ren[W_WORK] == "WORKER myrepo (Wave 7)" and W_MAIN not in ren   # LEAD already conforms
+    assert ren[W_WORK] == "WORKERS myrepo" and W_MAIN not in ren   # LEAD already conforms
     assert {w["windowId"] for w in p["archive_windows"]} == {W_EMPTY}
     assert {w["windowId"] for w in p["empty_not_ours"]} == {W_USER}          # owner unknown: listed, not archived
     r = env.run(apply=True)
     assert r.returncode == 0, r.stderr
-    assert ["workspace", "rename", W_WORK, "WORKER myrepo (Wave 7)"] in env.calls()
+    assert ["workspace", "rename", W_WORK, "WORKERS myrepo"] in env.calls()
     archived = {c[2] for c in env.calls() if c[:2] == ["workspace", "archive"]}
     assert archived == {W_EMPTY} and W_MAIN not in archived and W_WORK not in archived
 
@@ -683,7 +683,7 @@ def test_renaming_legacy_template_does_not_create_registry_ownership(env):
     assert env.run(apply=True).returncode == 0
     assert not (Path(os.environ["ADE_WORKER_RUN_STATE"]) / f"{LEAD}.windows.json").exists()
     names = {w["workspaceId"]: w["name"] for w in json.loads(env.data_path.read_text())["workspaces"]}
-    assert names[W_WORK].startswith("WORKER myrepo (")
+    assert names[W_WORK] == "WORKERS myrepo"
 
 
 def test_apply_takes_the_lead_lock_then_the_global_lock(env):
@@ -963,10 +963,10 @@ def test_old_kind_window_names_are_renamed_to_the_current_kinds(env):
     rename_window(env, W_MAIN, "MAIN myrepo (Wave 7)")
     rename_window(env, W_WORK, "WORKERS myrepo (Wave 8)")
     p = env.plan()
-    assert {r["windowId"]: r["to"] for r in p["renames"]} == {W_MAIN: "LEAD myrepo (Wave 7)", W_WORK: "WORKER myrepo (Wave 8)"}
+    assert {r["windowId"]: r["to"] for r in p["renames"]} == {W_MAIN: "LEAD myrepo", W_WORK: "WORKERS myrepo"}
     assert env.run(apply=True).returncode == 0
-    assert ["workspace", "rename", W_MAIN, "LEAD myrepo (Wave 7)"] in env.calls()
-    assert ["workspace", "rename", W_WORK, "WORKER myrepo (Wave 8)"] in env.calls()
+    assert ["workspace", "rename", W_MAIN, "LEAD myrepo"] in env.calls()
+    assert ["workspace", "rename", W_WORK, "WORKERS myrepo"] in env.calls()
     assert not archived_windows(env) & {W_MAIN, W_WORK}
 
 
@@ -1789,7 +1789,7 @@ def test_q126_round2_foreign_interactive_worker_chain_lead_veto_and_label_beats_
 
     # Structured ade.box=WORKER beats display title `OTHER myrepo (notes)` during rename planning.
     renames = {r["windowId"]: r["to"] for r in p["renames"]}
-    assert renames[w_title_clash] == "WORKER myrepo (notes)"
+    assert renames[w_title_clash] == "WORKERS myrepo"
 
 
 def test_pin_sweep_archives_only_clean_registered_local_non_lead_boxes(env):

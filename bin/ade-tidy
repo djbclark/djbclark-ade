@@ -1176,7 +1176,6 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         agents = [r for r in by_win.get(wks, []) if r["class"] not in SKIP_CLASSES]
         if not (in_roots(w.get("cwd") or "", roots) or by_win.get(wks)):
             continue
-        w_entry = own_entries.get(wks) or {}
         kind = window_kind(agents)
         struct_box = structured_window_box(wks, opts.lead_id, own_entries) if getattr(opts, "lead_id", None) else None
         explicit_boxes = {_box_from_labels(r.get("labels")) for r in agents if _box_from_labels(r.get("labels"))}
@@ -1222,15 +1221,8 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         if any(r["class"] in ("other-worker", "lead") for r in by_win.get(wks, [])):
             out["notes"].append(f"{wks} holds another lead's agent(s): not renamed")
             continue
-        parsed, legacy = names.parse(cur), names.parse_legacy(cur)
-        work = work_over.get(kind) or (parsed.work if parsed else None) \
-            or w_entry.get("work") \
-            or (names.normalize_work(legacy.middle, repo) if legacy else None) or derive_work(kind, agents, repo)
-        if not work:
-            out["notes"].append(f"{wks} ({kind}): no current-work text; pass --work {kind}=TEXT")
-            continue
         try:
-            want = names.build(kind, repo, work)
+            want = names.build(kind, repo)
         except ValueError as e:
             out["notes"].append(f"{wks}: {e}")
             continue
