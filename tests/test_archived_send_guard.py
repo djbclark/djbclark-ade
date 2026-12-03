@@ -1160,7 +1160,7 @@ if a[:2] == ["agent", "inspect"] and a[2] == {A!r}:
     sys.exit(0)
 if a[:2] == ["ls", "-g"]:
     print(json.dumps([
-        {{"id": {C!r}, "archived": False, "workspaceId": {wks!r}, "cwd": {str(repo_dir)!r}, "title": "LEAD otherrepo"}},
+        {{"id": {C!r}, "archived": False, "workspaceId": {wks!r}, "cwd": {str(repo_dir)!r}, "title": "LEAD otherrepo", "labels": {{"ade.box": "LEAD", "ade.repo": "otherrepo"}}}},
         {{"id": {D!r}, "archived": False, "workspaceId": {wks!r}, "cwd": {str(repo_dir)!r}, "title": "worker slice", "labels": {{"ade.lead": {C!r}}}}},
     ]))
     sys.exit(0)
