@@ -70,7 +70,7 @@ row's `blockers`. Exit `2` means at least one workspace needs remediation or
 handoff. After draining active agents, regenerate the manifest. Unsupported
 providers, absent or invalid native session IDs and missing transcripts require
 an acknowledged cross-host [self-handoff](../self-handoff/SKILL.md) or
-[Paseo handoff](../paseo-handoff/SKILL.md). Push the Git branch and use
+`paseo-handoff` (`~/.agents/skills/paseo-handoff/SKILL.md`). Push the Git branch and use
 `create_workspace` and `create_agent` on the verified destination server for
 that handoff. Archived records require explicit operator approval before
 deletion.

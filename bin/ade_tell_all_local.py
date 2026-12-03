@@ -1150,8 +1150,7 @@ def plan_rebind(args, client, manifest):
             head = transfer_git(cwd, "rev-parse", "--verify", "HEAD", check=False)
             if head.returncode or os.fsdecode(head.stdout).strip() != workspace["head"]:
                 blockers.append({"source_workspace_id": old_wid, "reason": "destination Git HEAD mismatch"})
-        named = ws_names.parse(windows[new_wid].get("title") or windows[new_wid].get("name") or "")
-        if workspace.get("box") in {"LEAD", "OTHER"} and (not named or named.box != "WORKER"):
+        if workspace.get("box") in {"LEAD", "OTHER"}:
             pins.append(new_wid)
         expected_count = len(workspace["agents"])
         if len(candidates[new_wid]) != expected_count:
@@ -1331,6 +1330,7 @@ class Monitor:
         self.deliveries = []
         self.blocked = {}
         self.previous = {}
+        self.writer_windows = []
         self.env = send_environment(caller)
 
     def refresh(self):
@@ -1367,7 +1367,7 @@ class Monitor:
         for worker in sorted(self.required):
             if worker in self.snapshot.agents:
                 target, reason = routing.target(worker)
-                if scoped and target not in scope:
+                if scoped and target not in scope and target != self.caller:
                     target, reason = worker, "direct within selected leads"
                 self.previous[worker] = self.snapshot.describe(worker)
                 self.previous[target] = self.snapshot.describe(target)
