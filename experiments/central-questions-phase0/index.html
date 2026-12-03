@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>ADE question inbox · offline fixture</title>
+<style>
+:root {color-scheme:light dark;font:1.05rem/1.5 system-ui,sans-serif}
+body {max-width:48rem;margin:2rem auto;padding:0 1rem} button,textarea {font:inherit}
+textarea {box-sizing:border-box;width:100%;display:block;margin:.4rem 0} button {padding:.4rem .8rem;margin:.3rem}
+section {border:1px solid GrayText;padding:1rem;border-radius:.5rem} [aria-pressed="true"] {font-weight:bold}
+</style>
+<h1>ADE question inbox</h1>
+<p>Offline fixture · two fictional workspaces · no agent receives answers. Use only sample text.</p>
+<nav aria-label="Question sets"><button id="first">Tools</button><button id="second">Docs</button></nav>
+<section aria-labelledby="question"><small id="count"></small><h2 id="question"></h2>
+<p id="context"></p><label for="draft">Your draft (not an answer)</label>
+<textarea id="draft" rows="3" maxlength="1000"></textarea>
+<p role="status" id="notice"></p>
+<button id="next">Next set</button><button id="refresh">Refresh fixture status</button><button id="revise">Change decision scope</button>
+</section>
+<script src="drafts.js"></script>
+<script>
+"use strict";
+// Synthetic identifiers. No network, credentials, client RPC, or live question import.
+const byId = id => document.getElementById(id);
+const questions = [
+  {host:"sample-host",incarnation:"tools-session",questionId:"1",ownerEpoch:1,revision:1,contextDigest:"report-a",
+   title:"Which CI report should we show first?",detail:"The tools agent can collect both sets of measurements while you decide."},
+  {host:"sample-host",incarnation:"docs-session",questionId:"1",ownerEpoch:1,revision:1,contextDigest:"review-a",
+   title:"Which example should explain the change?",detail:"The docs agent can still verify the remaining examples."}
+];
+const mem = new Map();
+const memory = {getItem:k=>mem.get(k) ?? null,setItem:(k,v)=>mem.set(k,v)};
+let storage, persistent = false;
+try {
+  storage = window.sessionStorage;
+  storage.setItem("ade-fixture:probe","1"); storage.removeItem("ade-fixture:probe"); persistent = true;
+} catch { storage = memory; }
+const indexKey = "ade-fixture:selected";
+let selected = storage.getItem(indexKey) === "1" ? 1 : 0;
+function select(i, note) {
+  selected = i; const q = questions[i];
+  // Fixture state mutations are themselves restored when the page reloads.
+  q.revision = storage.getItem("ade-fixture:revised:" + i) === "1" ? 2 : 1;
+  q.contextDigest = (i ? "review-" : "report-") + (q.revision === 1 ? "a" : "b");
+  storage.setItem(indexKey, String(i));
+  byId("first").setAttribute("aria-pressed", String(i===0)); byId("second").setAttribute("aria-pressed", String(i===1));
+  byId("count").textContent = "Set " + (i+1) + " of 2 · decision revision " + q.revision;
+  byId("question").textContent = q.title;
+  byId("context").textContent = q.detail + (q.revision===2 ? " The audience has changed to external reviewers." : "");
+  byId("draft").value = restoreDraft(storage,q);
+  byId("notice").textContent = persistent ? note : "Storage unavailable. Drafts last only until this page closes.";
+  byId("revise").disabled = q.revision !== 1;
+}
+byId("first").onclick = () => select(0,"Tools draft restored.");
+byId("second").onclick = () => select(1,"Docs draft restored.");
+byId("next").onclick = () => select(1-selected,"Switched. No answer submitted.");
+byId("draft").oninput = e => {
+  try {saveDraft(storage,questions[selected],e.target.value);}
+  catch {byId("notice").textContent="Could not save draft in this tab."; return;}
+  byId("notice").textContent = persistent ? "Draft saved in this tab. Nothing submitted." : "Draft kept in memory only.";
+};
+byId("refresh").onclick = () => select(selected,"Status refreshed. Decision unchanged.");
+byId("revise").onclick = () => {
+  storage.setItem("ade-fixture:revised:" + selected,"1"); select(selected,"Context changed. Prior draft is not applied.");
+};
+select(selected,"Drafts are private to this fixture tab.");
+</script>
+</html>
