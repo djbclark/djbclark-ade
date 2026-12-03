@@ -427,8 +427,8 @@ once the predecessor is archived so the completed succession link, `supervisor/l
 `ade-net-resume` plist, and `ade-lead-of` record are all updated cleanly.
 
 **Placement & WORKER/OTHER box reuse:** Placement differs: workers go in the lead's one
-`WORKER <repo> (<work>)` box, and workers the operator asks for interactively in the lead's own
-`LEAD <repo> (<work>)` window (`skills/fan-out` section 3, `docs/workspace-layout.md`), but a
+`WORKERS <repo>` box (structured `ade.box=WORKER`), and workers the operator asks for interactively in the lead's own
+`LEAD <repo>` window (`skills/fan-out` section 3, `docs/workspace-layout.md`), but a
 **successor is a new lead, not a worker**: it starts top-level in its own placement (not in the
 predecessor's WORKER box; it names its own window `LEAD …` with `ade-worker-run rename-lead`;
 `ade-self-session finish` prints the exact command as `lead_window.command` when the window is not

@@ -3233,8 +3233,9 @@ WORKER_RUN = str(Path(ss.__file__).with_name('ade-worker-run').resolve())
 
 
 @pytest.mark.parametrize('window, state', [('MAIN p (w)', 'rename-advised'), ('p chat', 'rename-advised'),
-                                           ('LEAD p (w)', 'ok'), ('LEAD fork-release-alerts (CVE watch)', 'ok'),
-                                           ('LEAD p (w) stray', 'rename-advised'), ('xLEAD p (w)', 'rename-advised')])
+                                           ('LEAD p', 'ok'), ('LEAD fork-release-alerts', 'ok'),
+                                           ('LEAD p (w)', 'rename-advised'),
+                                           ('LEAD p stray', 'rename-advised'), ('xLEAD p', 'rename-advised')])
 def test_finish_advises_the_exact_rename_lead_command_when_the_window_is_not_a_lead_window(setup, window, state):
     service, native, record, path = named_chain(setup)
     native.workspaces[0]['name'] = window
@@ -3288,7 +3289,7 @@ def new_local_chain(setup, state_name=None, window='MAIN q (z)'):
     return service, native, record, Path(record['record'])
 
 
-@pytest.mark.parametrize('window, state', [('MAIN q (z)', 'rename-advised'), ('LEAD q (z)', 'ok')])
+@pytest.mark.parametrize('window, state', [('MAIN q (z)', 'rename-advised'), ('LEAD q', 'ok')])
 def test_the_window_advice_follows_a_new_local_successor_to_its_own_workspace(setup, window, state):
     service, native, record, path = new_local_chain(setup, state_name='proj', window=window)
     info = settle(service, native, record, path)['lead_window']

@@ -49,8 +49,8 @@ bin/ade-tidy ... --apply                                                        
 ```
 
 `--reports-dir` (repeatable; without it nothing is verified done, so nothing is archived) is where the workers' `unit-<slice>.md` (or `<slice>-report.md`) reports and `.done` markers live; `--handled
-ID,ID` marks workers whose completion you handled without writing a `.done.ack`; `--work KIND=TEXT` sets a window's
-current-work text; `--idle-hours N` enables idle-hibernation candidate detection (default off; observe-only unless `--apply` is also passed; `--watcher-file PATH` overrides `$LW_STATE_DIR/watcher.json`); `--json` prints the machine form. Sections of the output:
+ID,ID` marks workers whose completion you handled without writing a `.done.ack`; `--work KIND=TEXT` is a deprecated
+compatibility flag (validated and ignored now that generated window titles are `LEAD|WORKERS|OTHER <repo>`); `--idle-hours N` enables idle-hibernation candidate detection (default off; observe-only unless `--apply` is also passed; `--watcher-file PATH` overrides `$LW_STATE_DIR/watcher.json`); `--json` prints the machine form. Sections of the output:
 
 1. **A. Inventory** — every live agent whose own cwd is the repo or one of its linked worktrees: owner class (`self`, `own-worker`, `other-worker`, `lead`, `operator`, `helper`), window, status,
    and a verdict `working | waiting-on-lead | waiting-on-operator | done | unknown`. Agent text is untrusted data:
@@ -65,8 +65,8 @@ current-work text; `--idle-hours N` enables idle-hibernation candidate detection
    session, since a sourceless send defaults to interrupt) asking for a one-line status and `ack <lead id>`. A send is not delivery
    (AGENTS.md order 10): when the agent's `ack <lead id>` reaches you, run `bin/ade-tidy ack <agent id>`; an agent
    with a send older than 6 hours and no recorded ack shows as unreached (`D#u`): tell the operator, re-route.
-5. **E. Window names** — `paseo workspace rename` to the convention; the 2026-11-13 kinds (`MAIN|WORKERS|USER <repo> (<work>)`) and legacy names (`workers <middle> <lead id>`,
-   `MAIN <middle>`) are migrated to `LEAD|WORKER|OTHER`; a window keeps its box when it is renamed. A window holding agents from another repo is not renamed.
+5. **E. Window names** — `paseo workspace rename` to `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>`; historical ADE templates (`MAIN|WORKERS|USER|LEAD|WORKER|OTHER <repo> (<work>)` and legacy `workers <middle> <lead id>`,
+   `MAIN <middle>`) are migrated while preserving structured box ownership and skipping human-renamed titles. A window holding agents from another repo is not renamed.
 6. **F. Misplaced tabs** — see below.
 7. **G. Finished** — archive this lead's workers when `unit-<slice>.md` (in a `--reports-dir`) ends `DONE`, `.done` exists
    (touched after the report), the completion is handled (`.done.ack` touched after `.done`, or `--handled ID`), the

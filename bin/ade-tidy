@@ -18,8 +18,9 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
      agent with no proven contact, asking for a one-line status and `ack <lead id>`; at most once per agent per hour
      (state file). Only from a session (PASEO_AGENT_ID set): a sourceless send would default to interrupt.
   3. Waiting report: workers waiting on the lead (answer first) and agents waiting on the operator.
-  4. Names and boxes: windows named `<KIND> <repo> (<work>)` (bin/ade_ws_names.py), KIND LEAD, WORKER or OTHER: per lead and repo at
-     most one window of each (the three boxes). Tidy upgrades ADE templates and preserves human titles. LEAD is never
+  4. Names and boxes: windows named `LEAD <repo>`, `WORKERS <repo>`, or `OTHER <repo>` (bin/ade_ws_names.py; structured
+     boxes `LEAD`, `WORKER`, `OTHER`): per lead and repo at most one window of each (the three boxes). Tidy upgrades ADE
+     templates (including legacy `<KIND> <repo> (<work>)`) and preserves human titles. LEAD is never
      archived. Windows beyond the boxes (a second WORKER window of the lead's chain and repo, or an unknown box) are
      reported; with --apply the empty or finished ones are archived like any empty window of the chain, never another lead's.
   5. Tabs: Paseo has no command to move an agent between windows (docs/workspace-layout.md), so a misplaced tab is
@@ -1061,30 +1062,6 @@ def names_mod():
     except ImportError:
         return None
     return ade_ws_names
-
-
-def derive_work(kind: str, agents: list[dict], repo: str) -> str | None:
-    """A current-work text when the window name carries none: the lead tab's name for LEAD, slice names otherwise."""
-    if kind == "LEAD":
-        for r in agents:
-            if r["class"] in ("self", "lead"):
-                w = re.sub(r"^(?i:lead|main)\s+", "", r["name"]).strip()
-                w = w[len(repo):].strip() if w.startswith(repo + " ") else w
-                if w and w != repo:
-                    return w
-        return None
-    bits: list[str] = []
-    for r in agents:
-        b = r.get("slice") or r["name"]
-        if b and clean(b, 40) not in bits:
-            bits.append(clean(b, 40))
-    text = ""
-    for i, b in enumerate(bits):
-        nxt = f"{text}, {b}" if text else b
-        if len(nxt) > 45:
-            return (text + f" +{len(bits) - i} more") if text else b[:50]
-        text = nxt
-    return text or None
 
 
 def workspace_record(window: dict) -> dict:
@@ -2639,7 +2616,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--json", action="store_true")
     p.add_argument("--reports-dir", action="append", help="folder with unit-<slice>.md reports (+ .done)")
     p.add_argument("--handled", help="comma-separated agent ids whose completion the lead has handled")
-    p.add_argument("--work", action="append", help="KIND=TEXT current-work text for the renamed windows")
+    p.add_argument("--work", action="append", help="deprecated compatibility flag (KIND=TEXT, validated and ignored now that window names are LEAD|WORKERS|OTHER <repo>)")
     p.add_argument("--idle-hours", type=pos_float, default=None, metavar="HOURS",
                    help="report (and with --apply, archive/hibernate) safe own-chain idle/closed workers older than HOURS (default: off)")
     p.add_argument("--watcher-file", default=None, metavar="PATH",
