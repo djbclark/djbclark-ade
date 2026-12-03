@@ -1,8 +1,8 @@
 """Automatic `/loose` and LEAD lifecycle decision engine + per-handoff route evaluator (#1143).
 
 Implements operator requirements (2026-12-01, Issue #1143):
-1. Automatic lifecycle choice (`keep_working`, `handoff`, `finish_archive`, or `compact` under
-   active-transaction wall pressure) without routine operator prompting.
+1. Automatic lifecycle choice (`keep_working`, `keep_working_context_unknown`, `handoff`,
+   `finish_archive`, or `compact`) without routine operator prompting.
 2. Pre-compaction evaluation using actual context utilization/headroom, growth, expected next
    work, compaction vs cold-start/checkpoint/working-knowledge costs, active transactions, and
    standing role guards (`~81%` is an illustrative transfer zone, never a blind cutoff).
@@ -690,24 +690,99 @@ NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
 }
 
 
-def _non_claude_ceiling(provider: str | None, model: str | None, source: Mapping[str, Any] | None) -> int | None:
+# Exact model IDs from Pi's OpenCode Go catalog (https://pi.dev/models/opencode-go).
+# Context windows can differ across providers and versions of the same family.
+_PI_GO_CONTEXT_WINDOWS = {
+    "claude-haiku-5-5": 1_000_000,
+    "deepseek-v4-pro": 1_000_000,
+    "deepseek-v4.1-flash": 1_000_000,
+    "gemini-4-argon": 1_048_576,
+    "glm-5.1": 202_752,
+    "glm-5.3": 1_000_000,
+    "glm-5.3-flash": 1_000_000,
+    "gpt-5.6-luna": 1_050_000,
+    "gpt-6-luna": 1_050_000,
+    "grok-4.7": 500_000,
+    "kimi-k2.7-code": 262_144,
+    "kimi-k3": 1_048_576,
+    "kimi-k3.1-pro": 1_048_576,
+    "minimax-m2.7": 204_800,
+    "minimax-m3": 1_000_000,
+    "minimax-m3.1-flash": 1_000_000,
+    "qwen3.7-plus": 1_000_000,
+    "qwen3.8-flash": 1_000_000,
+    "qwen3.8-max": 1_000_000,
+    "qwen4-max": 1_000_000,
+}
+_PI_GO_PROVIDERS = {"opencode-go", "opencode-go-dclark", "opencode-go-djbclark", "opencode-go-t-e"}
+_PI_AGENT_DIR = Path(".pi/agent")
+
+
+def _context_window(source: Any) -> int | None:
     if isinstance(source, Mapping):
         for key in ("ContextWindow", "contextWindow", "context_window"):
             raw = source.get(key)
-            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            if type(raw) is int and raw > 0:
                 return raw
+    return None
+
+
+def _pi_configured_ceiling(provider: str, model: str) -> int | None:
+    try:
+        config = _read_context_json(Path.home(), _PI_AGENT_DIR / "models.json")
+    except (OSError, ValueError, RecursionError):
+        return None
+    providers = config.get("providers")
+    entry = providers.get(provider) if isinstance(providers, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    overrides = entry.get("modelOverrides")
+    if isinstance(overrides, dict):
+        ceiling = _context_window(overrides.get(model))
+        if ceiling is not None:
+            return ceiling
+    models = entry.get("models")
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, dict) and item.get("id") == model:
+                return _context_window(item)
+    return None
+
+
+def _non_claude_ceiling(
+    provider: str | None,
+    model: str | None,
+    source: Mapping[str, Any] | None,
+    *,
+    snapshot: Mapping[str, Any] | None = None,
+) -> int | None:
+    explicit = _context_window(source) or _context_window(snapshot)
+    if explicit is not None:
+        return explicit
     prov = (provider or "").strip().lower().split("/", 1)[0]
     if prov in NON_CLAUDE_CONTEXT_WINDOWS:
         return NON_CLAUDE_CONTEXT_WINDOWS[prov]
-    mod = (model or "").strip().lower()
+    mod = (model or "").strip()
     if prov == "pi" and mod:
-        if "gemini" in mod:
+        model_provider, _, model_id = mod.partition("/")
+        if model_id:
+            for key in ("runtimeInfo", "config"):
+                block = snapshot.get(key) if snapshot else None
+                if isinstance(block, dict) and block.get("model") == mod:
+                    if (ceiling := _context_window(block)) is not None:
+                        return ceiling
+            if (ceiling := _pi_configured_ceiling(model_provider, model_id)) is not None:
+                return ceiling
+        if model_provider in _PI_GO_PROVIDERS:
+            return _PI_GO_CONTEXT_WINDOWS.get(model_id)
+        mod = mod.rsplit("/", 1)[-1].lower()
+        if mod.startswith("gemini-"):
             return 512_000
-        if "claude" in mod:
+        if mod.startswith("claude-"):
             return 200_000
-        if "grok" in mod:
+        if mod.startswith("grok-"):
             return 256_000
-        if "gpt-5" in mod or "gpt-6" in mod:
+        if mod.startswith(("gpt-5", "gpt-6")):
             return 272_000
     return None
 
@@ -715,11 +790,15 @@ def _non_claude_ceiling(provider: str | None, model: str | None, source: Mapping
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _AGY_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
 _AGY_LINE_LIMIT = 2 * 1024 * 1024
-_AGY_BYTES_PER_TOKEN = 4
+_BYTES_PER_TOKEN = 4
+_PI_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
+_PI_LINE_LIMIT = 2 * 1024 * 1024
 
 
 @contextlib.contextmanager
 def _open_directory_beneath(root: Path, relative: Path):
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("expected a path beneath the trusted root")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     directory = os.open(root, flags)
     try:
@@ -751,32 +830,147 @@ def _open_regular_beneath(root: Path, relative: Path):
         raise
 
 
-def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
+def _read_context_json(root: Path, relative: Path) -> dict[str, Any]:
+    limit = 256 * 1024
+    with _open_regular_beneath(root, relative) as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("context metadata exceeds the read limit")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("expected a context metadata object")
+    return data
+
+
+def _context_agent_snapshot(
+    paseo_home: Path, agent_id: str | None, provider: str,
+) -> dict[str, Any] | None:
     if not agent_id or not _UUID.fullmatch(agent_id):
         return None
     agents = Path("agents")
     for workspace in _subdirectories(paseo_home, agents):
         try:
-            with _open_regular_beneath(paseo_home, agents / workspace / f"{agent_id}.json") as stream:
-                data = stream.read(262_145)
+            state = _read_context_json(paseo_home, agents / workspace / f"{agent_id}.json")
         except FileNotFoundError:
             continue
-        if len(data) > 262_144:
-            return None
-        state = json.loads(data)
-        if not isinstance(state, dict) or state.get("id") != agent_id or state.get("provider") != "antigravity":
-            return None
-        for key in ("persistence", "runtimeInfo"):
-            block = state.get(key)
-            session = block.get("sessionId") if isinstance(block, dict) else None
-            if isinstance(session, str) and session.startswith("plugin:"):
-                envelope = json.loads(session.removeprefix("plugin:"))
-                payload = envelope.get("data") if isinstance(envelope, dict) and envelope.get("version") == 1 else None
-                session = payload.get("sessionId") if isinstance(payload, dict) else None
-            if isinstance(session, str) and _UUID.fullmatch(session):
-                return session
+        if state.get("id") == agent_id and state.get("provider") == provider:
+            return state
         return None
     return None
+
+
+def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
+    state = _context_agent_snapshot(paseo_home, agent_id, "antigravity")
+    if state is None:
+        return None
+    for key in ("persistence", "runtimeInfo"):
+        block = state.get(key)
+        session = block.get("sessionId") if isinstance(block, dict) else None
+        if isinstance(session, str) and session.startswith("plugin:"):
+            envelope = json.loads(session.removeprefix("plugin:"))
+            payload = envelope.get("data") if isinstance(envelope, dict) and envelope.get("version") == 1 else None
+            session = payload.get("sessionId") if isinstance(payload, dict) else None
+        if isinstance(session, str) and _UUID.fullmatch(session):
+            return session
+    return None
+
+
+def _pi_prompt_tokens(usage: Any) -> int | None:
+    if not isinstance(usage, dict):
+        return None
+    # Pi records uncached input, cache reads, cache writes, and assistant output separately.
+    # The assistant's own output remains in active context for the next turn.
+    parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0), usage.get("output", 0))
+    if all(type(value) is int and value >= 0 for value in parts):
+        return sum(parts) or None
+    return None
+
+
+def _read_pi_context(stream, session_id: str) -> int | None:
+    if os.fstat(stream.fileno()).st_size > _PI_TRANSCRIPT_LIMIT:
+        raise ValueError("Pi transcript exceeds the scan limit")
+    total_bytes = 0
+    leaf = None
+    # Keep only the metadata needed to follow Pi's session tree from the last persisted leaf.
+    entries: dict[str, tuple[str | None, str, int, int | None, str | None]] = {}
+    while line := stream.readline(_PI_LINE_LIMIT + 1):
+        first = total_bytes == 0
+        total_bytes += len(line)
+        if len(line) > _PI_LINE_LIMIT or total_bytes > _PI_TRANSCRIPT_LIMIT:
+            raise ValueError("Pi transcript exceeds the scan limit")
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("expected a Pi transcript object")
+        kind = row.get("type")
+        if first:
+            if kind != "session" or row.get("id") != session_id:
+                raise ValueError("Pi session header does not match Paseo's session ID")
+            continue
+        entry, parent = row.get("id"), row.get("parentId")
+        if (not isinstance(kind, str) or not isinstance(entry, str) or entry in entries
+                or (parent is not None and (not isinstance(parent, str) or parent not in entries))):
+            raise ValueError("invalid Pi session tree")
+        message = row.get("message")
+        prompt = None
+        if kind == "message" and isinstance(message, dict) and message.get("role") == "assistant":
+            if message.get("stopReason") in ("aborted", "error"):
+                # Aborted/errored assistant turns are not replayed into subsequent prompts.
+                kind = "assistant_failed"
+            else:
+                kind = "assistant"
+                prompt = _pi_prompt_tokens(message.get("usage"))
+        size = len(line) if kind in ("message", "assistant", "compaction", "branch_summary", "custom_message") else 0
+        kept = row.get("firstKeptEntryId") if kind == "compaction" else None
+        entries[entry] = (parent, kind, size, prompt, kept if isinstance(kept, str) else None)
+        leaf = entry
+
+    active_bytes = 0
+    use_usage = True
+    while leaf is not None:
+        parent, kind, size, prompt, kept = entries[leaf]
+        subsequent_bytes = active_bytes
+        active_bytes += size
+        if kind == "context_edit":
+            # Active context_edit rows replace or omit target entries; byte fallback cannot
+            # accurately project them without replaying edits, so fail closed to unknown.
+            return None
+        if kind == "assistant" and use_usage:
+            if prompt is not None:
+                added = math.ceil(subsequent_bytes / _BYTES_PER_TOKEN) if subsequent_bytes else 0
+                return prompt + added
+            use_usage = False
+        if kind == "compaction":
+            # Compaction usage measures summarization. Pi replays the summary and retained suffix.
+            retained_bytes = 0
+            while kept is not None and parent is not None:
+                previous, previous_kind, previous_size, _, _ = entries[parent]
+                if previous_kind == "context_edit":
+                    return None
+                if previous_kind != "compaction":
+                    retained_bytes += previous_size
+                if parent == kept:
+                    active_bytes += retained_bytes
+                    break
+                parent = previous
+            break
+        leaf = parent
+    return math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None
+
+
+def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+    persistence = snapshot.get("persistence")
+    if not isinstance(persistence, dict):
+        return None
+    handle, session = persistence.get("nativeHandle"), persistence.get("sessionId")
+    if not isinstance(handle, str) or not isinstance(session, str) or not _UUID.fullmatch(session):
+        return None
+    home = Path.home()
+    sessions = _PI_AGENT_DIR / "sessions"
+    relative = Path(handle).relative_to(home)
+    if not relative.is_relative_to(sessions) or relative.suffix != ".jsonl":
+        return None
+    with _open_regular_beneath(home, relative) as stream:
+        return _read_pi_context(stream, session)
 
 
 def _read_agy_context(stream) -> int | None:
@@ -807,7 +1001,7 @@ def _read_agy_context(stream) -> int | None:
                 prompt_tokens = uncached + cached
             else:
                 prompt_tokens = None
-    return prompt_tokens or (math.ceil(active_bytes / _AGY_BYTES_PER_TOKEN) if active_bytes else None)
+    return prompt_tokens or (math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None)
 
 
 def _agy_transcript_tokens(paseo_home: Path, agent_id: str | None) -> int | None:
@@ -840,7 +1034,7 @@ def probe_non_claude_context(
     agent_id: str | None = None,
     paseo_home: Path | None = None,
 ) -> tuple[int | None, int | None]:
-    """Return context tokens and ceiling, preferring Antigravity's per-call transcript usage."""
+    """Return context tokens and ceiling, using native transcript usage for Pi and Antigravity."""
     if not isinstance(source, Mapping):
         return None, None
     prov_raw = provider or (source.get("Provider") if isinstance(source.get("Provider"), str) else None)
@@ -848,9 +1042,27 @@ def probe_non_claude_context(
     if not prov or prov == "claude":
         return None, None
     mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
+    state_home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    if prov == "pi":
+        snapshot = None
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            snapshot = _context_agent_snapshot(state_home, agent_id, "pi")
+        if snapshot is not None and not model:
+            for key in ("runtimeInfo", "config"):
+                block = snapshot.get(key)
+                if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
+                    mod_raw = block["model"]
+                    break
+        ceiling = _non_claude_ceiling(prov, mod_raw, source, snapshot=snapshot)
+        measured = None
+        if snapshot is not None:
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                measured = _pi_transcript_tokens(snapshot)
+        # Paseo aggregates Pi usage across calls. The native transcript supplies the measurement.
+        return measured, ceiling
+
     ceiling = _non_claude_ceiling(prov, mod_raw, source)
     if prov == "antigravity":
-        state_home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
         try:
             measured = _agy_transcript_tokens(state_home, agent_id)
         except FileNotFoundError:
@@ -906,7 +1118,7 @@ def evaluate_lifecycle(
     runner: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Decide automatically: `keep_working`, `handoff`, `finish_archive`, or `compact`.
+    """Choose the lifecycle action, distinguishing unmeasured from healthy context.
 
     Never asks the operator for a routine lifecycle choice; returns full observable decision
     telemetry, cost comparison, effective router floors, and safety invariants.
@@ -1150,7 +1362,7 @@ def evaluate_lifecycle(
         if pct is None:
             return {
                 **base,
-                "decision": "keep_working",
+                "decision": "keep_working_context_unknown",
                 "reason_code": "context-unknown-keep-working",
                 "reason": (
                     f"context unknown (risk={compaction_risk}) "

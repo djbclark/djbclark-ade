@@ -89,7 +89,7 @@ def main():
     lq.add_argument('--operator-attested', action='store_true', help='required attestation that the operator replaced predecessor with successor')
     lq.add_argument('--repo', default=None, help='optional repository name for repo-keyed lead lookup (default: derived from cwd)')
     lq.add_argument('--reason', default='', help='optional short note recorded on the link')
-    lc = sub.add_parser('lifecycle', help='evaluate automatic /loose and LEAD lifecycle decision (keep_working, handoff, finish_archive, compact) and per-handoff route')
+    lc = sub.add_parser('lifecycle', help='evaluate automatic /loose and LEAD lifecycle decision (keep_working, keep_working_context_unknown, handoff, finish_archive, compact) and per-handoff route')
     lc.add_argument('--work-profile', default='coordination', choices=('done', 'external_waits', 'coordination', 'routine_code', 'complex_code', 'security_review'))
     lc.add_argument('--context-pct', type=float, default=None, help='current context utilization percentage (0..100); default auto-probed via context-watch')
     lc.add_argument('--context-tokens', type=int, default=None)

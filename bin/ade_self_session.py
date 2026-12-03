@@ -4429,7 +4429,7 @@ class Service:
         route_planner=None,
         quota_snapshot=None,
     ):
-        """Evaluate automatic `/loose` and LEAD lifecycle decision (`keep_working`, `handoff`, `finish_archive`, `compact`)."""
+        """Evaluate the lifecycle action, including `keep_working_context_unknown` for unmeasured context."""
         import ade_lifecycle
 
         actor_id = ''
@@ -4466,7 +4466,7 @@ class Service:
                 standing_role = raw_role
         cwd_eff = cwd or str(self.env.get('PASEO_AGENT_CWD') or os.getcwd())
 
-        # Best-effort live context probe via `bin/context-watch --json` (Claude) or Paseo `LastUsage` (non-Claude).
+        # Best-effort probe via context-watch (Claude) or the provider-specific context reader.
         if context_pct is None and context_tokens is None and actor_id:
             cw_script = _resolve_sibling('context-watch')
             if Path(cw_script).exists():
