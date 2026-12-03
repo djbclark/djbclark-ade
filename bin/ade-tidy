@@ -19,8 +19,8 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
      (state file). Only from a session (PASEO_AGENT_ID set): a sourceless send would default to interrupt.
   3. Waiting report: workers waiting on the lead (answer first) and agents waiting on the operator.
   4. Names and boxes: windows named `<KIND> <repo> (<work>)` (bin/ade_ws_names.py), KIND LEAD, WORKER or OTHER: per lead and repo at
-     most one window of each (the three boxes); MAIN, WORKERS and USER, the 2026-11-13 kinds, are renamed to them. LEAD is never
-     archived. Windows beyond the boxes (a second WORKER window of the lead's chain and repo, one named outside the scheme) are
+     most one window of each (the three boxes). Tidy upgrades ADE templates and preserves human titles. LEAD is never
+     archived. Windows beyond the boxes (a second WORKER window of the lead's chain and repo, or an unknown box) are
      reported; with --apply the empty or finished ones are archived like any empty window of the chain, never another lead's.
   5. Tabs: Paseo has no command to move an agent between windows (docs/workspace-layout.md), so a misplaced tab is
      reported, never relaunched.
@@ -28,8 +28,8 @@ precondition re-read right before its action. Steps (skills/tidy/SKILL.md):
      handled (`.done.ack` or --handled); a merely `closed` worker is listed, not archived (a daemon restart closes
      interrupted agents); operator agents are only listed; a running agent is never archived. A window is archived only
      when empty (every unarchived agent record, no terminal), `isolation` is local, it is not LEAD and it is provably
-     this lead's (or a predecessor's in its self-handoff chain); occupancy is read last. An agent holding an active claim
-     (bin/ade_claims.py owner) is never archived. Other empty windows are listed.
+     this lead's (or a predecessor's in its self-handoff chain), unpinned and unclaimed. Standing watchers and enrolled
+     agents with unverifiable coordination state stay live. Other empty windows are listed.
   7. Idle hibernation (`--idle-hours N`, default off, observe-only unless `--apply` is also passed; queue #91 & #96):
      identifies `idle` or `closed` own-chain workers whose last activity exceeds `N` hours and that are proven safe to
      archive (never `running`, never a pending permission card, never a standing watcher, never active-claim holders,
@@ -66,6 +66,14 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_request_archive import (  # noqa: E402
+    active_archive_claims,
+    archive_claim_lock,
+    coordination_archive_reason,
+    workspace_claim_reason,
+)
+
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
 CLI_TIMEOUT = 60
@@ -80,10 +88,8 @@ ACK_BODY_RE = re.compile(r"\s*ack\s+\S+(\s+\S+)?\s*", re.I)  # a bare `ack <id> 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 KINDS = ("LEAD", "WORKER", "OTHER")  # the three boxes (operator ruling 2026-11-14); MAIN, WORKERS and USER are their 2026-11-13 names
 KIND_FOR_CLASS = {"self": "LEAD", "lead": "LEAD", "own-worker": "WORKER", "operator": "OTHER"}
-LEAD_NAME_RE = re.compile(r"(?:LEAD|MAIN)\b")
 SKIP_CLASSES = ("helper",)
 MAX_WATCHER_BYTES = 65536
-WATCHER_TITLE_RE = re.compile(r"\b(load[- ]?watch(?:er)?|watcher|watch[- ]?load)\b", re.I)
 WATCHER_ROLE_RE = re.compile(r"watch", re.I)
 
 
@@ -319,20 +325,15 @@ def _box_from_labels(labels: dict | None) -> str | None:
 
 def classify(agent: dict, st: dict | None, lead: str, lead_ids: set[str], foreign_main: bool = False,
              chain: set[str] | None = None) -> str:
-    """Classify an agent strictly from structured metadata first (2026-11-25 ruling).
-
-    Display names (`[Handoff writer]`, `LEAD`/`MAIN`) are consulted only as a legacy fallback when
-    no structured label/state record classifies the agent, never overriding structured labels.
-    """
-    aid, name = agent["id"], str(agent.get("name") or "")
+    """Classify an agent from structured metadata."""
+    aid = agent["id"]
     labels = (st or {}).get("labels") if isinstance((st or {}).get("labels"), dict) else (agent.get("labels") if isinstance(agent.get("labels"), dict) else {})
     owner = labels.get("ade.lead") if isinstance(labels, dict) else None
     if aid == lead:
         return "self"
     if ((st or {}).get("internal") is True
             or _is_truthy_label(labels.get("ade.internal"))
-            or str(labels.get("baton-writer") or "") == "1"
-            or name.startswith("[Handoff writer]")):  # legacy fallback for unlabelled pre-existing Baton helpers
+            or str(labels.get("baton-writer") or "") == "1"):
         return "helper"
     if owner == lead or (owner and chain and owner in chain):  # a predecessor's worker in the same self-handoff chain is ours
         return "own-worker"
@@ -347,8 +348,6 @@ def classify(agent: dict, st: dict | None, lead: str, lead_ids: set[str], foreig
         return "lead"
     if structured_box in ("WORKER", "OTHER"):
         return "operator"
-    if re.match(r"(?i)(lead|main)\b", name):  # legacy fallback when no structured labels exist
-        return "lead"
     return "operator"
 
 
@@ -480,9 +479,6 @@ def standing_watcher_reason(row: dict, st: dict | None, watcher_id: str | None) 
                 return f"label {k}={clean(val, 40)}"
         if str(labels.get("ade.watcher") or "").strip().lower() in ("1", "true", "yes"):
             return "label ade.watcher"
-    name = str(row.get("name") or "")
-    if WATCHER_TITLE_RE.search(name):
-        return f"title matches watcher ({clean(name, 50)})"
     return None
 
 
@@ -777,40 +773,25 @@ def chain_of(lead: str) -> set[str]:
 
 
 def claim_holders() -> set[str]:
-    """Agent ids (owner agent, record or session) holding an ACTIVE claim (bin/ade_claims.py): such a tab is never archived.
-    Fails closed: a missing module, an unreadable claims directory or a claim file that does not parse raises Refused (ownership
-    of a worktree is unknown, so nothing is archived); a claims directory that does not exist means no claims."""
-    sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+    """Agent IDs holding an active claim or a persistent coordination projection."""
     try:
-        import ade_claims
-    except ImportError as e:
-        raise Refused(f"bin/ade_claims.py cannot be imported ({e}): claims are unknown, nothing is archived") from e
-    d = ade_claims.claims_dir()
-    try:
-        files = sorted(p for p in d.iterdir() if p.suffix == ".json" and not p.name.startswith(".")) if d.exists() else []
-    except OSError as e:
-        raise Refused(f"the claims directory {d} cannot be read ({type(e).__name__}): nothing is archived") from e
+        claims = active_archive_claims()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Refused(f"claims are unknown, nothing is archived: {exc}") from exc
     out: set[str] = set()
-    for f in files:
-        c = ade_claims.read_claim(f.stem)  # None for an invalid id, an unreadable file or a non-object: not "no claim"
-        if c is None:
-            raise Refused(f"the claim file {f} cannot be read: claims are unknown, nothing is archived (fix or remove it by hand)")
-        if ade_claims.claim_state_active(c):
-            owner = c.get("owner") if isinstance(c.get("owner"), dict) else {}
-            out |= {v for v in (owner.get("agent"), owner.get("record"), owner.get("session"), c.get("id")) if isinstance(v, str) and v}
+    for claim in claims:
+        owner = claim.get("owner") if isinstance(claim.get("owner"), dict) else {}
+        out.update(v for v in (owner.get("agent"), owner.get("record"), owner.get("session"), claim.get("id"))
+                   if isinstance(v, str) and v)
     return out
 
 
-def window_is_ours(wks: str, name: str, lead: str) -> bool:
-    """Provably this lead's (or a predecessor's in its self-handoff chain): every agent ever recorded in it (live or archived)
-    carries ade.lead=<one of them> and there is at least one, or it is in one of their window records, or its name is the legacy
-    `workers ... <lead id>` form. An empty window of unknown owner is only listed."""
+def window_is_ours(wks: str, lead: str) -> bool:
+    """Only registry membership or uniformly owned agent records establish ownership."""
     mine = chain_of(lead)
     if wks in other_leads_windows(lead):
         return False
     if any(wks in read_registry(x) for x in mine):
-        return True
-    if name.startswith(("workers ", "WORKERS ")) and any(name.endswith(f" {x}") for x in mine):
         return True
     recs = [d for d in agent_state_files() if d.get("workspaceId") == wks]
     return bool(recs) and not any(d.get("_bad") for d in agent_state_files()) and all((d.get("labels") or {}).get("ade.lead") in mine for d in recs)
@@ -827,7 +808,8 @@ def inventory(opts, lead: str, repo: str, roots: list[str]) -> tuple[list[dict],
     # Windows structurally known to hold another lead (by ade.lead target or non-worker ade.role/ade.chain/ade.box=LEAD),
     # regardless of whether a human renamed the window. Worker tabs placed into a LEAD window carry ade.lead/slice/parent
     # ownership and MUST NOT be confused with lead identity.
-    foreign_lead_wks = set()
+    foreign_lead_wks = {wks for wks, owner in other_leads_windows(lead).items()
+                        if read_registry_entries(owner)[1].get(wks, {}).get("box") == "LEAD"}
     for a in allrows:
         st = states[a["id"]]
         wks_a = st.get("workspaceId") if st and WKS_RE.fullmatch(str(st.get("workspaceId", ""))) else None
@@ -854,10 +836,7 @@ def inventory(opts, lead: str, repo: str, roots: list[str]) -> tuple[list[dict],
         win = wmap.get(wks) if wks else None
         if not in_roots(a.get("cwd") or "", roots):  # by the agent's own directory only (a window's project is just its basename)
             continue
-        foreign_main = bool(wks and wks != self_wks and (
-            wks in foreign_lead_wks
-            or (win and LEAD_NAME_RE.match(str(win.get("name") or "")))  # legacy fallback for unlabelled foreign lead window
-        ))
+        foreign_main = bool(wks and wks != self_wks and wks in foreign_lead_wks)
         row = {"id": a["id"], "name": clean(a.get("name") or "", 120), "status": clean(a.get("status"), 20),
                "cwd": a.get("cwd"), "windowId": wks, "windowName": clean(win.get("name"), 120) if win else None,
                "class": classify(a, st, lead, lead_ids, foreign_main, chain), "slice": ((st or {}).get("labels") or {}).get("slice"),
@@ -1005,25 +984,6 @@ def other_leads_windows(lead: str) -> dict[str, str]:
     return out
 
 
-def register_window(lead: str, wks: str, *, box: str | None = None, repo: str | None = None,
-                    cwd: str | None = None, work: str | None = None) -> None:
-    ids, entries = read_registry_entries(lead)
-    if any(v is not None for v in (box, repo, cwd, work)) or wks in entries:
-        entry = dict(entries.get(wks) or {"windowId": wks})
-        entry["windowId"] = wks
-        entry["lead"] = lead
-        if box is not None:
-            entry["box"] = box
-        if repo is not None:
-            entry["repo"] = repo
-        if cwd is not None:
-            entry["cwd"] = cwd
-        if work is not None:
-            entry["work"] = work
-        entries[wks] = entry
-    _write_registry(lead, ids | {wks}, entries)
-
-
 def unregister_window(lead: str, wks: str) -> None:
     ids, entries = read_registry_entries(lead)
     if wks in ids:
@@ -1127,6 +1087,77 @@ def derive_work(kind: str, agents: list[dict], repo: str) -> str | None:
     return text or None
 
 
+def workspace_record(window: dict) -> dict:
+    """Read fields omitted by older workspace-list CLI builds from Paseo's workspace registry."""
+    path = paseo_home() / "projects/workspaces.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return window
+    except (OSError, ValueError) as exc:
+        raise Refused("Paseo workspace registry unreadable") from exc
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        raise Refused("Paseo workspace registry malformed")
+    matches = [row for row in data if row.get("workspaceId") == window["workspaceId"]]
+    if len(matches) != 1 or matches[0].get("cwd") != window.get("cwd"):
+        raise Refused("Paseo workspace record unavailable or changed")
+    saved = matches[0]
+    combined = {**saved, **window}
+    if saved.get("pinnedAt"):
+        combined["pinnedAt"] = saved["pinnedAt"]
+    if saved.get("titleSource") == "user":
+        combined["titleSource"] = "user"
+    return combined
+
+
+def workspace_archive_reason(window: dict, watcher_file: Path | None = None) -> str | None:
+    wks = window["workspaceId"]
+    if window.get("isolation") != "local" or window.get("background"):
+        return "not a local foreground workspace"
+    cwd = window.get("cwd")
+    if isinstance(cwd, str) and real(cwd) == str(Path.home().resolve()):
+        return "home workspace reserved for standing roles"
+    saved = workspace_record(window)
+    if not {"pinnedAt", "pinned", "isPinned"} & saved.keys():
+        return "pin state unknown"
+    if saved.get("pinnedAt") or saved.get("pinned") or saved.get("isPinned"):
+        return "pinned workspace"
+    watch, error = load_load_watch_watcher(watcher_file)
+    if error:
+        return f"standing watcher registry unreadable: {error}"
+    records = agent_state_files(refresh=True)
+    if any(record.get("_bad") for record in records):
+        return "agent records unreadable"
+    for record in records:
+        if (record.get("workspaceId") == wks and record.get("id")
+                and standing_watcher_reason(record, record, watch)):
+            return "standing watcher workspace"
+    return workspace_claim_reason(cwd)
+
+
+def tidy_agent_archive_reason(aid, watcher_file=None):
+    watch, error = load_load_watch_watcher(watcher_file)
+    if error:
+        return f"standing watcher registry unreadable: {error}"
+    record = state_file(aid) or {}
+    if standing_watcher_reason({"id": aid}, record, watch):
+        return "standing watcher"
+    return coordination_archive_reason(aid, agent_state_files(refresh=True))
+
+
+def human_renamed(window: dict, names) -> bool:
+    if window.get("titleSource") == "user":
+        return True
+    raw = window.get("title", window.get("name"))
+    if not raw:
+        return False
+    if names.parse(raw) or names.parse_legacy(raw):
+        return False
+    defaults = {window.get("displayName"), window.get("branch"),
+                Path(window["cwd"]).name if window.get("cwd") else None}
+    return raw not in defaults
+
+
 def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
     by_win: dict[str, list[dict]] = {}
     for r in rows:
@@ -1139,7 +1170,7 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         if k not in KINDS or not v:
             raise Refused(f"--work wants KIND=TEXT with KIND in {KINDS}, got {item!r}")
         work_over[k] = v
-    out = {"windows": [], "renames": [], "misplaced": [], "notes": []}
+    out = {"windows": [], "renames": [], "rename_skipped": [], "misplaced": [], "notes": []}
     for w in wins:
         wks = w["workspaceId"]
         agents = [r for r in by_win.get(wks, []) if r["class"] not in SKIP_CLASSES]
@@ -1150,16 +1181,12 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         struct_box = structured_window_box(wks, opts.lead_id, own_entries) if getattr(opts, "lead_id", None) else None
         explicit_boxes = {_box_from_labels(r.get("labels")) for r in agents if _box_from_labels(r.get("labels"))}
         # Prefer unconditional LEAD veto, then structured registry/agent box (2026-11-25 ruling).
-        has_structured_box = False
         if struct_box == "LEAD" or kind == "LEAD":
             kind = "LEAD"
-            has_structured_box = True
         elif struct_box in KINDS:
             kind = struct_box
-            has_structured_box = True
         elif len(explicit_boxes) == 1:
             kind = next(iter(explicit_boxes))
-            has_structured_box = True
         occupants = occupancy.get(wks, [])
         foreign = [a for a in occupants if a not in {r["id"] for r in by_win.get(wks, [])}]
         entry = {"windowId": wks, "name": clean(w.get("name"), 120), "cwd": w.get("cwd"), "kind": kind, "isolation": w.get("isolation"), "agents": [r["id"] for r in agents],
@@ -1183,12 +1210,19 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         if wks in (opts.other_windows or {}):
             out["notes"].append(f"{wks} is registered to another lead: not renamed")
             continue
-        parsed, legacy = names.parse(cur), names.parse_legacy(cur)
-        if any(r["class"] in ("other-worker", "lead") for r in by_win.get(wks, [])) or (legacy and legacy.lead not in (None, *chain_of(opts.lead_id))):
-            out["notes"].append(f"{wks} holds another lead's agent(s) or carries another lead's id: not renamed")
+        try:
+            locked = human_renamed(workspace_record(w), names)
+        except Refused as exc:
+            out["notes"].append(f"{wks}: {exc}")
             continue
-        if not has_structured_box and (parsed or legacy):
-            kind = parsed.box if parsed else names.BOX_OF[legacy.kind]  # display fallback only when no structured box exists
+        if locked:
+            out["rename_skipped"].append({"windowId": wks, "name": cur, "reason": "human-renamed"})
+            out["notes"].append(f"{wks}: human-renamed, skipped")
+            continue
+        if any(r["class"] in ("other-worker", "lead") for r in by_win.get(wks, [])):
+            out["notes"].append(f"{wks} holds another lead's agent(s): not renamed")
+            continue
+        parsed, legacy = names.parse(cur), names.parse_legacy(cur)
         work = work_over.get(kind) or (parsed.work if parsed else None) \
             or w_entry.get("work") \
             or (names.normalize_work(legacy.middle, repo) if legacy else None) or derive_work(kind, agents, repo)
@@ -1203,11 +1237,6 @@ def plan_windows(rows, wins, occupancy, repo, roots, opts, names) -> dict:
         if want != cur:
             out["renames"].append({"windowId": wks, "from": cur, "to": want})
     return out
-
-
-def is_main_name(name: str) -> bool:
-    """Legacy display-name fallback for a LEAD/MAIN window (never sole authority; see `is_lead_window`)."""
-    return bool(LEAD_NAME_RE.match(name or ""))
 
 
 def structured_window_box(wks: str, lead: str, entries: dict[str, dict] | None = None) -> str | None:
@@ -1251,28 +1280,21 @@ def structured_window_box(wks: str, lead: str, entries: dict[str, dict] | None =
     return None
 
 
-def is_lead_window(wks: str, name: str, lead: str, entries: dict[str, dict] | None = None, kind: str | None = None) -> bool:
-    """True when `wks` is a LEAD window by structured metadata (lead's own window, registry, agent labels)
-    or legacy `LEAD`/`MAIN` display name. Never archived by ade-tidy even if a human renamed it."""
-    if kind == "LEAD":
-        return True
-    if structured_window_box(wks, lead, entries) == "LEAD":
-        return True
-    return is_main_name(name)
+def is_lead_window(wks: str, lead: str, entries: dict[str, dict] | None = None, kind: str | None = None) -> bool:
+    return kind == "LEAD" or structured_window_box(wks, lead, entries) == "LEAD"
 
 
-def _ours_or_unknown(wks: str, nm: str, lead: str) -> bool:
+def _ours_or_unknown(wks: str, lead: str) -> bool:
     try:
-        return window_is_ours(wks, nm, lead)
+        return window_is_ours(wks, lead)
     except Refused:
         return False
 
 
 def extra_windows(wins: list[dict], occupancy: dict, opts, lead: str, names, archiving: set[str]) -> list[dict]:
     """Windows of this lead's chain beyond the three boxes: per (repo, box) every owned window but the keeper (most live agents;
-    ties: a current-form name, then the id), and an owned window with neither a structured box nor a scheme name (the lead's own
-    LEAD window excepted). Uses structured registry/label metadata FIRST (2026-11-25 ruling), so a human-renamed WORKER or OTHER
-    box is still grouped under its true box and repo rather than falsely flagged as outside the scheme."""
+    ties by workspace ID), plus owned windows without a known box. Registry entries and agent metadata
+    keep human-renamed windows grouped with their structured box and repository."""
     if names is None:
         return []
     own_entries = chain_registry_entries(lead)
@@ -1280,26 +1302,22 @@ def extra_windows(wins: list[dict], occupancy: dict, opts, lead: str, names, arc
     out = []
     for w in wins:
         wks, nm = w["windowId"], w.get("name") or ""
-        if wks in (opts.other_windows or {}) or not _ours_or_unknown(wks, nm, lead):
+        if wks in (opts.other_windows or {}) or not _ours_or_unknown(wks, lead):
             continue
-        parsed, legacy = names.parse(nm), names.parse_legacy(nm)
         w_entry = own_entries.get(wks) or {}
-        # Structured box first (chain-wide LEAD veto -> registry -> agent labels -> live agent kind), display name only as fallback.
-        box = structured_window_box(wks, lead, own_entries) \
-            or (w.get("kind") if w.get("kind") in KINDS else None) \
-            or (parsed.box if parsed else (names.BOX_OF[legacy.kind] if legacy else None))
+        box = structured_window_box(wks, lead, own_entries) or w.get("kind")
         if box is None:
-            if not is_lead_window(wks, nm, lead, own_entries, w.get("kind")):
-                out.append({"windowId": wks, "name": nm, "box": None, "live": len(occupancy.get(wks, [])), "why": "named outside the scheme"})
+            if not is_lead_window(wks, lead, own_entries, w.get("kind")):
+                out.append({"windowId": wks, "name": nm, "box": None, "live": len(occupancy.get(wks, [])), "why": "no structured box"})
             continue
-        if box == "LEAD" or is_lead_window(wks, nm, lead, own_entries, w.get("kind")):
+        if box == "LEAD" or is_lead_window(wks, lead, own_entries, w.get("kind")):
             continue  # a lead's own window; a successor's predecessor window is archived by the handoff, not here
-        repo_name = w_entry.get("repo") or (parsed.repo if parsed else None) or (names.repo_of(w["cwd"]) if w.get("cwd") else "?")
+        repo_name = w_entry.get("repo") or (names.repo_of(w["cwd"]) if w.get("cwd") else "?")
         groups.setdefault((repo_name, box), []).append(w)
     for (repo_name, box), ws in sorted(groups.items()):
         if len(ws) < 2:
             continue
-        ws.sort(key=lambda w: (-len(occupancy.get(w["windowId"], [])), not (names.parse(w.get("name") or "") or names.Name("", "", "")).current, w["windowId"]))
+        ws.sort(key=lambda w: (-len(occupancy.get(w["windowId"], [])), w["windowId"]))
         for w in ws[1:]:
             out.append({"windowId": w["windowId"], "name": w.get("name") or "", "box": box, "live": len(occupancy.get(w["windowId"], [])),
                         "why": f"second {box} window for {repo_name} (keeper: {ws[0]['windowId']})"})
@@ -1358,14 +1376,22 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
     if claims_unknown:  # no archive is proposed without the claims; the refusal names the file, and --apply would stop on it
         p["archive_agents"], p["claim_held"] = [], []
         p["notes"].append(f"WARNING: claims unknown, so no agent or window archive is listed and --apply refuses the whole run: {clean(claims_unknown, 300)}")
+    watcher_path = Path(opts.watcher_file) if getattr(opts, "watcher_file", None) else None
+    p["archive_skipped"] = []
+    for candidate in p["archive_agents"][:]:
+        if (reason := tidy_agent_archive_reason(candidate["agent"], watcher_path)):
+            p["archive_agents"].remove(candidate)
+            p["archive_skipped"].append({**candidate, "reason": reason})
+            p["notes"].append(f"{candidate['agent']}: {reason}")
     leaving = {a["agent"] for a in p["archive_agents"]}
     p["archive_windows"], p["empty_not_ours"] = [], []
     if unplaced:
         p["notes"].append(f"{len(unplaced)} live agent(s) have no workspaceId in a state file: no window is archived")
     own_entries = chain_registry_entries(lead)
+    workspace_rows = {w["workspaceId"]: w for w in wins}
     for w in win["windows"]:
         wks, nm = w["windowId"], w.get("name") or ""
-        if is_lead_window(wks, nm, lead, own_entries, w["kind"]) or any(r["class"] == "self" for r in mine if r["windowId"] == wks):
+        if is_lead_window(wks, lead, own_entries, w["kind"]) or any(r["class"] == "self" for r in mine if r["windowId"] == wks):
             continue
         if [a for a in occupancy.get(wks, []) if a not in leaving]:
             continue  # someone stays in it
@@ -1373,9 +1399,13 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
             continue
         if w.get("isolation") != "local":
             p["empty_not_ours"].append({"windowId": wks, "name": nm, "why": f"isolation {w.get('isolation')!r}: archiving would delete its worktree"})
-        elif not _ours_or_unknown(wks, nm, lead):
+        elif not _ours_or_unknown(wks, lead):
             p["empty_not_ours"].append({"windowId": wks, "name": nm, "why": "owner not provably this lead: operator's call"})
         elif not claims_unknown:
+            reason = workspace_archive_reason(workspace_rows[wks], watcher_path)
+            if reason:
+                p["empty_not_ours"].append({"windowId": wks, "name": nm, "why": reason})
+                continue
             p["archive_windows"].append({"windowId": wks, "name": nm, "conditional": bool(occupancy.get(wks))})
     p["extra_windows"] = extra_windows(win["windows"], occupancy, opts, lead, names, {w["windowId"] for w in p["archive_windows"]})
     p["idle_hours"] = getattr(opts, "idle_hours", None)
@@ -1460,6 +1490,10 @@ def plan(opts, lead: str, repo: str, roots: list[str]) -> dict:
                 safe, pw_code, pw_detail = idle_paid_work_check(r, st_rec, opts.reports_dir or [], handled_set, log, lstate, retask_log, receipt)
                 if not safe:
                     p["idle_skipped"].append({"agent": aid, "name": r["name"], "class": r["class"], "reason": pw_code, "detail": pw_detail})
+                    continue
+                if (reason := tidy_agent_archive_reason(aid, wpath)):
+                    p["idle_skipped"].append({"agent": aid, "name": r["name"], "class": r["class"],
+                                              "reason": "archive-guard", "detail": reason})
                     continue
                 p["idle_hibernate"].append({
                     "agent": aid, "name": r["name"], "class": r["class"], "status": r["status"],
@@ -1635,25 +1669,17 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         cur = next((w for w in workspaces() if w["workspaceId"] == r["windowId"]), None)
         if not cur or cur.get("name") != r["from"]:
             return rec("rename", r["windowId"], False, "window changed since the plan: skipped")
-        legacy_mine = cur["name"].startswith(("workers ", "WORKERS ")) and any(cur["name"].endswith(f" {x}") for x in chain_of(lead))
+        if human_renamed(workspace_record(cur), names_mod()):
+            return rec("rename", r["windowId"], False, "human-renamed, skipped")
         if r["windowId"] in other_leads_windows(lead):
             return rec("rename", r["windowId"], False, "registered to another lead: skipped")
-        was_registered = r["windowId"] in read_registry(lead)
-        if legacy_mine and not was_registered:  # ownership is recorded before the lead id leaves the name (ade-worker-run's order)
-            names_m = names_mod()
-            parsed_to = names_m.parse(r["to"]) if names_m is not None else None
-            register_window(lead, r["windowId"],
-                            box=(parsed_to.box if parsed_to else "WORKER"),
-                            repo=(parsed_to.repo if parsed_to else repo),
-                            cwd=cur.get("cwd"),
-                            work=(parsed_to.work if parsed_to else None))
         rc, out, err = paseo(["workspace", "rename", r["windowId"], r["to"]])
         rec("rename", r["windowId"], rc == 0, r["to"] if rc == 0 else clean(err or out, 120))
-        if rc != 0 and legacy_mine and not was_registered:
-            unregister_window(lead, r["windowId"])  # the name still proves it; drop the entry again
 
     for r in p["renames"]:
         attempt("rename", r["windowId"], lambda r=r: do_rename(r))
+
+    watcher_path = Path(opts.watcher_file) if opts and getattr(opts, "watcher_file", None) else None
 
     def do_archive_agent(a):
         aid = a["agent"]
@@ -1679,6 +1705,8 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
                 set(filter(None, ((opts.handled if opts else "") or "").split(","))), lstate, *scan_log(log))
         if not (fresh["verdict"] == "done" and fresh["verified_done"]):
             return rec("archive-agent", aid, False, "no longer verified done: " + clean(fresh.get("reason", ""), 100))
+        if (reason := tidy_agent_archive_reason(aid, watcher_path)):
+            return rec("archive-agent", aid, False, reason)
         rc, out, err = paseo(["agent", "archive", aid])  # no --force: a running agent is never interrupted
         rec("archive-agent", aid, rc == 0, a["why"] if rc == 0 else clean(err or out, 120))
 
@@ -1729,6 +1757,8 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         safe, pw_code, pw_detail = idle_paid_work_check(fresh_meta, stt, (opts.reports_dir if opts else None) or [], handled_set, log, lstate, retask_log, receipt)
         if not safe:
             return rec("idle-hibernate", aid, False, f"paid-work guard ({pw_code}): {clean(pw_detail, 90)}")
+        if (reason := tidy_agent_archive_reason(aid, watcher_path)):
+            return rec("idle-hibernate", aid, False, reason)
         rc, out, err = paseo(["agent", "archive", aid])  # no --force: a running agent is never interrupted
         rec("idle-hibernate", aid, rc == 0,
             f"archived (idle {a['idle_hours']}h; revive: bin/ade-revive {aid})" if rc == 0 else clean(err or out, 120))
@@ -1741,11 +1771,11 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         if not valid_id(wks):
             return rec("archive-window", clean(wks, 60), False, "malformed id: skipped")
         cur = next((x for x in workspaces() if x["workspaceId"] == wks), None)
-        if not cur or is_lead_window(wks, cur.get("name") or "", lead, chain_registry_entries(lead)):
+        if not cur or is_lead_window(wks, lead, chain_registry_entries(lead)):
             return rec("archive-window", wks, False, "gone or LEAD: skipped")
         if cur.get("isolation") != "local":
             return rec("archive-window", wks, False, "not a local window: archiving would delete its worktree")
-        if not window_is_ours(wks, cur.get("name") or "", lead):
+        if not window_is_ours(wks, lead):
             return rec("archive-window", wks, False, "not provably this lead's: skipped")
         if terminals_in_safe(wks):
             return rec("archive-window", wks, False, "has a terminal (or they could not be listed): skipped")
@@ -1755,7 +1785,10 @@ def apply(p: dict, lead: str, repo: str, opts=None) -> list[dict]:
         occupants = occupants_of(wks, live, refresh=True)  # last read before the archive: the daemon archives everything in the window
         if occupants:
             return rec("archive-window", wks, False, f"{len(occupants)} agent(s) still in it: skipped")
-        rc, out, err = paseo(["workspace", "archive", wks])
+        with archive_claim_lock():
+            if (reason := workspace_archive_reason(cur, watcher_path)):
+                return rec("archive-window", wks, False, reason)
+            rc, out, err = paseo(["workspace", "archive", wks])
         rec("archive-window", wks, rc == 0, "" if rc == 0 else clean(err or out, 120))
         if rc == 0:
             for x in chain_of(lead):  # the window may be recorded under a replaced lead, as ade-worker-run archive-window handles
@@ -1979,6 +2012,9 @@ def prune_plan(min_idle: float, now: float, exclude_cli: list[str] | tuple = ())
                     skip("handoff-unproven", why)
                     continue
                 done = "handoff-written"
+            if (reason := tidy_agent_archive_reason(aid)):
+                skip("archive-guard", reason)
+                continue
             selected.append({**row, "reason": done, "idle_s": int(now - act)})
     return {"agents_seen": len(live), "helpers": helpers, "selected": selected, "skipped": skipped, "errors": errors, "records_unreadable": n_bad}
 
@@ -2355,6 +2391,9 @@ def prune(apply_: bool, min_idle: float = PRUNE_MIN_IDLE, exclude_cli: list[str]
                 if not helper_still_idle(row["id"]):   # status and permissions re-read right before this archive
                     summary["skipped"].append({**row, "reason": "changed-before-archive", "detail": "not idle, not archived or a permission is pending on the last read"})
                     continue
+                if (reason := tidy_agent_archive_reason(row["id"])):
+                    summary["skipped"].append({**row, "reason": "archive-guard", "detail": reason})
+                    continue
                 entry = {"kind": "helper-archive", "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                          "helper": row["id"], "parent": row["parent"], "reason": row["reason"]}
                 try:
@@ -2516,6 +2555,59 @@ def main_prune(argv: list[str]) -> int:
 
 # ----------------------------------------------------------------------------------------------- main
 
+def main_sweep_empty(argv: list[str]) -> int:
+    """Sweep only locally registered, empty non-lead boxes with positive workspace evidence."""
+    parser = argparse.ArgumentParser(prog="ade-tidy sweep-empty", description=main_sweep_empty.__doc__)
+    parser.add_argument("--apply", action="store_true")
+    opts = parser.parse_args(argv)
+    try:
+        with flock_timeout(worker_run_dir() / "_global.lock"):
+            registered: dict[str, list[dict]] = {}
+            for path in worker_run_dir().glob("*.windows.json"):
+                owner = path.name.removesuffix(".windows.json")
+                if not UUID_RE.fullmatch(owner):
+                    continue
+                ids, entries = read_registry_entries(owner)
+                for wks in ids:
+                    registered.setdefault(wks, []).append({**entries.get(wks, {}), "owner": owner})
+            workspaces_by_id = {row["workspaceId"]: row for row in workspaces()}
+            for wks, owners in sorted(registered.items()):
+                if wks not in workspaces_by_id:
+                    continue
+                if len(owners) != 1 or owners[0].get("box") not in ("WORKER", "OTHER"):
+                    continue
+                owner = owners[0]["owner"]
+                cur = next((row for row in workspaces() if row["workspaceId"] == wks), None)
+                if not cur or is_lead_window(wks, owner, chain_registry_entries(owner)):
+                    continue
+                if terminals_in_safe(wks):
+                    continue
+                live = {row["id"] for row in live_agents()}
+                if any(not WKS_RE.fullmatch(str((state_file(aid) or {}).get("workspaceId", ""))) for aid in live):
+                    raise Refused("a live agent has no known workspace")
+                if occupants_of(wks, live, refresh=True):
+                    continue
+                if not opts.apply:
+                    if (reason := workspace_archive_reason(cur)):
+                        print(f"ade-tidy sweep-empty: {wks}: {reason}")
+                    else:
+                        print(f"would archive empty workspace {wks}")
+                    continue
+                with archive_claim_lock():
+                    if (reason := workspace_archive_reason(cur)):
+                        print(f"ade-tidy sweep-empty: {wks}: {reason}")
+                        continue
+                    rc, out, err = paseo(["workspace", "archive", wks])
+                if rc:
+                    raise Refused(f"{wks} archive failed: {clean(err or out, 120)}")
+                unregister_window(owner, wks)
+                print(f"archived empty workspace {wks}")
+    except (Refused, OSError) as exc:
+        print(f"ade-tidy sweep-empty: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def resolve_lead(arg: str | None) -> str:
     lead = arg or os.environ.get("PASEO_AGENT_ID") or ""
     if not UUID_RE.fullmatch(lead):
@@ -2527,6 +2619,8 @@ def resolve_lead(arg: str | None) -> str:
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["sweep-empty"]:
+        return main_sweep_empty(argv[1:])
     if argv[:1] == ["prune"]:
         return main_prune(argv[1:])
     if argv[:1] == ["ack"]:

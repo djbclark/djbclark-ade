@@ -527,7 +527,7 @@ def test_ade_pin_sweep_runs_archive_retired_before_pin_interactive(tmp_path: Pat
     order_log = tmp_path / "order.jsonl"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    for name in ("ade-archive-retired", "ade-pin-interactive", "ade-pin-workspaces"):
+    for name in ("ade-archive-retired", "ade-pin-interactive", "ade-pin-workspaces", "ade-tidy"):
         p = fake_bin / name
         p.write_text(
             "#!/usr/bin/env python3\n"
@@ -552,6 +552,7 @@ def test_ade_pin_sweep_runs_archive_retired_before_pin_interactive(tmp_path: Pat
         ["ade-archive-retired", "--apply"],
         ["ade-pin-interactive"],
         ["ade-pin-workspaces", "pin"],
+        ["ade-tidy", "sweep-empty", "--apply"],
     ]
 
 
