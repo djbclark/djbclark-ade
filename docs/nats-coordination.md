@@ -313,6 +313,13 @@ The gate calls **`paseo daemon status --json`** and checks top-level
 `daemonVersion`/`serverId`, then checks inspected Provider and post-archive
 `Status == "closed"`.
 
+If a daemon upgrade invalidates the saved close contract before retirement
+starts, an acknowledged self-handoff can retry with a newly verified contract
+for the same provider and server. The retry requires the original active role
+snapshot and checkpoint, with no retirement evidence recorded. The independent
+manifest must attest the exact running daemon version before the retry can
+refresh the saved contract.
+
 ## Dead or errored owner recovery (`role recover`)
 
 When an enrolled role owner dies (`Archived == True`) or enters `Status == "error"`

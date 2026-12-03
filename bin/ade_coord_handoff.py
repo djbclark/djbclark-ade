@@ -279,7 +279,42 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
         if not runtime.get("processes") and not active_contract:
             raise CoordinationError("BOUND_PROVIDER_BIRTH_IDENTITIES_OR_AUDITED_CLOSE_REQUIRED")
         if active_contract:
-            _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
+            try:
+                _verify_close_contract(active_contract, cfg=cfg, prior=prior, native_call=native_call, legacy_codex=bool(codex_contract and not close_contract))
+            except CoordinationError as error:
+                # Only refresh an acknowledged self-handoff before retirement
+                # starts. Keep the saved process identities and role snapshot.
+                supplied = request.get("runtime") or {}
+                replacement = supplied.get("close_contract")
+                if (
+                    str(error) != "RUNNING_DAEMON_CONTRACT_MISMATCH"
+                    or not authorized_self
+                    or intent.get("authorized_self_handoff") is not True
+                    or not old or old[3] != "pending" or evidence
+                    or current != initial or prior["state"] != "active"
+                    or codex_contract
+                    or supplied.get("owner") != prior["owner"]
+                    or supplied.get("ownership_epoch") != prior["ownership_epoch"]
+                    or not isinstance(replacement, dict)
+                    or replacement.get("provider") != active_contract.get("provider")
+                    or replacement.get("server") != active_contract.get("server")
+                ):
+                    raise
+                with Path(request["checkpoint_path"]).open("rb") as stream:
+                    retry_checkpoint = stream.read(MAX_CHECKPOINT_BYTES + 1)
+                if retry_checkpoint != checkpoint:
+                    raise CoordinationError("HANDOFF_CHECKPOINT_CHANGED")
+                _verify_close_contract(
+                    replacement, cfg=cfg, prior=prior, native_call=native_call
+                )
+                active_contract = replacement
+                runtime = {**runtime, "close_contract": replacement}
+                intent["runtime"] = runtime
+                with db:
+                    db.execute(
+                        "UPDATE handoff_attempts SET intent=? WHERE role=? AND attempt=?",
+                        (json.dumps(intent, sort_keys=True), role, attempt),
+                    )
         resource_free=intent.get("resource_free",False)
         if resource_free != (settings.get("resource_free") is True):
             raise CoordinationError("RESOURCE_SCOPE_CHANGED_DURING_HANDOFF")

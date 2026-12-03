@@ -199,6 +199,72 @@ class HandoffRecoverTests(unittest.TestCase):
                     protocol=proto,
                 )
 
+    def test_pending_self_handoff_refreshes_independently_verified_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _sd, cfg, rec, prior_owner, next_owner = self._env_setup(
+                tmp, provider="antigravity", runtime_in_role=False
+            )
+            proto = _FakeProtocol(role_record=rec)
+            checkpoint = root / "checkpoint.md"
+            checkpoint.write_bytes(b"# Checkpoint\n")
+            manifest = Path(cfg["generation_manifest"])
+            prior_contract = {
+                "provider": "antigravity", "server": "s1",
+                "daemon_version": "0.14.0", "verified": True,
+            }
+            replacement = {**prior_contract, "daemon_version": "0.14.1"}
+            request = {
+                "role_id": "pilot", "next_owner": next_owner,
+                "attempt_id": "att-refresh", "checkpoint_path": str(checkpoint),
+                "runtime": {
+                    "owner": prior_owner, "ownership_epoch": 1, "processes": [],
+                    "close_contract": prior_contract,
+                },
+            }
+            archived = False
+
+            def native(op, *args):
+                nonlocal archived
+                if op == "daemon-status":
+                    return {"daemonVersion": "0.14.1", "serverId": "s1"}
+                if op == "inspect":
+                    self.assertEqual(args, ("a_pred",))
+                    return {
+                        "Provider": "antigravity", "Archived": archived,
+                        "Status": "closed" if archived else "idle", "PendingPermissions": [],
+                    }
+                if op == "archive":
+                    self.assertEqual(args, ("a_pred",))
+                    self.assertFalse(archived)
+                    archived = True
+                    return {}
+                raise AssertionError(op)
+
+            def transfer():
+                return handoff_mod.transfer(
+                    request, cfg=cfg, native_call=native, protocol=proto,
+                    users=lambda _: [], _authorized_self_handoff=True,
+                )
+
+            with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}):
+                with self.assertRaisesRegex(coord.CoordinationError, "RUNNING_DAEMON_CONTRACT_MISMATCH"):
+                    transfer()
+                request["runtime"]["close_contract"] = replacement
+                with self.assertRaisesRegex(coord.CoordinationError, "LIVE_DAEMON_CLOSE_CONTRACT_NOT_VERIFIED"):
+                    transfer()
+                doc = json.loads(manifest.read_text())
+                doc["retirement_contracts"] = [prior_contract, replacement]
+                manifest.write_text(json.dumps(doc))
+                checkpoint.write_bytes(b"# Changed\n")
+                with self.assertRaisesRegex(coord.CoordinationError, "HANDOFF_CHECKPOINT_CHANGED"):
+                    transfer()
+                self.assertFalse(archived)
+                self.assertEqual(proto.current_snap()["record"]["state"], "active")
+                checkpoint.write_bytes(b"# Checkpoint\n")
+                result = transfer()
+            self.assertTrue(archived)
+            self.assertEqual(result["role"]["record"]["owner"], next_owner)
+
     def test_pre_archive_upload_census_allowed_identities_and_provider_contracts(self):
         for prov in ("antigravity", "claude", "codex", "pi"):
             with self.subTest(provider=prov), tempfile.TemporaryDirectory() as tmp:
