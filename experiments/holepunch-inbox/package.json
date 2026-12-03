@@ -1,0 +1,17 @@
+{
+  "name": "ade-holepunch-inbox-pilot",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@hyperswarm/secret-stream": "6.9.2",
+    "corestore": "7.16.1",
+    "hypercore-storage": "3.4.0",
+    "hyperdht": "6.37.0",
+    "hyperswarm": "4.17.2",
+    "udx-native": "1.22.2"
+  }
+}
