@@ -53,6 +53,13 @@ Hermes' external dir, a copy for Grok Bot; roots: this repo, `~/ops/site-private
 `~/ops/site-public-djbclark/skills`. Then `/reload-skills` in running Claude sessions. Paseo's `paseo*` skills come
 from Paseo (`npx skills add getpaseo/paseo`). Details: [docs/skill-everywhere.md](docs/skill-everywhere.md).
 
+Use [`/tell-all-local`](skills/tell-all-local/SKILL.md) to broadcast through owning
+leads on this host or gracefully quiesce local agents. Use `ade-tell-all-local plan --quiet`
+to preview routing. `ade-tell-all-local quiet` sends when each target is idle with
+clear permissions, and `ade-tell-all-local status` reads the latest three-minute
+progress or completion report. `ade-update` links the CLI onto PATH, and
+`skill-everywhere tell-all-local` links the skill into the local TUIs.
+
 ## The review gate
 
 Master takes changes **by PR only** (branch protection, admins included). The PR body carries the adversary's
