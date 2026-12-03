@@ -878,8 +878,9 @@ def _agy_session_id(paseo_home: Path, agent_id: str | None) -> str | None:
 def _pi_prompt_tokens(usage: Any) -> int | None:
     if not isinstance(usage, dict):
         return None
-    # Pi records uncached input, cache reads and cache writes as separate counters.
-    parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0))
+    # Pi records uncached input, cache reads, cache writes, and assistant output separately.
+    # The assistant's own output remains in active context for the next turn.
+    parts = (usage.get("input"), usage.get("cacheRead", 0), usage.get("cacheWrite", 0), usage.get("output", 0))
     if all(type(value) is int and value >= 0 for value in parts):
         return sum(parts) or None
     return None
@@ -911,8 +912,11 @@ def _read_pi_context(stream, session_id: str) -> int | None:
             raise ValueError("invalid Pi session tree")
         message = row.get("message")
         prompt = None
-        if kind == "message" and isinstance(message, dict):
-            if message.get("role") == "assistant" and message.get("stopReason") not in ("aborted", "error"):
+        if kind == "message" and isinstance(message, dict) and message.get("role") == "assistant":
+            if message.get("stopReason") in ("aborted", "error"):
+                # Aborted/errored assistant turns are not replayed into subsequent prompts.
+                kind = "assistant_failed"
+            else:
                 kind = "assistant"
                 prompt = _pi_prompt_tokens(message.get("usage"))
         size = len(line) if kind in ("message", "assistant", "compaction", "branch_summary", "custom_message") else 0
@@ -924,18 +928,24 @@ def _read_pi_context(stream, session_id: str) -> int | None:
     use_usage = True
     while leaf is not None:
         parent, kind, size, prompt, kept = entries[leaf]
+        subsequent_bytes = active_bytes
         active_bytes += size
         if kind == "context_edit":
-            use_usage = False
+            # Active context_edit rows replace or omit target entries; byte fallback cannot
+            # accurately project them without replaying edits, so fail closed to unknown.
+            return None
         if kind == "assistant" and use_usage:
             if prompt is not None:
-                return prompt
+                added = math.ceil(subsequent_bytes / _BYTES_PER_TOKEN) if subsequent_bytes else 0
+                return prompt + added
             use_usage = False
         if kind == "compaction":
             # Compaction usage measures summarization. Pi replays the summary and retained suffix.
             retained_bytes = 0
             while kept is not None and parent is not None:
                 previous, previous_kind, previous_size, _, _ = entries[parent]
+                if previous_kind == "context_edit":
+                    return None
                 if previous_kind != "compaction":
                     retained_bytes += previous_size
                 if parent == kept:

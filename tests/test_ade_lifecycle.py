@@ -1710,8 +1710,8 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
     result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
     assert result["decision"] == "keep_working"
-    assert result["context"]["pct"] == 20.0
-    assert result["context"]["tokens"] == 200_000
+    assert result["context"]["pct"] == 29.9
+    assert result["context"]["tokens"] == 299_000
     assert result["context"]["ceiling"] == 1_000_000
 
     transcript.unlink()
@@ -1725,6 +1725,42 @@ def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
     assert result["context"]["tokens"] is None
     assert result["context"]["ceiling"] == 1_000_000
     assert result["context"]["compaction_risk"] == "unknown"
+
+
+def test_pi_context_includes_output_and_subsequent_messages(pi_context):
+    actor, paseo, _, transcript, source, header = pi_context
+    measured = _pi_assistant("m1", None, {"input": 700_000, "output": 200_000})
+    user_followup = {"type": "message", "id": "u1", "parentId": "m1", "message": {
+        "role": "user", "content": "x" * 4_000,
+    }}
+    failed_followup = _pi_assistant("f1", "u1", {"input": 950_000}, stop="error")
+    transcript.write_bytes(_pi_rows(header, measured, user_followup, failed_followup))
+    expected_added = (len(_pi_rows(user_followup)) + 3) // 4
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (
+        900_000 + expected_added, 1_000_000,
+    )
+
+
+@pytest.mark.parametrize("after_measured", [True, False])
+def test_pi_context_edit_fails_closed_when_unmeasured(pi_context, after_measured):
+    actor, paseo, _, transcript, source, header = pi_context
+    if after_measured:
+        rows = [
+            header,
+            _pi_assistant("m1", None, {"input": 200_000, "output": 10_000}),
+            {"type": "context_edit", "id": "e1", "parentId": "m1", "targetId": "m1", "replacement": None},
+        ]
+        expected = (None, 1_000_000)
+    else:
+        rows = [
+            header,
+            _pi_assistant("m1", None, {"input": 200_000, "output": 10_000}),
+            {"type": "context_edit", "id": "e1", "parentId": "m1", "targetId": "m1", "replacement": None},
+            _pi_assistant("m2", "e1", {"input": 50_000, "output": 5_000}),
+        ]
+        expected = (55_000, 1_000_000)
+    transcript.write_bytes(_pi_rows(*rows))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == expected
 
 
 def test_pi_byte_estimate_includes_retained_branch_suffix(pi_context):
