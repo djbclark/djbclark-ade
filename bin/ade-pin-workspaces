@@ -3,7 +3,9 @@
 
   ade-pin-workspaces pin [--check]
 
-Skips background, archiving, archived and registered WORKER windows.
+Skips background, archiving, archived, and WORKER windows (identified from
+structured registry boxes including legacy ID-only entries and persisted
+worker/child agent records; display titles are never used as metadata).
 Already pinned windows are left alone. --check (or --dry-run) reports targets
 without writing. --unpin selects eligible windows that are already pinned.
 
@@ -19,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -61,6 +64,9 @@ def pin_legacy(args: list[str]) -> int:
         return 1
 
 
+MAX_AGENT_RECORD_BYTES = 262_144
+
+
 def effective_name(workspace: dict) -> str:
     title = workspace.get("title")
     if isinstance(title, str):
@@ -69,11 +75,106 @@ def effective_name(workspace: dict) -> str:
     return name if isinstance(name, str) else ""
 
 
-def is_excluded_workspace(workspace: dict, registered: dict[str, dict]) -> bool:
-    """Skip registered worker boxes using their structured workspace ID."""
+def _is_worker_agent_record(record: dict) -> bool:
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    box = labels.get("ade.box")
+    if isinstance(box, str):
+        upper = box.strip().upper()
+        if upper in ("LEAD", "OTHER"):
+            return False
+        if upper == "WORKER":
+            return True
+    placement = labels.get("ade.placement")
+    if isinstance(placement, str) and placement.strip().lower() in ("main", "other"):
+        return False
+    if wsn.is_watcher_role(labels.get("ade.role")):
+        return False
+    if labels.get("ade.lead") or labels.get("paseo.parent-agent-id") or record.get("parentAgentId"):
+        return True
+    if labels.get("baton-writer") or labels.get("herald.role"):
+        return True
+    return False
+
+
+def load_workspace_agent_classes(paseo_home: Path | None = None) -> dict[str, str]:
+    """Classify workspaces as WORKER or NON_WORKER from Paseo's persisted agent records."""
+    home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    agents_dir = home / "agents"
+    try:
+        if agents_dir.is_symlink() or not agents_dir.is_dir():
+            return {}
+        projects = sorted(agents_dir.iterdir())
+    except OSError:
+        return {}
+    by_ws_live: dict[str, list[bool]] = {}
+    by_ws_all: dict[str, list[bool]] = {}
+    for proj in projects:
+        try:
+            if proj.is_symlink() or not proj.is_dir():
+                continue
+            files = sorted(proj.iterdir())
+        except OSError:
+            continue
+        for path in files:
+            if path.suffix != ".json":
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_AGENT_RECORD_BYTES:
+                    continue
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(MAX_AGENT_RECORD_BYTES + 1)
+                if len(raw) > MAX_AGENT_RECORD_BYTES:
+                    continue
+                rec = json.loads(raw.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if not isinstance(rec, dict):
+                continue
+            wid = rec.get("workspaceId")
+            if not isinstance(wid, str) or not wid:
+                continue
+            is_worker = _is_worker_agent_record(rec)
+            by_ws_all.setdefault(wid, []).append(is_worker)
+            if not rec.get("archivedAt"):
+                by_ws_live.setdefault(wid, []).append(is_worker)
+    out: dict[str, str] = {}
+    for wid, all_flags in by_ws_all.items():
+        flags = by_ws_live.get(wid) or all_flags
+        out[wid] = "WORKER" if (flags and all(flags)) else "NON_WORKER"
+    return out
+
+
+def is_excluded_workspace(
+    workspace: dict,
+    registered: dict[str, dict],
+    agent_classes: dict[str, str] | None = None,
+) -> bool:
+    """Never pin worker or retired workspaces: check structured registry boxes
+    (including legacy ID-only entries) and persisted worker/child agent records."""
     wid = workspace.get("id") or workspace.get("workspaceId")
-    meta = registered.get(wid) if isinstance(wid, str) else None
-    return isinstance(meta, dict) and meta.get("box") == "WORKER"
+    if isinstance(wid, str) and wid in registered:
+        meta = registered.get(wid)
+        box = meta.get("box") if isinstance(meta, dict) else None
+        if box in ("LEAD", "OTHER"):
+            return False
+        # Explicit box == "WORKER" OR legacy ID-only `.windows.json` entry (box is None: always a worker box).
+        return True
+    if isinstance(wid, str) and agent_classes:
+        agent_cls = agent_classes.get(wid)
+        if agent_cls == "WORKER":
+            return True
+        if agent_cls == "NON_WORKER":
+            return False
+    return False
 
 
 class PinUnavailable(pc.DaemonError):
@@ -117,11 +218,12 @@ def pin_cli(workspace_id: str, pinned: bool) -> None:
 
 def pin_workspaces(client: pc.PaseoClient, *, check: bool, pinned: bool, backend: str, args: list[str]) -> int:
     registered = wsn.all_registered_windows()
+    agent_classes = load_workspace_agent_classes()
     targets = [
         workspace
         for workspace in client.list_workspaces(include_pin_state=True)
         if not (workspace.get("background") or workspace.get("archivingAt") or workspace.get("archivedAt"))
-        and not is_excluded_workspace(workspace, registered)
+        and not is_excluded_workspace(workspace, registered, agent_classes)
     ]
     todo = [workspace for workspace in targets if bool(workspace.get("pinnedAt")) != pinned]
     action = "pin" if pinned else "unpin"

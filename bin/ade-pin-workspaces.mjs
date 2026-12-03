@@ -11,7 +11,7 @@
 //
 // Registry boxes and daemon archive/background flags govern pinning.
 import { pathToFileURL } from "node:url";
-import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -134,8 +134,93 @@ function loadRegisteredBoxes() {
   return out;
 }
 
+const WATCHER_ROLES = new Set(["watch-all", "watcher", "load-watch", "load_watch", "load-watcher", "controller", "operator"]);
+const MAX_AGENT_RECORD_BYTES = 262_144;
+
+function isWorkerAgentRecord(rec) {
+  const labels = rec && typeof rec.labels === "object" && rec.labels && !Array.isArray(rec.labels) ? rec.labels : {};
+  if (typeof labels["ade.box"] === "string") {
+    const upper = labels["ade.box"].trim().toUpperCase();
+    if (upper === "LEAD" || upper === "OTHER") return false;
+    if (upper === "WORKER") return true;
+  }
+  if (typeof labels["ade.placement"] === "string") {
+    const placement = labels["ade.placement"].trim().toLowerCase();
+    if (placement === "main" || placement === "other") return false;
+  }
+  if (typeof labels["ade.role"] === "string" && WATCHER_ROLES.has(labels["ade.role"].trim().toLowerCase())) return false;
+  if (labels["ade.lead"] || labels["paseo.parent-agent-id"] || rec.parentAgentId) return true;
+  if (labels["baton-writer"] || labels["herald.role"]) return true;
+  return false;
+}
+
+function loadWorkspaceAgentClasses() {
+  const paseoHome = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
+  const agentsDir = path.join(paseoHome, "agents");
+  const byWsLive = new Map();
+  const byWsAll = new Map();
+  let projects = [];
+  let agentsReal;
+  try {
+    if (lstatSync(agentsDir).isSymbolicLink()) return new Map();
+    agentsReal = realpathSync(agentsDir);
+    projects = readdirSync(agentsReal).sort();
+  } catch {
+    return new Map();
+  }
+  for (const proj of projects) {
+    const projDir = path.join(agentsReal, proj);
+    let projReal;
+    let files = [];
+    try {
+      if (lstatSync(projDir).isSymbolicLink()) continue;
+      projReal = realpathSync(projDir);
+      if (path.dirname(projReal) !== agentsReal) continue;
+      files = readdirSync(projReal).filter((f) => f.endsWith(".json")).sort();
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        const text = readRegularUtf8(path.join(projReal, f), projReal);
+        if (Buffer.byteLength(text, "utf8") > MAX_AGENT_RECORD_BYTES) continue;
+        const rec = JSON.parse(text);
+        if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+        const wid = rec.workspaceId;
+        if (typeof wid !== "string" || !wid) continue;
+        const worker = isWorkerAgentRecord(rec);
+        if (!byWsAll.has(wid)) byWsAll.set(wid, []);
+        byWsAll.get(wid).push(worker);
+        if (!rec.archivedAt) {
+          if (!byWsLive.has(wid)) byWsLive.set(wid, []);
+          byWsLive.get(wid).push(worker);
+        }
+      } catch {
+        // skip unreadable or malformed agent records
+      }
+    }
+  }
+  const out = new Map();
+  for (const [wid, allFlags] of byWsAll.entries()) {
+    const flags = byWsLive.get(wid) || allFlags;
+    out.set(wid, flags.length > 0 && flags.every(Boolean) ? "WORKER" : "NON_WORKER");
+  }
+  return out;
+}
+
 const effectiveName = (w) => typeof w.title === "string" ? w.title : typeof w.name === "string" ? w.name : "";
-const isExcluded = (w, boxes) => boxes.get(w.id || w.workspaceId) === "WORKER";
+function isExcluded(w, boxes, agentClasses) {
+  const wid = w.id || w.workspaceId;
+  if (typeof wid === "string" && boxes.has(wid)) {
+    const box = boxes.get(wid);
+    if (box === "LEAD" || box === "OTHER") return false;
+    return true;
+  }
+  if (typeof wid === "string" && agentClasses?.has(wid)) {
+    return agentClasses.get(wid) === "WORKER";
+  }
+  return false;
+}
 
 let client;
 let code = 1;
@@ -149,10 +234,11 @@ async function work() {
     return 1;
   }
   const boxes = loadRegisteredBoxes();
+  const agentClasses = loadWorkspaceAgentClasses();
   const ws = await client.fetchWorkspaces({});
   const entries = Array.isArray(ws?.entries) ? ws.entries : [];
   const targets = entries.filter((w) =>
-    !w.background && !w.archivingAt && !w.archivedAt && !isExcluded(w, boxes));
+    !w.background && !w.archivingAt && !w.archivedAt && !isExcluded(w, boxes, agentClasses));
   const todo = targets.filter((w) => Boolean(w.pinnedAt) !== desired);
   if (check) {
     for (const w of targets) {
