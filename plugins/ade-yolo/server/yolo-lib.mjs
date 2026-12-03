@@ -179,11 +179,11 @@ export function assertResumeIdentity(snapshot, request) {
 
 /**
  * Open of an attach-only provider (resume, refresh or import). An import has no agent record yet, so no snapshot is
- * readable: that alone is allowed (reason "import" only), for this provider set only. Wherever a snapshot IS readable, identity is still checked.
+ * readable: only an unstamped import can continue without one. Wherever a snapshot IS readable, identity is still checked.
  */
 export function assertAttachOnlyOpen(snapshot, request, log = () => {}) {
   // Only an import may lack a snapshot (no agent record yet); a resume or refresh needs one, as for any provider.
-  if (snapshot || request.reason !== "import") assertResumeIdentity(snapshot, request);
+  if (snapshot || request.reason !== "import" || !isLegacyAgent(undefined, request)) assertResumeIdentity(snapshot, request);
   log(`ade-yolo: ${providerId(request.provider)}: open ${ATTACH_ONLY_NOTE} (${snapshot ? "snapshot identity verified" : "no snapshot readable"})`);
 }
 

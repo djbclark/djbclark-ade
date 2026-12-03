@@ -391,3 +391,44 @@ test("agent.open.before injects ADE_REF_BOT for user-facing interactive opens an
     assert.equal(out, undefined, JSON.stringify({ reqExtra, snapExtra }));
   }
 });
+
+test("open hook allows unstamped imports before the agent snapshot exists", async () => {
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, hook) { hooks[name] = hook; return () => {}; } });
+  const logs = [];
+  const logger = { warn: message => logs.push(message) };
+  for (const refresh of [async () => ({ agent: undefined }), async () => { throw new Error("not found"); }]) {
+    const paseo = {
+      agents: { ref: () => ({ refresh }) },
+      providers: { snapshot: async () => assert.fail("import consulted the provider catalog") },
+    };
+    for (const provider of ["claude", "codex", "pi", "antigravity"]) {
+      const request = { agentId: "a", provider, reason: "import", purpose: "interactive", metadata: {} };
+      const patch = await hooks["agent.open.before"]({ request }, { paseo, logger });
+      assert.deepEqual(patch, { ...request, env: { ADE_REF_BOT: provider.toUpperCase() } });
+      assert.match(logs.at(-1), /unpersisted legacy import allowed without mode mutation/);
+    }
+  }
+  assert.equal(logs.length, 8);
+});
+
+test("open hook limits the missing-snapshot allowance to unstamped non-retired imports", async () => {
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, hook) { hooks[name] = hook; return () => {}; } });
+  const open = hooks["agent.open.before"];
+  const request = { agentId: "a", provider: "claude", reason: "import", purpose: "interactive", metadata: {} };
+  const identityError = /ade-yolo: resume identity\/readback unavailable/;
+  for (const refresh of [async () => ({ agent: undefined }), async () => { throw new Error("not found"); }]) {
+    const paseo = { agents: { ref: () => ({ refresh }) } };
+    for (const reason of ["resume", "refresh"]) {
+      await assert.rejects(open({ request: { ...request, reason } }, { paseo }), identityError);
+    }
+    for (const provider of ["claude", "herdr-pi"]) {
+      const stamped = { ...request, provider, metadata: { "ade-yolo.applied": "1" } };
+      await assert.rejects(open({ request: stamped }, { paseo }), identityError);
+    }
+    await assert.rejects(open({ request: { ...request, provider: "omp" } }, { paseo }), /retired/);
+  }
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { id: "b", provider: "claude" } }) }) } };
+  await assert.rejects(open({ request }, { paseo }), identityError);
+});

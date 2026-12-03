@@ -267,25 +267,51 @@ def resolve_paseo_home(paseo_home: Optional[Path] = None, env: Optional[Mapping[
     return Path(raw).expanduser() if raw else Path.home() / ".paseo"
 
 
+def _live_pid_listen(home: Path) -> Optional[DaemonTarget]:
+    """Read daemon-owned runtime state from the same trusted home as config and credentials."""
+    raw = _read_bounded_regular(home / "paseo.pid", MAX_CONFIG_BYTES)
+    if raw is None:
+        return None
+    try:
+        record = json.loads(raw.decode("utf-8"))
+        if not isinstance(record, dict):
+            return None
+        pid, listen = record.get("pid"), record.get("listen")
+        if type(pid) is not int or pid <= 0 or not isinstance(listen, str):
+            return None
+        target = _parse_listen_string(listen)
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass  # The process exists under a different user.
+        return target
+    except (ValueError, RecursionError, DaemonError, OSError, OverflowError):
+        return None
+
+
 def discover_daemon_target(
     url: Optional[str] = None,
     paseo_home: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> DaemonTarget:
-    """Resolve the local Paseo daemon target from explicit URL, ADE_PASEO_URL, or ~/.paseo/config.json."""
+    """Resolve the local Paseo daemon target from explicit URL, environment, live PID file, or config."""
     e = os.environ if env is None else env
     explicit = url if url is not None else (e.get(ENV_DAEMON_URL) or "").strip()
     if explicit:
         return parse_daemon_url(explicit)
     home = resolve_paseo_home(paseo_home, e)
+    live_target = _live_pid_listen(home)
+    if live_target is not None:
+        return live_target
     raw_cfg = _read_bounded_regular(home / "config.json", MAX_CONFIG_BYTES)
     if raw_cfg is not None:
         try:
             cfg = json.loads(raw_cfg.decode("utf-8"))
-            listen = (cfg.get("daemon") or {}).get("listen") if isinstance(cfg, dict) else None
+            daemon = cfg.get("daemon") if isinstance(cfg, dict) else None
+            listen = daemon.get("listen") if isinstance(daemon, dict) else None
             if isinstance(listen, str) and listen.strip():
                 return _parse_listen_string(listen)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError, DaemonError):
             pass
     return _parse_listen_string(DEFAULT_LISTEN)
 
