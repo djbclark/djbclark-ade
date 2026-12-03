@@ -102,7 +102,7 @@ class Audit:
         if data is None:
             status, stdout, stderr = git_metadata(git, self.env)
         else:
-            result = subprocess.run(git, input=data, capture_output=True, timeout=30, env=self.env)
+            result = subprocess.run(git, input=data, capture_output=True, timeout=30, env=self.env, check=False)
             status, stdout, stderr = result.returncode, result.stdout, result.stderr
         if status:
             raise ValueError(f"git {args[0]} failed ({status}): {os.fsdecode(stderr[:500]).strip()}")
@@ -193,7 +193,8 @@ class Audit:
             small = []
             if len(info) != len(batch):
                 raise ValueError("incomplete Git object metadata")
-            for oid, line in zip(batch, info):
+            for index, line in enumerate(info):
+                oid = batch[index]
                 name, kind, size = line.decode("ascii").split()
                 if name != oid or kind != "blob":
                     raise ValueError(f"expected a local blob for {oid}")
