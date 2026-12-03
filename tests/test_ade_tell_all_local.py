@@ -893,3 +893,29 @@ def test_transfer_plan_ignores_display_names_for_selection_and_box(monkeypatch, 
     assert manifest["workspaces"][0]["repo"] == "real-repo"
     with pytest.raises(ValueError, match="no eligible workspace matched the transfer selection"):
         tell.transfer_plan(plan_args(tmp_path, "--repo", "wrong-repo"), client)
+
+
+def test_scoped_quiet_excludes_active_caller_in_scope(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    lead_window = window(1, target_dir, "LEAD repo")
+    caller_lead = transfer_agent(1, lead_window, status="running", labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    worker = transfer_agent(5, lead_window, status="running", labels={"ade.lead": CALLER})
+    clock = Clock()
+    client = TransferDaemon("source", [lead_window], [caller_lead, worker])
+    session = monitor(client, clock, ("quiet", "--lead", CALLER))
+    monkeypatch.setattr(tell, "writer_status", lambda windows: {"complete": True, "active": []})
+
+    def tick(now):
+        if now == 1:
+            worker["status"] = "idle"
+
+    clock.on_tick = tick
+    assert perform(session, tmp_path) == 0
+    report = json.loads((tmp_path / tell.LATEST).read_text())
+    assert report["complete"] is True
+    assert report["running"] == []

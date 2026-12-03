@@ -1350,19 +1350,18 @@ class Monitor:
     def refresh(self):
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
-        self.running = {ident for ident in self.snapshot.agents if
-                        ident != caller and self.snapshot.status(ident) in ACTIVE}
         scoped = bool(self.args.lead)
         config = (ade_coord.config() or {}) if scoped else coordination()
         assignments = assignment_owners(config)
         if scoped:
             scope, _, _, _, windows, _ = select_transfer(
                 self.snapshot.windows, self.snapshot.agents, config, leads=self.args.lead)
-            self.running = {ident for ident in scope if self.snapshot.status(ident) in ACTIVE}
             self.writer_windows = [self.snapshot.windows[wid] for wid in sorted(windows)]
         else:
             scope = self.snapshot.agents.keys()
-        self.required.update(self.running - {caller})
+        self.running = {ident for ident in scope if
+                        ident != caller and self.snapshot.status(ident) in ACTIVE}
+        self.required.update(self.running)
         if self.args.quiet:
             for worker, owner in assignments.items():
                 if worker != caller and worker in scope and owner in scope and self.snapshot.status(owner) in LIVE:
