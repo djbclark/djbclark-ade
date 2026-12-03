@@ -8,6 +8,14 @@ import time
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def isolate_coordination(tmp_path, monkeypatch):
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "no-watcher"))
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 import ade_claims  # noqa: E402 - the claims registry the tidy script reads (ADE_STATE_DIR)
@@ -89,7 +97,7 @@ class Env:
         self.window(W_USER, "scratch", str(self.repo))
 
     def window(self, wid, name, cwd=None, project="myrepo", isolation="local"):
-        self.data["workspaces"].append({"workspaceId": wid, "project": project, "name": name, "isolation": isolation,
+        self.data["workspaces"].append({"workspaceId": wid, "project": project, "name": name, "isolation": isolation, "pinnedAt": None,
                                         "cwd": cwd or str(self.tmp / "elsewhere" if project != "myrepo" else self.repo)})
 
     def record(self, aid, wks, lead=LEAD, archived=True):
@@ -162,7 +170,7 @@ def test_observe_changes_nothing_and_classifies(env):
     env.worker(1, text="BLOCKED: which branch?")
     env.worker(2, lead=OTHER_LEAD)
     env.agent("00000003-0000-0000-0000-000000000000", W_USER, "my own session")
-    env.agent("00000004-0000-0000-0000-000000000000", W_USER, "[Handoff writer]")
+    env.agent("00000004-0000-0000-0000-000000000000", W_USER, "renamed helper", labels={"baton-writer": "1"})
     env.window("wks_elsewhere", "other project", project="other")
     env.agent("00000005-0000-0000-0000-000000000000", "wks_elsewhere", "elsewhere", cwd=env.tmp)  # outside the repo: not listed
     p = env.plan()
@@ -374,6 +382,7 @@ def test_window_with_terminal_or_foreign_agent_not_archived(env):
     env.window(W_EMPTY, "master")
     env.record("0000000f-0000-0000-0000-000000000000", W_EMPTY)
     env.data["terminals"] = {W_EMPTY: [{"id": "t1"}]}
+    registry(env, LEAD, [W_WORK])
     env.agent("00000009-0000-0000-0000-000000000000", W_USER, "another repo's agent", cwd=env.tmp,
               labels={})  # in W_USER (project=myrepo) so it is in scope; also keeps W_USER occupied
     r = env.run(apply=True)
@@ -631,10 +640,10 @@ def test_report_symlink_inside_the_reports_folder_is_refused(env):
 
 # ---- after the ws-naming rebase: ade-worker-run's registry and lock order ----------------------------------------
 
-def registry(env, lead, wids):
+def registry(env, lead, wids, entries=None):
     d = Path(os.environ["ADE_WORKER_RUN_STATE"])
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"{lead}.windows.json").write_text(json.dumps({"windows": wids}))
+    (d / f"{lead}.windows.json").write_text(json.dumps({"windows": wids, **({"entries": entries} if entries else {})}))
 
 
 def test_registered_empty_window_is_ours_and_archived(env):
@@ -668,12 +677,11 @@ def test_unreadable_registry_stops_the_run(env):
     assert env.mutating() == []
 
 
-def test_renaming_my_legacy_window_records_it_in_the_registry(env):
+def test_renaming_legacy_template_does_not_create_registry_ownership(env):
     env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
     env.worker(1, text="BLOCKED: x")                                           # keeps W_WORK occupied by this lead's worker
     assert env.run(apply=True).returncode == 0
-    reg = json.loads((Path(os.environ["ADE_WORKER_RUN_STATE"]) / f"{LEAD}.windows.json").read_text())
-    assert W_WORK in reg["windows"]
+    assert not (Path(os.environ["ADE_WORKER_RUN_STATE"]) / f"{LEAD}.windows.json").exists()
     names = {w["workspaceId"]: w["name"] for w in json.loads(env.data_path.read_text())["workspaces"]}
     assert names[W_WORK].startswith("WORKER myrepo (")
 
@@ -731,19 +739,13 @@ def test_plain_reply_to_the_ack_does_not_block_archive_or_trigger_a_ping(env):
     assert p["send"] == []
 
 
-def test_legacy_rename_registers_before_renaming(env):
-    d = Path(os.environ["ADE_WORKER_RUN_STATE"])
-    d.mkdir(parents=True, exist_ok=True)
-    for n in (f"{LEAD}.lock", "_global.lock"):
-        (d / n).write_text("")
+def test_user_title_source_locks_an_ade_template_title(env):
     env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
-    env.worker(1, text="BLOCKED: x")                                           # W_WORK is this lead's legacy-named window
-    d.chmod(0o500)                                                             # the registry cannot be written
-    try:
-        r = env.run(apply=True)
-    finally:
-        d.chmod(0o700)
-    assert r.returncode == 0, r.stderr
+    env.worker(1, "running")
+    window = next(w for w in env.data["workspaces"] if w["workspaceId"] == W_WORK)
+    window["titleSource"] = "user"
+    assert {r["windowId"] for r in env.plan()["rename_skipped"]} == {W_WORK}
+    assert env.run(apply=True).returncode == 0
     assert not [c for c in env.calls() if c[:2] == ["workspace", "rename"] and c[2] == W_WORK]
 
 
@@ -970,6 +972,7 @@ def test_old_kind_window_names_are_renamed_to_the_current_kinds(env):
 
 def test_old_main_window_is_never_archived_even_with_no_agents(env):
     env.window(W_EMPTY, "MAIN myrepo (Wave 5)")
+    registry(env, LEAD, [W_EMPTY], {W_EMPTY: {"box": "LEAD"}})
     env.record("0000000b-0000-0000-0000-000000000000", W_EMPTY)
     p = env.plan()
     assert W_EMPTY not in [w["windowId"] for w in p["archive_windows"]]
@@ -983,6 +986,7 @@ def test_second_worker_window_is_extra_and_archived_when_empty(env):
     env.worker(1, "running")
     env.worker(2, "running")                                                    # the keeper: most live agents
     env.window(W_EMPTY, "WORKER myrepo (Wave 8)")
+    registry(env, LEAD, [W_EMPTY], {W_EMPTY: {"box": "WORKER"}})
     env.record("0000000b-0000-0000-0000-000000000000", W_EMPTY)                 # only this lead's archived worker ever lived there
     p = env.plan()
     ex = {e["windowId"]: e for e in p["extra_windows"]}
@@ -1009,6 +1013,7 @@ def test_dry_run_archives_nothing_and_lists_section_h(env):
     rename_window(env, W_WORK, "WORKER myrepo (Wave 7)")
     env.worker(1, "running")
     env.window(W_EMPTY, "WORKER myrepo (Wave 8)")
+    registry(env, LEAD, [W_EMPTY], {W_EMPTY: {"box": "WORKER"}})
     env.record("0000000b-0000-0000-0000-000000000000", W_EMPTY)
     r = env.run(as_json=False)
     assert r.returncode == 0, r.stderr
@@ -1048,8 +1053,8 @@ def test_predecessor_chain_window_is_ours_and_archivable(env):
     link_handoff(PRED, LEAD)
     p = env.plan()
     assert {W_EMPTY, W_OTHER} <= {w["windowId"] for w in p["archive_windows"]}
-    # three WORKER windows of the chain (the Env's own W_WORK too): the current-form name with the lowest id (W_EMPTY) is the keeper
-    assert [e["windowId"] for e in p["extra_windows"]] == [W_OTHER, W_WORK]
+    # Neither legacy title establishes a structured box or ownership.
+    assert {e["windowId"] for e in p["extra_windows"]} == {W_EMPTY, W_OTHER}
     assert env.run(apply=True).returncode == 0
     assert {W_EMPTY, W_OTHER} <= archived_windows(env) and W_MAIN not in archived_windows(env)
     link_handoff(PRED, LEAD, status="pending")                                  # a handoff that did not complete is no succession
@@ -1139,7 +1144,7 @@ def test_window_named_outside_the_scheme_is_extra_with_no_box_but_the_leads_own_
     env.record("0000000b-0000-0000-0000-000000000000", W_EMPTY)                 # ours (labelled), empty
     p = env.plan()
     ex = {e["windowId"]: e for e in p["extra_windows"]}
-    assert set(ex) == {W_EMPTY} and ex[W_EMPTY]["box"] is None and ex[W_EMPTY]["why"] == "named outside the scheme"
+    assert set(ex) == {W_EMPTY} and ex[W_EMPTY]["box"] is None and ex[W_EMPTY]["why"] == "no structured box"
     assert ex[W_EMPTY]["archive"] is True
     assert env.run(apply=True).returncode == 0
     assert W_EMPTY in archived_windows(env) and W_MAIN not in archived_windows(env)
@@ -1160,8 +1165,8 @@ def test_work_option_accepts_the_new_kinds_and_refuses_the_old(env):
     env.worker(1, "running")
     env.agent("00000003-0000-0000-0000-000000000000", W_USER, "operator session")
     p = env.plan("--work", "LEAD=Wave 9", "--work", "WORKER=Hotfix", "--work", "OTHER=Probe")
-    assert {r["windowId"]: r["to"] for r in p["renames"]} == {
-        W_MAIN: "LEAD myrepo (Wave 9)", W_WORK: "WORKER myrepo (Hotfix)", W_USER: "OTHER myrepo (Probe)"}
+    assert not p["renames"]
+    assert {r["windowId"] for r in p["rename_skipped"]} == {W_MAIN, W_WORK, W_USER}
     r = env.run("--work", "MAIN=Wave 9")
     assert r.returncode == 1 and "--work wants KIND=TEXT" in r.stderr
     assert env.mutating() == []
@@ -1253,21 +1258,10 @@ def test_missing_claims_dir_is_no_claims_and_the_apply_archives_as_before(env):
     assert archived_agents(env) == {W1}
 
 
-def test_legacy_window_of_a_predecessor_is_registered_then_renamed(env):
-    """A3: `workers <middle> <predecessor id>` of a completed self-handoff chain: ownership is recorded under the successor
-    before the predecessor's id leaves the name."""
-    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
-    rename_window(env, W_WORK, "workers myrepo Wave 7 " + PRED)
-    env.worker(1, text="BLOCKED: x")                                            # this lead's worker keeps the window occupied
-    p = env.plan()                                                              # no completed handoff yet: another lead's window
-    assert not any(r["windowId"] == W_WORK for r in p["renames"])
+def test_legacy_title_does_not_establish_window_ownership(env):
+    env.window(W_EMPTY, "workers myrepo Wave 7 " + PRED)
     link_handoff(PRED, LEAD)
-    assert [r["to"] for r in env.plan()["renames"] if r["windowId"] == W_WORK] == ["WORKER myrepo (Wave 7)"]
-    r = env.run(apply=True)
-    assert r.returncode == 0, r.stderr
-    assert ["workspace", "rename", W_WORK, "WORKER myrepo (Wave 7)"] in env.calls()
-    reg = json.loads((Path(os.environ["ADE_WORKER_RUN_STATE"]) / f"{LEAD}.windows.json").read_text())
-    assert W_WORK in reg["windows"]
+    assert W_EMPTY not in {w["windowId"] for w in env.plan()["archive_windows"]}
 
 
 @pytest.mark.parametrize("also_current_leads", [False, True])
@@ -1350,7 +1344,7 @@ class NoPathIdleEnv:
 
     def window(self, wid: str, name: str, isolation: str = "local") -> None:
         self.data["workspaces"].append({"workspaceId": wid, "project": "myrepo", "name": name,
-                                        "isolation": isolation, "cwd": str(self.repo)})
+                                        "isolation": isolation, "pinnedAt": None, "cwd": str(self.repo)})
 
     def agent(self, aid: str, wks: str, name: str, status: str = "idle", labels: dict | None = None,
               hours_ago: float = 5.0, text: str = "finished task", tags: list[str] | None = None,
@@ -1479,21 +1473,21 @@ def test_idle_hours_excludes_all_unsafe_and_non_own_agents_and_apply_archives_on
         os.utime(q, (old_t, old_t))
 
     p = json.loads(e.run("--idle-hours", "4", as_json=True).stdout)
-    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, safe_slice}
+    assert {x["agent"] for x in p["idle_hibernate"]} == {safe_adhoc, safe_slice, title_watcher}
     assert {x["agent"] for x in p["idle_operator_candidates"]} == {op_id, other_id}
     skipped = {x["agent"]: x["reason"] for x in p["idle_skipped"]}
     assert skipped[running_id] == "running"
     assert skipped[permit_id] == "permission-pending"
     assert skipped[lw_watcher] == "standing-watcher"
     assert skipped[role_watcher] == "standing-watcher"
-    assert skipped[title_watcher] == "standing-watcher"
+    assert title_watcher not in skipped
     assert skipped[working_stub] == "unreported-work"
     assert skipped[missing_rep] == "missing-report"
     assert skipped[unacked_rep] == "unacked-work"
 
     r_apply = e.run("--idle-hours", "4", apply=True, as_json=False)
     assert r_apply.returncode == 0, r_apply.stderr
-    assert e.archived_agents() == {safe_adhoc, safe_slice}
+    assert e.archived_agents() == {safe_adhoc, safe_slice, title_watcher}
     # Never passes --force to `paseo agent archive`
     assert all("--force" not in c for c in e.calls() if c[:2] == ["agent", "archive"])
     assert f"idle-hibernate {safe_adhoc} archived" in r_apply.stdout
@@ -1686,9 +1680,9 @@ def test_q126_human_renamed_windows_and_tabs_keep_structured_classification_and_
     e = NoPathIdleEnv(tmp_path, monkeypatch)
     # Replace default windows with arbitrary human names
     e.data["workspaces"] = [
-        {"workspaceId": W_MAIN, "project": "myrepo", "name": "Daniel debugging Venice", "isolation": "local", "cwd": str(e.repo)},
-        {"workspaceId": W_WORK, "project": "myrepo", "name": "My custom worker window", "isolation": "local", "cwd": str(e.repo)},
-        {"workspaceId": W_EMPTY, "project": "myrepo", "name": "Old scratch worker", "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": W_MAIN, "project": "myrepo", "name": "Daniel debugging Venice", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": W_WORK, "project": "myrepo", "name": "My custom worker window", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": W_EMPTY, "project": "myrepo", "name": "Old scratch worker", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
     ]
     # Register W_WORK (occupied) and W_EMPTY (empty, second WORKER box) in structured registry
     wr_dir = Path(os.environ["ADE_WORKER_RUN_STATE"])
@@ -1719,10 +1713,7 @@ def test_q126_human_renamed_windows_and_tabs_keep_structured_classification_and_
     # LEAD window is NEVER in archive_windows even though its name has no `LEAD ` prefix.
     arch_wins = {w["windowId"] for w in p["archive_windows"]}
     assert W_MAIN not in arch_wins and W_EMPTY in arch_wins
-    # Proposed human-readable display renames restore clear beginnings (`LEAD myrepo (...)`, `WORKER myrepo (...)`).
-    renames = {r["windowId"]: r["to"] for r in p["renames"]}
-    assert renames[W_MAIN] == "LEAD myrepo (My custom tab)"
-    assert renames[W_WORK] == "WORKER myrepo (Wave 9)"
+    assert {r["windowId"] for r in p["rename_skipped"]} >= {W_MAIN, W_WORK}
 
 
 def test_q126_round2_foreign_interactive_worker_chain_lead_veto_and_label_beats_title(tmp_path: Path, monkeypatch) -> None:
@@ -1769,10 +1760,10 @@ def test_q126_round2_foreign_interactive_worker_chain_lead_veto_and_label_beats_
     }), encoding="utf-8")
 
     e.data["workspaces"] = [
-        {"workspaceId": W_MAIN, "project": "myrepo", "name": "LEAD myrepo (Wave 9)", "isolation": "local", "cwd": str(e.repo)},
-        {"workspaceId": w_pred_lead, "project": "myrepo", "name": "Daniel old lead notes", "isolation": "local", "cwd": str(e.repo)},
-        {"workspaceId": w_foreign_box, "project": "myrepo", "name": "Custom foreign box", "isolation": "local", "cwd": str(e.repo)},
-        {"workspaceId": w_title_clash, "project": "myrepo", "name": "OTHER myrepo (notes)", "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": W_MAIN, "project": "myrepo", "name": "LEAD myrepo (Wave 9)", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": w_pred_lead, "project": "myrepo", "name": "Daniel old lead notes", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": w_foreign_box, "project": "myrepo", "name": "Custom foreign box", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
+        {"workspaceId": w_title_clash, "project": "myrepo", "name": "OTHER myrepo (notes)", "pinnedAt": None, "isolation": "local", "cwd": str(e.repo)},
     ]
     e.agent(LEAD, W_MAIN, "LEAD myrepo", status="running", labels={"ade.role": "myrepo", "ade.box": "LEAD"})
     # Foreign interactive worker placed with ade.box=LEAD + ade.placement=main alongside an unlabelled operator tab.
@@ -1799,3 +1790,39 @@ def test_q126_round2_foreign_interactive_worker_chain_lead_veto_and_label_beats_
     # Structured ade.box=WORKER beats display title `OTHER myrepo (notes)` during rename planning.
     renames = {r["windowId"]: r["to"] for r in p["renames"]}
     assert renames[w_title_clash] == "WORKER myrepo (notes)"
+
+
+def test_pin_sweep_archives_only_clean_registered_local_non_lead_boxes(env):
+    clean = "wks_clean"
+    pinned = "wks_pinned"
+    claimed = "wks_claimed"
+    watcher = "wks_watcher"
+    for wid in (clean, pinned, claimed, watcher):
+        env.window(wid, "custom name", str(env.tmp / wid))
+        env.record("000000ab-0000-0000-0000-" + f"{len(env.data['workspaces']):012d}", wid)
+    registry(env, LEAD, [clean, pinned, claimed, watcher, W_MAIN],
+             {wid: {"box": "LEAD" if wid == W_MAIN else "WORKER"} for wid in
+              (clean, pinned, claimed, watcher, W_MAIN)})
+    claim_dir = Path(os.environ["ADE_STATE_DIR"]) / "claims"
+    claim_dir.mkdir(parents=True)
+    (claim_dir / "enrolled.json").write_text(json.dumps({
+        "path": str(env.tmp / claimed), "state": "released", "coordination": {"generation": "g"},
+    }))
+    watcher_record = next(path for path in (env.home / "agents/proj").iterdir()
+                          if json.loads(path.read_text())["workspaceId"] == watcher)
+    state = json.loads(watcher_record.read_text())
+    state["labels"]["ade.role"] = "WATCH all"
+    watcher_record.write_text(json.dumps(state))
+    # Simulate the older CLI omitting pin state; the disk registry still carries it.
+    project = env.home / "projects"
+    project.mkdir()
+    (project / "workspaces.json").write_text(json.dumps([
+        {**w, "pinnedAt": "2026-12-02T00:00:00Z" if w["workspaceId"] == pinned else None}
+        for w in env.data["workspaces"]
+    ]))
+    for w in env.data["workspaces"]:
+        w.pop("pinnedAt")
+    env.data_path.write_text(json.dumps(env.data))
+    run = subprocess.run([str(SCRIPT), "sweep-empty", "--apply"], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert archived_windows(env) == {clean}

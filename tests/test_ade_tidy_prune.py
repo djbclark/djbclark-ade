@@ -11,6 +11,14 @@ import sys
 import time
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_coordination(tmp_path, monkeypatch):
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "no-watcher"))
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
+
 import signal
 
 ROOT = Path(__file__).resolve().parents[1]

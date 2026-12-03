@@ -11,6 +11,13 @@ from typing import Any
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def isolate_coordination(tmp_path, monkeypatch):
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "enrollment.json"))
+
+
 REPO = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO / "bin"
 SCRIPT = BIN_DIR / "ade-request-archive"
@@ -1222,3 +1229,99 @@ def test_bound_herdr_pi_caller_resolution_and_fail_closed_guards(tmp_path: Path)
     assert out_all["errors"] == 0
 
 
+
+
+@pytest.fixture
+def archive_coord(tmp_path, monkeypatch):
+    import sqlite3
+
+    assignment = {"recipient_role": "ops", "message_id": "complete"}
+    cfg = {"state_dir": str(tmp_path), "generation": "g", "roles": {"ops": {}},
+           "aliases": {}, "assignments": {SELF_ID: assignment}, "claims": {}}
+    role = {"state": "active", "owner": {"agent": LEAD_NEW}, "ownership_epoch": 2}
+    state = {"operations": [], "role": role, "offline": False}
+    report = {"role_id": "ops", "message_id": "complete", "payload": {"sender": SELF_ID}}
+
+    def call(command, request, *, cfg):
+        if state["offline"]:
+            raise ara.ade_coord.CoordinationError("UNKNOWN")
+        if command in ("alias get", "assignment get"):
+            return None
+        if command == "shared-operation list":
+            return state["operations"]
+        if command == "report status":
+            assert request == {"role_id": "ops", "message_id": "complete"}
+            return {"record": {"report": report}}
+        raise AssertionError(command)
+
+    monkeypatch.setattr(ara, "coordination_config", lambda: cfg)
+    monkeypatch.setattr(ara.ade_coord, "config", lambda **_: cfg)
+    monkeypatch.setattr(ara.ade_coord, "snapshot", lambda *_, **__: {"record": state["role"]})
+    monkeypatch.setattr(ara.ade_coord, "call", call)
+    db = sqlite3.connect(tmp_path / "coord.sqlite")
+    db.executescript(
+        "PRAGMA user_version=1; CREATE TABLE intake(role,id,stage,record); CREATE TABLE outbox(role,id,stage);"
+    )
+    receipt = {"revision": 8, "record": {"generation": "g", "role_id": "ops", "message_id": "complete",
+                                        "stage": "processed", "disposition": "processed"}}
+    try:
+        yield cfg, state, db, receipt
+    finally:
+        db.close()
+
+
+def test_archive_coord_requires_durable_processed_and_clean_state(tmp_path, archive_coord):
+    import sqlite3
+
+    _, state, db, receipt = archive_coord
+    with db:
+        db.execute("INSERT INTO intake VALUES ('ops','complete','ADE-inbox-recorded','{}')")
+        db.execute("INSERT INTO outbox VALUES ('ops','complete','broker-accepted')")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS durable processed receipt missing"
+    with db:
+        db.execute("INSERT INTO intake VALUES ('ops','complete','processed',?)", (json.dumps(receipt),))
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    state["operations"] = [{"record": {"state": "UNKNOWN"}}]
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS unresolved shared operation"
+    state["operations"] = [{"record": {"state": "SUCCEEDED"}}]
+    with db:
+        db.execute("UPDATE outbox SET stage='local-buffered'")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS local-buffered outbox"
+    with db:
+        db.execute("UPDATE outbox SET stage='broker-accepted'")
+    from contextlib import closing
+    with closing(sqlite3.connect(tmp_path / "wakes.sqlite")) as wakes, wakes:
+        wakes.executescript("CREATE TABLE wakes(role,status); INSERT INTO wakes VALUES ('ops','ACCEPTED_UNCONFIRMED');")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS unresolved wake"
+    state["offline"] = True
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
+
+
+def test_archive_coord_requires_role_transition_and_checks_cascades(archive_coord):
+    cfg, state, db, receipt = archive_coord
+    cfg["aliases"][SELF_ID] = "ops"
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS role needs handoff transfer, retirement or recovery proof"
+    state["role"]["handoff"] = {"quiescence": {
+        "prior_epoch": 1, "prior_owner": {"agent": SELF_ID}, "operations_reconciled": True,
+        "processes_stopped": True, "jobs_stopped": True,
+    }}
+    with db:
+        db.execute("INSERT INTO intake VALUES ('ops','complete','processed',?)", (json.dumps(receipt),))
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    del state["role"]["handoff"]
+    children = [{"id": SELF_ID, "labels": {"paseo.parent-agent-id": OTHER_ID}}]
+    # This test has no broker-side dynamic assignment for the parent.
+    assert ara.coordination_archive_reason(OTHER_ID, children).startswith("NATS cascade child")
+
+
+def test_corrupt_enrollment_keeps_archive_request_pending(tmp_path):
+    marker = Path(os.environ["ADE_COORD_ENROLLMENT_MARKER"])
+    marker.write_text("{")
+    path = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
+    fake = FakePaseo(agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID)},
+                     listed=[SELF_ID, WATCHER_ID])
+    service = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    out = service.sweep(apply=True)
+    assert out["results"][0]["reason"] == "NATS archive state unavailable or corrupt"
+    assert json.loads(path.read_text())["status"] == "pending"
+    assert not any(call[1:3] == ["agent", "archive"] for call in fake.calls)

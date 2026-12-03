@@ -21,6 +21,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ from typing import Any, Callable
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_claims  # noqa: E402
+import ade_coord  # noqa: E402
 import ade_lead_succession as succ  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -159,6 +163,224 @@ def read_regular_json(path: Path, max_bytes: int = MAX_RECORD_BYTES) -> dict[str
     return data if isinstance(data, dict) else None
 
 
+def coordination_config():
+    marker = Path(os.environ.get("ADE_COORD_ENROLLMENT_MARKER")
+                  or Path.home() / ".local/state/ade-coord/enrollment.json")
+    if os.path.lexists(marker):
+        if not ade_coord._verify_private_regular_file(marker):
+            raise ValueError("enrollment marker unreadable")
+        marker_data = read_regular_json(marker)
+        if not marker_data or not isinstance(marker_data.get("config"), str) or not marker_data["config"]:
+            raise ValueError("enrollment marker invalid")
+    cfg = ade_coord.config()
+    if cfg is None and any(os.path.lexists(path) for path in (
+        marker, marker.with_name("enrolled_registry.json"),
+    )):
+        raise ValueError("enrollment configuration unavailable")
+    return cfg
+
+
+def archive_claim_lock():
+    """Serialize the final empty-workspace check and archive with local claim writers."""
+    return ade_claims._claims_lock()
+
+
+def active_archive_claims():
+    """Read local claims, retaining enrolled projections regardless of expiry or local state."""
+    directory = ade_claims.claims_dir()
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        if os.path.lexists(directory):
+            raise ValueError("claims directory cannot be read") from None
+        return []
+    except OSError as exc:
+        raise ValueError(f"claims directory {directory} cannot be read") from exc
+    claims = []
+    for path in entries:
+        if path.suffix != ".json" or path.name.startswith("."):
+            continue
+        claim = read_regular_json(path)
+        if not claim:
+            raise ValueError(f"unreadable claim: {path.name}")
+        claim = ade_claims._sanitize(claim, path.stem)
+        if "coordination" in claim or ade_claims.claim_state_active(claim):
+            claims.append(claim)
+    return claims
+
+
+def workspace_claim_reason(cwd):
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return "workspace cwd unknown"
+    try:
+        claims = active_archive_claims()
+        resources = [claim.get("path") for claim in claims]
+        cfg = coordination_config()
+        if cfg:
+            resources.extend(p for binding in cfg["claims"].values() for p in binding["resources"])
+        root = Path(cwd).resolve()
+        for resource in resources:
+            if not isinstance(resource, str) or not os.path.isabs(resource):
+                return "claim path unknown"
+            other = Path(resource).resolve()
+            if root.is_relative_to(other) or other.is_relative_to(root):
+                return "active or enrolled claim on workspace cwd"
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return "claim or coordination registry unreadable"
+    return None
+
+
+def _archive_db(path):
+    if not ade_coord._verify_private_regular_file(path):
+        raise ValueError("coordination database unavailable")
+    return closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=3))
+
+
+def _processed_report(cfg, db, agent, role, message_id):
+    row = db.execute(
+        "SELECT record FROM intake WHERE role=? AND id=? AND stage='processed'", (role, message_id)
+    ).fetchone()
+    if row is None:
+        return False
+    receipt = json.loads(row[0])
+    rec = receipt["record"]
+    if (type(receipt["revision"]) is not int or receipt["revision"] <= 0
+            or rec["generation"] != cfg["generation"] or rec["role_id"] != role
+            or rec["message_id"] != message_id or rec["stage"] != "processed"
+            or rec["disposition"] != "processed"):
+        return False
+    report = ade_coord.call("report status", {"role_id": role, "message_id": message_id}, cfg=cfg)
+    return bool(report and report["record"]["report"]["payload"]["sender"] == agent
+                and report["record"]["report"]["message_id"] == message_id
+                and report["record"]["report"]["role_id"] == role)
+
+
+def _role_transition_proven(record, agent):
+    epoch = record["ownership_epoch"]
+    owner = record["owner"]["agent"]
+    if record["state"] == "retired":
+        proof, prior_epoch = record.get("retirement"), epoch
+    elif record["state"] == "active" and owner != agent:
+        handoff = record.get("handoff") or {}
+        proofs = (handoff.get("quiescence"), record.get("recovery"))
+        return any(p and p.get("prior_epoch") == epoch - 1 and p["prior_owner"]["agent"] == agent
+                   and p.get("operations_reconciled") is True and p.get("processes_stopped") is True
+                   and p.get("jobs_stopped") is True for p in proofs)
+    else:
+        return False
+    return bool(proof and proof["prior_owner"]["agent"] == agent and proof["prior_epoch"] == prior_epoch
+                and proof.get("operations_reconciled") is True and proof.get("processes_stopped") is True
+                and proof.get("jobs_stopped") is True)
+
+
+def coordination_archive_reason(agent, records=()):
+    """Guard native cascades as well as the directly requested archive."""
+    try:
+        cfg = coordination_config()
+        if cfg is None:
+            return None
+        children: dict[str, set[str]] = {}
+        for row in records:
+            if not isinstance(row, dict) or row.get("_bad"):
+                return "NATS archive cascade membership unknown"
+            if row.get("Archived") is True or row.get("archived") is True or row.get("archivedAt"):
+                continue
+            labels = row.get("Labels", row.get("labels")) or {}
+            parent = labels.get("paseo.parent-agent-id") or row.get("parentAgentId")
+            if parent:
+                children.setdefault(parent, set()).add(row["id"])
+        checked = set()
+        pending = [agent]
+        while pending:
+            aid = pending.pop()
+            if aid in checked:
+                continue
+            checked.add(aid)
+            if (reason := _coordinated_agent_reason(aid, cfg)):
+                return reason if aid == agent else f"NATS cascade child {aid}: {reason}"
+            pending.extend(children.get(aid, []))
+        return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError, AttributeError):
+        return "NATS archive state unavailable or corrupt"
+
+
+def _coordinated_agent_reason(agent, cfg):
+    static = ade_coord.config(include_registry=False)
+    pending = Path(cfg["state_dir"]) / "pending_assignments.json"
+    if ade_coord._verify_private_regular_file(pending):
+        rows = json.loads(pending.read_text())
+        if not isinstance(rows, list):
+            raise ValueError("invalid pending assignments")
+        if any(row["worker_id"] == agent for row in rows):
+            return "NATS assignment pending publication"
+
+    aliases = set()
+    if agent in cfg["aliases"]:
+        aliases.add(cfg["aliases"][agent])
+    for role, policy in cfg["roles"].items():
+        owners = (policy.get("owner"), (policy.get("runtime") or {}).get("owner"))
+        if any(owner and owner.get("agent") == agent for owner in owners):
+            aliases.add(role)
+    assignment = cfg["assignments"].get(agent)
+    # A projection can omit retired or revoked bindings. Query the broker before trusting
+    # a negative cache lookup, including historic assignments on currently known roles.
+    if not aliases:
+        alias = ade_coord.call("alias get", {"agent_id": agent, "include_revoked": True}, cfg=cfg)
+        if alias is not None:
+            aliases.add(alias["record"]["role_id"])
+    if assignment is None:
+        for role in cfg["roles"]:
+            bound = ade_coord.call("assignment get", {"role_id": role, "worker_id": agent,
+                                                     "include_revoked": True}, cfg=cfg)
+            if bound is not None:
+                assignment = bound["record"]
+                break
+    if not aliases and assignment is None:
+        return None
+
+    roles = set(aliases)
+    if assignment is not None:
+        roles.add(assignment["recipient_role"])
+    for role in sorted(roles):
+        current = ade_coord.snapshot(role, cfg=cfg, active=False)
+        record = current["record"]
+        if role in aliases and not _role_transition_proven(record, agent):
+            return "NATS role needs handoff transfer, retirement or recovery proof"
+        if record["state"] not in ("active", "retired"):
+            return "NATS role transition in progress"
+        operations = ade_coord.call("shared-operation list", {"role_id": role}, cfg=cfg)
+        if not isinstance(operations, list) or any(item["record"]["state"] not in ("SUCCEEDED", "NOT_APPLIED")
+                                                   for item in operations):
+            return "NATS unresolved shared operation"
+    state = Path(cfg["state_dir"])
+    wakes = state / "wakes.sqlite"
+    if ade_coord._verify_private_regular_file(wakes):
+        with _archive_db(wakes) as db:
+            if any(db.execute(
+                "SELECT 1 FROM wakes WHERE role=? AND (status IS NULL OR status NOT IN ('ACCEPTED','NOT_APPLIED')) LIMIT 1",
+                (role,),
+            ).fetchone() for role in roles):
+                return "NATS unresolved wake"
+    with _archive_db(state / "coord.sqlite") as db:
+        if db.execute("PRAGMA user_version").fetchone() != (1,):
+            raise ValueError("coordination receipt schema unknown")
+        if any(db.execute(
+            "SELECT 1 FROM outbox WHERE role=? AND (stage IS NULL OR stage!='broker-accepted') LIMIT 1", (role,)
+        ).fetchone() for role in roles):
+            return "NATS local-buffered outbox"
+        if assignment is None:
+            # Role transitions prove closure of the runtime, but do not prove processing a report.
+            return "NATS role has no exact completion receipt binding"
+        # Dynamic enrollments support newer rounds that are not enumerated by assignment get
+        # or the local registry. An older processed receipt cannot authorize the current round.
+        exact = static["assignments"].get(agent)
+        if not exact or exact.get("message_id") != assignment.get("message_id"):
+            return "NATS current assignment round cannot be verified"
+        role, msg = exact["recipient_role"], exact["message_id"]
+        if not _processed_report(cfg, db, agent, role, msg):
+            return "NATS durable processed receipt missing"
+    return None
+
 def write_atomic_json(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
     """Atomically write JSON to `path` with `mode` (default 0o600), refusing a symlink target."""
     if path.is_symlink():
@@ -238,8 +460,7 @@ def build_archive_message(self_id: str, request_id: str, reason: str, record_pat
         f"Once `paseo agent inspect {self_id} --json` reads `Status == \"idle\"` (or `\"closed\"`) "
         f"and `PendingPermissions == []`, please archive {self_id} without `--force` "
         f"via `~/src/djbclark-ade/bin/ade-request-archive sweep --apply` "
-        f"(or verify exact presence in `paseo ls -g --json`, run `paseo agent archive {self_id}`, "
-        f"verify `Archived: true`, and mark `{record_path}` fulfilled).\n"
+        f"to apply the archive checks, verify `Archived: true`, and mark `{record_path}` fulfilled.\n"
         f"Please reply: ack {self_id} {request_id}"
     )
 
@@ -334,8 +555,8 @@ class ArchiveRequestService:
             raise PaseoUnavailableError(f"paseo agent inspect {aid} returned mismatched identity")
         return data
 
-    def list_live_agent_ids(self) -> set[str]:
-        """Exact IDs returned by `paseo ls -g --json` (no `-a`: guards against paseo#9668)."""
+    def list_live_agents(self) -> list[dict[str, Any]]:
+        """Return exact live agent rows (no `-a`: guards against paseo#9668)."""
         proc = self._run_cmd(
             [self.paseo_bin, "ls", "-g", "--json"],
             env=self._paseo_env(),
@@ -353,11 +574,18 @@ class ArchiveRequestService:
             raise PaseoUnavailableError("paseo ls -g --json returned invalid JSON") from exc
         if not isinstance(rows, list):
             raise PaseoUnavailableError("paseo ls -g --json did not return a list")
-        ids: set[str] = set()
-        for row in rows:
-            if isinstance(row, dict) and isinstance(row.get("id"), str):
-                ids.add(row["id"])
-        return ids
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in rows):
+            raise PaseoUnavailableError("paseo ls -g --json returned a malformed agent row")
+        return rows
+
+    def list_live_agent_ids(self) -> set[str]:
+        return {row["id"] for row in self.list_live_agents()}
+
+    def _coordination_records(self, live_rows):
+        yield from live_rows
+        for path in (self.home / "agents").glob("*/*.json"):
+            yield read_regular_json(path)
+
 
     def _effective_lead(self, lead_id: str) -> str:
         try:
@@ -867,8 +1095,6 @@ class ArchiveRequestService:
         except OSError as exc:
             raise ArchiveRequestError(f"failed to list {self.state_dir}: {exc}") from exc
 
-        listed_ids: set[str] | None = None
-
         for path in entries:
             if not path.name.endswith(".json") or path.name.startswith("."):
                 continue
@@ -1020,16 +1246,15 @@ class ArchiveRequestService:
                 continue
 
             # Guard against getpaseo/paseo#9668: require exact ID in `paseo ls -g --json` (no `-a`).
-            if listed_ids is None:
-                try:
-                    listed_ids = self.list_live_agent_ids()
-                except PaseoUnavailableError as exc:
-                    errors += 1
-                    results.append(
-                        {"file": path.name, "agent_id": agent_id, "action": "error", "reason": bounded_text(exc)}
-                    )
-                    continue
-            if agent_id not in listed_ids:
+            try:
+                live_rows = self.list_live_agents()
+            except PaseoUnavailableError as exc:
+                errors += 1
+                results.append(
+                    {"file": path.name, "agent_id": agent_id, "action": "error", "reason": bounded_text(exc)}
+                )
+                continue
+            if agent_id not in {row["id"] for row in live_rows}:
                 results.append(
                     {
                         "file": path.name,
@@ -1038,6 +1263,11 @@ class ArchiveRequestService:
                         "reason": "LISTING_GAP",
                     }
                 )
+                continue
+
+            reason = coordination_archive_reason(agent_id, self._coordination_records(live_rows))
+            if reason:
+                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": reason})
                 continue
 
             if not apply:
