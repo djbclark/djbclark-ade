@@ -43,6 +43,7 @@ def client(pin, monkeypatch):
                 {"id": "worker", "title": "WORKER ade"},
                 {"id": "workers", "name": "WORKERS ade"},
                 {"id": "retired", "title": "RETIRED ade"},
+                {"id": "watch", "title": "WATCH all"},
                 {"id": "archiving", "archivingAt": "stamp"},
                 {"id": "archived", "archivedAt": "stamp"},
                 {"id": "background", "background": True},
@@ -69,19 +70,23 @@ def test_check_and_apply(pin, client, capsys):
         "would-pin custom  custom window",
         "would-pin bad-name  ",
         "already-pinned pinned  OTHER ade",
-        "3/4 window(s) to pin",
+        "would-pin worker  WORKER ade",
+        "would-pin workers  WORKERS ade",
+        "would-pin retired  RETIRED ade",
+        "would-pin watch  WATCH all",
+        "7/8 window(s) to pin",
     ]
     assert pin.main(["pin"]) == 0
-    assert client.calls == ["lead", "custom", "bad-name"]
-    assert capsys.readouterr().out.endswith("pinned 3/3 window(s)\n")
+    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
+    assert capsys.readouterr().out.endswith("pinned 7/7 window(s)\n")
 
 
 def test_pin_failure_keeps_sweeping(pin, client, capsys):
     client.failures.add("lead")
     assert pin.main(["pin"]) == 1
-    assert client.calls == ["lead", "custom", "bad-name"]
+    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
     out, err = capsys.readouterr()
-    assert out.endswith("pinned 2/3 window(s)\n")
+    assert out.endswith("pinned 6/7 window(s)\n")
     assert err == "pin failed lead: denied\n"
 
 
@@ -296,9 +301,11 @@ def test_node_and_python_registry_validation_aligned(pin, tmp_path):
         "      return { entries: [\n"
         "        { id: 'wks_w1', title: 'Daniel debugging Venice' },\n"
         "        { id: 'wks_o1', title: 'WORKER notes' },\n"
-        "        { id: 'wks_nonuuid', title: 'Custom non-uuid' },\n"
+        "        { id: 'wks_nonuuid', title: 'WORKER notes' },\n"
         "        { id: 'wks_orphan', title: 'Custom orphan' },\n"
-        "        { id: 'wks_sym', title: 'Custom sym' },\n"
+        "        { id: 'wks_sym', title: 'RETIRED still live' },\n"
+        "        { id: 'wks_watch', title: 'WATCH all' },\n"
+        "        { id: 'wks_archived', title: 'WATCH all', archivedAt: 'stamp' },\n"
         "        { id: 'wks_badutf8', title: 'Custom bad utf8' },\n"
         "        { id: 'wks_nl\\n', title: 'Custom nl wks' },\n"
         "        { id: 'wks_nllead', title: 'Custom nl lead' },\n"
@@ -319,7 +326,7 @@ def test_node_and_python_registry_validation_aligned(pin, tmp_path):
     res = subprocess.run([node, str(BIN / "ade-pin-workspaces.mjs"), "pin"], capture_output=True, text=True, env=env, timeout=15)
     assert res.returncode == 0, res.stderr
     assert json.loads(pinned_log.read_text(encoding="utf-8")) == [
-        "wks_o1", "wks_nonuuid", "wks_orphan", "wks_sym", "wks_badutf8", "wks_nl\n", "wks_nllead",
+        "wks_o1", "wks_nonuuid", "wks_orphan", "wks_sym", "wks_watch", "wks_badutf8", "wks_nl\n", "wks_nllead",
     ]
 
 
@@ -340,7 +347,7 @@ def test_auto_falls_back_to_ws_then_shim_on_incompatible_cli(pin, client, monkey
     # First fallback is the already-connected WebSocket daemon client (works on headless Linux without Electron).
     assert pin.main(["pin"]) == 0
     assert attempts == [["paseo", "workspace", "pin", "lead", "--json"]]
-    assert client.calls == ["lead", "custom", "bad-name"]
+    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
 
     # When both native CLI and WebSocket RPC fail on the first target, fall back to the Electron shim.
     attempts.clear()

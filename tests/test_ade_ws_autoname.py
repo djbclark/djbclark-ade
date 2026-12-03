@@ -33,8 +33,8 @@ def info(repo, **over):
 
 def test_operator_started_first_agent_is_lead(tmp_path):
     d = an.decide(info(git_repo(tmp_path)))
-    assert d == {"action": "rename", "name": "LEAD my-repo (Fix the thing)", "kind": "LEAD", "repo": "my-repo", "work": "Fix the thing"}
-    assert wsn.parse(d["name"]) == ("LEAD", "my-repo", "Fix the thing")  # the builder/parser round trip: no second format
+    assert d == {"action": "rename", "name": "LEAD my-repo", "kind": "LEAD", "repo": "my-repo"}
+    assert wsn.parse(d["name"]) == ("LEAD", "my-repo", "")  # the builder/parser round trip: no second format
 
 
 def test_linked_worktree_reads_as_its_main_repo(tmp_path):
@@ -71,7 +71,7 @@ def test_placement_label_can_say_lead_or_other_but_other_is_never_a_guess(tmp_pa
                                         ("workers", "WORKER"), ("worker", "WORKER"), ("user", "OTHER"), ("other", "OTHER")])
 def test_every_placement_label_spelling_maps_to_its_kind(tmp_path, label, kind):
     d = an.decide(info(git_repo(tmp_path), agent={"title": "t", "labels": {"ade.placement": label}}))
-    assert d["kind"] == kind and d["name"] == f"{kind} my-repo (t)"
+    assert d["kind"] == kind and d["name"] == wsn.build(kind, "my-repo")
     assert an.PLACEMENT_KINDS[label.strip().lower()] == kind
     assert set(an.PLACEMENT_KINDS.values()) == set(wsn.KINDS)  # only current kinds are produced
 
@@ -106,7 +106,7 @@ def test_null_and_blank_window_title_count_as_default(tmp_path):
 def test_non_git_and_missing_cwd_use_the_directory_name(tmp_path):
     plain = tmp_path / "plain-dir"
     plain.mkdir()
-    assert an.decide(info(plain))["name"] == "LEAD plain-dir (Fix the thing)"
+    assert an.decide(info(plain))["name"] == "LEAD plain-dir"
     assert an.decide(info(tmp_path / "does-not-exist"))["repo"] == "does-not-exist"
 
 
@@ -117,35 +117,20 @@ def test_a_repo_name_that_cannot_be_a_window_name_part_is_skipped(tmp_path):
     assert d["action"] == "skip" and d["retry"] is False
 
 
-def test_no_agent_title_yet_asks_for_a_retry(tmp_path):
-    d = an.decide(info(git_repo(tmp_path), agent={"title": None}))
-    assert d["action"] == "skip" and d["retry"] is True
-    assert an.decide(info(git_repo(tmp_path), agent={"title": "   "}))["retry"] is True
+def test_repo_window_names_do_not_wait_for_a_tab_title(tmp_path):
+    assert an.decide(info(git_repo(tmp_path), agent={"title": None}))["name"] == "LEAD my-repo"
 
 
-@pytest.mark.parametrize("title,work", [
-    (f"worker auto-naming {LEAD}", "auto-naming"),
-    (f"worker s {LEAD} [wt: d]", "s"),
-    (f"worker my-slice {LEAD} [wt: djbclark-ade-foo-wt]", "my-slice"),
-    (f"other probe {LEAD}", "probe"),
-    (f"other probe {LEAD} [wt: d~]", "probe"),
-    ("LEAD my-repo Wave 7", "Wave 7"),
-    ("MAIN my-repo Wave 7", "Wave 7"),
-    ("Lead the migration", "Lead the migration"),
-    ("Main menu crash", "Main menu crash"),
-    ("my-repo cleanup", "cleanup"),
-    ("fix (a) and (b)", "fix [a] and [b]"),
-    ("two\nlines  here\t!", "two lines here !"),
-    ("x" * 120, "x" * 50),
-    ("word " * 30, "word word word word word word word word word word"),
-])
-def test_work_text(title, work):
-    assert an.work_from_title(title, "my-repo") == work
-
-
-def test_work_text_never_empty_or_just_the_repo():
-    for t in (None, 5, "", "  ", "my-repo", "LEAD my-repo"):
-        assert an.work_from_title(t, "my-repo") is None
+def test_home_is_reserved_for_watch_and_operator_roles(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert an.decide(info("~", agent={"labels": {"ade.repo": "some-repo", "ade.box": "LEAD"}}))["action"] == "skip"
+    watcher = {"title": "WATCH all (load)"}
+    assert an.decide(info("~", agent=watcher)) == {"action": "rename", "name": "WATCH all", "kind": "WATCH", "pin": True}
+    watcher = {"labels": {"ade.role": "watch-all"}}
+    assert an.decide(info(tmp_path / "repo", agent=watcher))["action"] == "skip"
+    assert an.decide(info("~", agent=watcher, titleSource="user")) == {
+        "action": "skip", "reason": "window already has a title (named on purpose)", "retry": False, "pin": True,
+    }
 
 
 def test_every_built_name_is_valid_for_the_shared_parser(tmp_path):
@@ -159,7 +144,7 @@ def test_every_built_name_is_valid_for_the_shared_parser(tmp_path):
 def test_cli_reads_json_on_stdin_and_exits_nonzero_on_garbage(tmp_path):
     script = ROOT / "bin" / "ade_ws_autoname.py"
     ok = subprocess.run([sys.executable, str(script)], input=json.dumps(info(git_repo(tmp_path))), capture_output=True, text=True, timeout=30)
-    assert ok.returncode == 0 and json.loads(ok.stdout)["name"] == "LEAD my-repo (Fix the thing)"
+    assert ok.returncode == 0 and json.loads(ok.stdout)["name"] == "LEAD my-repo"
     bad = subprocess.run([sys.executable, str(script)], input="not json", capture_output=True, text=True, timeout=30)
     assert bad.returncode == 2 and bad.stdout == ""
 
@@ -186,14 +171,10 @@ def test_structured_labels_override_title_and_cwd_and_human_renames_are_untouche
     ))
     assert d == {
         "action": "rename",
-        "name": "OTHER explicit-repo (venice-probe)",
+        "name": "OTHER explicit-repo",
         "kind": "OTHER",
         "repo": "explicit-repo",
-        "work": "venice-probe",
     }
-    # Concise worker tab (no 36-char lead UUID) still tidies cleanly when no `slice` label exists.
-    assert an.work_from_title("worker decouple-q126 [wt: djbclark-ade-wt]", "my-repo") == "decouple-q126"
-    assert an.work_from_title("worker pool redesign", "my-repo") == "worker pool redesign"
     # Human-renamed window is NEVER overwritten.
     for custom in ("Daniel debugging Venice", "My custom tab"):
         s = an.decide(info(repo, windowTitle=custom))

@@ -12,10 +12,11 @@ SCRIPT = ROOT / "bin/ade-worker-run"
 LEAD = "8cd86203-d33b-49db-abde-9baba52bcf61"
 OTHER_LEAD = "11111111-2222-3333-4444-555555555555"
 AGENT = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+CURRENT_WIN = "WORKERS repo"
 WIN = "WORKER repo (Wave 7)"  # the stub runs with --cwd /repo (not a git repo): its repo name is the basename `repo`
 LEGACY_WIN = f"workers repo Wave 7 {LEAD}"
-OTHER_WIN = "OTHER repo (other)"
-LEAD_NAME = "LEAD repo (Wave 7)"  # the lead's own window in `main_env`
+OTHER_WIN = "OTHER repo"
+LEAD_NAME = "LEAD repo"  # the lead's own window in `main_env`
 # bin/ade-worker-run bug (wb-01 report): a launch calls find_window with middle=None, which returns the lead's ONLY owned box
 # even when it belongs to ANOTHER repo, so a launch for a second repo reuses (or, by the cwd check, is refused by) the first
 # repo's window instead of opening its own, as the 2026-11-14 ruling says. These tests assert the ruling; remove the marker with the fix.
@@ -161,14 +162,14 @@ def test_first_launch_creates_and_renames(env):
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
     assert out.pop("reportPath").endswith("/alpha-report.md") and out.pop("donePath").endswith("/alpha-report.md.done")
-    assert out == {"agentId": AGENT, "workspaceId": "wks_abc123", "windowName": WIN, "tabName": "worker alpha"}
+    assert out == {"agentId": AGENT, "workspaceId": "wks_abc123", "windowName": CURRENT_WIN, "tabName": "worker alpha"}
     run = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
     assert run[run.index("--new-workspace") + 1] == "local" and "--workspace" not in run
     assert run[run.index("--cwd") + 1] == os.path.realpath("/repo")
     assert run[-1] == f"BRIEF TEXT\n\n{ftail(env, 'alpha')}" and "--provider" in run
     assert env.verbs() == [["ls"], ["workspace", "ls"], ["workspace", "ls"], ["run"], ["workspace", "rename"], ["agent", "update"], ["agent", "inspect"]]
     rename = next(c["argv"] for c in env.calls() if c["argv"][:2] == ["workspace", "rename"])
-    assert rename == ["workspace", "rename", "wks_abc123", WIN]
+    assert rename == ["workspace", "rename", "wks_abc123", CURRENT_WIN]
     update = next(c["argv"] for c in env.calls() if c["argv"][:2] == ["agent", "update"])
     assert update == ["agent", "update", AGENT, "--name", "worker alpha"]
 
@@ -387,7 +388,7 @@ def test_other_leads_window_is_never_picked_without_a_middle(env):
     assert r.returncode == 0, r.stderr  # the stranger's window is not this lead's box: the lead opens its own
     run = run_argv(env)
     assert run[run.index("--new-workspace") + 1] == "local" and "--workspace" not in run
-    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", "WORKER repo (workers)"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", CURRENT_WIN]]
 
 
 def test_no_middle_reuses_the_window_holding_the_leads_labelled_agent(env):
@@ -545,13 +546,13 @@ def member(env, agent, wks, lead=LEAD, status="running"):
 
 def test_new_window_is_minted_in_the_kind_repo_work_form(env):
     assert launch(env).returncode == 0
-    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", "WORKER repo (Wave 7)"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", CURRENT_WIN]]
     assert LEAD not in rename_calls(env)[0][3]  # the lead id lives in the tab name and the label, not the window name
 
 
 def test_explicit_repo_wins_over_the_cwd(env):
     assert launch(env, "alpha", "--repo", "djbclark-ade").returncode == 0
-    assert rename_calls(env)[0][3] == "WORKER djbclark-ade (Wave 7)"
+    assert rename_calls(env)[0][3] == "WORKERS djbclark-ade"
 
 
 def test_repo_comes_from_the_main_checkout_even_in_a_linked_worktree(env, tmp_path):
@@ -564,15 +565,15 @@ def test_repo_comes_from_the_main_checkout_even_in_a_linked_worktree(env, tmp_pa
     git("worktree", "add", "-q", "-b", "feature", str(wt))
     r = env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", str(wt), "--", "--no-wait", f"work in {wt}")
     assert r.returncode == 0, r.stderr
-    assert rename_calls(env)[0][3] == "WORKER my-repo (Wave 7)"
+    assert rename_calls(env)[0][3] == "WORKERS my-repo"
     assert json.loads(r.stdout)["tabName"] == "worker a [wt: my-repo-feature-wt]"  # a --cwd that is a linked worktree is named
 
 
 def test_first_launch_without_a_middle_opens_the_default_work_box(env):
     r = env.run("--lead", LEAD, "--slice", "a", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
     assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["windowName"] == "WORKER repo (workers)"
-    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", "WORKER repo (workers)"]]
+    assert json.loads(r.stdout)["windowName"] == CURRENT_WIN
+    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", CURRENT_WIN]]
     assert registry(LEAD) == {"wks_abc123"}
 
 
@@ -582,20 +583,20 @@ def test_legacy_window_matched_and_renamed_before_launch(env, legacy):
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": legacy, "cwd": "/repo"}]
     r = launch(env, "beta")
     assert r.returncode == 0, r.stderr
-    # foreign_agents (`ls`) runs before rename/launch even on legacy migration (2nd workspace ls: name-free check)
-    assert env.verbs() == [["ls"], ["workspace", "ls"], ["ls"], ["workspace", "ls"], ["workspace", "rename"], ["run"], ["agent", "update"], ["agent", "inspect"]]
-    assert rename_calls(env) == [["workspace", "rename", "wks_old1", WIN]]  # `repo ` prefix of the middle is folded into KIND repo
+    # foreign_agents (`ls`) runs before the legacy title is migrated.
+    assert env.verbs() == [["ls"], ["workspace", "ls"], ["ls"], ["workspace", "rename"], ["run"], ["agent", "update"], ["agent", "inspect"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]]  # `repo ` prefix of the middle is folded into KIND repo
     run = run_argv(env)
     assert run[run.index("--workspace") + 1] == "wks_old1" and "--new-workspace" not in run
     out = json.loads(r.stdout)
-    assert out["windowName"] == WIN and out["workspaceId"] == "wks_old1"
+    assert out["windowName"] == CURRENT_WIN and out["workspaceId"] == "wks_old1"
 
 
 def test_legacy_window_matched_without_a_middle_too(env):
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": LEGACY_WIN, "cwd": "/repo"}]
     r = env.run("--lead", LEAD, "--slice", "alpha", "--", "--no-wait", "BRIEF")
     assert r.returncode == 0, r.stderr
-    assert rename_calls(env) == [["workspace", "rename", "wks_old1", WIN]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]]
 
 
 def test_another_leads_legacy_window_is_left_alone(env):
@@ -610,12 +611,13 @@ def test_current_name_window_is_not_renamed(window):
     assert rename_calls(window) == []
 
 
-def test_legacy_and_current_window_of_the_same_work_refuse(env):
+def test_owned_legacy_window_wins_over_unowned_standard_title(env):
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": LEGACY_WIN, "cwd": "/repo"},
-                              {"workspaceId": "wks_new1", "name": WIN, "cwd": "/repo"}]
-    r = launch(env)  # the owned legacy window wins the match, then its rename onto the taken name is refused
-    assert r.returncode == 1 and "already has that name" in r.stderr
-    assert ["run"] not in env.verbs() and rename_calls(env) == []
+                              {"workspaceId": "wks_new1", "name": CURRENT_WIN, "cwd": "/repo"}]
+    r = launch(env)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["workspaceId"] == "wks_old1"
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]]
 
 
 def test_window_holding_another_leads_labelled_agent_is_refused(window):
@@ -736,20 +738,21 @@ def test_unreadable_window_record_fails_closed(window):
     assert r.returncode == 1 and "unreadable" in r.stderr and ["run"] not in window.verbs()
 
 
-def test_legacy_migration_refuses_when_the_new_name_is_taken(env):  # F2
+def test_legacy_migration_keeps_another_leads_window_untouched(env):
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": LEGACY_WIN, "cwd": "/repo"},
-                              {"workspaceId": "wks_b1", "name": WIN, "cwd": "/repo"}]
+                              {"workspaceId": "wks_b1", "name": CURRENT_WIN, "cwd": "/repo"}]
     own(OTHER_LEAD, "wks_b1")
     r = env.run("--lead", LEAD, "--slice", "a", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
-    assert r.returncode == 1 and "wks_old1" not in "".join(a for c in rename_calls(env) for a in c)
-    assert ["run"] not in env.verbs()
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["workspaceId"] == "wks_old1"
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]]
 
 
 def test_legacy_migration_records_ownership_even_if_the_launch_then_fails(env):  # F2 / probe S3
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": LEGACY_WIN, "cwd": "/repo"}]
     env.data["run_rc"] = 3
     assert launch(env).returncode == 1
-    assert rename_calls(env) == [["workspace", "rename", "wks_old1", WIN]] and registry(LEAD) == {"wks_old1"}
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]] and registry(LEAD) == {"wks_old1"}
     env.data = json.loads(env.data_path.read_text())
     env.data["run_rc"] = 0
     assert archive(env).returncode == 0  # still ours, found by the record, not by the vanished lead id
@@ -964,15 +967,14 @@ def test_ade_placement_label_is_owned(env):
     assert r.returncode == 1 and "set by ade-worker-run" in r.stderr and not env.calls()
 
 
-@pytest.mark.parametrize("old,new", [("djbclark-ade Wave 7", "LEAD repo (djbclark-ade Wave 7)"), ("repo Wave 7", "LEAD repo (Wave 7)"),
-                                     ("master", "LEAD repo (master)"), ("MAIN repo Wave 7", "LEAD repo (Wave 7)"),
-                                     ("MAIN repo (Wave 7)", "LEAD repo (Wave 7)")])
+@pytest.mark.parametrize("old", ["djbclark-ade Wave 7", "repo Wave 7", "master", "MAIN repo Wave 7", "MAIN repo (Wave 7)"])
 @pytest.mark.parametrize("verb", ["rename-main", "rename-lead"])
-def test_rename_main_converts_the_name(main_env, old, new, verb):
+def test_rename_main_converts_the_name(main_env, old, verb):
     main_env.data["workspaces"][0]["name"] = old
     r = main_env.run(verb, "--lead", LEAD, "--repo", "repo")
     assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, new]] and json.loads(r.stdout)["renamed"] is True
+    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, LEAD_NAME]]
+    assert json.loads(r.stdout)["renamed"] is True
 
 
 HOME_DIR = os.path.expanduser("~")
@@ -982,80 +984,32 @@ def rename_lead(env, *extra):
     return env.run("rename-lead", "--lead", LEAD, *extra)
 
 
-@pytest.mark.parametrize("cwd", [HOME_DIR, "/repo/lead", None])
-def test_a_bare_lead_name_keeps_its_own_repo_when_the_cwd_is_not_a_repo(main_env, cwd, tmp_path):
-    """Part B (a): `LEAD tendcf` over the home directory (or any non-git cwd) is repo `tendcf`, never the directory's name."""
-    main_env.data["workspaces"][0].update(name="LEAD tendcf", cwd=cwd or str(tmp_path))
-    r = rename_lead(main_env)
-    assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD tendcf (lead)"]]
-
-
-def test_a_bare_lead_name_over_a_git_repo_takes_the_cwds_repo(main_env, tmp_path):
-    repo = tmp_path / "realrepo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    main_env.data["workspaces"][0].update(name="LEAD tendcf", cwd=str(repo))
-    r = rename_lead(main_env)
-    assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD realrepo (tendcf)"]]
-
-
-@pytest.mark.parametrize("name", ["master", "LEAD two words", "Wave 7"])
-def test_the_home_directorys_name_is_never_a_repo(main_env, name):
+@pytest.mark.parametrize("name", ["LEAD tendcf", "MAIN tendcf", "LEAD djbclark (LEAD tendcf)", "master"])
+@pytest.mark.parametrize("args", [(), ("--repo", "tendcf")])
+def test_home_directory_workspace_cannot_be_renamed_as_repo_lead(main_env, name, args):
     main_env.data["workspaces"][0].update(name=name, cwd=HOME_DIR)
-    r = rename_lead(main_env)
-    assert r.returncode == 1 and "pass --repo" in r.stderr and rename_calls(main_env) == []
-    r = rename_lead(main_env, "--repo", "tendcf")
-    assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env)[-1][-1].startswith("LEAD tendcf (")
+    r = rename_lead(main_env, *args)
+    assert r.returncode == 1 and "outside the home directory" in r.stderr
+    assert rename_calls(main_env) == []
 
 
-def test_an_explicit_repo_beats_a_bare_names_middle(main_env):
-    main_env.data["workspaces"][0].update(name="LEAD tendcf", cwd=HOME_DIR)
+def test_explicit_repo_corrects_the_lead_workspace_title(main_env):
     r = rename_lead(main_env, "--repo", "other", "--window-middle", "Wave 9")
-    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD other (Wave 9)"]]
-
-
-@pytest.mark.parametrize("args, new", [
-    (["--repo", "right"], "LEAD right (Wave 7)"),
-    (["--window-middle", "Wave 8"], "LEAD repo (Wave 8)"),
-    (["--repo", "right", "--window-middle", "Wave 8"], "LEAD right (Wave 8)"),
-])
-def test_an_explicit_repo_or_work_corrects_a_name_already_in_the_current_form(main_env, args, new):
-    """Part B (b): `rename-lead` on `LEAD repo (Wave 7)` with a differing --repo / --window-middle builds the corrected name."""
-    main_env.data["workspaces"][0]["name"] = "LEAD repo (Wave 7)"
-    r = rename_lead(main_env, *args)
-    assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["renamed"] is True and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, new]]
-
-
-@pytest.mark.parametrize("args", [[], ["--repo", "repo"], ["--window-middle", "Wave 7"], ["--repo", "repo", "--window-middle", "Wave 7"]])
-def test_the_same_repo_and_work_leave_a_current_name_alone(main_env, args):
-    main_env.data["workspaces"][0]["name"] = "LEAD repo (Wave 7)"
-    r = rename_lead(main_env, *args)
-    assert r.returncode == 0 and json.loads(r.stdout)["renamed"] is False and rename_calls(main_env) == []
-
-
-def test_a_main_name_with_an_explicit_repo_is_renamed_to_that_repo(main_env):
-    main_env.data["workspaces"][0]["name"] = "MAIN old (Wave 7)"
-    r = rename_lead(main_env, "--repo", "new")
-    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD new (Wave 7)"]]
+    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD other"]]
 
 
 def test_a_launch_with_repo_never_renames_a_current_lead_window(main_env):
-    """The correction is rename-lead's: a `--placement lead` launch still takes a current name as it is."""
     r = interactive(main_env, "--placement", "lead", "--repo", "other")
     assert r.returncode == 0, r.stderr
     assert rename_calls(main_env) == []
 
 
-def test_rename_main_is_a_noop_on_a_lead_name_and_takes_an_explicit_work(main_env):
+def test_rename_main_is_a_noop_on_a_standard_lead_name_and_omits_work(main_env):
     r = main_env.run("rename-main", "--lead", LEAD)
     assert r.returncode == 0 and json.loads(r.stdout)["renamed"] is False and rename_calls(main_env) == []
     main_env.data["workspaces"][0]["name"] = "master"
-    r = main_env.run("rename-lead", "--lead", LEAD, "--window-middle", "Wave 8")  # repo from the window's cwd: lead
-    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD lead (Wave 8)"]]
+    r = main_env.run("rename-lead", "--lead", LEAD, "--window-middle", "Wave 8")
+    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD lead"]]
 
 
 @pytest.mark.parametrize("name", ["WORKER repo (Wave 7)", "OTHER repo (Wave 7)", "WORKERS repo (Wave 7)", "USER repo (Wave 7)",
@@ -1066,10 +1020,10 @@ def test_rename_main_refuses_a_worker_or_other_window(main_env, name):
     assert r.returncode == 1 and rename_calls(main_env) == []
 
 
-def test_rename_main_needs_the_lead_to_be_the_caller_and_a_short_name(main_env, monkeypatch):
+def test_rename_main_needs_the_lead_to_be_the_caller_and_valid_work(main_env, monkeypatch):
     main_env.data["workspaces"][0]["name"] = "master"
     r = main_env.run("rename-main", "--lead", LEAD, "--window-middle", "x" * 100)
-    assert r.returncode == 1 and "exceeds" in r.stderr and rename_calls(main_env) == []
+    assert r.returncode == 1 and "100 characters" in r.stderr and rename_calls(main_env) == []
     monkeypatch.setenv("PASEO_AGENT_ID", OTHER_LEAD)
     r = main_env.run("rename-main", "--lead", LEAD)
     assert r.returncode == 1 and "run it as the lead itself" in r.stderr
@@ -1114,7 +1068,7 @@ def test_interactive_legacy_main_migration_uses_the_windows_own_repo(main_env): 
     main_env.data["workspaces"][0].update(name="MAIN Wave 7", cwd="/somewhere/djbclark-ade")
     r = interactive(main_env, "--interactive", "--cwd", "/somewhere/djbclark-ade")
     assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD djbclark-ade (Wave 7)"]]
+    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD djbclark-ade"]]
 
 
 def test_interactive_legacy_main_migration_without_cwd_takes_the_windows_repo_not_the_callers(main_env, tmp_path):  # F4, kept
@@ -1125,7 +1079,7 @@ def test_interactive_legacy_main_migration_without_cwd_takes_the_windows_repo_no
     elsewhere.mkdir()
     r = interactive(main_env, "--interactive", cwd=elsewhere)
     assert r.returncode == 0, r.stderr
-    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD djbclark-ade (Wave 7)"]]
+    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD djbclark-ade"]]
 
 
 def test_interactive_with_a_cwd_other_than_the_windows_is_refused_before_any_rename(main_env):  # ls-05 (was F4's other repo)
@@ -1575,7 +1529,7 @@ def test_a_lead_whose_own_window_has_a_legacy_name_reuses_it_for_any_middle(env)
     assert r.returncode == 0, r.stderr
     run = placed(env)[0]
     assert run[run.index("--workspace") + 1] == "wks_leg" and "--new-workspace" not in run
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER repo (Wave 6)"]] and registry(LEAD) == {"wks_leg"}
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", CURRENT_WIN]] and registry(LEAD) == {"wks_leg"}
 
 
 def test_a_successor_with_only_an_inherited_legacy_window_reuses_it_and_renames_it(env):
@@ -1585,7 +1539,7 @@ def test_a_successor_with_only_an_inherited_legacy_window_reuses_it_and_renames_
     assert r.returncode == 0, r.stderr
     run = placed(env)[0]
     assert run[run.index("--workspace") + 1] == "wks_leg" and "--new-workspace" not in run
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER repo (Wave 6)"]] and registry(LEAD) == {"wks_leg"}
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", CURRENT_WIN]] and registry(LEAD) == {"wks_leg"}
 
 
 def test_a_launch_into_an_inherited_window_makes_it_the_successors_own(env):
@@ -1655,7 +1609,7 @@ def test_a_buildable_predecessor_window_for_other_work_is_reused_whatever_the_mi
     assert r.returncode == 0, r.stderr
     run = placed(env)[0]
     assert run[run.index("--workspace") + 1] == "wks_leg" and "--new-workspace" not in run
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER repo (Big Wave 7)"]] and "wks_leg" in registry(LEAD)
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", CURRENT_WIN]] and "wks_leg" in registry(LEAD)
 
 
 def test_an_unbuildable_predecessor_window_is_the_box_and_needs_an_explicit_repo(env):
@@ -1666,7 +1620,7 @@ def test_an_unbuildable_predecessor_window_is_the_box_and_needs_an_explicit_repo
     assert r.returncode == 1 and "cannot be renamed" in r.stderr and not placed(env)
     r = env.run("--lead", LEAD, "--slice", "alpha", "--repo", "repo", "--", "--no-wait", "BRIEF")  # --repo names the window's repo
     assert r.returncode == 0, r.stderr
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER repo (Big Wave 7)"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", CURRENT_WIN]]
 
 
 def test_a_cwd_other_than_the_windows_is_refused_not_silently_dropped(env):
@@ -1836,7 +1790,7 @@ def test_a_launch_for_another_repo_mints_its_own_window_not_a_refusal(env):
     assert r.returncode == 0, r.stderr
     run = placed(env)[0]
     assert run[run.index("--new-workspace") + 1] == "local" and "--workspace" not in run
-    assert json.loads(r.stdout)["windowName"] == "WORKER libntech (tendcf PR41 fork fixes)"
+    assert json.loads(r.stdout)["windowName"] == "WORKERS libntech"
     assert registry(LEAD) == {"wks_a", "wks_abc123"}  # the new window is the lead's own beside the first
 
 
@@ -1856,7 +1810,7 @@ def test_the_repo_comes_from_the_cwd_when_no_repo_is_given(env):
     own(LEAD, "wks_a")
     r = other_repo_launch(env, repo_cwd="/libntech")  # repo_of(/libntech) = libntech: not cfengine-core's box
     assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["windowName"] == "WORKER libntech (tendcf PR41 fork fixes)"
+    assert json.loads(r.stdout)["windowName"] == "WORKERS libntech"
 
 
 def test_a_second_middle_of_the_derived_repo_reuses_its_box(env):
@@ -1887,14 +1841,14 @@ def test_a_legacy_window_of_the_repo_of_its_cwd_is_reused_and_renamed(env, tmp_p
     assert r.returncode == 0, r.stderr
     run = placed(env)[0]
     assert run[run.index("--workspace") + 1] == "wks_leg" and "--new-workspace" not in run
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER libntech (Wave 6)"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKERS libntech"]]
 
 
 def test_a_legacy_window_with_no_cwd_is_the_launch_repos_box(env):
     env.data["workspaces"] = [{"workspaceId": "wks_leg", "name": f"workers Wave 6 {LEAD}"}]  # a legacy window with no cwd
     r = other_repo_launch(env, repo_cwd="/libntech")
     assert r.returncode == 0, r.stderr  # nothing says it is another repo's: it is taken and named for the launch's repo
-    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKER libntech (Wave 6)"]]
+    assert rename_calls(env) == [["workspace", "rename", "wks_leg", "WORKERS libntech"]]
 
 
 def test_no_repo_keeps_every_owned_window_in_the_archive_typo_guard(env, monkeypatch):
@@ -1946,7 +1900,7 @@ def test_a_minted_window_sits_in_the_primary_checkout_not_the_claimed_worktree(e
     run = placed(env)[0]
     assert run[run.index("--cwd") + 1] == os.path.realpath(main)
     out = json.loads(r.stdout)
-    assert out["windowName"] == "WORKER libntech (strictjson)"
+    assert out["windowName"] == "WORKERS libntech"
     assert out["tabName"] == "worker s [wt: libntech-strictjson-wt]"  # the claimed worktree is named in the tab
     assert out["cwd"] == os.path.realpath(main) and out["requestedCwd"] == os.path.realpath(wt)  # said, not silent
     assert "primary checkout" in r.stderr
@@ -2153,7 +2107,7 @@ def test_a_directory_that_is_no_git_checkout_never_aliases_two_repos(env, tmp_pa
     own(LEAD, "wks_a")
     r = env.run("--lead", LEAD, "--slice", "s", "--repo", "beta", "--window-middle", "Wave 1", "--cwd", str(scratch), "--", "--no-wait", "go")
     assert r.returncode == 0, r.stderr
-    assert "--new-workspace" in placed(env)[0] and json.loads(r.stdout)["windowName"] == "WORKER beta (Wave 1)"
+    assert "--new-workspace" in placed(env)[0] and json.loads(r.stdout)["windowName"] == "WORKERS beta"
 
 
 def test_a_launch_for_another_repo_name_from_the_checkout_of_a_box_opens_its_own_box(env, tmp_path):
@@ -2163,7 +2117,7 @@ def test_a_launch_for_another_repo_name_from_the_checkout_of_a_box_opens_its_own
     own(LEAD, "wks_core")
     r = env.run("--lead", LEAD, "--slice", "s", "--repo", "libntech", "--window-middle", "Wave 2", "--cwd", str(core), "--", "--no-wait", "go")
     assert r.returncode == 0, r.stderr
-    assert "--new-workspace" in placed(env)[0] and json.loads(r.stdout)["windowName"] == "WORKER libntech (Wave 2)"
+    assert "--new-workspace" in placed(env)[0] and json.loads(r.stdout)["windowName"] == "WORKERS libntech"
 
 
 def test_a_window_named_with_a_repo_alias_is_reused_for_the_same_checkout(env, tmp_path):
@@ -2246,10 +2200,10 @@ def test_one_box_is_reused_across_slices_and_window_middles(env):
     r3 = mw(env, "c")
     assert r2.returncode == 0 and r3.returncode == 0, (r2.stderr, r3.stderr)
     outs = [json.loads(r.stdout) for r in (r1, r2, r3)]
-    assert {o["workspaceId"] for o in outs} == {"wks_abc123"} and {o["windowName"] for o in outs} == {WIN}
+    assert {o["workspaceId"] for o in outs} == {"wks_abc123"} and {o["windowName"] for o in outs} == {CURRENT_WIN}
     assert [o["tabName"] for o in outs] == [f"worker {x}" for x in "abc"]
     assert run_places(env) == [(None, True), ("wks_abc123", False), ("wks_abc123", False)]  # one workspace create
-    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", WIN]]  # named once, when it was opened
+    assert rename_calls(env) == [["workspace", "rename", "wks_abc123", CURRENT_WIN]]  # named once, when it was opened
     assert registry(LEAD) == {"wks_abc123"}
 
 
@@ -2273,7 +2227,7 @@ def test_an_owned_2026_11_13_window_is_reused_and_renamed_to_the_current_kind(en
     r = mw(env, "beta", middle=middle)
     assert r.returncode == 0, r.stderr
     assert run_places(env) == [("wks_old1", False)]  # no second window
-    assert rename_calls(env) == [["workspace", "rename", "wks_old1", WIN]] and json.loads(r.stdout)["windowName"] == WIN
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]] and json.loads(r.stdout)["windowName"] == CURRENT_WIN
     assert env.verbs().index(["workspace", "rename"]) < env.verbs().index(["run"])
     reload(env)
     env.calls_path.unlink()
@@ -2290,14 +2244,16 @@ def test_a_2026_11_13_window_another_lead_owns_is_not_taken(env, old):
     assert all(a[2] != "wks_o1" for a in rename_calls(env)) and registry(OTHER_LEAD) == {"wks_o1"} and registry(LEAD) == {"wks_abc123"}
 
 
-def test_renaming_a_2026_11_13_box_onto_a_taken_current_name_is_refused(env):
+def test_standardized_titles_can_repeat_across_leads(env):
     env.data["workspaces"] = [{"workspaceId": "wks_old1", "name": "WORKERS repo (Wave 7)", "cwd": "/repo"},
-                              {"workspaceId": "wks_b1", "name": WIN, "cwd": "/repo"}]
+                              {"workspaceId": "wks_b1", "name": CURRENT_WIN, "cwd": "/repo"}]
     own(LEAD, "wks_old1")
     own(OTHER_LEAD, "wks_b1")
     r = mw(env, "beta", middle="Wave 7")
-    assert r.returncode == 1 and "already has that name" in r.stderr
-    assert not placed(env) and rename_calls(env) == []
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["workspaceId"] == "wks_old1"
+    assert rename_calls(env) == [["workspace", "rename", "wks_old1", CURRENT_WIN]]
+    assert registry(LEAD) == {"wks_old1"} and registry(OTHER_LEAD) == {"wks_b1"}
 
 
 @pytest.mark.parametrize("flag", [["--placement", "workers"], ["--placement", "worker"], []])
@@ -2306,7 +2262,7 @@ def test_worker_placement_spellings_all_land_in_the_worker_box(env, flag):
     assert r.returncode == 0, r.stderr
     run = run_argv(env)
     assert [run[i + 1] for i, x in enumerate(run) if x == "--label"] == [f"ade.lead={LEAD}", "slice=a", "ade.box=WORKER", "ade.repo=repo"]
-    assert json.loads(r.stdout)["windowName"] == WIN and json.loads(r.stdout)["tabName"] == "worker a"
+    assert json.loads(r.stdout)["windowName"] == CURRENT_WIN and json.loads(r.stdout)["tabName"] == "worker a"
 
 
 @pytest.mark.parametrize("flag", [["--placement", "other"], ["--other"]])
@@ -2333,10 +2289,10 @@ def test_worker_and_other_launches_never_land_in_each_others_box(env):
     env.data["run_err"] = "Created workspace wks_def456 - master (master)\n"
     r = mw(env, "w1", middle="Wave 7")  # a WORKER launch: the OTHER box is not its box
     assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["workspaceId"] == "wks_def456" and json.loads(r.stdout)["windowName"] == WIN
+    assert json.loads(r.stdout)["workspaceId"] == "wks_def456" and json.loads(r.stdout)["windowName"] == CURRENT_WIN
     reload(env)
     names = {w["workspaceId"]: w["name"] for w in env.data["workspaces"]}
-    assert names == {"wks_abc123": OTHER_WIN, "wks_def456": WIN}
+    assert names == {"wks_abc123": OTHER_WIN, "wks_def456": CURRENT_WIN}
     r = mw(env, "p2", "--other")  # and an OTHER launch finds its own box again, not the WORKER one
     assert json.loads(r.stdout)["workspaceId"] == "wks_abc123" and json.loads(r.stdout)["tabName"] == "other p2"
     r = mw(env, "w2")
@@ -2347,10 +2303,12 @@ def test_worker_and_other_launches_never_land_in_each_others_box(env):
 def test_other_box_work_text_comes_from_window_middle_when_it_is_opened(env):
     r = mw(env, "p1", "--other", middle="probe")
     assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout)["windowName"] == "OTHER repo (probe)"
+    assert json.loads(r.stdout)["windowName"] == OTHER_WIN
+    path = Path(os.environ["ADE_WORKER_RUN_STATE"]) / f"{LEAD}.windows.json"
+    assert json.loads(path.read_text())["entries"]["wks_abc123"]["work"] == "probe"
 
 
-@pytest.mark.parametrize("old,new", [("USER repo (probe)", "OTHER repo (probe)")])
+@pytest.mark.parametrize("old,new", [("USER repo (probe)", OTHER_WIN)])
 def test_an_owned_user_window_is_the_other_box_and_renamed(env, old, new):
     env.data["workspaces"] = [{"workspaceId": "wks_u1", "name": old, "cwd": "/repo"}]
     own(LEAD, "wks_u1")
@@ -2362,7 +2320,7 @@ def test_an_owned_user_window_is_the_other_box_and_renamed(env, old, new):
 
 
 def test_a_lead_placement_launch_leaves_the_worker_and_other_boxes_alone(main_env):
-    main_env.data["workspaces"] += [{"workspaceId": "wks_w", "name": WIN, "cwd": "/repo"}, {"workspaceId": "wks_o", "name": OTHER_WIN, "cwd": "/repo"}]
+    main_env.data["workspaces"] += [{"workspaceId": "wks_w", "name": WIN, "cwd": "/repo"}, {"workspaceId": "wks_o", "name": "OTHER repo (other)", "cwd": "/repo"}]
     own(LEAD, "wks_w", "wks_o")
     r = interactive(main_env, "--interactive")
     assert r.returncode == 0, r.stderr
@@ -2410,9 +2368,12 @@ def test_an_overlong_worktree_name_is_shortened_with_a_tilde_to_fit_the_tab_name
     assert ["agent", "update", AGENT, "--name", tab] in [c["argv"] for c in env.calls()]
 
 
-def test_a_slice_too_long_for_the_tab_prefix_is_refused_before_anything_runs(env):
-    r = env.run("--lead", LEAD, "--slice", "s" * 96, "--", "--no-wait", "BRIEF")
-    assert r.returncode == 1 and "exceeds 100 characters" in r.stderr and not env.calls()
+def test_generated_tab_topic_shortens_a_long_slice_without_changing_its_label(env):
+    raw = "fix-the-" + "s" * 96
+    r = launch(env, raw)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["tabName"] == "worker " + "s" * 20
+    assert f"slice={raw}" in run_argv(env)
 
 
 def test_several_owned_boxes_need_a_pick_by_work_text(env):
@@ -2442,7 +2403,7 @@ def test_several_owned_boxes_are_picked_per_box_not_across_boxes(env):
 
 
 def test_archive_other_box_needs_the_placement_and_blocks_on_its_own_agents(window):
-    window.data["workspaces"].append({"workspaceId": "wks_o1", "name": OTHER_WIN, "cwd": "/repo"})
+    window.data["workspaces"].append({"workspaceId": "wks_o1", "name": "OTHER repo (other)", "cwd": "/repo"})
     own(LEAD, "wks_win1", "wks_o1")
     window.data["agents"] = [{"id": "p1", "status": "running", "labels": {"ade.lead": LEAD, "ade.placement": "other"}}]
     window.state("p1", "wks_o1", {"ade.lead": LEAD, "ade.placement": "other"})
@@ -2490,7 +2451,7 @@ def test_rename_lead_is_the_same_command_as_rename_main(main_env):
 
 @pytest.fixture
 def two_boxes(window):
-    window.data["workspaces"].append({"workspaceId": "wks_o1", "name": OTHER_WIN, "cwd": "/repo"})
+    window.data["workspaces"].append({"workspaceId": "wks_o1", "name": "OTHER repo (other)", "cwd": "/repo"})
     own(LEAD, "wks_win1", "wks_o1")
     return window
 
@@ -2539,20 +2500,19 @@ def test_dry_run_with_a_closed_stranger_reports_the_blocker_and_archives_nothing
     assert registry(LEAD) == {"wks_win1", "wks_o1"}                                    # nothing was unregistered either
 
 
-def test_a_workers_window_with_an_untrimmed_work_text_is_refused_not_a_traceback(env):
-    """A5: `WORKERS repo ( x)` parses (the old kind) but its current-kind name cannot be built: refuse, launch nothing."""
+def test_legacy_worker_migration_omits_old_work_text(env):
     env.data["workspaces"] = [{"workspaceId": "wks_bad", "name": "WORKERS repo ( x)", "cwd": "/repo"}]
     own(LEAD, "wks_bad")
     r = env.run("--lead", LEAD, "--slice", "alpha", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
-    assert r.returncode == 1 and "Traceback" not in r.stderr and "rename it by hand" in r.stderr and "wks_bad" in r.stderr
-    assert ["run"] not in env.verbs() and rename_calls(env) == []
+    assert r.returncode == 0, r.stderr
+    assert rename_calls(env) == [["workspace", "rename", "wks_bad", CURRENT_WIN]]
 
 
-def test_rename_main_of_a_window_with_an_untrimmed_work_text_is_refused_not_a_traceback(main_env):
+def test_legacy_lead_migration_omits_old_work_text(main_env):
     main_env.data["workspaces"][0]["name"] = "MAIN repo ( x)"
     r = main_env.run("rename-main", "--lead", LEAD)
-    assert r.returncode == 1 and "Traceback" not in r.stderr and "rename it by hand" in r.stderr and LEAD_WKS in r.stderr
-    assert rename_calls(main_env) == [] and ["run"] not in main_env.verbs()
+    assert r.returncode == 0, r.stderr
+    assert rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, LEAD_NAME]]
 
 
 # --- am-02 (reviews of PR 732 B1, B2): a closed agent with no state file blocks; names reach stderr escaped ----
@@ -3269,24 +3229,6 @@ def test_a_write_label_accepts_crlf_and_one_blank_line_only(env):
     assert r.returncode == 0 and json.loads(r.stdout)["reportPath"] == f"{env.tmp}/reports/{LEAD}/b-report.md"
 
 
-def test_a_bare_lead_name_that_is_the_home_directorys_name_is_not_a_repo(main_env):
-    """LOW-D: `LEAD djbclark` over $HOME keeps asking for --repo; a real repo name is still taken from the name."""
-    home_name = Path(HOME_DIR).name
-    main_env.data["workspaces"][0].update(name=f"LEAD {home_name}", cwd=HOME_DIR)
-    r = rename_lead(main_env)
-    assert r.returncode == 1 and "pass --repo" in r.stderr and rename_calls(main_env) == []
-    r = rename_lead(main_env, "--repo", "tendcf", "--window-middle", "Wave 7")
-    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD tendcf (Wave 7)"]]
-
-
-def test_a_window_the_old_bug_renamed_is_fixed_with_repo_and_work(main_env):
-    main_env.data["workspaces"][0].update(name="LEAD djbclark (LEAD tendcf)", cwd=HOME_DIR)
-    r = rename_lead(main_env)
-    assert r.returncode == 0 and json.loads(r.stdout)["renamed"] is False  # a current-form name is left alone without flags
-    r = rename_lead(main_env, "--repo", "tendcf", "--window-middle", "Wave 7")
-    assert r.returncode == 0 and rename_calls(main_env) == [["workspace", "rename", LEAD_WKS, "LEAD tendcf (Wave 7)"]]
-
-
 class NoPathEnv:
     """Rule-2-clean test harness: injects the fake `paseo` binary explicitly via `ADE_PASEO_BIN`
     without ever reordering or mutating `PATH`."""
@@ -3545,8 +3487,8 @@ def test_q126_round3_legacy_migration_foreign_occupants_chain_lead_veto_and_reso
     assert r_mig.returncode == 0, r_mig.stderr
     out_mig = json.loads(r_mig.stdout)
     assert out_mig["workspaceId"] == "wks_userkind"
-    assert out_mig["windowName"] == "WORKER repo (Wave 7)"
-    assert rename_calls(no_path_env) == [["workspace", "rename", "wks_userkind", "WORKER repo (Wave 7)"]]
+    assert out_mig["windowName"] == CURRENT_WIN
+    assert rename_calls(no_path_env) == [["workspace", "rename", "wks_userkind", CURRENT_WIN]]
 
 
 def test_brief_file_loads_verbatim_with_backticks_and_appends_footer(env, tmp_path):

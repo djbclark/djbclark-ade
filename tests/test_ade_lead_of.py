@@ -181,15 +181,14 @@ def test_discover_live_candidates_ranking_and_worker_exclusions(tmp_path):
     assert [c["id"] for c in cands2] == [B]
     assert cands2[0]["reason"] == "registry:lead-window"
 
-    # Legacy `MAIN alpha` window fallback works without raising AttributeError (Tier 4).
+    # A legacy window title alone supplies no lead evidence.
     cands3 = lead_of.discover_live_candidates(
         "alpha",
         list_agents=lambda: [{"id": B, "archived": False, "workspaceId": WKS_OTHER, "cwd": str(repo_dir), "title": "tab"}],
         list_workspaces=lambda: [{"workspaceId": WKS_OTHER, "name": "MAIN alpha"}],
         ws_state_dir=tmp_path / "empty-ws",
     )
-    assert [c["id"] for c in cands3] == [B]
-    assert cands3[0]["reason"] == "window:MAIN"
+    assert cands3 == []
 
     # Two candidates in the same tier -> ambiguous in resolve_repo_lead.
     state, home = tmp_path / "st", tmp_path / "ph"
@@ -220,7 +219,7 @@ def test_stale_record_falls_back_to_unverified_candidate(tmp_path):
     lead_of.write_repo_lead("beta", A, source="finish", state_dir=state, home=home)
 
     agents = {A: {"Id": A, "Archived": True}}
-    live_rows = [{"id": B, "archived": False, "workspaceId": WKS_LEAD, "cwd": str(repo_dir), "title": "LEAD beta"}]
+    live_rows = [{"id": B, "archived": False, "workspaceId": WKS_LEAD, "cwd": str(repo_dir), "title": "LEAD beta", "labels": {"ade.box": "LEAD"}}]
     ws = [{"workspaceId": WKS_LEAD, "name": "LEAD beta (work)"}]
 
     res = lead_of.resolve_repo_lead(
@@ -235,16 +234,16 @@ def test_stale_record_falls_back_to_unverified_candidate(tmp_path):
     assert res["verified"] is False
     assert res["lead"] == B
     assert res["stale_record"] == A
-    assert res["source"] == "fallback:window:LEAD+meta"
+    assert res["source"] == "fallback:chain+cwd"
 
 
-def test_discover_reads_daemon_workspace_title_and_excludes_watch_window(tmp_path):
-    """Live PaseoClient.list_workspaces() returns `title` (not `name`); `WATCH load` must not shadow `LEAD <repo>`."""
+def test_discover_uses_watcher_role_and_reports_display_titles(tmp_path):
+    """Live PaseoClient.list_workspaces() returns `title` (not `name`); the structured watcher role excludes B."""
     repo_dir = tmp_path / "djbclark-ade"
     repo_dir.mkdir()
     rows = [
         {"id": B, "archived": False, "workspaceId": WKS_OTHER, "cwd": str(repo_dir),
-         "labels": {"ade.chain": B}, "title": "Load watcher"},
+         "labels": {"ade.chain": B, "ade.role": "watch-all"}, "title": "Load watcher"},
         {"id": A, "archived": False, "workspaceId": WKS_LEAD, "cwd": str(repo_dir),
          "labels": {"ade.chain": A}, "title": "LEAD djbclark-ade"},
     ]
@@ -274,7 +273,7 @@ def test_candidates_hint_for_refusal_formats_recorded_and_unverified(tmp_path):
     hint = lead_of.candidates_hint_for_refusal(
         target_rec,
         inspect=_inspect_map({A: target_rec}),
-        list_agents=lambda: [{"id": B, "archived": False, "workspaceId": WKS_LEAD, "cwd": str(repo_dir), "title": "Lead B"}],
+        list_agents=lambda: [{"id": B, "archived": False, "workspaceId": WKS_LEAD, "cwd": str(repo_dir), "title": "Lead B", "labels": {"ade.chain": B}}],
         list_workspaces=lambda: [{"workspaceId": WKS_LEAD, "name": "LEAD gamma (wave)"}],
         state_dir=state,
         home=home,
@@ -319,7 +318,7 @@ if a[:2] == ["agent", "inspect"]:
     sys.stderr.write("Agent not found\\n")
     sys.exit(1)
 if a[:2] == ["ls", "-g"]:
-    print(json.dumps([{{"id": {C!r}, "archived": False, "workspaceId": {WKS_LEAD!r}, "cwd": {str(repo_dir)!r}, "title": "LEAD delta"}}]))
+    print(json.dumps([{{"id": {C!r}, "archived": False, "workspaceId": {WKS_LEAD!r}, "cwd": {str(repo_dir)!r}, "title": "LEAD delta", "labels": {{"ade.box": "LEAD"}}}}]))
     sys.exit(0)
 if a[:2] == ["workspace", "ls"]:
     print(json.dumps([{{"workspaceId": {WKS_LEAD!r}, "name": "LEAD delta (work)"}}]))
@@ -509,11 +508,11 @@ def test_registered_non_lead_windows_env_ws_state_dir_and_legacy_main_repo_check
     assert cands[0]["reason"] == "chain+cwd"
 
 
-def test_infer_repo_title_fallback_opt_in_and_no_double_period(tmp_path):
-    """LOW-1 + INFO-2: title fallback is opt-in (off for authoritative writes) and refusal hints omit trailing '.'."""
+def test_refusal_hint_requires_repo_metadata(tmp_path):
+    """A home-directory target with only a display title yields no hint."""
     rec = {"Id": A, "Archived": True, "Cwd": str(Path.home()), "Name": "LEAD notes"}
     assert lead_of.infer_repo_from_agent(rec) is None
-    assert lead_of.infer_repo_from_agent(rec, allow_title_fallback=True) == "notes"
+    assert lead_of.infer_repo_from_agent(rec, allow_title_fallback=True) is None
 
     state, home = tmp_path / "st", tmp_path / "ph"
     home.mkdir()
@@ -524,6 +523,12 @@ def test_infer_repo_title_fallback_opt_in_and_no_double_period(tmp_path):
         list_agents=lambda: [],
         state_dir=state,
         home=home,
+    )
+    assert hint == ""
+    rec["Labels"] = {"ade.repo": "notes"}
+    hint = lead_of.candidates_hint_for_refusal(
+        rec, inspect=_inspect_map({B: {"Id": B, "Archived": False}}),
+        list_agents=lambda: [], state_dir=state, home=home,
     )
     assert hint and not hint.endswith(".")
 

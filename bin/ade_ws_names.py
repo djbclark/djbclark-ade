@@ -1,19 +1,9 @@
-"""Paseo window (workspace) display names: `<KIND> <repo-name> (<current work>)`, concise tab names, and structured window registry helpers.
+"""Build and parse Paseo display names and read the structured window registry.
 
-Operator ruling 2026-11-25 (docs/workspace-layout.md): display names of workspaces, windows and tabs are human-facing UI labels ONLY —
-keep their beginnings clear and up to date (`LEAD <repo> (<work>)`, `WORKER <repo> (<work>)`, `OTHER <repo> (<work>)`,
-`worker <slice> [wt: ...]`), and NEVER use display names as a resource for metadata exchange between agents because a human may rename
-any workspace, window or tab at any time. Authoritative machine metadata lives in structured Paseo agent labels (`ade.lead`, `ade.box`,
-`ade.repo`, `ade.placement`, `ade.role`, `ade.chain`, `ade.retired`, `slice`, ...) and durable state records
-(`$ADE_WORKER_RUN_STATE/<lead>.windows.json`, `self-session/handoff-*.json`).
-
-Operator ruling 2026-11-14: per lead and repo at most three windows ("boxes"), named `<KIND> <repo> (<work>)`, KIND one of LEAD,
-WORKER or OTHER. The 2026-11-13 kinds MAIN, WORKERS and USER are still recognised by `parse` for display-name migration (`Name.box`
-maps them onto LEAD, WORKER and OTHER); `build` only makes the current kinds.
-
-Importable (no side effects): `build`, `parse`, `parse_legacy`, `migrated_name`, `current_name`, `repo_of`, `normalize_work`,
-`tab_name`, `read_window_registry`, `write_window_registry`, `all_registered_windows`, `KINDS`, `LEGACY_KINDS`, `BOX_OF`,
-`NAME_LIMIT`, `WKS_RE`.
+Current window names are LEAD <repo>, WORKERS <repo>, OTHER <repo> and WATCH all.
+Registry boxes keep the stable singular WORKER value. Older display formats
+are accepted for migration. Use structured labels and registry entries for
+ownership and routing.
 """
 from __future__ import annotations
 
@@ -26,7 +16,9 @@ import subprocess
 import tempfile
 from typing import NamedTuple
 
-KINDS = ("LEAD", "WORKER", "OTHER")
+KINDS = ("LEAD", "WORKER", "OTHER")  # structured boxes
+DISPLAY_KIND = {"LEAD": "LEAD", "WORKER": "WORKERS", "OTHER": "OTHER"}
+WATCH_NAME = "WATCH all"
 LEGACY_KINDS = ("MAIN", "WORKERS", "USER")  # the 2026-11-13 names of the same three boxes
 BOX_OF = {"LEAD": "LEAD", "WORKER": "WORKER", "OTHER": "OTHER", "MAIN": "LEAD", "WORKERS": "WORKER", "USER": "OTHER"}
 NAME_LIMIT = 100  # docs/workspace-layout.md: keep a window or tab name under ~100 characters
@@ -35,13 +27,14 @@ REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 UUID_PAT = re.compile(UUID_RE)
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
-_NEW_RE = re.compile(rf"^({'|'.join(KINDS + LEGACY_KINDS)}) ({REPO_RE.pattern}) \((.+)\)$")
+_CURRENT_RE = re.compile(rf"(LEAD|WORKERS|OTHER) ({REPO_RE.pattern})")
+_OLD_RE = re.compile(rf"^({'|'.join(KINDS + LEGACY_KINDS)}) ({REPO_RE.pattern}) \((.+)\)$")
 _LEGACY_WORKERS_RE = re.compile(rf"^(workers|WORKERS) (.+) ({UUID_RE})$")
 _LEGACY_MAIN_RE = re.compile(r"^MAIN (.+)$")
 
 
 class Name(NamedTuple):
-    kind: str   # as written, a current kind or a 2026-11-13 one
+    kind: str   # display spelling, including historical kinds
     repo: str
     work: str
 
@@ -52,8 +45,8 @@ class Name(NamedTuple):
 
     @property
     def current(self) -> bool:
-        """True when the kind is one of the current ones (not MAIN, WORKERS or USER)."""
-        return self.kind in KINDS
+        """True when the display name uses the current format."""
+        return not self.work and self.kind in DISPLAY_KIND.values()
 
 
 class Legacy(NamedTuple):
@@ -62,11 +55,14 @@ class Legacy(NamedTuple):
     lead: str | None  # the lead id of a workers window, None for MAIN
 
 
-def check_work(work: str) -> str:
-    """The `<current work>` text: nonempty, trimmed, printable, one line. Returns it, or raises ValueError."""
-    if not isinstance(work, str) or not work.strip() or work != work.strip() or not work.isprintable():
-        raise ValueError("the window's current-work text must be non-empty, trimmed, printable, one line")
-    return work
+def is_home(cwd: str) -> bool:
+    return os.path.realpath(os.path.expanduser(cwd)) == os.path.realpath(Path.home())
+
+
+def is_watcher_role(role: object) -> bool:
+    return isinstance(role, str) and role.strip().lower() in {
+        "watch-all", "watcher", "load-watch", "load_watch", "load-watcher", "controller", "operator",
+    }
 
 
 def check_repo(repo: str) -> str:
@@ -75,21 +71,25 @@ def check_repo(repo: str) -> str:
     return repo
 
 
-def build(kind: str, repo: str, work: str) -> str:
-    """`<KIND> <repo> (<work>)`; raises ValueError on a bad part or a name over NAME_LIMIT characters."""
-    if kind not in KINDS:
+def build(kind: str, repo: str, work: str | None = None) -> str:
+    """Build a display name from a structured box. Older callers may still pass work."""
+    if kind not in DISPLAY_KIND:
         raise ValueError(f"kind must be one of {KINDS}, not {kind!r}")
-    name = f"{kind} {check_repo(repo)} ({check_work(work)})"
+    name = f"{DISPLAY_KIND[kind]} {check_repo(repo)}"
     if len(name) > NAME_LIMIT:
-        raise ValueError(f"window name `{name}` exceeds {NAME_LIMIT} characters; shorten the current-work text")
+        raise ValueError(f"window name `{name}` exceeds {NAME_LIMIT} characters; shorten the repo name")
     return name
 
 
 def parse(name: str) -> Name | None:
-    """`<KIND> <repo> (<work>)` with a current or 2026-11-13 kind, or None (a pre-ruling name, any other name, a wrong-case
-    kind all return None)."""
-    m = _NEW_RE.match(name) if isinstance(name, str) else None
-    return Name(m.group(1), m.group(2), m.group(3)) if m else None
+    """Read a current repo title or a historical parenthesized title for display."""
+    if not isinstance(name, str):
+        return None
+    if m := _CURRENT_RE.fullmatch(name):
+        return Name(*m.groups(), "")
+    if m := _OLD_RE.fullmatch(name):
+        return Name(*m.groups())
+    return None
 
 
 def parse_legacy(name: str) -> Legacy | None:
@@ -113,15 +113,43 @@ def normalize_work(middle: str, repo: str) -> str:
 
 
 def migrated_name(legacy: Legacy, repo: str) -> str:
-    return build(BOX_OF[legacy.kind], repo, normalize_work(legacy.middle, repo))
+    return build(BOX_OF[legacy.kind], repo)
 
 
 def current_name(name: Name) -> str:
-    """The same window under its current kind (`WORKERS r (w)` -> `WORKER r (w)`)."""
-    return build(name.box, name.repo, name.work)
+    """Format a parsed repo window under the current display convention."""
+    return build(name.box, name.repo)
 
 
 TAB_PREFIX = {"LEAD": "worker", "WORKER": "worker", "OTHER": "other"}  # the first word of a tab name, by box
+
+
+_FILLER = re.compile(
+    r"^(?:please|(?:can|could|would) you|help me(?: with)?|"
+    r"(?:fix|review|check|investigate|update|implement|add|remove|run|look at|work on|set up)"
+    r"(?: (?:the|a|an|this|my))?)\b[\s,:-]*", re.IGNORECASE,
+)
+_TRIVIAL = re.compile(r"(?:hi|hello|hey|thanks|thank you|/steps)[.!?]*", re.IGNORECASE)
+
+
+def tab_topic(raw: str) -> str | None:
+    """Normalize supplied topic text into a compact, single-line tab label."""
+    text = " ".join("".join(c for c in raw if c.isprintable() or c.isspace()).split())
+    if _TRIVIAL.fullmatch(text):
+        return None
+    text = re.sub(r"(?<=\w)[_-](?=[a-zA-Z])", " ", text)
+    while match := _FILLER.match(text):
+        text = text[match.end():]
+    words = text.strip(" .,:;!?-").split()[:4]
+    topic = " ".join(words)
+    if _TRIVIAL.fullmatch(topic):
+        return None
+    if len(topic) > 20:
+        cut = topic[:20]
+        if not topic[20].isspace() and " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        topic = cut.rstrip(" .,:;!?-")
+    return topic or None
 
 
 def tab_name(box: str, slice_name: str, lead: str | None = None, worktree: str | None = None) -> str:
@@ -132,7 +160,8 @@ def tab_name(box: str, slice_name: str, lead: str | None = None, worktree: str |
     the optional `lead` parameter is accepted for call-site compatibility and ignored. The worktree part is a display hint,
     so a name over NAME_LIMIT shortens it (with `~`) rather than failing."""
     _ = lead  # ownership is carried by --label ade.lead=<lead>, not the tab title
-    base = f"{TAB_PREFIX[box]} {slice_name}"
+    topic = tab_topic(slice_name)
+    base = f"{TAB_PREFIX[box]} {topic}" if topic else TAB_PREFIX[box]
     if not worktree:
         return base
     d = os.path.basename(os.path.realpath(worktree).rstrip("/")) or worktree

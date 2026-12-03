@@ -9,14 +9,7 @@
 // Legacy fallback for builds without `paseo workspace pin`. The bundled client's
 // setWorkspacePinned sends the same RPC as the Paseo sidebar and the new CLI.
 //
-// Classification is by the WINDOW name, which the ADE window scheme makes unambiguous
-// (docs/workspace-layout.md): a window titled `WORKER <repo> (<work>)` is a worker box and is never
-// pinned, and any window titled `RETIRED …` is skipped (2026-11-23); `LEAD …`, `OTHER …`, and any
-// other active window (operator-started or a lead with a custom name) are pinned. Background and
-// archived workspaces are skipped. Already-pinned windows are a no-op.
-//
-// Exit codes: 0 pinned (or nothing to do), 1 error, 2 usage, 69 macOS only (the launcher reports
-// helper-missing before we run).
+// Registry boxes and daemon archive/background flags govern pinning.
 import { pathToFileURL } from "node:url";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -41,7 +34,7 @@ const WKS_RE = /^wks_[A-Za-z0-9]+$/;
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const BOX_OF = Object.freeze({ LEAD: "LEAD", WORKER: "WORKER", OTHER: "OTHER", MAIN: "LEAD", WORKERS: "WORKER", USER: "OTHER" });
 const MAX_REGISTRY_BYTES = 1_048_576;
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const fullMatch = (re, s) => typeof s === "string" && !/[\r\n]/.test(s) && re.test(s);
 
 function readRegularUtf8(filePath, anchorReal) {
@@ -77,7 +70,7 @@ function parseRegistryBoxes(text) {
     throw new Error("bad windows list");
   }
   const idSet = new Set(data.windows);
-  const parsed = new Map();
+  const parsed = new Map([...idSet].map((wid) => [wid, null]));
   if (!Object.prototype.hasOwnProperty.call(data, "entries")) {
     return parsed;
   }
@@ -107,9 +100,9 @@ function parseRegistryBoxes(text) {
     }
     if (Object.prototype.hasOwnProperty.call(raw, "box")) {
       if (typeof raw.box !== "string" || /[\r\n]/.test(raw.box)) throw new Error(`bad box ${wid}`);
-      const norm = BOX_OF[raw.box.trim().toUpperCase()];
-      if (!norm) throw new Error(`unknown box ${wid}`);
-      parsed.set(wid, norm);
+      const box = raw.box.trim().toUpperCase();
+      if (!Object.hasOwn(BOX_OF, box)) throw new Error(`unknown box ${wid}`);
+      parsed.set(wid, BOX_OF[box]);
     }
   }
   return parsed;
@@ -141,14 +134,8 @@ function loadRegisteredBoxes() {
   return out;
 }
 
-const effectiveName = (w) => w.title ?? w.name ?? "";
-const isExcluded = (w, boxes) => {
-  const box = boxes.get(w.id ?? w.workspaceId ?? "");
-  if (box === "WORKER") return true;
-  if (box === "LEAD" || box === "OTHER") return false;
-  const n = String(effectiveName(w));
-  return n.startsWith("WORKER ") || n.startsWith("WORKERS ") || n.startsWith("RETIRED ");
-};
+const effectiveName = (w) => typeof w.title === "string" ? w.title : typeof w.name === "string" ? w.name : "";
+const isExcluded = (w, boxes) => boxes.get(w.id || w.workspaceId) === "WORKER";
 
 let client;
 let code = 1;
