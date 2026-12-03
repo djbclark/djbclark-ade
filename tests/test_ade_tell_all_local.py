@@ -919,3 +919,157 @@ def test_scoped_quiet_excludes_active_caller_in_scope(monkeypatch, tmp_path):
     report = json.loads((tmp_path / tell.LATEST).read_text())
     assert report["complete"] is True
     assert report["running"] == []
+
+
+def test_unscoped_quiet_notifies_idle_owner_for_absent_assigned_worker(monkeypatch, tmp_path):
+    nats_config(tmp_path, monkeypatch, [WORKER])
+    client = Daemon(row(CALLER), row(SECOND, "idle"))
+    session = monitor(client, command=("quiet",))
+    sent = []
+    monkeypatch.setattr(tell, "queue_message", lambda *args: sent.append(args) or "queued")
+    session.refresh()
+    session.deliver()
+    assert SECOND in session.required
+    assert [entry[1] for entry in sent] == [SECOND]
+
+
+def test_scoped_quiet_reads_persisted_archived_intermediate_for_writer_windows(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    lead_dir = tmp_path / "lead"
+    arch_dir = tmp_path / "archived"
+    child_dir = tmp_path / "child"
+    for directory in (lead_dir, arch_dir, child_dir):
+        directory.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_arch = window(2, arch_dir, "WORKERS repo")
+    w_child = window(3, child_dir, "child-wt")
+    lead = transfer_agent(2, w_lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    archived_mid = transfer_agent(3, w_arch, archivedAt="archived", labels={"ade.lead": LEAD})
+    child = transfer_agent(5, w_child, status="idle", labels={"paseo.parent-agent-id": SECOND})
+    records(tmp_path, "source", lead, archived_mid, child)
+    client = TransferDaemon("source", [w_lead, w_arch, w_child], [lead, child])
+    session = monitor(client, command=("quiet", "--lead", LEAD))
+    session.refresh()
+    assert w_child["workspaceId"] in {w["workspaceId"] for w in session.writer_windows}
+    assert SECOND not in session.running
+    assert SECOND not in session.required
+
+
+def test_transfer_plan_excludes_unselected_roles_and_rebind_blocks_unmapped_role(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    archived_dir = tmp_path / "archived-role-ws"
+    lead_dir.mkdir()
+    archived_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_missing = window(2, archived_dir, "Archived Role WS")
+    lead = transfer_agent(2, w_lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    role_owner = transfer_agent(3, w_missing, labels={"ade.lead": LEAD})
+    reg_path = nats_config(tmp_path, monkeypatch, [WORKER])
+    cfg_path = tmp_path / "coord.json"
+    cfg_data = json.loads(cfg_path.read_text())
+    cfg_data["identity"]["server"] = "source"
+    cfg_path.write_text(json.dumps(cfg_data))
+    reg_data = json.loads(reg_path.read_text())
+    reg_data["identity"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["server"] = "source"
+    reg_path.write_text(json.dumps(reg_data))
+    records(tmp_path, "source", lead, role_owner)
+    client = TransferDaemon("source", [w_lead], [lead])
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD), client)
+    assert manifest["coordination_roles"] == []
+    assert [r["role_id"] for r in manifest["excluded_coordination_roles"]] == ["role"]
+    assert not manifest["eligible_for_native_set"]
+    manifest["coordination_roles"] = manifest["excluded_coordination_roles"]
+    dest_store = tmp_path / "dest-store"
+    dest_store.mkdir()
+    monkeypatch.setenv("PASEO_HOME", str(dest_store))
+    cwd = Path(manifest["workspaces"][0]["destination_cwd"])
+    cwd.mkdir(parents=True)
+    dst_w = window(10, cwd, "LEAD repo")
+    dst_lead = lead | {"id": ident(30), "workspaceId": dst_w["workspaceId"]}
+    records(dest_store, "destination", dst_lead)
+    incoming = [{"id": dst_w["workspaceId"], "workspaceDirectory": dst_w["cwd"],
+                 "workspaceKind": "local_checkout", "name": dst_w["title"], "pinnedAt": None}]
+    rebind = tell.plan_rebind(SimpleNamespace(apply=False, dest_server="destination"),
+                              TransferDaemon("destination", incoming, [dst_lead]), manifest)
+    assert "coordination role owner has no matched destination agent" in [
+        b.get("reason") for b in rebind["blockers"]
+    ]
+
+
+def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    src_lead_dir = tmp_path / "src-lead"
+    src_child_dir = tmp_path / "src-child"
+    src_lead_dir.mkdir()
+    src_child_dir.mkdir()
+    src = [window(1, src_lead_dir, "LEAD repo"), window(2, src_child_dir, "WORKERS repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    child = transfer_agent(5, src[1], labels={"paseo.parent-agent-id": LEAD})
+    records(tmp_path, "source", lead, child)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD), TransferDaemon("source", src, [lead, child]))
+
+    destination = tmp_path / "dest-store"
+    destination.mkdir()
+    monkeypatch.setenv("PASEO_HOME", str(destination))
+    dst, imported = [], []
+    for i, (source, info) in enumerate(zip((lead, child), manifest["workspaces"], strict=True), 10):
+        cwd = Path(info["destination_cwd"])
+        cwd.mkdir(parents=True)
+        w = window(i, cwd, src[i - 10]["title"])
+        dst.append(w)
+        imported.append(source | {"id": ident(i + 20), "workspaceId": w["workspaceId"],
+                                  "labels": dict(source["labels"])})
+    records(destination, "destination", *imported)
+    incoming = [
+        {"id": w["workspaceId"], "workspaceDirectory": w["cwd"], "workspaceKind": "local_checkout",
+         "name": w["title"], "pinnedAt": None} for w in dst
+    ]
+    client = TransferDaemon("destination", incoming, imported)
+    sent = []
+    monkeypatch.setattr(tell, "queue_message", lambda *args: sent.append(args) or "queued")
+    args = tell.parse_args(["transfer-rebind", "--source-manifest", str(tmp_path / "plan.json"),
+                            "--dest-server", "destination", "--apply"])
+    first = tell.transfer_rebind(args, client, "")
+    assert not first["blockers"]
+    assert imported[1]["labels"]["ade.lead"] == imported[0]["id"]
+    assert imported[1]["labels"]["paseo.parent-agent-id"] == imported[0]["id"]
+    assert len(sent) == 1
+    records(destination, "destination", *imported)
+    assert not tell.transfer_rebind(args, client, "")["blockers"]
+
+    imported[1]["labels"]["paseo.parent-agent-id"] = ident(999)
+    records(destination, "destination", *imported)
+    conflict = tell.transfer_rebind(args, client, "")
+    assert "destination label conflicts with recorded provenance" in [b.get("reason") for b in conflict["blockers"]]
+    imported[1]["labels"]["paseo.parent-agent-id"] = imported[0]["id"]
+    records(destination, "destination", *imported)
+
+    receipt = destination / "ade-transfer-orientations" / f"{imported[0]['id']}.json"
+    receipt.write_text('{"status":"pending"}\n')
+    blocked = tell.transfer_rebind(args, client, "")
+    assert blocked["applied"]["orientation"] == [{"agent_id": imported[0]["id"], "status": "previous orientation outcome unknown"}]
+    assert "--reconcile-unsent-orientation" in blocked["blockers"][0]["recovery"]
+
+    reconcile_args = tell.parse_args([
+        "transfer-rebind", "--source-manifest", str(tmp_path / "plan.json"),
+        "--dest-server", "destination", "--apply", "--reconcile-unsent-orientation", imported[0]["id"],
+    ])
+    recovered = tell.transfer_rebind(reconcile_args, client, "")
+    assert not recovered["blockers"]
+    assert recovered["applied"]["orientation"] == [{"agent_id": imported[0]["id"], "status": "queued"}]
+    assert len(sent) == 2
+    assert not tell.transfer_rebind(reconcile_args, client, "")["blockers"]
+    assert len(sent) == 2

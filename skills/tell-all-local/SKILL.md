@@ -107,8 +107,14 @@ For every copy, require `verified: true`, the expected destination cwd, Git
 `HEAD` where applicable, and the expected imported native session count.
 Check both hosts if a transfer is interrupted or leaves a partial destination.
 For workspaces routed through a handoff, verify the acknowledged handoff
-separately. Native rebind requires matching native sessions and will report
-missing or ambiguous matches.
+separately. Native rebinding (`transfer-rebind`) requires a fully native
+manifest (`eligible_for_native_set: true`); confirming a manual handoff does
+not satisfy native session matching in `transfer.json`. For a mixed set where a
+workspace needs a cross-host handoff, copy and rebind only a native subset (or
+exclude and retire the non-native workspace before `transfer-plan`), complete
+the acknowledged `/paseo-handoff` or `/self-handoff` on the destination host,
+set `ade.lead` to the rebound destination lead UUID, and verify reporting links
+with `paseo agent inspect NEW_AGENT_ID --json` before Phase 5.
 
 ### 4. Rebind on the destination
 
@@ -121,13 +127,15 @@ The dry-run lists the identity map, label patches, pin targets, orientation
 messages, and source-controller actions.
 
 After verifying the full Copy set, repeat with `--apply`. The command patches
-`ade.lead` and stamps `ade.transferred_from`, preserves unrelated labels, pins
-LEAD and eligible OTHER workspaces, and queues one orientation message per
-selected lead. A queue receipt records acceptance. Check the destination
-timeline if a send is uncertain. The destination receipt under
-`$PASEO_HOME/ade-transfer-orientations/` prevents automatic duplicate sends.
-Keep WORKERS and
-individual worktrees unpinned by this procedure.
+`ade.lead`, remaps in-set `paseo.parent-agent-id` labels, and stamps
+`ade.transferred_from`, preserves unrelated labels, pins LEAD and eligible OTHER
+workspaces, and queues one orientation message per selected lead. A queue
+receipt records acceptance. If a crash leaves a `pending` receipt in
+`$PASEO_HOME/ade-transfer-orientations/DEST_LEAD_ID.json` without sending,
+inspect the destination lead's timeline first; only if confirmed unsent, rerun
+`transfer-rebind --apply --reconcile-unsent-orientation DEST_LEAD_ID` (accepted
+receipts stay protected against duplicate sends). Keep WORKERS and individual
+worktrees unpinned by this procedure.
 
 Restore ignored `.env` via sudo-secretspec, dependencies, provider and MCP
 configuration, and applicable cron, launchd and Paseo schedules on the

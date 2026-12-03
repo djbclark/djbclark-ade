@@ -1053,7 +1053,7 @@ def transfer_plan(args, client):
         raise ValueError("no eligible workspace matched the transfer selection")
     transcripts = Transcripts()
     order = {"LEAD": 0, "WORKER": 1, "WORKTREE": 2, "OTHER": 4}
-    memberships = set(members)
+    imported_ids = set()
     output = []
     for wid in sorted(selected, key=lambda wid: (order.get(meta[wid]["box"], 3), meta[wid]["repo"],
                                                  meta[wid]["box"], wid)):
@@ -1066,7 +1066,7 @@ def transfer_plan(args, client):
                       recommended_mode="Copy")
         for row in window["agents"]:
             ident = row["old_agent_id"]
-            memberships.add(ident)
+            imported_ids.add(ident)
             raw_parent = agent_id(row["labels"].get("ade.lead"))
             owner = aliases.get(raw_parent, raw_parent)
             if not owner and ident not in roots:
@@ -1082,11 +1082,13 @@ def transfer_plan(args, client):
                     owner = candidates.pop()
             row["old_lead_id"] = owner
         output.append(window)
+    excluded_roles = role_actions(config, set(members) - imported_ids)
     manifest = {
         "version": 1, "source_server_id": source, "dest_server_id": args.dest_server,
         "dest_root": str(root), "leads": sorted(roots), "workspaces": output,
-        "coordination_roles": role_actions(config, memberships),
-        "eligible_for_native_set": all(w["classification"] == READY for w in output),
+        "coordination_roles": role_actions(config, imported_ids),
+        "excluded_coordination_roles": excluded_roles,
+        "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles,
         "recommended_mode": "Copy",
         "handoff_guidance": FALLBACK,
         "watch_guidance": WATCH_SEPARATE,
@@ -1096,18 +1098,24 @@ def transfer_plan(args, client):
     return manifest
 
 
-def labels_match(source, current, expected, next_lead=None):
+def labels_match(source, current, expected, next_lead=None, next_parent=None, *, check_rewrites=False):
     labels = topology_labels(current)
     original = source["labels"]
     if not isinstance(original, dict):
         return False
-    provenance = mapping(current.get("labels")).get("ade.transferred_from")
+    cur_labels = mapping(current.get("labels"))
+    provenance = cur_labels.get("ade.transferred_from")
     if provenance == expected:
         # A previous apply may have completed its label writes before a later step failed.
-        labels.pop("ade.lead", None)
-        original = {key: value for key, value in original.items() if key != "ade.lead"}
-        if next_lead and mapping(current.get("labels")).get("ade.lead") != next_lead:
-            return False
+        expected_lead = next_lead if next_lead is not None else original.get("ade.lead")
+        expected_parent = next_parent if next_parent is not None else original.get("paseo.parent-agent-id")
+        labels = {k: v for k, v in labels.items() if k not in {"ade.lead", "paseo.parent-agent-id"}}
+        original = {k: v for k, v in original.items() if k not in {"ade.lead", "paseo.parent-agent-id"}}
+        if check_rewrites:
+            if cur_labels.get("ade.lead") != expected_lead:
+                return False
+            if cur_labels.get("paseo.parent-agent-id") != expected_parent:
+                return False
     elif provenance or labels.get("ade.lead") != original.get("ade.lead"):
         return False
     return labels == original
@@ -1209,7 +1217,14 @@ def plan_rebind(args, client, manifest):
                 lead_map[old_label] = remapped[prior]
         elif prior and prior in sources:
             blockers.append({"old_agent_id": old, "reason": "in-set lead is unresolved"})
-        if not labels_match(sources[old], current, changes["ade.transferred_from"], changes.get("ade.lead")):
+        old_parent = agent_id(sources[old]["labels"].get("paseo.parent-agent-id"))
+        if old_parent and old_parent in remapped:
+            changes["paseo.parent-agent-id"] = remapped[old_parent]
+        elif old_parent and old_parent in sources:
+            blockers.append({"old_agent_id": old, "reason": "in-set parent is unresolved"})
+        if not labels_match(sources[old], current, changes["ade.transferred_from"],
+                            changes.get("ade.lead"), changes.get("paseo.parent-agent-id"),
+                            check_rewrites=True):
             blockers.append({"old_agent_id": old, "reason": "destination label conflicts with recorded provenance"})
         if current.get("status") in ACTIVE:
             blockers.append({"old_agent_id": old, "reason": "matched destination agent is active"})
@@ -1234,9 +1249,13 @@ def plan_rebind(args, client, manifest):
         role = action.get("role_id")
         if not safe_text(role, 128):
             raise ValueError("invalid coordination role in manifest")
+        next_agent = remapped.get(old)
+        if not next_agent:
+            blockers.append({"role_id": role, "old_agent_id": old,
+                             "reason": "coordination role owner has no matched destination agent"})
         actions.append({"command": ["ade-coord", "handoff", "transfer"], "role_id": role,
                         "source_claim_ids": [clean(cid, 128) for cid in action["source_claim_ids"]],
-                        "next_owner": {"server": server, "agent": remapped.get(old)},
+                        "next_owner": {"server": server, "agent": next_agent},
                         "status": "awaiting_source_claim_release_proof_and_source_controller",
                         "required_request_fields": ["next_owner.host", "attempt_id", "checkpoint_path"]})
     return {"mode": "apply" if args.apply else "dry-run", "dest_server_id": server, "blockers": blockers,
@@ -1246,7 +1265,7 @@ def plan_rebind(args, client, manifest):
 
 
 
-def queue_orientation(client, server, orientation, caller):
+def queue_orientation(client, server, orientation, caller, *, reconcile_unsent=()):
     """Reserve one orientation send per imported lead, including across retries."""
     ident = orientation["agent_id"]
     directory = verified_paseo_home(server) / "ade-transfer-orientations"
@@ -1264,7 +1283,12 @@ def queue_orientation(client, server, orientation, caller):
                 recorded = None
             if recorded in ("queued", "sent", "completed"):
                 return recorded
-            return "previous orientation outcome unknown"
+            if recorded == "pending" and ident in reconcile_unsent:
+                os.unlink(name, dir_fd=directory_fd)
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory_fd)
+            else:
+                return "previous orientation outcome unknown"
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write('{"status":"pending"}\n')
             stream.flush()
@@ -1303,7 +1327,9 @@ def transfer_rebind(args, client, caller):
                     or fresh.get("provider") != source["provider"]
                     or bool(fresh.get("archivedAt")) != source["archived"]
                     or not labels_match(source, fresh, row["labels"]["ade.transferred_from"],
-                                        row["labels"].get("ade.lead"))):
+                                        row["labels"].get("ade.lead"),
+                                        row["labels"].get("paseo.parent-agent-id"),
+                                        check_rewrites=True)):
                 raise DaemonError("destination agent metadata changed before label update")
             current = mapping(fresh.get("labels"))
             if any(current.get(key) != value for key, value in row["labels"].items()):
@@ -1312,6 +1338,7 @@ def transfer_rebind(args, client, caller):
         for wid in result["pin_workspace_ids"]:
             client.set_workspace_pinned(wid)
             applied["pins"].append(wid)
+        reconcile = set(getattr(args, "reconcile_unsent_orientation", ()))
         for orientation in result["orientation"]:
             ident = orientation["agent_id"]
             fresh = client.inspect_agent(ident, cli_shape=False)
@@ -1320,7 +1347,8 @@ def transfer_rebind(args, client, caller):
                     or fresh.get("pendingPermissions") != []
                     or permissions_by_agent(client, args.dest_server).get(ident)):
                 raise DaemonError("destination lead is not idle and clear of permission requests")
-            status = queue_orientation(client, args.dest_server, orientation, caller)
+            status = queue_orientation(client, args.dest_server, orientation, caller,
+                                       reconcile_unsent=reconcile)
             applied["orientation"].append({"agent_id": ident, "status": status})
             if status not in {"queued", "sent", "completed"}:
                 raise DaemonError("orientation outcome is uncertain")
@@ -1328,7 +1356,7 @@ def transfer_rebind(args, client, caller):
         # Preserve the completed-step inventory without exposing daemon responses.
         result["blockers"].append({"reason": "apply incomplete; check applied steps and destination state",
                                    "error_type": type(exc).__name__,
-                                   "recovery": "Check the destination timeline before retrying orientation."})
+                                   "recovery": "Inspect the destination timeline; if confirmed unsent, rerun with --reconcile-unsent-orientation <DEST_LEAD_ID>."})
     return result
 
 
@@ -1354,8 +1382,18 @@ class Monitor:
         config = (ade_coord.config() or {}) if scoped else coordination()
         assignments = assignment_owners(config)
         if scoped:
+            topology_agents = dict(self.snapshot.agents)
+            try:
+                disk = agent_records(verified_paseo_home(self.server))
+            except (DaemonError, OSError, ValueError):
+                disk = {}
+            for rows in disk.values():
+                for row in rows:
+                    ident = agent_id(row.get("id"))
+                    if ident and ident not in topology_agents:
+                        topology_agents[ident] = row
             scope, _, _, _, windows, _ = select_transfer(
-                self.snapshot.windows, self.snapshot.agents, config, leads=self.args.lead)
+                self.snapshot.windows, topology_agents, config, leads=self.args.lead)
             self.writer_windows = [self.snapshot.windows[wid] for wid in sorted(windows)]
         else:
             scope = self.snapshot.agents.keys()
@@ -1364,7 +1402,7 @@ class Monitor:
         self.required.update(self.running)
         if self.args.quiet:
             for worker, owner in assignments.items():
-                if worker != caller and worker in scope and owner in scope and self.snapshot.status(owner) in LIVE:
+                if worker != caller and (not scoped or (worker in scope and owner in scope)) and self.snapshot.status(owner) in LIVE:
                     if self.snapshot.status(worker) in LIVE:
                         self.required.add(worker)
                     elif owner != caller:
@@ -1645,6 +1683,7 @@ def parse_args(argv):
     rebind.add_argument("--source-manifest", type=Path, required=True)
     rebind.add_argument("--dest-server", type=server_id, required=True)
     rebind.add_argument("--apply", action="store_true")
+    rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
     rebind.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command in {"status", "transfer-plan", "transfer-rebind"}:
