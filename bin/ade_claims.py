@@ -1868,15 +1868,31 @@ class Decision:
 ALLOW = Decision(True)
 
 
+def _is_guard_shim(cand: Path) -> bool:
+    try:
+        if cand.resolve().name == "ade-git-guard":
+            return True
+        if not cand.is_file():
+            return False
+        with cand.open("rb", buffering=0) as f:
+            header = f.read(512)
+    except (OSError, RuntimeError):
+        return False
+    # Older sealed bundles used the em-dash header.
+    markers = (b"# ade-git-guard:", "# ade-git-guard — ".encode())
+    return header.startswith(b"#!") and any(line.startswith(markers) for line in header.split(b"\n", 5)[1:5])
+
+
 def real_git(env: Optional[dict[str, str]] = None) -> str:
-    """The real git: $ADE_REAL_GIT, else the first PATH entry whose `git` is not this guard, else /usr/bin/git."""
+    """Use $ADE_REAL_GIT or the first executable git on PATH, skipping guard shims."""
     env = os.environ if env is None else env
-    if env.get("ADE_REAL_GIT"):
-        return env["ADE_REAL_GIT"]
+    override = env.get("ADE_REAL_GIT")
+    if override and not _is_guard_shim(Path(override)):
+        return override
     for d in (env.get("PATH") or "").split(os.pathsep):
         cand = Path(d or ".") / "git"
         try:
-            if cand.is_file() and os.access(cand, os.X_OK) and cand.resolve().name != "ade-git-guard":
+            if cand.is_file() and os.access(cand, os.X_OK) and not _is_guard_shim(cand):
                 return str(cand)
         except OSError:
             continue
