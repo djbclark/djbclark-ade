@@ -357,7 +357,7 @@ def _coordinated_agent_reason(agent, cfg):
     if ade_coord._verify_private_regular_file(wakes):
         with _archive_db(wakes) as db:
             if any(db.execute(
-                "SELECT 1 FROM wakes WHERE role=? AND (status IS NULL OR status NOT IN ('ACCEPTED','NOT_APPLIED')) LIMIT 1",
+                "SELECT 1 FROM wakes WHERE role=? AND (status IS NULL OR status NOT IN ('ACCEPTED','NOT_APPLIED','REARMED_NOT_APPLIED')) LIMIT 1",
                 (role,),
             ).fetchone() for role in roles):
                 return "NATS unresolved wake"

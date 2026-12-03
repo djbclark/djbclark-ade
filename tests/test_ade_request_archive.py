@@ -1293,6 +1293,12 @@ def test_archive_coord_requires_durable_processed_and_clean_state(tmp_path, arch
     with closing(sqlite3.connect(tmp_path / "wakes.sqlite")) as wakes, wakes:
         wakes.executescript("CREATE TABLE wakes(role,status); INSERT INTO wakes VALUES ('ops','ACCEPTED_UNCONFIRMED');")
     assert ara.coordination_archive_reason(SELF_ID) == "NATS unresolved wake"
+    with closing(sqlite3.connect(tmp_path / "wakes.sqlite")) as wakes, wakes:
+        wakes.execute("UPDATE wakes SET status='REARMED_NOT_APPLIED'")
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    with closing(sqlite3.connect(tmp_path / "wakes.sqlite")) as wakes, wakes:
+        wakes.execute("INSERT INTO wakes VALUES ('ops','RESERVED')")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS unresolved wake"
     state["offline"] = True
     assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
 
