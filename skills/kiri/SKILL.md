@@ -6,8 +6,10 @@ description: >-
   Linux machines (kiri machine), image CVE scans (kiri scan), and USB
   passthrough via Kiri (libracoder/kiri) on macOS. Enforces bigmac invariants:
   never reset Kiri domain ports off 8180/4432 (Caddy owns 80/443), gate heavy
-  builds through bgrun, isolate untrusted builds with KIRI_HOST_LOOPBACK=off,
-  and never expose kiri share tunnels without explicit operator approval.
+  builds through bgrun, never run untrusted Dockerfiles, images, or Compose
+  stacks against Kiri's shared daemon (route to CI, Tart, or Apple container
+  --network none), and never expose kiri share tunnels without explicit
+  operator approval.
 ---
 
 # Local Docker, Compose, Forge builds, k3s, and Ubuntu machines
@@ -27,8 +29,9 @@ Canonical source: `skills/kiri/SKILL.md` (linked globally by `bin/skill-everywhe
    - Kiri's `*.kiri.local` / `*.kiri.localhost` domain proxy MUST stay on **`8180` (HTTP)** and **`4432` (HTTPS)** in `~/.kiri/domains.json` (`{"http":8180,"https":4432}`). Only repair with `kiri domains set --http 8180 --https 4432` if drifted.
 2. **NEVER run `kiri share PORT|CONTAINER` (or `kiri PORT`) without explicit operator approval.**
    - `kiri share` opens an outward public internet tunnel; standing order 1(c) requires operator approval before exposing a local service externally.
-3. **Isolate untrusted builds/images (`KIRI_HOST_LOOPBACK=off`):**
-   - By default Kiri relays `host.docker.internal` / loopback traffic to the Mac host. When executing untrusted Dockerfiles, external PR images, or third-party scripts locally, pass `KIRI_HOST_LOOPBACK=off` (and prefer `--network none` once inputs are fetched) so containers cannot reach local Paseo/NATS/MCP ports.
+3. **Do NOT rely on workload-level `KIRI_HOST_LOOPBACK=off`; isolate untrusted code/Compose outside Kiri's shared daemon:**
+   - By default Kiri relays `host.docker.internal` / loopback traffic to the Mac host, and `KIRI_HOST_LOOPBACK=off` only takes effect in the **Kiri daemon's environment at daemon startup** — passing `KIRI_HOST_LOOPBACK=off` to `docker build`/`docker run` or into a container when Kiri is already running does **not** disable host loopback access. Do not restart Kiri's shared daemon mid-session when peers may rely on it.
+   - Route **untrusted** Dockerfiles, external PR images, third-party scripts, and third-party Compose projects to **CI**, a disposable **Tart** VM ([`../tart/SKILL.md`](../tart/SKILL.md)), or **Apple `container`** with `--network none` and explicit read-only mounts ([`../apple-container/SKILL.md`](../apple-container/SKILL.md)).
 4. **Heavy builds still follow CI-first and `bgrun` rules:**
    - Check CI-first (`load-watch ci decide <dir> local "<why>"`) before heavy local `docker build` / `kiri build` / multi-service Compose runs, and run them through `~/ops/site-private-djbclark/bin/bgrun`.
 
@@ -45,7 +48,7 @@ If `kiri doctor --json` shows the engine stopped, wake it cleanly with `kiri sta
 
 ## D. Common workflows
 
-1. **Docker & Compose:** standard `docker run`, `docker ps`, `docker compose up -d` work unchanged on the `kiri` context. Always `docker compose down` / `docker rm -f` ephemeral stacks when finished so Kiri returns to idle sleep cleanly.
+1. **Trusted Docker & Compose:** standard `docker run`, `docker ps`, `docker compose up -d` work unchanged on the `kiri` context **for trusted repositories**. Third-party Compose YAML is executable configuration (arbitrary host bind mounts and network egress): never run `docker compose up` unchanged on untrusted repos against Kiri's shared daemon — route to CI or a disposable VM, or inspect `docker compose config` first and allow only validated images, no host networking/privileges, and explicit read-only mounts. Always `docker compose down` / `docker rm -f` ephemeral stacks when finished so Kiri returns to idle sleep cleanly.
 2. **Faster OCI image builds (`Forge` vs `buildx`):**
    - `docker build` routes to Kiri's configured builder (`~/.kiri/build.json`: `with: kiri`, `auto: true`).
    - `kiri build-with` inspects/switches the default `docker build` backend (`docker` | `kiri` | `status`); `kiri build` / `kiri builder` invokes Kiri's native `Forge` OCI builder; check `kiri builder use forge|buildkit` as needed.

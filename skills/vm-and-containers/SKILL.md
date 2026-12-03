@@ -18,7 +18,7 @@ Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/s
 ## A. Decision order (pick the lightest isolation that solves the task)
 
 1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/ops/site-private-djbclark/bin/bgrun`.
-2. **Everyday Docker, Compose, buildx, k3s, and persistent Ubuntu dev boxes -> [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`):**
+2. **Trusted everyday Docker, Compose, buildx, k3s, and persistent Ubuntu dev boxes -> [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`):**
    - `docker` on `bigmac` already points to **Kiri** (`context: kiri`, `~/.kiri/run/docker.sock`).
    - Best when you want fast (~2.5 ms start) Docker/Compose/buildx/`Forge` builds, `amd64` containers via Rosetta, single-node k3s (`kiri k8s`), or a persistent Ubuntu/systemd Linux machine (`kiri machine`). Single tiny sleeping Linux VM (~15 MB idle RSS).
 3. **Per-container hardware VM boundary, `--network none` offline gates, or isolated Linux CLIs -> [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`apple-container`):**
@@ -38,7 +38,7 @@ Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/s
 
 | Runtime | Kernel / Isolation | Startup | Default CLI / Context | Best for | Key gotcha |
 |---|---|---|---|---|---|
-| `kiri` | Shared tiny Linux VM (`vsock` + `clone3` namespaces) | ~2.5 ms container (150 ms VM wake) | `docker` (`kiri`), `kiri` | Compose, `buildx` / `Forge`, k3s, `kiri machine`, `amd64` Rosetta | **Never** `kiri domains reset` (Caddy owns `80`/`443`); set `KIRI_HOST_LOOPBACK=off` for untrusted code |
+| `kiri` | Shared tiny Linux VM (`vsock` + `clone3` namespaces) | ~2.5 ms container (150 ms VM wake) | `docker` (`kiri`), `kiri` | Compose, `buildx` / `Forge`, k3s, `kiri machine`, `amd64` Rosetta | **Never** `kiri domains reset` (Caddy owns `80`/`443`); shared daemon relays loopback (`KIRI_HOST_LOOPBACK=off` is daemon-env only — route untrusted code/Compose to CI, `apple-container --network none`, or `tart`) |
 | `apple-container` | One microVM per container (`Virtualization.framework`) | ~0.7–0.9 s | `container` | Offline `--network none` root gates, isolated Linux CLIs | XPC errors can exit `0` (`bgrun` wraps with `bgrun-container-guard`); Tailscale breaks `.64.0/24` |
 | `tart` | Full macOS or Linux VM (`Virtualization.framework`) | ~6–9 s (`ssh`) | `tart`, `orchard` | macOS VMs (`state1-vm`), full systemd/kernel Linux VMs | **Never** boot `macos-golden-gate-base` directly; max 2 concurrent macOS VMs; start `container` before `tart` |
 | `hyades-podman` | Remote `libkrun` + rootless `podman` on MIT Hyades (`x86_64`) | Remote SSH / Forgejo CI | `podman` (`hyades-podman`), `crane`, `hyades` | `*.sipb.cloud` services, `forgejo.mit.edu` images | Bare `podman` runs remotely on Hyades (6 GB storage cap, no Mac bind mounts) |
