@@ -7,14 +7,10 @@
   ade-worker-run rename-main --lead ID [--window-middle WORK] [--repo NAME]      (alias: rename-lead)
   (launch and archive-window take --on-behalf-of-lead: needed when $PASEO_AGENT_ID is set and is not --lead)
 
-Three boxes per lead and repo (operator ruling 2026-11-14, docs/workspace-layout.md): `LEAD <repo> (<work>)` is the lead's own
-window (the tab row that includes the lead), `WORKER <repo> (<work>)` holds every worker and reviewer the lead starts,
-`OTHER <repo> (<work>)` holds probes and side tasks. A name is `<KIND> <repo> (<work>)` (bin/ade_ws_names.py); the lead id is
-NOT in it (it stays in the tab name and the ade.lead label). The 2026-11-13 kinds MAIN, WORKERS and USER are still found
-(as LEAD, WORKER, OTHER) and renamed to the current kind when a launch reuses the window. <repo> is --repo, else the repo of
---cwd (the main checkout's name, also from a linked worktree). rename-lead never takes the home directory's name as a repo (a window
-whose cwd is $HOME needs --repo, or a bare `LEAD <repo>` name that already says it), and with --repo or --window-middle it corrects a
-window already named in the current form (a launch never does).
+Window titles are `LEAD <repo>`, `WORKERS <repo>`, and `OTHER <repo>`
+(docs/workspace-layout.md). Registry boxes use LEAD, WORKER, and OTHER.
+`<repo>` is --repo or the primary checkout name for --cwd, including linked
+worktrees. `rename-lead` refuses a home-directory workspace.
 
 Launch (default --placement worker): ONE box per lead and repo, whatever the slice and whatever --window-middle says: the lead's
 box is found by ownership (never by its name) and reused. A successor lead of a completed self-handoff (bin/ade_lead_succession.py)
@@ -24,8 +20,8 @@ first). Refused: a window registered to another lead or holding an agent labelle
 agents not labelled for this lead; several owned boxes of the repo with no --window-middle (or none naming one) to pick one. A box
 of ANOTHER repo is not this launch's: the launch opens its own (`--new-workspace local`, in --cwd's primary checkout, never a claimed
 worktree), reads the new window's id from the launch (JSON `workspaceId`, else the `Created workspace wks_... - <name>` stderr line,
-cross-checked against the agent's state file) and names it `WORKER <repo> (<work>)`.
---window-middle is only the `(<work>)` text of a box this launch opens (default `workers`; `other` in the OTHER box), and, when the
+cross-checked against the agent's state file) and names it `WORKERS <repo>`.
+--window-middle is the stored work description of a box this launch opens (default `workers`; `other` in the OTHER box), and, when the
 lead owns several boxes of the repo, picks the one with that text. It never opens a second box. Old invocations keep working.
 --placement other (alias --other): the same for the OTHER box; labels ade.placement=other, ade.box=OTHER, tab `other <slice>`.
 --placement lead (aliases main, --interactive; for a worker the OPERATOR asked for interactively): launches into the lead's own
@@ -126,7 +122,7 @@ MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before re
 OWNED_FLAGS = ("--workspace", "--new-workspace", "--cwd", "--dir", "-C", "--host", "--home", "-o", "--format", "-q", "--quiet")
 DETACH_FLAGS = ("--no-wait", "-d", "--background", "--detach")
 OWNED_LABEL_KEYS = ("ade.lead", "slice", "ade.placement", "ade.box", "ade.repo")
-DEFAULT_WORK = {"WORKER": "workers", "OTHER": "other"}  # the (<work>) text of a box opened without --window-middle
+DEFAULT_WORK = {"WORKER": "workers", "OTHER": "other"}  # the work metadata of a box opened without --window-middle
 PLACEMENT_TO_BOX = {"lead": "LEAD", "main": "LEAD", "worker": "WORKER", "workers": "WORKER", "other": "OTHER", "user": "OTHER"}
 
 
@@ -172,7 +168,9 @@ def paseo_json(args: list[str]):
 
 def build_name(kind: str, repo: str, work: str) -> str:
     try:
-        return wsn.build(kind, repo, work)
+        if work and (not work.isprintable() or work.strip() != work or len(work) >= NAME_LIMIT):
+            raise ValueError("window work must be trimmed and printable with fewer than 100 characters")
+        return wsn.build(kind, repo)
     except ValueError as e:
         raise Refused(str(e)) from e
 
@@ -180,12 +178,8 @@ def build_name(kind: str, repo: str, work: str) -> str:
 def check_names(lead: str, slice_name: str | None) -> None:
     if not LEAD_RE.fullmatch(lead):
         raise Refused("--lead must be the lead's full agent id (a lowercase UUID)")
-    if slice_name is not None:
-        if not SLICE_RE.fullmatch(slice_name):
-            raise Refused("--slice must match [A-Za-z0-9][A-Za-z0-9._-]*")
-        for box in wsn.TAB_PREFIX:  # the longest tab prefix decides; the ` [wt: ...]` part shortens itself
-            if len(wsn.tab_name(box, slice_name, lead)) > NAME_LIMIT:
-                raise Refused(f"tab name `{wsn.tab_name(box, slice_name, lead)}` exceeds {NAME_LIMIT} characters")
+    if slice_name is not None and not SLICE_RE.fullmatch(slice_name):
+        raise Refused("--slice must match [A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def list_windows() -> list[dict]:
@@ -528,8 +522,9 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
         # and unowned adoption): a chain LEAD window can never be selected or migrated as a WORKER/OTHER box.
         if wks and wks in chain_lead_wks:
             continue
-        cur = wsn.parse(row["name"])
-        legacy = None if cur else wsn.parse_legacy(row["name"])
+        parsed = wsn.parse(row["name"])
+        cur = parsed if parsed and not parsed.current else None
+        legacy = None if parsed else wsn.parse_legacy(row["name"])
         by_member = wks in members
         if by_member:
             entry = reg_entries.get(wks) or {}
@@ -553,8 +548,9 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
                 lm = legacy.middle.strip()
                 names_it = err is not None and middle is not None and (lm == middle or any(
                     wsn.normalize_work(lm, r) == middle for r in {repo, os.path.basename(row.get("cwd") or "")} if r))
-                if middle is None or win_work == middle or (new is not None and wsn.parse(new).work == middle) or names_it:
-                    hits.append((row, new, err, win_box, win_repo, win_work))
+                legacy_work = wsn.normalize_work(lm, wsn.parse(new).repo if new else win_repo or repo or "")
+                if middle is None or win_work == middle or legacy_work == middle or names_it:
+                    hits.append((row, new, err, win_box, win_repo, win_work or legacy_work))
             else:
                 work_match = middle is None or win_work == middle or (cur is not None and cur.work == middle)
                 if work_match:
@@ -573,8 +569,9 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
             lm = legacy.middle.strip()
             names_it = err is not None and middle is not None and (lm == middle or any(
                 wsn.normalize_work(lm, r) == middle for r in {repo, os.path.basename(row.get("cwd") or "")} if r))
-            if middle is None or (new is not None and wsn.parse(new).work == middle) or names_it:  # unbuildable but for this work: refuse
-                hits.append((row, new, err, box, win_repo, wsn.parse(new).work if new else None))
+            legacy_work = wsn.normalize_work(lm, wsn.parse(new).repo if new else win_repo or repo or "")
+            if middle is None or legacy_work == middle or names_it:
+                hits.append((row, new, err, box, win_repo, legacy_work))
         elif cur and cur.box == box and middle is not None and cur.work == middle and (repo is None or cur.repo == repo):
             # Unowned exact-name match (never archived; adoptable only when empty/no strangers).
             hits.append((row, None, None, cur.box, cur.repo, cur.work))
@@ -666,12 +663,12 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
                           "those agents first")
     cur_hit = wsn.parse(row["name"])
     resolved_box = win_box or box
-    if new is None and cur_hit and not cur_hit.current:  # `WORKERS r (w)` -> `<resolved_box> r (w)`: renamed when a launch reuses it
+    if new is None and cur_hit and cur_hit.kind in wsn.LEGACY_KINDS and cur_hit.work:
         try:
             new = wsn.build(resolved_box, win_repo or cur_hit.repo, win_work or cur_hit.work)
         except ValueError as e:
             raise Refused(f"window {wks} ({row['name']!r}) cannot be renamed to its current kind: {e}; rename it by hand") from e
-    return Found(row, new, owned_here, resolved_box, win_repo, win_work)
+    return Found(row, None if row.get("titleSource") == "user" else new, owned_here, resolved_box, win_repo, win_work)
 
 
 def state_paths(agent_id: str) -> list[Path]:
@@ -864,66 +861,38 @@ def own_window(lead: str, why: str) -> dict:
     return row
 
 
-_BARE_LEAD = re.compile(r"LEAD (\S(?:.*\S)?)")  # `LEAD tendcf`: the kind and a middle, no `<repo> (<work>)` shape (never a parsed name)
-
-
-def main_target(row: dict, repo: str | None, explicit: bool, work: str | None, correct: bool = False) -> str | None:
-    """The `LEAD <repo> (<work>)` name the lead's own window should have, or None when it already has it. A 2026-11-13
-    `MAIN <repo> (<work>)` or `MAIN <middle>` name comes back as its LEAD name; so does a bare `LEAD <middle>`. The repo is
-    --repo (`explicit`), else the window cwd's repo: never the home directory's name, and for a bare `LEAD <repo>` name over a cwd that
-    is not a git repo, the name's own middle (`LEAD tendcf` in $HOME is repo `tendcf`). `correct` (rename-lead): an explicit --repo or
-    `work` (--window-middle) that differs from a name already in the current form builds the corrected name instead of None.
-    Refuses a WORKER or OTHER window (the lead's own tab row is never one of those)."""
+def main_target(row: dict, repo: str | None, explicit: bool, work: str | None) -> str | None:
+    """Compute the standardized display name for the lead's own workspace."""
     name = row["name"]
-    cur = wsn.parse(name)
-    if cur:
-        if cur.box != "LEAD":
-            raise Refused(f"the lead's own window {row['workspaceId']} is named {name!r} ({cur.kind}); a lead lives in a LEAD "
-                          "window: rename it by hand if that is really the lead's window")
-        new_repo, new_work = (repo if explicit and repo else cur.repo), (work if work is not None else cur.work)
-        if cur.current and not (correct and (new_repo, new_work) != (cur.repo, cur.work)):
-            return None
-        try:
-            return build_name("LEAD", new_repo, new_work) if correct else wsn.current_name(cur)
-        except (ValueError, Refused) as e:
-            raise Refused(f"the lead's own window {row['workspaceId']} ({name!r}) cannot be renamed to its current kind: {e}; rename it by hand") from e
-    legacy = wsn.parse_legacy(name)
-    if legacy and legacy.kind == "WORKERS":
-        raise Refused(f"the lead's own window {row['workspaceId']} is named {name!r}, a workers window; rename it by hand")
-    bare = _BARE_LEAD.fullmatch(name)
-    middle = legacy.middle if legacy else (bare.group(1) if bare else None)
     cwd = row.get("cwd")
-    if explicit or not cwd:
+    if cwd and wsn.is_home(cwd):
+        raise Refused("repo leads must use a workspace outside the home directory")
+    if row.get("titleSource") == "user":
+        return None
+    cur = wsn.parse(name)
+    legacy = wsn.parse_legacy(name)
+    if (cur and cur.box != "LEAD") or (legacy and legacy.kind == "WORKERS"):
+        raise Refused(f"the lead's own window {row['workspaceId']} is named {name!r}, a workers/other window")
+    if explicit:
         r = repo
+    elif cwd and (not cur or wsn._git(cwd, "rev-parse", "--git-common-dir")):
+        r = wsn.repo_of(cwd)
     else:
-        home = same_dir(cwd, str(Path.home()))
-        in_repo = not home and bool(wsn._git(cwd, "rev-parse", "--git-common-dir"))
-        name_repo = bare.group(1) if bare and wsn.REPO_RE.fullmatch(bare.group(1)) else None
-        if home and name_repo == Path.home().name:
-            name_repo = None  # a name that already carries the home directory's name (the old bug's) is not a repo
-        if in_repo or (not home and not name_repo):
-            r = wsn.repo_of(cwd)
-        elif name_repo:
-            r = name_repo  # not in a git repo: the name already says which repo this is
-        else:
-            raise Refused(f"pass --repo: the window's cwd {cwd} is the home directory, whose name is not a repo")
+        r = cur.repo if cur else repo
     if not r:
         raise Refused("pass --repo: the window has no cwd to take the repo name from")
-    if work is None:
-        work = wsn.normalize_work(middle if middle is not None else name, r)
-        if bare and work == r:
-            work = "lead"  # `LEAD tendcf` held no work text: the middle was the repo
-    return build_name("LEAD", r, work)
+    target = build_name("LEAD", r, work or "")
+    return target if target != name else None
 
 
 def rename_main(opts) -> int:
-    """Name the lead's own window `LEAD <repo> (<work>)` when it does not already have that name (MAIN -> LEAD included)."""
+    """Apply the standard LEAD display name to the lead's own window."""
     check_names(opts.lead, None)
     lock = lock_for(opts.lead)
     try:
         row = own_window(opts.lead, "rename-main")
         check_lead_window(opts.lead, row, "rename-lead")
-        new = main_target(row, opts.repo, bool(opts.repo), opts.window_middle, correct=True)
+        new = main_target(row, opts.repo, bool(opts.repo), opts.window_middle)
         if new is None:
             print(json.dumps({"renamed": False, "workspaceId": row["workspaceId"], "windowName": row["name"]}))
             return 0
@@ -1467,10 +1436,10 @@ def launch(opts, rest: list[str]) -> int:
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
     if main_place and opts.window_middle is not None:
-        raise Refused("--window-middle names a box's (<work>) text; --placement lead launches into the lead's own window")
+        raise Refused("--window-middle sets a box's work metadata; --placement lead launches into the lead's own window")
     cwd = os.path.realpath(check_path_text("--cwd", opts.cwd or os.getcwd()))
     repo = opts.repo or wsn.repo_of(cwd)
-    work = opts.window_middle or DEFAULT_WORK[box]  # the (<work>) text of a box this launch opens; never a reason to open one
+    work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
@@ -1488,6 +1457,8 @@ def launch(opts, rest: list[str]) -> int:
             # structured metadata; NEVER refuse just because a human renamed the window away from `LEAD ...`.
             win = own_window(lead, "--placement lead")
             check_lead_window(lead, win, "--placement lead")
+            if win.get("cwd") and wsn.is_home(win["cwd"]):
+                raise Refused("repo leads must use a workspace outside the home directory")
             legacy = wsn.parse_legacy(win["name"])
             cur = wsn.parse(win["name"])
             if (legacy and legacy.kind == "MAIN") or (cur and cur.kind == "MAIN"):
@@ -1550,15 +1521,12 @@ def launch(opts, rest: list[str]) -> int:
             if len(a.encode("utf-8")) > MAX_FINAL_ARG_BYTES:
                 raise Refused(f"final launch argument exceeds {MAX_FINAL_ARG_BYTES} bytes (OS argv limit); shorten the brief")
         if rename_to:  # retroactive migration of a legacy name; the window id does not change
-            if any(r["name"] == rename_to for r in list_windows() if r.get("workspaceId") != win.get("workspaceId")):
-                raise Refused(f"cannot rename legacy window {win['name']!r} to {rename_to!r}: another window already has that "
-                              "name (it would erase the only record of whose window this is); rename one by hand")
             if not main_place:
                 parsed_ren = wsn.parse(rename_to)
                 register_window(lead, row_wks(win), box=box,
                                 repo=(parsed_ren.repo if parsed_ren else repo),
                                 cwd=win.get("cwd") or eff_cwd,
-                                work=(parsed_ren.work if parsed_ren else work))  # ownership is recorded before the lead id leaves the name
+                                work=(found_meta.work if found_meta and found_meta.work else work))  # ownership is recorded before the lead id leaves the name
             run_ok(["workspace", "rename", row_wks(win), rename_to])
             win = {**win, "name": rename_to}
         if win is None:
@@ -1617,7 +1585,7 @@ def launch(opts, rest: list[str]) -> int:
             if win is not None and not main_place:  # a launch into an existing window (inherited, legacy, adopted) makes it this lead's own
                 parsed_win = wsn.parse(wname)
                 reg_repo = (found_meta.repo if found_meta and found_meta.repo else None) or (parsed_win.repo if parsed_win else repo)
-                reg_work = (found_meta.work if found_meta and found_meta.work else None) or (parsed_win.work if parsed_win else None)
+                reg_work = (found_meta.work if found_meta and found_meta.work else None) or (parsed_win.work if parsed_win and parsed_win.work else None)
                 register_window(lead, wks, box=box, repo=reg_repo, cwd=win.get("cwd") or eff_cwd, work=reg_work)
             if win is None:
                 register_window(lead, wks, box=box, repo=repo, cwd=eff_cwd, work=work)  # the window is this lead's from the moment it exists

@@ -567,8 +567,8 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `rename-unarchived-predecessor`, `name-readback-mismatch` (failed, retried by a re-run of `finish`). A record from before st-01
    has no `identity` and is left alone. A later handoff never inherits a `RETIRED ...` name as a title (a revived retired agent
    handing off falls through to the chain record).
-2. **Advise the lead window (updated 2026-11-23).** `finish` reads `paseo workspace ls` and checks the successor's own window name against
-   `LEAD <repo> (<work>)`. The window is the record's `workspace` for an `existing` placement; for a `new-local` one (the
+2. **Advise the lead window (updated 2026-12-02).** `finish` reads `paseo workspace ls` and checks the successor's own window name against
+   `LEAD <repo>`. The window is the record's `workspace` for an `existing` placement; for a `new-local` one (the
    predecessor's workspace had vanished, so the successor has a window of its own) it is the `workspaceId` in the successor's daemon
    state file `<home>/agents/*/<id>.json`, and when that cannot be read the advice is given anyway (`rename-advised`, `reason`
    `successor-window-unresolved`, no `name`). The result is `lead_window` in the record and in `finish`'s JSON: `state` `ok`;

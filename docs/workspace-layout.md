@@ -22,81 +22,74 @@ carry it as a hint (`[wt: …]`, below), not by its window.
 4. **Closing a tab** you mean to end: archive that agent (`paseo agent archive ID`). Archiving an agent keeps its
    window, so end a WORKER or OTHER window with `paseo workspace archive` (below).
 
-The name shortener (`bin/seat-name`) was deleted 2026-11-06 (slim-down E2); keep names readable without an automatic cap.
+The worker launcher applies the tab topic limit below when it generates a title.
 
 ## Display names are UI labels only, never metadata (operator ruling, 2026-11-25)
 
 Operator, 2026-11-25 (verbatim): "In general, we need to do a better job keeping workspace, window and tab names up to date with beginnings ("LEAD djbclark-ade") that are understandable by humans. We should never use the names as a resource for metadata exchange between agents as a human may rename them."
 
-1. **Human-facing UI labels only:** Workspace, window, and tab titles exist so a human scanning the Paseo sidebar can immediately tell what each item is (`LEAD <repo> (<work>)`, `WORKER <repo> (<work>)`, `OTHER <repo> (<work>)`, concise worker tabs `worker <slice> [wt: <worktree>]`, and `RETIRED <old> (-> <successor>)` as a visual cue). Keep their beginnings clear, accurate, and up to date.
+1. **Human-facing UI labels only:** Workspace, window, and tab titles exist so a human scanning the Paseo sidebar can immediately tell what each item is (`LEAD <repo>`, `WORKERS <repo>`, `OTHER <repo>`, concise worker tabs such as `worker <topic> [wt: <worktree>]`, and `RETIRED <old> (-> <successor>)` as a visual cue). Keep their beginnings clear, accurate, and up to date.
 2. **Never authoritative machine metadata:** Agents and ADE tools MUST NEVER parse a workspace, window, or tab display name as authoritative metadata or as an inter-agent exchange channel, because a human may rename any workspace, window, or tab at any time (e.g. `"Daniel debugging Venice"`, `"My custom tab"`). Structured metadata (`ade.*` labels, `<lead>.windows.json` `entries`, `handoff-*.json`) governs ownership, box classification, and retirement; renaming a LEAD, WORKER, or OTHER window or tab does not break tools operating on structurally recorded windows/tabs (`ade-worker-run`, `ade-tidy`, `ade_self_session.py`, `ade_ws_autoname.py`, `ade-archive-retired`, `ade-pin-interactive`, `ade-pin-workspaces`). Destructive actions (`ade-archive-retired`, `ade-worker-run archive-window`) fail closed when structured proof is absent or ambiguous (for example, an ordinary idle tab titled `RETIRED …` without positive `ade.retired=1` or a completed handoff record is never archived, and an unproven legacy window without structured box evidence returns `unknown`).
 3. **Sole authoritative metadata sources:**
    - **Structured Paseo agent labels & fields:** `ade.lead`, `ade.role`, `ade.chain`, `ade.placement`, `ade.box`, `ade.repo`, `ade.retired`, `ade.retired_to`, `ade.internal`, `slice`, `baton-writer`, `paseo.parent-agent-id`, `workspaceId`, `parentAgentId`, `archived`, `archivedAt`, `background`, `internal`. (Note: worker ownership markers — `ade.lead`, `slice`, `parentAgentId` — take precedence over placement hints like `ade.box=LEAD` / `ade.placement=main` so interactive workers placed in a LEAD window are never mistaken for lead identity.)
    - **Durable state records:** `$ADE_WORKER_RUN_STATE/<lead>.windows.json` (which stores both the backward-compatible `"windows"` list and strictly validated per-window `"entries"` with `windowId`, `box`, `repo`, `lead`, `cwd`, `work`; mutators fail closed on malformed or symlinked/non-regular registry files), `self-session/handoff-<predecessor>.json` (`status: "archived"` + `retired`), and `$LW_STATE_DIR/watcher.json`.
    - **Git / `cwd` inspection:** `ade_ws_names.repo_of(cwd)`, `primary_checkout_of(cwd)`, `linked_worktree(cwd)`.
-   - Legacy display-name checks (`parse_legacy`, `[Handoff writer]`, `WORKER ` on unregistered windows) exist solely as non-destructive fallbacks for pre-2026-11-25 tabs/records and are never an inter-agent metadata channel. In `plugins/ade-window-name`, treating a window title that mirrors its first agent's title within 5 minutes of creation as default is a heuristic for Paseo's prompt-title behavior (not an absolute guarantee against renaming a young custom mirrored title).
+   - Legacy window parsers read historical display formats during migration.
 
-## Window names: `<KIND> <repo> (<work>)`, KIND LEAD, WORKER or OTHER (operator ruling, 2026-11-14)
+## Window and tab names
 
-Operator, 2026-11-14, to the tendcf lead ae1f6d65 (verbatim): "Close any unneeded tabs and any unneeded workspaces you or your
-predecessors have made. In the future, have at most LEAD, WORKER, and OTHER workspaces and put tabs in the appropriate box. The
-tabs can mention the worktree they are in." Root cause: `ade-worker-run --window-middle <work>` opened a new `WORKERS <repo>
-(<work>)` window for every new work text, and each successor lead opened its own, so windows piled up one per slice (tendcf had 9,
-djbclark-ade about 15 `WORKERS djbclark-ade (...)`). Unit wb-01 implements the ruling; the names are the ruling's own words, singular
-because a box is one window, so `<KIND> <repo>` stays recognisable.
-
-This **supersedes the 2026-11-13 scheme**. Operator, 2026-11-13 (first ruling, verbatim; history): "Change the naming scheme for
-Workspaces to be MAIN before the subworkspace you are in, and WORKERS (just a change in capitalization) for workers you start by
-yourself. Workers I start interactively should go in a tab in the MAIN subworkspace, in the row of tabs that include you. Implement
-the new policy retroactively." The same day it became `<KIND> <repo-name> (<current work>)` with USER added. Mapping (the old kinds
-are still **found, never duplicated**, and renamed to the current kind when a launch reuses the window):
-
-| 2026-11-13 | 2026-11-14 | holds |
+| Window title | Contents | Structured box |
 |---|---|---|
-| `MAIN` | `LEAD` | the lead's own window, the row of tabs that includes the lead |
-| `WORKERS` | `WORKER` | every worker, reviewer and advisor the lead starts on its own initiative |
-| `USER` | `OTHER` | probes, side tasks, agents the operator started that the lead connected |
+| `LEAD <repo>` | The lead and human-interactive children | `LEAD` |
+| `WORKERS <repo>` | Non-interactive workers, reviewers and advisors | `WORKER` |
+| `OTHER <repo>` | Probes, side tasks and operator-started agents connected to a lead | `OTHER` |
+| `WATCH all` | One watcher or controller session in a fresh, pinned home workspace | Watcher role |
 
-Window names are `<KIND> <repo-name> (<current work>)`, e.g. `LEAD djbclark-ade (Wave 7)`, `WORKER djbclark-ade (Wave 7)`,
-`OTHER djbclark-ade (probes)`. **The lead's agent id is not in a window name or tab name**; ownership lives strictly in the
-structured `ade.lead` label and `$ADE_WORKER_RUN_STATE/<lead>.windows.json` entries.
-`bin/ade_ws_names.py` is the one display-name builder/migrator and window-registry helper (`build`, `parse`, `parse_legacy`,
-`migrated_name`, `repo_of`, `tab_name`, `read_window_registry`, `write_window_registry`, `all_registered_windows`); `ade-tidy`,
-`ade-worker-run`, `ade_ws_autoname.py`, and `ade-pin-workspaces` reuse it.
+Use `ade-worker-run --lead <id> --slice <name> --placement lead -- …` (or
+`--interactive`) to place an interactive child in its lead's workspace.
+The launcher finds that workspace from the lead's agent record and sets
+`ade.placement=main` and `ade.box=LEAD`. To standardize your own lead
+workspace's title, use `ade-worker-run rename-lead --lead <id> [--repo <repo>]`.
+Use `--placement other` (or `--other`) for the OTHER box. A worker tab uses
+`worker <topic>` and an OTHER tab uses `other <topic>`. A worker writing in
+a worktree can add `[wt: <worktree basename>]`. Use 2–4 words and at most
+20 characters for the topic, with the noun and target first. The launcher
+adds the role prefix, trims common request openers such as “Fix the” and
+“Help me”, and skips trivial topics such as “hi”, “hello” and “/steps”.
 
-1. **`LEAD <repo> (<work>)`**: a lead's own window, the row of tabs that includes the lead. Workers the **operator** asks
-   for interactively ("open a new sonnet tab to …") — and any child session that requires human attention (for example, HandQA; operator ruling 2026-11-26, relayed via `bdd829d (bdd829df-939a-459a-878d-51caa5f20f5f)`) — are launched as a descriptively named tab in the launching agent's window when practical:
-   `ade-worker-run --lead <id> --slice <name> --placement lead -- …` (aliases `--placement main`, `--interactive`; labels
-   `ade.placement=main`, `ade.box=LEAD`, `ade.repo=<repo>`, keeping the Paseo parent relationship in metadata). It resolves the window from the lead's own agent record
-   (never from a possibly-unset `PASEO_WORKSPACE_ID`), refuses only if the caller is not the lead or structured registry metadata
-   marks the window as a WORKER/OTHER box (it **never refuses because a human renamed the window away from `LEAD …`**; a 2026-11-13
-   `MAIN …` name is still migrated to `LEAD …`, while custom human names are left untouched), and never archives it. `ade-worker-run rename-lead --lead <id>
-   [--window-middle <work>] [--repo <repo>]` (alias `rename-main`) refreshes the lead's own window to `LEAD <repo> (<work>)` (a WORKER or
-   OTHER box is refused; a legacy `MAIN <middle>`, custom human name, and bare `LEAD <repo>` are renamed cleanly). The repo is `--repo`, else the window cwd's
-   repo, never the home directory's name: a bare `LEAD tendcf` over a cwd that is not a git repo keeps `tendcf`, and a home-directory
-   cwd with no repo-like name is refused ("pass --repo"). A window already in the current form is corrected when `--repo` or
-   `--window-middle` differs from its name; only `rename-lead` corrects, a `--placement lead` launch takes a current or custom human name as it is.
-   If a human-interactive child session genuinely requires a separate workspace, a proposed human-facing label is `INTERACTIVE <repo> (<task>)` (proposed label only; reserving `WORKER` for non-interactive subagents and placing interactive children in the launching agent's window when practical is the operator's 2026-11-26 ruling).
-2. **`WORKER <repo> (<work>)`**: one box per lead and repo reserved strictly for non-interactive subagents (workers, reviewers, and advisors) the operator will **never** need to interact with directly (operator ruling 2026-11-26; see the next section). Concise tab name (updated 2026-11-25): `worker <slice>` plus ` [wt: <worktree dir basename>]`
-   when the worker writes in a worktree (the 36-char lead UUID is no longer embedded in the tab title; structured `--label ade.lead=<lead id>`,
-   `slice=<slice>`, `ade.box=WORKER`, `ade.repo=<repo>` carry ownership and placement). Example: window `WORKER
-   djbclark-ade (Wave 7)`, tab `worker placement-docs [wt: djbclark-ade-placement-docs-wt]`. Do not place human-interactive sessions (such as guided HITL/HandQA runs) under `WORKER` nomenclature.
-3. **`OTHER <repo> (<work>)`**: probes, side tasks and agents the operator started that a lead has connected to. A launch goes in
-   with `ade-worker-run … --placement other` (alias `--other`; labels `ade.placement=other`, `ade.box=OTHER`, `ade.repo=<repo>`;
-   concise tab `other <slice> [wt: …]`; default `(<work>)` text `other`). `ade-tidy` classes an operator agent of the repo as OTHER. It is the same
-   kind of box as WORKER (one per lead and repo, found by structured ownership); `archive-window --placement other` archives it.
-4. **`<repo>`** is `--repo`, else the name of the repo of `--cwd` (the main checkout's name via `git rev-parse
-   --git-common-dir`, so a linked worktree `djbclark-ade-x-wt` reads `djbclark-ade`; else the directory's basename);
-   **`<work>`** is `--window-middle` (nonempty, trimmed, one line) of the launch that **opens** the box. **Legacy names** recognised and
-   renamed in place (same window id, Paseo `workspace rename`): `workers <middle> <lead id>` and `WORKERS <middle> <lead id>` →
-   `WORKER <repo> (<middle>)`, `MAIN <middle>` → `LEAD <repo> (<middle>)`, and the 2026-11-13 forms `MAIN|WORKERS|USER <repo>
-   (<work>)` → `LEAD|WORKER|OTHER <repo> (<work>)`, where a middle that starts with `<repo> ` drops it (`workers djbclark-ade Wave 7 <id>`
-   → `WORKER djbclark-ade (Wave 7)`). The legacy repo is `--repo`, else the repo of the window's own `cwd`. Matching is
-   case-sensitive; `Workers …`, `LEAD repo (w) x` and the like are not names.
+`<repo>` comes from an explicit repo label or option, or the primary
+checkout's name. A linked worktree still uses its primary repo name.
+Historical `LEAD <repo> (<work>)`, `WORKER <repo> (<work>)`, `OTHER <repo> (<work>)`,
+`MAIN`, `WORKERS` and `USER` formats remain readable for display migration.
+A launch may use `--window-middle` to store work metadata and disambiguate
+older boxes. Repo titles contain only the box name and repo.
+
+Launch a watcher with a short function name in its tab title. The following
+command uses Paseo's native fresh-workspace path.
+
+```sh
+paseo run --new-workspace local --cwd "$HOME" --label ade.role=watch-all \
+  --title "WATCH all (load)" "<watcher brief>"
+```
+
+With the naming plugin enabled, the launch guard checks the watcher starts
+in an empty home workspace. The first-agent hook applies `WATCH all` and
+pins the workspace. A home workspace with an ordinary repo agent receives
+no LEAD name. Keep repo leads in their repo directories and keep global
+watcher and controller processes at home so they do not hold a binding
+under a repo during `lsof +D` checks.
+
+The naming hook preserves a user-locked title and any nonblank custom
+title, including one that happens to match the tab. Workspace and tab
+titles can be read for display. Repo lead lookup uses structured labels,
+registry records, cwd and authoritative lead records. Pinning uses
+structured WORKER registry entries and daemon background and archive
+state. A live window titled `WORKER notes` without a WORKER registry entry
+is eligible for pinning, as is `WATCH all`.
 
 ## Worker placement: three boxes per lead and repo
 
-A lead and repo have **at most three windows**, LEAD, WORKER and OTHER, and every agent goes in the box that fits it; tabs, not
+A lead and repo have **at most three windows**, LEAD, WORKERS and OTHER, and every agent goes in the box that fits it; tabs, not
 windows, carry the slice, and a tab may mention its worktree. Never one window per launch, slice or `--window-middle`:
 
 1. **Finding the box:** by **ownership evidence, never by name**: with the lead id out of the name, **a name never confers
@@ -108,13 +101,13 @@ windows, carry the slice, and a tab may mention its worktree. Never one window p
    with no evidence either way may be adopted by a launch only when no agent in it (any status) is unlabelled for this lead, and is
    recorded only after that launch succeeded; it is **never archived** before that. A window made by hand is unrecorded, so a lead
    that wants it archivable by the helper launches into it first while it is empty. A legacy or 2026-11-13-kind window is renamed
-   to the current form only if its new name is free, after its ownership is recorded. A box of **another repo** is not this launch's
+   to the current form after its ownership is recorded. Separate leads can have the same window title. A box of **another repo** is not this launch's
    (the repo is the name's, else a legacy window's cwd's; one whose repo cannot be read still counts, and with no repo known every
    owned box counts): a launch for a repo the lead has no box for opens that repo's box, named and placed from that repo.
-   **`--window-middle` is only the `(<work>)` text of a box a launch opens** (default `workers`; `other` in the OTHER box) **and a
-   picker** when the lead owns several boxes of the repo (the one whose `(<work>)` equals it); it never opens a second box, and old
-   invocations that pass it keep working. With several owned boxes and no `--window-middle`, `--repo` (or the repo of `--cwd`, else
-   the current directory) narrows them to that repo's (`archive-window` narrows only by an explicit `--repo`, never a derived one).
+   `--window-middle` stores a work description with a new box and picks among
+   multiple owned boxes for the repo. It never opens a second box. With
+   several owned boxes, `--repo` (or the repository of `--cwd`) can narrow
+   the choice. `archive-window` only narrows by an explicitly supplied repo.
    A launch into an inherited box registers it under the successor.
 2. **Successors reuse the chain's box** (2026-11-14): a successor lead of a completed self-handoff
    (`bin/ade_lead_succession.py`, [self-session.md](self-session.md) C0a) finds the box its predecessors made by the same
@@ -152,7 +145,7 @@ windows, carry the slice, and a tab may mention its worktree. Never one window p
    leads' windows that share its cwd and branch name. The helper takes it from the JSON when present, else from the single
    `Created workspace wks_… - <name>` line `paseo run` prints on stderr (read from a file, not a pipe), cross-checked against
    the new agent's state file, `$PASEO_HOME/agents/*/<agent id>.json` `workspaceId` (verified 2026-11-13); none or two
-   different ids fail closed. It then runs `paseo workspace rename <wks> "WORKER <repo> (<work>)"`; every later launch
+   different ids fail closed. It then runs `paseo workspace rename <wks> "WORKERS <repo>"`; every later launch
    finds the box as in item 1 and passes `--workspace <wks>`.
    It adds `--label ade.lead=<lead id>` and `--label slice=<name>` and renames each tab with `paseo agent update <full agent
    id> --name "worker <name> <lead id>"` (tabs share a name, so by hand always pass a full agent id, never a tab name). **The tab
@@ -178,7 +171,7 @@ windows, carry the slice, and a tab may mention its worktree. Never one window p
    reasons to create a project or window.
 7. **Not a worker:** a handoff **successor** is a new lead, not a worker. It keeps its own placement (a top-level
    `paseo run` of its own, `skills/self-handoff`) and, once it answers, archives its predecessor; it names its own window
-   `LEAD <repo> (<work>)` and **reuses the chain's WORKER and OTHER boxes** when it dispatches (item 2). Workers still carry `--label ade.lead=<lead id>` (#623), and an
+   `LEAD <repo>` and **reuses the chain's WORKER and OTHER boxes** when it dispatches (item 2). Workers still carry `--label ade.lead=<lead id>` (#623), and an
    env-stripped launch still drops `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and `PASEO_WORKSPACE_ID`.
    **Windows and workers survive the handoff (2026-11-14):** `ade-worker-run` treats an archived predecessor whose completed
    `ade-self-session` chain ends at `--lead` as that lead: its window record, its `ade.lead=<predecessor>` workers and
@@ -246,7 +239,7 @@ on Fork Build 9. An unknown subcommand or daemon capability refusal selects
 the existing Electron fallback. `ADE_PASEO_PIN_BACKEND=cli|shim` selects a
 backend explicitly. `--check` also previews eligible changes.
 
-Fork Build 9 protects user titles. ADE's window naming hook treats `title_locked`
-as settled. Self-handoff uses `--force-user-title` for the final `RETIRED `
+Fork Build 9 protects user titles. ADE's window naming hook also treats a
+`title_locked` reply as settled. Self-handoff uses `--force-user-title` for the final `RETIRED `
 title only after confirming the predecessor is archived. An older CLI that
 rejects the flag gets one retry without it.

@@ -14,8 +14,9 @@ LEAD = "8cd86203-d33b-49db-abde-9baba52bcf61"
 @pytest.mark.parametrize("kind", ["LEAD", "WORKER", "OTHER"])
 def test_build_and_parse_round_trip(kind):
     name = wsn.build(kind, "djbclark-ade", "Wave 7")
-    assert name == f"{kind} djbclark-ade (Wave 7)"
-    assert wsn.parse(name) == (kind, "djbclark-ade", "Wave 7")
+    display = "WORKERS" if kind == "WORKER" else kind
+    assert name == f"{display} djbclark-ade"
+    assert wsn.parse(name) == (display, "djbclark-ade", "")
     assert wsn.parse(name).box == kind and wsn.parse(name).current is True
 
 
@@ -24,7 +25,7 @@ def test_parse_still_reads_the_2026_11_13_kinds_as_their_box(kind, box):
     n = wsn.parse(f"{kind} djbclark-ade (Wave 7)")
     assert n == (kind, "djbclark-ade", "Wave 7")
     assert n.box == box and n.current is False
-    assert wsn.current_name(n) == f"{box} djbclark-ade (Wave 7)"
+    assert wsn.current_name(n) == wsn.build(box, "djbclark-ade")
     assert wsn.BOX_OF[kind] == box
 
 
@@ -35,8 +36,9 @@ def test_build_refuses_the_old_kinds(kind):
 
 
 def test_current_name_leaves_a_current_name_alone():
-    assert wsn.current_name(wsn.parse("WORKER r (w (x))")) == "WORKER r (w (x))"
-    assert wsn.current_name(wsn.parse("MAIN r (fix (a) and (b))")) == "LEAD r (fix (a) and (b))"
+    assert wsn.current_name(wsn.parse("WORKERS r")) == "WORKERS r"
+    assert wsn.current_name(wsn.parse("WORKER r (w (x))")) == "WORKERS r"
+    assert wsn.current_name(wsn.parse("MAIN r (fix (a) and (b))")) == "LEAD r"
 
 
 def test_kind_tables_agree():
@@ -49,8 +51,7 @@ def test_work_may_contain_parentheses():
     assert wsn.parse("LEAD r (fix (a) and (b))") == ("LEAD", "r", "fix (a) and (b)")
 
 
-@pytest.mark.parametrize("bad", [("BOGUS", "r", "w"), ("LEAD", "bad repo", "w"), ("LEAD", "r", ""), ("LEAD", "r", " w"),
-                                 ("LEAD", "r", "a\nb"), ("LEAD", "", "w"), ("LEAD", "r", "x" * 100)])
+@pytest.mark.parametrize("bad", [("BOGUS", "r"), ("LEAD", "bad repo"), ("LEAD", ""), ("LEAD", "r" * 100)])
 def test_build_refuses_bad_parts(bad):
     with pytest.raises(ValueError):
         wsn.build(*bad)
@@ -73,9 +74,9 @@ def test_parse_legacy_recognises_exactly_the_old_forms():
 
 def test_migrated_name_folds_a_repo_prefixed_middle():
     leg = wsn.parse_legacy(f"workers djbclark-ade Wave 7 {LEAD}")
-    assert wsn.migrated_name(leg, "djbclark-ade") == "WORKER djbclark-ade (Wave 7)"
-    assert wsn.migrated_name(leg, "other") == "WORKER other (djbclark-ade Wave 7)"
-    assert wsn.migrated_name(wsn.parse_legacy("MAIN djbclark-ade Wave 7"), "djbclark-ade") == "LEAD djbclark-ade (Wave 7)"
+    assert wsn.migrated_name(leg, "djbclark-ade") == "WORKERS djbclark-ade"
+    assert wsn.migrated_name(leg, "other") == "WORKERS other"
+    assert wsn.migrated_name(wsn.parse_legacy("MAIN djbclark-ade Wave 7"), "djbclark-ade") == "LEAD djbclark-ade"
     assert wsn.normalize_work("repo ", "repo") == "repo"  # nothing left after the prefix: keep the (stripped) middle
 
 
@@ -107,7 +108,7 @@ def test_repo_of_ignores_inherited_git_environment(tmp_path, monkeypatch):  # F6
 
 def test_normalize_work_strips_what_the_repo_prefix_leaves():  # F8
     assert wsn.normalize_work("repo  Wave 7", "repo") == "Wave 7"
-    assert wsn.migrated_name(wsn.parse_legacy("MAIN repo  Wave 7"), "repo") == "LEAD repo (Wave 7)"
+    assert wsn.migrated_name(wsn.parse_legacy("MAIN repo  Wave 7"), "repo") == "LEAD repo"
 
 
 def test_tab_name_has_no_worktree_part_without_a_worktree():
@@ -137,9 +138,21 @@ def test_tab_name_shortens_an_overlong_worktree_name_with_a_tilde():
     assert len(wsn.tab_name("WORKER", "s", LEAD, f"/x/{fits}d")) == wsn.NAME_LIMIT
 
 
-def test_tab_name_drops_the_worktree_part_when_there_is_no_room_and_strips_brackets():
-    long_slice = "s" * (wsn.NAME_LIMIT - len("worker ") - 3)  # leaves too little room for any `[wt: x]`
-    assert wsn.tab_name("WORKER", long_slice, LEAD, "/x/dir") == f"worker {long_slice}"
+@pytest.mark.parametrize(("raw", "topic"), [
+    ("Please fix the login crash", "login crash"),
+    ("Help me review the retry loop", "retry loop"),
+    ("add-cache-expiry", "cache expiry"),
+    ("query cache keys now please", "query cache keys now"),
+    ("supercalifragilistic-expiry", "supercalifragilistic"),
+    ("hello!", None),
+    ("/steps", None),
+])
+def test_tab_topics_are_short(raw, topic):
+    assert wsn.tab_topic(raw) == topic
+
+
+def test_tab_name_trims_topic_and_strips_worktree_brackets():
+    assert wsn.tab_name("WORKER", "s" * 100, LEAD, "/x/dir") == f"worker {'s' * 20} [wt: dir]"
     assert wsn.tab_name("WORKER", "s", LEAD, "/x/a[b]c") == "worker s [wt: abc]"
 
 

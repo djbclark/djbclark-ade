@@ -345,7 +345,8 @@ HANDED_OFF_TO_LABEL = 'ade.handed_off_to'
 # cue (avoiding double-prefixing and preserving `Archived: true` if already archived).
 ABANDONED_PREFIX = 'ABANDONED '
 ABANDONED_SUFFIX = ' (never accepted)'
-LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # the current window name `ade-worker-run rename-lead` gives a lead
+LEAD_WINDOW = re.compile(r'LEAD [A-Za-z0-9][A-Za-z0-9._-]*')  # the current window name `ade-worker-run rename-lead` gives a lead
+LEGACY_LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # historical 2026-11-14 lead window format
 # Matches `bin/ade_ws_names.py` (`REPO_RE` and `NAME_LIMIT`) so advised `rename-lead` flags are always accepted.
 WS_REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 WS_NAME_LIMIT = 100
@@ -616,7 +617,7 @@ def advise_window_middle(record, repo=None, row=None):
         return None
     if text.casefold() == 'lead (self-handoff successor)':
         return None
-    if LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
+    if LEAD_WINDOW.fullmatch(text) or LEGACY_LEAD_WINDOW.fullmatch(text) or WS_BARE_LEAD_RE.fullmatch(text):
         return None
     if repo is not None and text.casefold() in (repo.casefold(), f'lead {repo}'.casefold(), f'main {repo}'.casefold()):
         return None
@@ -3940,7 +3941,7 @@ class Service:
                                                        ('[--repo REPO]', repo is None)) if missing])
                         suffix = (' ' + ' '.join(hints)) if hints else ''
                         info.update(state='rename-advised', command=command)
-                        self.progress(f'window {info["name"]!r} is not LEAD <repo> (<work>); run as the successor: {info["command"]}{suffix}')
+                        self.progress(f'window {info["name"]!r} is not LEAD <repo>; run as the successor: {info["command"]}{suffix}')
         except Exception as error:  # noqa: BLE001 - recorded, never raised
             info['reason'] = bounded(
                 str(error) if isinstance(error, SessionError) else f'{type(error).__name__}: {error}',

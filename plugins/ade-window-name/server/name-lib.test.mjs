@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -29,11 +29,12 @@ const T1 = "2026-11-14T10:00:05.000Z";
  * [windowId, title]. `windowTitle` sets the title of the primary window `wks_0000000000000001`.
  */
 const WID = "wks_0000000000000001";
-function fakeDaemon({ windowTitle = null, windowBackground = false, agents, otherWindows = {} }) {
+function fakeDaemon({ windowTitle = null, titleSource, windowBackground = false, agents, otherWindows = {} }) {
   const state = {
-    windows: { [WID]: { id: WID, title: windowTitle, background: windowBackground }, ...otherWindows },
+    windows: { [WID]: { id: WID, title: windowTitle, titleSource, background: windowBackground }, ...otherWindows },
     agents,
     calls: [],
+    pins: [],
     get titles() {
       return this.calls.map((c) => c[1]);
     },
@@ -42,6 +43,10 @@ function fakeDaemon({ windowTitle = null, windowBackground = false, agents, othe
     workspaces: {
       ref: (id) => ({
         refresh: async () => (state.windows[id] ? { ...state.windows[id] } : null),
+        setPinned: async (pinned) => {
+          state.pins.push([id, pinned]);
+          state.windows[id].pinnedAt = pinned ? T0 : null;
+        },
         setTitle: async (t) => {
           state.calls.push([id, t]);
           state.windows[id].title = t;
@@ -74,28 +79,27 @@ const baseDeps = (extra = {}) => ({
   env: { ADE_WS_AUTONAME_PY: SCRIPT },
   pluginRoot: PLUGIN_ROOT,
   log: (l) => lines.push(l),
-  now: () => Date.parse(T1), // the agents are seconds old
   settled: new Set(),
   ...extra,
 });
 
-test("operator-started first agent in a default-named window: LEAD <repo> (<work>), real decision script", async () => {
+test("operator-started first agent in a default-named window: LEAD <repo>, real decision script", async () => {
   const a = agentRec({ cwd: gitDir.repo, title: "Fix the thing" });
   const { state, paseo } = fakeDaemon({ agents: [a] });
   const rec = await handleAgentEvent(hookAgent(a), { paseo }, baseDeps());
   assert.equal(rec.outcome, "renamed");
-  assert.deepEqual(state.titles, ["LEAD my-repo (Fix the thing)"]);
+  assert.deepEqual(state.titles, ["LEAD my-repo"]);
 });
 
-test("a worker (parent id or ade.lead label) gets WORKER, and a worker tab title reduces to its slice", async () => {
+test("parent and ade.lead metadata name the window WORKERS", async () => {
   const a = agentRec({ cwd: gitDir.repo, title: `worker auto-naming ${LEAD}`, labels: { "ade.lead": LEAD } });
   const d1 = fakeDaemon({ agents: [a] });
   await handleAgentEvent(hookAgent(a), { paseo: d1.paseo }, baseDeps());
-  assert.deepEqual(d1.state.titles, ["WORKER my-repo (auto-naming)"]);
+  assert.deepEqual(d1.state.titles, ["WORKERS my-repo"]);
   const b = agentRec({ cwd: gitDir.repo, title: "Review the diff", parentAgentId: "lead-1" });
   const d2 = fakeDaemon({ agents: [b] });
   await handleAgentEvent(hookAgent(b), { paseo: d2.paseo }, baseDeps());
-  assert.deepEqual(d2.state.titles, ["WORKER my-repo (Review the diff)"]);
+  assert.deepEqual(d2.state.titles, ["WORKERS my-repo"]);
 });
 
 test("a window that already has a title (a human's, ade-worker-run's, or ours) is never renamed", async () => {
@@ -114,7 +118,7 @@ test("a non-git cwd names the window after the directory", async () => {
   const a = agentRec({ cwd: dir, title: "Look around" });
   const { state, paseo } = fakeDaemon({ agents: [a] });
   await handleAgentEvent(hookAgent(a), { paseo }, baseDeps());
-  assert.deepEqual(state.titles, ["LEAD plain-dir (Look around)"]);
+  assert.deepEqual(state.titles, ["LEAD plain-dir"]);
 });
 
 test("a second agent joining an unnamed window does not name it; the earlier agent's retry still can", async () => {
@@ -127,21 +131,16 @@ test("a second agent joining an unnamed window does not name it; the earlier age
   assert.deepEqual(d.state.titles, []);
   assert.equal(deps.settled.size, 0);
   await handleAgentEvent(hookAgent(first), { paseo: d.paseo }, deps);
-  assert.deepEqual(d.state.titles, ["LEAD my-repo (First job)"]);
+  assert.deepEqual(d.state.titles, ["LEAD my-repo"]);
 });
 
-test("no agent title yet: skip with retry, not settled; the next event names it", async () => {
+test("the first event names the default window even before the tab has a title", async () => {
   const a = agentRec({ cwd: gitDir.repo, title: null });
   const d = fakeDaemon({ agents: [a] });
   const deps = baseDeps();
-  const rec = await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps);
-  assert.equal(rec.outcome, "skip");
-  assert.equal(deps.settled.size, 0);
-  a.title = "Now titled";
   await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps);
-  assert.deepEqual(d.state.titles, ["LEAD my-repo (Now titled)"]);
-  const again = await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps);
-  assert.equal(again.reason, "window settled");
+  assert.deepEqual(d.state.titles, ["LEAD my-repo"]);
+  assert.equal((await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, deps)).reason, "window settled");
 });
 
 test("background agent, background window, and an agent without a window are skipped", async () => {
@@ -171,7 +170,7 @@ test("dry run logs the planned name and renames nothing", async () => {
   const d = fakeDaemon({ agents: [a] });
   const rec = await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, baseDeps({ env: { ADE_WS_AUTONAME_PY: SCRIPT, ADE_WINDOW_NAME_DRY_RUN: "1" } }));
   assert.equal(rec.outcome, "would-rename");
-  assert.equal(rec.name, "LEAD my-repo (Fix the thing)");
+  assert.equal(rec.name, "LEAD my-repo");
   assert.deepEqual(d.state.titles, []);
 });
 
@@ -202,21 +201,21 @@ test("script and plugin-root resolution", () => {
   assert.equal(resolvePluginRoot({ metaUrl: import.meta.url }), PLUGIN_ROOT);
 });
 
-test("both hooks register, run one at a time per window, and unregister", async () => {
+test("hooks register, notifications run one at a time per window, and unregister", async () => {
   const handlers = new Map();
   let offs = 0;
   const server = { addHook: (name, fn) => (handlers.set(name, fn), () => { offs += 1; }) };
   const a = agentRec({ cwd: gitDir.repo });
   const d = fakeDaemon({ agents: [a] });
   const off = registerAdeWindowNameHooks(server, baseDeps());
-  assert.deepEqual([...handlers.keys()].sort(), ["agent.create.after", "agent.turn.after"]);
+  assert.deepEqual([...handlers.keys()].sort(), ["agent.create.after", "agent.open.before", "agent.turn.after"]);
   await Promise.all([
     handlers.get("agent.create.after")({ agent: hookAgent(a) }, { paseo: d.paseo }),
     handlers.get("agent.turn.after")({ agent: hookAgent(a) }, { paseo: d.paseo }),
   ]);
   assert.equal(d.state.titles.length, 1);
   off();
-  assert.equal(offs, 2);
+  assert.equal(offs, 3);
 });
 
 const OTHER = "wks_0000000000000002";
@@ -226,15 +225,15 @@ test("an older agent in ANOTHER window does not stop naming, and setTitle hits t
   const mine = agentRec({ id: "mine", cwd: gitDir.repo, title: "Here", createdAt: T1 });
   const d = fakeDaemon({ agents: [older, mine], otherWindows: { [OTHER]: { id: OTHER, title: "kept", background: false } } });
   await handleAgentEvent(hookAgent(mine), { paseo: d.paseo }, baseDeps());
-  assert.deepEqual(d.state.calls, [[WID, "LEAD my-repo (Here)"]]);
+  assert.deepEqual(d.state.calls, [[WID, "LEAD my-repo"]]);
   assert.equal(d.state.windows[OTHER].title, "kept");
 });
 
-test("a window Paseo pre-titled with the agent's first prompt line is still default: named, not settled as titled", async () => {
+test("a nonblank window title is preserved even if it matches the first prompt", async () => {
   const a = agentRec({ cwd: gitDir.repo, title: "Fix the flaky login test" });
   const d = fakeDaemon({ windowTitle: "Fix the flaky login test", agents: [a] });
   await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, baseDeps());
-  assert.deepEqual(d.state.titles, ["LEAD my-repo (Fix the flaky login test)"]);
+  assert.deepEqual(d.state.titles, []);
   const b = agentRec({ cwd: gitDir.repo, title: "Fix the flaky login test" });
   const e = fakeDaemon({ windowTitle: "a name somebody typed", agents: [b] });
   await handleAgentEvent(hookAgent(b), { paseo: e.paseo }, baseDeps());
@@ -281,16 +280,16 @@ test("events for one window never overlap, even when the decision is slow", asyn
   assert.equal(d.state.titles.length, 1);
 });
 
-test("a joiner's event does not settle a prompt-titled window before its first agent names it", async () => {
+test("a joiner leaves a default window for its first agent to name", async () => {
   const first = agentRec({ id: "first", cwd: gitDir.repo, title: "Fix the login test", createdAt: T0 });
   const joiner = agentRec({ id: "joiner", cwd: gitDir.repo, title: `worker s ${LEAD}`, createdAt: T1 });
-  const d = fakeDaemon({ windowTitle: "Fix the login test", agents: [first, joiner] });
+  const d = fakeDaemon({ agents: [first, joiner] });
   const deps = baseDeps();
   const rec = await handleAgentEvent(hookAgent(joiner), { paseo: d.paseo }, deps);
   assert.equal(rec.reason, "not the window's first agent");
   assert.equal(deps.settled.size, 0);
   await handleAgentEvent(hookAgent(first), { paseo: d.paseo }, deps);
-  assert.deepEqual(d.state.titles, ["LEAD my-repo (Fix the login test)"]);
+  assert.deepEqual(d.state.titles, ["LEAD my-repo"]);
 });
 
 test("a window already named in the scheme is never re-wrapped, even when the tab carries the same text", async () => {
@@ -301,8 +300,8 @@ test("a window already named in the scheme is never re-wrapped, even when the ta
     await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, baseDeps());
     assert.deepEqual(d.state.titles, [], t);
   }
-  assert.equal(isDefaultTitle("Fix it", "Fix it"), true);
-  assert.equal(isDefaultTitle("MAIN notes", "MAIN notes"), true); // not the scheme: no parenthesised work
+  assert.equal(isDefaultTitle("Fix it"), false);
+  assert.equal(isDefaultTitle("MAIN notes"), false);
 });
 
 test("a daemon call that never settles frees the window's slot and does not block another window", async () => {
@@ -324,25 +323,25 @@ test("a daemon call that never settles frees the window's slot and does not bloc
   await Promise.all([create({ agent: hookAgent(a) }, { paseo: d.paseo }), create({ agent: hookAgent(b) }, { paseo: d.paseo })]);
   assert.ok(Date.now() - t0 < 2000);
   assert.ok(logged.some((l) => l.includes("exceeded")), "the stuck handler is logged as an error");
-  assert.deepEqual(d.state.calls, [[OTHER, "LEAD my-repo (Other window)"]]);
+  assert.deepEqual(d.state.calls, [[OTHER, "LEAD my-repo"]]);
   stuck = false; // the daemon recovered: the same window is not parked
   await handlers.get("agent.turn.after")({ agent: hookAgent(a) }, { paseo: d.paseo });
-  assert.deepEqual(d.state.calls.at(-1), [WID, "LEAD my-repo (Stuck then fine)"]);
+  assert.deepEqual(d.state.calls.at(-1), [WID, "LEAD my-repo"]);
 });
 
 test("while one event is in flight for a window, a second for the same window is dropped, not queued", async () => {
   const handlers = new Map();
   const server = { addHook: (name, fn) => (handlers.set(name, fn), () => {}) };
-  // No agent title: the script answers retry, so nothing settles and a queued second event WOULD call run again.
+  // Force a retry response so a queued second event would call run again.
   const a = agentRec({ cwd: gitDir.repo, title: null });
   const d = fakeDaemon({ agents: [a] });
   let runs = 0;
   let release;
   const gate = new Promise((r) => (release = r));
-  const run = async (args) => {
+  const run = async () => {
     runs += 1;
     await gate;
-    return runDecision(args);
+    return { action: "skip", retry: true };
   };
   registerAdeWindowNameHooks(server, baseDeps({ run }));
   const first = handlers.get("agent.create.after")({ agent: hookAgent(a) }, { paseo: d.paseo });
@@ -368,7 +367,7 @@ test("a run past its budget is aborted: its python child gets the signal and not
   const run = (args) =>
     new Promise((resolve) => {
       seen = args.signal;
-      setTimeout(() => resolve({ action: "rename", name: "LEAD my-repo (Late)", kind: "LEAD" }), 150); // answers after the budget
+      setTimeout(() => resolve({ action: "rename", name: "LEAD my-repo", kind: "LEAD" }), 150); // answers after the budget
     });
   const logged = [];
   registerAdeWindowNameHooks(server, baseDeps({ run, timeoutMs: 40, log: (l) => logged.push(l) }));
@@ -389,7 +388,7 @@ test("Paseo's hook cancel (context.signal) aborts the run the same way", async (
   const run = (args) =>
     new Promise((resolve) => {
       seen = args.signal;
-      setTimeout(() => resolve({ action: "rename", name: "LEAD my-repo (Cancelled)", kind: "LEAD" }), 100);
+      setTimeout(() => resolve({ action: "rename", name: "LEAD my-repo", kind: "LEAD" }), 100);
     });
   const mine = [];
   registerAdeWindowNameHooks(server, baseDeps({ run, log: (l) => mine.push(l) }));
@@ -436,54 +435,52 @@ test("the default handler budget stays under Paseo's 30 s notification timeout",
   assert.ok(HANDLER_BUDGET_MS < 30_000 && HANDLER_BUDGET_MS > 0);
 });
 
-test("equality-as-default holds only while the first agent is young; later only a null title is default", async () => {
-  assert.equal(isDefaultTitle("Fix it", "Fix it", false), false);
-  assert.equal(isDefaultTitle(null, "Fix it", false), true);
-  assert.equal(isDefaultTitle("Fix it", "Fix it", true), true);
+test("human and custom titles remain locked even when equal to the tab or blank", async () => {
+  assert.equal(isDefaultTitle("Same text"), false);
+  assert.equal(isDefaultTitle(null, "user"), false);
+  assert.equal(isDefaultTitle(null), true);
   const a = agentRec({ cwd: gitDir.repo, title: "Same text" });
-  const old = fakeDaemon({ windowTitle: "Same text", agents: [a] });
-  const rec = await handleAgentEvent(hookAgent(a), { paseo: old.paseo }, baseDeps({ now: () => Date.parse(T0) + 3_600_000 }));
-  assert.equal(rec.outcome, "skip");
-  assert.deepEqual(old.state.titles, [], "a window deliberately titled like its tab is left alone an hour later (backfill)");
-  const young = fakeDaemon({ windowTitle: "Same text", agents: [a] });
-  await handleAgentEvent(hookAgent(a), { paseo: young.paseo }, baseDeps({ now: () => Date.parse(T0) + 60_000 }));
-  assert.deepEqual(young.state.titles, ["LEAD my-repo (Same text)"]);
-  const future = agentRec({ cwd: gitDir.repo, title: "Same text", createdAt: "2026-11-14T12:00:00.000Z" }); // 2 h ahead of now
-  const fu = fakeDaemon({ windowTitle: "Same text", agents: [future] });
-  await handleAgentEvent(hookAgent(future), { paseo: fu.paseo }, baseDeps());
-  assert.deepEqual(fu.state.titles, [], "a createdAt far in the future is a clock fault: not young");
-  const slight = agentRec({ cwd: gitDir.repo, title: "Same text", createdAt: "2026-11-14T10:00:30.000Z" }); // 25 s ahead: skew, still young
-  const sl = fakeDaemon({ windowTitle: "Same text", agents: [slight] });
-  await handleAgentEvent(hookAgent(slight), { paseo: sl.paseo }, baseDeps());
-  assert.deepEqual(sl.state.titles, ["LEAD my-repo (Same text)"]);
-  for (const [offsetMs, expectRename] of [[-60_000, true], [-60_001, false], [300_000, true], [300_001, false]]) {
-    // age = now - createdAt: -60 000 = createdAt a minute ahead (skew still young), 300 000 = exactly five minutes old
-    const created = Date.parse(T0);
-    const e = agentRec({ cwd: gitDir.repo, title: "Same text", createdAt: T0 });
-    const ed = fakeDaemon({ windowTitle: "Same text", agents: [e] });
-    await handleAgentEvent(hookAgent(e), { paseo: ed.paseo }, baseDeps({ now: () => created + offsetMs }));
-    assert.deepEqual(ed.state.titles, expectRename ? ["LEAD my-repo (Same text)"] : [], `age ${offsetMs} ms`);
+  for (const options of [{ windowTitle: a.title }, { titleSource: "user" }]) {
+    const d = fakeDaemon({ agents: [a], ...options });
+    await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, baseDeps());
+    assert.deepEqual(d.state.titles, []);
   }
-  const nodate = agentRec({ cwd: gitDir.repo, title: "Same text", createdAt: undefined });
-  const nd = fakeDaemon({ windowTitle: "Same text", agents: [nodate] });
-  await handleAgentEvent(hookAgent(nodate), { paseo: nd.paseo }, baseDeps());
-  assert.deepEqual(nd.state.titles, [], "no createdAt: not provably young, left alone");
-  const nulltitle = fakeDaemon({ windowTitle: null, agents: [a] });
-  await handleAgentEvent(hookAgent(a), { paseo: nulltitle.paseo }, baseDeps({ now: () => Date.parse(T0) + 3_600_000 }));
-  assert.deepEqual(nulltitle.state.titles, ["LEAD my-repo (Same text)"], "a null title is named at any age");
 });
 
-test("validName counts code points like Python's len(), not UTF-16 units", () => {
-  const work = "\u{1F600}".repeat(50); // 50 characters, 100 UTF-16 units
-  const name = `LEAD r (${work})`; // 59 characters, 109 units
-  assert.equal([...name].length, 59);
-  assert.ok(name.length > 100);
-  assert.equal(validName(name), true);
-  assert.equal(validName(`LEAD r (${"\u{1F600}".repeat(93)})`), false); // 102 characters
+test("WATCH all uses a pinned home window and honors a human rename", async () => {
+  const a = agentRec({ cwd: userInfo().homedir, title: "WATCH all (load)" });
+  for (const options of [{}, { windowTitle: "Operator desk", titleSource: "user" }]) {
+    const d = fakeDaemon({ agents: [a], ...options });
+    await handleAgentEvent(hookAgent(a), { paseo: d.paseo }, baseDeps());
+    assert.deepEqual(d.state.titles, options.titleSource ? [] : ["WATCH all"]);
+    assert.deepEqual(d.state.pins, [[WID, true]]);
+  }
+});
+
+test("the watcher launch guard rejects repo cwd and previously occupied windows", async () => {
+  const handlers = new Map();
+  const server = { addHook: (name, fn) => (handlers.set(name, fn), () => {}) };
+  registerAdeWindowNameHooks(server, baseDeps());
+  const guard = handlers.get("agent.open.before");
+  const d = fakeDaemon({ agents: [] });
+  const request = { reason: "create", workspaceId: WID, cwd: userInfo().homedir, title: "WATCH all (load)" };
+  const ctx = { paseo: d.paseo };
+  await guard({ request }, ctx);
+  await assert.rejects(guard({ request: { ...request, cwd: gitDir.repo } }, ctx), /fresh home workspace/);
+  d.state.agents.push(agentRec());
+  await assert.rejects(guard({ request }, ctx), /fresh home workspace/);
+  await guard({ request: { ...request, reason: "resume" } }, ctx);
+});
+
+test("validName accepts only current display names within the shared limit", () => {
+  assert.equal(validName("WORKERS r"), true);
+  assert.equal(validName("WATCH all"), true);
+  assert.equal(validName("LEAD " + "r".repeat(95)), true);
+  assert.equal(validName("LEAD " + "r".repeat(96)), false);
 });
 
 test("an invalid name from the decision script is never written", async () => {
-  assert.equal(validName("LEAD my-repo (Fix)"), true);
+  assert.equal(validName("LEAD my-repo"), true);
   for (const bad of [undefined, null, 42, "", "LEAD r (a\tb)", "LEAD r (a\u202Eb)", "LEAD r (a\uD800b)", "LEAD r (a\uDC00b)", "LEAD r (a\uE000b)", "LEAD r (a\u{F0000}b)", "my own name", "LEAD my-repo (x)\nMAIN y (z)", "LEAD r (" + "x".repeat(100) + ")"]) {
     assert.equal(validName(bad), false, String(bad));
     const a = agentRec({ cwd: gitDir.repo });
@@ -503,7 +500,7 @@ test("structured labels drive naming and human-renamed windows are never overwri
   const d1 = fakeDaemon({ windowTitle: null, agents: [labeled] });
   const r1 = await handleAgentEvent(hookAgent(labeled), { paseo: d1.paseo }, baseDeps());
   assert.equal(r1.outcome, "renamed");
-  assert.deepEqual(d1.state.titles, ["OTHER explicit-repo (venice-probe)"]);
+  assert.deepEqual(d1.state.titles, ["OTHER explicit-repo"]);
 
   const renamedWin = agentRec({ cwd: gitDir.repo, title: "My custom tab" });
   const d2 = fakeDaemon({ windowTitle: "Daniel debugging Venice", agents: [renamedWin] });

@@ -10,8 +10,7 @@ Resolution order (`resolve_repo_lead`):
      `verified: true`.
   2. If no live verified record exists (absent, stale/archived, or unknown to Paseo), discover live
      (`Archived: false`, non-worker) candidate leads for `REPO` via structured metadata (`ade.repo`
-     + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + repo `cwd`, or
-     `LEAD <repo>` / `MAIN <repo>` window display name. Every fallback result carries
+     + lead labels, registered `LEAD` window in `ade_ws_names`, or a lead label + repo cwd). Every fallback result carries
      `verified: false` and is NEVER used as an automatic send redirect.
 
 Exit codes for `bin/ade-lead-of`:
@@ -51,8 +50,6 @@ EXIT_NOT_FOUND = 1
 EXIT_USAGE = 2
 EXIT_UNVERIFIED = 3
 
-_RETIRED_LEAD_TITLE_RE = re.compile(r"^(?:RETIRED\s+)?(?:LEAD|MAIN)\s+([A-Za-z0-9][A-Za-z0-9._-]{0,127})\b")
-_WORKER_PREFIX_RE = re.compile(r"^(?:worker|other)\s+", re.IGNORECASE)
 
 
 def _env(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -356,7 +353,7 @@ def _clean_cwd_repo(cwd: Any) -> str | None:
 
 
 def infer_repo_from_agent(record: Mapping[str, Any] | None, *, allow_title_fallback: bool = False) -> str | None:
-    """Derive a repo name from an inspected/listed Paseo agent record (labels -> Cwd -> optional display title)."""
+    """Derive a repo from structured labels or cwd. The old flag is accepted for callers."""
     if not isinstance(record, Mapping):
         return None
     labels = record.get("Labels") if isinstance(record.get("Labels"), Mapping) else record.get("labels")
@@ -368,16 +365,10 @@ def infer_repo_from_agent(record: Mapping[str, Any] | None, *, allow_title_fallb
     from_cwd = _clean_cwd_repo(cwd)
     if from_cwd:
         return from_cwd
-    if allow_title_fallback:
-        title = record.get("Name") if isinstance(record.get("Name"), str) else record.get("title")
-        if isinstance(title, str) and title.strip():
-            m = _RETIRED_LEAD_TITLE_RE.match(title.strip())
-            if m and REPO_RE.fullmatch(m.group(1)):
-                return m.group(1)
     return None
 
 
-def _is_worker_row(row: Mapping[str, Any], *, is_registered_lead: bool = False) -> bool:
+def _is_worker_row(row: Mapping[str, Any]) -> bool:
     labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else row.get("Labels")
     labels = labels if isinstance(labels, Mapping) else {}
     if (labels.get("ade.lead") or labels.get("slice") or labels.get("ade.retired")
@@ -390,19 +381,9 @@ def _is_worker_row(row: Mapping[str, Any], *, is_registered_lead: bool = False) 
     if isinstance(box, str) and box and box != "LEAD":
         return True
     role = labels.get("ade.role")
-    if isinstance(role, str) and role.lower() in ("load-watch", "load_watch", "watcher"):
+    if ws_names.is_watcher_role(role):
         return True
     if row.get("parentAgentId") or row.get("ParentAgentId"):
-        return True
-    # Operator ruling 2026-11-25: display titles are human-only UI labels and must NEVER override
-    # structured lead identity (ade.box=LEAD, ade.role, ade.chain, or a registered LEAD window).
-    has_structured_lead = bool(is_registered_lead or box == "LEAD" or labels.get("ade.role") or labels.get("ade.chain"))
-    if has_structured_lead:
-        return False
-    title = str(row.get("title") or row.get("name") or row.get("Name") or "").strip()
-    if _WORKER_PREFIX_RE.match(title):
-        return True
-    if title.startswith("RETIRED "):
         return True
     return False
 
@@ -493,7 +474,7 @@ def discover_live_candidates(
         raw_ws_id = row.get("workspaceId") if isinstance(row.get("workspaceId"), str) else row.get("WorkspaceId")
         ws_id = raw_ws_id if isinstance(raw_ws_id, str) else None
         is_reg_lead = bool(ws_id and ws_id in registered_lead_ws)
-        if _is_archived_row(row) or _is_worker_row(row, is_registered_lead=is_reg_lead):
+        if _is_archived_row(row) or _is_worker_row(row):
             continue
         labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else row.get("Labels")
         labels = labels if isinstance(labels, Mapping) else {}
@@ -513,36 +494,17 @@ def discover_live_candidates(
             )
         )
 
-        parsed_ws = ws_names.parse(ws_name) if ws_name else None
-        legacy_ws = ws_names.parse_legacy(ws_name) if (ws_name and parsed_ws is None) else None
-        non_lead_window = (
-            reg_non_lead
-            or (parsed_ws is not None and parsed_ws.box != "LEAD")
-            or (legacy_ws is not None and legacy_ws.kind != "MAIN")
-            or (ws_name is not None and ws_name.upper().startswith("WATCH "))
-        )
+        if reg_non_lead:
+            continue
 
-        reason: str | None = None
-        tier = 99
-        if labels.get("ade.repo") == clean and (labels.get("ade.box") == "LEAD" or labels.get("ade.role") or labels.get("ade.chain")):
+        has_lead_label = labels.get("ade.box") == "LEAD" or labels.get("ade.role") or labels.get("ade.chain")
+        if labels.get("ade.repo") == clean and has_lead_label:
             tier, reason = 1, "label:ade.repo"
         elif is_reg_lead:
             tier, reason = 2, "registry:lead-window"
-        elif not reg_non_lead and parsed_ws is not None and parsed_ws.box == "LEAD" and parsed_ws.repo == clean:
-            if labels.get("ade.chain") or labels.get("ade.role") or cwd_repo == clean:
-                tier, reason = 3, f"window:{parsed_ws.kind}+meta"
-            else:
-                tier, reason = 4, f"window:{parsed_ws.kind}"
-        elif (not reg_non_lead and legacy_ws is not None and legacy_ws.kind == "MAIN"
-              and (legacy_ws.middle == clean or legacy_ws.middle.startswith(f"{clean} "))):
-            tier, reason = 4, "window:MAIN"
-        elif not non_lead_window and cwd_repo == clean and (labels.get("ade.chain") or labels.get("ade.role")):
-            tier, reason = 5, "chain+cwd"
-        elif not non_lead_window and cwd_repo == clean and tab:
-            m = _RETIRED_LEAD_TITLE_RE.match(tab)
-            if (m and m.group(1) == clean) or (f"lead {clean}".lower() in tab.lower()):
-                tier, reason = 6, "cwd+title"
-        if reason is None:
+        elif cwd_repo == clean and has_lead_label and not labels.get("ade.repo"):
+            tier, reason = 3, "chain+cwd"
+        else:
             continue
         seen_ids.add(aid)
         scored.append((
@@ -562,7 +524,7 @@ def discover_live_candidates(
     scored.sort(key=lambda item: (item[0], item[1]))
     if not scored:
         return []
-    # Return the highest-confidence tier if structured signals exist, else all matches in the winning tier.
+    # Return all candidates in the highest-confidence tier.
     best_tier = scored[0][0]
     return [item[2] for item in scored if item[0] == best_tier]
 
@@ -769,7 +731,7 @@ def candidates_hint_for_refusal(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Build an informational refusal suffix naming recorded or live candidate leads for the target's repo (never a redirect)."""
-    repo = infer_repo_from_agent(target_record, allow_title_fallback=True)
+    repo = infer_repo_from_agent(target_record)
     if not repo:
         return ""
     target_id = str(target_record.get("Id") or "") if isinstance(target_record, Mapping) else ""

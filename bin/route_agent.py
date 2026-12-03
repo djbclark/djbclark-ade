@@ -4467,7 +4467,7 @@ def add_placement_args(sp: argparse.ArgumentParser) -> None:
                     help="slice name per kind, in --kinds order (repeat), for ade-worker-run --slice")
     sp.add_argument("--cwd", help="the WORKER box's directory (the repo checkout, ~/src/<repo>), for ade-worker-run --cwd; "
                     "the slice's worktree goes in the brief, not here")
-    sp.add_argument("--window-middle", help="the (<work>) text of the WORKER box (`WORKER <repo> (<work>)`), for ade-worker-run --window-middle: names a "
+    sp.add_argument("--window-middle", help="optional compatibility work label stored in WORKER box registry metadata (`WORKERS <repo>`), for ade-worker-run --window-middle: "
                     "box a launch opens or picks among several the lead owns, never opens another (default: workers)")
     sp.add_argument("--worker-repo", help="window repo name for ade-worker-run --repo, when the cwd's own is not the one wanted")
 
