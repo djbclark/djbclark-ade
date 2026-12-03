@@ -1,4 +1,4 @@
-"""Broadcast to local Paseo agents through their leads and monitor a graceful quiesce.
+"""Broadcast to local Paseo agents through their leads and plan, quiesce, or rebind cross-host workspace transfers.
 
 Solves: stop new agent dispatches and reach safe idle points without interrupting
 active work or spending model tokens on fleet monitoring.
@@ -26,7 +26,8 @@ import ade_coord
 import ade_lead_of
 import ade_lead_succession as succession
 import ade_send_guard
-from ade_paseo_client import DaemonError, PaseoClient, snapshot_to_inspect_dict
+import ade_ws_names as ws_names
+from ade_paseo_client import DaemonError, PaseoClient, resolve_paseo_home, snapshot_to_inspect_dict
 from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 
 LATEST = "latest.json"
@@ -81,6 +82,22 @@ def local_row(row, server):
     return (not row.get("serverId") or row.get("serverId") == server) and row.get("isLocal") is not False
 
 
+def local_workspaces(client, server):
+    """Normalize MCP summaries and the daemon's full WebSocket descriptors."""
+    windows = {}
+    for row in client.list_workspaces(include_background=True):
+        wid = row.get("workspaceId") or row.get("id")
+        if (isinstance(wid, str) and local_row(row, server)
+                and not row.get("archivedAt") and not row.get("archivingAt")):
+            isolation = row.get("isolation")
+            kind = row.get("workspaceKind") or row.get("kind")
+            if isolation is None and kind in {"directory", "local_checkout", "worktree"}:
+                isolation = "worktree" if kind == "worktree" else "local"
+            windows[wid] = row | {"workspaceId": wid, "isolation": isolation,
+                                  "cwd": row.get("cwd") or row.get("workspaceDirectory")}
+    return windows
+
+
 def coordination():
     """Use the generation-checked enrolled registry with the repo's existing reader."""
     try:
@@ -126,10 +143,7 @@ class Snapshot:
             ident = agent_id(row.get("id"))
             if ident and local_row(row, server) and row.get("archivedAt") is None:
                 agents[ident] = row
-        windows = {
-            row["workspaceId"]: row for row in client.list_workspaces(include_background=True)
-            if isinstance(row.get("workspaceId"), str) and local_row(row, server)
-        }
+        windows = local_workspaces(client, server)
         return cls(agents, windows, permissions_by_agent(client, server), caller)
 
     def status(self, ident):
@@ -254,9 +268,26 @@ def ps_rows(*args):
         return ""
 
 
-def process_table():
+BUILD_WRITERS = {
+    "bgrun", "make", "gmake", "ninja", "cmake", "meson", "just", "cargo", "rustc",
+    "cc", "gcc", "clang", "swift", "swiftc", "xcodebuild", "gradle", "gradlew",
+    "mvn", "javac", "npm", "pnpm", "yarn", "uv", "pytest", "nix", "nix-build",
+    "bazel", "go", "tsc", "esbuild", "docker", "podman",
+}
+
+
+def process_table(*, strict=False):
+    argv = ("-axww", "-o", "pid=,ppid=,comm=,args=")
+    if strict:
+        result = subprocess.run(["ps", *argv], capture_output=True, text=True,
+                                errors="replace", timeout=3, check=True)
+        rows = result.stdout
+        if not rows.strip() or result.stderr:
+            raise OSError("ps returned incomplete process data")
+    else:
+        rows = ps_rows(*argv)
     processes = {}
-    for line in ps_rows("-axww", "-o", "pid=,ppid=,comm=,args=").splitlines():
+    for line in rows.splitlines():
         fields = line.split(None, 3)
         if len(fields) != 4 or not all(field.isdigit() for field in fields[:2]):
             continue
@@ -267,7 +298,7 @@ def process_table():
             argv = fields[3].split()[:4]
             for arg in argv[1:]:
                 name = Path(arg).name.removesuffix(".js").removesuffix(".mjs")
-                if name in PROVIDERS or name in {"bgrun", "gh-pr-wait"}:
+                if name in PROVIDERS or (strict and name in BUILD_WRITERS) or name in {"bgrun", "gh-pr-wait"}:
                     executable = name
                     break
                 if not arg.startswith("-"):
@@ -433,6 +464,902 @@ def queue_message(client, target, prompt, env):
     return "send outcome unknown (unconfirmed response)"
 
 
+MAX_TRANSFER_BYTES = 128 * 1024 * 1024
+MAX_TRANSFER_FILES = 20_000
+MAX_AGENT_RECORD = 4 * 1024 * 1024
+MAX_MANIFEST = 16 * 1024 * 1024
+NATIVE = {"claude", "codex"}
+READY = "native_paseo_transfer_ready"
+HANDOFF = "cross_host_handoff_required"
+SERVER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+HOST_ITEMS = [
+    "Restore .env via sudo-secretspec and the destination's normal provisioning.",
+    "Install destination dependencies and configure provider, daemon, MCP and launch settings.",
+    "Recreate applicable cron, launchd and Paseo schedules and terminals.",
+]
+FALLBACK = ("Use an acknowledged cross-host /self-handoff or /paseo-handoff: "
+            "push the Git branch and use create_workspace and create_agent on dest_server_id. "
+            "Never delete archived Paseo agent records without operator approval.")
+WATCH_SEPARATE = "Migrate standing WATCH all separately when retiring the primary host."
+
+
+def safe_text(value, limit=4096):
+    return isinstance(value, str) and 0 < len(value) <= limit and all(c.isprintable() for c in value)
+
+
+def absolute_path(value):
+    if not safe_text(value) or not Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError("expected a safe absolute path")
+    return Path(value)
+
+
+def server_id(value):
+    if not isinstance(value, str) or not SERVER_ID.fullmatch(value):
+        raise ValueError("invalid Paseo server ID")
+    return value
+
+
+def bounded_regular(path, limit, *, dir_fd=None):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("expected a bounded regular JSON file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("JSON file exceeded the read limit")
+    return data
+
+
+def bounded_json(path, limit, *, dir_fd=None):
+    value = json.loads(bounded_regular(path, limit, dir_fd=dir_fd))
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def write_manifest(path, value):
+    data = (json.dumps(value, ensure_ascii=True, indent=2) + "\n").encode()
+    if len(data) > MAX_MANIFEST:
+        raise ValueError("transfer manifest exceeds the size limit")
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = f".transfer-{uuid.uuid4().hex}"
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                existing = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and not stat.S_ISREG(existing.st_mode):
+                raise ValueError("manifest output must be a regular file")
+            os.replace(name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        finally:
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(parent_fd)
+
+
+def tree_files(root, exclude=()):
+    """Walk the same non-following directory entries the Transfer plugin sees."""
+    if not root.exists():
+        return
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("unsafe scan root")
+    dirs = [root]
+    files = 0
+    while dirs:
+        with os.scandir(dirs.pop()) as entries:
+            for entry in entries:
+                if entry.name in exclude:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    dirs.append(Path(entry.path))
+                else:
+                    files += 1
+                    if files > MAX_TRANSFER_FILES:
+                        raise ValueError("file_count_over_20000")
+                    yield Path(entry.path)
+
+
+def agent_records(home):
+    """Read records independently of daemon visibility, including archived agents."""
+    records = defaultdict(list)
+    root = home / "agents"
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(root, dir_flags)
+    except FileNotFoundError:
+        return records
+    try:
+        for name in os.listdir(root_fd):
+            if name.startswith("."):
+                continue
+            info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("unsafe agent record directory")
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            directory_fd = os.open(name, dir_flags, dir_fd=root_fd)
+            try:
+                for filename in os.listdir(directory_fd):
+                    if filename.startswith(".") or not filename.endswith(".json"):
+                        continue
+                    row = bounded_json(filename, MAX_AGENT_RECORD, dir_fd=directory_fd)
+                    wid = row.get("workspaceId")
+                    if isinstance(wid, str):
+                        records[wid].append(row)
+            finally:
+                os.close(directory_fd)
+    except (OSError, ValueError) as exc:
+        raise ValueError("Paseo agent record census unreadable or unsafe") from exc
+    finally:
+        os.close(root_fd)
+    return records
+
+
+def in_path(path, root):
+    return path == root or root in path.parents
+
+
+def protected_cwd(cwd):
+    try:
+        return in_path(Path.home().resolve(), absolute_path(cwd).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+PLACEMENT_BOX = {"main": "LEAD", "worker": "WORKER", "workers": "WORKER", "other": "OTHER"}
+
+
+def workspace_meta(row, registered, related=()):
+    cwd = row.get("cwd")
+    meta = registered.get(row["workspaceId"], {})
+    if not meta and safe_text(cwd):
+        # Older registry entries can have a different ID but the same cwd.
+        matches = [r for r in registered.values() if r.get("cwd") == cwd]
+        if matches and all((m.get("lead"), m.get("repo"), m.get("box")) ==
+                           (matches[0].get("lead"), matches[0].get("repo"), matches[0].get("box"))
+                           for m in matches):
+            meta = matches[0]
+    labels = [mapping(a.get("labels")) for a in related]
+    repos = {r.strip() for label in labels if isinstance(r := label.get("ade.repo"), str) and r.strip()}
+    repo = meta.get("repo") or (next(iter(repos)) if len(repos) == 1 else "")
+    box = meta.get("box") or ""
+    if not box:
+        boxes = {b.strip().upper() for label in labels
+                 if isinstance(b := label.get("ade.box"), str) and b.strip().upper() in ws_names.KINDS}
+        if len(boxes) == 1:
+            box = boxes.pop()
+    if not box:
+        placements = {PLACEMENT_BOX[p.strip().lower()] for label in labels
+                      if isinstance(p := label.get("ade.placement"), str) and p.strip().lower() in PLACEMENT_BOX}
+        if len(placements) == 1:
+            box = placements.pop()
+    if not box and safe_text(cwd) and (Path(cwd).name.endswith("-wt") or row.get("isolation") == "worktree"):
+        box = "WORKTREE"
+    if not repo and box and safe_text(cwd):
+        repo = ws_names.repo_of(cwd)
+    watch = (
+        meta.get("box") == "WATCH"
+        or any(
+            (isinstance(b := label.get("ade.box"), str) and b.strip().upper() == "WATCH")
+            or ws_names.is_watcher_role(label.get("ade.role"))
+            for label in labels
+        )
+    )
+    return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")), "watch": watch}
+
+
+def reporting_closure(agents, roots, assignments):
+    """Follow every explicit reporting edge, including a completed lead's predecessors."""
+    members, aliases = set(roots), {}
+    edges = {}
+    for ident, row in agents.items():
+        labels = mapping(row.get("labels"))
+        edges[ident] = {agent_id(value) for value in (
+            labels.get("ade.lead"), labels.get("paseo.parent-agent-id"),
+            row.get("parentAgentId"), assignments.get(ident),
+        )} - {"", ident}
+    found = set()
+    while members - found:
+        for ident in sorted(members - found):
+            for predecessor in succession.lineage(ident) - {ident}:
+                aliases.setdefault(predecessor, ident)
+        found.update(members)
+        members.update(ident for ident, parents in edges.items()
+                       if any(aliases.get(parent, parent) in members for parent in parents))
+    return members, aliases, edges
+
+
+def select_transfer(windows, agents, config, *, leads=(), repos=(), all_workspaces=False):
+    registered = ws_names.all_registered_windows()
+    grouped = defaultdict(list)
+    for row in agents.values():
+        grouped[row.get("workspaceId")].append(row)
+    meta = {wid: workspace_meta(row, registered, grouped[wid]) for wid, row in windows.items()}
+    # Protected workspaces and their agents are outside set automation.
+    excluded = {wid for wid, row in windows.items()
+                if protected_cwd(row.get("cwd")) or meta[wid]["watch"]}
+    agents = {ident: row for ident, row in agents.items() if row.get("workspaceId") not in excluded}
+    roots = {succession.effective_lead(lead) for lead in leads}
+    if any(root not in agents for root in roots):
+        raise ValueError("selected lead is absent from eligible local workspaces")
+    selected = {wid for wid, values in meta.items() if wid not in excluded and
+                (all_workspaces or (repos and values["repo"] in repos))}
+    if repos or all_workspaces:
+        for wid in sorted(selected):
+            values = meta[wid]
+            if values["lead"]:
+                owner = succession.effective_lead(values["lead"])
+                if owner in agents and not agents[owner].get("archivedAt"):
+                    roots.add(owner)
+            explicit = {agent_id(row.get("id")) for row in grouped[wid]
+                        if not row.get("archivedAt") and mapping(row.get("labels")).get("ade.box") == "LEAD"}
+            roots.update(explicit - {""})
+            if values["box"] == "LEAD" and not (explicit or values["lead"]):
+                top_level = [agent_id(row.get("id")) for row in grouped[wid]
+                             if not row.get("archivedAt") and not row.get("parentAgentId")
+                             and not mapping(row.get("labels")).get("ade.lead")
+                             and not mapping(row.get("labels")).get("paseo.parent-agent-id")]
+                if len(top_level) == 1:
+                    roots.update(set(top_level) - {""})
+    members, aliases, edges = reporting_closure(agents, roots, assignment_owners(config))
+    claims = mapping(config.get("claims"))
+    roles = mapping(config.get("roles"))
+    identity = mapping(config.get("identity"))
+    for claim in claims.values():
+        claim = mapping(claim)
+        if claim.get("revoked"):
+            continue
+        role = mapping(roles.get(claim.get("role_id")))
+        owner = mapping(claim.get("owner") or role.get("owner"))
+        if not all(identity.get(k) and identity[k] == owner.get(k) for k in ("host", "server")):
+            continue
+        if aliases.get(agent_id(owner.get("agent")), agent_id(owner.get("agent"))) not in members:
+            continue
+        for wid, row in windows.items():
+            cwd = row.get("cwd")
+            if wid not in excluded and safe_text(cwd) and any(
+                isinstance(resource, str) and in_path(Path(resource), Path(cwd))
+                for resource in claim.get("resources", [])
+            ):
+                selected.add(wid)
+    root_repos = defaultdict(set)
+    for root in roots:
+        wid = agents[root].get("workspaceId")
+        if wid in meta and meta[wid]["repo"]:
+            root_repos[meta[wid]["repo"]].add(root)
+    for wid, values in meta.items():
+        owner = aliases.get(values["lead"], values["lead"])
+        if wid not in excluded and (owner in members or
+                (not owner and values["box"] in {*ws_names.KINDS, "WORKTREE"}
+                 and len(root_repos[values["repo"]]) == 1)):
+            selected.add(wid)
+    selected.update(agents[ident].get("workspaceId") for ident in members)
+
+    selected &= windows.keys() - excluded
+    return members, roots, aliases, edges, selected, meta
+
+
+def writer_status(windows, processes=None):
+    roots = []
+    try:
+        roots = [absolute_path(w["cwd"]).resolve(strict=True) for w in windows]
+        if not roots:
+            return {"complete": True, "active": [], "unknown_count": 0}
+        if processes is None:
+            processes = process_table(strict=True)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        return {"complete": False, "active": [], "unknown_count": None,
+                "error": "target cwd or process census unavailable"}
+    pids = {pid for pid, proc in processes.items() if proc.name in BUILD_WRITERS}
+    # Include descendants whose executable is a script or an unrecognized builder.
+    while True:
+        children = {pid for pid, proc in processes.items() if proc.parent in pids} - pids
+        if not children:
+            break
+        pids.update(children)
+    active, unknown = [], set()
+    ordered = sorted(pids)
+    failed = False
+    for start in range(0, len(ordered), 128):
+        batch = ordered[start:start + 128]
+        try:
+            result = subprocess.run(
+                ["lsof", "-nP", "-a", "-d", "cwd", "-p", ",".join(map(str, batch)), "-F0pn"],
+                capture_output=True, timeout=3, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            failed = True
+            unknown.update(batch)
+            continue
+        paths, pid = {}, None
+        for field in result.stdout.split(b"\0"):
+            field = field.lstrip(b"\n")
+            if field.startswith(b"p") and field[1:].isdigit():
+                pid = int(field[1:])
+            if field.startswith(b"n") and pid in batch:
+                path = os.fsdecode(field[1:])
+                try:
+                    paths[pid] = absolute_path(path).resolve(strict=True)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+        if result.stderr or result.returncode not in (0, 1):
+            failed = True
+        for pid in batch:
+            if pid not in paths:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    pass
+                unknown.add(pid)
+            elif any(in_path(paths[pid], root) for root in roots):
+                active.append({"pid": pid, "process": clean(processes[pid].name),
+                               "cwd": clean(str(paths[pid]), 512)})
+    return {"complete": not (active or unknown or failed), "active": active[:20],
+            "active_count": len(active), "unknown_count": len(unknown),
+            "unknown_pids": sorted(unknown)[:20],
+            "error": "lsof restricted, failed, or returned partial cwd data" if failed or unknown else None}
+
+
+def transfer_git(cwd, *args, check=True, stdout=subprocess.PIPE):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git", "-C", str(cwd), *args], stdout=stdout, stderr=subprocess.PIPE,
+                          check=check, env=env, timeout=120)
+
+
+def transfer_file_size(path, root):
+    if not in_path(path.parent.resolve(), root.resolve()):
+        raise ValueError("escaping_workspace_path")
+    info = path.lstat()
+    if stat.S_ISREG(info.st_mode):
+        return info.st_size
+    if stat.S_ISLNK(info.st_mode):
+        link = os.readlink(path)
+        target = Path(os.path.abspath(path.parent / link))
+        if os.path.isabs(link) or not in_path(target, root):
+            raise ValueError("escaping_symlink")
+        return len(os.fsencode(link))
+    raise ValueError("unsupported_file_type")
+
+
+def workspace_files(cwd):
+    if cwd.is_symlink():
+        raise ValueError("symlink_workspace_root")
+    if protected_cwd(str(cwd)):
+        raise ValueError("protected_workspace_root")
+    if not cwd.is_dir():
+        raise ValueError("missing_workspace_directory")
+    git = transfer_git(cwd, "rev-parse", "--show-toplevel", check=False)
+    head, ignored, size, blockers = None, False, 0, []
+    if git.returncode == 0:
+        if Path(os.fsdecode(git.stdout).rstrip("\n")).resolve() != cwd.resolve():
+            raise ValueError("git_subdirectory")
+        if os.path.lexists(cwd / ".gitmodules"):
+            blockers.append("git_submodules")
+        if transfer_git(cwd, "ls-files", "-u").stdout:
+            blockers.append("unmerged_index")
+        ignored = any(entry.startswith(b"!! ") for entry in transfer_git(
+            cwd, "status", "--ignored", "--porcelain", "-z", "--untracked-files=normal").stdout.split(b"\0"))
+        head_result = transfer_git(cwd, "rev-parse", "--verify", "HEAD", check=False)
+        if head_result.returncode:
+            blockers.append("git_head_missing")
+        else:
+            head = head_result.stdout.decode("ascii").strip()
+        names = {name for name in transfer_git(
+            cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout.split(b"\0") if name}
+        if len(names) > MAX_TRANSFER_FILES:
+            raise ValueError("file_count_over_20000")
+        files = (cwd / os.fsdecode(name) for name in names)
+        if head and not blockers:
+            # Use the plugin's actual bundle inputs, including unreachable-from-HEAD refs.
+            with tempfile.TemporaryDirectory(prefix="ade-transfer-") as tmp:
+                bundle = Path(tmp) / "workspace.bundle"
+                transfer_git(cwd, "bundle", "create", str(bundle), "--all", "HEAD")
+                size += bundle.stat().st_size
+            if size > MAX_TRANSFER_BYTES:
+                blockers.append("git_bundle_over_128_mib")
+            with tempfile.TemporaryFile() as patch:
+                transfer_git(cwd, "diff", "--cached", "--binary", "HEAD", stdout=patch)
+                size += patch.tell()
+    else:
+        if b"not a git repository" not in git.stderr:
+            raise ValueError("git_repository_check_failed")
+        names = None
+        files = tree_files(cwd, {".git", "node_modules", ".venv", "__pycache__"})
+    count = len(names) if names is not None else 0
+    for path in files:
+        if names is None:
+            count += 1
+        try:
+            size += transfer_file_size(path, cwd)
+        except FileNotFoundError:
+            if names is None:
+                raise
+            # The plugin transports tracked deletions as metadata.
+        if size > MAX_TRANSFER_BYTES:
+            blockers.append("workspace_over_128_mib")
+            break
+    return head, ignored, size, count, blockers
+
+
+def claude_project(cwd):
+    # Match the plugin's JavaScript UTF-16 hash for unusually long project paths.
+    raw = cwd.encode("utf-16-le")
+    units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+    escaped = re.sub(r"[^a-zA-Z0-9]", "-", "".join(map(chr, units)))
+    if len(escaped) <= 200:
+        return escaped
+    digest = 0
+    for unit in units:
+        digest = (31 * digest + unit) & 0xffffffff
+    digest = abs(digest - 2**32 if digest >= 2**31 else digest)
+    suffix = ""
+    while digest:
+        digest, digit = divmod(digest, 36)
+        suffix = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + suffix
+    return escaped[:200] + "-" + (suffix or "0")
+
+
+class Transcripts:
+    def __init__(self):
+        self.codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        self.claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        self.rollouts = None
+
+    def size(self, provider, session, cwd):
+        if provider == "claude":
+            root = self.claude / "projects" / claude_project(str(cwd))
+            paths = [root / f"{session}.jsonl", *tree_files(root / session)]
+        else:
+            root = self.codex
+            if self.rollouts is None:
+                rollouts = defaultdict(list)
+                for subdir in ("sessions", "archived_sessions"):
+                    for path in tree_files(root / subdir):
+                        match = re.search(r"-([0-9a-fA-F-]{36})\.jsonl$", path.name)
+                        if match:
+                            rollouts[match[1].lower()].append(path)
+                self.rollouts = rollouts
+            paths = self.rollouts.get(session, [])
+        if not paths:
+            raise ValueError("native_transcript_unavailable")
+        return sum(transfer_file_size(p, root) for p in paths)
+
+
+def persisted_session(row):
+    return agent_id(mapping(row.get("persistence")).get("sessionId"))
+
+
+def role_actions(config, members):
+    identity = mapping(config.get("identity"))
+    actions = []
+    for role_id, role in sorted(mapping(config.get("roles")).items()):
+        role = mapping(role)
+        owner = mapping(role.get("owner"))
+        ident = agent_id(owner.get("agent"))
+        if (ident in members and role.get("state") == "active" and safe_text(role_id, 128)
+                and all(identity.get(k) and owner.get(k) == identity[k] for k in ("host", "server"))):
+            claims = [cid for cid, claim in sorted(mapping(config.get("claims")).items())
+                      if safe_text(cid, 128) and mapping(claim).get("role_id") == role_id
+                      and not mapping(claim).get("revoked")]
+            actions.append({"role_id": role_id, "old_agent_id": ident, "source_claim_ids": claims})
+    return actions
+
+
+def verified_paseo_home(server):
+    home = resolve_paseo_home()
+    if bounded_regular(home / "server-id", 256).decode("ascii").strip() != server:
+        raise ValueError("local Paseo record store does not match the selected daemon")
+    return home
+
+
+def read_transfer_inventory(client, server):
+    rows = {}
+    for row in client.list_agents(include_background=True, include_archived=True):
+        ident = agent_id(row.get("id"))
+        if ident and local_row(row, server):
+            rows[ident] = row
+    return rows, local_workspaces(client, server)
+
+
+def topology_labels(row):
+    return {key: value for key, value in mapping(row.get("labels")).items()
+            if key in {"ade.lead", "ade.repo", "ade.box", "ade.placement", "ade.role", "paseo.parent-agent-id"} and safe_text(value, 240)}
+
+
+def preflight_workspace(window, records, live, transcripts):
+    issues, agents = [], []
+    wid = window["workspaceId"]
+    try:
+        cwd = absolute_path(window.get("cwd"))
+    except ValueError:
+        cwd = None
+        issues.append("missing_or_invalid_workspace_cwd")
+    persisted_ids = {agent_id(row.get("id")) for row in records}
+    if any(ident not in persisted_ids and row.get("workspaceId") == wid for ident, row in live.items()):
+        issues.append("daemon_agent_missing_disk_record")
+    if any(row.get("workspaceId") == wid and row.get("status") in ACTIVE for row in live.values()):
+        issues.append("active_agents_require_quiesce")
+    seen, transcript_bytes = set(), 0
+    for row in sorted(records, key=lambda row: agent_id(row.get("id"))):
+        ident, session = agent_id(row.get("id")), persisted_session(row)
+        provider = clean(row.get("provider"), 64)
+        if not ident or not session:
+            issues.append("snap.skipped: missing_or_invalid_persistence_session_id")
+        if provider not in NATIVE or provider != row.get("provider"):
+            issues.append(f"snap.skipped: unsupported_provider ({provider or 'unknown'})")
+        elif cwd and session and session not in seen:
+            try:
+                transcript_bytes += transcripts.size(provider, session, cwd)
+            except (OSError, ValueError, RuntimeError):
+                issues.append("native_transcript_unavailable_or_unsafe")
+        if session in seen:
+            issues.append("duplicate_native_session_id")
+        if session:
+            seen.add(session)
+        agents.append({
+            "old_agent_id": ident, "session_id": session, "provider": provider,
+            "title": clean(row.get("title")), "labels": topology_labels(row),
+            "archived": bool(row.get("archivedAt")),
+            "status": clean(live.get(ident, {}).get("status")) or "unlisted",
+        })
+    if transcript_bytes > MAX_TRANSFER_BYTES:
+        issues.append("transcripts_over_128_mib")
+    head, ignored, size, count = None, False, 0, None
+    try:
+        if cwd:
+            head, ignored, size, count, file_issues = workspace_files(cwd)
+            issues.extend(file_issues)
+    except ValueError as exc:
+        issues.append(clean(str(exc), 100))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        issues.append("filesystem_or_git_probe_failed")
+    if transcript_bytes + size > MAX_TRANSFER_BYTES:
+        issues.append("snapshot_over_128_mib")
+    return {"source_workspace_id": wid, "cwd": str(cwd) if cwd else None, "head": head,
+            "source_isolation": clean(window.get("isolation")),
+            "has_ignored": ignored, "copy_required": ignored and window.get("isolation") == "worktree",
+            "files": count, "workspace_bytes": size, "transcript_bytes": transcript_bytes,
+            "agents": agents, "blockers": sorted(set(issues)),
+            "classification": HANDOFF if issues else READY}
+
+
+def transfer_plan(args, client):
+    source = server_id(client.status().get("serverId"))
+    if source == args.dest_server:
+        raise ValueError("source and destination Paseo server IDs must differ")
+    root = absolute_path(args.dest_root)
+    live, windows = read_transfer_inventory(client, source)
+    disk = agent_records(verified_paseo_home(source))
+    agents = {agent_id(row.get("id")): row for rows in disk.values() for row in rows if agent_id(row.get("id"))}
+    agents.update({ident: agents.get(ident, {}) | row for ident, row in live.items()})
+    config = ade_coord.config() or {}
+    members, roots, aliases, edges, selected, meta = select_transfer(
+        windows, agents, config, leads=args.lead, repos=args.repo, all_workspaces=args.all_workspaces)
+    if not selected:
+        raise ValueError("no eligible workspace matched the transfer selection")
+    transcripts = Transcripts()
+    order = {"LEAD": 0, "WORKER": 1, "WORKTREE": 2, "OTHER": 4}
+    imported_ids = set()
+    output = []
+    for wid in sorted(selected, key=lambda wid: (order.get(meta[wid]["box"], 3), meta[wid]["repo"],
+                                                 meta[wid]["box"], wid)):
+        if not ws_names.WKS_RE.fullmatch(wid):
+            raise ValueError("invalid source workspace ID")
+        window = preflight_workspace(windows[wid], disk[wid], live, transcripts)
+        slug = re.sub(r"[^a-z0-9]+", "-", clean(windows[wid].get("name") or windows[wid].get("title"), 80).lower()).strip("-")
+        window.update(box=meta[wid]["box"], repo=clean(meta[wid]["repo"]),
+                      destination_cwd=str(root / f"{slug or 'workspace'}-{wid}"),
+                      recommended_mode="Copy")
+        for row in window["agents"]:
+            ident = row["old_agent_id"]
+            imported_ids.add(ident)
+            raw_parent = agent_id(row["labels"].get("ade.lead"))
+            owner = aliases.get(raw_parent, raw_parent)
+            if not owner and ident not in roots:
+                candidates = {aliases.get(p, p) for p in edges.get(ident, ())} & members
+                if not candidates and meta[wid]["box"] in {"WORKER", "WORKTREE", "OTHER"}:
+                    registered_owner = meta[wid]["lead"]
+                    if registered_owner:
+                        candidates.add(aliases.get(registered_owner, registered_owner))
+                    else:
+                        candidates.update(root for root in roots if meta[wid]["repo"] and
+                                          meta.get(agents[root].get("workspaceId"), {}).get("repo") == meta[wid]["repo"])
+                if len(candidates) == 1:
+                    owner = candidates.pop()
+            row["old_lead_id"] = owner
+        output.append(window)
+    excluded_roles = role_actions(config, set(members) - imported_ids)
+    manifest = {
+        "version": 1, "source_server_id": source, "dest_server_id": args.dest_server,
+        "dest_root": str(root), "leads": sorted(roots), "workspaces": output,
+        "coordination_roles": role_actions(config, imported_ids),
+        "excluded_coordination_roles": excluded_roles,
+        "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles,
+        "recommended_mode": "Copy",
+        "handoff_guidance": FALLBACK,
+        "watch_guidance": WATCH_SEPARATE,
+    }
+    if args.output:
+        write_manifest(args.output, manifest)
+    return manifest
+
+
+def labels_match(source, current, expected, next_lead=None, next_parent=None, *, check_rewrites=False):
+    labels = topology_labels(current)
+    original = source["labels"]
+    if not isinstance(original, dict):
+        return False
+    cur_labels = mapping(current.get("labels"))
+    provenance = cur_labels.get("ade.transferred_from")
+    if provenance == expected:
+        # A previous apply may have completed its label writes before a later step failed.
+        expected_lead = next_lead if next_lead is not None else original.get("ade.lead")
+        expected_parent = next_parent if next_parent is not None else original.get("paseo.parent-agent-id")
+        labels = {k: v for k, v in labels.items() if k not in {"ade.lead", "paseo.parent-agent-id"}}
+        original = {k: v for k, v in original.items() if k not in {"ade.lead", "paseo.parent-agent-id"}}
+        if check_rewrites:
+            if cur_labels.get("ade.lead") != expected_lead:
+                return False
+            if cur_labels.get("paseo.parent-agent-id") != expected_parent:
+                return False
+    elif provenance or labels.get("ade.lead") != original.get("ade.lead"):
+        return False
+    return labels == original
+
+
+def destination_inventory(client, server):
+    if client.status().get("serverId") != server:
+        raise ValueError("run transfer-rebind on the destination host with its local Paseo daemon")
+    live, windows = read_transfer_inventory(client, server)
+    # Paseo list/inspect summaries omit persistence.sessionId. Read destination
+    # records only after verifying the daemon identity and intersect with its inventory.
+    disk = agent_records(verified_paseo_home(server))
+    by_workspace = defaultdict(list)
+    for wid, records in disk.items():
+        for record in records:
+            ident = agent_id(record.get("id"))
+            if ident in live and live[ident].get("workspaceId") == wid:
+                # Some summaries omit labels for archived tabs. The persisted
+                # record supplies them, as well as the native session UUID.
+                by_workspace[wid].append((ident, live[ident] | record | {"status": live[ident].get("status")}))
+    return windows, by_workspace
+
+
+def plan_rebind(args, client, manifest):
+    server = args.dest_server
+    if (manifest.get("version") != 1 or manifest.get("dest_server_id") != server
+            or server_id(manifest.get("source_server_id")) == server):
+        raise ValueError("manifest version or source/destination identity mismatch")
+    source_server = manifest["source_server_id"]
+    root = absolute_path(manifest.get("dest_root"))
+    windows, candidates = destination_inventory(client, server)
+    matches, sources, workspace_ids, pins, blockers = {}, {}, {}, [], []
+    old_workspaces, new_workspaces = set(), set()
+    if not isinstance(manifest.get("workspaces"), list) or not manifest["workspaces"]:
+        raise ValueError("manifest must contain workspaces")
+    for workspace in manifest["workspaces"]:
+        old_wid = workspace["source_workspace_id"]
+        cwd = absolute_path(workspace["destination_cwd"])
+        if (not isinstance(old_wid, str) or not ws_names.WKS_RE.fullmatch(old_wid)
+                or old_wid in old_workspaces or cwd.parent != root):
+            raise ValueError("invalid or duplicate manifest workspace")
+        old_workspaces.add(old_wid)
+        found = [wid for wid, row in windows.items()
+                 if row.get("cwd") == str(cwd) and row.get("isolation") == "local"]
+        if len(found) != 1 or not ws_names.WKS_RE.fullmatch(found[0]) or found[0] in new_workspaces:
+            blockers.append({"source_workspace_id": old_wid, "reason": "destination workspace missing or ambiguous"})
+            continue
+        new_wid = found[0]
+        new_workspaces.add(new_wid)
+        workspace_ids[old_wid] = new_wid
+        if windows[new_wid].get("background"):
+            blockers.append({"source_workspace_id": old_wid, "reason": "destination workspace is background"})
+        if workspace.get("head"):
+            head = transfer_git(cwd, "rev-parse", "--verify", "HEAD", check=False)
+            if head.returncode or os.fsdecode(head.stdout).strip() != workspace["head"]:
+                blockers.append({"source_workspace_id": old_wid, "reason": "destination Git HEAD mismatch"})
+        if workspace.get("box") in {"LEAD", "OTHER"}:
+            pins.append(new_wid)
+        expected_count = len(workspace["agents"])
+        if len(candidates[new_wid]) != expected_count:
+            blockers.append({"source_workspace_id": old_wid, "reason": "destination session count mismatch"})
+        for row in workspace["agents"]:
+            old = agent_id(row.get("old_agent_id"))
+            session = agent_id(row.get("session_id"))
+            provider = row.get("provider")
+            if old in sources or not old:
+                blockers.append({"source_workspace_id": old_wid, "reason": "missing or duplicate source agent ID"})
+                continue
+            sources[old] = row
+            eligible = [(new, current) for new, current in candidates[new_wid]
+                        if new != old and session and persisted_session(current) == session
+                        and provider in NATIVE and current.get("provider") == provider
+                        and (not row.get("title") or clean(current.get("title")) == row["title"])
+                        and bool(current.get("archivedAt")) is row.get("archived")
+                        and labels_match(row, current, f"{source_server}:{old}")]
+            if len(eligible) != 1:
+                blockers.append({"old_agent_id": old, "reason": "destination session missing or ambiguous"})
+                continue
+            matches[old] = eligible[0]
+    new_ids = {new for new, _ in matches.values()}
+    if len(new_ids) != len(matches) or new_ids & sources.keys():
+        blockers.append({"reason": "destination identities are reused or overlap source identities"})
+    leads = {agent_id(old) for old in manifest["leads"]}
+    if not leads <= matches.keys():
+        blockers.append({"reason": "one or more selected leads did not match"})
+    remapped = {old: new for old, (new, _) in matches.items()}
+    lead_map = {old: remapped[old] for old in sorted(leads & remapped.keys())}
+    updates = []
+    for old, (new, current) in sorted(matches.items()):
+        prior = agent_id(sources[old].get("old_lead_id"))
+        changes = {"ade.transferred_from": f"{source_server}:{old}"}
+        if prior and prior in remapped:
+            changes["ade.lead"] = remapped[prior]
+            lead_map[prior] = remapped[prior]
+            old_label = agent_id(sources[old]["labels"].get("ade.lead"))
+            if old_label:
+                if old_label in lead_map and lead_map[old_label] != remapped[prior]:
+                    blockers.append({"old_agent_id": old, "reason": "conflicting lead remapping"})
+                lead_map[old_label] = remapped[prior]
+        elif prior and prior in sources:
+            blockers.append({"old_agent_id": old, "reason": "in-set lead is unresolved"})
+        old_parent = agent_id(sources[old]["labels"].get("paseo.parent-agent-id"))
+        if old_parent and old_parent in remapped:
+            changes["paseo.parent-agent-id"] = remapped[old_parent]
+        elif old_parent and old_parent in sources:
+            blockers.append({"old_agent_id": old, "reason": "in-set parent is unresolved"})
+        if not labels_match(sources[old], current, changes["ade.transferred_from"],
+                            changes.get("ade.lead"), changes.get("paseo.parent-agent-id"),
+                            check_rewrites=True):
+            blockers.append({"old_agent_id": old, "reason": "destination label conflicts with recorded provenance"})
+        if current.get("status") in ACTIVE:
+            blockers.append({"old_agent_id": old, "reason": "matched destination agent is active"})
+        updates.append({"old_agent_id": old, "new_agent_id": new, "labels": changes})
+    orientations = []
+    for old in sorted(leads & remapped.keys()):
+        covered = {old}
+        while True:
+            children = {worker for worker, row in sources.items() if row.get("old_lead_id") in covered}
+            if children <= covered:
+                break
+            covered.update(children)
+        worker_map = {worker: remapped[worker] for worker in sorted((covered - {old}) & remapped.keys())}
+        data = {"agentId": remapped[old], "workspaceIds": list(workspace_ids.values()), "workers": worker_map}
+        orientations.append({"agent_id": remapped[old],
+                             "message": "Workspace set imported. Use these destination identities. "
+                             "Keep dispatch paused until coordination handoffs and source retirement are verified.\n"
+                             + json.dumps(data, ensure_ascii=True, sort_keys=True)})
+    actions = []
+    for action in manifest["coordination_roles"]:
+        old = agent_id(action.get("old_agent_id"))
+        role = action.get("role_id")
+        if not safe_text(role, 128):
+            raise ValueError("invalid coordination role in manifest")
+        next_agent = remapped.get(old)
+        if not next_agent:
+            blockers.append({"role_id": role, "old_agent_id": old,
+                             "reason": "coordination role owner has no matched destination agent"})
+        actions.append({"command": ["ade-coord", "handoff", "transfer"], "role_id": role,
+                        "source_claim_ids": [clean(cid, 128) for cid in action["source_claim_ids"]],
+                        "next_owner": {"server": server, "agent": next_agent},
+                        "status": "awaiting_source_claim_release_proof_and_source_controller",
+                        "required_request_fields": ["next_owner.host", "attempt_id", "checkpoint_path"]})
+    return {"mode": "apply" if args.apply else "dry-run", "dest_server_id": server, "blockers": blockers,
+            "workspace_ids": workspace_ids, "lead_ids": lead_map, "label_updates": updates,
+            "pin_workspace_ids": pins, "coordination_actions": actions, "host_items": HOST_ITEMS,
+            "orientation": orientations}
+
+
+
+def queue_orientation(client, server, orientation, caller, *, reconcile_unsent=()):
+    """Reserve one orientation send per imported lead, including across retries."""
+    ident = orientation["agent_id"]
+    directory = verified_paseo_home(server) / "ade-transfer-orientations"
+    name = f"{ident}.json"
+    receipt = directory / name
+    env = send_environment(caller)
+    with state_directory(directory, create=True) as directory_fd:
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory_fd)
+        except FileExistsError:
+            try:
+                recorded = bounded_json(receipt, 1024).get("status")
+            except ValueError:
+                recorded = None
+            if recorded in ("queued", "sent", "completed"):
+                return recorded
+            if recorded == "pending" and ident in reconcile_unsent:
+                os.unlink(name, dir_fd=directory_fd)
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory_fd)
+            else:
+                return "previous orientation outcome unknown"
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write('{"status":"pending"}\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        status = queue_message(client, ident, orientation["message"], env)
+        if status in ("queued", "sent", "completed"):
+            write_manifest(receipt, {"status": status})
+        elif status in ("send could not start", "this Paseo version requires a local agent sender for queue delivery"):
+            os.unlink(name, dir_fd=directory_fd)
+        return status
+
+
+def transfer_rebind(args, client, caller):
+    manifest = bounded_json(args.source_manifest, MAX_MANIFEST)
+    result = plan_rebind(args, client, manifest)
+    if not args.apply or result["blockers"]:
+        return result
+    if caller in {row["agent_id"] for row in result["orientation"]}:
+        result["blockers"].append({"reason": "run apply outside the destination lead's turn"})
+        return result
+    sources = {row["old_agent_id"]: row for w in manifest["workspaces"] for row in w["agents"]}
+    source_windows = {row["old_agent_id"]: w["source_workspace_id"]
+                      for w in manifest["workspaces"] for row in w["agents"]}
+    result["applied"] = {"labels": [], "pins": [], "orientation": []}
+    applied = result["applied"]
+    try:
+        for row in result["label_updates"]:
+            ident = row["new_agent_id"]
+            fresh = client.inspect_agent(ident, cli_shape=False)
+            if (agent_id(fresh.get("id")) != ident or not local_row(fresh, args.dest_server)
+                    or fresh.get("status") in ACTIVE):
+                raise DaemonError("destination agent changed before label update")
+            old = row["old_agent_id"]
+            source = sources[old]
+            if (fresh.get("workspaceId") != result["workspace_ids"][source_windows[old]]
+                    or fresh.get("provider") != source["provider"]
+                    or bool(fresh.get("archivedAt")) != source["archived"]
+                    or not labels_match(source, fresh, row["labels"]["ade.transferred_from"],
+                                        row["labels"].get("ade.lead"),
+                                        row["labels"].get("paseo.parent-agent-id"),
+                                        check_rewrites=True)):
+                raise DaemonError("destination agent metadata changed before label update")
+            current = mapping(fresh.get("labels"))
+            if any(current.get(key) != value for key, value in row["labels"].items()):
+                client.update_agent_labels(ident, row["labels"])
+            applied["labels"].append(ident)
+        for wid in result["pin_workspace_ids"]:
+            client.set_workspace_pinned(wid)
+            applied["pins"].append(wid)
+        reconcile = set(getattr(args, "reconcile_unsent_orientation", ()))
+        for orientation in result["orientation"]:
+            ident = orientation["agent_id"]
+            fresh = client.inspect_agent(ident, cli_shape=False)
+            if (agent_id(fresh.get("id")) != ident or not local_row(fresh, args.dest_server)
+                    or fresh.get("archivedAt") or fresh.get("status") != "idle"
+                    or fresh.get("pendingPermissions") != []
+                    or permissions_by_agent(client, args.dest_server).get(ident)):
+                raise DaemonError("destination lead is not idle and clear of permission requests")
+            status = queue_orientation(client, args.dest_server, orientation, caller,
+                                       reconcile_unsent=reconcile)
+            applied["orientation"].append({"agent_id": ident, "status": status})
+            if status not in {"queued", "sent", "completed"}:
+                raise DaemonError("orientation outcome is uncertain")
+    except (DaemonError, OSError) as exc:
+        # Preserve the completed-step inventory without exposing daemon responses.
+        result["blockers"].append({"reason": "apply incomplete; check applied steps and destination state",
+                                   "error_type": type(exc).__name__,
+                                   "recovery": "Inspect the destination timeline; if confirmed unsent, rerun with --reconcile-unsent-orientation <DEST_LEAD_ID>."})
+    return result
+
+
 class Monitor:
     def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep):
         self.args = args
@@ -445,24 +1372,43 @@ class Monitor:
         self.deliveries = []
         self.blocked = {}
         self.previous = {}
+        self.writer_windows = []
         self.env = send_environment(caller)
 
     def refresh(self):
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
-        self.running = {ident for ident in self.snapshot.agents if
+        scoped = bool(self.args.lead)
+        config = (ade_coord.config() or {}) if scoped else coordination()
+        assignments = assignment_owners(config)
+        if scoped:
+            topology_agents = dict(self.snapshot.agents)
+            try:
+                disk = agent_records(verified_paseo_home(self.server))
+            except (DaemonError, OSError, ValueError):
+                disk = {}
+            for rows in disk.values():
+                for row in rows:
+                    ident = agent_id(row.get("id"))
+                    if ident and ident not in topology_agents:
+                        topology_agents[ident] = row
+            scope, _, _, _, windows, _ = select_transfer(
+                self.snapshot.windows, topology_agents, config, leads=self.args.lead)
+            self.writer_windows = [self.snapshot.windows[wid] for wid in sorted(windows)]
+        else:
+            scope = self.snapshot.agents.keys()
+        self.running = {ident for ident in scope if
                         ident != caller and self.snapshot.status(ident) in ACTIVE}
-        assignments = assignment_owners(coordination())
         self.required.update(self.running)
         if self.args.quiet:
             for worker, owner in assignments.items():
-                if worker != caller and self.snapshot.status(owner) in LIVE:
+                if worker != caller and (not scoped or (worker in scope and owner in scope)) and self.snapshot.status(owner) in LIVE:
                     if self.snapshot.status(worker) in LIVE:
                         self.required.add(worker)
                     elif owner != caller:
                         self.required.add(owner)
         else:
-            for ident in self.snapshot.agents:
+            for ident in scope:
                 if ident != caller and self.snapshot.status(ident) in LIVE:
                     self.required.add(ident)
         routing = Routing(self.snapshot, assignments)
@@ -472,6 +1418,8 @@ class Monitor:
         for worker in sorted(self.required):
             if worker in self.snapshot.agents:
                 target, reason = routing.target(worker)
+                if scoped and target not in scope and target != self.caller:
+                    target, reason = worker, "direct within selected leads"
                 self.previous[worker] = self.snapshot.describe(worker)
                 self.previous[target] = self.snapshot.describe(target)
             else:
@@ -563,7 +1511,7 @@ class Monitor:
     def pending(self):
         return self.required - self.acknowledged() - self.caller_owned
 
-    def report(self, kind, number, start, *, diagnose=False):
+    def report(self, kind, number, start, *, diagnose=False, writers=None):
         processes = process_table()
         pid_agents = {}
         for pid, proc in processes.items():
@@ -593,6 +1541,12 @@ class Monitor:
                 for delivery in self.deliveries
             ],
         }
+        if self.args.lead:
+            payload["leads"] = self.args.lead
+            payload["target_workspaces"] = [clean(row.get("workspaceId")) for row in self.writer_windows]
+            if self.args.quiet:
+                payload["writers"] = writers if writers is not None else writer_status(self.writer_windows)
+                payload["complete"] = kind == "complete"
         if diagnose:
             remaining = self.running | pending
             remaining |= {self.routes[ident]["target"] for ident in pending}
@@ -628,12 +1582,14 @@ class Monitor:
             self.refresh()
             self.deliver()
             complete = not self.pending() and (not self.args.quiet or not self.running)
+            writers = writer_status(self.writer_windows) if self.args.lead and self.args.quiet else None
+            complete = complete and (writers is None or writers["complete"])
             due = self.clock() >= start + (number + 1) * self.args.interval
             if complete or due:
                 number += int(due)
                 timed_out = number >= self.args.max_reports and not complete
                 kind = "complete" if complete else "progress"
-                report = self.report(kind, number, start, diagnose=timed_out)
+                report = self.report(kind, number, start, diagnose=timed_out, writers=writers)
                 write_report(directory, directory_fd, report)
                 show(report, self.args.json)
                 if complete or timed_out:
@@ -671,6 +1627,24 @@ def reports(value):
     return number
 
 
+def lead_argument(value):
+    if not agent_id(value):
+        raise argparse.ArgumentTypeError("expected a full Paseo agent UUID")
+    return agent_id(value)
+
+
+def main_transfer(args, client):
+    if args.command == "transfer-plan":
+        result = transfer_plan(args, client)
+        ready = result["eligible_for_native_set"]
+    else:
+        caller = agent_id(resolve_paseo_agent_id()) if args.apply else ""
+        result = transfer_rebind(args, client, caller)
+        ready = not result["blockers"]
+    print(json.dumps(result, ensure_ascii=True, indent=None if args.json else 2))
+    return 0 if ready else 2
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -683,6 +1657,7 @@ def parse_args(argv):
         if name == "status":
             continue
         command.add_argument("--dry-run", action="store_true")
+        command.add_argument("--lead", type=lead_argument, action="append", default=[])
         if name == "quiet":
             command.set_defaults(quiet=True, message=None)
             command.add_argument("positional_reason", nargs="?")
@@ -695,8 +1670,23 @@ def parse_args(argv):
             command.add_argument("--interval", type=positive, default=180)
             command.add_argument("--max-reports", type=reports, default=3)
             command.add_argument("--poll-seconds", type=positive, default=5)
+    transfer = subcommands.add_parser("transfer-plan")
+    selection = transfer.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--lead", type=lead_argument, action="append", default=[])
+    selection.add_argument("--repo", type=ws_names.check_repo, action="append", default=[])
+    selection.add_argument("--all", dest="all_workspaces", action="store_true")
+    transfer.add_argument("--dest-server", type=server_id, required=True)
+    transfer.add_argument("--dest-root", required=True)
+    transfer.add_argument("--output", type=Path)
+    transfer.add_argument("--json", action="store_true")
+    rebind = subcommands.add_parser("transfer-rebind")
+    rebind.add_argument("--source-manifest", type=Path, required=True)
+    rebind.add_argument("--dest-server", type=server_id, required=True)
+    rebind.add_argument("--apply", action="store_true")
+    rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
+    rebind.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.command == "status":
+    if args.command in {"status", "transfer-plan", "transfer-rebind"}:
         return args
     positional = getattr(args, "positional_reason", None)
     if args.reason is not None and (positional is not None or not args.quiet):
@@ -717,6 +1707,8 @@ def main(argv=None):
                 show(json.load(report), args.json)
             return 0
         client = PaseoClient(timeout=5, cache_ttl_s=0)
+        if args.command in {"transfer-plan", "transfer-rebind"}:
+            return main_transfer(args, client)
         caller = agent_id(resolve_paseo_agent_id())
         monitor = Monitor(args, client, caller)
         if args.command == "plan" or args.dry_run:
@@ -726,6 +1718,11 @@ def main(argv=None):
         with state_directory(args.state_dir, create=True) as fd:
             check_latest(fd)
             return monitor.run(args.state_dir, fd)
-    except (DaemonError, OSError, ValueError, PaseoIdentityAmbiguousError) as exc:
-        print(f"ade-tell-all-local: {clean(str(exc), 512)}", file=sys.stderr)
+    except (DaemonError, OSError, ValueError, PaseoIdentityAmbiguousError, succession.SuccessionError,
+            ade_coord.CoordinationError, subprocess.SubprocessError, TypeError, KeyError, AttributeError) as exc:
+        detail = str(exc)
+        if args.command in {"transfer-plan", "transfer-rebind"} and not isinstance(exc, ValueError):
+            # Raw daemon and Git errors can include argv or unrelated metadata.
+            detail = f"{type(exc).__name__} while inspecting transfer state"
+        print(f"ade-tell-all-local: {clean(detail, 512)}", file=sys.stderr)
         return 1

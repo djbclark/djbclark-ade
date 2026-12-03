@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Broadcast to local Paseo agents through their leads."""
+"""Broadcast through Paseo leads, quiesce work, or plan and rebind cross-host workspace transfers."""
 from pathlib import Path
 import sys
 

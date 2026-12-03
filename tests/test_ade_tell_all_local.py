@@ -506,3 +506,570 @@ def test_operator_send_receipt_waits_for_explicit_ack(monkeypatch, tmp_path, cap
     progress, complete = map(json.loads, capsys.readouterr().out.splitlines())
     assert progress["pending"] == [WORKER]
     assert complete["deliveries"][0]["status"] == "acknowledged"
+
+
+class TransferDaemon(Daemon):
+    def __init__(self, server, windows, agents):
+        super().__init__(*agents)
+        self.server = server
+        self.windows = windows
+        self.pins = []
+        self.patches = []
+
+    def status(self):
+        return {"serverId": self.server}
+
+    def list_agents(self, *, include_background, include_archived):
+        assert include_background
+        return [a for a in self.agents.values() if include_archived or not a.get("archivedAt")]
+
+    def list_workspaces(self, *, include_background):
+        assert include_background
+        return self.windows
+
+    def set_workspace_pinned(self, workspace):
+        self.pins.append(workspace)
+
+    def update_agent_labels(self, ident, labels):
+        self.patches.append((ident, labels))
+        self.agents[ident]["labels"].update(labels)
+
+
+def window(number, cwd, title, **extra):
+    return {"workspaceId": f"wks_{number:016x}", "cwd": str(cwd),
+            "title": title, "isolation": "local"} | extra
+
+
+def transfer_agent(number, workspace, *, provider="codex", status="idle", session=True, **extra):
+    ident_ = ident(number)
+    return {"id": ident_, "workspaceId": workspace["workspaceId"], "title": f"tab-{number}",
+            "provider": provider, "status": status, "archivedAt": None, "pendingPermissions": [],
+            "labels": {}, "persistence": {"sessionId": ident(number + 100)} if session else {}} | extra
+
+
+def records(store, server, *agents):
+    (store / "server-id").write_text(server)
+    for a in agents:
+        directory = store / "agents" / a["workspaceId"]
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / (a["id"] + ".json")).write_text(json.dumps(a))
+
+
+def plan_args(root, *selection):
+    return tell.parse_args(["transfer-plan", *selection, "--dest-server", "destination",
+                            "--dest-root", str(root / "destination"), "--output", str(root / "plan.json")])
+
+
+def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    paths = [tmp_path / name for name in ("repo", "workers", "repo-worker-wt", "other", "claimed", "watch", "stray")]
+    for path in paths:
+        path.mkdir()
+    lead, workers, wt, other, claim, watch, stray = [
+        window(i, path, name) for i, (path, name) in enumerate(zip(
+            paths, ("LEAD repo", "Renamed", "worker worktree", "OTHER repo", "Claimed", "WATCH all", "LEAD stray"), strict=True
+        ), 1)
+    ]
+    home_window = window(9, home, "Home")
+    a = transfer_agent(2, lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    b = transfer_agent(3, workers, labels={"ade.lead": OLD})
+    c = transfer_agent(5, wt, labels={"paseo.parent-agent-id": SECOND})
+    d = transfer_agent(6, other, parentAgentId=WORKER, labels={"ade.box": "OTHER", "ade.repo": "repo"})
+    nats_worker = transfer_agent(7, other)
+    descendant = transfer_agent(8, claim, parentAgentId=LATE)
+    excluded = [transfer_agent(9, watch, labels={"ade.lead": LEAD, "ade.box": "WATCH"}),
+                transfer_agent(10, home_window, labels={"ade.lead": LEAD}),
+                transfer_agent(11, stray)]
+    handoff(tmp_path, OLD, LEAD, "archived")
+    reg_path = nats_config(tmp_path, monkeypatch, [LATE])
+    registry = json.loads(reg_path.read_text())
+    registry["claims"] = {"claim-1": {"role_id": "role", "resources": [str(paths[4] / "resource")]}}
+    reg_path.write_text(json.dumps(registry))
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {
+        workers["workspaceId"]: {"box": "WORKER", "repo": "repo", "lead": OLD}
+    })
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 20)
+    agents = [a, b, c, d, nats_worker, descendant, *excluded]
+    records(tmp_path, "source", *agents)
+    client = TransferDaemon("source", [other, wt, workers, lead, watch, home_window, stray, claim], agents)
+    args = plan_args(tmp_path, "--lead", LEAD)
+    result = tell.transfer_plan(args, client)
+    assert [w["source_workspace_id"] for w in result["workspaces"]] == [
+        w["workspaceId"] for w in (lead, workers, wt, claim, other)
+    ]
+    updated = {row["old_agent_id"]: row["old_lead_id"] for w in result["workspaces"] for row in w["agents"]}
+    assert updated[SECOND] == LEAD
+    assert updated[WORKER] == SECOND
+    assert updated[LATE] == SECOND
+    assert updated[REMOTE] == LATE
+    assert result["coordination_roles"] == [{
+        "role_id": "role", "old_agent_id": SECOND, "source_claim_ids": ["claim-1"]
+    }]
+    assert result["eligible_for_native_set"]
+    assert stat.S_IMODE(args.output.stat().st_mode) == 0o600
+    assert tell.bounded_json(args.output, tell.MAX_MANIFEST) == result
+
+
+def test_preflight_archived_blockers_and_native_session_caps(monkeypatch, tmp_path):
+    work = tmp_path / "src"
+    work.mkdir()
+    target = window(1, work, "LEAD repo")
+    active = transfer_agent(2, target, status="initializing")
+    agy = transfer_agent(3, target, provider="antigravity", archivedAt="archived")
+    pi = transfer_agent(4, target, provider="pi")
+    absent = transfer_agent(5, target, session=False)
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: tell.MAX_TRANSFER_BYTES + 1)
+    records(tmp_path, "source", active, agy, pi, absent)
+    args = plan_args(tmp_path, "--all")
+    # The daemon inventory omits the archived Antigravity record in this fixture.
+    actual = tell.transfer_plan(args, TransferDaemon("source", [target], [active, pi, absent]))
+    w = actual["workspaces"][0]
+    assert w["classification"] == tell.HANDOFF
+    assert set(w["blockers"]) == {
+        "active_agents_require_quiesce", "snap.skipped: unsupported_provider (antigravity)",
+        "snap.skipped: unsupported_provider (pi)", "snap.skipped: missing_or_invalid_persistence_session_id",
+        "transcripts_over_128_mib", "snapshot_over_128_mib",
+    }
+    assert len(w["agents"]) == 4
+    assert w["agents"][1]["archived"]
+
+
+def test_workspace_files_git_and_copy(monkeypatch, tmp_path):
+    work = tmp_path / "src"
+    work.mkdir()
+    tell.transfer_git(work, "init", "-q")
+    (work / ".gitignore").write_text(".env\n")
+    tell.transfer_git(work, "add", ".gitignore")
+    tell.transfer_git(work, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "fixture")
+    (work / ".env").touch()
+    target = window(1, work, "LEAD repo", isolation="worktree")
+    w = tell.preflight_workspace(target, [], {}, tell.Transcripts())
+    assert w["classification"] == tell.READY
+    assert w["has_ignored"] and w["copy_required"]
+    assert w["head"]
+    (work / ".gitmodules").touch()
+    w = tell.preflight_workspace(target, [], {}, tell.Transcripts())
+    assert "git_submodules" in w["blockers"]
+    directory = work / "subdir"
+    directory.mkdir()
+    assert "git_subdirectory" in tell.preflight_workspace(
+        window(2, directory, "Nested"), [], {}, tell.Transcripts())["blockers"]
+    with pytest.raises(ValueError, match="protected_workspace_root"):
+        tell.workspace_files(Path.home())
+    symlink = tmp_path / "link"
+    symlink.symlink_to(work)
+    with pytest.raises(ValueError, match="symlink_workspace_root"):
+        tell.workspace_files(symlink)
+
+    run_git = tell.transfer_git
+
+    def conflicted(cwd, *args, **kwargs):
+        if args == ("ls-files", "-u"):
+            return SimpleNamespace(stdout=b"unmerged")
+        return run_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(tell, "transfer_git", conflicted)
+    assert "unmerged_index" in tell.preflight_workspace(target, [], {}, tell.Transcripts())["blockers"]
+    monkeypatch.setattr(tell, "transfer_git", run_git)
+    (work / ".gitmodules").unlink()
+    monkeypatch.setattr(tell, "MAX_TRANSFER_BYTES", 1)
+    assert "git_bundle_over_128_mib" in tell.preflight_workspace(
+        target, [], {}, tell.Transcripts())["blockers"]
+
+
+def test_file_count_and_regular_json_boundaries(monkeypatch, tmp_path):
+    workspace = tmp_path / "many"
+    workspace.mkdir()
+    monkeypatch.setattr(tell, "MAX_TRANSFER_FILES", 2)
+    for name in ("a", "b", "c"):
+        (workspace / name).touch()
+    result = tell.preflight_workspace(window(1, workspace, "Many"), [], {}, tell.Transcripts())
+    assert result["blockers"] == ["file_count_over_20000"]
+    path = tmp_path / "manifest"
+    original = tmp_path / "original"
+    original.write_text("{}")
+    path.symlink_to(original)
+    with pytest.raises((OSError, ValueError)):
+        tell.bounded_json(path, 10)
+    with pytest.raises((OSError, ValueError)):
+        tell.write_manifest(path, {"new": True})
+    assert original.read_text() == "{}"
+    with pytest.raises(ValueError):
+        tell.bounded_json(original, 1)
+
+
+def test_scoped_quiet_filters_agents_and_waits_for_cwd_writer(monkeypatch, tmp_path):
+    target_dir = tmp_path / "target"
+    source_dir = tmp_path / "unrelated"
+    target_dir.mkdir()
+    source_dir.mkdir()
+    lead_window = window(1, target_dir, "LEAD repo")
+    unrelated = window(2, source_dir, "LEAD elsewhere")
+    lead = transfer_agent(2, lead_window)
+    worker = transfer_agent(5, lead_window, status="running", labels={"ade.lead": LEAD})
+    stranger = transfer_agent(8, unrelated, status="running")
+    clock = Clock()
+    client = TransferDaemon("source", [lead_window, unrelated], [lead, worker, stranger])
+    session = monitor(client, clock, ("quiet", "--lead", LEAD))
+    sent = []
+
+    def send(*args):
+        sent.append(args)
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    checks = []
+
+    def writers(windows):
+        assert windows == [lead_window]
+        checks.append(clock.now)
+        return {"complete": clock.now >= 4, "active": [{"pid": 101}] if clock.now < 4 else []}
+
+    monkeypatch.setattr(tell, "writer_status", writers)
+
+    def tick(now):
+        if now == 1:
+            worker["status"] = "idle"
+            client.timeline[LEAD] = [{"type": "assistant_message",
+                                      "text": session.ack_text(session.deliveries[0].message_id)}]
+
+    clock.on_tick = tick
+    assert perform(session, tmp_path) == 0
+    assert checks[-1] == 4
+    assert [entry[1] for entry in sent] == [LEAD]
+    assert REMOTE not in sent[0][2]
+    assert json.loads((tmp_path / tell.LATEST).read_text())["complete"]
+
+
+def test_writer_cwd_detection_partial_and_outside(monkeypatch, tmp_path):
+    target = tmp_path / "target"
+    outside = tmp_path / "target-other"
+    child = target / "child"
+    child.mkdir(parents=True)
+    outside.mkdir()
+    processes = {
+        20: tell.Process(20, 1, "bgrun"), 21: tell.Process(21, 20, "python"),
+        22: tell.Process(22, 1, "ninja"), 23: tell.Process(23, 1, "shell"),
+    }
+
+    def lsof(argv, **kwargs):
+        assert "20,21,22" in argv
+        return SimpleNamespace(
+            stdout=f"p20\0\nn{outside}\0\np21\0\nn{child}\0\n".encode(),
+            stderr=b"permission denied", returncode=1,
+        )
+
+    monkeypatch.setattr(tell.subprocess, "run", lsof)
+    monkeypatch.setattr(tell.os, "kill", lambda pid, signal: None)
+    result = tell.writer_status([window(1, target, "LEAD repo")], processes)
+    assert result["active"] == [{"pid": 21, "process": "python", "cwd": str(child.resolve())}]
+    assert result["unknown_pids"] == [22]
+    assert not result["complete"]
+    assert "lsof" in result["error"]
+
+
+def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
+    source_paths = [tmp_path / name for name in ("source-lead", "source-worker", "source-other")]
+    for path in source_paths:
+        path.mkdir()
+    src = [window(n, path, f"{box} repo") for n, path, box in zip(
+        (1, 2, 3), source_paths, ("LEAD", "WORKERS", "OTHER"), strict=True)]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    worker = transfer_agent(5, src[1], labels={"ade.lead": LEAD, "secret-label": "preserve-me"})
+    archived = transfer_agent(6, src[2], labels={"ade.box": "OTHER", "ade.lead": LEAD}, archivedAt="archived")
+    agents = [lead, worker, archived]
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    nats_config(tmp_path, monkeypatch, [WORKER])
+    registry = tmp_path / "enrolled_registry.json"
+    data = json.loads(registry.read_text())
+    data["roles"]["role"]["owner"]["agent"] = LEAD
+    registry.write_text(json.dumps(data))
+    records(tmp_path, "source", *agents)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD),
+                                  TransferDaemon("source", src, agents))
+    assert "preserve-me" not in json.dumps(manifest)
+
+    destination = tmp_path / "destination-store"
+    destination.mkdir()
+    monkeypatch.setenv("PASEO_HOME", str(destination))
+    dst, imported = [], []
+    for i, (source, info) in enumerate(zip(agents, manifest["workspaces"], strict=True), 10):
+        cwd = Path(info["destination_cwd"])
+        cwd.mkdir(parents=True)
+        w = window(i, cwd, src[i - 10]["title"])
+        dst.append(w)
+        imported.append(source | {"id": ident(i + 20), "workspaceId": w["workspaceId"],
+                                  "labels": dict(source["labels"])})
+    records(destination, "destination", *imported)
+    incoming = [
+        {"id": w["workspaceId"], "workspaceDirectory": w["cwd"], "workspaceKind": "local_checkout",
+         "name": w["title"], "pinnedAt": None} for w in dst
+    ]
+    client = TransferDaemon("destination", incoming, imported)
+    sent = []
+    monkeypatch.setattr(tell, "queue_message", lambda *args: sent.append(args) or "queued")
+    args = tell.parse_args(["transfer-rebind", "--source-manifest", str(tmp_path / "plan.json"),
+                            "--dest-server", "destination"])
+    dry = tell.transfer_rebind(args, client, "")
+    assert not dry["blockers"]
+    assert dry["lead_ids"] == {LEAD: imported[0]["id"]}
+    assert dry["coordination_actions"][0]["command"] == ["ade-coord", "handoff", "transfer"]
+    assert dry["coordination_actions"][0]["next_owner"]["agent"] == imported[0]["id"]
+    assert not (client.patches or client.pins or sent)
+    args.apply = True
+    actual = tell.transfer_rebind(args, client, "")
+    assert not actual["blockers"]
+    assert client.pins == [dst[0]["workspaceId"], dst[2]["workspaceId"]]
+    assert imported[1]["labels"] == {
+        "ade.lead": imported[0]["id"], "ade.transferred_from": f"source:{WORKER}",
+        "secret-label": "preserve-me",
+    }
+    assert imported[2]["labels"]["ade.lead"] == imported[0]["id"]
+    assert len(sent) == 1 and sent[0][1] == imported[0]["id"]
+    assert all(w["workspaceId"] in sent[0][2] for w in dst)
+    assert "preserve-me" not in sent[0][2]
+    records(destination, "destination", *imported)
+    assert not tell.transfer_rebind(args, client, "")["blockers"]
+    assert len(sent) == 1
+    with pytest.raises(ValueError, match="destination host"):
+        tell.transfer_rebind(args, TransferDaemon("source", dst, imported), "")
+
+
+def test_native_transcripts_include_saved_claude_subagents_and_archived_codex(monkeypatch, tmp_path):
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    workspace = window(1, cwd, "LEAD repo")
+    ca = transfer_agent(2, workspace, provider="claude")
+    co = transfer_agent(3, workspace)
+    claude_session = tell.persisted_session(ca)
+    project = claude / "projects" / tell.claude_project(str(cwd))
+    subagents = project / claude_session / "subagents"
+    subagents.mkdir(parents=True)
+    (project / f"{claude_session}.jsonl").write_bytes(b"ab")
+    (subagents / "subagent.jsonl").write_bytes(b"abc")
+    rollout = codex / "archived_sessions" / f"rollout-{tell.persisted_session(co)}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_bytes(b"abcd")
+    result = tell.preflight_workspace(workspace, [ca, co], {}, tell.Transcripts())
+    assert result["classification"] == tell.READY
+    assert result["transcript_bytes"] == 9
+    monkeypatch.setattr(tell, "MAX_TRANSFER_BYTES", 8)
+    result = tell.preflight_workspace(workspace, [ca, co], {}, tell.Transcripts())
+    assert result["classification"] == tell.HANDOFF
+    assert "transcripts_over_128_mib" in result["blockers"]
+
+
+def test_transfer_plan_ignores_display_names_for_selection_and_box(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    real_dir = tmp_path / "real"
+    other_dir = tmp_path / "other"
+    watch_dir = tmp_path / "watch"
+    for directory in (real_dir, other_dir, watch_dir):
+        directory.mkdir()
+    w_real = window(1, real_dir, "OTHER wrong-repo")
+    w_other = window(2, other_dir, "LEAD real-repo")
+    w_watch = window(3, watch_dir, "Custom Watcher")
+    agents = [
+        transfer_agent(2, w_real, labels={"ade.box": "LEAD", "ade.repo": "real-repo"}),
+        transfer_agent(3, w_other, labels={"ade.box": "WORKER", "ade.repo": "other-repo"}),
+        transfer_agent(4, w_watch, labels={"ade.role": "watch-all", "ade.repo": "real-repo"}),
+    ]
+    records(tmp_path, "source", *agents)
+    client = TransferDaemon("source", [w_real, w_other, w_watch], agents)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--repo", "real-repo"), client)
+    assert [w["source_workspace_id"] for w in manifest["workspaces"]] == [w_real["workspaceId"]]
+    assert manifest["workspaces"][0]["box"] == "LEAD"
+    assert manifest["workspaces"][0]["repo"] == "real-repo"
+    with pytest.raises(ValueError, match="no eligible workspace matched the transfer selection"):
+        tell.transfer_plan(plan_args(tmp_path, "--repo", "wrong-repo"), client)
+
+
+def test_scoped_quiet_excludes_active_caller_in_scope(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    lead_window = window(1, target_dir, "LEAD repo")
+    caller_lead = transfer_agent(1, lead_window, status="running", labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    worker = transfer_agent(5, lead_window, status="running", labels={"ade.lead": CALLER})
+    clock = Clock()
+    client = TransferDaemon("source", [lead_window], [caller_lead, worker])
+    session = monitor(client, clock, ("quiet", "--lead", CALLER))
+    monkeypatch.setattr(tell, "writer_status", lambda windows: {"complete": True, "active": []})
+
+    def tick(now):
+        if now == 1:
+            worker["status"] = "idle"
+
+    clock.on_tick = tick
+    assert perform(session, tmp_path) == 0
+    report = json.loads((tmp_path / tell.LATEST).read_text())
+    assert report["complete"] is True
+    assert report["running"] == []
+
+
+def test_unscoped_quiet_notifies_idle_owner_for_absent_assigned_worker(monkeypatch, tmp_path):
+    nats_config(tmp_path, monkeypatch, [WORKER])
+    client = Daemon(row(CALLER), row(SECOND, "idle"))
+    session = monitor(client, command=("quiet",))
+    sent = []
+    monkeypatch.setattr(tell, "queue_message", lambda *args: sent.append(args) or "queued")
+    session.refresh()
+    session.deliver()
+    assert SECOND in session.required
+    assert [entry[1] for entry in sent] == [SECOND]
+
+
+def test_scoped_quiet_reads_persisted_archived_intermediate_for_writer_windows(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    lead_dir = tmp_path / "lead"
+    arch_dir = tmp_path / "archived"
+    child_dir = tmp_path / "child"
+    for directory in (lead_dir, arch_dir, child_dir):
+        directory.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_arch = window(2, arch_dir, "WORKERS repo")
+    w_child = window(3, child_dir, "child-wt")
+    lead = transfer_agent(2, w_lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    archived_mid = transfer_agent(3, w_arch, archivedAt="archived", labels={"ade.lead": LEAD})
+    child = transfer_agent(5, w_child, status="idle", labels={"paseo.parent-agent-id": SECOND})
+    records(tmp_path, "source", lead, archived_mid, child)
+    client = TransferDaemon("source", [w_lead, w_arch, w_child], [lead, child])
+    session = monitor(client, command=("quiet", "--lead", LEAD))
+    session.refresh()
+    assert w_child["workspaceId"] in {w["workspaceId"] for w in session.writer_windows}
+    assert SECOND not in session.running
+    assert SECOND not in session.required
+
+
+def test_transfer_plan_excludes_unselected_roles_and_rebind_blocks_unmapped_role(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    lead_dir = tmp_path / "lead"
+    archived_dir = tmp_path / "archived-role-ws"
+    lead_dir.mkdir()
+    archived_dir.mkdir()
+    w_lead = window(1, lead_dir, "LEAD repo")
+    w_missing = window(2, archived_dir, "Archived Role WS")
+    lead = transfer_agent(2, w_lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    role_owner = transfer_agent(3, w_missing, labels={"ade.lead": LEAD})
+    reg_path = nats_config(tmp_path, monkeypatch, [WORKER])
+    cfg_path = tmp_path / "coord.json"
+    cfg_data = json.loads(cfg_path.read_text())
+    cfg_data["identity"]["server"] = "source"
+    cfg_path.write_text(json.dumps(cfg_data))
+    reg_data = json.loads(reg_path.read_text())
+    reg_data["identity"]["server"] = "source"
+    reg_data["roles"]["role"]["owner"]["server"] = "source"
+    reg_path.write_text(json.dumps(reg_data))
+    records(tmp_path, "source", lead, role_owner)
+    client = TransferDaemon("source", [w_lead], [lead])
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD), client)
+    assert manifest["coordination_roles"] == []
+    assert [r["role_id"] for r in manifest["excluded_coordination_roles"]] == ["role"]
+    assert not manifest["eligible_for_native_set"]
+    manifest["coordination_roles"] = manifest["excluded_coordination_roles"]
+    dest_store = tmp_path / "dest-store"
+    dest_store.mkdir()
+    monkeypatch.setenv("PASEO_HOME", str(dest_store))
+    cwd = Path(manifest["workspaces"][0]["destination_cwd"])
+    cwd.mkdir(parents=True)
+    dst_w = window(10, cwd, "LEAD repo")
+    dst_lead = lead | {"id": ident(30), "workspaceId": dst_w["workspaceId"]}
+    records(dest_store, "destination", dst_lead)
+    incoming = [{"id": dst_w["workspaceId"], "workspaceDirectory": dst_w["cwd"],
+                 "workspaceKind": "local_checkout", "name": dst_w["title"], "pinnedAt": None}]
+    rebind = tell.plan_rebind(SimpleNamespace(apply=False, dest_server="destination"),
+                              TransferDaemon("destination", incoming, [dst_lead]), manifest)
+    assert "coordination role owner has no matched destination agent" in [
+        b.get("reason") for b in rebind["blockers"]
+    ]
+
+
+def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    src_lead_dir = tmp_path / "src-lead"
+    src_child_dir = tmp_path / "src-child"
+    src_lead_dir.mkdir()
+    src_child_dir.mkdir()
+    src = [window(1, src_lead_dir, "LEAD repo"), window(2, src_child_dir, "WORKERS repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    child = transfer_agent(5, src[1], labels={"paseo.parent-agent-id": LEAD})
+    records(tmp_path, "source", lead, child)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD), TransferDaemon("source", src, [lead, child]))
+
+    destination = tmp_path / "dest-store"
+    destination.mkdir()
+    monkeypatch.setenv("PASEO_HOME", str(destination))
+    dst, imported = [], []
+    for i, (source, info) in enumerate(zip((lead, child), manifest["workspaces"], strict=True), 10):
+        cwd = Path(info["destination_cwd"])
+        cwd.mkdir(parents=True)
+        w = window(i, cwd, src[i - 10]["title"])
+        dst.append(w)
+        imported.append(source | {"id": ident(i + 20), "workspaceId": w["workspaceId"],
+                                  "labels": dict(source["labels"])})
+    records(destination, "destination", *imported)
+    incoming = [
+        {"id": w["workspaceId"], "workspaceDirectory": w["cwd"], "workspaceKind": "local_checkout",
+         "name": w["title"], "pinnedAt": None} for w in dst
+    ]
+    client = TransferDaemon("destination", incoming, imported)
+    sent = []
+    monkeypatch.setattr(tell, "queue_message", lambda *args: sent.append(args) or "queued")
+    args = tell.parse_args(["transfer-rebind", "--source-manifest", str(tmp_path / "plan.json"),
+                            "--dest-server", "destination", "--apply"])
+    first = tell.transfer_rebind(args, client, "")
+    assert not first["blockers"]
+    assert imported[1]["labels"]["ade.lead"] == imported[0]["id"]
+    assert imported[1]["labels"]["paseo.parent-agent-id"] == imported[0]["id"]
+    assert len(sent) == 1
+    records(destination, "destination", *imported)
+    assert not tell.transfer_rebind(args, client, "")["blockers"]
+
+    imported[1]["labels"]["paseo.parent-agent-id"] = ident(999)
+    records(destination, "destination", *imported)
+    conflict = tell.transfer_rebind(args, client, "")
+    assert "destination label conflicts with recorded provenance" in [b.get("reason") for b in conflict["blockers"]]
+    imported[1]["labels"]["paseo.parent-agent-id"] = imported[0]["id"]
+    records(destination, "destination", *imported)
+
+    receipt = destination / "ade-transfer-orientations" / f"{imported[0]['id']}.json"
+    receipt.write_text('{"status":"pending"}\n')
+    blocked = tell.transfer_rebind(args, client, "")
+    assert blocked["applied"]["orientation"] == [{"agent_id": imported[0]["id"], "status": "previous orientation outcome unknown"}]
+    assert "--reconcile-unsent-orientation" in blocked["blockers"][0]["recovery"]
+
+    reconcile_args = tell.parse_args([
+        "transfer-rebind", "--source-manifest", str(tmp_path / "plan.json"),
+        "--dest-server", "destination", "--apply", "--reconcile-unsent-orientation", imported[0]["id"],
+    ])
+    recovered = tell.transfer_rebind(reconcile_args, client, "")
+    assert not recovered["blockers"]
+    assert recovered["applied"]["orientation"] == [{"agent_id": imported[0]["id"], "status": "queued"}]
+    assert len(sent) == 2
+    assert not tell.transfer_rebind(reconcile_args, client, "")["blockers"]
+    assert len(sent) == 2

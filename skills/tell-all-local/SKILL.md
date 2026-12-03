@@ -1,10 +1,10 @@
 ---
 name: tell-all-local
-description: Broadcast a message through local Paseo leads or gracefully quiesce active work.
-Solves: Drain local agent work without replacing running turns or spending model tokens while waiting.
+description: Broadcast through Paseo leads, quiesce work, and plan or rebind cross-host workspace transfers.
+Solves: Drain local work and preserve reporting relationships during cross-host Paseo workspace transfers.
 ---
 
-# Tell all local agents
+# Local broadcasts and workspace transfers
 
 - `/tell-all-local quiet [reason]` runs `ade-tell-all-local quiet [--reason TEXT]`.
   Ask owning leads and unowned agents to finish their current coherent unit,
@@ -51,3 +51,106 @@ its current state, offer applicable choices, and put the recommendation first.
 
 A follow-up wait should check existing sends before attempting another
 broadcast. Read-only previews and status checks are safe during that wait.
+
+## Five-phase orderly set transfer
+
+### 1. Plan and preflight on the source
+
+Run `ade-tell-all-local transfer-plan --lead LEAD_ID --dest-server SERVER_ID
+--dest-root /absolute/destination/root --output transfer.json --json`.
+Repeat `--lead` for multiple chains. Use repeatable `--repo` or `--all` to plan
+a wider set. Use the server ID from `paseo host ls --json`. The manifest
+contains workspace paths, titles and session IDs. Carry this private file to
+the destination over an authenticated channel.
+
+The plan follows reporting labels and parent IDs, completed lead successions,
+NATS assignments and role claims, and the registered workspace boxes. The
+transfer unit is the entire workspace, including archived agents. Review each
+row's `blockers`. Exit `2` means at least one workspace needs remediation or
+handoff. After draining active agents, regenerate the manifest. Unsupported
+providers, absent or invalid native session IDs and missing transcripts require
+an acknowledged cross-host [self-handoff](../self-handoff/SKILL.md) or
+`paseo-handoff` (`~/.agents/skills/paseo-handoff/SKILL.md`). Push the Git branch and use
+`create_workspace` and `create_agent` on the verified destination server for
+that handoff. Archived records require explicit operator approval before
+deletion.
+
+The preflight checks protected and symlink roots, Git subdirectories,
+submodules and unmerged indexes, and Transfer's 128 MiB and 20,000-file caps.
+Use Copy throughout a coordinated set. A worktree with Git-ignored files
+requires Copy. Home and its ancestors and `WATCH all` are excluded. Plan a
+separate acknowledged migration of the standing `WATCH all` when retiring the
+primary host and verify the replacement watcher before retiring the old one.
+
+### 2. Quiesce the selected leads and drain writers
+
+From outside the selected chains, run `ade-tell-all-local quiet --lead LEAD_ID`
+with each lead ID. `plan --quiet` previews the same scope and
+`run --message TEXT` accepts the same repeatable `--lead` option. Quiescence
+waits for acknowledgements, zero running, starting or initializing agents
+in scope, and zero detected build writers with a cwd in the selected workspaces.
+Restricted or partial `ps` or `lsof` evidence keeps the report incomplete.
+If Report 3/3 times out, use [steps](../steps/SKILL.md) with the agent and writer
+diagnostics. Keep dispatch paused and rerun Phase 1 before copying. A shared
+workspace can still contain an active agent outside the requested reporting scope.
+
+### 3. Copy the workspaces in manifest order and verify them
+
+Use `⌘K` or `Ctrl+K` → **Transfer a workspace**. For Connected mode, verify
+both hosts have Transfer 1.2.0 or newer and select the intended server ID.
+`transfer_list_hosts` is read-only. Use the manifest's `destination_cwd` for
+each Copy in order **LEAD → WORKERS and individual worktrees → OTHER**. Keep
+Paseo open and avoid reloading the app or plugin. Check `transfer_run_status`
+for SSH runs and the app's transfer status for Connected runs.
+
+For every copy, require `verified: true`, the expected destination cwd, Git
+`HEAD` where applicable, and the expected imported native session count.
+Check both hosts if a transfer is interrupted or leaves a partial destination.
+For workspaces routed through a handoff, verify the acknowledged handoff
+separately. Native rebinding (`transfer-rebind`) requires a fully native
+manifest (`eligible_for_native_set: true`); confirming a manual handoff does
+not satisfy native session matching in `transfer.json`. For a mixed set where a
+workspace needs a cross-host handoff, copy and rebind only a native subset (or
+exclude and retire the non-native workspace before `transfer-plan`), complete
+the acknowledged `/paseo-handoff` or `/self-handoff` on the destination host,
+set `ade.lead` to the rebound destination lead UUID, and verify reporting links
+with `paseo agent inspect NEW_AGENT_ID --json` before Phase 5.
+
+### 4. Rebind on the destination
+
+Run `ade-tell-all-local transfer-rebind --source-manifest transfer.json
+--dest-server SERVER_ID --json` on the destination host with its local
+`PASEO_HOME`. The client verifies the daemon server ID and the local record
+store before reading persistence IDs. A source-host loopback daemon, even one
+that lists connected hosts, cannot supply the destination's local agent records.
+The dry-run lists the identity map, label patches, pin targets, orientation
+messages, and source-controller actions.
+
+After verifying the full Copy set, repeat with `--apply`. The command patches
+`ade.lead`, remaps in-set `paseo.parent-agent-id` labels, and stamps
+`ade.transferred_from`, preserves unrelated labels, pins LEAD and eligible OTHER
+workspaces, and queues one orientation message per selected lead. A queue
+receipt records acceptance. If a crash leaves a `pending` receipt in
+`$PASEO_HOME/ade-transfer-orientations/DEST_LEAD_ID.json` without sending,
+inspect the destination lead's timeline first; only if confirmed unsent, rerun
+`transfer-rebind --apply --reconcile-unsent-orientation DEST_LEAD_ID` (accepted
+receipts stay protected against duplicate sends). Keep WORKERS and individual
+worktrees unpinned by this procedure.
+
+Restore ignored `.env` via sudo-secretspec, dependencies, provider and MCP
+configuration, and applicable cron, launchd and Paseo schedules on the
+destination. Review the emitted `ade-coord handoff transfer` actions with
+the source controller. The controller supplies the enrolled destination host
+identity, attempt ID and checkpoint, and uses the [NATS handoff
+procedure](../../docs/nats-coordination.md) to prove source claim release and
+retirement before ownership changes. Keep dispatch paused until that proof
+and destination ownership are verified.
+
+### 5. Retire the source after the entire set verifies
+
+Verify the destination lineage, pins, orientation and applicable NATS
+ownership. Retire source agents and archive source workspaces through normal
+Paseo lifecycle commands, without `--force`. For enrolled roles the source
+controller performs and verifies retirement in the NATS handoff sequence.
+Recheck both hosts for outstanding writers, permissions and claims before
+resuming destination dispatch.
