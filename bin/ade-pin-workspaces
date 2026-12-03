@@ -3,9 +3,9 @@
 
   ade-pin-workspaces pin [--check]
 
-Skips background, archiving, archived, WORKER/WORKERS, and RETIRED windows
-(identified from structured registry boxes including legacy ID-only entries,
-persisted worker/child agent records, and fail-closed ADE worker/retired titles).
+Skips background, archiving, archived, and WORKER windows (identified from
+structured registry boxes including legacy ID-only entries and persisted
+worker/child agent records; display titles are never used as metadata).
 Already pinned windows are left alone. --check (or --dry-run) reports targets
 without writing. --unpin selects eligible windows that are already pinned.
 
@@ -64,8 +64,6 @@ def pin_legacy(args: list[str]) -> int:
         return 1
 
 
-WORKER_TITLE_PREFIXES = ("WORKER ", "WORKERS ", "workers ", "RETIRED ")
-WORKER_TITLE_EXACT = frozenset(("WORKER", "WORKERS", "RETIRED"))
 MAX_AGENT_RECORD_BYTES = 262_144
 
 
@@ -82,11 +80,12 @@ def _is_worker_agent_record(record: dict) -> bool:
     box = labels.get("ade.box")
     if isinstance(box, str):
         upper = box.strip().upper()
-        if upper == "LEAD":
+        if upper in ("LEAD", "OTHER"):
             return False
         if upper == "WORKER":
             return True
-    if labels.get("ade.placement") == "main":
+    placement = labels.get("ade.placement")
+    if isinstance(placement, str) and placement.strip().lower() in ("main", "other"):
         return False
     if wsn.is_watcher_role(labels.get("ade.role")):
         return False
@@ -159,8 +158,8 @@ def is_excluded_workspace(
     registered: dict[str, dict],
     agent_classes: dict[str, str] | None = None,
 ) -> bool:
-    """Never pin worker or retired workspaces: check registry box (including legacy ID-only entries),
-    persisted agent worker/child labels, and fail-closed WORKER/WORKERS/RETIRED display titles."""
+    """Never pin worker or retired workspaces: check structured registry boxes
+    (including legacy ID-only entries) and persisted worker/child agent records."""
     wid = workspace.get("id") or workspace.get("workspaceId")
     if isinstance(wid, str) and wid in registered:
         meta = registered.get(wid)
@@ -175,8 +174,7 @@ def is_excluded_workspace(
             return True
         if agent_cls == "NON_WORKER":
             return False
-    name = effective_name(workspace).strip()
-    return name in WORKER_TITLE_EXACT or name.startswith(WORKER_TITLE_PREFIXES)
+    return False
 
 
 class PinUnavailable(pc.DaemonError):

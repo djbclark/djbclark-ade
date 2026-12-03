@@ -134,8 +134,6 @@ function loadRegisteredBoxes() {
   return out;
 }
 
-const WORKER_TITLE_PREFIXES = ["WORKER ", "WORKERS ", "workers ", "RETIRED "];
-const WORKER_TITLE_EXACT = new Set(["WORKER", "WORKERS", "RETIRED"]);
 const WATCHER_ROLES = new Set(["watch-all", "watcher", "load-watch", "load_watch", "load-watcher", "controller", "operator"]);
 const MAX_AGENT_RECORD_BYTES = 262_144;
 
@@ -143,10 +141,13 @@ function isWorkerAgentRecord(rec) {
   const labels = rec && typeof rec.labels === "object" && rec.labels && !Array.isArray(rec.labels) ? rec.labels : {};
   if (typeof labels["ade.box"] === "string") {
     const upper = labels["ade.box"].trim().toUpperCase();
-    if (upper === "LEAD") return false;
+    if (upper === "LEAD" || upper === "OTHER") return false;
     if (upper === "WORKER") return true;
   }
-  if (labels["ade.placement"] === "main") return false;
+  if (typeof labels["ade.placement"] === "string") {
+    const placement = labels["ade.placement"].trim().toLowerCase();
+    if (placement === "main" || placement === "other") return false;
+  }
   if (typeof labels["ade.role"] === "string" && WATCHER_ROLES.has(labels["ade.role"].trim().toLowerCase())) return false;
   if (labels["ade.lead"] || labels["paseo.parent-agent-id"] || rec.parentAgentId) return true;
   if (labels["baton-writer"] || labels["herald.role"]) return true;
@@ -218,8 +219,7 @@ function isExcluded(w, boxes, agentClasses) {
   if (typeof wid === "string" && agentClasses?.has(wid)) {
     return agentClasses.get(wid) === "WORKER";
   }
-  const name = effectiveName(w).trim();
-  return WORKER_TITLE_EXACT.has(name) || WORKER_TITLE_PREFIXES.some((prefix) => name.startsWith(prefix));
+  return false;
 }
 
 let client;
