@@ -67,8 +67,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_request_archive import coordination_archive_reason, read_regular_json  # noqa: E402
+
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-RETIRED_PREFIX = "RETIRED "  # legacy-only display fallback for pre-2026-11-25 tabs (never inter-agent metadata)
 RETIRED_LABEL = "ade.retired"
 RETIRED_TO_LABEL = "ade.retired_to"
 DEFAULT_MIN_IDLE = 120.0
@@ -548,6 +550,13 @@ def evaluate_inspect(
     }, None
 
 
+def cascade_records(rows):
+    """Include hidden agents that are absent from the foreground listing."""
+    yield from rows
+    for path in (default_paseo_home() / "agents").glob("*/*.json"):
+        yield read_regular_json(path)
+
+
 def run_sweep(
     *,
     apply_: bool,
@@ -653,6 +662,10 @@ def run_sweep(
                 continue
 
             if not apply_:
+                reason = coordination_archive_reason(aid, cascade_records(rows))
+                if reason:
+                    summary["skipped"].append({"id": aid, "reason": reason})
+                    continue
                 summary["selected"].append(item)
                 dry_selected.add(aid.lower())
                 continue
@@ -695,6 +708,10 @@ def run_sweep(
                 summary["skipped"].append({"id": aid, "reason": "has-children"})
                 continue
 
+            reason = coordination_archive_reason(aid, cascade_records(fresh_rows))
+            if reason:
+                summary["skipped"].append({"id": aid, "reason": reason})
+                continue
             summary["selected"].append(item)
 
             arc_rc, _arc_data, arc_err = run_paseo_json(
@@ -794,6 +811,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             suffix = f", {len(summary['errors'])} errors" if summary["errors"] else ""
             print(f"would archive {len(summary['selected'])} retired agents (skipped {len(summary['skipped'])}{suffix})")
+        for skipped in summary["skipped"]:
+            if skipped["reason"].startswith("NATS "):
+                print(f"ade-archive-retired: {skipped['id']}: {skipped['reason']}", file=sys.stderr)
         for err in summary["errors"]:
             prefix = f"{err['id']}: " if err.get("id") else ""
             print(f"ade-archive-retired: {prefix}{err.get('what', '')}", file=sys.stderr)

@@ -95,7 +95,7 @@ def _build_request_parser() -> argparse.ArgumentParser:
 
 
 def _build_sweep_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ade-request-archive sweep", description="Observe or fulfill pending archive requests.")
+    p = argparse.ArgumentParser(prog="ade-request-archive sweep", description="Observe or fulfill pending archive requests after verifying coordination state.")
     p.add_argument("--apply", action="store_true", help="actually run non-forced `paseo agent archive` and update records (default: observe-only)")
     p.add_argument("--all", action="store_true", dest="all_requests", help="process pending requests regardless of target_id (for the standing watch lead)")
     _add_common_args(p)
