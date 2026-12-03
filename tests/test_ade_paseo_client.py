@@ -695,6 +695,57 @@ def test_discover_daemon_target_from_config_and_env(tmp_path: Path) -> None:
     assert (t_env.kind, t_env.socket_path) == ("unix", "/tmp/override.sock")
 
 
+@pytest.mark.parametrize("listen", ["127.0.0.1:7263", "unix:///tmp/paseo.sock"])
+def test_discover_daemon_target_prefers_live_pid_file(tmp_path, listen):
+    (tmp_path / "paseo.pid").write_text(json.dumps({"pid": os.getpid(), "listen": listen}))
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}) == pc._parse_listen_string(listen)
+    env = {"ADE_PASEO_URL": "http://127.0.0.1:8124"}
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env=env).port == 8124
+    assert pc.discover_daemon_target("http://127.0.0.1:8125", paseo_home=tmp_path, env=env).port == 8125
+
+
+@pytest.mark.parametrize("error,expected_port", [(ProcessLookupError, 8123), (PermissionError, 7263)])
+def test_discover_daemon_target_pid_liveness(tmp_path, monkeypatch, error, expected_port):
+    (tmp_path / "paseo.pid").write_text(json.dumps({"pid": 42, "listen": "127.0.0.1:7263"}))
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+
+    def kill(pid, signal):
+        assert (pid, signal) == (42, 0)
+        raise error
+
+    monkeypatch.setattr(pc.os, "kill", kill)
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == expected_port
+
+
+@pytest.mark.parametrize("contents", [
+    "not-json",
+    "[]",
+    '{"pid": true, "listen": "127.0.0.1:7263"}',
+    '{"pid": 0, "listen": "127.0.0.1:7263"}',
+    '{"pid": -1, "listen": "127.0.0.1:7263"}',
+    '{"pid": 9999999999999999999999, "listen": "127.0.0.1:7263"}',
+])
+def test_discover_daemon_target_ignores_malformed_pid_file(tmp_path, contents):
+    (tmp_path / "paseo.pid").write_text(contents)
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "0.0.0.0:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}) == pc._parse_listen_string(pc.DEFAULT_LISTEN)
+
+
+def test_discover_daemon_target_ignores_symlink_and_non_loopback_pid_file(tmp_path):
+    pid_file = tmp_path / "paseo.pid"
+    real_file = tmp_path / "other.pid"
+    real_file.write_text(json.dumps({"pid": os.getpid(), "listen": "127.0.0.1:7263"}))
+    pid_file.symlink_to(real_file)
+    (tmp_path / "config.json").write_text(json.dumps({"daemon": {"listen": "127.0.0.1:8123"}}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
+    pid_file.unlink()
+    pid_file.write_text(json.dumps({"pid": os.getpid(), "listen": "0.0.0.0:7263"}))
+    assert pc.discover_daemon_target(paseo_home=tmp_path, env={}).port == 8123
+
+
 def test_read_local_auth_ignores_symlinks_and_never_leaks_secret(tmp_path: Path) -> None:
     paseo_home = tmp_path / ".paseo"
     paseo_home.mkdir()

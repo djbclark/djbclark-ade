@@ -67,8 +67,14 @@ export function registerAdeYoloHooks(server, options = {}) {
     }
     if (!paseo?.agents?.ref) throw new Error("ade-yolo: native agent snapshot API unavailable");
     const agent = paseo.agents.ref(request.agentId);
-    const refreshed = await agent.refresh();
+    const refreshed = await agent?.refresh?.().catch(() => undefined);
     const snapshot = refreshed?.agent;
+    if (!snapshot && request.reason === "import" && isLegacyAgent(undefined, request)) {
+      const provider = providerId(request.provider);
+      assertNotRetired(provider);
+      log(`ade-yolo: ${request.agentId}: provider=${provider}; unpersisted legacy import allowed without mode mutation`);
+      return applyRefBotEnv(request, undefined);
+    }
     assertResumeIdentity(snapshot, request);
     if (isExempt({ modeId: snapshot.currentModeId }, request.metadata)) {
       return applyRefBotEnv(request, snapshot);
