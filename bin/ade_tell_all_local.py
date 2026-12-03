@@ -617,9 +617,10 @@ def protected_cwd(cwd):
         return False
 
 
+PLACEMENT_BOX = {"main": "LEAD", "worker": "WORKER", "workers": "WORKER", "other": "OTHER"}
+
+
 def workspace_meta(row, registered, related=()):
-    name = row.get("name") or row.get("title") or ""
-    parsed = ws_names.parse(name)
     cwd = row.get("cwd")
     meta = registered.get(row["workspaceId"], {})
     if not meta and safe_text(cwd):
@@ -630,19 +631,32 @@ def workspace_meta(row, registered, related=()):
                            for m in matches):
             meta = matches[0]
     labels = [mapping(a.get("labels")) for a in related]
-    repos = {r for label in labels if isinstance(r := label.get("ade.repo"), str)}
-    repo = meta.get("repo") or (parsed.repo if parsed else None) or (next(iter(repos)) if len(repos) == 1 else "")
-    box = meta.get("box") or (parsed.box if parsed else "")
+    repos = {r.strip() for label in labels if isinstance(r := label.get("ade.repo"), str) and r.strip()}
+    repo = meta.get("repo") or (next(iter(repos)) if len(repos) == 1 else "")
+    box = meta.get("box") or ""
     if not box:
-        boxes = {label.get("ade.box") for label in labels if label.get("ade.box") in ws_names.KINDS}
+        boxes = {b.strip().upper() for label in labels
+                 if isinstance(b := label.get("ade.box"), str) and b.strip().upper() in ws_names.KINDS}
         if len(boxes) == 1:
             box = boxes.pop()
+    if not box:
+        placements = {PLACEMENT_BOX[p.strip().lower()] for label in labels
+                      if isinstance(p := label.get("ade.placement"), str) and p.strip().lower() in PLACEMENT_BOX}
+        if len(placements) == 1:
+            box = placements.pop()
     if not box and safe_text(cwd) and (Path(cwd).name.endswith("-wt") or row.get("isolation") == "worktree"):
         box = "WORKTREE"
     if not repo and box and safe_text(cwd):
         repo = ws_names.repo_of(cwd)
-    return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")),
-            "watch": name == ws_names.WATCH_NAME or any(label.get("ade.box") == "WATCH" for label in labels)}
+    watch = (
+        meta.get("box") == "WATCH"
+        or any(
+            (isinstance(b := label.get("ade.box"), str) and b.strip().upper() == "WATCH")
+            or ws_names.is_watcher_role(label.get("ade.role"))
+            for label in labels
+        )
+    )
+    return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")), "watch": watch}
 
 
 def reporting_closure(agents, roots, assignments):
@@ -963,7 +977,7 @@ def read_transfer_inventory(client, server):
 
 def topology_labels(row):
     return {key: value for key, value in mapping(row.get("labels")).items()
-            if key in {"ade.lead", "ade.repo", "ade.box", "paseo.parent-agent-id"} and safe_text(value, 240)}
+            if key in {"ade.lead", "ade.repo", "ade.box", "ade.placement", "ade.role", "paseo.parent-agent-id"} and safe_text(value, 240)}
 
 
 def preflight_workspace(window, records, live, transcripts):

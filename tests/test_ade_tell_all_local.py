@@ -576,10 +576,10 @@ def test_transfer_plan_reporting_closure_and_order(monkeypatch, tmp_path):
     a = transfer_agent(2, lead, labels={"ade.box": "LEAD", "ade.repo": "repo"})
     b = transfer_agent(3, workers, labels={"ade.lead": OLD})
     c = transfer_agent(5, wt, labels={"paseo.parent-agent-id": SECOND})
-    d = transfer_agent(6, other, parentAgentId=WORKER)
+    d = transfer_agent(6, other, parentAgentId=WORKER, labels={"ade.box": "OTHER", "ade.repo": "repo"})
     nats_worker = transfer_agent(7, other)
     descendant = transfer_agent(8, claim, parentAgentId=LATE)
-    excluded = [transfer_agent(9, watch, labels={"ade.lead": LEAD}),
+    excluded = [transfer_agent(9, watch, labels={"ade.lead": LEAD, "ade.box": "WATCH"}),
                 transfer_agent(10, home_window, labels={"ade.lead": LEAD}),
                 transfer_agent(11, stray)]
     handoff(tmp_path, OLD, LEAD, "archived")
@@ -779,7 +779,7 @@ def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
         (1, 2, 3), source_paths, ("LEAD", "WORKERS", "OTHER"), strict=True)]
     lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
     worker = transfer_agent(5, src[1], labels={"ade.lead": LEAD, "secret-label": "preserve-me"})
-    archived = transfer_agent(6, src[2], labels={"ade.lead": LEAD}, archivedAt="archived")
+    archived = transfer_agent(6, src[2], labels={"ade.box": "OTHER", "ade.lead": LEAD}, archivedAt="archived")
     agents = [lead, worker, archived]
     monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
     nats_config(tmp_path, monkeypatch, [WORKER])
@@ -864,3 +864,32 @@ def test_native_transcripts_include_saved_claude_subagents_and_archived_codex(mo
     result = tell.preflight_workspace(workspace, [ca, co], {}, tell.Transcripts())
     assert result["classification"] == tell.HANDOFF
     assert "transcripts_over_128_mib" in result["blockers"]
+
+
+def test_transfer_plan_ignores_display_names_for_selection_and_box(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(tell.ws_names, "all_registered_windows", lambda: {})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    real_dir = tmp_path / "real"
+    other_dir = tmp_path / "other"
+    watch_dir = tmp_path / "watch"
+    for directory in (real_dir, other_dir, watch_dir):
+        directory.mkdir()
+    w_real = window(1, real_dir, "OTHER wrong-repo")
+    w_other = window(2, other_dir, "LEAD real-repo")
+    w_watch = window(3, watch_dir, "Custom Watcher")
+    agents = [
+        transfer_agent(2, w_real, labels={"ade.box": "LEAD", "ade.repo": "real-repo"}),
+        transfer_agent(3, w_other, labels={"ade.box": "WORKER", "ade.repo": "other-repo"}),
+        transfer_agent(4, w_watch, labels={"ade.role": "watch-all", "ade.repo": "real-repo"}),
+    ]
+    records(tmp_path, "source", *agents)
+    client = TransferDaemon("source", [w_real, w_other, w_watch], agents)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--repo", "real-repo"), client)
+    assert [w["source_workspace_id"] for w in manifest["workspaces"]] == [w_real["workspaceId"]]
+    assert manifest["workspaces"][0]["box"] == "LEAD"
+    assert manifest["workspaces"][0]["repo"] == "real-repo"
+    with pytest.raises(ValueError, match="no eligible workspace matched the transfer selection"):
+        tell.transfer_plan(plan_args(tmp_path, "--repo", "wrong-repo"), client)
