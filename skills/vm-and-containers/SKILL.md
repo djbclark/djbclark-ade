@@ -1,0 +1,58 @@
+---
+name: vm-and-containers
+description: >-
+  Route local and remote VM or container workloads on this machine across Kiri
+  (docker, compose, buildx, Forge, k3s, kiri machine), Apple container CLI
+  (per-container VM isolation, --network none gates, Linux CLI isolation), Tart
+  and Orchard (macOS guests, full systemd/kernel Linux VMs, pristine CoW bases),
+  Hyades (hyades-podman for MIT *.sipb.cloud and remote podman), CI runners
+  (ci-resources), TerminusKira, and Vercel Sandbox. Covers decision order,
+  vmnet bridge ordering, Tailscale route repair, port 80/443 Caddy ownership,
+  and bgrun admission.
+---
+
+# VM and container runtimes: decision guide and coexistence
+
+Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/skill-everywhere`).
+
+## A. Decision order (pick the lightest isolation that solves the task)
+
+1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/ops/site-private-djbclark/bin/bgrun`.
+2. **Everyday Docker, Compose, buildx, k3s, and persistent Ubuntu dev boxes -> [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`):**
+   - `docker` on `bigmac` already points to **Kiri** (`context: kiri`, `~/.kiri/run/docker.sock`).
+   - Best when you want fast (~2.5 ms start) Docker/Compose/buildx/`Forge` builds, `amd64` containers via Rosetta, single-node k3s (`kiri k8s`), or a persistent Ubuntu/systemd Linux machine (`kiri machine`). Single tiny sleeping Linux VM (~15 MB idle RSS).
+3. **Per-container hardware VM boundary, `--network none` offline gates, or isolated Linux CLIs -> [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`apple-container`):**
+   - Each container runs inside its own `Virtualization.framework` microVM (`container` CLI).
+   - Best for root-user offline Linux build/test gates (CFEngine pattern), isolating untrusted builds with `--network none`, or isolating a Linux arm64 CLI with its own host-mounted home dir.
+4. **macOS guests or full Linux VMs with custom kernels, systemd PID 1, or Orchard scheduling -> [`../tart/SKILL.md`](../tart/SKILL.md) (`tart`):**
+   - Full `Virtualization.framework` VMs (`tart` + loopback TLS Orchard).
+   - Required for macOS VMs (`macos-golden-gate-base` CoW clones, `state1-golden`) since Apple Silicon has no nested virt for CI macOS VMs, or Linux VMs needing a full OS boot.
+5. **MIT SIPB `*.sipb.cloud` hosting, `forgejo.mit.edu` OCI pushes, or short remote x86_64 `podman` jobs -> `hyades-podman` (compatibility alias `hyades-docker`):**
+   - Canonical skill in `~/src/sipb-agent-skills/skills/hyades-podman/SKILL.md`.
+   - **Critical trap on `bigmac`:** bare `podman run` / `podman build` uses default remote connection `hyades-podman` (`ssh://root@hyades.mit.edu:47301`), NOT a local VM! Never create extra `podman machine` instances or install `podman-desktop` (only `podman-machine-default` exists for `barnowl` via `podman machine ssh 'podman ...'`).
+6. **Specialized task sandboxes:**
+   - **Harbor 0.2.0 agent evaluations in Apple `container`:** see `~/ops/site-public-djbclark/skills/terminus-kira/SKILL.md` (`terminus-kira`).
+   - **Ephemeral cloud headless Chrome microVMs:** see `~/src/chrome-use/skill-data/vercel-sandbox/SKILL.md` (`vercel-sandbox`).
+
+## B. Quick comparison
+
+| Runtime | Kernel / Isolation | Startup | Default CLI / Context | Best for | Key gotcha |
+|---|---|---|---|---|---|
+| `kiri` | Shared tiny Linux VM (`vsock` + `clone3` namespaces) | ~2.5 ms container (150 ms VM wake) | `docker` (`kiri`), `kiri` | Compose, `buildx` / `Forge`, k3s, `kiri machine`, `amd64` Rosetta | **Never** `kiri domains reset` (Caddy owns `80`/`443`); set `KIRI_HOST_LOOPBACK=off` for untrusted code |
+| `apple-container` | One microVM per container (`Virtualization.framework`) | ~0.7–0.9 s | `container` | Offline `--network none` root gates, isolated Linux CLIs | XPC errors can exit `0` (`bgrun` wraps with `bgrun-container-guard`); Tailscale breaks `.64.0/24` |
+| `tart` | Full macOS or Linux VM (`Virtualization.framework`) | ~6–9 s (`ssh`) | `tart`, `orchard` | macOS VMs (`state1-vm`), full systemd/kernel Linux VMs | **Never** boot `macos-golden-gate-base` directly; max 2 concurrent macOS VMs; start `container` before `tart` |
+| `hyades-podman` | Remote `libkrun` + rootless `podman` on MIT Hyades (`x86_64`) | Remote SSH / Forgejo CI | `podman` (`hyades-podman`), `crane`, `hyades` | `*.sipb.cloud` services, `forgejo.mit.edu` images | Bare `podman` runs remotely on Hyades (6 GB storage cap, no Mac bind mounts) |
+
+## C. Host coexistence and network invariants (`bigmac`)
+
+1. **Port `80` / `443` belong to `com.djbclark.caddy` (`~/ops/site-public-djbclark/registry/ports.yml`):**
+   - Caddy owns `80` and `443` for Tailscale TLS (`bigmac.*.ts.net`).
+   - Kiri's container domain router (`*.kiri.local`) uses **`8180` (HTTP)** and **`4432` (HTTPS)** (`~/.kiri/domains.json`). **Never run `kiri domains reset`** (that reverts Kiri back to `80`/`443` and breaks Caddy).
+2. **`apple-container` + `tart` `vmnet` bridge collision:**
+   - Apple `container` uses `192.168.64.0/24`; Tart uses `192.168.65.0/24`.
+   - Starting an Apple `container` **while a Tart VM is already running** destroys Tart's `bridge100` (`192.168.65.1`) and breaks networking for both! Stop Tart VMs first (`tart list`), or if both must run concurrently, start `container` first (`bridge100` -> `.64.1`) and `tart` second (`bridge101` -> `.65.1`).
+   - Kiri uses `vsock` + UNIX socket (`~/.kiri/run/docker.sock`) by default (and `--shared-nat` is inspected with `kiri vm status`), so Kiri normally avoids `vmnet` bridge collisions.
+3. **Tailscale exit-node + local LAN clash (`tailscale#22119`):**
+   - About 4 s after starting a networked Apple `container` or Tart VM, Tailscale can hijack `192.168.64.0/24` or `192.168.65.0/24` via `192.168.68.1 (en0)` (DNS resolves, TCP hangs).
+   - Use `--network none` when offline works; otherwise repair routes via `~/src/cfengine-all/linuxgate/fix-route.sh` (`container`) or `~/.orchard/fix-vmnet-route.sh` (`tart`).
+4. **Never run `--help` on live-service CLIs (`hyades`, `forgejo-api`, `tea-forgejo`):** global rule — read their skill files (`hyades-podman`, `forgejo`) instead.

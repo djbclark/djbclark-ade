@@ -1,0 +1,63 @@
+---
+name: kiri
+description: >-
+  Run local Docker containers, Compose stacks, buildx or Forge image builds,
+  Rosetta amd64 builds, single-node k3s (kiri k8s), persistent Ubuntu/systemd
+  Linux machines (kiri machine), image CVE scans (kiri scan), and USB
+  passthrough via Kiri (libracoder/kiri) on macOS. Enforces bigmac invariants:
+  never reset Kiri domain ports off 8180/4432 (Caddy owns 80/443), gate heavy
+  builds through bgrun, isolate untrusted builds with KIRI_HOST_LOOPBACK=off,
+  and never expose kiri share tunnels without explicit operator approval.
+---
+
+# Local Docker, Compose, Forge builds, k3s, and Ubuntu machines
+
+Canonical source: `skills/kiri/SKILL.md` (linked globally by `bin/skill-everywhere`). Hub router: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md).
+
+## A. How Kiri is wired on `bigmac`
+
+- **Active default `docker` engine:** `docker` (`~/.kiri/bin/docker`, `context: kiri`, socket `~/.kiri/run/docker.sock`) connects directly to Kiri (`0.3.0+`, `/Applications/Kiri.app`).
+- **Auto-start & idle sleep:** A single tiny Linux VM wakes on demand (~150 ms), launches containers in ~2.5 ms via `clone3`, and sleeps after ~60 s idle (~15 MB daemon RSS, ~15 MiB VM footprint).
+- **Host updates:** Managed automatically by `~/ops/site-public-djbclark/roles/site_agents/templates/host-updates.d/50-kiri.sh.j2` (`kiri update --check`); do not pin versions or overwrite Kiri's app bundle manually.
+
+## B. Critical `bigmac` safety rules (non-negotiable)
+
+1. **NEVER run `kiri domains reset` or change domain ports to `80` / `443`!**
+   - `com.djbclark.caddy` owns host ports **`80`** and **`443`** on `bigmac` (`~/ops/site-public-djbclark/registry/ports.yml`).
+   - Kiri's `*.kiri.local` / `*.kiri.localhost` domain proxy MUST stay on **`8180` (HTTP)** and **`4432` (HTTPS)** in `~/.kiri/domains.json` (`{"http":8180,"https":4432}`). Only repair with `kiri domains set --http 8180 --https 4432` if drifted.
+2. **NEVER run `kiri share PORT|CONTAINER` (or `kiri PORT`) without explicit operator approval.**
+   - `kiri share` opens an outward public internet tunnel; standing order 1(c) requires operator approval before exposing a local service externally.
+3. **Isolate untrusted builds/images (`KIRI_HOST_LOOPBACK=off`):**
+   - By default Kiri relays `host.docker.internal` / loopback traffic to the Mac host. When executing untrusted Dockerfiles, external PR images, or third-party scripts locally, pass `KIRI_HOST_LOOPBACK=off` (and prefer `--network none` once inputs are fetched) so containers cannot reach local Paseo/NATS/MCP ports.
+4. **Heavy builds still follow CI-first and `bgrun` rules:**
+   - Check CI-first (`load-watch ci decide <dir> local "<why>"`) before heavy local `docker build` / `kiri build` / multi-service Compose runs, and run them through `~/ops/site-private-djbclark/bin/bgrun`.
+
+## C. Health checks and diagnostics
+
+```sh
+kiri engine status --json      # state (asleep/running), version, socket, container counts
+kiri doctor --json             # verify engine, docker context, 8180/4432 ports, storage, *.kiri.local DNS
+kiri storage status            # inspect VM disk usage and reclaimable space
+kiri diag logs --errors -n 50  # recent engine/CLI errors
+```
+
+If `kiri doctor --json` shows the engine stopped, wake it cleanly with `kiri start` or `kiri engine start` (never delete `~/.kiri/` state unasked).
+
+## D. Common workflows
+
+1. **Docker & Compose:** standard `docker run`, `docker ps`, `docker compose up -d` work unchanged on the `kiri` context. Always `docker compose down` / `docker rm -f` ephemeral stacks when finished so Kiri returns to idle sleep cleanly.
+2. **Faster OCI image builds (`Forge` vs `buildx`):**
+   - `docker build` routes to Kiri's configured builder (`~/.kiri/build.json`: `with: kiri`, `auto: true`).
+   - `kiri build-with` inspects/switches the default `docker build` backend (`docker` | `kiri` | `status`); `kiri build` / `kiri builder` invokes Kiri's native `Forge` OCI builder; check `kiri builder use forge|buildkit` as needed.
+   - Multi-arch builds for x86_64 Linux targets (`--platform linux/amd64`) run automatically via Rosetta inside Kiri's Linux VM (verify heavy cross-compiles in CI first).
+3. **Local `*.kiri.local` HTTPS routing (`https://<service>.kiri.local:4432`):**
+   - Append `:4432` for HTTPS (or `:8180` for HTTP), e.g. `https://app.kiri.local:4432`, because `80`/`443` belong to Caddy.
+4. **Persistent Ubuntu/systemd Linux machines (`kiri machine`):**
+   - Need an interactive Linux box with systemd or apt packages across sessions?
+   - `kiri machine create <name> --distro ubuntu`, `kiri machine shell <name>`, `kiri machine stop`, `kiri machine delete <name>`, `kiri machine list`. Stop idle machines when done!
+   - Wait: use [`../apple-container/SKILL.md`](../apple-container/SKILL.md) instead when you need strict per-container VM isolation or `--network none` gates, or [`../tart/SKILL.md`](../tart/SKILL.md) for macOS guests / Orchard.
+5. **Single-node k3s cluster (`kiri k8s`):**
+   - `kiri k8s start --use` brings up single-node k3s and wires the `kiri` kubectl context; check `kiri k8s status`; stop with `kiri k8s stop` (or `kiri k8s delete`) when done so the control plane does not consume background CPU/RAM.
+6. **CVE scanning & USB passthrough:**
+   - `kiri scan --json <image>` runs Grype vulnerability checks; `kiri usb list` / `attach` / `detach` passes USB devices into the Linux VM (beta).
+7. **Reclaim disk when bloated:** `kiri storage status` then `kiri storage reclaim` (only prune images/volumes owned by finished ephemeral tests; never nuke shared caches blindly).
