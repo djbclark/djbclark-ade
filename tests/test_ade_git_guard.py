@@ -339,6 +339,77 @@ def test_shim_works_on_path_and_finds_the_real_git(tmp_path, state):
     assert r.returncode == 0 and Path(r.stdout.strip()).name == "git" and "agent-bin" not in r.stdout
 
 
+def assert_real_git(env, expected):
+    result = subprocess.run(["/bin/bash", str(GUARD), "--real-git"], env={**env, "BASH_ENV": os.devnull},
+                            capture_output=True, text=True, check=True, timeout=10)
+    assert result.stdout.strip() == expected
+    assert ade_claims.real_git(env) == expected
+
+
+@pytest.mark.parametrize("source", ["PATH", "ADE_REAL_GIT"])
+@pytest.mark.parametrize("legacy_header", [False, True], ids=["colon", "legacy"])
+def test_real_git_skips_materialized_guard(tmp_path, state, source, legacy_header):
+    bundled_git = tmp_path / "git"
+    guard = GUARD.read_bytes()
+    if legacy_header:
+        guard = guard.replace(b"# ade-git-guard:", "# ade-git-guard —".encode(), 1)
+    bundled_git.write_bytes(guard)
+    bundled_git.chmod(0o755)
+    assert not bundled_git.is_symlink() and not bundled_git.samefile(GUARD)
+
+    env = base_env(state, PATH="/usr/bin:/bin")
+    if source == "PATH":
+        env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    else:
+        env["ADE_REAL_GIT"] = str(bundled_git)
+    assert_real_git(env, "/usr/bin/git")
+
+
+@pytest.mark.parametrize("source", ["PATH", "ADE_REAL_GIT"])
+@pytest.mark.parametrize("executable", ["binary", "wrapper"])
+def test_real_git_accepts_non_guard_executables(tmp_path, state, source, executable):
+    candidate = tmp_path / "git"
+    if executable == "binary":
+        candidate.symlink_to("/usr/bin/git")
+    else:
+        candidate.write_text("#!/bin/sh\n# An ordinary Git wrapper\nexec /usr/bin/git \"$@\"\n")
+        candidate.chmod(0o755)
+
+    env = base_env(state, PATH="/usr/bin:/bin")
+    if source == "PATH":
+        env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    else:
+        env["ADE_REAL_GIT"] = str(candidate)
+    assert_real_git(env, str(candidate))
+
+
+def test_real_git_falls_back_to_system_git(tmp_path, state):
+    assert_real_git(base_env(state, PATH=str(tmp_path)), "/usr/bin/git")
+
+
+def test_temp_repo_sweep_skips_refusing_bundled_git(tmp_path, state):
+    bundle = tmp_path / "bundle" / "libexec" / "agent-bin"
+    bundle.mkdir(parents=True)
+    bundled_git = bundle / "git"
+    bundled_git.write_text("#!/bin/sh\n# ade-git-guard: older bundled copy\nexit 77\n")
+    bundled_git.chmod(0o755)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        repo = Path(directory)
+        setup_env = base_env(state)
+        subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main"], cwd=repo, env=setup_env, check=True, timeout=10)
+        (repo / "f").write_text("new file\n")
+        path = f"{bundle}:/usr/bin:/bin"
+        env = base_env(state, "B", PATH=path, BASH_ENV=os.devnull, ADE_PYTHON=sys.executable)
+        result = subprocess.run([str(GUARD), "add", "-A"], cwd=repo, env=env, capture_output=True,
+                                text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert "unguarded" not in result.stderr
+        staged = subprocess.run(["/usr/bin/git", "diff", "--cached", "--name-only"], cwd=repo, env=setup_env,
+                                capture_output=True, text=True, check=True, timeout=10)
+        assert staged.stdout == "f\n"
+
+
 def test_shim_is_a_relative_symlink_to_the_guard():
     assert SHIM.is_symlink() and os.readlink(SHIM) == "../../bin/ade-git-guard"
     assert SHIM.resolve() == GUARD.resolve() and os.access(GUARD, os.X_OK)

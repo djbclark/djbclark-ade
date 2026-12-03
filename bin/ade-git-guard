@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ade-git-guard — a `git` front door for what git's own hooks cannot see in a workspace another agent owns.
+# ade-git-guard: a `git` front door for what git's own hooks cannot see in a workspace another agent owns.
 #
 # TWO ENFORCEMENT POINTS (O2, 2026-10-25; docs/git-guard.md): git's hooks guard REFS (libexec/git-hooks/reference-transaction
 # and pre-push: `refs/heads/<claimed>` is refused however the argv spelled the write); this shim guards what hooks cannot
@@ -48,19 +48,38 @@
 # Exit codes: 77 refused (EX_NOPERM); every other code is the real git's.
 # Environment: ADE_CLAIM_ID (the caller's claim id, exported by the claim/plugin path or native
 # paseo run), ACP_RUN_AGENT (legacy agent marker), PASEO_AGENT_ID (native paseo run), ADE_STATE_DIR
-# (default ~/.local/state/ade; claims/ and guard.log live there), ADE_REAL_GIT (skip the PATH search),
+# (default ~/.local/state/ade; claims/ and guard.log live there), ADE_REAL_GIT (preferred Git executable),
 # ADE_PYTHON (default python3), ACP_OPERATOR_APPROVED=git-guard (allow and log one call).
 set -u
 
 self="$0"
+
+is_guard_shim() {
+  local cand="$1" magic header="" line_num LC_ALL=C
+  [ "$cand" -ef "$self" ] && return 0
+  [ -f "$cand" ] && [ -r "$cand" ] || return 1
+  {
+    # Ignore binary Git immediately and read at most 512 bytes of a script.
+    IFS= read -r -n 2 magic && [ "$magic" = '#!' ] || return 1
+    IFS= read -r -n 510 -d '' header || :
+    for (( line_num = 2; line_num <= 5; line_num++ )); do
+      [[ "$header" == *$'\n'* ]] || break
+      header="${header#*$'\n'}"
+      # Sealed bundles made before the colon marker used the em-dash header.
+      case "$header" in '# ade-git-guard:'*|'# ade-git-guard — '*) return 0 ;; esac
+    done
+  } 2>/dev/null < "$cand"
+  return 1
+}
+
 real=""
-if [ -n "${ADE_REAL_GIT:-}" ] && [ -x "$ADE_REAL_GIT" ] && ! [ "$ADE_REAL_GIT" -ef "$self" ]; then
+if [ -n "${ADE_REAL_GIT:-}" ] && [ -x "$ADE_REAL_GIT" ] && ! is_guard_shim "$ADE_REAL_GIT"; then
   real="$ADE_REAL_GIT"
 else
   set -f
   IFS=:
   for d in $PATH; do
-    if [ -n "$d" ] && [ -x "$d/git" ] && ! [ "$d/git" -ef "$self" ]; then
+    if [ -n "$d" ] && [ -x "$d/git" ] && ! is_guard_shim "$d/git"; then
       real="$d/git"
       break
     fi
@@ -69,7 +88,7 @@ else
   set +f
   if [ -z "$real" ]; then
     for c in /usr/bin/git /opt/homebrew/bin/git /usr/local/bin/git; do
-      if [ -x "$c" ] && ! [ "$c" -ef "$self" ]; then real="$c"; break; fi
+      if [ -x "$c" ] && ! is_guard_shim "$c"; then real="$c"; break; fi
     done
   fi
 fi
