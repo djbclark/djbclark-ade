@@ -24,3 +24,16 @@ Run with no transport options to test the stock mode in an approved environment.
 2. Exercise actual two-host bidirectional stop/restart, hard loss after write, and recoverability when the two devices' online windows do not overlap and an authorized storage peer is available. SIGKILL with the same local filesystem is not evidence of power-loss survival or remote data recovery.
 3. Prove pinned identity, scoped peer permissions, revocation, retention and bounded replay. For a representative NATS comparison measure delivery and replay latency as well as queue retention. Keep receiver recording, disposition and any external effect separate.
 4. NATS remains the authority for roles, leases, claims, approvals and execution. This inbox has no effect path and proves no work transfer. Keep the repeatable ordinary-message test isolated until we have a real transport pass.
+
+## Loopback UDP follow-up
+
+Stock Hyperswarm on the managed cloud still fails the native interface watcher. The explicit loopback UDX adapter is not stock mode. The native HyperDHT/UDX sockets and encrypted streams are real; the adapter supplies a static loopback interface list.
+
+The pinned upstream [HyperDHT example](https://github.com/holepunchto/hyperdht/blob/v6.37.0/examples/isolated-dht.mjs) creates a second persistent node before starting clients. A raw HyperDHT echo probe on this executor found no peer with one persistent node and passed with two and ten. A minimal two-node Hyperswarm topic control transferred bytes in both directions. The full ADE harness still timed out waiting for a recorded receipt with one, two or ten persistent nodes on its original topic-driven dial path.
+
+For an already enrolled peer, the experiment now also attempts explicit dialing by its pinned public key via Hyperswarm `joinPeer`. With two persistent nodes and the explicit loopback UDX fixture, the unchanged acceptance harness passed four runs, three in a repeated set with a 14-second per-step deadline. With only one persistent node, the direct-dial control still timed out. The pass covers the same recorded and processed boundaries, duplicate handling, process restart, and established-session loss of rendezvous checks as before. It does not demonstrate that the earlier topic-dial path will succeed in this harness or prove why it timed out.
+
+    npm ci --ignore-scripts
+    ADE_PRIVATE_TEST_NODES=2 ADE_HOLEPUNCH_TEST_MS=14000 node acceptance.mjs . /tmp --transport loopback-udx
+
+Only the private bootstrap process is configured by that node-count variable. It starts the nodes inside the same process, so terminating the bootstrap ends both. Both inbox peers were separate local processes. Cross-host UDP, stock interface startup, real NAT paths, and fresh connections after bootstrap loss remain untested by this follow-up. No production configuration is changed.

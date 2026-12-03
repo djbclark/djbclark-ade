@@ -71,6 +71,7 @@ async function main() {
           client: peerKey < inbox.pair.peerKey,
         });
         await swarm.listen();
+        if (peerKey < inbox.pair.peerKey) swarm.joinPeer(Buffer.from(inbox.pair.peerKey, 'hex'));
       }
     }
 

@@ -65,7 +65,7 @@ class LoopbackUDX extends UDX {
   }
 }
 
-export function privateDht(bootstrap = null, mode = 'hyperswarm') {
+export function privateDht(bootstrap = null, mode = 'hyperswarm', persistent = false) {
   if (mode !== 'hyperswarm' && mode !== 'loopback-udx') {
     throw new TypeError('transport must be hyperswarm or loopback-udx');
   }
@@ -73,7 +73,7 @@ export function privateDht(bootstrap = null, mode = 'hyperswarm') {
     host: LOOPBACK,
     udx: new LoopbackUDX(mode === 'loopback-udx'),
     port: [0, 0],
-    ephemeral: bootstrap !== null,
+    ephemeral: bootstrap !== null && !persistent,
     firewalled: false,
     bootstrap: bootstrap === null ? [] : [bootstrap],
   });
