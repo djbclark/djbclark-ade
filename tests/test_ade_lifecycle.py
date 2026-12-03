@@ -1214,15 +1214,15 @@ def test_1164_probe_non_claude_context_and_unknown_reason_code():
     # Pi known model vs unknown model ceiling.
     assert alc.probe_non_claude_context({
         "Provider": "pi", "Model": "xai/grok-4.7", "LastUsage": {"InputTokens": 120_000},
-    }) == (120_000, 256_000)
+    }) == (None, 256_000)
     assert alc.probe_non_claude_context({
         "Provider": "pi", "Model": "opencode-go/deepseek-v4.1-flash",
         "LastUsage": {"InputTokens": 252_048, "CachedTokens": 27_589_760},
-    }) == (252_048, None)
+    }) == (None, 1_000_000)
 
-    # Reason code distinguishes unknown context from measured healthy context.
+    # Unknown context has a distinct lifecycle decision.
     dec_unknown = alc.evaluate_lifecycle(work_profile="coordination", context_pct=None)
-    assert dec_unknown["decision"] == "keep_working"
+    assert dec_unknown["decision"] == "keep_working_context_unknown"
     assert dec_unknown["reason_code"] == "context-unknown-keep-working"
 
     dec_healthy = alc.evaluate_lifecycle(work_profile="coordination", context_pct=30.0)
@@ -1645,3 +1645,166 @@ def test_1243_byte_estimate_with_native_checkpoint_or_uncompacted_log(agy_contex
     assert alc.probe_non_claude_context(
         {"Provider": "antigravity"}, agent_id=actor, paseo_home=paseo,
     ) == ((len(active) + 3) // 4, 512_000)
+
+
+@pytest.fixture
+def pi_context(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    actor = "55555555-5555-4555-8555-555555555555"
+    session = "77777777-7777-4777-8777-777777777777"
+    paseo = tmp_path / ".paseo"
+    agent_file = paseo / "agents" / "workspace" / f"{actor}.json"
+    transcript = tmp_path / ".pi/agent/sessions/--work--" / f"2026-12-02_{session}.jsonl"
+    agent_file.parent.mkdir(parents=True)
+    transcript.parent.mkdir(parents=True)
+    snapshot = {
+        "id": actor, "provider": "pi",
+        "config": {"model": "opencode-go/deepseek-v4.1-flash"},
+        "persistence": {"sessionId": session, "nativeHandle": str(transcript)},
+    }
+    agent_file.write_text(json.dumps(snapshot), encoding="utf-8")
+    source = {
+        "Provider": "pi",
+        "LastUsage": {"InputTokens": 4_928_107, "CachedTokens": 17_030_578},
+    }
+    header = {"type": "session", "id": session, "version": 3}
+    return actor, paseo, agent_file, transcript, source, header
+
+
+def _pi_rows(*rows):
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode()
+
+
+def _pi_assistant(entry, parent, usage, *, stop="stop"):
+    return {"type": "message", "id": entry, "parentId": parent, "message": {
+        "role": "assistant", "stopReason": stop, "usage": usage,
+    }}
+
+
+def test_pi_lifecycle_probes_latest_call_after_compaction(pi_context, tmp_path):
+    actor, paseo, _, transcript, source, header = pi_context
+    transcript.write_bytes(_pi_rows(
+        header,
+        _pi_assistant("older", None, {"input": 900_000}),
+        _pi_assistant("abandoned", "older", {"input": 975_000}),
+        {"type": "compaction", "id": "compact", "parentId": "older",
+         "firstKeptEntryId": "older", "summary": "summary",
+         "usage": {"input": 950_000}, "tokensBefore": 990_000},
+        _pi_assistant("first", "compact", {"input": 97_000, "cacheRead": 1_000}),
+        _pi_assistant("latest", "first", {
+            "input": 67_000, "cacheRead": 123_000, "cacheWrite": 10_000,
+            "output": 99_000, "totalTokens": 299_000,
+        }),
+        _pi_assistant("failed", "latest", {"input": 800_000}, stop="error"),
+    ))
+
+    def runner(argv, **kwargs):
+        if argv[0] == "paseo" and argv[-3:-1] == ["agent", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Id": actor, **source}), stderr="")
+        if any("context-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+        if any("load-watch" in arg for arg in argv):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        raise AssertionError(argv)
+
+    service = ass.Service(tmp_path / "state", paseo, runner=runner, env={"PASEO_AGENT_ID": actor})
+    result = service.lifecycle(work_profile="external_waits", open_items_count=13, active_claims_count=0)
+    assert result["decision"] == "keep_working"
+    assert result["context"]["pct"] == 20.0
+    assert result["context"]["tokens"] == 200_000
+    assert result["context"]["ceiling"] == 1_000_000
+
+    transcript.unlink()
+    result = service.lifecycle(
+        work_profile="external_waits", open_items_count=13, active_claims_count=0, record_decision=True,
+    )
+    assert json.loads(Path(result["decision_log"]).read_text())["decision"] == "keep_working_context_unknown"
+    assert result["decision"] == "keep_working_context_unknown"
+    assert result["reason_code"] == "context-unknown-keep-working"
+    assert result["context"]["pct"] is None
+    assert result["context"]["tokens"] is None
+    assert result["context"]["ceiling"] == 1_000_000
+    assert result["context"]["compaction_risk"] == "unknown"
+
+
+def test_pi_byte_estimate_includes_retained_branch_suffix(pi_context):
+    actor, paseo, _, transcript, source, header = pi_context
+    old = _pi_assistant("old", None, {"input": 999_000})
+    retained = _pi_assistant("retain", "old", {"input": 998_000})
+    checkpoint = {"type": "compaction", "id": "compact", "parentId": "retain",
+                  "firstKeptEntryId": "retain", "summary": "é" * 300, "tokensBefore": 999_000}
+    discarded_branch = _pi_assistant("other", "old", {"input": 997_000})
+    active = _pi_assistant("current", "compact", None)
+    transcript.write_bytes(_pi_rows(header, old, retained, checkpoint, discarded_branch, active))
+    expected = (len(_pi_rows(retained, checkpoint, active)) + 3) // 4
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (expected, 1_000_000)
+
+
+@pytest.mark.parametrize("problem", [
+    "missing", "absolute_outside", "traversal", "file_symlink", "directory_symlink",
+    "snapshot_symlink", "header_mismatch", "malformed", "oversized", "long_line",
+])
+def test_pi_unavailable_transcript_never_uses_paseo_cumulative_usage(pi_context, tmp_path, monkeypatch, problem):
+    actor, paseo, agent_file, transcript, source, header = pi_context
+    snapshot = json.loads(agent_file.read_text())
+    valid = _pi_rows(header, _pi_assistant("valid", None, {"input": 200_000}))
+    source["Model"] = snapshot["config"]["model"]
+    if problem in ("absolute_outside", "traversal", "file_symlink", "directory_symlink"):
+        outside = tmp_path / transcript.name
+        outside.write_bytes(valid)
+        if problem == "absolute_outside":
+            snapshot["persistence"]["nativeHandle"] = str(outside)
+        elif problem == "traversal":
+            snapshot["persistence"]["nativeHandle"] = str(transcript.parent / "../../../../" / transcript.name)
+        elif problem == "file_symlink":
+            transcript.symlink_to(outside)
+        else:
+            transcript.parent.rmdir()
+            transcript.parent.symlink_to(tmp_path, target_is_directory=True)
+        agent_file.write_text(json.dumps(snapshot))
+    elif problem == "snapshot_symlink":
+        target = agent_file.with_suffix(".bak")
+        agent_file.rename(target)
+        agent_file.symlink_to(target)
+        transcript.write_bytes(valid)
+    elif problem == "header_mismatch":
+        transcript.write_bytes(_pi_rows({**header, "id": actor}, _pi_assistant("valid", None, {"input": 20})))
+    elif problem == "malformed":
+        transcript.write_bytes(valid + b"{partial")
+    elif problem in ("oversized", "long_line"):
+        transcript.write_bytes(valid)
+        if problem == "oversized":
+            monkeypatch.setattr(alc, "_PI_TRANSCRIPT_LIMIT", len(valid) - 1)
+        else:
+            monkeypatch.setattr(alc, "_PI_LINE_LIMIT", max(map(len, valid.splitlines(keepends=True))) - 1)
+
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 1_000_000)
+
+
+def test_pi_ceiling_from_models_json_and_snapshot(pi_context):
+    actor, paseo, agent_file, transcript, source, _ = pi_context
+    snapshot = json.loads(agent_file.read_text())
+    snapshot["config"]["model"] = "private-registry/team/model"
+    agent_file.write_text(json.dumps(snapshot))
+    models = transcript.parents[2] / "models.json"
+    provider = {
+        "models": [{"id": "team/model", "contextWindow": 123_456}],
+        "modelOverrides": {"team/model": {"contextWindow": True}},
+    }
+    models.write_text(json.dumps({"providers": {"private-registry": provider}}))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 123_456)
+
+    provider["models"][0]["contextWindow"] = -1
+    models.write_text(json.dumps({"providers": {"private-registry": provider}}))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, None)
+
+    provider["modelOverrides"]["team/model"]["contextWindow"] = 234_567
+    models.write_text(json.dumps({"providers": {"private-registry": provider}}))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 234_567)
+
+    snapshot["config"]["contextWindow"] = 345_678
+    agent_file.write_text(json.dumps(snapshot))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 345_678)
+    assert alc.probe_non_claude_context(
+        {**source, "ContextWindow": 456_789}, agent_id=actor, paseo_home=paseo,
+    ) == (None, 456_789)
