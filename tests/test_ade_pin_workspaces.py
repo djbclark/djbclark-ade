@@ -70,23 +70,20 @@ def test_check_and_apply(pin, client, capsys):
         "would-pin custom  custom window",
         "would-pin bad-name  ",
         "already-pinned pinned  OTHER ade",
-        "would-pin worker  WORKER ade",
-        "would-pin workers  WORKERS ade",
-        "would-pin retired  RETIRED ade",
         "would-pin watch  WATCH all",
-        "7/8 window(s) to pin",
+        "4/5 window(s) to pin",
     ]
     assert pin.main(["pin"]) == 0
-    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
-    assert capsys.readouterr().out.endswith("pinned 7/7 window(s)\n")
+    assert client.calls == ["lead", "custom", "bad-name", "watch"]
+    assert capsys.readouterr().out.endswith("pinned 4/4 window(s)\n")
 
 
 def test_pin_failure_keeps_sweeping(pin, client, capsys):
     client.failures.add("lead")
     assert pin.main(["pin"]) == 1
-    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
+    assert client.calls == ["lead", "custom", "bad-name", "watch"]
     out, err = capsys.readouterr()
-    assert out.endswith("pinned 6/7 window(s)\n")
+    assert out.endswith("pinned 3/4 window(s)\n")
     assert err == "pin failed lead: denied\n"
 
 
@@ -325,9 +322,104 @@ def test_node_and_python_registry_validation_aligned(pin, tmp_path):
     }
     res = subprocess.run([node, str(BIN / "ade-pin-workspaces.mjs"), "pin"], capture_output=True, text=True, env=env, timeout=15)
     assert res.returncode == 0, res.stderr
+    # Both Python and Node exclude wks_w1 (structured WORKER), wks_nonuuid (WORKER title without structured OTHER/LEAD),
+    # and wks_sym (RETIRED title without structured OTHER/LEAD); wks_o1 is explicitly OTHER so pinned despite `WORKER ` title.
     assert json.loads(pinned_log.read_text(encoding="utf-8")) == [
-        "wks_o1", "wks_nonuuid", "wks_orphan", "wks_sym", "wks_watch", "wks_badutf8", "wks_nl\n", "wks_nllead",
+        "wks_o1", "wks_orphan", "wks_watch", "wks_badutf8", "wks_nl\n", "wks_nllead",
     ]
+
+
+def test_legacy_id_only_registry_and_parented_worker_windows_never_pinned(pin, monkeypatch, tmp_path):
+    """Legacy ID-only `.windows.json` entries (no `box`) and unregistered worker/child agent windows
+    (even with custom human titles) must never be pinned by either Python or Node backends."""
+    import json
+    import os
+    import shutil
+
+    state_dir = tmp_path / "wr-state"
+    state_dir.mkdir()
+    lead_legacy = "99999999-2222-3333-4444-555555555555"
+    (state_dir / f"{lead_legacy}.windows.json").write_text(
+        json.dumps({"windows": ["wks_legacy1"]}),
+        encoding="utf-8",
+    )
+    paseo_home = tmp_path / "paseo-home"
+    proj_dir = paseo_home / "agents" / "proj1"
+    proj_dir.mkdir(parents=True)
+    # Unregistered workspace whose only agents are parented children/workers (custom title!)
+    (proj_dir / "11111111-1111-4111-8111-111111111111.json").write_text(
+        json.dumps({
+            "id": "11111111-1111-4111-8111-111111111111",
+            "workspaceId": "wks_parented1",
+            "archivedAt": "2026-11-30T05:47:22Z",
+            "labels": {"paseo.parent-agent-id": lead_legacy},
+        }),
+        encoding="utf-8",
+    )
+    # Unregistered workspace with a top-level lead agent (even if titled `WORKER scratch`)
+    (proj_dir / "22222222-2222-4222-8222-222222222222.json").write_text(
+        json.dumps({
+            "id": "22222222-2222-4222-8222-222222222222",
+            "workspaceId": "wks_toplead1",
+            "labels": {"ade.box": "LEAD"},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(state_dir))
+    monkeypatch.setenv("PASEO_HOME", str(paseo_home))
+
+    entries = [
+        {"id": "wks_legacy1", "title": "Custom legacy worker title"},
+        {"id": "wks_parented1", "title": "Custom handqa worker title"},
+        {"id": "wks_unreg1", "title": "WORKERS paseo"},
+        {"id": "wks_toplead1", "title": "WORKER scratch lead"},
+        {"id": "wks_plainlead1", "title": "LEAD ade"},
+    ]
+
+    class Client:
+        calls = []
+
+        def list_workspaces(self, *, include_pin_state):
+            return entries
+
+        def set_workspace_pinned(self, workspace_id, pinned=True):
+            self.calls.append(workspace_id)
+
+    inst = Client()
+    monkeypatch.setattr(pin.pc, "PaseoClient", lambda: inst)
+    monkeypatch.setattr(pin, "pin_cli", inst.set_workspace_pinned)
+    assert pin.main(["pin"]) == 0
+    assert inst.calls == ["wks_toplead1", "wks_plainlead1"]
+
+    node = shutil.which("node")
+    if not node:
+        return
+    dist = tmp_path / "dist"
+    (dist / "utils").mkdir(parents=True)
+    pinned_log = tmp_path / "pinned-node.json"
+    (dist / "utils" / "daemon-target.js").write_text("export function selectDaemonTarget() { return {}; }\n", encoding="utf-8")
+    (dist / "utils" / "client.js").write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        "const pinned = [];\n"
+        "export async function connectToDaemon() {\n"
+        "  return {\n"
+        f"    async fetchWorkspaces() {{ return {{ entries: {json.dumps(entries)} }}; }},\n"
+        "    async setWorkspacePinned(id) { pinned.push(id); },\n"
+        f"    async close() {{ writeFileSync({str(pinned_log)!r}, JSON.stringify(pinned)); }},\n"
+        "  };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PASEO_HOME": str(paseo_home),
+        "PASEO_SET_MODEL_CLI_DIST": str(dist),
+        "ADE_WORKER_RUN_STATE": str(state_dir),
+    }
+    res = subprocess.run([node, str(BIN / "ade-pin-workspaces.mjs"), "pin"], capture_output=True, text=True, env=env, timeout=15)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(pinned_log.read_text(encoding="utf-8")) == ["wks_toplead1", "wks_plainlead1"]
 
 
 @pytest.mark.parametrize("failure", [
@@ -347,7 +439,7 @@ def test_auto_falls_back_to_ws_then_shim_on_incompatible_cli(pin, client, monkey
     # First fallback is the already-connected WebSocket daemon client (works on headless Linux without Electron).
     assert pin.main(["pin"]) == 0
     assert attempts == [["paseo", "workspace", "pin", "lead", "--json"]]
-    assert client.calls == ["lead", "custom", "bad-name", "worker", "workers", "retired", "watch"]
+    assert client.calls == ["lead", "custom", "bad-name", "watch"]
 
     # When both native CLI and WebSocket RPC fail on the first target, fall back to the Electron shim.
     attempts.clear()
