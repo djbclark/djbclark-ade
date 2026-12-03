@@ -398,3 +398,111 @@ def test_plan_and_dry_run_have_no_mutating_calls(command, monkeypatch, tmp_path,
     assert tell.main(command) == 0
     assert json.loads(capsys.readouterr().out)["plan"][0]["target"]["id"] == WORKER
     assert not os.path.exists(tmp_path / "absent")
+
+
+def test_notified_lead_waking_to_running_is_not_re_notified(monkeypatch, tmp_path):
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(WORKER, labels={"ade.lead": LEAD}))
+    clock = Clock()
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((clock.now, target))
+        return "queued"
+
+    def tick(now):
+        if now == 1:
+            # Lead wakes up to process the queued delivery, then goes back idle at tick 2.
+            client.agents[LEAD]["status"] = "running"
+        elif now == 2:
+            client.agents[LEAD]["status"] = "idle"
+            client.agents[WORKER]["status"] = "idle"
+            ack = f"ack {CALLER} " + "round"
+            del ack
+        if now == 4:
+            pass
+
+    def send_capture(_client, target, prompt, _env):
+        sends.append((clock.now, target, prompt.splitlines()[-1]))
+        return "queued"
+
+    def tick2(now):
+        if now == 1:
+            client.agents[LEAD]["status"] = "running"
+        elif now == 2:
+            client.agents[LEAD]["status"] = "idle"
+            client.agents[WORKER]["status"] = "idle"
+        elif now == 4 and sends:
+            client.timeline[LEAD] = [{"item": {"type": "assistant_message", "text": sends[0][2]}}]
+
+    del sends[:]
+    clock.on_tick = tick2
+    monkeypatch.setattr(tell, "queue_message", send_capture)
+    assert perform(monitor(client, clock), tmp_path) == 0
+    assert [(w, t) for w, t, _ in sends] == [(0, LEAD)]
+
+
+@pytest.mark.parametrize("status", ["starting", "initializing"])
+def test_quiet_waits_for_transitional_starting_or_initializing_agents(monkeypatch, tmp_path, status):
+    client = Daemon(row(CALLER), row(WORKER, status))
+    clock = Clock()
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((clock.now, target))
+        ack = prompt.splitlines()[-1]
+        client.timeline[target] = [{"item": {"type": "assistant_message", "text": ack}}]
+        return "queued"
+
+    def tick(now):
+        if now == 2:
+            client.agents[WORKER]["status"] = "idle"
+
+    clock.on_tick = tick
+    monkeypatch.setattr(tell, "queue_message", send)
+    assert perform(monitor(client, clock), tmp_path) == 0
+    assert sends == [(2, WORKER)]
+
+
+def test_broadcast_discovers_initially_idle_agents(monkeypatch, tmp_path, capsys):
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(WORKER, "idle", labels={"ade.lead": LEAD}))
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((target, prompt))
+        ack = prompt.splitlines()[-1]
+        client.timeline[target] = [{"item": {"type": "assistant_message", "text": ack}}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    assert perform(monitor(client, command=("run", "--message", "Heads up")), tmp_path) == 0
+    assert [t for t, _ in sends] == [LEAD]
+    assert "Heads up" in sends[0][1]
+    assert LEAD in sends[0][1] and WORKER in sends[0][1]
+
+
+def test_operator_send_receipt_waits_for_explicit_ack(monkeypatch, tmp_path, capsys):
+    client = Daemon(row(WORKER))
+    clock = Clock()
+    sends = []
+
+    def send(_client, target, prompt, env):
+        assert "PASEO_AGENT_ID" not in env
+        sends.append((clock.now, target, prompt.splitlines()[-1]))
+        return "sent"
+
+    def tick(now):
+        if now == 1:
+            client.agents[WORKER]["status"] = "idle"
+        elif now == 4 and sends:
+            client.timeline[WORKER] = [{"item": {"type": "assistant_message", "text": sends[0][2]}}]
+
+    clock.on_tick = tick
+    monkeypatch.setattr(tell, "queue_message", send)
+    args = tell.parse_args(["quiet", "--interval", "3", "--poll-seconds", "1", "--json"])
+    session = tell.Monitor(args, client, "", clock=clock, sleep=clock.sleep)
+    assert perform(session, tmp_path) == 0
+    assert sends == [(1, WORKER, sends[0][2])]
+    assert "ack operator " in sends[0][2]
+    progress, complete = map(json.loads, capsys.readouterr().out.splitlines())
+    assert progress["pending"] == [WORKER]
+    assert complete["deliveries"][0]["status"] == "acknowledged"

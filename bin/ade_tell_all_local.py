@@ -31,7 +31,8 @@ from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 
 LATEST = "latest.json"
 STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
-LIVE = {"idle", "running", "starting", "initializing"}
+ACTIVE = {"running", "starting", "initializing"}
+LIVE = {"idle", *ACTIVE}
 ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])|\x9b[0-?]*[ -/]*[@-~]")
 PROVIDERS = {
     "agy", "amp", "antigravity", "claude", "codex", "cursor-agent", "gemini",
@@ -450,7 +451,7 @@ class Monitor:
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
         self.running = {ident for ident in self.snapshot.agents if
-                        ident != caller and self.snapshot.status(ident) == "running"}
+                        ident != caller and self.snapshot.status(ident) in ACTIVE}
         assignments = assignment_owners(coordination())
         self.required.update(self.running)
         if self.args.quiet:
@@ -460,6 +461,10 @@ class Monitor:
                         self.required.add(worker)
                     elif owner != caller:
                         self.required.add(owner)
+        else:
+            for ident in self.snapshot.agents:
+                if ident != caller and self.snapshot.status(ident) in LIVE:
+                    self.required.add(ident)
         routing = Routing(self.snapshot, assignments)
         self.groups = defaultdict(set)
         self.caller_owned = set()
@@ -537,9 +542,7 @@ class Monitor:
                 continue
             message_id = str(uuid.uuid4())
             status = queue_message(self.client, target, self.prompt(waiting, message_id), self.env)
-            if not self.caller and status in ("sent", "completed"):
-                status = "acknowledged"
-            self.deliveries.append(Delivery(target, waiting, message_id, status))
+            self.deliveries.append(Delivery(target, waiting | {target}, message_id, status))
 
     def prompt(self, workers, message_id):
         body = self.args.message or QUIET
