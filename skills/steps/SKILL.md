@@ -183,6 +183,13 @@ Shared rules for every prompt, whichever tool:
    2026-10-20: "you should always do it that way"). Fixed-width only for
    diffs, commands and transcripts. The file stays the source of truth for
    `--body-file`. Memory: `feedback_long_text_as_wrapped_prose.md`.
+6a. **Show it in a message before the card, never only promise it.** If the choice
+    is "post/apply this text", write the full text in a reply message first, then
+    call the card in a later step. A card whose question says "the draft above"
+    with no draft in the transcript is a bug: a pick on text he has not seen is
+    void and nothing is posted (2026-12-03: three cards on a PR comment went out
+    with no draft shown, so "as written" answered nothing). After the card, read
+    back what the pick authorizes before acting if the text was long or changed.
 
 ### 2a. `AskUserQuestion` (arrow keys)
 
