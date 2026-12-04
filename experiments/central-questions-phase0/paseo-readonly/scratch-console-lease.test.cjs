@@ -12,9 +12,9 @@ const report = (rows, options) => ({ version: 1, scopeTag: scope, watermark: 2, 
 function rig(initial, { backend = new Map(), sourceWired = true } = {}) {
   let current = initial, time = 1000;
   const timers = new Map(), listeners = new Set(), paints = [];
-  let reads = 0, writes = 0, next = 0, onRead = () => {};
+  let reads = 0, writes = 0, next = 0, onRead = () => {}, onCapture = () => {};
   const o = openLeaseConsole({
-    capture: () => current,
+    capture() { onCapture(); return current; },
     subscribe(f) {
       if (!sourceWired) return null;
       listeners.add(f);
@@ -39,6 +39,8 @@ function rig(initial, { backend = new Map(), sourceWired = true } = {}) {
       }
     },
     onRead(f) { onRead = f; },
+    onCapture(f) { onCapture = f; },
+    timerDeadlines: () => [...timers.values()].map(([at]) => at),
     accesses: () => [reads,writes],
   };
 }
@@ -197,4 +199,89 @@ test("one watermark cannot attest conflicting current rows, even after replay", 
   assert.equal(r.o.refresh(), null);
   r.sample(report([], { watermark: 3 }));
   assert.deepEqual(r.o.rows(r.o.refresh()), []);
+});
+
+test("refresh cannot paint or schedule a question that expires during synchronous capture", () => {
+  for (const completedAt of [1020, 1030]) {
+    const r = rig(report([row({ expiresAt: 1020 })]));
+    r.onCapture(() => r.now(completedAt));
+    assert.equal(r.o.refresh(), null);
+    assert.equal(r.paints.length, 1, "no question paint even before the timer fires");
+    assert.match(r.paints.at(-1), unknown);
+    assert.deepEqual(r.timerDeadlines(), []);
+  }
+});
+
+test("an active lease refuses row, display and draft operations when capture crosses its deadline", () => {
+  for (const operation of ["rows", "text", "readDraft", "saveDraft"]) {
+    const r = rig(report([row({ expiresAt: 1020 })]));
+    const lease = r.o.refresh(), handle = select(r, lease);
+    r.onCapture(() => r.now(operation === "rows" ? 1030 : 1020));
+    const result = r.o[operation](lease, handle, "don't save");
+    if (operation === "text") assert.match(result, unknown);
+    else assert.equal(result, operation === "saveDraft" ? false : null);
+    assert.deepEqual(r.accesses(), [0, 0], operation + " can't access storage after a slow gate");
+    assert.match(r.paints.at(-1), unknown);
+    assert.deepEqual(r.timerDeadlines(), []);
+  }
+});
+
+test("known empty cannot be acquired or reverified when capture exhausts its lease", () => {
+  const initial = rig(report([]));
+  initial.onCapture(() => initial.now(1000 + TTL_MS));
+  assert.equal(initial.o.refresh(), null);
+  assert.match(initial.paints.at(-1), unknown);
+  assert.deepEqual(initial.timerDeadlines(), []);
+
+  const current = rig(report([]));
+  const lease = current.o.refresh();
+  assert.deepEqual(current.o.rows(lease), []);
+  current.onCapture(() => current.now(1000 + TTL_MS));
+  assert.equal(current.o.rows(lease), null);
+  assert.match(current.paints.at(-1), unknown);
+});
+
+test("expiration timer uses the remaining interval after a successful capture", () => {
+  const r = rig(report([row({ expiresAt: 1020 })]));
+  r.onCapture(() => r.now(1007));
+  const lease = r.o.refresh();
+  assert(lease);
+  assert.deepEqual(r.timerDeadlines(), [1020]);
+  r.onCapture(() => {});
+  r.advance(12);
+  assert(r.o.rows(lease));
+  r.advance(1);
+  assert.match(r.paints.at(-1), unknown);
+});
+
+test("reject clock rollback observed during capture, not only before capture", () => {
+  const r = rig(report([]));
+  r.onCapture(() => r.now(999));
+  assert.equal(r.o.refresh(), null);
+  assert.match(r.paints.at(-1), unknown);
+  assert.deepEqual(r.timerDeadlines(), []);
+});
+
+test("draft read does not return private text if it expires inside a post-storage capture", () => {
+  const r = rig(report([row({ expiresAt: 1020 })]));
+  const lease = r.o.refresh(), handle = select(r, lease);
+  assert(r.o.saveDraft(lease, handle, "private local draft"));
+  r.onRead(() => r.onCapture(() => r.now(1020)));
+  assert.equal(r.o.readDraft(lease, handle), null);
+  assert.deepEqual(r.accesses(), [1, 1], "read started while valid, but text was not released");
+});
+
+test("freshness renewal needs a higher watermark and new lease but keeps the same draft identity", () => {
+  const r = rig(report([row({ expiresAt: 1020 })]));
+  const original = r.o.refresh(), handle = select(r, original);
+  assert(r.o.saveDraft(original, handle, "same binding"));
+  r.sample(report([row({ expiresAt: 1050 })])); // conflicting renewal at the same watermark
+  assert.equal(r.o.refresh(), null);
+  assert.match(r.paints.at(-1), unknown);
+  r.sample(report([row({ expiresAt: 1050 })], { watermark: 3 }));
+  const next = r.o.refresh();
+  const nextHandle = select(r, next);
+  r.now(1020);
+  assert.equal(r.o.readDraft(original, handle), null);
+  assert.equal(r.o.readDraft(next, nextHandle), "same binding");
 });

@@ -101,15 +101,17 @@ function openLeaseConsole(source, {
   }
   function verify(lease) {
     if (stopped || !connected || !active || active.lease !== lease) return null;
-    const t = clock();
-    if (t === null || t >= active.deadline) { clear(); return null; }
     const record = active;
-    if (checking) { clear(); return null; }
+    const startedAt = clock();
+    if (active !== record) return null;
+    if (startedAt === null || startedAt >= record.deadline || checking) { clear(); return null; }
     checking = true;
-    const snapshot = read(t);
+    const snapshot = read(startedAt);
+    const checkedAt = clock(); // capture and authorization can consume the remaining lease
     checking = false;
     if (active !== record) return null;
-    if (!snapshot || snapshot.watermark < record.watermark || snapshot.fingerprint !== record.fingerprint) {
+    if (checkedAt === null || checkedAt >= record.deadline || !snapshot
+        || snapshot.watermark < record.watermark || snapshot.fingerprint !== record.fingerprint) {
       clear();
       return null;
     }
@@ -126,18 +128,22 @@ function openLeaseConsole(source, {
   function refresh() {
     clear();
     if (stopped || !connected) return null;
-    const t = clock();
-    const snapshot = t !== null ? read(t) : null;
-    if (!snapshot || !safeNumber(t + TTL_MS)) return null;
+    const startedAt = clock();
+    if (startedAt === null || !safeNumber(startedAt + TTL_MS)) return null;
+    const snapshot = read(startedAt);
+    if (!snapshot) return null;
     const lease = Object.freeze({ version: 1 });
-    const deadline = Math.min(t + TTL_MS, ...snapshot.rows.map(row => row.expiresAt));
+    const deadline = Math.min(startedAt + TTL_MS, ...snapshot.rows.map(row => row.expiresAt));
     const rows = new Map(snapshot.rows.map(row => [Object.freeze({}), row]));
+    const next = render(snapshot.rows);
+    const checkedAt = clock();
+    if (checkedAt === null || checkedAt >= deadline || stopped || !connected) return null;
     const record = { lease, deadline, rows, scopeTag: snapshot.scopeTag,
       fingerprint: snapshot.fingerprint, watermark: snapshot.watermark, timer: null };
     active = record;
-    record.timer = schedule(() => { if (active === record) clear(); }, deadline - t);
+    record.timer = schedule(() => { if (active === record) clear(); }, deadline - checkedAt);
     if (active !== record) return null;
-    show(render([...rows.values()]));
+    show(next);
     return active === record ? lease : null;
   }
   function viewRows(lease) {
