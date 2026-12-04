@@ -321,6 +321,10 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"m1"},{id:"m2"}]}).provider,"cursor/m1");
   assert.equal(controlsConfig({provider:"cursor",model:" a/b "},undefined).provider,"cursor/a/b");
   assert.equal(controlsConfig({provider:"cursor"},{models:[{id:""},{id:7},{id:"ok",isDefault:true}]}).provider,"cursor/ok");
+  // Bugbot (PR 1286): an invalid default or first entry must not hide a later valid model.
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"cursor/good");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"cursor/d");
+  assert.throws(()=>controlsConfig({provider:"cursor"},{models:[{id:""},null,{}]}),/no model to read controls for/);
 
   // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
   const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
