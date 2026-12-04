@@ -1,0 +1,27 @@
+# Proposed trusted producer contract (fixture only)
+
+**Executive summary.** A native Paseo permission card is not a trusted question record. An approved server-side producer would have to persist its own versioned occurrence under an authenticated identity and locally selected owner. This fixture tests that boundary without creating a write endpoint, permission, transport, outbox, or workflow hold.
+
+## Minimal v1 record
+
+| Field | Meaning and source of truth |
+| --- | --- |
+| `version`, `host`, `producer` | Schema version; configured host alias; explicit opaque producer principal from registry and trusted invocation context. Packet values must agree with the independently established local binding. |
+| `producerSession`, `occurrence`, `revision` | Opaque producer session incarnation fixed for a registered connection; producer-persisted, single-use occurrence ID scoped to host and producer; contiguous positive revision. Do not reuse a native permission ID as an occurrence. |
+| `owner`, `ownerEpoch` | Opaque selected recipient and epoch resolved by local policy, not by the agent or request metadata. An obsolete owner or session cannot revive an old occurrence. |
+| `createdAt`, `expiresAt` | Trusted local timestamps in milliseconds; fixed for the occurrence and short-lived. The fixture allows at most one hour and refuses premature/expired events. |
+| `contentDigest`, `category`, `state` | Opaque binding digest chosen by the future trusted producer, allowlisted category atom, and pending or retired. The producer must use canonical scoped binding data; if incorporating private or low-entropy content, use a keyed digest and keep the body in the restricted store, not this envelope. This fixture uses literal fake hex; it doesn't hash content. Retired, expired, absent and unknown never mean answered or approved. |
+
+The projected overview carries only host, occurrence, revision, category and expiry; no producer/owner credentials, raw remote labels, private text or digest are rendered. The bounded local receiver accepts at most eight sources, 64 records, and 4 KiB per input before decode. A new revision cannot change the selected owner, producer session, category or expiry of the occurrence. Changes in policy require a new trusted binding; no silent transfer/reopening. Capacity exhaustion keeps previous fences and refuses additional records rather than dropping them. A production retention/compaction policy must preserve fences past the maximum replay window; this fixture never evicts or frees an expired ID.
+
+## What the pinned plugin actually provides
+
+At [frdminc/paseo dc9b900d](https://github.com/frdminc/paseo/tree/dc9b900d8ff17df7999d6390fe42f9e98df47b59), [AgentToolContext](https://github.com/frdminc/paseo/blob/dc9b900d8ff17df7999d6390fe42f9e98df47b59/packages/plugin/src/server/agent-tools.ts#L5-L15) provides an agent context, Paseo API and abort signal. [The agent-open hook](https://github.com/frdminc/paseo/blob/dc9b900d8ff17df7999d6390fe42f9e98df47b59/packages/plugin/src/server/lifecycle.ts#L140-L150) accepts session tools. These are candidate attachment points, not proof of stable producer registration, authenticated human, trusted request occurrence/revision, owner or writer epoch, expiry, context binding, or atomic durable publication. The [native permission schema](https://github.com/frdminc/paseo/blob/dc9b900d8ff17df7999d6390fe42f9e98df47b59/packages/protocol/src/messages.ts#L626-L639) has ID, provider, kind and optional loose metadata; metadata cannot fill any trust gap. The [source-binding fixture](./SOURCE-BINDING.md) correlates native reads but does not attest their question producers.
+
+If separately approved, the smallest viable integration is one enrolled server-side plugin producer, attached at a natural open for a supported provider. Treat an agent's proposed category as input only. Use server-owned registration to assign the principal/session and select the owner, append a unique immutable occurrence/version record together with its replay fence, then expose a bounded, read-only overview of approved atoms. A controller could begin with one host and one producer. No external IDP, daemon or write endpoint is proposed. Verify installed tool attachment, trusted identity and durable local publication before connecting this model to the live read seam.
+
+## Reconnect and nonblocking test semantics
+
+`checkpoint()` returns only bounded contract atoms and an observation clock, not source handles. It is a serialization model, not disk or transaction durability. A trusted caller must attach new handles only after verifying identity/epoch, recover the exact persisted record and revision fence, and withhold live publication on incomplete/rolled-back state; never trust a checkpoint supplied by an agent or replay packet. The local clock is just an input; the fixture fails closed on observed regression rather than trusting time from a remote frame. Display is marked partial, and losing a source excludes its rows without asserting closure. It returns immediately and does not wait for another source or an operator; this does not prove a real producer call or dependent workflow is nonblocking.
+
+Run `node --test producer-contract.test.cjs source-binding.test.cjs projection.test.cjs ../drafts.test.cjs`. No native reads, tokens, crypto services, network dependencies, model prompts or effects are used by these tests.
