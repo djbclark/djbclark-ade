@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, verify as verifyEd25519 } from 'node:crypto';
+import { checkedBody, id32, messageBytes, senderNamespace } from './message-envelope.mjs';
 
 const schema = ['v', 'receiver', 'session', 'channel', 'agent', 'epoch', 'pin', 'nonce', 'issued', 'expires'];
 const domain = Buffer.from('ade.agent-continuity.challenge.v1\0', 'ascii');
@@ -62,8 +63,9 @@ function claimView(p) {
 // Single-owner, in-memory fixture. The caller must keep both administrative
 // capabilities private, connecting the broker only to an authenticated
 // receiver-side transport adapter. These are not remote endpoints.
-export function makeContinuityFixture({ receiver, now = Date.now } = {}) {
-  if (!hex(receiver, 32) || typeof now !== 'function') throw fail('bad_receiver');
+export function makeContinuityFixture({ receiver, domain: trustDomain, now = Date.now } = {}) {
+  if (!hex(receiver, 32) || typeof now !== 'function' ||
+      (trustDomain !== undefined && !id32(trustDomain))) throw fail('bad_receiver');
   const agents = new Map();
   const seenKeys = new Set();
   const sessions = new Map();
@@ -192,13 +194,44 @@ export function makeContinuityFixture({ receiver, now = Date.now } = {}) {
       // or an unrelated verified agent cannot displace this proof.
       const prior = accepted.get(ch.agent);
       if (prior && prior.handle !== handle) throw fail('agent_session_active');
-      accepted.set(ch.agent, { handle, claim: claimView(p) });
+      accepted.set(ch.agent, { handle, claim: claimView(p), proof: ch.nonce });
       return claimView(p);
     },
     verified(handle, agent) {
       liveSession(handle);
       const known = accepted.get(agent);
       return known?.handle === handle ? known.claim : null;
+    },
+    createMessageIngress({ domain, recipient, quarantine }) {
+      if (!id32(domain) || domain !== trustDomain ||
+          !id32(recipient) || typeof quarantine?.record !== 'function') {
+        throw fail('invalid_message_ingress');
+      }
+      // This closure is part of the trusted broker, not a remote method.
+      return Object.freeze({
+        async receive(handle, { header, signature, body }) {
+          const session = liveSession(handle);
+          const bytes = messageBytes(header);
+          const proven = accepted.get(header.agent);
+          if (!proven || proven.handle !== handle) throw fail('agent_not_proven');
+          const { claim, proof } = proven;
+          if (header.domain !== domain || header.receiver !== receiver ||
+              header.recipient !== recipient || header.session !== session.id ||
+              header.channel !== session.channel || header.proof !== proof) {
+            throw fail('wrong_message_context');
+          }
+          const p = current(claim.agent);
+          if (header.epoch !== claim.epoch || header.pin !== claim.pin ||
+              p.epoch !== claim.epoch || p.pin !== claim.pin) throw fail('message_pin_changed');
+          const signed = strictB64(signature, 64);
+          if (!verifyEd25519(null, bytes, p.key, signed)) throw fail('wrong_message_signature');
+          // Only a bounded payload under the verified signature can reach the
+          // decoder and then the fsync/dedupe quarantine.
+          const exact = checkedBody(body, header);
+          const scope = senderNamespace(domain, receiver, recipient, claim.agent);
+          return quarantine.record(scope, exact);
+        },
+      });
     },
   });
   return Object.freeze({ owner, broker });

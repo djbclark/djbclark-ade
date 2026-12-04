@@ -74,3 +74,52 @@ Design references: [Ed25519 / RFC 8032](https://www.rfc-editor.org/rfc/rfc8032),
 [NIST possession-challenge discussion](https://pages.nist.gov/800-63-4/sp800-63b/authenticators/),
 and [Noise channel binding](https://noiseprotocol.org/noise.html#channel-binding).
 These references do not imply standards compliance of this experiment.
+
+## Follow-up: prove the author on each message, not just at connect
+
+A proven Noise connection can carry multiple agents. Even when A and B have
+both established the same transport's connection proof, the broker must
+re-establish which enrolled agent signed every incoming envelope. Use its
+privileged `createMessageIngress` closure with a single owner-configured
+trust domain, receiver, recipient and quarantine. It does not derive an agent
+from a transport key or accept a caller-supplied quarantine identity.
+
+```sh
+node --test continuity.test.mjs messages.test.mjs
+```
+
+The separate, domain-separated Ed25519 message signature binds version,
+trust domain, verifier, intended recipient, agent/key epoch and fingerprint,
+fresh session/channel and that agent's accepted reconnect nonce, plus an
+application message ID and SHA-256 of the exact bounded body frame. Proof
+signatures are deliberately not message signatures. The core broker
+matches its internal current proven session and owner pin before signature
+verification, then checks the bounded copied payload, digest and matching
+message ID before quarantine can see an identity. The child signer checks the
+same receiver, scope, key and provisioned connection context; it does not
+expose a generic signing or key-export command.
+
+The only quarantine sender key is the broker's deterministic digest of
+(trust domain, verifier, recipient, proven stable agent ID). A/B may share one
+host key, human label and application ID without colliding. Key epoch and
+transport address are intentionally not part of durable dedupe. Restarting
+the connection requires the same agent pin to prove on the new channel and
+sign a fresh envelope using its new proof nonce. The same application ID and
+same content return the existing fsynced receipt; a same-ID/different-content
+packet that is correctly signed triggers the existing quarantine conflict
+policy without overwriting content. Duplicate or conflict never release or
+perform an effect. This test reopened the file-backed quarantine; the owner
+pin registry itself is still in memory.
+
+The trusted runtime must supply channel binding from the locally observed
+**completed Noise handshake hash** at both ends, not from peer JSON, a
+display label/Ref, network route or static host key. This no-network fixture
+uses synthetic channel values. Its wall-clock 750 ms challenge and cached
+connection claims are exploratory defaults, not deployment values. Before
+release, prove bounded monotonic challenge/lease expiry, close on a dead
+connection, durable epoch/high-water plus disconnected-verifier revocation
+freshness, real OS signer isolation, and an atomic authorization boundary for
+any later release. The fixture checks current pin at ingress; it does not
+make an in-flight file write and later owner rotation a cross-store
+transaction. No signed Ref portability, P2P wiring or authority claim follows
+from these tests.
