@@ -303,7 +303,7 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
                 with Path(request["checkpoint_path"]).open("rb") as stream:
                     retry_checkpoint = stream.read(MAX_CHECKPOINT_BYTES + 1)
                 if retry_checkpoint != checkpoint:
-                    raise CoordinationError("HANDOFF_CHECKPOINT_CHANGED")
+                    raise CoordinationError("HANDOFF_CHECKPOINT_CHANGED") from error
                 _verify_close_contract(
                     replacement, cfg=cfg, prior=prior, native_call=native_call
                 )
