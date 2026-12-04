@@ -241,3 +241,41 @@ audited `getpeereid` check can identify a local Unix-socket peer. A same-UID
 launchd child, normal Node permissions, a copied public key or an arbitrary
 caller-provided UID is not sufficient. Nothing from this lab implies changing
 SIP/TCC, administering user accounts, or storing a live transferable key.
+
+## Follow-up: portable signed Ref, provenance only
+
+A short human-readable `Ref:` remains a locator, not a trust root or
+permission. This detached verifier fixture starts with an independent trusted
+immutable checkpoint binding the Ref to both the canonical record digest and
+the precise artifact SHA-256. A forwarded package carries the record, a
+detached signature, and the exact artifact bytes. The package cannot add or
+rebind a Ref in the caller's checkpoint. The record accepts only a typed v1
+Ed25519 handoff/final-result schema; its domain-specific fixed-order signing
+prefix is separate from the handshake, message and owner-operation formats.
+
+```sh
+node --test portable-ref.test.mjs
+```
+
+The verifier matches the requested Ref, scope and bound bytes before resolving
+the signer against the independent enrolled (agent, epoch, public-key
+fingerprint) record. It does not trust a key or identity supplied by the
+package. Its result says separately whether a signature mathematically
+verified (or was not checked), whether the Ref/artifact matched, and whether
+the loaded historical key is active, retired or revoked. Every outcome has
+`currentAuthorization: "unknown"`. Even a matching signature under a known
+revoked key does not establish trustworthy historical creation or current
+authority. A signer's claimed time can be returned as provenance data, but
+is not an external time anchor and never influences authorization. The
+fixture permits repeated read-only verification, never ingest, delivery,
+approval or side effects.
+
+Five checks cover plain forwarding, Ref/agent/domain substitution and
+attempted catalog rebinding, tampered record/artifact/signature and unknown
+format/keys, historical proofs after legitimate rotation with no backdated
+authority, and malformed or effect-like inputs. Old enrolled key information
+is supplied by a synthetic immutable caller snapshot; this is not proof of
+a production owner registry, offline revocation freshness or verified time.
+The deployed catalog still needs a trusted out-of-band or signed persistent
+binding and historically scoped trust. OpenPGP export/interoperability may
+be considered separately; it does not change the runtime's authority model.
