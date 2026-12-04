@@ -299,16 +299,24 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   const clampedHooks={};
   const delays=[];
   registerAdeYoloHooks({addHook(n,h){clampedHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{delays.push(ms);}});
-  let cursorCalls=0, controlsCalls=0;
+  let cursorCalls=0, controlsCalls=0; const controlsArgs=[];
   const cursorPaseo={
     providers:{
-      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),status:cursorCalls<2?"loading":"ready"}]};},
-      listControls:async()=>{controlsCalls++;return control;},
+      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),models:[{id:"other"},{id:"composer-2.5",isDefault:true}],status:cursorCalls<2?"loading":"ready"}]};},
+      listControls:async(c)=>{controlsCalls++;controlsArgs.push(c.provider);return control;},
     },
     agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
   };
   await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
   assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
+  assert.deepEqual(controlsArgs,["cursor/composer-2.5"]); // host listControls needs provider/model (2026-12-04 regression)
+
+  // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
+  const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
+  const createPaseo=(models)=>({providers:{snapshot:async()=>({entries:[{...row("cursor",[]),models}]}),listControls:async(c)=>{controlsArgs.push(c.provider);return control;}}});
+  await clampedHooks["agent.create.before"](createReq({provider:"cursor",model:"composer-2.5"}),{paseo:createPaseo([{id:"x",isDefault:true}])});
+  assert.equal(controlsArgs.at(-1),"cursor/composer-2.5");
+  await assert.rejects(clampedHooks["agent.create.before"](createReq({provider:"cursor"}),{paseo:createPaseo([])}),/no model to read controls for/);
 
   // Persistent loading pins the 20-attempt upper clamp for large safe integers and 10-attempt default for unsafe integers.
   const persistentPaseo=(counter)=>({
