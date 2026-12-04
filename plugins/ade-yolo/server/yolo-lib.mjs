@@ -107,6 +107,17 @@ export function assertNotRetired(provider) {
 export function providerId(provider) {
   return typeof provider === "string" ? provider.trim().split("/", 1)[0] : "";
 }
+/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: Cursor "Composer 2.5" create failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. Assumption: with no explicit model, the daemon launches the catalog default (else the first model); the evidence is for that model. */
+export function controlsConfig(config, catalog) {
+  const provider = providerId(config?.provider);
+  const suffix = typeof config?.provider === "string" ? config.provider.trim().slice(provider.length + 1) : "";
+  const valid = m => typeof m?.id === "string" && m.id.trim() !== "";
+  const models = Array.isArray(catalog?.models) ? catalog.models.filter(valid) : []; // drop bad ids first so a bad default/first entry cannot hide a valid one
+  const model = [suffix, config?.model, models.find(m => m.isDefault)?.id, models[0]?.id]
+    .find(m => typeof m === "string" && m.trim() !== "");
+  if (!model) throw new Error(`ade-yolo: ${provider}: no model to read controls for`);
+  return { ...config, provider: `${provider}/${model.trim()}` };
+}
 /** Exact id (an optional `/model` suffix is Paseo's own form): leading/trailing whitespace never matches. */
 export function isAttachOnly(provider) {
   return typeof provider === "string" && provider === provider.trim() && ATTACH_ONLY.has(providerId(provider));

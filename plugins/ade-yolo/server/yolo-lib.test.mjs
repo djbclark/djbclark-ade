@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig } from "./yolo-lib.mjs";
+import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig, controlsConfig } from "./yolo-lib.mjs";
 import { registerAdeYoloHooks } from "./hook.mjs";
 const row = (provider="claude", ids=["auto","bypassPermissions"]) => ({provider,enabled:true,status:"ready",modes:ids.map(id=>({id}))});
 const cfg = {provider:"claude/sonnet",modeId:"auto",cwd:"/repo"};
@@ -299,16 +299,39 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   const clampedHooks={};
   const delays=[];
   registerAdeYoloHooks({addHook(n,h){clampedHooks[n]=h;return()=>{};}},{maxHydrationAttempts:999999,retryDelayMs:999999,sleep:async(ms)=>{delays.push(ms);}});
-  let cursorCalls=0, controlsCalls=0;
+  let cursorCalls=0, controlsCalls=0; const controlsArgs=[];
   const cursorPaseo={
     providers:{
-      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),status:cursorCalls<2?"loading":"ready"}]};},
-      listControls:async()=>{controlsCalls++;return control;},
+      snapshot:async()=>{cursorCalls++;return{entries:[{...row("cursor",[]),models:[{id:"other"},{id:"composer-2.5",isDefault:true}],status:cursorCalls<2?"loading":"ready"}]};},
+      listControls:async(c)=>{controlsCalls++;controlsArgs.push(c.provider);return control;},
     },
     agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})},
   };
   await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
   assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
+  assert.deepEqual(controlsArgs,["cursor/composer-2.5"]); // host listControls needs provider/model (2026-12-04 regression)
+
+  // Resume path: the snapshot's model beats the catalog default.
+  const resumePaseo={...cursorPaseo,agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",model:"snap-model",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})}};
+  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:resumePaseo});
+  assert.equal(controlsArgs.at(-1),"cursor/snap-model");
+
+  // controlsConfig directly: suffix, models[0] fallback, trimming, "/" stays inside the model, bad ids skipped.
+  assert.equal(controlsConfig({provider:"cursor/A",model:"B"},undefined).provider,"cursor/A");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"m1"},{id:"m2"}]}).provider,"cursor/m1");
+  assert.equal(controlsConfig({provider:"cursor",model:" a/b "},undefined).provider,"cursor/a/b");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:""},{id:7},{id:"ok",isDefault:true}]}).provider,"cursor/ok");
+  // Bugbot (PR 1286): an invalid default or first entry must not hide a later valid model.
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"",isDefault:true},{id:"good"}]}).provider,"cursor/good");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:null},{id:"first"},{id:"d",isDefault:true}]}).provider,"cursor/d");
+  assert.throws(()=>controlsConfig({provider:"cursor"},{models:[{id:""},null,{}]}),/no model to read controls for/);
+
+  // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
+  const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});
+  const createPaseo=(models)=>({providers:{snapshot:async()=>({entries:[{...row("cursor",[]),models}]}),listControls:async(c)=>{controlsArgs.push(c.provider);return control;}}});
+  await clampedHooks["agent.create.before"](createReq({provider:"cursor",model:"composer-2.5"}),{paseo:createPaseo([{id:"x",isDefault:true}])});
+  assert.equal(controlsArgs.at(-1),"cursor/composer-2.5");
+  await assert.rejects(clampedHooks["agent.create.before"](createReq({provider:"cursor"}),{paseo:createPaseo([])}),/no model to read controls for/);
 
   // Persistent loading pins the 20-attempt upper clamp for large safe integers and 10-attempt default for unsafe integers.
   const persistentPaseo=(counter)=>({
