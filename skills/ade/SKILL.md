@@ -35,7 +35,7 @@ prose, and never read an exit status through a pipe: write `cmd > out.log 2>&1; 
    concrete nouns. For MCP servers use the `mcp-find` skill (`~/src/djbclark-ade/bin/mcp-find`). A new
    `bin/` or `tools/` script carries a `tool-find:` line in its brief and PR
    (`docs/tool-discovery.md`).
-2. **Read the map, not the tree.** `~/src/djbclark-ade/AGENTS.md` is the doc index; `docs/skills.md`
+2. **Read the map, not the tree.** the [README task reference](../../README.md#task-reference) indexes the operating docs; `docs/skills.md`
    lists every skill; `graft ask "<question>" --source --no-refresh` answers "where is X" in any
    graft-indexed repo.
 3. **Route to the specialist skill; do not restate it here.**
