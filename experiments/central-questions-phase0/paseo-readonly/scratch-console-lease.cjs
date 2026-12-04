@@ -60,6 +60,7 @@ function render(rows) {
 function openLeaseConsole(source, {
   storage, paint = () => {}, now = Date.now,
   schedule = setTimeout, cancelTimer = clearTimeout,
+  onInvalidate = () => {},
 } = {}) {
   let active = null, connected = false, stopped = false, checking = false, stopUpdates = () => {}, floor = -1;
   let text = UNKNOWN;
@@ -75,6 +76,7 @@ function openLeaseConsole(source, {
     active = null;
     if (before?.timer != null) cancelTimer(before.timer);
     show(UNKNOWN);
+    if (before) onInvalidate(); // local UI signal without parsing diagnostic text
   }
   function clock() {
     const t = now();

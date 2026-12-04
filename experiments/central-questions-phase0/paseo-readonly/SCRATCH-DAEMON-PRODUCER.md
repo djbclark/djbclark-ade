@@ -40,4 +40,6 @@ The daemon and workspace are created for the test and removed. The harness asser
 
 ## Next operator check
 
+The separate [keyboard inbox proof](OPERATOR-INBOX-PROOF.md) uses the local view lease with two fictional scopes. It does not enroll a production caller or change the blocker below.
+
 Build a reviewed native extension or daemon-side observer that can read current scope ownership independently, use a real policy epoch, and attest all pending occurrences through a snapshot fence the console can verify on reconnect; keep it inaccessible to agent code and user payloads. Start with one newly enrolled scratch seat plus one unrelated seat: verify known-empty for the enrolled scope only, one synthetic asking card, a dropped or lost event with unknown state, owner rotation without old drafts becoming reusable, and startup with nonempty state remaining unknown until complete reconciliation. Add the separate conditional receiver only after this read path has passed independent review. Do not use an ad hoc approval route.
