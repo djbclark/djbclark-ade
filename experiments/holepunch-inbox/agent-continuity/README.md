@@ -123,3 +123,67 @@ any later release. The fixture checks current pin at ingress; it does not
 make an in-flight file write and later owner rotation a cross-store
 transaction. No signed Ref portability, P2P wiring or authority claim follows
 from these tests.
+
+## Follow-up: durable owner high-water and fail-closed receiver restart
+
+This third slice layers a local SQLite ledger over the previous synthetic
+handshake and message gates. It reuses
+[the signed-agent-message paper contract](../../../docs/signed-agent-message.md)
+on distinct keys, explicit revocation, verify-before-exposure, no authority
+from provenance and a separate owner decision. It exercises [ADE #1284](https://github.com/djbclark/djbclark-ade/issues/1284),
+not the paper contract's B1/D1 feature gate; none of its tools, mailbox or
+approval assertions are implemented here. Tested on Node 24.22.3 with
+built-in `node:sqlite`:
+
+```sh
+node --test continuity.test.mjs messages.test.mjs durable-owner-registry.test.mjs
+```
+
+The fixture's receiver pins a separate owner Ed25519 public key, domain and
+verifier at initialization. Approved enrollment, rotation and revoke use a
+versioned, typed, domain-separated canonical signed event. Each event binds
+its sequence, previous signed-event digest, stable agent ID and expected
+current key epoch/pin where applicable. The receiver verifies the event
+chain and owner signature before rehydrating the previous private broker.
+The signed journal, materialized agent pins/revoke tombstones, and the
+durable high-water sequence/digest advance in **one** SQLite transaction
+(`BEGIN IMMEDIATE`, rollback journal and `synchronous=FULL`). The existing
+database's configuration pin must match; a reopen does not initialize an
+absent ledger automatically. Normalized historical keys cannot be reused,
+and current pinned changes must match the exact stored owner predecessor.
+
+The broker is callable only after an authenticated current-head response to
+a fresh receiver nonce from the mock owner freshness source. Unavailable,
+malformed, nonce-replayed, conflicting, or stale-from-authority responses
+produce only `unknown` and no renewed verified broker. Even a correctly
+owner-signed response containing a fresh nonce is refused if its advertised
+head regresses the local intact floor. Previously issued broker views are
+invalidated on refresh, local high-water change, receiver close or monotonic
+lease expiry. The nonce/challenge/verified-session state is disposable; a
+fresh OS receiver process goes through freshness and reconnect proof again.
+An independently retained application receipt survives owner-approved
+rekey only when the replacement key has proved and signed a fresh envelope
+for the same stable application ID and content.
+
+Seven focused checks cover actual OS receiver restart, revoked floor
+fencing a freshly signed stale head, old-head replay/same-sequence conflict
+and stale owner CAS, unavailable freshness and lease expiry, preserved
+receipt after rotation, an injected SQL error after journal and pin writes
+rolling back the whole transaction, and a second database handle advancing
+the floor so the prior cached view cannot verify. All source/signature and
+agent messages are synthetic; no transport endpoints, user/production key,
+signer installation, signed Ref export, NATS or deployment participate.
+
+**Boundaries:** A restored or tampered entire database/disk could restore
+both its state and local floor. SQLite's same-filesystem transaction is
+neither a protected witness nor aggregate machine rollback protection.
+Production needs an independently protected monotonic witness or current
+authoritative head that actually observes latest revocations; keep
+untrusted-peer release disabled when freshness cannot be established. This
+mock trusts the fresh-head signer to state its current authoritative head;
+it does not establish witness availability, quorum/fork consistency, owner
+key-compromise recovery, cross-device migration or what happens during a
+partition. Delays before the next refresh/lease check and changes during an
+already-admitted file write do not provide instantaneous universal
+revocation. A transaction across that external storage boundary, production
+timing and OS signer isolation remain separate review gates.
