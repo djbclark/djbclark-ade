@@ -285,7 +285,7 @@ class HandoffRecoverTests(unittest.TestCase):
                     updated_claim = ade_claims.read_claim("c1")
                     self.assertEqual(updated_claim["owner"]["agent"], "a_succ")
 
-    def _stale_contract_attempt(self, tmp):
+    def _stale_contract_attempt(self, tmp, *, replacement_verified=True):
         root, state_dir, cfg, record, prior_owner, next_owner = self._env_setup(tmp, provider="codex")
         checkpoint = root / "checkpoint.md"
         checkpoint.write_bytes(b"# Checkpoint\n")
@@ -322,9 +322,12 @@ class HandoffRecoverTests(unittest.TestCase):
         manifest_path = Path(cfg["generation_manifest"])
         manifest = json.loads(manifest_path.read_text())
         manifest["retirement_contracts"] = [
-            {"server": "s1", "provider": "codex", "daemon_version": version, "verified": True}
-            for version in ("0.14.0", "0.15.0")
+            {"server": "s1", "provider": "codex", "daemon_version": "0.14.0", "verified": True},
         ]
+        if replacement_verified is not None:
+            manifest["retirement_contracts"].append(
+                {"server": "s1", "provider": "codex", "daemon_version": "0.15.0", "verified": replacement_verified}
+            )
         manifest_path.write_text(json.dumps(manifest))
         return state_dir, retry, protocol, record, prior_owner, archives, live
 
@@ -352,6 +355,39 @@ class HandoffRecoverTests(unittest.TestCase):
             self.assertEqual(retry()["status"], "transferred")
             self.assertEqual(retry()["status"], "already-complete")
             self.assertEqual(archives, [True])
+
+    def test_stale_contract_refresh_requires_independently_verified_replacement(self):
+        for verified in (None, False):
+            with self.subTest(verified=verified), tempfile.TemporaryDirectory() as tmp:
+                state_dir, retry, protocol, _, _, archives, _ = self._stale_contract_attempt(
+                    tmp, replacement_verified=verified,
+                )
+                before = self._handoff_intent(state_dir)
+                with patch.object(handoff_mod, "mark_admission") as mark_admission:
+                    with self.assertRaisesRegex(coord.CoordinationError, "RUNNING_DAEMON_CONTRACT_MISMATCH"):
+                        retry()
+                mark_admission.assert_not_called()
+                self.assertEqual(self._handoff_intent(state_dir), before)
+                self.assertEqual(archives, [])
+                self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
+
+    def test_stale_contract_retry_refuses_changed_checkpoint_before_drain(self):
+        for refreshed in (False, True):
+            with self.subTest(refreshed=refreshed), tempfile.TemporaryDirectory() as tmp:
+                state_dir, retry, protocol, _, _, archives, _ = self._stale_contract_attempt(tmp)
+                if refreshed:
+                    with patch.object(handoff_mod, "mark_admission", side_effect=InterruptedError):
+                        with self.assertRaises(InterruptedError):
+                            retry()
+                before = self._handoff_intent(state_dir)
+                (state_dir.parent / "checkpoint.md").write_bytes(b"# Different checkpoint\n")
+                with patch.object(handoff_mod, "mark_admission") as mark_admission:
+                    with self.assertRaisesRegex(coord.CoordinationError, "HANDOFF_CHECKPOINT_CHANGED"):
+                        retry()
+                mark_admission.assert_not_called()
+                self.assertEqual(self._handoff_intent(state_dir), before)
+                self.assertEqual(archives, [])
+                self.assertTrue(all(call[0] == "role get" for call in protocol.calls))
 
     def test_stale_contract_refresh_refuses_after_drain_or_when_authority_is_uncertain(self):
         cases = ("draining", "revision", "owner", "epoch", "fence", "evidence", "result", "external", "server")
