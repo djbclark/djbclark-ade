@@ -4,6 +4,8 @@
 // No installation, socket, request handler, provider call, or agent write here.
 const { createHmac, randomBytes } = require("node:crypto");
 const { createProducerOverview } = require("./producer-contract.cjs");
+const { openLeaseConsole } = require("./scratch-console-lease.cjs");
+const sourcesForConsole = new WeakMap();
 
 const MAX_PENDING = 8;
 const MAX_OCCURRENCES = 32;
@@ -77,8 +79,8 @@ function canonicalRequest(v) {
  * The process operator owns daemon and lookupPolicy; there is no ingress on
  * this object. Native console frames cannot call the projector's private source.
  */
-function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now) {
-  const fail = () => Object.freeze({ view: unknown, close() {}, evidence: () => ({ minted: 0, retired: 0 }) });
+function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now, { authority = null } = {}) {
+  const fail = () => Object.freeze({ view: unknown, close() {}, evidence: () => null });
   let initial;
   let pin;
   try {
@@ -106,14 +108,25 @@ function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now) {
     owner: pin.owner, ownerEpoch: pin.ownerEpoch, categories: [pin.category],
   }], { now });
   const recorded = new Map();
-  let minted = 0, retired = 0, maxRetiredRevision = 0, lost = false, unsubscribe = () => {};
+  const listeners = new Set(), viewerTags = new WeakMap();
+  const notify = () => {
+    for (const listener of [...listeners]) {
+      try { listener(); } catch { /* display must not affect the daemon */ }
+    }
+  };
+  let minted = 0, retired = 0, maxRetiredRevision = 0, watermark = 0;
+  let lost = false, witnessedStream = false, authorityReady = false;
+  let unsubscribe = () => {}, stopAuthority = () => {};
   const clear = () => {
     if (lost) return;
     lost = true;
     projection.disconnect(source);
     recorded.clear();
     unsubscribe();
+    stopAuthority();
     key.fill(0);
+    notify();
+    listeners.clear();
   };
   function current() {
     try {
@@ -165,6 +178,7 @@ function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now) {
         if (!write(e)) return clear();
         recorded.set(q.id, { request: q, event: e });
         minted++;
+        witnessedStream = true;
       } else if (native.type === "permission_resolved") {
         const evidence = recorded.get(native.requestId);
         if (!evidence) return;
@@ -178,10 +192,26 @@ function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now) {
     } catch { clear(); }
   }
   try {
-    unsubscribe = daemon.agentManager.subscribe(onLocalEvent, { agentId, replayState: false });
+    unsubscribe = daemon.agentManager.subscribe(entry => {
+      if (lost || (entry.agentId ?? entry.agent?.id) !== agentId) return;
+      if (!epoch(watermark + 1)) return clear();
+      watermark++;
+      onLocalEvent(entry);
+      if (!lost) notify();
+    }, { agentId, replayState: false });
+    if (authority && typeof authority.subscribe === "function" && typeof authority.authorize === "function") {
+      const stop = authority.subscribe(() => {
+        if (!current()) clear();
+        else notify(); // viewer grant changed, scope may otherwise be stable
+      });
+      if (typeof stop === "function") {
+        if (lost) stop();
+        else { stopAuthority = stop; authorityReady = true; }
+      }
+    }
   } catch { clear(); }
 
-  function view() {
+  function observeLocalScope() {
     const pending = current();
     if (!pending) { clear(); return unknown(); }
     try {
@@ -204,24 +234,86 @@ function openScratchProducer(daemon, agentId, lookupPolicy, now = Date.now) {
       return { coverage: "enrolled_mock_seat_only", pending: v.pending };
     } catch { clear(); return unknown(); }
   }
-  return Object.freeze({ view, close: clear, evidence: () => ({ minted, retired, maxRetiredRevision }) });
-}
 
-const labels = Object.freeze({
-  scope: "Scope decision", clarification: "Clarification", priority: "Priority decision",
-});
-function renderScratchQuestions(view) {
-  const heading = "ADE questions · scratch only · read-only";
-  if (view?.coverage !== "enrolled_mock_seat_only" || !Array.isArray(view.pending)
-      || view.pending.length > MAX_PENDING || view.pending.some(row =>
-        !row || typeof row.category !== "string" || !Object.hasOwn(labels, row.category) || !epoch(row.revision) || row.revision < 1)) {
-    return heading + "\nQuestions: unknown (no verified scope).";
+  function authorized(viewer) {
+    try {
+      return authorityReady && viewer !== null && typeof viewer === "object"
+        && authority.authorize(viewer, pin) === true;
+    } catch { return false; }
   }
-  return [
-    heading,
-    "Enrolled scratch seat: " + view.pending.length + " pending. Outside this scope: unknown.",
-    ...view.pending.map(row => "- " + labels[row.category] + " (revision " + row.revision + ")"),
-  ].join("\n");
+  function captureForViewer(viewer) {
+    if (lost || !witnessedStream || !authorized(viewer)) return null;
+    try {
+      const before = watermark;
+      const managerInventory = current();
+      if (!managerInventory) { clear(); return null; }
+      // A default empty manager map alone is not an authoritative inventory.
+      // Require an observed stream transition and a successful complete
+      // in-process native mock inventory which agrees with that manager map.
+      // No socket data or historic pending array is used for this check.
+      const sourceInventory = session.getPendingPermissions();
+      if (!Array.isArray(sourceInventory) || Object.getPrototypeOf(sourceInventory) !== Array.prototype
+          || sourceInventory.length > MAX_PENDING || sourceInventory.length !== managerInventory.size) return null;
+      const ids = new Set();
+      for (let i = 0; i < sourceInventory.length; i++) {
+        const slot = Object.getOwnPropertyDescriptor(sourceInventory, String(i));
+        if (!slot || !Object.hasOwn(slot, "value") || !slot.value || typeof slot.value !== "object") return null;
+        const id = Object.getOwnPropertyDescriptor(slot.value, "id");
+        if (!id || !Object.hasOwn(id, "value") || !safeId(id.value) || ids.has(id.value)
+            || managerInventory.get(id.value) !== slot.value) return null;
+        ids.add(id.value);
+      }
+      const observed = observeLocalScope();
+      if (observed.coverage !== "enrolled_mock_seat_only" || lost || before !== watermark
+          || current() !== managerInventory || !authorized(viewer)) return null;
+      if (!viewerTags.has(viewer)) viewerTags.set(viewer, randomBytes(32).toString("hex"));
+      const viewerTag = viewerTags.get(viewer);
+      const events = new Map([...recorded.values()].map(e => [e.event.occurrence, e.event]));
+      const rows = observed.pending.map(row => {
+        const e = events.get(row.occurrence);
+        if (!e || e.state !== "pending" || e.revision !== row.revision || e.owner !== pin.owner
+            || e.ownerEpoch !== pin.ownerEpoch || e.producerSession !== producerSession
+            || !opaque(e.contentDigest)) throw Error("unbound record");
+        return { occurrence: e.occurrence, category: e.category, revision: e.revision, expiresAt: e.expiresAt,
+          draftKey: hash(JSON.stringify(["scratch-draft-v1", pin.host, producer, producerSession,
+            viewerTag, e.owner, e.ownerEpoch, e.occurrence, e.revision, e.contentDigest, e.category])),
+        };
+      });
+      return { version: 1, scopeTag: producerSession, watermark: before, rows };
+    } catch { return null; } // read errors are unknown, never a known-empty verdict
+  }
+  const handle = Object.freeze({
+    // A diagnostic snapshot for the authorized caller only; not a renderable
+    // lease or a local-draft binding.
+    view(viewer) {
+      const s = captureForViewer(viewer);
+      if (!s) return unknown();
+      return { coverage: "enrolled_mock_seat_only", pending: s.rows.map(({ occurrence, category, revision, expiresAt }) => ({
+        host: pin.host, occurrence, category, revision, expiresAt,
+      })) };
+    },
+    close: clear,
+    evidence: viewer => authorized(viewer) ? { minted, retired, maxRetiredRevision } : null,
+  });
+  sourcesForConsole.set(handle, {
+    capture: captureForViewer,
+    subscribe(listener) {
+      if (!authorityReady || lost) return null;
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    now,
+  });
+  return handle;
 }
 
-module.exports = { openScratchProducer, renderScratchQuestions };
+function openScratchConsole(producer, viewer, options = {}) {
+  const ops = sourcesForConsole.get(producer);
+  const source = ops && {
+    capture: () => ops.capture(viewer),
+    subscribe: listener => ops.subscribe(listener),
+  };
+  return openLeaseConsole(source, ops ? { ...options, now: ops.now } : options);
+}
+
+module.exports = { openScratchProducer, openScratchConsole };

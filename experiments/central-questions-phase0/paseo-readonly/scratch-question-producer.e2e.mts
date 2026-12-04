@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { createConnection } from "node:net";
 
 const require = createRequire(import.meta.url);
-const { openScratchProducer, renderScratchQuestions } = require("./scratch-question-producer.cjs");
+const { openScratchProducer, openScratchConsole } = require("./scratch-question-producer.cjs");
 const root = resolve(process.argv[2]);
 const source = (file: string) =>
   import(pathToFileURL(resolve(root, "packages/server/src/server", file)).href);
@@ -56,28 +56,64 @@ try {
   assert(workspace);
   const addSeat = () => ctx.client.createAgent({ workspaceId: workspace.id, provider: "mock", cwd: staticDir });
   const a = await addSeat(), b = await addSeat();
-  let policy = {
+  const viewerA = Object.freeze({}), viewerB = Object.freeze({});
+  const grantListeners = new Set<() => void>();
+  let grantA = true;
+  const authority = {
+    authorize(viewer: object, policy: { agentId: string, workspaceId: string }) {
+      return policy.workspaceId === workspace.id && (
+        (viewer === viewerA && policy.agentId === a.id && grantA) || (viewer === viewerB && policy.agentId === b.id));
+    },
+    subscribe(listener: () => void) {
+      grantListeners.add(listener);
+      return () => grantListeners.delete(listener);
+    },
+  };
+  const notifyGrants = () => { for (const l of [...grantListeners]) l(); };
+  const policy = {
     host: "scratch", daemonId: daemon.getServerId(), workspaceId: workspace.id, agentId: a.id,
     owner: "a".repeat(64), ownerEpoch: 7, category: "clarification",
   };
   const lookup = (id: string) => id === policy.agentId ? policy : null;
   const attach = (id: string, get = lookup) => {
-    const reader = openScratchProducer(daemon, id, get);
+    const reader = openScratchProducer(daemon, id, get, Date.now, { authority });
     readers.push(reader);
     return reader;
   };
   const enrolled = attach(a.id);
-  assert.deepEqual(enrolled.view(), { coverage: "enrolled_mock_seat_only", pending: [] });
+  const paints: string[] = [];
+  const localDrafts = new Map<string, string>();
+  let storeReads = 0;
+  const consoleView = openScratchConsole(enrolled, viewerA, {
+    paint: (s: string) => paints.push(s),
+    storage: {
+      getItem(k: string) { storeReads++; return localDrafts.get(k) ?? null; },
+      setItem(k: string, value: string) { localDrafts.set(k, value); },
+    },
+  });
+  readers.push(consoleView);
+  assert.deepEqual(enrolled.view(viewerA), { coverage: "unknown", pending: null }, "startup lacks a witnessed inventory");
+  assert.equal(consoleView.refresh(), null);
   const unverified = attach(b.id);
-  assert.deepEqual(unverified.view(), { coverage: "unknown", pending: null });
+  assert.deepEqual(unverified.view(viewerB), { coverage: "unknown", pending: null });
   const wrongScope = attach(a.id, () => ({ ...policy, workspaceId: "not-the-enrolled-workspace" }));
-  assert.equal(wrongScope.view().pending, null);
+  assert.equal(wrongScope.view(viewerA).pending, null);
   await ctx.client.sendMessage(a.id, "Emit synthetic questions.");
-  await waitFor(() => enrolled.view().pending?.length === 1);
-  const row1 = enrolled.view().pending[0];
+  await waitFor(() => enrolled.view(viewerA).pending?.length === 1);
+  assert.equal(enrolled.view(viewerB).pending, null, "producer enrollment is not a viewer grant");
+  assert.equal(enrolled.evidence(viewerB), null);
+  const row1 = enrolled.view(viewerA).pending[0];
   assert.equal(row1.revision, 1); assert.equal(row1.category, "clarification");
   assert.match(row1.occurrence, /^[a-f0-9]{64}$/);
   assert.equal(typeof enrolled.observe, "undefined", "no API for client-supplied events");
+  let lease = consoleView.refresh();
+  const firstLease = lease;
+  assert.equal(lease?.version, 1);
+  const firstHandle = consoleView.rows(lease)[0].handle;
+  assert.equal(consoleView.saveDraft(lease, firstHandle, "private synthetic draft"), true);
+  let operatorView = consoleView.text(lease);
+  assert.match(operatorView, /Clarification \(revision 1\)/);
+
   await ctx.client.sendMessage(b.id, "Emit synthetic questions.");
   await waitFor(() => daemon.agentManager.getAgent(b.id)?.pendingPermissions.size === 1);
   const response = await ctx.client.fetchAgentTimeline(b.id, { direction: "tail", limit: 1 });
@@ -86,32 +122,42 @@ try {
   for (const missing of ["producer", "producerSession", "occurrence", "revision", "owner", "ownerEpoch", "scope"])
     assert.equal(Object.hasOwn(native, missing), false);
   assert.equal(Object.hasOwn(response.agent, "owner"), false);
-  assert.equal(unverified.view().pending, null, "native daemon reply doesn't enroll");
+  assert.equal(unverified.view(viewerB).pending, null, "native daemon reply doesn't enroll");
   const late = attach(b.id, () => ({ ...policy, agentId: b.id }));
-  assert.equal(late.view().pending, null, "can't treat pre-existing pending list as trusted history");
-  assert.deepEqual(enrolled.view().pending, [row1], "other-scope activity is nonblocking");
-  const operatorView = renderScratchQuestions(enrolled.view());
-  assert.match(operatorView, /Clarification \(revision 1\)/);
-  assert.match(renderScratchQuestions(unverified.view()), /Questions: unknown/);
-  const rendered = JSON.stringify(enrolled.view()) + operatorView;
+  assert.equal(late.view(viewerB).pending, null, "can't use prior pending list as trusted history");
+  assert.deepEqual(enrolled.view(viewerA).pending, [row1], "other scope is nonblocking");
+  const rendered = JSON.stringify(enrolled.view(viewerA)) + operatorView;
   for (const privateValue of [a.id, b.id, workspace.id, policy.owner, native.id,
-      "Which surface", "mock_questions", "MockQuestions", "contentDigest", "producerSession"]) {
+      "Which surface", "mock_questions", "MockQuestions", "contentDigest", "producerSession", "private synthetic draft"]) {
     assert(!rendered.includes(privateValue));
   }
-  await ctx.client.cancelAgent(a.id); // only stop the synthetic turn, never answer a permission
-  await waitFor(() => enrolled.evidence().retired === 1);
-  assert.equal(enrolled.evidence().maxRetiredRevision, 2);
-  assert.deepEqual(enrolled.view(), { coverage: "enrolled_mock_seat_only", pending: [] });
-  await ctx.client.sendMessage(a.id, "Emit synthetic questions.");
-  await waitFor(() => enrolled.view().pending?.length === 1);
-  assert.notEqual(enrolled.view().pending[0].occurrence, row1.occurrence);
-  assert.equal(enrolled.view().pending[0].revision, 1);
-  policy = { ...policy, owner: "b".repeat(64), ownerEpoch: 8 };
-  assert.deepEqual(enrolled.view(), { coverage: "unknown", pending: null });
-  assert.equal(attach(a.id).view().pending, null, "fresh owner cannot inherit unresolved evidence");
+
+  grantA = false; notifyGrants();
+  assert.match(paints.at(-1)!, /Questions: unknown/, "revocation clears an already painted screen");
+  assert.equal(consoleView.readDraft(lease, firstHandle), null);
+  assert.equal(storeReads, 0, "no storage reads for a revoked view");
+  grantA = true; notifyGrants();
+  assert.equal(consoleView.rows(lease), null, "a re-grant does not restore old handles");
+  lease = consoleView.refresh();
+  const resumedHandle = consoleView.rows(lease)[0].handle;
+  assert.equal(consoleView.readDraft(lease, resumedHandle), "private synthetic draft");
+  assert.equal(consoleView.rows(firstLease), null);
+  operatorView = consoleView.text(lease);
+
+  await ctx.client.cancelAgent(a.id); // stop the synthetic turn; never answer a permission
+  await waitFor(() => enrolled.evidence(viewerA).retired === 1);
+  assert.equal(enrolled.evidence(viewerA).maxRetiredRevision, 2);
+  assert.match(paints.at(-1)!, /Questions: unknown/);
+  assert.equal(consoleView.readDraft(lease, resumedHandle), null);
+  const stopped = daemon.agentManager.getAgent(a.id);
+  assert.equal(stopped.pendingPermissions.size, 0);
+  assert.equal(stopped.session.getPendingPermissions().length, 1,
+    "v0.19.1 mock provider still reports the canceled request");
+  assert.deepEqual(enrolled.view(viewerA), { coverage: "unknown", pending: null });
+  assert.equal(consoleView.refresh(), null, "manager empty, provider not: no verified empty claim");
   assert.equal(approvalCalls, 0);
   console.log(operatorView);
-  console.log("Pinned native mock: two seats, enrolled revision 1; native cancel retired it at revision 2; new occurrence starts at 1; unrelated and owner-change scopes unknown; zero approvals");
+  console.log("Pinned native mock: scoped rev 1 lease; viewer revocation cleared prior paint and local draft access; correct re-grant preserved the draft only through a new lease. After cancel, manager empty but native inventory retained the request; unknown, not empty. Zero approvals.");
 } finally {
   for (const r of readers) r.close();
   if (ctx) await ctx.cleanup();
