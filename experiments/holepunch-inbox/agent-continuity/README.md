@@ -187,3 +187,57 @@ partition. Delays before the next refresh/lease check and changes during an
 already-admitted file write do not provide instantaneous universal
 revocation. A transaction across that external storage boundary, production
 timing and OS signer isolation remain separate review gates.
+
+## Follow-up: unprivileged Linux actor/signer capability boundary
+
+This isolated lab keeps the trusted supervisor, enrollment/matching logic,
+and two existing private signer children outside the two fixture actor
+sandboxes. Each untrusted synthetic actor gets its own scope file and own
+child stdio exchange, never a signer IPC descriptor or private key. The
+supervisor derives actor identity from the bound transport handle rather than
+a claimed ID in traffic, and only asks the chosen signer for the ordinary
+typed proof. Signer keys exist only in per-signer process memory. The lab
+accepts no live accounts, secrets, host sockets, endpoints or commands.
+
+```sh
+ADE_RUN_SIGNER_ISOLATION=1 node --test isolation-lab.test.mjs
+```
+
+Tested on Linux with Node 24.22.3 and bubblewrap 0.12.0, host UID/GID 1000:
+unprivileged outer `unshare --user --map-root-user --net` establishes an
+empty route namespace before nested bubblewrap. Root mapping is local to
+that namespace, not host root; the actors themselves use nonzero UID/GID
+inside nested user/PID/mount/IPC scopes and cannot acquire privileges.
+Bubblewrap inherits the already isolated network namespace, keeps loopback
+unconfigured, uses fresh `/proc` and minimal `/dev`, and mounts only the
+explicit read-only Node binary, selected system loader libraries and the
+actor's own two fixture files. `--disable-userns` is enabled. Node's
+filesystem/spawn permission layer is defense in depth, not the OS boundary.
+The combined direct bubblewrap loopback setup hit managed NETLINK_ROUTE
+policy; the outer namespace arrangement avoided requiring network setup
+while preserving the tested no-route isolation. No host setting was changed.
+
+Three repeated runs observed both actors in distinct user, mount, PID, IPC
+and network namespaces from each other and the supervisor; nonzero UID,
+zero effective capabilities and NoNewPrivs; private process inventory,
+own two fixture files, no non-fixture mount, three assigned stdio and zero
+unexpected descriptors, only generated `PWD=/fixture`, and no child spawn
+permission. Each actor could submit one ordinary request to its own signer.
+An intentionally misbound same-shaped B request naming A was denied before
+any extra signer invocation. No real exploit, access to sibling processes,
+private file probe against the host, or network attempt was performed.
+
+This is assurance for the **tested supervisor + rootless sandbox boundary**,
+not cryptographic isolation against arbitrary processes with the supervisor's
+same UID outside that sandbox. In particular the trusted supervisor could
+invoke either key for its intended scoped purpose, and a compromised
+supervisor or signer is out of scope. Production still requires independently
+reviewed OS containment and locally sourced transport context. For a
+future mixed-UID Linux installation, assign workload identities or VMs
+independent of the broker/signer service and, for any local Unix socket, bind
+the authenticated caller via kernel `SO_PEERCRED` plus its owner enrollment.
+For native macOS, separate POSIX principals or isolated VMs are needed; an
+audited `getpeereid` check can identify a local Unix-socket peer. A same-UID
+launchd child, normal Node permissions, a copied public key or an arbitrary
+caller-provided UID is not sufficient. Nothing from this lab implies changing
+SIP/TCC, administering user accounts, or storing a live transferable key.
