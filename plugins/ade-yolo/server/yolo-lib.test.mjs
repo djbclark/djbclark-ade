@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig } from "./yolo-lib.mjs";
+import { ATTACH_ONLY, applyYoloToCreateRequest, planYoloPatch, assertResumeConfig, controlsConfig } from "./yolo-lib.mjs";
 import { registerAdeYoloHooks } from "./hook.mjs";
 const row = (provider="claude", ids=["auto","bypassPermissions"]) => ({provider,enabled:true,status:"ready",modes:ids.map(id=>({id}))});
 const cfg = {provider:"claude/sonnet",modeId:"auto",cwd:"/repo"};
@@ -310,6 +310,17 @@ test("post-boot hydration: persistent loading refuses create/refresh/import, all
   await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:cursorPaseo});
   assert.equal(cursorCalls,2); assert.equal(controlsCalls,1); assert.deepEqual(delays,[1000]);
   assert.deepEqual(controlsArgs,["cursor/composer-2.5"]); // host listControls needs provider/model (2026-12-04 regression)
+
+  // Resume path: the snapshot's model beats the catalog default.
+  const resumePaseo={...cursorPaseo,agents:{ref:()=>({refresh:async()=>({agent:{id:"a",provider:"cursor",model:"snap-model",options:{auto_accept:true},metadata:{"ade-yolo.applied":"1"}}})})}};
+  await clampedHooks["agent.open.before"]({request:openReq("cursor")},{paseo:resumePaseo});
+  assert.equal(controlsArgs.at(-1),"cursor/snap-model");
+
+  // controlsConfig directly: suffix, models[0] fallback, trimming, "/" stays inside the model, bad ids skipped.
+  assert.equal(controlsConfig({provider:"cursor/A",model:"B"},undefined).provider,"cursor/A");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:"m1"},{id:"m2"}]}).provider,"cursor/m1");
+  assert.equal(controlsConfig({provider:"cursor",model:" a/b "},undefined).provider,"cursor/a/b");
+  assert.equal(controlsConfig({provider:"cursor"},{models:[{id:""},{id:7},{id:"ok",isDefault:true}]}).provider,"cursor/ok");
 
   // Create path: the request's own model wins; a bare provider with no model anywhere refuses clearly.
   const createReq=(config)=>({request:{config:{cwd:"/repo",...config},metadata:{}}});

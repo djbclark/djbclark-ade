@@ -107,7 +107,7 @@ export function assertNotRetired(provider) {
 export function providerId(provider) {
   return typeof provider === "string" ? provider.trim().split("/", 1)[0] : "";
 }
-/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: Cursor "Composer 2.5" create failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. */
+/** `paseo.providers.listControls` (like `listFeatures`) takes `provider/model`; a hook config carries them apart or a bare provider (2026-12-04: Cursor "Composer 2.5" create failed `Expected config.provider in "provider/model" format`). Model: explicit, else the catalog default, else its first; none -> refuse clearly. Assumption: with no explicit model, the daemon launches the catalog default (else the first model); the evidence is for that model. */
 export function controlsConfig(config, catalog) {
   const provider = providerId(config?.provider);
   const suffix = typeof config?.provider === "string" ? config.provider.trim().slice(provider.length + 1) : "";
