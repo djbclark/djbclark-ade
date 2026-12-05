@@ -46,6 +46,11 @@ claim failure. A receipt that cannot be written is a stderr warning, never a fai
    re-checked first: a report that appeared meanwhile cancels the notice (`skipped-late-report`). A send that was attempted with an
    unknown result (timeout, other exit code) or a guard refusal is final (`notified`, `notice: "unconfirmed"` / `"refused-by-guard"`),
    as is a crash between `sending` and its record: **at most one notice per launch**; the done marker already carries the outcome.
+   The notice is also held (state `marked`, retried) while the lead or its successor has an open permission or question card, or its
+   card state cannot be read: a sourceless send would answer the card with the notice text. When a late report cancels the notice,
+   our NO-REPORT marker goes too (removed when the worker has not touched it, emptied when its `touch` already claimed it; never
+   with `--dry-run`). Residual: the check and the unlink are separate calls, so a worker `touch` landing in that microsecond
+   window can lose its marker (r3 LOW-3); the report itself is already written then, and the lead reads it.
 
 State is in the receipt, so a restart or a watcher that attaches after the turn ended replays the same decision (the grace clock
 survives; a turn that ended an hour ago is judged on the next pass).

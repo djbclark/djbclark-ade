@@ -454,7 +454,7 @@ def _notify(cfg: Config, path: Path, rec: dict, now: float) -> str:
     if report_state(rec, check_done=False) != "untouched" or (rec.get("marker") == "written" and _marker_changed(rec)):
         rec["state"] = REPORTED                  # the worker reported while the notice waited: it would now be false
         rec["notice"] = "skipped-late-report"
-        if rec.get("marker") == "written" and rec.get("marker_text") and rec.get("marker_stat"):
+        if not cfg.dry_run and rec.get("marker") == "written" and rec.get("marker_text") and rec.get("marker_stat"):
             _neutralize_marker(rec, rec["marker_text"], rec["marker_stat"])   # our NO-REPORT text must not outlive the report
         _save(cfg, path, rec)
         return REPORTED

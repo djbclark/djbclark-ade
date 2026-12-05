@@ -622,3 +622,49 @@ def test_the_texts_do_not_invent_a_stub_when_none_existed(tmp_path):
     assert "No report file" in nr.marker_text(rec, T0)
     w2 = World(tmp_path / "b")
     assert "still reads `STATUS: working`" in nr.notice_text(w2.rec(), T0) and "stub" in nr.marker_text(w2.rec(), T0)
+
+
+def test_dry_run_never_touches_a_marker_even_when_a_late_report_arrived(w):
+    w.sender.outcome = "later"
+    w.scan()
+    w.scan(100)
+    w.report.write_text("STATUS: done\nreal\nDONE\n")
+    text = w.done.read_text()
+    assert nr.scan(w.cfg(dry_run=True)) and w.done.read_text() == text and w.rec()["state"] == nr.MARKED
+
+
+def test_a_late_report_never_truncates_a_marker_the_worker_wrote_into_in_place(w):
+    w.sender.outcome = "later"
+    w.scan()
+    w.scan(100)
+    w.report.write_text("STATUS: done\nreal\nDONE\n")
+    w.done.write_text("worker's own marker")
+    os.utime(w.done, ns=(1, 1))
+    assert w.scan(60) == {WORKER: nr.REPORTED} and w.done.read_text() == "worker's own marker"
+
+
+def test_card_check_covers_the_successor_and_fails_closed_on_the_cli_path(tmp_path, monkeypatch):
+    import ade_subagent_stalls as st
+    successor = "99999999-aaaa-4bbb-8ccc-333333333333"
+    cards = {LEAD: {"PendingPermissions": []}, successor: {"PendingPermissions": [{"id": "p"}]}}
+
+    class Daemon:
+        def inspect_agent(self, agent_id, cli_shape=True):
+            return cards[agent_id]
+    ran = []
+    monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: successor)
+    monkeypatch.setattr(st, "parent_idle", lambda *a, **k: True)
+    monkeypatch.setattr(st, "_run_env", lambda *a, **k: ran.append(1))
+    monkeypatch.setattr(st, "_daemon_client", lambda cfg: Daemon())
+    send = nr.make_sender(tmp_path, paseo=Path("/bin/true"), paseo_guard=Path("/bin/true"), daemon_url=None, warnings=[])
+    assert send(LEAD, "x") == "later" and not ran                # the successor's card blocks the send
+
+    class Proc:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+    monkeypatch.setattr(st, "_daemon_client", lambda cfg: None)
+    for proc in (None, Proc(1, "{}"), Proc(0, "not json"), Proc(0, "{}"), Proc(0, '{"PendingPermissions": [{"id": 1}]}')):
+        monkeypatch.setattr(st, "_run", lambda argv, warnings, proc=proc: proc)
+        assert nr._has_open_card(st, st.make_config(tmp_path, paseo=Path("/bin/true")), LEAD, []) is True
+    monkeypatch.setattr(st, "_run", lambda argv, warnings: Proc(0, '{"PendingPermissions": []}'))
+    assert nr._has_open_card(st, st.make_config(tmp_path, paseo=Path("/bin/true")), LEAD, []) is False
