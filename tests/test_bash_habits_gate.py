@@ -183,6 +183,11 @@ def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
 @pytest.mark.parametrize("command", [
     "x=(sed a)",                              # array data, not a command
     "x=( sed a ); sed p f",
+    "x=(\nsed a\n)\nsed p f",                 # a newline gap (review bot, PR 1296)
+    "sed\n() { :; }",
+    "sed \"-i\" '' -n 's/a/b/p' f",           # a quoted -i the mask hides: GNU would read '' as the script
+    "sed -i \"$suffix\" -n p f",               # an expanded suffix may be empty at run time
+    "sed -i\"$s\" p f",
     "sed () { gsed \"$@\"; }; sed p f",
     "sed() { gsed \"$@\"; }; sed p f",        # a function named sed would call itself
     "sed -i \\\n '' 's/a/b/' f",              # `-i` then a backslash-newline empty string: GNU would read '' as the script
@@ -1903,3 +1908,9 @@ def test_wrapped_send_with_inert_option_operand_still_denied(command):
 ])
 def test_worker_run_safe_forms_pass(command):
     assert not denied(command), command
+
+
+@pytest.mark.parametrize("command", ["sed -i 's/a/b/' f", "sed -i.bak -n p f", "sed -n -e 's/-i/x/' f", "sed -n \"s/$a/b/p\" f"])
+def test_plain_in_place_and_quoted_dash_i_text_are_still_rewritten(command, gsed_path):
+    out = rewritten(command, gsed_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "g" + command

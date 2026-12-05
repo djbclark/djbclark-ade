@@ -1619,6 +1619,7 @@ SED_REASON = ("Use `gsed`, not bare `sed`: this Mac's `sed` is BSD sed and GNU f
 # BSD `sed -i '' SCRIPT f` takes the empty string as the backup suffix; GNU `gsed -i '' ...` reads it as the script.
 SED_I_WORD = re.compile(r"-[A-Za-z]*i")
 SED_EMPTY_WORD = re.compile(r"(?:\$?(?:''|\"\"))+")       # the empty-string forms BSD takes as -i's suffix
+SED_EXPANDED_WORD = re.compile(r"[\"']?\$(?:\{\w+\}|\w+|\(.*\)|`.*`)[\"']?|`.*`")   # a bare variable or substitution
 SED_ODD_WORD = re.compile(r"[$'\"\\\n]*")                 # nothing but quote, `$`, backslash, newline: an empty-string spelling we do not rewrite
 SED_REWRITE_MAX = 100_000                                  # a longer command is denied, not rewritten (keeps the scan bounded)
 SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`({]")
@@ -1709,7 +1710,13 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 break
         if found is not None:
             lo, hi = base + found.start(), base + found.end()
-            if re.match(r"[ \t]*\(", mask[hi:hi + 64]) or re.search(r"=\([ \t]*\Z", mask[max(lo - 64, 0):lo]):
+            after = hi
+            while after < len(mask) and mask[after].isspace():          # also newlines: `x=(\nsed a\n)`, `sed\n() {`
+                after += 1
+            before = lo
+            while before > 0 and mask[before - 1].isspace():
+                before -= 1
+            if mask[after:after + 1] == "(" or mask[max(before - 2, 0):before] == "=(":
                 return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
             if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]):
                 edits.append((lo, hi, gsed))
@@ -1718,10 +1725,15 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 edits.append((lo, hi, "gsed"))
             words_after = list(re.finditer(r"\S+", stage[found.end():]))
             for k, w in enumerate(words_after):
+                spelled = cmd[hi + w.start():hi + w.end()]
+                if spelled != w.group() and SED_I_WORD.match(re.sub(r"['\"\\$]", "", spelled)):
+                    return None, False                   # `"-i"`, `-i"$s"`: an in-place option the mask cannot see
                 if not SED_I_WORD.fullmatch(w.group()) or k + 1 >= len(words_after):
                     continue
                 n = words_after[k + 1]
                 text = cmd[hi + n.start():hi + n.end()]
+                if SED_EXPANDED_WORD.fullmatch(text):
+                    return None, False                   # `-i "$suffix"`: empty at run time, GNU would read it as the script
                 if SED_EMPTY_WORD.fullmatch(text):
                     edits.append((hi + w.end(), hi + n.end(), ""))      # BSD's `-i ''`: GNU wants `-i`
                     safe = False
