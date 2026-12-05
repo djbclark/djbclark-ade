@@ -25,7 +25,12 @@ and the gate's own scan count the same `sed` words and the corrected command has
 every other rule (a command that also trips another rule is denied for that rule, nothing is rewritten); no `sudo` stage
 (root's PATH has no Homebrew, so the denial names the absolute `gsed` path); no BSD `sed -i ''` (GNU reads the `''` as the
 script, so the denial shows `-i` without it). Codex (`--codex`) and Cursor (`--cursor`) have no input-rewrite output, so they
-deny with the corrected command. Agents should still write `gsed` themselves: the rewrite is a safety net, and a client
+deny with the corrected command, as does a worktree-isolated sub-agent (cwd under `.claude/worktrees/`: Claude Code's isolation
+guard refuses a command a hook changed), a `sed` followed by `(` or in `x=(...)` (function name or array data), an empty-string
+`-i` spelling other than a plain `''`, and a command over 100,000 characters (the scan stays bounded). `rtk_hook.py` is a second
+PreToolUse hook that returns `updatedInput` for the same call and Claude Code keeps only one result (the last to finish), so
+`rtk_hook.py` applies the same `plan_sed_fix` to the command it hands to `rtk` (an rtk rewrite then also carries `gsed`; other
+rules' denials still win over both). Agents should still write `gsed` themselves: the rewrite is a safety net, and a client
 without hook rewriting (or a command run outside the hook) still hits BSD `sed`.
 
 **GitHub watchers (2026-11-14).** `gh run watch` and `gh pr checks --watch` are denied (found through `timeout`, `bg`,

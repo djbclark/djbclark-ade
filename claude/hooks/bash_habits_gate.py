@@ -1617,7 +1617,10 @@ SED_REASON = ("Use `gsed`, not bare `sed`: this Mac's `sed` is BSD sed and GNU f
               "the Read tool or `gsed -n A,Bp`; a deliberate BSD call writes "
               "`/usr/bin/sed`.")
 # BSD `sed -i '' SCRIPT f` takes the empty string as the backup suffix; GNU `gsed -i '' ...` reads it as the script.
-BSD_SED_I = re.compile(r"(?:^|\s)-[A-Za-z]*i(\s+(?:''|\"\"))(?=\s|\Z)")
+SED_I_WORD = re.compile(r"-[A-Za-z]*i")
+SED_EMPTY_WORD = re.compile(r"(?:\$?(?:''|\"\"))+")       # the empty-string forms BSD takes as -i's suffix
+SED_ODD_WORD = re.compile(r"[$'\"\\\n]*")                 # nothing but quote, `$`, backslash, newline: an empty-string spelling we do not rewrite
+SED_REWRITE_MAX = 100_000                                  # a longer command is denied, not rewritten (keeps the scan bounded)
 SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`({]")
 
 
@@ -1686,6 +1689,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     to rewrite with certainty). Not safe to apply silently ("False"): a `sudo` stage (root's PATH has no Homebrew, so
     the absolute gsed path is written there), or BSD `sed -i '' ...` (its `''` is a backup suffix for BSD and the
     script for GNU, so the `''` is dropped from the corrected line and the agent re-runs it)."""
+    if len(cmd) > SED_REWRITE_MAX:
+        return None, False
     mask = _mask_literals(cmd)
     if mask is None:
         return None, False
@@ -1695,20 +1700,34 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     for m in list(SED_STAGE_SPLIT.finditer(mask)) + [None]:
         end = m.start() if m else len(mask)
         stage = mask[base:end]
+        found = None
         for w in re.finditer(r"\S+", stage):
-            prefix = stage[:w.start()]
-            if w.group() != "sed" or command_word(prefix + " sed")[0] != "sed":
-                continue
-            lo, hi = base + w.start(), base + w.end()
-            if re.search(r"(?:^|\s)sudo(?=\s)", " " + prefix):
+            if w.group() == "sed":
+                # a later `sed` of a stage cannot be the command word when this one is not, and when it is the later one is an argument
+                if command_word(stage[:w.start()] + " sed")[0] == "sed":
+                    found = w
+                break
+        if found is not None:
+            lo, hi = base + found.start(), base + found.end()
+            nxt = mask[hi:hi + 1]
+            if nxt == "(" or (mask[max(lo - 2, 0):lo] == "=(" and lo >= 2):
+                return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
+            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]):
                 edits.append((lo, hi, gsed))
                 safe = False
             else:
                 edits.append((lo, hi, "gsed"))
-            bsd = BSD_SED_I.search(cmd[hi:base + len(stage)])
-            if bsd:
-                edits.append((hi + bsd.start(1), hi + bsd.end(1), ""))
-                safe = False
+            words_after = list(re.finditer(r"\S+", stage[found.end():]))
+            for k, w in enumerate(words_after):
+                if not SED_I_WORD.fullmatch(w.group()) or k + 1 >= len(words_after):
+                    continue
+                n = words_after[k + 1]
+                text = cmd[hi + n.start():hi + n.end()]
+                if SED_EMPTY_WORD.fullmatch(text):
+                    edits.append((hi + w.end(), hi + n.end(), ""))      # BSD's `-i ''`: GNU wants `-i`
+                    safe = False
+                elif SED_ODD_WORD.fullmatch(text):
+                    return None, False
         base = m.end() if m else end
     sed_edits = [e for e in edits if e[2]]
     if not sed_edits or len(sed_edits) != _gate_sed_count(cmd):
@@ -1960,12 +1979,15 @@ def main() -> None:
     reason, warn = check_within_budget(cmd)
     rewritten = None
     if reason == SED_REASON:
-        reason, warn, rewritten = _resolve_sed(cmd, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"))
+        # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
+        isolated = "/.claude/worktrees/" in str(data.get("cwd") or "") + "/"
+        reason, warn, rewritten = _resolve_sed(cmd, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
+                                                                      and not isolated))
     if rewritten is not None:
         tool_input = dict(data.get("tool_input") or {})
         tool_input["command"] = rewritten
         note = (warn + " " if warn else "") + (
-            "The habits gate rewrote bare `sed` to `gsed` (this Mac's `sed` is BSD sed) and ran: "
+            "The habits gate rewrote bare `sed` to `gsed` (this Mac's `sed` is BSD sed); the command now running is: "
             + (rewritten if len(rewritten) <= 600 else rewritten[:600] + " ...")
             + " Write `gsed` yourself next time; this rewrite is only a safety net.")
         # no permissionDecision: the changed command goes through the normal permission rules and prompts
