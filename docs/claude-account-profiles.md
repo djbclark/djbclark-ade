@@ -1,6 +1,6 @@
 # Claude accounts without cswap: per-account profiles (2026-12-05)
 
-**Status:** design plus a read-only helper (`bin/ade-claude-account`, `config/claude-accounts.toml`); no live wiring. The live
+**Status:** design plus a helper (read-only except `prepare`; `bin/ade-claude-account`, `config/claude-accounts.toml`); no live wiring. The live
 `~/.paseo/config.json` and the one-time sign-in are the operator's (AGENTS.md order 11).
 **Ruling (operator, 2026-12-05):** "we should make use of the different accounts via djbclark-ade routing, not via cswap. cswap
 is only there as it may be useful for account data it provides. If this is actually not true ... we can just remove it."
@@ -110,7 +110,7 @@ real directories owned by you (Claude creates transcripts at 755 inside it); `st
 ## F. The helper
 
 `bin/ade-claude-account` (module `bin/ade_claude_account.py`, config `config/claude-accounts.toml`): `status [ID] [--json]` (exit 0
-all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`, and `prepare ID` (the only writer, profile dir only). `status` is read-only: it reads `<dir>/.claude.json`
+all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`, and `prepare ID` (the only writer: profile dir, plus its parent only when that is missing; exit 3 and nothing written on a REFUSED path). `status` is read-only: it reads `<dir>/.claude.json`
 (`oauthAccount.emailAddress` only), the Paseo provider's `env.CLAUDE_CONFIG_DIR`, and asks the Keychain whether the hashed item
 exists (attribute lookup, never `-w`, so no decryption and no prompt). It never writes `~/.paseo/config.json`, never signs in and
 never prints a credential. Tests: `tests/test_ade_claude_account.py`.

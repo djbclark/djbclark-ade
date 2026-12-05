@@ -6,7 +6,7 @@ item `Claude Code-credentials-<first 8 hex of sha256(NFC(dir string))>`
 A Paseo profile provider (`extends = "claude"` plus `env.CLAUDE_CONFIG_DIR`, https://paseo.sh/docs/custom-providers.md)
 therefore runs a worker as that account while `~/.claude` and the plain `claude` provider stay on the default login.
 
-This module is read-only except `prepare`, which writes only inside the profile dir (never `~/.claude`): it reads `config/claude-accounts.toml`, a profile's `.claude.json` (only
+This module is read-only except `prepare`, which writes only the profile dir, plus its parent only when that is missing (never `~/.claude`): it reads `config/claude-accounts.toml`, a profile's `.claude.json` (only
 `oauthAccount.emailAddress`) and `~/.paseo/config.json` (only `agents.providers.<id>` env keys), and asks the Keychain
 whether an item exists (attribute lookup without `-w`: it never decrypts, so it never prompts and never sees a token).
 It never writes `~/.paseo/config.json`, never signs in, never prints a credential. `provider_entry` / the `provider`
@@ -72,16 +72,36 @@ def default_claude_dir(home: Path | None = None) -> Path:
     return (home if home is not None else Path.home()) / ".claude"
 
 
+def _same_file(a: str, b: str) -> bool:
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+    except OSError:
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
 def _is_default_login_dir(config_dir: str, home: Path | None) -> bool:
-    """True for HOME itself, ~/.claude and anything under it, however spelled (trailing slash, `.`, `..`, symlinks)."""
-    base = home if home is not None else Path.home()
-    # APFS is case-insensitive by default, so `~/.Claude` IS `~/.claude`: compare case-folded.
+    """True for HOME itself, ~/.claude and anything under it, however it is spelled: trailing slash, `.`, `..`, symlinks,
+    case variants (APFS is case-insensitive, so `~/.Claude` is `~/.claude`) and firmlink paths such as
+    /System/Volumes/Data/Users/x/.claude. Two checks: the case-folded realpath strings (works for paths that do not
+    exist yet), and (st_dev, st_ino) of the path and each of its existing ancestors against HOME and ~/.claude."""
+    base = str(home if home is not None else Path.home())
     for cand in (os.path.normpath(config_dir).casefold(), os.path.realpath(config_dir).casefold()):
-        for root in (os.path.normpath(str(base)).casefold(), os.path.realpath(str(base)).casefold()):
+        for root in (os.path.normpath(base).casefold(), os.path.realpath(base).casefold()):
             default = os.path.join(root, ".claude")
             if cand == root or cand == default or cand.startswith(default + os.sep):
                 return True
-    return False
+    default_dir = os.path.join(base, ".claude")
+    if _same_file(config_dir, base):
+        return True
+    p = os.path.normpath(config_dir)
+    while True:
+        if _same_file(p, default_dir):
+            return True
+        parent = os.path.dirname(p)
+        if parent == p:
+            return False
+        p = parent
 
 
 def load_accounts(path: Path = DEFAULT_CONFIG, home: Path | None = None) -> list[Account]:
@@ -156,20 +176,71 @@ def dir_private(path: Path) -> bool:
     return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0
 
 
+def parent_safe(path: Path) -> bool:
+    """The profile's parent: a real directory (not a symlink) owned by this user or root that group/other cannot write to, so
+    nobody else can swap the profile dir. It may be world-READABLE (HOME is): the profile dir's own 0700 is what keeps the
+    transcripts private, and prepare never changes a parent that already exists."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid in (os.getuid(), 0) and (st.st_mode & 0o022) == 0
+
+
+class PrepareRefused(ValueError):
+    """prepare found something it must not touch; nothing was written."""
+
+
+def _refusals(d: Path) -> list[str]:
+    out: list[str] = []
+    if os.path.lexists(d.parent) and not parent_safe(d.parent):
+        out.append(f"REFUSED {d.parent}: the profile's parent must be a real directory (no symlink) owned by you or root "
+                   "and not group/other-writable; fix it by hand")
+    if os.path.lexists(d):
+        try:
+            st = os.lstat(d)
+        except OSError as exc:
+            return out + [f"REFUSED {d}: {exc}"]
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            out.append(f"REFUSED {d}: not a real directory owned by you (symlink, dangling link, file or other owner); "
+                       "fix it by hand")
+    return out
+
+
+def _tighten(d: Path) -> bool:
+    """chmod the profile dir itself to 0700 through an O_NOFOLLOW descriptor, so a swap between the check and the chmod
+    cannot redirect it. Returns True when the mode changed."""
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid():
+            raise PrepareRefused(f"REFUSED {d}: owner changed under us")
+        if st.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
 def prepare(acct: Account, home: Path | None = None) -> list[str]:
-    """Create the profile dir (and its parent) mode 0700 and link the shared files from the default login INTO THE PROFILE.
-    Never touches ~/.claude, never replaces an existing real file, never signs in. Returns what it did, one line each."""
-    done: list[str] = []
+    """Create the profile dir mode 0700 (its parent too, only when missing) and link the shared files from the default login INTO
+    THE PROFILE. Every refusal is checked before the first write and raises PrepareRefused (nothing is created or linked). Never
+    changes an existing parent's mode, never touches ~/.claude, never replaces an existing real file, never signs in."""
     d = Path(acct.config_dir)
+    refused = _refusals(d)
+    if refused:
+        raise PrepareRefused("\n".join(refused))
+    done: list[str] = []
     for path in (d.parent, d):
-        if not path.exists():
+        if not os.path.lexists(path):
             path.mkdir(mode=0o700)
             done.append(f"created {path} (0700)")
-        elif path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077:
-            path.chmod(0o700)
-            done.append(f"tightened {path} to 0700")
-        elif not dir_private(path):
-            done.append(f"REFUSED {path}: not a private real directory of yours (symlink or other owner); fix it by hand")
+    try:
+        if _tighten(d):
+            done.append(f"tightened {d} to 0700")
+    except OSError as exc:
+        raise PrepareRefused(f"REFUSED {d}: {exc}") from exc
     default = default_claude_dir(home)
     for name in REQUIRED_LINKS + OPTIONAL_LINKS:
         target, link = default / name, d / name
@@ -240,7 +311,7 @@ def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable
     defined, provider_dir = paseo_provider_env_dir(acct.paseo_provider, paseo_config)
     checks = {
         "dir_exists": d.is_dir(),
-        "dir_private": dir_private(d) and dir_private(d.parent),
+        "dir_private": dir_private(d) and parent_safe(d.parent),
         "shared_settings": all(link_state(acct, n, home) for n in REQUIRED_LINKS),
         "signed_in_as_expected": identity == acct.email,
         "credential_stored": plain or keychain,

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -237,20 +238,27 @@ def test_prepare_creates_private_dirs_links_inside_the_profile_and_never_overwri
     assert any(line.startswith("LEFT") for line in A.prepare(acct, home)) and real.read_text() == "mine"
 
 
-def test_world_readable_or_symlinked_profile_dir_is_not_ready(tmp_path):
-    """MEDIUM 2: Claude creates transcripts at 755 inside the dir, so the dir and its parent must be 0700."""
+def test_loose_profile_dir_or_unsafe_parent_is_not_ready(tmp_path):
+    """MEDIUM 2 (first round): Claude creates transcripts at 755 inside the dir, so the PROFILE dir must be 0700. Its parent may be
+    world-readable (HOME is) but not group/other-writable and not a symlink."""
     acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
     d = Path(acct.config_dir)
-    for path in (d, d.parent):
-        path.chmod(0o755)
-        row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
-        assert row["checks"]["dir_private"] is False and row["ready"] is False
-        path.chmod(0o700)
-    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["ready"] is True
+
+    def ready() -> dict:
+        return A.status_row(acct, paseo_config=cfg, run=run, home=home)
+
+    d.chmod(0o755)
+    assert ready()["checks"]["dir_private"] is False and ready()["ready"] is False
+    d.chmod(0o700)
+    d.parent.chmod(0o755)                                   # readable parent is fine: the profile dir's 0700 protects it
+    assert ready()["ready"] is True
+    d.parent.chmod(0o775)                                   # group-writable parent: someone else could swap the profile dir
+    assert ready()["checks"]["dir_private"] is False
+    d.parent.chmod(0o700)
     moved = tmp_path / "elsewhere"
     d.rename(moved)
     d.symlink_to(moved)
-    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["dir_private"] is False
+    assert ready()["checks"]["dir_private"] is False
 
 
 @pytest.mark.parametrize("raw", ["~/.Claude", "~/.CLAUDE/sub", "~", "~/", "~/.claude", "~/.claude/", "~/.claude/.", "~/.claude/sub", "~/x/../.claude", "/h/.claude//"])
@@ -295,15 +303,118 @@ def test_cli_status_never_reads_the_real_home(tmp_path):
     assert rows[0]["config_dir"].startswith(str(tmp_path))
 
 
-def test_prepare_tightens_an_existing_loose_profile_dir(tmp_path):
+def _home_with_login(tmp_path: Path) -> Path:
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text("S")
     (home / ".claude" / "CLAUDE.md").write_text("C")
+    return home
+
+
+def _mode(path: Path) -> int:
+    return os.lstat(path).st_mode & 0o777
+
+
+def test_prepare_tightens_only_the_profile_dir_never_an_existing_parent(tmp_path):
+    """MEDIUM 2 (delta): the parent may be HOME or ~/.claude; chmodding it to 0700 would damage the machine."""
+    home = _home_with_login(tmp_path)
     acct = A.Account("pro", "p@x.org", str(home / ".claude-accounts" / "pro"), "claude-pro", "L")
     Path(acct.config_dir).mkdir(parents=True)
     Path(acct.config_dir).chmod(0o755)
     Path(acct.config_dir).parent.chmod(0o755)
     out = A.prepare(acct, home)
-    assert A.dir_private(Path(acct.config_dir)) and A.dir_private(Path(acct.config_dir).parent)
-    assert sum(line.startswith("tightened") for line in out) == 2
+    assert _mode(Path(acct.config_dir)) == 0o700 and _mode(Path(acct.config_dir).parent) == 0o755
+    assert sum(line.startswith("tightened") for line in out) == 1
+
+
+def test_prepare_with_home_as_the_parent_leaves_home_alone(tmp_path):
+    home = _home_with_login(tmp_path)
+    home.chmod(0o755)
+    acct = A.Account("pro", "p@x.org", str(home / "pro"), "claude-pro", "L")
+    A.prepare(acct, home)
+    assert _mode(home) == 0o755 and _mode(home / "pro") == 0o700
+
+
+def test_prepare_creates_a_missing_parent_private(tmp_path):
+    home = _home_with_login(tmp_path)
+    acct = A.Account("pro", "p@x.org", str(home / "new" / "pro"), "claude-pro", "L")
+    A.prepare(acct, home)
+    assert _mode(home / "new") == 0o700 and _mode(home / "new" / "pro") == 0o700
+
+
+def _tree(path: Path) -> list[str]:
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*")) if path.exists() else []
+
+
+@pytest.mark.parametrize("kind", ["symlinked-parent", "symlinked-profile", "dangling-profile", "plain-file-profile",
+                                  "group-writable-parent"])
+def test_prepare_refuses_before_any_write_and_the_cli_exits_nonzero(tmp_path, kind):
+    """MEDIUM 1 + LOW 4: a REFUSED path stops prepare before it creates or links anything, never a traceback."""
+    home = _home_with_login(tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    parent = home / "accts"
+    prof = parent / "pro"
+    if kind == "symlinked-parent":
+        parent.symlink_to(real)
+    elif kind == "symlinked-profile":
+        parent.mkdir(mode=0o700)
+        prof.symlink_to(real)
+    elif kind == "dangling-profile":
+        parent.mkdir(mode=0o700)
+        prof.symlink_to(tmp_path / "nowhere")
+    elif kind == "plain-file-profile":
+        parent.mkdir(mode=0o700)
+        prof.write_text("x")
+    else:
+        parent.mkdir()
+        parent.chmod(0o775)
+    acct = A.Account("pro", "p@x.org", str(prof), "claude-pro", "L")
+    before_real, before_home = _tree(real), _tree(home)
+    with pytest.raises(A.PrepareRefused, match="REFUSED"):
+        A.prepare(acct, home)
+    assert _tree(real) == before_real and _tree(home) == before_home          # nothing created, nothing linked
+    cfg = _toml(tmp_path, config_dir=str(prof))
+    r = _cli("prepare", "pro", "--config", str(cfg), home=home)
+    assert r.returncode == 3 and "REFUSED" in r.stderr and "Traceback" not in r.stderr
+    assert _tree(real) == before_real
+
+
+def test_prepare_tighten_uses_a_nofollow_descriptor(tmp_path, monkeypatch):
+    """INFO 6: if the profile dir is swapped for a symlink between the check and the chmod, the chmod must not follow it."""
+    home = _home_with_login(tmp_path)
+    acct = A.Account("pro", "p@x.org", str(home / "pro"), "claude-pro", "L")
+    target = tmp_path / "victim"
+    target.mkdir()
+    target.chmod(0o755)
+    (home / "pro").symlink_to(target)
+    with pytest.raises(OSError):
+        A._tighten(Path(acct.config_dir))
+    assert _mode(target) == 0o755
+
+
+def test_guard_refuses_a_firmlink_or_hardlink_style_alias_of_the_default_login(tmp_path):
+    """LOW 3: compare by (st_dev, st_ino), not by string. A symlinked HOME alias stands in for /System/Volumes/Data/Users/x."""
+    real_home = tmp_path / "real-home"
+    (real_home / ".claude").mkdir(parents=True)
+    alias = tmp_path / "alias-home"
+    alias.symlink_to(real_home)
+    for raw in (str(alias / ".claude"), str(alias / ".claude" / "sub"), str(alias)):
+        with pytest.raises(A.AccountConfigError, match="default login"):
+            A.load_accounts(_toml(tmp_path, config_dir=raw), home=real_home)
+    # a sibling of ~/.claude under HOME is still a legitimate profile location
+    (acct,) = A.load_accounts(_toml(tmp_path, config_dir=str(alias / ".claude-accounts" / "pro")), home=real_home)
+    assert acct.paseo_provider == "claude-pro"
+
+
+def test_guard_inode_check_catches_an_alias_that_realpath_cannot_resolve(tmp_path, monkeypatch):
+    """LOW 3: a firmlink is not a symlink, so realpath leaves /System/Volumes/Data/... alone; only (st_dev, st_ino) matches it.
+    realpath is made the identity here so only the inode comparison can see the alias."""
+    real_home = tmp_path / "real-home"
+    (real_home / ".claude").mkdir(parents=True)
+    alias = tmp_path / "alias-home"
+    alias.symlink_to(real_home)
+    monkeypatch.setattr(A.os.path, "realpath", lambda p: os.path.normpath(p))
+    assert A._is_default_login_dir(str(alias / ".claude" / "x"), real_home) is True
+    assert A._is_default_login_dir(str(alias), real_home) is True
+    assert A._is_default_login_dir(str(alias / "other"), real_home) is False

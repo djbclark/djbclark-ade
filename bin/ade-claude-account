@@ -1,12 +1,12 @@
 #!/usr/bin/env -S python3 -I
-"""ade-claude-account: readiness of the extra Claude accounts djbclark-ade routing launches without cswap (read-only, except `prepare`: profile dir only).
+"""ade-claude-account: readiness of the extra Claude accounts djbclark-ade routing launches without cswap (read-only, except `prepare`: profile dir, plus its parent only when that is missing).
 
 usage:
   ade-claude-account status [ID] [--json] [--config FILE]   one row per account in config/claude-accounts.toml; exit 0 when
                                                              every shown account is ready, 1 when one is not, 2 on bad config
   ade-claude-account provider ID [--config FILE]             print the `agents.providers.<paseo_provider>` JSON to add to
                                                              ~/.paseo/config.json (the operator adds it; this never writes it)
-  ade-claude-account prepare ID [--config FILE]              create the profile dir 0700 and link settings.json, CLAUDE.md (required)
+  ade-claude-account prepare ID [--config FILE]              (exit 3, nothing written, on a REFUSED path) create the profile dir 0700 and link settings.json, CLAUDE.md (required)
                                                              and agents/skills/commands/rules (optional) from ~/.claude INTO the
                                                              profile; never writes ~/.claude or signs in; run it BEFORE `login`
   ade-claude-account login ID [--config FILE]                print the one-time sign-in command (a browser OAuth step the
@@ -55,7 +55,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"agents": {"providers": {acct.paseo_provider: A.provider_entry(acct)}}}, indent=2))
         return 0
     if args.cmd == "prepare":
-        print("\n".join(A.prepare(chosen[0])))
+        try:
+            print("\n".join(A.prepare(chosen[0])))
+        except A.PrepareRefused as exc:
+            print(f"ade-claude-account: {exc}", file=sys.stderr)
+            return 3
         return 0
     if args.cmd == "login":
         print(shlex.join(A.login_command(chosen[0])))
