@@ -37,8 +37,8 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
 - **Writes**: `pr` `create`/`new`, `edit`, `comment`, `review`, `close`, `reopen`, `merge`, `revert`, `ready`, `lock`, `unlock`, `update-branch`;
   `issue` `create`/`new`, `edit`, `comment`, `close`, `reopen`, `delete`, `transfer`, `lock`, `unlock`, `pin`, `unpin`, `develop`; `api` with
   `-X`/`--method` other than `GET`/`HEAD`, or with a field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) and no method, as `gh` itself then
-  sends `POST`, except `api graphql` whose `query` is not a mutation (a GraphQL read; a query from a file or `--input` cannot be judged and is
-  audited). The subcommand must be gh's first positional. Reads are exec'd as before and leave no line. **Scope**: only `pr`, `issue` and `api`
+  sends `POST`, except `api graphql` whose `query` has no `mutation` outside a `#` comment (a GraphQL read; judged on the safe side, since
+  a document may define a fragment or a query first; a query from a file or `--input` cannot be judged and is audited). The subcommand must be gh's first positional. Reads are exec'd as before and leave no line. **Scope**: only `pr`, `issue` and `api`
   reach the helper (the shim's rule), so `release`, `repo`, `label`, `secret`, `workflow` and `gist` writes are not audited.
   The file is not rotated yet.
 - **Fields**: time (UTC), a pairing `id`, the helper's pid, cwd, `state`, `sub`, `verb` (or the HTTP method), `repo` (`-R`/`--repo`), the target
@@ -48,10 +48,11 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
   `ADE_GH_AUDIT=0` turns the audit off (plain exec, as before).
 - **Fail open**: an audit that cannot be written, or any failure before the fork (a removed working directory, a failed `fork`), prints one
   stderr line and runs `gh` unaudited by plain exec; the audit's own bug never turns a refusal into a run or a run into a refusal.
-- **Signals**: the waiter ignores `SIGINT`/`SIGQUIT` (the terminal sends them to the foreground group, so `gh` gets them and the waiter lives to write
-  the end line) and passes `SIGTERM`/`SIGHUP` on to `gh`; once `gh` is reaped it restores its handlers and, when `gh` died of a signal, kills
-  itself with that signal, so the caller sees the same death as before (a shell loop of writes still stops on ^C: adversary review of
-  PR 1307). **Known difference**: a `SIGKILL` of the waiter alone (a caller's `subprocess` timeout, for example `bin/ade-merge-ready`'s
+- **Signals**: the waiter passes `SIGINT`, `SIGQUIT`, `SIGTERM` and `SIGHUP` on to `gh` and stays alive to write the end line (they are
+  held over the fork, so none is lost or kills the waiter early; the terminal's ^C reaches `gh` twice, which is harmless). Once `gh` is
+  reaped nothing more is forwarded, and when `gh` died of a signal the waiter kills itself with that signal (a `SIGKILL` included), so the
+  caller sees the same death as before (a shell loop of writes still stops on ^C: adversary reviews of PR 1307). Nothing after the fork can
+  end in exit 126 ("cannot run"): `gh` ran. **Known difference**: a `SIGKILL` of the waiter alone (a caller's `subprocess` timeout, for example `bin/ade-merge-ready`'s
   180 s merge) no longer stops `gh`, which may still complete the write; the `started` line stays unpaired, the correct reading since the
   outcome is then unknown. A caller that must stop the write kills the process group.
 - **Readers**: none yet; `bin/ade-selfeval` (issue #1297 Step B) is the planned one (unpaired `started` lines, repeated `failed` writes).

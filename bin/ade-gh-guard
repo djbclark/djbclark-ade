@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives 
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 EXIT_REFUSED = 4
 SHIM_MARKER = b"# ade-gh-shim:"  # in the first lines of every copy of libexec/agent-bin/gh
+# Signals the audit waiter passes on to gh (docs/adversary-gh-shim.md section E).
+FORWARDED = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)
 CHUNK = 1 << 20  # the stdin spool is copied whole, a chunk at a time: the real gh gets every byte (the gate bounds its own reads, MAX_TEXT)
 
 
@@ -87,7 +89,7 @@ ITEM_VALUE_FLAGS = frozenset({"-R", "--repo", "-b", "--body", "-F", "--body-file
                               "-T", "--template", "-c", "--comment", "-A", "--author-email", "--subject", "--match-head-commit",
                               "--reason", "--duplicate-of", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee",
                               "--add-project", "--remove-project", "--add-reviewer", "--remove-reviewer",
-                              "--event", "--name", "--branch-repo", "--base-branch", "--type", "--add-type"})
+                              "--event", "-n", "--name", "--branch-repo", "--base-branch", "--type", "--add-type", "--recover"})
 
 # Short flags that are switches for one verb although another verb gives them a value: `pr review` -a/-c/-r are --approve,
 # --comment and --request-changes; `pr merge` -m/-r/-s/-d are --merge, --rebase, --squash and --delete-branch.
@@ -122,14 +124,15 @@ def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tu
 
 
 def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
-    """Is this `gh api graphql` call a mutation? Judged on the `query` field only (never logged); a query read from a file or stdin
-    (`query=@...`, `--input`) cannot be judged here and counts as a write, so it is audited."""
+    """Could this `gh api graphql` call be a mutation? Judged on the `query` field only (never logged), on the safe side: the word
+    `mutation` anywhere outside a `#` comment counts (a document may define a fragment or a query before it, and `operationName`
+    picks which runs), and a query read from a file or stdin (`query=@...`, `--input`) cannot be judged here: both are audited."""
     for f, v in flags:
         if f == "--input":
             return True
         if f in ("-f", "-F", "--field", "--raw-field") and v.startswith("query="):
             q = v[len("query="):]
-            if q.startswith("@") or re.match(r"\s*mutation\b", q):
+            if q.startswith("@") or re.search(r"\bmutation\b", re.sub(r"#[^\n]*", "", q)):
                 return True
     return False
 
@@ -206,28 +209,41 @@ def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
             raise OSError("started line not written")
         sys.stdout.flush()
         sys.stderr.flush()
-        pid = os.fork()
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)  # held until the handlers below are in place
+        try:
+            pid = os.fork()
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            raise
     except Exception as exc:  # noqa: BLE001
         print(f"ade-gh-guard: running gh unaudited ({type(exc).__name__}: {exc})", file=sys.stderr)
         os.execv(real, [real, *args])
-    if pid == 0:                                   # the child: exactly what the exec path runs
+    if pid == 0:                                   # the child: exactly what the exec path runs, with the caller's signal mask
         try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             os.execv(real, [real, *args])
         except OSError as exc:
             print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
         os._exit(126)
-    # The terminal sends ^C and ^\ to the whole foreground group: gh gets them; this waiter must not die before it records the end.
-    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGQUIT)}
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        old[sig] = signal.signal(sig, lambda signum, _frame: os.kill(pid, signum))
+    # From here nothing may raise into run()'s "cannot run" (126): gh is running, and may already have written.
+    # Every signal a caller or the terminal sends this waiter goes on to gh (the terminal's ^C reaches gh twice, which is harmless);
+    # the waiter stays alive to record the end, then dies of gh's own signal. Once gh is reaped, nothing is forwarded to its pid.
+    reaped = []
+    def forward(signum, _frame):
+        if not reaped:
+            try:
+                os.kill(pid, signum)
+            except OSError:
+                pass
+    old = {sig: signal.signal(sig, forward) for sig in FORWARDED}
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     while True:
         try:
             _, status = os.waitpid(pid, 0)
             break
         except InterruptedError:
             continue
-    for sig, handler in old.items():                   # the child is reaped: never forward a late signal to a reused pid
-        signal.signal(sig, handler)
+    reaped.append(True)
     code = os.waitstatus_to_exitcode(status)
     rc = code if code >= 0 else 128 - code
     audit_line(path, {**rec, "time": _now(), "state": "done" if rc == 0 else "failed", "exit": rc,
@@ -235,9 +251,31 @@ def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
     if code < 0:                                       # die of gh's signal, so the caller sees what it would have seen
         sys.stdout.flush()
         sys.stderr.flush()
-        signal.signal(-code, signal.SIG_DFL)
-        os.kill(os.getpid(), -code)
+        try:
+            if -code != signal.SIGKILL:                # SIGKILL has no handler to reset (EINVAL): it is sent as is
+                signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        except (OSError, ValueError):
+            pass                                       # fall back to the 128+N exit status
+    for sig, handler in old.items():
+        signal.signal(sig, handler)
     return rc
+
+
+def audit_refused(args: list[str], env) -> None:
+    """One `refused` line for a refused outward write. Its own guard: an audit bug must never turn a refusal into a run."""
+    try:
+        fields = outward_write(args)
+        path = audit_file(env)
+        if fields and path:
+            try:
+                cwd = os.getcwd()
+            except OSError:
+                cwd = None
+            audit_line(path, {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": cwd, "state": "refused",
+                              **fields})
+    except Exception as exc:  # noqa: BLE001
+        print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 def refuse(found: str) -> int:
@@ -295,20 +333,14 @@ def run(argv: list[str], env=None) -> int:
         except Exception as exc:  # noqa: BLE001 - a write this gate cannot read is refused; a read is not
             if gate.loose_write("gh " + " ".join(args)):
                 print(f"ade-gh-guard: {type(exc).__name__}: {exc}; refusing a write it cannot read", file=sys.stderr)
+                audit_refused(args, env)
                 return EXIT_REFUSED
             found = ""
         finally:
             for leftover in {stdin_path, inspect_path} - {None}:
                 os.unlink(leftover)
         if found:
-            try:  # its own guard: an audit bug must never turn a refusal into a run
-                fields = outward_write(args)
-                path = audit_file(env)
-                if fields and path:
-                    audit_line(path, {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": os.getcwd(),
-                                      "state": "refused", **fields})
-            except Exception as exc:  # noqa: BLE001
-                print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+            audit_refused(args, env)
             return refuse(found)
     except Exception as exc:  # noqa: BLE001 - an accident guard: its own bug runs the real gh, never blocks it
         print(f"ade-gh-guard: {type(exc).__name__}: {exc}; running gh unguarded", file=sys.stderr)

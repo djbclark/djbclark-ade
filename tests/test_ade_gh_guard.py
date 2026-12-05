@@ -40,7 +40,8 @@ if os.environ.get("FAKE_SLEEP"):
     time.sleep(float(os.environ["FAKE_SLEEP"]))
 if os.environ.get("FAKE_SIGNAL"):
     import signal
-    signal.signal(int(os.environ["FAKE_SIGNAL"]), signal.SIG_DFL)
+    if int(os.environ["FAKE_SIGNAL"]) != signal.SIGKILL:
+        signal.signal(int(os.environ["FAKE_SIGNAL"]), signal.SIG_DFL)
     os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
@@ -319,6 +320,21 @@ def test_a_write_the_gate_cannot_read_is_refused_and_a_read_is_not(guard, monkey
     assert execs and execs[0][1:] == ["pr", "view", "5"]
 
 
+def test_a_write_refused_because_the_gate_cannot_read_it_is_recorded(guard, monkeypatch, world):
+    """Adversary re-review of PR 1307 (N5): every refused write gets its `refused` line, this path too."""
+    import adversary_marker_gate as gate
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot parse")
+    monkeypatch.setattr(gate, "judge", boom)
+    monkeypatch.setattr(os, "execv", lambda path, argv: None)
+    log = world["tmp"] / "audit.jsonl"
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT_FILE": str(log)}
+    assert guard.run(["pr", "comment", "5", "--body", "bodytextword"], env=env) == guard.EXIT_REFUSED
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["refused"] and "bodytextword" not in json.dumps(rows)
+
+
 def test_the_helper_pops_the_real_gh_variable_and_runs_the_real_gh_by_its_path(guard, monkeypatch, world):
     seen = []
     monkeypatch.setattr(os, "execv", lambda path, argv: seen.append((path, argv, os.environ.get("ADE_REAL_GH"))))
@@ -461,9 +477,10 @@ def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args,
         assert word not in logged
 
 
-@pytest.mark.parametrize("sig", [2, 15])
+@pytest.mark.parametrize("sig", [2, 9, 15])
 def test_a_write_whose_gh_dies_of_a_signal_ends_the_caller_the_same_way(world, sig):
-    """Adversary review of PR 1307: a shell loop stops on ^C only when its child died of SIGINT, not when it exited 130."""
+    """Adversary reviews of PR 1307: a shell loop stops on ^C only when its child died of SIGINT, not when it exited 130; a gh killed
+    by SIGKILL must not read as 126 "cannot run" (a caller would retry a write that may have happened)."""
     r = run(world, "pr", "close", "1", env_extra={"FAKE_SIGNAL": str(sig)})
     assert r.returncode == -sig
     rows = audit_rows(world)
@@ -487,6 +504,24 @@ def test_ctrl_c_stops_a_shell_loop_of_writes(world):
     assert len(calls(world)) == 1
 
 
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_a_signal_sent_to_the_waiter_alone_stops_gh(world, sig):
+    """Adversary re-review of PR 1307 (N2): `kill -INT <pid>` of the waiter alone must still stop the write, as it did with exec."""
+    import signal
+    import time
+    proc = subprocess.Popen([str(SHIM), "pr", "close", "1"], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "20"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    started = time.time()
+    proc.send_signal(getattr(signal, sig))
+    proc.communicate(timeout=30)
+    assert time.time() - started < 10
+    assert proc.returncode == -getattr(signal, sig)
+    assert [row["state"] for row in audit_rows(world)] == ["started", "failed"]
+
+
 def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
     """Adversary review of PR 1307: os.getcwd() failing must run gh, not return 126."""
     gone = tmp_path / "gone"
@@ -505,6 +540,10 @@ def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
     (["api", "graphql", "-f", "query=query { viewer { login } }"], False),
     (["api", "graphql", "-f", "query=mutation { addStar(input: {}) { clientMutationId } }"], True),
     (["api", "graphql", "-F", "query=@q.graphql"], True),
+    (["api", "graphql", "-f", "query=# a note\nmutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-f", "query=fragment F on Issue { id } mutation M { x }"], True),
+    (["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"], True),
+    (["api", "graphql", "-f", "query=# no mutation here\nquery { viewer { login } }"], False),
     (["label", "create", "x", "--description", "api", "-X", "POST", "SOMETEXT"], False),
     (["api", "-X=GET", "repos/o/r"], False),
 ])

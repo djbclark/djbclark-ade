@@ -1099,5 +1099,17 @@ def test_a_side_effect_on_a_later_line_of_the_command_is_labelled(w):
     w.transcript(report, idle_min=30, last_command="cd /tmp/x\ngit push origin HEAD")
     w.paseo_agent()
     res, _ = run_notify(w)
-    assert res.stalled[0].side_effect and res.stalled[0].last_command == "cd /tmp/x"
+    assert res.stalled[0].side_effect and res.stalled[0].last_command == "cd /tmp/x git push origin HEAD"
     assert "git push" in w.sends()[0][5] and "/tmp/x" not in w.sends()[0][5]
+
+
+@pytest.mark.parametrize("command,label", [
+    ("gh api repos/o/r/issues/1/comments \\\n  -X POST -f body=x", "a gh api write"),
+    ("gh api \\\n -f body=x repos/o/r/issues/1/comments", "a gh api write"),
+    ("curl https://example.invalid/x \\\n -X POST -d y", "a curl write"),
+    ("gh pr \\\n merge 5", "a gh write"),
+    ("echo gh api\n-X POST", None),
+])
+def test_a_command_continued_with_a_backslash_is_judged_as_one_call(command, label):
+    """Adversary re-review of PR 1307 (N4): a backslash-continued write is one call and gets its label; separate lines do not join."""
+    assert ss.side_effect_label(command) == label

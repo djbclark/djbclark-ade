@@ -97,14 +97,24 @@ SIDE_EFFECT_RE = re.compile(
     re.IGNORECASE)
 # The words a notice may use for a side effect. The command itself is model-written transcript text (it can carry what an untrusted
 # PR or page put in the sub-agent's context), so it never enters a message to the parent or the operator: only one of these fixed
-# labels does (Cursor security review on PR 1307). The full command stays in `--json` (`last_command`) for a person who looks.
+# labels does (Cursor security review on PR 1307). The command, on one line and cut to MAX_COMMAND_SHOWN characters, stays in
+# `--json` (`last_command`) for a person who looks.
 SIDE_EFFECT_LABEL = {"git_push": "git push", "gh_write": "a gh write", "gh_api_write": "a gh api write",
                      "paseo_write": "a paseo send, run or agent change", "sudo": "sudo", "curl_write": "a curl write"}
 
 
+CONTINUATION_RE = re.compile(r"\\\r?\n")
+
+
+def _one_line(command: str) -> str:
+    """`command` as one line: backslash-newline continuations joined (so `gh api ... \\` + `-X POST` is judged as one call) and every
+    other run of whitespace, newlines included, folded to one space."""
+    return " ".join(CONTINUATION_RE.sub(" ", command).split())
+
+
 def side_effect_label(command: str | None) -> str | None:
     """The fixed label of the first side-effect pattern `command` matches, or None."""
-    m = SIDE_EFFECT_RE.search(command or "")
+    m = SIDE_EFFECT_RE.search(CONTINUATION_RE.sub(" ", command or ""))
     return SIDE_EFFECT_LABEL.get(m.lastgroup or "") if m else None
 
 
@@ -379,19 +389,18 @@ def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
     return out
 
 
-def _first_line(command: str) -> str:
-    return (command.strip().splitlines()[0] if command.strip() else "")[:MAX_COMMAND_SHOWN]
 
 
 def _bash_command(calls: list[dict]) -> tuple[str | None, str | None]:
     """(command shown, side-effect label) for the Bash calls in `calls`: the first whose whole text matches a side-effect pattern (so a
-    finished `git push` beside a later call, or on a later line, is not missed), else the last. The command is shown as its first line
-    cut to MAX_COMMAND_SHOWN characters (in --json only); the label is one of SIDE_EFFECT_LABEL's fixed words."""
+    finished `git push` beside a later call, or on a later line, is not missed), else the last. Continuation lines are joined before
+    matching. The command is shown on one line cut to MAX_COMMAND_SHOWN characters (in --json only); the label is one of
+    SIDE_EFFECT_LABEL's fixed words."""
     cmds = [c["input"]["command"] for c in calls
             if c.get("name") == "Bash" and isinstance(c.get("input"), dict) and isinstance(c["input"].get("command"), str)]
-    hit = next((c for c in cmds if SIDE_EFFECT_RE.search(c)), None)
+    hit = next((c for c in cmds if SIDE_EFFECT_RE.search(CONTINUATION_RE.sub(" ", c))), None)
     chosen = hit if hit is not None else (cmds[-1] if cmds else None)
-    return (_first_line(chosen) if chosen is not None else None), side_effect_label(hit)
+    return (_one_line(chosen)[:MAX_COMMAND_SHOWN] if chosen is not None else None), side_effect_label(hit)
 
 
 def _reverse_lines(path: Path):
