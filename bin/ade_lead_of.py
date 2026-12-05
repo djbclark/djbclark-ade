@@ -423,6 +423,7 @@ def discover_live_candidates(
     ws_state_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     exclude: set[str] | tuple[str, ...] = (),
+    local_server: str | None = None,
 ) -> list[dict[str, Any]]:
     """Find live (`Archived: false`, non-worker) candidate leads for `repo`. Every result is a heuristic (`verified: false`)."""
     clean = validate_repo(repo)
@@ -434,14 +435,14 @@ def discover_live_candidates(
     if not isinstance(rows, list):
         return []
 
-    ws_by_id: dict[str, dict[str, Any]] = {}
+    ws_by_id: dict[tuple[str | None, str], dict[str, Any]] = {}
     if list_workspaces is not None:
         try:
             ws_rows = list_workspaces()
             if isinstance(ws_rows, list):
                 for w in ws_rows:
                     if isinstance(w, dict) and isinstance(w.get("workspaceId"), str):
-                        ws_by_id[w["workspaceId"]] = w
+                        ws_by_id[w.get("serverId"), w["workspaceId"]] = w
         except Exception:  # noqa: BLE001
             pass
 
@@ -464,28 +465,30 @@ def discover_live_candidates(
         pass
 
     scored: list[tuple[int, str, dict[str, Any]]] = []
-    seen_ids: set[str] = set()
+    seen_ids: set[tuple[str | None, str]] = set()
     for row in rows:
         if not isinstance(row, Mapping):
             continue
         aid = row.get("id") or row.get("Id")
-        if not isinstance(aid, str) or not UUID_RE.fullmatch(aid) or aid in excluded or aid in seen_ids:
+        address = (row.get("serverId"), aid)
+        if not isinstance(aid, str) or not UUID_RE.fullmatch(aid) or aid in excluded or address in seen_ids:
             continue
         raw_ws_id = row.get("workspaceId") if isinstance(row.get("workspaceId"), str) else row.get("WorkspaceId")
         ws_id = raw_ws_id if isinstance(raw_ws_id, str) else None
-        is_reg_lead = bool(ws_id and ws_id in registered_lead_ws)
+        local = local_server is None or row.get("serverId") == local_server
+        is_reg_lead = bool(local and ws_id and ws_id in registered_lead_ws)
         if _is_archived_row(row) or _is_worker_row(row):
             continue
         labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else row.get("Labels")
         labels = labels if isinstance(labels, Mapping) else {}
-        ws_row = ws_by_id.get(ws_id or "", {})
+        ws_row = ws_by_id.get((row.get("serverId"), ws_id or ""), {})
         raw_ws_name = ws_row.get("name") if isinstance(ws_row.get("name"), str) else ws_row.get("title")
         ws_name = raw_ws_name if isinstance(raw_ws_name, str) and raw_ws_name.strip() else None
         tab = str(row.get("title") or row.get("name") or row.get("Name") or "").strip() or None
         cwd = row.get("cwd") if isinstance(row.get("cwd"), str) else row.get("Cwd")
         cwd_repo = _clean_cwd_repo(cwd)
 
-        reg_entry = reg.get(ws_id) if ws_id else None
+        reg_entry = reg.get(ws_id) if local and ws_id else None
         reg_non_lead = bool(
             isinstance(reg_entry, dict)
             and (
@@ -506,7 +509,7 @@ def discover_live_candidates(
             tier, reason = 3, "chain+cwd"
         else:
             continue
-        seen_ids.add(aid)
+        seen_ids.add(address)
         scored.append((
             tier,
             aid,
@@ -519,6 +522,7 @@ def discover_live_candidates(
                 "tab": tab,
                 "cwd": cwd if isinstance(cwd, str) else None,
                 "status": str(row.get("status") or row.get("Status") or ""),
+                **({"server_id": row["serverId"]} if row.get("serverId") else {}),
             },
         ))
     scored.sort(key=lambda item: (item[0], item[1]))
@@ -572,6 +576,7 @@ def resolve_repo_lead(
     ws_state_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     exclude: set[str] | tuple[str, ...] = (),
+    fleet=None,
 ) -> dict[str, Any]:
     """Resolve the current lead of `repo`: authoritative repo-keyed record first (`verified: true`), else live fallback (`verified: false`)."""
     clean = validate_repo(repo)
@@ -585,8 +590,10 @@ def resolve_repo_lead(
     if rec is not None:
         recorded_id = rec["lead"]
         try:
-            resolved = succ.effective_lead(recorded_id, sdir, phome)
-            resolved = _follow_live_acknowledged(resolved, inspect, sdir, phome)
+            resolved = recorded_id
+            if fleet is None:
+                resolved = succ.effective_lead(recorded_id, sdir, phome)
+                resolved = _follow_live_acknowledged(resolved, inspect, sdir, phome)
         except succ.SuccessionError as exc:
             return {
                 "repo": clean,
@@ -599,7 +606,9 @@ def resolve_repo_lead(
                 "candidates": [],
             }
         try:
-            info = inspect(resolved)
+            info = succ.registered_lead(resolved, fleet, sdir, phome) if fleet else inspect(resolved)
+            if fleet:
+                resolved = info["Id"]
         except LookupError:
             stale_record = resolved
             info = None
@@ -623,7 +632,8 @@ def resolve_repo_lead(
             if list_workspaces is not None and isinstance(ws_id, str):
                 try:
                     for w in list_workspaces():
-                        if isinstance(w, dict) and w.get("workspaceId") == ws_id:
+                        if (isinstance(w, dict) and w.get("workspaceId") == ws_id
+                                and (not info.get("ServerId") or w.get("serverId") == info["ServerId"])):
                             raw_wn = w.get("name") if isinstance(w.get("name"), str) else w.get("title")
                             ws_name = raw_wn if isinstance(raw_wn, str) and raw_wn.strip() else None
                             break
@@ -639,6 +649,7 @@ def resolve_repo_lead(
                 "workspace_id": ws_id,
                 "window": ws_name,
                 "tab": info.get("Name") or info.get("title"),
+                **({"server_id": info["ServerId"]} if info.get("ServerId") else {}),
                 "stale_record": None,
                 "candidates": [],
             }
@@ -651,6 +662,7 @@ def resolve_repo_lead(
         ws_state_dir=ws_state_dir,
         env=e,
         exclude=exclude,
+        local_server=fleet.local_server if fleet else None,
     )
     if len(candidates) == 1:
         c = candidates[0]
@@ -663,6 +675,7 @@ def resolve_repo_lead(
             "workspace_id": c["workspace_id"],
             "window": c["window"],
             "tab": c["tab"],
+            **({"server_id": c["server_id"]} if c.get("server_id") else {}),
             "stale_record": stale_record,
             "candidates": candidates,
         }
@@ -903,7 +916,8 @@ def _format_human(res: dict[str, Any]) -> str:
             tab=res.get("tab"),
         )
         tag = "verified" if res.get("verified") else f"unverified ({res.get('source')})"
-        return f"{repo}: {desig} [{tag}]"
+        server = f" on {res['server_id']}" if res.get("server_id") else ""
+        return f"{repo}: {desig}{server} [{tag}]"
     cands = res.get("candidates") or []
     if cands:
         lines = [f"{repo}: ambiguous ({len(cands)} unverified live candidates):"]
@@ -1023,16 +1037,27 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ade-lead-of: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    res = resolve_repo_lead(
-        args.repo,
-        inspect=paseo_inspect_fn(args.paseo, env=cli_env),
-        list_agents=paseo_list_agents_fn(args.paseo, env=cli_env),
-        list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
-        state_dir=sdir,
-        repo_leads_dir=rdir,
-        home=phome,
-        env=cli_env,
-    )
+    opts = dict(state_dir=sdir, repo_leads_dir=rdir, home=phome, env=cli_env)
+    res = None
+    if paseo_client.transport_mode(cli_override=args.paseo, env=cli_env) == "daemon":
+        from ade_paseo_fleet import Fleet
+
+        try:
+            with Fleet(paseo_client.PaseoClient(env=cli_env, timeout=5)) as fleet:
+                res = resolve_repo_lead(
+                    args.repo, inspect=fleet.inspect, list_agents=fleet.agents,
+                    list_workspaces=fleet.workspaces, fleet=fleet, **opts,
+                )
+                if fleet.unavailable:
+                    res["unavailable_servers"] = sorted(fleet.unavailable)
+        except (paseo_client.DaemonError, OSError):
+            pass
+    if res is None:
+        res = resolve_repo_lead(
+            args.repo, inspect=paseo_inspect_fn(args.paseo, env=cli_env),
+            list_agents=paseo_list_agents_fn(args.paseo, env=cli_env),
+            list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env), **opts,
+        )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
