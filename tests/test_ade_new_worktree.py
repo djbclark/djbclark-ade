@@ -362,3 +362,27 @@ def test_root_inside_a_linked_worktree_is_refused(tmp_path, env):
         r = run_tool(env, repo_arg, "--root", str(linked / "nested"), name="two")
         assert r.returncode == 2 and "lies inside a checkout of the repository" in r.stderr
     assert not (linked / "nested").exists()
+
+
+def test_root_inside_worktree_with_newline_in_path_is_refused(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    odd = tmp_path / "p\nq"
+    git("worktree", "add", "-q", "-b", "oddbranch", str(odd), cwd=co)
+    r = run_tool(env, co, "--root", str(odd / "sub"), name="nl")
+    assert r.returncode == 2 and "lies inside a checkout of the repository" in r.stderr
+    assert not (odd / "sub").exists()
+
+
+def test_worktree_list_failure_refuses(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    real = mod.git
+
+    def broken(repo, *args, **kw):
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(args, 1, "", "boom")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", broken)
+    rc = mod.main(["--repo", str(co), "--name", "w", "--root", str(env["root"]), "--claims-bin", str(env["stub"])])
+    assert rc == 2 and "git worktree list failed" in capsys.readouterr().err
+    assert not (env["root"] / "proj-w-wt").exists()
