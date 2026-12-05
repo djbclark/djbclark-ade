@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """PreToolUse (Bash): deny six shell mistakes that recur, and warn on two more (2026-10-18).
 
-1. Bare `sed` (deny). On this Mac it is BSD sed; GNU `gsed` is the rule (2026-10-15: a BSD
+1. Bare `sed` (rewrite to `gsed`, else deny). On this Mac it is BSD sed; GNU `gsed` is the rule (2026-10-15: a BSD
    `sed -i` broke an edit; home CLAUDE.md item 1). An explicit `/usr/bin/sed` is a deliberate
-   BSD choice (root/NOPASSWD scripts) and passes.
+   BSD choice (root/NOPASSWD scripts) and passes. Since 2026-12-04 Claude Code gets `updatedInput` (command with each
+   command-position `sed` changed to `gsed`, no `permissionDecision`, so the normal permission prompts still apply) plus an
+   `additionalContext` note; Codex/Cursor, a missing `gsed`, `sudo`, BSD `-i ''`, an ambiguous scan or another tripped rule
+   deny, naming the corrected command (`plan_sed_fix`, `_resolve_sed`; docs/bash-habits-gate.md).
 2. A display filter's exit status read as the command's (deny). `cmd | tail -2 && next` hands
    `&&` tail's status, which is always 0: on 2026-10-18 a refused `git merge --ff-only ... |
    tail -2 && git push` still pushed. Same for `||`, and for `$?` read right after the pipeline.
@@ -64,6 +67,7 @@ Escape hatch for the operator: BASH_HABITS_GATE_OFF=1.
 import json
 import os
 import re
+import shutil
 import sys
 from functools import lru_cache
 
@@ -1608,6 +1612,167 @@ def bg_operator(plain: str) -> bool:
     return not re.search(r"(?:^|[;&|(){\n]|\b(?:do|then)\b)\s*wait(?=$|[\s;&|)}])", tail)
 
 
+SED_REASON = ("Use `gsed`, not bare `sed`: this Mac's `sed` is BSD sed and GNU flags "
+              "differ (2026-10-15: a BSD `sed -i` broke an edit). To read lines use "
+              "the Read tool or `gsed -n A,Bp`; a deliberate BSD call writes "
+              "`/usr/bin/sed`.")
+# BSD `sed -i '' SCRIPT f` takes the empty string as the backup suffix; GNU `gsed -i '' ...` reads it as the script.
+SED_I_WORD = re.compile(r"-[A-Za-z]*i")
+SED_EMPTY_WORD = re.compile(r"(?:\$?(?:''|\"\"))+")       # the empty-string forms BSD takes as -i's suffix
+# the word after `-i` is safe to leave alone only when it is plain text that cannot expand to nothing: an unquoted word
+# without `$`, backtick, quote or backslash, or one quoted string with text that is not just an expansion
+SED_LITERAL_WORD = re.compile(r"[^\s$`'\"\\]+|'[^']+'|\"[^\"$`\\]+\"")
+SED_REWRITE_MAX = 100_000                                  # a longer command is denied, not rewritten (keeps the scan bounded)
+SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`({]")
+
+
+def _mask_literals(cmd: str) -> str | None:
+    """Same-length copy of `cmd` with every character of a quoted string, comment, backslash pair and heredoc
+    body (delimiter line included) replaced by `_`, so a position found in it is a position in `cmd`. `strip_literals`
+    cannot serve the rewrite: it drops text and shifts every offset. None when a quote or heredoc is unterminated."""
+    lines = cmd.split("\n")
+    offsets = _line_offsets(lines)
+    masked = list(lines)
+    quote, i = None, 0
+    while i < len(lines):
+        matches, quote = _heredoc_introducers(lines[i], quote, cmd, offsets[i])
+        for m in matches:
+            i += 1
+            while i < len(lines) and not _heredoc_terminates(lines[i], m.group(3), m.group(1) == "-"):
+                masked[i] = "_" * len(lines[i])
+                i += 1
+            if i >= len(lines):
+                return None
+            masked[i] = "_" * len(lines[i])
+        i += 1
+    text = "\n".join(masked)
+    out, n, i = list(text), len(text), 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            end = min(i + 2, n)
+            out[i:end] = "_" * (end - i)
+            i = end
+        elif ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";&|("):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out[i:j] = "_" * (j - i)
+            i = j
+        elif ch in "'\"":
+            j = i + 1
+            while j < n and text[j] != ch:
+                j += 2 if text[j] == "\\" and (ch == '"' or text[i - 1:i] == "$") else 1
+            if j >= n:
+                return None
+            out[i:j + 1] = "_" * (j + 1 - i)
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _gate_sed_count(cmd: str) -> int:
+    """How many command-position `sed` words the habits gate's own scan finds (what rule 1 acts on)."""
+    _closing_paren_table.cache_clear()
+    found = 0
+    for view in command_views(strip_literals(cmd)):
+        for pipeline in re.split(r"&&|\|\||;|\n|&", view):
+            for stage in re.split(r"\|&?", pipeline):
+                found += command_word(stage)[0] == "sed"
+    return found
+
+
+def _array_spans(mask: str) -> list[tuple[int, int]]:
+    """(open, close) index spans of every `name=( ... )` / `name+=( ... )` in the masked command, one linear pass: words inside are data."""
+    spans, stack = [], []
+    for i, ch in enumerate(mask):
+        if ch == "(":
+            stack.append(i if mask[i - 1:i] == "=" else -1)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            if start >= 0:
+                spans.append((start, i))
+    spans.extend((start, len(mask)) for start in stack if start >= 0)      # unclosed: data to the end
+    return spans
+
+
+def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
+    """(corrected command, safe to apply without asking) for a command that tripped rule 1.
+
+    Only a command-position `sed` word that is not inside a quote, comment, escape or heredoc body is changed to
+    `gsed`; the positions come from `_mask_literals` and are cross-checked against the gate's own scan: the two must
+    count the same words, and the corrected command must hold none (otherwise: None, the command is too ambiguous
+    to rewrite with certainty). Not safe to apply silently ("False"): a `sudo` stage (root's PATH has no Homebrew, so
+    the absolute gsed path is written there), or BSD `sed -i '' ...` (its `''` is a backup suffix for BSD and the
+    script for GNU, so the `''` is dropped from the corrected line and the agent re-runs it)."""
+    if len(cmd) > SED_REWRITE_MAX:
+        return None, False
+    mask = _mask_literals(cmd)
+    if mask is None:
+        return None, False
+    gsed = shutil.which("gsed") or "gsed"
+    arrays = _array_spans(mask)
+    edits: list[tuple[int, int, str]] = []
+    safe, base = True, 0
+    for m in list(SED_STAGE_SPLIT.finditer(mask)) + [None]:
+        end = m.start() if m else len(mask)
+        stage = mask[base:end]
+        found = None
+        for w in re.finditer(r"\S+", stage):
+            if w.group() == "sed":
+                # a later `sed` of a stage cannot be the command word when this one is not, and when it is the later one is an argument
+                if command_word(stage[:w.start()] + " sed")[0] == "sed":
+                    found = w
+                break
+        if found is not None:
+            lo, hi = base + found.start(), base + found.end()
+            if any(a < lo < b for a, b in arrays) or re.search(r"(?:^|\s)PATH=", stage[:found.start()]):
+                return None, False                       # array data, or a PATH= assignment under which gsed may not be found
+            after = hi
+            while after < len(mask) and mask[after].isspace():          # also newlines: `x=(\nsed a\n)`, `sed\n() {`
+                after += 1
+            before = lo
+            while before > 0 and mask[before - 1].isspace():
+                before -= 1
+            if mask[after:after + 1] == "(" or mask[max(before - 2, 0):before] == "=(":
+                return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
+            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]):
+                edits.append((lo, hi, gsed))
+                safe = False
+            else:
+                edits.append((lo, hi, "gsed"))
+            words_after = list(re.finditer(r"\S+", stage[found.end():]))
+            for k, w in enumerate(words_after):
+                spelled = cmd[hi + w.start():hi + w.end()]
+                if spelled != w.group() and SED_I_WORD.match(re.sub(r"['\"\\$]", "", spelled)):
+                    return None, False                   # `"-i"`, `-i"$s"`: an in-place option the mask cannot see
+                if SED_I_WORD.match(w.group()) and re.search(r"[$`]", w.group()):
+                    return None, False                   # `-i$x`: an expansion glued to the option may be its suffix or nothing
+                if not SED_I_WORD.fullmatch(w.group()):
+                    continue
+                if k + 1 >= len(words_after):
+                    return None, False                   # `-i` ends the stage (a backtick or `$(` follows): its operand is unknown
+                n = words_after[k + 1]
+                text = cmd[hi + n.start():hi + n.end()]
+                if SED_EMPTY_WORD.fullmatch(text):
+                    edits.append((hi + w.end(), hi + n.end(), ""))      # BSD's `-i ''`: GNU wants `-i`
+                    safe = False
+                elif not text.startswith("-") and sum(1 for x in words_after[k + 1:] if not x.group().startswith("-")) >= 3:
+                    return None, False                   # BSD `-i SUFFIX SCRIPT FILE` vs GNU `-i SCRIPT FILE...`: ambiguous
+                elif not SED_LITERAL_WORD.fullmatch(text):
+                    return None, False                   # anything that may be empty at run time (`$x$y`, `"${x:-}"`, `"$a"''`)
+        base = m.end() if m else end
+    sed_edits = [e for e in edits if e[2]]
+    if not sed_edits or len(sed_edits) != _gate_sed_count(cmd):
+        return None, False
+    fixed = cmd
+    for lo, hi, text in sorted(edits, reverse=True):
+        fixed = fixed[:lo] + text + fixed[hi:]
+    if _gate_sed_count(fixed):
+        return None, False
+    return fixed, safe
+
+
 def check(cmd: str) -> tuple[str | None, str | None]:
     """(deny reason, warning) for a Bash command line."""
     _closing_paren_table.cache_clear()
@@ -1637,10 +1802,7 @@ def check(cmd: str) -> tuple[str | None, str | None]:
         for pipeline in re.split(r"&&|\|\||;|\n|&", view):
             for stage in re.split(r"\|&?", pipeline):
                 if command_word(stage)[0] == "sed":
-                    return ("Use `gsed`, not bare `sed`: this Mac's `sed` is BSD sed and GNU flags "
-                            "differ (2026-10-15: a BSD `sed -i` broke an edit). To read lines use "
-                            "the Read tool or `gsed -n A,Bp`; a deliberate BSD call writes "
-                            "`/usr/bin/sed`."), None
+                    return SED_REASON, None
                 tool, args = command_word(stage)
                 if tree_grep(tool, args):
                     return TREE_GREP_REASON, None
@@ -1810,6 +1972,23 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
     return (None, None) if kind == "skip" else (reason, warn)
 
 
+def _resolve_sed(cmd: str, warn: str | None, rewrite: bool) -> tuple[str | None, str | None, str | None]:
+    """(deny reason, warning, rewritten command) once rule 1 fired. A rewrite needs a client that accepts one
+    (`rewrite`), `gsed` on PATH, a safe corrected command (`plan_sed_fix`) and no OTHER rule tripping on that
+    command: the corrected command is checked afresh, so a denial the sed stage had hidden still wins. Every other
+    case denies, with the corrected command line in the message when one could be built."""
+    fixed, safe = plan_sed_fix(cmd)
+    if fixed is None:
+        return SED_REASON + " (This command is too complex to rewrite with certainty: replace each command-position `sed` yourself.)", warn, None
+    other, other_warn = check_within_budget(fixed)
+    if other:
+        return other + " (Also write `gsed`, not bare `sed`.)", warn, None
+    if rewrite and safe and shutil.which("gsed"):
+        return None, other_warn or warn, fixed
+    why = "" if shutil.which("gsed") else " (`gsed` is not on PATH: `brew install gnu-sed`.)"
+    return SED_REASON + " Re-run this corrected command: " + fixed + why, warn, None
+
+
 def main() -> None:
     """Claude Code PreToolUse by default; `--codex` (Codex PreToolUse: deny = exit 2, reason on
     stderr, its documented form) and `--cursor` (Cursor beforeShellExecution: stdin `command`,
@@ -1829,7 +2008,25 @@ def main() -> None:
         sys.exit(0)
     if isinstance(cmd, list):                    # an argv such as ["bash", "-lc", "<script>"]
         cmd = cmd[-1] if cmd else ""
-    reason, warn = check_within_budget(str(cmd or ""))
+    cmd = str(cmd or "")
+    reason, warn = check_within_budget(cmd)
+    rewritten = None
+    if reason == SED_REASON:
+        # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
+        isolated = "/.claude/worktrees/" in str(data.get("cwd") or "") + "/"
+        reason, warn, rewritten = _resolve_sed(cmd, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
+                                                                      and not isolated))
+    if rewritten is not None:
+        tool_input = dict(data.get("tool_input") or {})
+        tool_input["command"] = rewritten
+        note = (warn + " " if warn else "") + (
+            "The habits gate rewrote bare `sed` to `gsed` (this Mac's `sed` is BSD sed); the command now running is: "
+            + (rewritten if len(rewritten) <= 600 else rewritten[:600] + " ...")
+            + " Write `gsed` yourself next time; this rewrite is only a safety net.")
+        # no permissionDecision: the changed command goes through the normal permission rules and prompts
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": tool_input,
+                                                 "additionalContext": note}}))
+        sys.exit(0)
     if reason:
         reason = ("NOTHING in this command ran; no earlier part executed. "
                   "Fix the command and re-run the whole command. " + reason)

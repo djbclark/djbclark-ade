@@ -23,8 +23,9 @@ def run(command, tool="Bash", env=None):
 
 
 def denied(command):
+    """True when the gate stops the command: a deny, or (a bare `sed` only) a rewrite to `gsed`, which is the gate acting on it."""
     out = run(command)
-    return bool(out) and out.get("permissionDecision") == "deny"
+    return bool(out) and (out.get("permissionDecision") == "deny" or "updatedInput" in out)
 
 
 def _cpu_seconds():
@@ -73,21 +74,187 @@ def run_linear(limit, command):
     return within_cpu(limit, once)
 
 
-@pytest.mark.parametrize("command", [
-    "sed -n 2134,2138p bin/acp-dispatch",                                   # 2026-10-18 slip 1
-    "head -30 f.py; sed -n 1,20p f.py | gsed -n 1,20p >/dev/null",          # slip 2
-    "rg -l x . | xargs sed -i 's/a/b/'",
-    "FOO=1 sed -e s/a/b/ f",
-    "cd /tmp && sudo sed -i '' f",
-    "x=$(sed -n 1p f)",
+@pytest.fixture
+def gsed_path(tmp_path):
+    """A PATH with a `gsed` on it (the rewrite needs one; CI Linux has none) and one without."""
+    with_gsed = tmp_path / "with"
+    with_gsed.mkdir()
+    (with_gsed / "gsed").write_text("#!/bin/sh\nexit 0\n")
+    (with_gsed / "gsed").chmod(0o755)
+    without = tmp_path / "without"
+    without.mkdir()
+    return {"with": dict(os.environ, PATH=str(with_gsed)), "without": dict(os.environ, PATH=str(without))}
+
+
+def run_input(command, env, tool_input_extra=None, mode="--claude"):
+    payload = ({"command": command} if mode == "--cursor" else
+               {"tool_name": "Bash", "tool_input": {"command": command, **(tool_input_extra or {})}})
+    return subprocess.run([sys.executable, str(HOOK), mode], input=json.dumps(payload),
+                          capture_output=True, text=True, timeout=30, env=env)
+
+
+def rewritten(command, env, extra=None):
+    """The hook's output when it rewrites; None when it passes; the deny reason string when it denies."""
+    r = run_input(command, env, extra)
+    assert r.returncode == 0, r.stderr
+    if not r.stdout.strip():
+        return None
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    if out.get("permissionDecision") == "deny":
+        return out["permissionDecisionReason"]
+    return out
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("sed -n 2134,2138p bin/acp-dispatch", "gsed -n 2134,2138p bin/acp-dispatch"),                   # simple
+    ("head -30 f.py; sed -n 1,20p f.py | gsed -n 1,20p >/dev/null",
+     "head -30 f.py; gsed -n 1,20p f.py | gsed -n 1,20p >/dev/null"),                                # pipeline, gsed kept
+    ("rg -l x . | xargs sed -i 's/a/b/'", "rg -l x . | xargs gsed -i 's/a/b/'"),
+    ("FOO=1 sed -e s/a/b/ f", "FOO=1 gsed -e s/a/b/ f"),
+    ("x=$(sed -n 1p f)", "x=$(gsed -n 1p f)"),
+    ("cat <<'EOF' > f\nsed -n 1p x\nEOF\nsed -n 1p f", "cat <<'EOF' > f\nsed -n 1p x\nEOF\ngsed -n 1p f"),
+    ("echo 'sed' && sed -n 1p 'sed file' | rg sed", "echo 'sed' && gsed -n 1p 'sed file' | rg sed"),
 ])
-def test_bare_sed_is_denied(command):
-    assert denied(command)
+def test_bare_sed_is_rewritten_to_gsed(command, expected, gsed_path):
+    out = rewritten(command, gsed_path["with"], {"timeout": 5000, "description": "d"})
+    assert isinstance(out, dict), out
+    assert out["updatedInput"] == {"command": expected, "timeout": 5000, "description": "d"}
+    assert "permissionDecision" not in out          # no allow: the normal permission rules and prompts still apply
+    assert "gsed" in out["additionalContext"] and "next time" in out["additionalContext"]
+
+
+@pytest.mark.parametrize("command", [
+    "echo earlier; sed -n 1p f | tail -2 && echo ok",        # another rule (filter status) trips on it too
+    "sed -n 1p f &",                                           # background `&`
+    "sed -n 1p f; grep -r x .",                                # recursive grep
+    "sed -n 1p f; open -a Foo",                                # bare open
+])
+def test_sed_mixed_with_another_denied_rule_is_denied_not_rewritten(command, gsed_path):
+    out = rewritten(command, gsed_path["with"])
+    assert isinstance(out, str), out                           # a deny reason, no updatedInput
+    assert "NOTHING in this command ran" in out and "gsed" in out
+
+
+@pytest.mark.parametrize("command", [
+    "rg sed docs/", "echo 'sed' x", 'echo "sed"', "git log --grep=sed", "ls sed.txt", "cat sed",
+    "/usr/bin/sed -n 1p f", "gsed -n 1p f", "echo $((sed + 1))",
+])
+def test_sed_as_argument_quoted_or_explicit_bsd_is_untouched(command, gsed_path):
+    assert rewritten(command, gsed_path["with"]) is None
+
+
+@pytest.mark.parametrize("command, corrected", [
+    ("sed -n 1p f", "gsed -n 1p f"),
+    ("echo a; sed -i '' 's/a/b/' f", "echo a; gsed -i 's/a/b/' f"),                # BSD `-i ''` is not GNU's
+])
+def test_sed_without_gsed_denies_with_the_corrected_command(command, corrected, gsed_path):
+    out = rewritten(command, gsed_path["without"])
+    assert isinstance(out, str), out
+    assert "NOTHING in this command ran" in out
+    assert "Re-run this corrected command: " + corrected in out
+    assert "brew install gnu-sed" in out
+
+
+def test_bsd_sed_in_place_with_empty_suffix_is_never_rewritten(gsed_path):
+    out = rewritten("sed -i '' 's/a/b/' f", gsed_path["with"])             # GNU would read '' as the script
+    assert isinstance(out, str) and "Re-run this corrected command: gsed -i 's/a/b/' f" in out
+
+
+def test_sudo_sed_is_not_rewritten_root_has_no_homebrew_path(gsed_path):
+    out = rewritten("sudo sed -n 1p /etc/f", gsed_path["with"])
+    assert isinstance(out, str)
+    assert "Re-run this corrected command: sudo " in out and "gsed -n 1p /etc/f" in out
+
+
+def test_ambiguous_sed_falls_back_to_a_deny(gsed_path):
+    out = rewritten("echo $((sed + 1)); sed -n 1p f", gsed_path["with"])      # `sed` the variable and `sed` the command
+    assert isinstance(out, str) and "too complex to rewrite" in out
+
+
+@pytest.mark.parametrize("mode", ["--codex", "--cursor"])
+def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
+    r = run_input("sed -n 1p f", gsed_path["with"], mode=mode)
+    message = r.stderr if mode == "--codex" else json.loads(r.stdout)["agent_message"]
+    assert "Re-run this corrected command: gsed -n 1p f" in message
+    if mode == "--codex":
+        assert r.returncode == 2
+
+
+@pytest.mark.parametrize("command", [
+    "x=(sed a)",                              # array data, not a command
+    "x=( sed a ); sed p f",
+    "x=(\nsed a\n)\nsed p f",                 # a newline gap (review bot, PR 1296)
+    "sed\n() { :; }",
+    "sed \"-i\" '' -n 's/a/b/p' f",           # a quoted -i the mask hides: GNU would read '' as the script
+    "sed -i \"$suffix\" -n p f",               # an expanded suffix may be empty at run time
+    "sed -i\"$s\" p f",
+    "sed -i $x$y p f",
+    "sed -i$x p f",
+    "x=(one\nsed two\n); printf '%s\\n' \"${x[@]}\"",   # coderabbit: array data after the first element
+    "PATH=/usr/bin:/bin sed -n 1p f",                        # coderabbit: gsed may not exist on the command's own PATH
+    "sed -i d 's/a/b/' f",                                   # coderabbit: BSD suffix `d`, GNU script `d`
+    "sed -i .bak 's/a/b/' f",                             # adversary round 5: an expansion glued to the option
+    "sed -ni${x} p f",                          # adversary round 4: empty at run time, GNU reads the next word as the script
+    "sed -i `true` p f",
+    "sed -i \"${x:-}\" p f",
+    "sed -i \"${x}\"'' p f",
+    "sed -i \"s/$a/b/\" f",                   # a double-quoted script with an expansion is not provably non-empty: denied, not rewritten
+    "sed () { gsed \"$@\"; }; sed p f",
+    "sed() { gsed \"$@\"; }; sed p f",        # a function named sed would call itself
+    "sed -i \\\n '' 's/a/b/' f",              # `-i` then a backslash-newline empty string: GNU would read '' as the script
+    "sed -i $'' 's/a/b/' f",
+])
+def test_ambiguous_sed_forms_are_denied_not_rewritten(command, gsed_path):
+    out = rewritten(command, gsed_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out, out
+
+
+def test_quoted_dash_i_in_a_script_is_not_edited_in_the_corrected_command(gsed_path):
+    out = rewritten("sed -n -e \"s/ -i ''/x/p\" f", gsed_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gsed -n -e \"s/ -i ''/x/p\" f"
+
+
+def test_second_sed_word_is_an_argument_not_a_second_command(gsed_path):
+    out = rewritten("sed -n sed", gsed_path["with"])                    # the second `sed` is the script text
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gsed -n sed"
+
+
+def test_sed_in_a_worktree_isolated_subagent_is_denied_with_the_corrected_command(gsed_path):
+    payload = {"tool_name": "Bash", "tool_input": {"command": "sed -n 1p f"}, "cwd": "/x/.claude/worktrees/agent-1"}
+    r = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True,
+                       timeout=30, env=gsed_path["with"])
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "Re-run this corrected command: gsed -n 1p f" in out["permissionDecisionReason"]
+
+
+def test_huge_sed_command_is_denied_quickly_not_scanned_quadratically(gsed_path):
+    command = "sed p f; echo " + "sed " * 25_000
+    out = rewritten(command, gsed_path["with"])
+    assert isinstance(out, str) and "too complex" in out
+
+
+def test_rtk_hook_carries_the_gsed_fix_so_its_own_rewrite_cannot_put_bsd_sed_back(gsed_path, monkeypatch):
+    """Claude Code keeps one `updatedInput` when several PreToolUse hooks return one (the last to finish)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rtk_hook_under_test", HOOK.parent / "rtk_hook.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setenv("PATH", gsed_path["with"]["PATH"])
+    event = {"tool_name": "Bash", "tool_input": {"command": "git status; sed -n 1p f", "timeout": 5}}
+    seen = json.loads(mod._with_gsed(event, json.dumps(event)))
+    assert seen["tool_input"] == {"command": "git status; gsed -n 1p f", "timeout": 5}
+    for untouched in ("git status", "rg sed docs/", "sudo sed -n 1p f", "sed -i '' p f"):
+        e = {"tool_name": "Bash", "tool_input": {"command": untouched}}
+        assert json.loads(mod._with_gsed(e, json.dumps(e))) == e
+    monkeypatch.setenv("PATH", gsed_path["without"]["PATH"])
+    assert mod._with_gsed(event, json.dumps(event)) == json.dumps(event)       # no gsed: leave it to the gate's deny
 
 
 @pytest.mark.parametrize("mode", ["--claude", "--codex", "--cursor"])
 @pytest.mark.parametrize("command", ["echo earlier; sed -n 1p f", "echo earlier && grep -r x ."])
 def test_denial_says_nothing_ran_and_whole_command_needs_rerun(mode, command):
+    if mode == "--claude" and "sed" in command:
+        pytest.skip("Claude Code rewrites a bare sed instead of denying it (test_bare_sed_is_rewritten_to_gsed)")
     payload = ({"command": command} if mode == "--cursor" else
                {"tool_name": "Bash", "tool_input": {"command": command}})
     result = subprocess.run([sys.executable, str(HOOK), mode], input=json.dumps(payload),
@@ -1752,3 +1919,9 @@ def test_wrapped_send_with_inert_option_operand_still_denied(command):
 ])
 def test_worker_run_safe_forms_pass(command):
     assert not denied(command), command
+
+
+@pytest.mark.parametrize("command", ["sed -i 's/a/b/' f", "sed -i.bak -n p f", "sed -n -e 's/-i/x/' f", "sed -n \"s/$a/b/p\" f"])
+def test_plain_in_place_and_quoted_dash_i_text_are_still_rewritten(command, gsed_path):
+    out = rewritten(command, gsed_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "g" + command
