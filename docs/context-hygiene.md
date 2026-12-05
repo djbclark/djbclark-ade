@@ -240,9 +240,9 @@ single-thread review). Now: `bin/ade-context-window-exception` and an append-onl
    (expired or superseded), revoked.
 
 The ledger is an audit trail, not an authentication boundary: "never grant for yourself" is policy, and the quoted operator words on every
-grant make a breach visible. The directory is created 0700 and the file forced to 0600; `grant` and `revoke` hold a file lock across
+grant make a breach visible. The file is forced to 0600 (`~/.claude/state` is usually created first by the hook at 0755, so the file mode is the protection); `grant` and `revoke` hold a file lock across
 read, check and append, so a racing grant cannot revive a revoked request. `/autocompact N` saves per model and so outlives the session
-and the ledger entry: to undo a window, type `/autocompact 300k` (or `auto`, then `ade update` pins it again) **and** `revoke` the grant. A sub-agent's own window (`--autocompact` per subagent) is out of scope here. Tests:
+and the ledger entry: to undo a window, type `/autocompact 300k` (or `auto`, then `ade update` pins it again) **and** `revoke` the grant. Likewise `revoke` a `launch-flag` grant when the session is resumed or relaunched without the flag: a stale grant keeps the hook's wall high while Claude Code compacts at the standing window (adversary round 2, R1; the tools cannot see the launch argv). A sub-agent's own window (`--autocompact` per subagent) is out of scope here. Tests:
 `tests/test_context_window_exception.py`.
 
 ## 3. Archived: native OpenCode compaction (not a live TUI)
