@@ -135,3 +135,15 @@ def test_resolve_lead_own_pane_id_with_a_paseo_caller_is_the_caller_without_bind
     assert hl.resolve_lead("w3H:p2D", env) == UUID and not log.exists()
     with pytest.raises(ValueError, match="not this session's Herdr pane"):  # another pane still needs --on-behalf-of-lead
         hl.resolve_lead("w9:p1", env)
+
+
+def test_resolve_lead_own_pane_id_with_on_behalf_still_resolves_to_a_paseo_caller(tmp_path):
+    """--on-behalf-of-lead means "a lead other than myself"; one's own pane names no other lead, so it stays the caller."""
+    log = tmp_path / "bind.log"
+    s = tmp_path / "xmsg"
+    s.write_text(f"#!/bin/sh\necho bound >> {log}\nprintf '%s' '{{\"agentId\": \"{BOUND}\"}}'\n")
+    s.chmod(0o755)
+    env = {"ADE_XMSG_BIN": str(s), "PASEO_AGENT_ID": UUID, "HERDR_PANE_ID": "w3H:p2D"}
+    assert hl.resolve_lead("w3H:p2D", env, on_behalf=True) == UUID and not log.exists()
+    assert hl.resolve_lead("herdr", env, on_behalf=True) == UUID and not log.exists()
+    assert hl.resolve_lead("w9:p1", env, on_behalf=True) == BOUND and log.exists()  # another pane is bound as given

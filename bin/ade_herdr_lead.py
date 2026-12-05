@@ -65,7 +65,11 @@ def resolve_lead(value: str, env: Mapping[str, str] | None = None, on_behalf: bo
     caller = (env.get("PASEO_AGENT_ID") or "").strip()
     own_pane = (env.get(HERDR_PANE_ENV) or "").strip()
     if UUID_RE.fullmatch(caller) and (v.lower() in LEAD_TOKENS or (v == own_pane and PANE_RE.fullmatch(v))):
-        return caller  # a Paseo agent that happens to run in a Herdr pane is itself the lead; its own pane is no other binding
+        # A Paseo agent that happens to run in a Herdr pane is itself the lead; its own pane is no other binding. This holds with
+        # on_behalf (--on-behalf-of-lead) too: that flag means "I deliberately name a lead other than myself", and the caller's
+        # own pane id names no other lead, so it still resolves to the caller. Only a DIFFERENT pane id (which needs the flag)
+        # is bound via xmsg herdr-bind.
+        return caller
     pane = pane_for(v, env, on_behalf)
     try:
         proc = subprocess.run([xmsg_bin(env), "herdr-bind", "--pane", pane, "--json"], capture_output=True, text=True,

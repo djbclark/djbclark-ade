@@ -8,7 +8,8 @@
   (launch and archive-window take --on-behalf-of-lead: needed when $PASEO_AGENT_ID is set and is not --lead)
   (launch and archive-window also take --lead herdr, `none` or a Herdr pane id (w3H:p2D) from a session in a Herdr pane, which has no
    $PASEO_AGENT_ID: the lead becomes the Paseo agent bound to that pane (`bin/xmsg herdr-bind`, reused or created; bin/ade_herdr_lead.py);
-   inside a Paseo agent `herdr`/`none` is that agent's own id. rename-main stays a full id.)
+   inside a Paseo agent (`$PASEO_AGENT_ID` set) `herdr`, `none` and its own pane id all mean that agent itself (its own id, no binding,
+   also with --on-behalf-of-lead); only a different pane id is bound. rename-main stays a full id.)
 
 Window titles are `LEAD <repo>`, `WORKERS <repo>`, and `OTHER <repo>`
 (docs/workspace-layout.md). Registry boxes use LEAD, WORKER, and OTHER.
