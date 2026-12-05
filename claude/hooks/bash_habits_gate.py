@@ -1619,8 +1619,9 @@ SED_REASON = ("Use `gsed`, not bare `sed`: this Mac's `sed` is BSD sed and GNU f
 # BSD `sed -i '' SCRIPT f` takes the empty string as the backup suffix; GNU `gsed -i '' ...` reads it as the script.
 SED_I_WORD = re.compile(r"-[A-Za-z]*i")
 SED_EMPTY_WORD = re.compile(r"(?:\$?(?:''|\"\"))+")       # the empty-string forms BSD takes as -i's suffix
-SED_EXPANDED_WORD = re.compile(r"[\"']?\$(?:\{\w+\}|\w+|\(.*\)|`.*`)[\"']?|`.*`")   # a bare variable or substitution
-SED_ODD_WORD = re.compile(r"[$'\"\\\n]*")                 # nothing but quote, `$`, backslash, newline: an empty-string spelling we do not rewrite
+# the word after `-i` is safe to leave alone only when it is plain text that cannot expand to nothing: an unquoted word
+# without `$`, backtick, quote or backslash, or one quoted string with text that is not just an expansion
+SED_LITERAL_WORD = re.compile(r"[^\s$`'\"\\]+|'[^']+'|\"[^\"$`\\]+\"")
 SED_REWRITE_MAX = 100_000                                  # a longer command is denied, not rewritten (keeps the scan bounded)
 SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`({]")
 
@@ -1728,17 +1729,17 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 spelled = cmd[hi + w.start():hi + w.end()]
                 if spelled != w.group() and SED_I_WORD.match(re.sub(r"['\"\\$]", "", spelled)):
                     return None, False                   # `"-i"`, `-i"$s"`: an in-place option the mask cannot see
-                if not SED_I_WORD.fullmatch(w.group()) or k + 1 >= len(words_after):
+                if not SED_I_WORD.fullmatch(w.group()):
                     continue
+                if k + 1 >= len(words_after):
+                    return None, False                   # `-i` ends the stage (a backtick or `$(` follows): its operand is unknown
                 n = words_after[k + 1]
                 text = cmd[hi + n.start():hi + n.end()]
-                if SED_EXPANDED_WORD.fullmatch(text):
-                    return None, False                   # `-i "$suffix"`: empty at run time, GNU would read it as the script
                 if SED_EMPTY_WORD.fullmatch(text):
                     edits.append((hi + w.end(), hi + n.end(), ""))      # BSD's `-i ''`: GNU wants `-i`
                     safe = False
-                elif SED_ODD_WORD.fullmatch(text):
-                    return None, False
+                elif not SED_LITERAL_WORD.fullmatch(text):
+                    return None, False                   # anything that may be empty at run time (`$x$y`, `"${x:-}"`, `"$a"''`)
         base = m.end() if m else end
     sed_edits = [e for e in edits if e[2]]
     if not sed_edits or len(sed_edits) != _gate_sed_count(cmd):

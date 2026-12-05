@@ -188,6 +188,11 @@ def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
     "sed \"-i\" '' -n 's/a/b/p' f",           # a quoted -i the mask hides: GNU would read '' as the script
     "sed -i \"$suffix\" -n p f",               # an expanded suffix may be empty at run time
     "sed -i\"$s\" p f",
+    "sed -i $x$y p f",                          # adversary round 4: empty at run time, GNU reads the next word as the script
+    "sed -i `true` p f",
+    "sed -i \"${x:-}\" p f",
+    "sed -i \"${x}\"'' p f",
+    "sed -i \"s/$a/b/\" f",                   # a double-quoted script with an expansion is not provably non-empty: denied, not rewritten
     "sed () { gsed \"$@\"; }; sed p f",
     "sed() { gsed \"$@\"; }; sed p f",        # a function named sed would call itself
     "sed -i \\\n '' 's/a/b/' f",              # `-i` then a backslash-newline empty string: GNU would read '' as the script
