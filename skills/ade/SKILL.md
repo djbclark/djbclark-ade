@@ -43,6 +43,7 @@ prose, and never read an exit status through a pipe: write `cmd > out.log 2>&1; 
 | Need | Skill |
 |---|---|
 | Split work across agents, collect reports | `fan-out` |
+| Find and message a peer across registered Paseo hosts | `agent-surfaces` |
 | Which model, effort or pool; quota | `model-routing` |
 | Replace this whole session or lead | `self-handoff` |
 | Tidy a repo's Paseo windows and workers | `tidy` |

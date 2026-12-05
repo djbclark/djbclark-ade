@@ -987,6 +987,19 @@ platforms = ["mac", "linux"]
 notes = "Apply links the CLI; a follow-up --all sync is update_argv / later reconcile. Doctor syntax-checks the script (not --check --all)."
 
 [[install.component]]
+id = "ade-send"
+class = "hard"
+summary = "Send guarded Paseo messages and verify acknowledgements across registered hosts"
+source = "bin/ade-send"
+install = "symlink bin/ade-send into ~/.local/bin"
+install_argv = ["{bin}/ade-user-install", "link", "ade-send", "--root", "{root}", "--prefix", "{prefix}"]
+update = "repo pull (symlink target)"
+probe = "ade-send --help"
+probe_argv = ["ade-send", "--help"]
+presence = "ade-send"
+platforms = ["mac", "linux"]
+
+[[install.component]]
 id = "firecrawl-router"
 class = "offered"
 chosen = true

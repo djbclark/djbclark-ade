@@ -123,7 +123,12 @@ operator names; answering an approval card stays the operator's call.
 - Bare `paseo send` from inside a Herdr tab with `PASEO_AGENT_ID` unset (arrives as an anonymous `user-message` with no reply address; use `xmsg to-paseo --from-herdr` or `xmsg to-paseo --reply-file … --reply-name …`).
 - `claude -p --session-id <id>` to reach a live session: it errors "already in use".
 - The deleted `ln` session-finder relay shim: gone 2026-11-14.
+
 ## Paseo agents on registered hosts
+
+Run `ade-send` from any project. The ADE installer links the command with
+`ade-install apply --id ade-send --yes`. The full checkout path works before
+the link is installed.
 
 Use the full recipient UUID. `ade-send` searches the calling daemon and its
 enabled registered hosts, resolves a verified successor, and queues through
