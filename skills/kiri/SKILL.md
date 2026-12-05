@@ -2,7 +2,8 @@
 name: kiri
 description: >-
   Run local Docker containers, Compose stacks, buildx or Forge image builds,
-  Rosetta amd64 builds, single-node k3s (kiri k8s), persistent Ubuntu/systemd
+  Rosetta amd64 builds, Kubernetes via single-node k3s (kiri k8s: kubectl,
+  Helm, manifests; the machine's only Kubernetes), persistent Ubuntu/systemd
   Linux machines (kiri machine), image CVE scans (kiri scan), and USB
   passthrough via Kiri (libracoder/kiri) on macOS. Enforces bigmac invariants:
   never reset Kiri domain ports off 8180/4432 (Caddy owns 80/443), gate heavy
@@ -59,8 +60,19 @@ If `kiri doctor --json` shows the engine stopped, wake it cleanly with `kiri sta
    - Need an interactive Linux box with systemd or apt packages across sessions?
    - `kiri machine create <name> --distro ubuntu`, `kiri machine shell <name>`, `kiri machine stop`, `kiri machine delete <name>`, `kiri machine list`. Stop idle machines when done!
    - Wait: use [`../apple-container/SKILL.md`](../apple-container/SKILL.md) instead when you need strict per-container VM isolation or `--network none` gates, or [`../tart/SKILL.md`](../tart/SKILL.md) for macOS guests / Orchard.
-5. **Single-node k3s cluster (`kiri k8s`):**
-   - `kiri k8s start --use` brings up single-node k3s and wires the `kiri` kubectl context; check `kiri k8s status`; stop with `kiri k8s stop` (or `kiri k8s delete`) when done so the control plane does not consume background CPU/RAM.
+5. **Single-node k3s cluster (`kiri k8s`):** this is the machine's Kubernetes; see section E.
 6. **CVE scanning & USB passthrough:**
    - `kiri scan --json <image>` runs Grype vulnerability checks; `kiri usb list` / `attach` / `detach` passes USB devices into the Linux VM (beta).
 7. **Reclaim disk when bloated:** `kiri storage status` then `kiri storage reclaim` (only prune images/volumes owned by finished ephemeral tests; never nuke shared caches blindly).
+
+## E. Kubernetes via `kiri k8s` (k3s)
+
+Kiri's built-in single-node k3s is the only Kubernetes on `bigmac` (operator, 2026-12-04: no separate k3s, kind, minikube or k3d install). Which tasks belong here and which go to CI or Tart: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) section D.
+
+1. **Lifecycle:** `kiri k8s status [--json]` (2026-12-04: `not created`, k3s `v1.37.1-k3s1`); `kiri k8s start --use` creates or starts the cluster (about 20 s per the upstream README) and makes `kiri` the current kubectl context; `kiri k8s stop` when the task ends, so the control plane does not keep the shared Kiri VM awake; `kiri k8s delete` only for a cluster you created and no peer uses.
+2. **Client:** `kubectl` and `helm` are not installed (only `docker` and `kiri` are in `~/.kiri/bin`); install the Homebrew formulae `kubernetes-cli` / `helm` when needed. Always pass `--context kiri` in scripts and briefs, because `start --use` rewrites the current context and a peer may have switched it.
+3. **Ports (Caddy owns `80`/`443`):** Kiri publishes LoadBalancer services on the Mac's `localhost`. Stock k3s also deploys Traefik as a LoadBalancer on `80`/`443`, which would collide with `com.djbclark.caddy`. Not yet checked live: after the first start, run `kubectl --context kiri -n kube-system get svc` and, if Traefik claims `80`/`443`, recreate with `kiri k8s set --k3s-arg --disable=traefik` (a standard k3s server flag) or expose services on ports registered in `~/ops/site-public-djbclark/registry/ports.yml`.
+4. **Needs operator approval (outward exposure, standing order 1(c)):** `kiri k8s set --lan on` (publishes the cluster to the LAN) and any `--tls-san` naming a non-loopback host. Treat them like `kiri share`.
+5. **Settings that recreate the cluster** (`kiri k8s set --version TAG`, `--port N`, `--k3s-arg ARG`, `--clear-k3s-args`): check `kiri k8s status --json` and ask peers (`paseo ls -g --json`) before changing a cluster someone else may be using.
+6. **Load:** the cluster shares the Kiri VM's 2 vCPU / 8 GiB with every `docker` workload. Large Helm installs and load tests go through `load-watch ci decide` + `bgrun`, or to CI (kind).
+7. **Local images:** not verified whether k3s inside Kiri sees images built with `docker build` on the `kiri` context. Check with a throwaway `imagePullPolicy: Never` pod before relying on it; otherwise push to a registry.
