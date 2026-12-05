@@ -432,7 +432,7 @@ def test_auto_per_model_window_is_pinned_to_the_template_top_level_value():
 
 
 def test_pin_needs_a_whole_number_template_window():
-    for bad in ("auto", True, 0, -5, 2.5, None):
+    for bad in ("auto", True, 0, -5, 50, 99_999, 1_000_001, 10**9, 2.5, None):
         t = {"autoCompactWindow": bad}
         merged, added, _ = sa.merge(_win_live(), t, HOME, ROOTS)
         assert merged["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"] == "auto", bad

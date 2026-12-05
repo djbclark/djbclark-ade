@@ -219,22 +219,30 @@ single-thread review). Now: `bin/ade-context-window-exception` and an append-onl
 2. **Decide (the operator).** Ask djbclark with the reason and the cost: every compaction re-writes ~72k tokens at the
    cache's 2x rate, and a later wall means a bigger cache re-write per request until then. An AI never grants for itself.
 3. **Grant (after the yes).** `ade-context-window-exception grant ID --operator-said "<their words>" --applied-via VIA [--window N] [--ttl-hours H]`,
-   VIA one of `autocompact`, `launch-flag`, `env`. The window may be lowered from the request, never raised; default expiry 48 h, at most 168 h.
-   `--applied-via` says how the window really reached Claude Code: the operator typed `/autocompact N` in that session, the session
-   was launched with `--autocompact N`, or with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=N`. A grant Claude Code never received would make the hook
-   and `context-watch` promise a wall that is not there, so the ledger is a record of an applied window, not a way to apply it.
-   The AI cannot type `/autocompact`; the operator does, or relaunches the agent.
+   VIA one of `launch-flag`, `env`, `autocompact`. The window may be lowered from the request, never raised; default expiry 48 h, at most 168 h.
+   `--applied-via` says how the window really reached Claude Code, and decides who believes the grant (adversary review of the first
+   cut, M2: a grant must never override a window the tools can read for themselves): `launch-flag` (the session was started with
+   `--autocompact N`, which beats `modelSettings` and is invisible to the tools) is honoured by the hook and `context-watch`; `env`
+   (`CLAUDE_CODE_AUTO_COMPACT_WINDOW=N` at launch) is honoured by `context-watch` only, since the hook is a child of the session and
+   reads that variable itself; `autocompact` (the operator typed `/autocompact N`) is a **record only**: Claude Code saves N per model in
+   `settings.json`, which both tools already read, so the saved number is the truth and the ledger never overrides it. A grant Claude
+   Code never received would make the tools promise a wall that is not there, so the ledger records an applied window, it does not
+   apply one. The AI cannot type `/autocompact`; the operator does, or relaunches the agent with the flag or variable.
 4. **Honoured.** `compaction_wall(settings, model, session)` in `claude/hooks/context_size_nudge.py` (the one copy; `bin/context-watch`
-   imports it) resolves: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` of the hook's own process, then an **active** grant for that session id
-   (granted, applied, not revoked, unexpired, window within 100k..1M, the request and grant naming the same session), then
-   `modelSettings`, then the top-level window, always capped at the model's own window. Every tier of the nudge derives from that wall, and
+   imports it) resolves: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` of the hook's own process, then an **active honoured** grant for that session id
+   (granted, `launch-flag`, or `env` for `context-watch`; not revoked; unexpired by a finite `expires` at most 168 h after the grant;
+   window within 100k..1M; the request and grant naming the same session), then `modelSettings`, then the top-level window, always
+   capped at the model's own window. The reader fails safe: it opens the ledger `O_NOFOLLOW | O_NONBLOCK`, reads only a regular file and
+   at most its last 1 MiB, skips any malformed, nested or non-finite line, and `active_exception` never raises, so one bad line cannot
+   silence the hard-tier nudge or crash `context-watch`. Every tier of the nudge derives from that wall, and
    `context-watch` ends the line with `· exception` (JSON `window_exception` = the request id). Another session is untouched.
 5. **End.** `revoke ID [--why ...]`, or expiry. `list [--session ID] [--json]` shows each request: requested, active, inactive
    (expired or superseded), revoked.
 
 The ledger is an audit trail, not an authentication boundary: "never grant for yourself" is policy, and the quoted operator words on every
-grant make a breach visible. `/autocompact N` saves per model and so outlives the session and the ledger entry; `/autocompact 300k` (or
-`auto`, then `ade update`) puts it back. A sub-agent's own window (`--autocompact` per subagent) is out of scope here. Tests:
+grant make a breach visible. The directory is created 0700 and the file forced to 0600; `grant` and `revoke` hold a file lock across
+read, check and append, so a racing grant cannot revive a revoked request. `/autocompact N` saves per model and so outlives the session
+and the ledger entry: to undo a window, type `/autocompact 300k` (or `auto`, then `ade update` pins it again) **and** `revoke` the grant. A sub-agent's own window (`--autocompact` per subagent) is out of scope here. Tests:
 `tests/test_context_window_exception.py`.
 
 ## 3. Archived: native OpenCode compaction (not a live TUI)

@@ -25,7 +25,7 @@ Only ADE-owned parts are applied (operator ruling 2026-11-15, queue "st-apply"):
       (Claude Code's own per-model window, ~400k on the 1M models, which beats the top-level setting for that model) is
       replaced by the template's top-level ``autoCompactWindow`` (300000), so the 300k decision holds per model. Only the
       string ``"auto"`` is replaced: a number the operator or `/autocompact` saved (the per-model exception path,
-      docs/context-hygiene.md) is never touched. Skipped when the template has no whole-number window.
+      docs/context-hygiene.md) is never touched. Skipped when the template has no whole-number window in 100000..1000000.
   R3. dry-run by default (key-path diff, never values). ``--apply`` copies the live file to
       ``settings.json.bak-<UTC stamp>`` (mode kept), then writes a temp file beside and ``os.replace``s it onto the
       realpath. It refuses (exit 1, nothing written) if any live key path would disappear, except exactly the
@@ -156,8 +156,8 @@ def pin_auto_windows(merged: dict, tmpl: dict, added: list, pinned: list | None 
     appended to ``added`` and, when a list is given, to ``pinned`` so the caller can exempt exactly those value changes
     from the "live value would change" refusal."""
     want = tmpl.get("autoCompactWindow")
-    if isinstance(want, bool) or not isinstance(want, int) or want <= 0:
-        return
+    if isinstance(want, bool) or not isinstance(want, int) or not 100_000 <= want <= 1_000_000:
+        return  # Claude Code's own floor is 100k; a wrong template value is never pinned onto every model
     per_model = merged.get("modelSettings")
     if not isinstance(per_model, dict):
         return

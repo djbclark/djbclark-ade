@@ -178,7 +178,7 @@ def ceiling(settings, model=None, session=None):
     See there: min(configured window, the model's window) less AUTO_COMPACT_BUFFER, env first, then
     an active operator-approved exception for the session (2026-12-05), `modelSettings[<model>]`, then `autoCompactWindow`;
     nothing known: 300k (267k), as the hook falls back."""
-    return _hook().compaction_wall(settings, model, session)
+    return _hook().compaction_wall(settings, model, session, session_env_visible=False)
 
 
 def projects_dir():
@@ -275,7 +275,7 @@ def measure(row, transcript, settings, model=None, nudge_state=None):
     if not model and transcript:
         model = hook._last_assistant_model(transcript)
     limit = row["ceiling"] = ceiling(settings, model, row.get("session"))
-    granted = hook.active_exception(row.get("session"))
+    granted = hook.active_exception(row.get("session"), session_env_visible=False)
     row["window_exception"] = granted["id"] if granted else None
     if transcript is None:
         row["status"] = row.get("status") or "no-transcript"

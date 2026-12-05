@@ -15,20 +15,23 @@ A session whose work justifies more asks here instead of editing settings:
   2. The operator decides. The AI asks djbclark (a question card with the reason and the cost: a larger window means a
      bigger cache re-write per compaction and a later wall); it never grants for itself.
   3. `grant` (after the operator's yes): `--operator-said` quotes that yes, `--applied-via` says how the window really
-     reached Claude Code, because the hook and `context-watch` believe the grant and a window Claude Code never got
-     would make them promise a wall that is not there: `autocompact` (the operator typed `/autocompact N` in that
-     session), `launch-flag` (the session was started with `--autocompact N`), or `env`
-     (CLAUDE_CODE_AUTO_COMPACT_WINDOW=N at launch). The window may be lowered from the request, never raised; the grant
-     expires after --ttl-hours (default 48, at most 168).
-  4. `context_size_nudge.py` and `bin/context-watch` read the ledger through `compaction_wall`: an active grant for the
-     session id sets its window (an env window of the hook's own process still wins, as in Claude Code).
+     reached Claude Code. `launch-flag`: the session was started with `--autocompact N` (invisible to the hook and
+     `context-watch`, so both honour the grant). `env`: CLAUDE_CODE_AUTO_COMPACT_WINDOW=N at launch (the hook reads its own
+     env already; only `context-watch`, which cannot, honours the grant). `autocompact`: the operator typed `/autocompact N`;
+     Claude Code saved N per model in settings.json, which both tools read, so this is a RECORD ONLY and never overrides
+     the saved number. A false claim would make the tools promise a wall that is not there, so only state what is true.
+     The window may be lowered from the request, never raised; the grant expires after --ttl-hours (default 48, at most 168).
+  4. `context_size_nudge.py` and `bin/context-watch` read the ledger through `compaction_wall`: an active, honoured grant
+     for the session id sets its window (an env window of the hook's own process still wins, as in Claude Code).
   5. `revoke` ends it early; expiry ends it too. `list` shows every request and where it stands.
 
 The ledger is `~/.claude/state/context-window-exceptions.jsonl`: append-only, one JSON event per line (request, grant,
 revoke), each with its time, user and reason. It is an audit trail and a coordination record, not an authentication
 boundary: the "never grant for yourself" rule is policy (docs/context-hygiene.md), made visible by the quoted operator
 words on every grant. `/autocompact` saves per model in settings and so also outlives the session; revoking the ledger
-entry does not undo that (`/autocompact 300k` does, or the next `ade update` leaves a number alone on purpose).
+entry does not undo that (`/autocompact 300k` does, or the next `ade update` leaves a number alone on purpose): do both,
+the undo and `revoke`. The ledger directory is created 0700 and the file is forced to 0600; the reader skips anything that
+is not a regular file, reads at most the last 1 MiB, and ignores a malformed or non-finite entry.
 
 Exit 0 done, 1 refused (unknown or settled request, nothing written), 2 usage.
 """
@@ -43,6 +46,8 @@ import re
 import secrets
 import sys
 import time
+import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,7 +55,7 @@ HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "context_si
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 MAX_TTL_HOURS = 168
 DEFAULT_TTL_HOURS = 48
-_CTRL = re.compile("[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_STRIP_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")  # controls (C0, C1), format (bidi, zero-width, BOM), line and paragraph separators
 
 
 def _hook():
@@ -62,17 +67,37 @@ def _hook():
 
 
 def one_line(text: str, limit: int = 500) -> str:
-    return " ".join(_CTRL.sub(" ", text).split())[:limit]
+    """Text on one line with every control, format and separator character replaced by a space, runs of spaces collapsed."""
+    cleaned = "".join(" " if unicodedata.category(c) in _STRIP_CATEGORIES else c for c in str(text))
+    return " ".join(cleaned.split())[:limit]
+
+
+def lock_path(hook) -> Path:
+    path = Path(hook.EXCEPTIONS_PATH)
+    return path.with_name(path.name + ".lock")
+
+
+@contextmanager
+def ledger_lock(hook):
+    """An exclusive flock on a sibling lock file across a whole read-check-append, so a grant cannot race a revoke."""
+    lock = lock_path(hook)
+    lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def append_event(hook, event: dict) -> None:
-    """One line, appended under an flock, file 0600 in a 0700 directory (the nudge state's own convention)."""
+    """One line appended (call it inside ledger_lock): directory created 0700, file forced to 0600, symlinks refused."""
     path = Path(hook.EXCEPTIONS_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     line = (json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n").encode()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.fchmod(fd, 0o600)
         os.write(fd, line)
     finally:
         os.close(fd)
@@ -101,8 +126,12 @@ def states(hook, now: float | None = None) -> dict:
                 out[eid].update(status="revoked", revoked=ev)
     for eid, row in out.items():
         if row["status"] == "granted":
-            active = hook.active_exception(row["session"], events, now)
-            row["status"] = "active" if active and active.get("id") == eid else "inactive"
+            active = hook.active_exception(row["session"], events, now, session_env_visible=False, include_record_only=True)
+            if active and active.get("id") == eid:
+                row["status"] = "active"
+                row["record_only"] = row["granted"].get("applied_via") == "autocompact"
+            else:
+                row["status"] = "inactive"
     return out
 
 
@@ -118,7 +147,8 @@ def cmd_request(a, hook) -> int:
         print("ade-context-window-exception: --reason needs at least 20 characters saying why the work needs the window", file=sys.stderr)
         return 2
     eid = "cwx-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
-    append_event(hook, base_event("request", eid, session=a.session, window=a.window, reason=reason))
+    with ledger_lock(hook):
+        append_event(hook, base_event("request", eid, session=a.session, window=a.window, reason=reason))
     print(json.dumps({"id": eid, "session": a.session, "window": a.window, "status": "requested"}))
     print(f"requested {eid}. Not in effect. Ask the operator; after a yes, grant with: ade-context-window-exception grant {eid} "
           f"--operator-said \"<their words>\" --applied-via autocompact|launch-flag|env", file=sys.stderr)
@@ -126,6 +156,11 @@ def cmd_request(a, hook) -> int:
 
 
 def cmd_grant(a, hook) -> int:
+    with ledger_lock(hook):
+        return _grant(a, hook)
+
+
+def _grant(a, hook) -> int:
     row = states(hook).get(a.id)
     if row is None or row["status"] not in ("requested", "inactive"):
         print(f"ade-context-window-exception: {a.id}: " + ("unknown request" if row is None else f"is {row['status']}, not grantable"), file=sys.stderr)
@@ -150,11 +185,12 @@ def cmd_grant(a, hook) -> int:
 
 
 def cmd_revoke(a, hook) -> int:
-    row = states(hook).get(a.id)
-    if row is None:
-        print(f"ade-context-window-exception: {a.id}: unknown request", file=sys.stderr)
-        return 1
-    append_event(hook, base_event("revoke", a.id, session=row["session"], why=one_line(a.why or "")))
+    with ledger_lock(hook):
+        row = states(hook).get(a.id)
+        if row is None:
+            print(f"ade-context-window-exception: {a.id}: unknown request", file=sys.stderr)
+            return 1
+        append_event(hook, base_event("revoke", a.id, session=row["session"], why=one_line(a.why or "")))
     print(json.dumps({"id": a.id, "status": "revoked"}))
     return 0
 
@@ -167,7 +203,7 @@ def cmd_list(a, hook) -> int:
         return 0
     for r in rows:
         extra = f" expires {datetime.fromtimestamp(r['granted']['expires'], timezone.utc):%Y-%m-%d %H:%MZ}" if r["status"] == "active" else ""
-        print(f"{r['id']} {r['status']:<9} {r['session']} {r['window']:,}{extra} :: {r['reason']}")
+        print(f"{one_line(r['id'], 80)} {r['status']:<9} {one_line(r['session'], 80)} {r['window']:,}{extra} :: {one_line(r['reason'])}")
     return 0
 
 
