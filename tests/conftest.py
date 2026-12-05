@@ -37,6 +37,10 @@ os.environ["ADE_NO_REPORT_DIR"] = str(_SCHED_ROOT / "no-report")
 # Off in tests so the suite never depends on, or spawns, the host's real aiuse;
 # test_route_agent.py's TestQuotaFromAiuseAvailable turns it on per test.
 os.environ.setdefault("ROUTE_AGENT_AIUSE", "off")
+# route_agent.active_claude_account() reads the host's live Claude login (~/.claude.json) unless this is SET; an empty
+# value means "unknown", so no fixture depends on which account the host is logged in as. Unconditional on purpose: a
+# developer shell that exports it must not change the fold tests (2026-12-05).
+os.environ["ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT"] = ""
 # route_agent.pool_fits reads the machine's measured astra slices (kind_rows) for every service and kind's estimate, as acp-dispatch's
 # estimate_pct does (2026-11-01). Off in tests so no result depends on the host's dispatch history;
 # test_route_agent.py turns it on per test against a temp state root.

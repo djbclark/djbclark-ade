@@ -215,31 +215,56 @@ the next update, not at once; answer that prompt with **Keep** or close it.
 scored such a session against 267k while Claude Code compacted near 367k; with no `"auto"` left in
 live settings the two agree.
 
-### Proposed: per-session window exception (not built)
+### 2a. Per-session window exception (built 2026-12-05, issue #1301 part 2)
 
-Status: a proposal for the operator (issue #1301 part 2), not implemented and not wired anywhere. Need:
-an agent whose work really justifies more than 300k (a long migration, a whole-corpus read) has no way
-to ask for it today except the operator typing `/autocompact` himself. Facts from the docs above that
-bound the design: only a launch-time flag or env var, or a saved `modelSettings` number, changes what
-Claude Code really does; a state file read by our hook and `context-watch` changes only what they
-report, not when Claude compacts.
+Operator decision 2026-12-05: build the launch-time exception. The default stays 300000 everywhere; one
+session can run larger only through a request, a fresh operator approval, and a handoff. No approval, no
+exception (fail closed). Nothing in the live `~/.claude` changes and no setting persists.
 
-1. **Operator runs `/autocompact N` (zero code).** Saved per model into `modelSettings` and kept by
-   rule R2c. Cheapest, but it is global for that model until someone undoes it, it logs no reason, and
-   every other session on that model inherits it.
-2. **Launch-time window, requested by the agent, approved by the operator.** The agent asks its lead
-   (a `/steps` card: window, reason, expiry); on yes, `bin/ade-self-session` hands off into a
-   successor launched with `claude --autocompact N` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW=N` (the hook
-   already reads that env var, since it is a child of the session). One session only, ends with that
-   session, nothing persists in settings. Costs one handoff.
-3. **Ledger plus readers.** A small file under `~/.local/state/djbclark-ade/` (agent id, window, reason,
-   approved by, expiry) that `context_size_nudge.py` and `context-watch` honour when scoring tiers, and
-   that gives the reason an audit trail. Alone it is advisory (Claude would still compact at 300k, so
-   the readouts would lie), so it only makes sense together with option 2.
+1. **Request** (the agent that wants the room): `bin/ade-window-exception request --window 600000 --reason "<why>"`
+   (`--agent` defaults to `PASEO_AGENT_ID`; window `300001..1000000`; reason one line, 200 characters; a request
+   is valid 24 h by default, `--ttl-hours`). It prints an id `wx-<12 hex>`.
+2. **Approve** (the operator, one click on Allow): `bin/ade-window-exception approve ID` shows agent, window, expiry
+   and the reason in a `sudo-ask --no-window -k` Allow dialog (same design as `ade-merge-ready approve-post`: scrubbed
+   env, never skipped by a flag, env var or open approval window, never a pasted GO line) and records the approval only
+   when it succeeds. The real gate here is the mouse click on Allow: sudo-ask ends with `sudo -k /usr/bin/printf`,
+   which is NOPASSWD on this machine, so no Touch ID is asked (2026-12-05, PR 1325 review F2). sudo-ask and the
+   ledger directory are found through the password database, never `$HOME` (an agent can repoint it), and a missing
+   sudo-ask REFUSES: there is no `sudo -k /usr/bin/true` fallback, which is NOPASSWD here, shows no text and would
+   record an approval nobody gave (F1). The reason is limited so the dialog is never cut at sudo-ask's 700
+   characters (an apostrophe costs 4 there, F3). The agent runs the command itself (`~/CLAUDE.md` item 10); the
+   operator clicks.
+3. **Launch**: `bin/ade-self-session handoff --window-exception ID ...` checks, before anything is created, that
+   the exception is approved, unexpired, unused and bound to the handing-off agent, and that the successor is
+   Claude. Then `paseo agent run --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=<window> --label ade.window_exception=ID`.
+   The env var beats every settings scope, `--autocompact`, `/autocompact` and `modelSettings`
+   ([model-config](https://code.claude.com/docs/en/model-config)); `--autocompact` is not used because Paseo
+   cannot pass a Claude CLI flag. The handoff record carries `window_exception`, the successor prompt says so, and
+   the ledger line `consumed` (single use) names the successor. Single use is taken BEFORE the launch: under the
+   ledger lock the handoff appends `reserved` (bound to the handoff token), and `reserved` is not usable. A launch
+   that times out, returns a bad receipt or fails to write `consumed` leaves the exception spent (it is never released
+   to `approved`): the agent files a new request and the operator approves it again (F4). A later handoff of that successor starts at 300000
+   again unless it gets its own exception.
+4. **Ledger**: `~/.local/state/djbclark-ade/window-exceptions/ledger.jsonl` (`ADE_WINDOW_EXCEPTION_STATE`
+   overrides), append-only, mode 0600, flock-guarded: `requested` (agent, window, reason, expiry, digest),
+   `approved` (digest must match; `approved_by`), `reserved` (digest, handoff token), `consumed` (successor; only after a `reserved` line carrying the same handoff token). The first valid `requested` line for an id wins;
+   an approval with another digest, torn or absurdly nested lines and unreadable files grant nothing. It is a record, not a lock
+   against a same-user agent that edits the file; the dialog is what the operator actually approves.
+5. **Readers**: the hook already reads the session's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (it is a child of the
+   session). 2026-12-05 fix: it now parses what Claude Code parses (`600000`, `500k`, `1M`, below 100000 counts as
+   100000, junk and `0` ignored) where it used to take only a plain whole number, so a numeric exception sets the
+   wall, boundary and hard tiers exactly (600000 gives wall 567k, 1M gives 967k). `bin/context-watch` cannot see
+   another agent's env, so for a Paseo agent that is the `consumed` successor of an exception it scores against the
+   ledger's window (`compaction_wall(..., launched_window)`) and the line gains `window exception wx-...` (JSON
+   `window_exception`). Anything unknown stays on the default.
 
-Recommendation: option 2 with the option-3 ledger line as its record, so the real window, the nudge
-tiers and the logged reason agree; option 1 stays the operator's own manual path. Awaiting the
-operator's choice: nothing here is built until he picks.
+Limits, stated: (a) the ledger window is the LAUNCH value; Paseo may drop `--env` on a resume or daemon restart
+(inferred, memory note `reference_paseo_claude_context_window_controls`, untested), after which Claude compacts at the default
+again while `context-watch` still shows the exception; only the session's own hook is exact then. (b) `--env` on
+`paseo agent run` for a Claude agent is not yet proven live end to end; the tests prove the argv, the ledger and the
+readers, not Claude Code's behaviour. (c) The exception cannot exceed the model's own window (a 200k model stays
+200k: the hook caps it). (d) Option 1 of the earlier proposal, the operator typing `/autocompact N`, stays his own
+manual path.
 
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
