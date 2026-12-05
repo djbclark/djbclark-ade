@@ -1,11 +1,14 @@
 """claude/hooks/bash_habits_gate.py: bare sed, a GNU-only option on a bare BSD tool and a filter's
 status read as the command's are denied; `sudo -n` without `-k` gets a warning. Cases are the
 2026-10-18 slips plus the forms this machine's agents use every day, which must keep passing."""
+import atexit
 import json
 import os
 import resource
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,14 +79,14 @@ def run_linear(limit, command):
 
 @pytest.fixture
 def gsed_path(tmp_path):
-    """A PATH with a `gsed` on it (the rewrite needs one; CI Linux has none) and one without."""
+    """A directory with a `gsed` in it (the rewrite needs one; CI Linux has none) and one without, handed over by BASH_HABITS_GATE_G_TOOLS_DIR; PATH stays whole."""
     with_gsed = tmp_path / "with"
     with_gsed.mkdir()
     (with_gsed / "gsed").write_text("#!/bin/sh\nexit 0\n")
     (with_gsed / "gsed").chmod(0o755)
     without = tmp_path / "without"
     without.mkdir()
-    return {"with": dict(os.environ, PATH=str(with_gsed)), "without": dict(os.environ, PATH=str(without))}
+    return {"with": dict(os.environ, **{G_DIR_ENV: str(with_gsed)}), "without": dict(os.environ, **{G_DIR_ENV: str(without)})}
 
 
 def run_input(command, env, tool_input_extra=None, mode="--claude"):
@@ -238,14 +241,14 @@ def test_rtk_hook_carries_the_gsed_fix_so_its_own_rewrite_cannot_put_bsd_sed_bac
     spec = importlib.util.spec_from_file_location("rtk_hook_under_test", HOOK.parent / "rtk_hook.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    monkeypatch.setenv("PATH", gsed_path["with"]["PATH"])
+    monkeypatch.setenv(G_DIR_ENV, gsed_path["with"][G_DIR_ENV])
     event = {"tool_name": "Bash", "tool_input": {"command": "git status; sed -n 1p f", "timeout": 5}}
     seen = json.loads(mod._with_gate_fixes(event, json.dumps(event)))
     assert seen["tool_input"] == {"command": "git status; gsed -n 1p f", "timeout": 5}
     for untouched in ("git status", "rg sed docs/", "sudo sed -n 1p f", "sed -i '' p f"):
         e = {"tool_name": "Bash", "tool_input": {"command": untouched}}
         assert json.loads(mod._with_gate_fixes(e, json.dumps(e))) == e
-    monkeypatch.setenv("PATH", gsed_path["without"]["PATH"])
+    monkeypatch.setenv(G_DIR_ENV, gsed_path["without"][G_DIR_ENV])
     assert mod._with_gate_fixes(event, json.dumps(event)) == json.dumps(event)       # no gsed: leave it to the gate's deny
 
 
@@ -401,9 +404,9 @@ def test_recursive_grep_is_denied(command):
 
 
 def test_gnu_deny_reason_names_the_g_tool(tmp_path):
-    bare = tmp_path / "nog"                      # no g-tools on PATH: the gate denies (with them, it rewrites: PR 2)
+    bare = tmp_path / "nog"                      # no g-tools found: the gate denies (with them, it rewrites: PR 2)
     bare.mkdir()
-    env = dict(os.environ, PATH=str(bare))
+    env = dict(os.environ, **{G_DIR_ENV: str(bare)})
     out = run('chmod --reference="$F" "$T"; mv -f "$T" "$F"', env=env)
     assert "gchmod" in out["permissionDecisionReason"] and "--reference" in out["permissionDecisionReason"]
     assert "gdate" in run("date -d yesterday", env=env)["permissionDecisionReason"]
@@ -1937,7 +1940,13 @@ def test_plain_in_place_and_quoted_dash_i_text_are_still_rewritten(command, gsed
 # PR 2: other refusals of non-modern tools (rule 3 GNU-only option, rule 6 bare open: rewritten; rule 4 recursive grep:
 # never rewritten, only a corrected `rg` command in the deny text). Model: the sed -> gsed rewrite above.
 # ---------------------------------------------------------------------------------------------------------------------
-OPEN_CLEAN = str(HOOK.parent.parent.parent / "bin" / "open-clean")
+G_DIR_ENV = "BASH_HABITS_GATE_G_TOOLS_DIR"            # explicit directory the gate looks the g-tools up in (tests only): PATH stays whole
+OC_ENV = "BASH_HABITS_GATE_OPEN_CLEAN"                # explicit open-clean path (tests only)
+_OC_DIR = tempfile.mkdtemp(prefix="bhg-oc-")           # no space in it, whatever the checkout path is
+OPEN_CLEAN = os.path.join(_OC_DIR, "open-clean")
+Path(OPEN_CLEAN).write_text("#!/bin/sh\nexit 0\n")
+Path(OPEN_CLEAN).chmod(0o755)
+atexit.register(shutil.rmtree, _OC_DIR, True)
 G_TOOLS = ("chmod chown cp mv rm mkdir touch ln wc cut tr du df stat date readlink realpath ls head tail xargs grep find "
            "sed").split()
 
@@ -1952,7 +1961,12 @@ def gtools_path(tmp_path):
         (with_dir / f"g{tool}").chmod(0o755)
     without = tmp_path / "nog"
     without.mkdir()
-    return {"with": dict(os.environ, PATH=str(with_dir)), "without": dict(os.environ, PATH=str(without)), "dir": str(with_dir)}
+    return {"with": dict(os.environ, **{G_DIR_ENV: str(with_dir), OC_ENV: OPEN_CLEAN}),
+            "without": dict(os.environ, **{G_DIR_ENV: str(without), OC_ENV: OPEN_CLEAN}), "dir": str(with_dir)}
+
+
+def without_oc_override(env):
+    return {k: v for k, v in env.items() if k != OC_ENV}
 
 
 def run_hook(command, env, mode="--claude", hook=HOOK, cwd=None):
@@ -1960,7 +1974,7 @@ def run_hook(command, env, mode="--claude", hook=HOOK, cwd=None):
     if cwd:
         payload["cwd"] = cwd
     return subprocess.run([sys.executable, str(hook), mode], input=json.dumps(payload), capture_output=True, text=True,
-                          timeout=30, env=env)
+                          timeout=30, env=env, check=False)
 
 
 def hook_result(r):
@@ -2056,7 +2070,7 @@ def test_gnu_one_missing_g_tool_denies_the_whole_command_not_half_of_it(gtools_p
     only_chmod.mkdir()
     (only_chmod / "gchmod").write_text("#!/bin/sh\nexit 0\n")
     (only_chmod / "gchmod").chmod(0o755)
-    out = rewritten("chmod --reference=a b; date -d x", dict(os.environ, PATH=str(only_chmod)))
+    out = rewritten("chmod --reference=a b; date -d x", dict(os.environ, **{G_DIR_ENV: str(only_chmod)}))
     assert isinstance(out, str) and "Re-run this corrected command: gchmod --reference=a b; gdate -d x" in out and "coreutils" in out
 
 
@@ -2191,15 +2205,16 @@ def test_open_without_an_executable_open_clean_denies_with_the_home_path(gtools_
     fake.mkdir(parents=True)
     copy = fake / "bash_habits_gate.py"
     copy.write_text(HOOK.read_text())
-    out = hook_result(run_hook("echo a; open -a Foo", gtools_path["with"], hook=copy))
+    env = without_oc_override(gtools_path["with"])
+    out = hook_result(run_hook("echo a; open -a Foo", env, hook=copy))
     assert isinstance(out, str)
     assert "Re-run this corrected command: echo a; ~/src/djbclark-ade/bin/open-clean -a Foo" in out
     (tmp_path / "repo" / "bin").mkdir()
     (tmp_path / "repo" / "bin" / "open-clean").write_text("#!/bin/sh\n")            # present but not executable
-    out = hook_result(run_hook("open -a Foo", gtools_path["with"], hook=copy))
+    out = hook_result(run_hook("open -a Foo", env, hook=copy))
     assert isinstance(out, str) and "Re-run this corrected command: ~/src/djbclark-ade/bin/open-clean -a Foo" in out
     (tmp_path / "repo" / "bin" / "open-clean").chmod(0o755)
-    out = hook_result(run_hook("open -a Foo", gtools_path["with"], hook=copy))
+    out = hook_result(run_hook("open -a Foo", env, hook=copy))
     assert isinstance(out, dict) and out["updatedInput"]["command"] == f"{tmp_path}/repo/bin/open-clean -a Foo"
 
 
@@ -2207,7 +2222,7 @@ def test_open_without_an_executable_open_clean_denies_with_the_home_path(gtools_
 @pytest.mark.parametrize("command, corrected", [
     ("grep -rn foo src", "rg -n foo src"),
     ("grep -rli 'foo bar' ~/src", "rg -li 'foo bar' ~/src"),
-    ("grep -R pat dir", "rg pat dir"),
+    ("grep -R pat dir", "rg --follow pat dir"),                       # -R follows symlinks; rg needs --follow for that
     ("grep -r -n -i pat src tests", "rg -n -i pat src tests"),
     ("grep -rE 'a|b' src", "rg 'a|b' src"),
     ("grep -rnw -- foo src", "rg -nw -- foo src"),
@@ -2287,7 +2302,8 @@ def _load_rtk(monkeypatch, path_env):
     spec = importlib.util.spec_from_file_location("rtk_hook_parity", HOOK.parent / "rtk_hook.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    monkeypatch.setenv("PATH", path_env["PATH"])
+    for key in (G_DIR_ENV, OC_ENV):                  # monkeypatch undoes these; PATH is never touched
+        monkeypatch.setenv(key, path_env[key])
     return mod
 
 
@@ -2357,7 +2373,7 @@ def _load_gate():
 def test_plan_is_none_when_the_corrected_command_would_still_trip(monkeypatch, gtools_path):
     """The belt-and-braces recount: a correction that leaves a trip in the gate's own scan is never offered."""
     gate = _load_gate()
-    monkeypatch.setenv("PATH", gtools_path["with"]["PATH"])
+    monkeypatch.setenv(G_DIR_ENV, gtools_path["with"][G_DIR_ENV])
     assert gate.plan_fixes("chmod --reference=a b").command == "gchmod --reference=a b"
     monkeypatch.setattr(gate, "_gate_modern_counts", lambda cmd: (1, 0))        # the scan still sees one trip after the edit
     assert gate.plan_fixes("chmod --reference=a b").command is None
@@ -2365,7 +2381,7 @@ def test_plan_is_none_when_the_corrected_command_would_still_trip(monkeypatch, g
 
 def test_plan_is_none_when_the_position_scan_and_the_gate_scan_disagree(monkeypatch, gtools_path):
     gate = _load_gate()
-    monkeypatch.setenv("PATH", gtools_path["with"]["PATH"])
+    monkeypatch.setenv(G_DIR_ENV, gtools_path["with"][G_DIR_ENV])
     monkeypatch.setattr(gate, "_gate_modern_counts", lambda cmd: (2, 0) if "gchmod" not in cmd else (0, 0))
     assert gate.plan_fixes("chmod --reference=a b").command is None
 
@@ -2378,7 +2394,7 @@ def test_open_clean_path_that_needs_quoting_is_not_written_into_the_command(gtoo
     (tmp_path / "my repo" / "bin").mkdir()
     (tmp_path / "my repo" / "bin" / "open-clean").write_text("#!/bin/sh\n")
     (tmp_path / "my repo" / "bin" / "open-clean").chmod(0o755)
-    out = hook_result(run_hook("open -a Foo", gtools_path["with"], hook=copy))
+    out = hook_result(run_hook("open -a Foo", without_oc_override(gtools_path["with"]), hook=copy))
     assert isinstance(out, str) and "Re-run this corrected command: ~/src/djbclark-ade/bin/open-clean -a Foo" in out
 
 
@@ -2467,3 +2483,208 @@ def test_rg_hint_says_it_replaces_only_the_grep_stage_and_names_the_semantic_dif
     reason = run("grep -rl foo src | head")["permissionDecisionReason"]
     assert "Corrected grep stage: rg -l foo src" in reason and "Corrected command" not in reason
     assert "rest of the command" in reason and "-c" in reason and "basename" in reason
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# PR 1299 review threads (round 3)
+# ---------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("command, tail", [
+    ("PATH=/usr/bin:/bin; cp --archive source dest; rm source", "PATH=/usr/bin:/bin; {d}/gcp --archive source dest; rm source"),
+    ("export PATH=/usr/bin:/bin; date -d yesterday; printf 'done\\n'", "export PATH=/usr/bin:/bin; {d}/gdate -d yesterday; printf 'done\\n'"),
+    ("PATH+=:/x; date -d x", "PATH+=:/x; {d}/gdate -d x"),
+    ("path=(/usr/bin); date -d x", "path=(/usr/bin); {d}/gdate -d x"),                      # zsh's `path` array is PATH
+    ("env PATH=/usr/bin true; date -d x", "env PATH=/usr/bin true; {d}/gdate -d x"),
+    ("unset PATH; date -d x", "unset PATH; {d}/gdate -d x"),
+    ("typeset -x PATH=/x; date -d x", "typeset -x PATH=/x; {d}/gdate -d x"),
+    ("echo a && (PATH=/x; ls) ; date -d x", "echo a && (PATH=/x; ls) ; {d}/gdate -d x"),
+])
+def test_a_path_change_anywhere_earlier_denies_the_rewrite_and_names_the_absolute_g_tool(command, tail, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out, out
+    assert "Re-run this corrected command: " + tail.format(d=gtools_path["dir"]) in out
+
+
+@pytest.mark.parametrize("command", [
+    "export PATH=/usr/bin; sed -n 1p f",              # the same scope for the sed rewrite
+    "PATH=/usr/bin:/bin; echo a; sed -n 1p f",
+])
+def test_a_path_change_anywhere_earlier_denies_the_sed_rewrite_too(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out
+
+
+@pytest.mark.parametrize("command", ["echo $HOME; date -d x", "cd /tmp; date -d x", "echo 'PATH=x'; date -d x", "echo PATHS; date -d x"])
+def test_other_earlier_words_do_not_stop_the_rewrite(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict) and "gdate" in out["updatedInput"]["command"]
+
+
+@pytest.mark.parametrize("command", [
+    "xargs --replace grep -r y .", "xargs --eof grep -r y .", "xargs --replace=X grep -r y .", "xargs --eof=E grep -r y .",
+    "xargs -i grep -r y .", "xargs -e grep -r y .", "xargs -I X grep -r y .", "xargs -E END grep -r y .", "gxargs --replace grep -r y .",
+])
+def test_xargs_optional_value_options_take_a_value_only_when_attached(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "rg -n -l" in out, out                      # the inner recursive grep is seen
+
+
+def test_xargs_scan_reads_past_optional_value_options():
+    gate = _load_gate()
+    for command in ("xargs --replace sed p", "xargs --eof sed p", "xargs --replace=X sed p", "xargs -i sed p", "xargs -e sed p",
+                    "xargs -I X sed p", "xargs -E END sed p", "xargs -0n 1 sed p"):
+        assert gate.command_word(command)[0] == "sed", command
+    assert gate._xargs_resolved(["--replace", "--eof", "-i", "-e", "sed"])      # known options
+    assert not gate._xargs_resolved(["--max-arg=1", "open"])                     # an abbreviation is unknown
+
+
+@pytest.mark.parametrize("command", [
+    "gxargs --max-arg=1 open .",              # GNU accepts abbreviations; this gate's table does not: the inner command is not located
+    "xargs --max-arg=1 sed p",
+    "xargs --foo grep -r y . ; chmod --reference=a b",
+    "xargs --nul open",
+])
+def test_an_unknown_xargs_option_denies_every_rewrite(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out, out
+    if "grep -r" not in command:
+        assert "too complex to rewrite" in out
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("xargs --max-args=1 open .", f"xargs --max-args=1 {OPEN_CLEAN} ."),
+    ("xargs -n 1 -P 2 open", f"xargs -n 1 -P 2 {OPEN_CLEAN}"),
+    ("gxargs --null open", f"gxargs --null {OPEN_CLEAN}"),
+])
+def test_known_xargs_options_still_allow_the_open_rewrite(command, expected, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == expected
+
+
+@pytest.mark.parametrize("command", [
+    "ls -1G --time-style=long-iso",           # a digit in the cluster
+    "ls --time-style=long-iso \"-G\"",
+    "ls --time-style=long-iso '-G'",
+    "ls --time-style=long-iso -$x",
+    "ls --time-style=long-iso -\\G",
+    "ls --time-style=long-iso \"$d\"",         # any word that is not plainly literal
+    "ls --time-style=long-iso \"my dir\"",
+    "ls --time-style=long-iso $(echo -G)",
+    "ls --time-style=long-iso -lh${x}",
+    "ls --time-style=long-iso -l*",
+])
+def test_ls_with_a_possible_bsd_g_is_denied_with_the_corrected_line(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "Re-run this corrected command: g" + command in out and "BSD" in out, out
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("ls --time-style=long-iso -l", "gls --time-style=long-iso -l"),
+    ("ls --time-style=long-iso -lah /tmp/a_b.c", "gls --time-style=long-iso -lah /tmp/a_b.c"),
+    ("ls --time-style=long-iso -1 -- -G", "gls --time-style=long-iso -1 -- -G"),         # after `--` it is a file name
+    ("ls --time-style=long-iso dir/ 2>/dev/null", "gls --time-style=long-iso dir/ 2>/dev/null"),
+    ("ls --time-style=long-iso | head", "gls --time-style=long-iso | head"),
+    ("ls --time-style=long-iso -l | grep -G x", "gls --time-style=long-iso -l | grep -G x"),       # a later stage is not ls's
+    ("ls --time-style=long-iso -l; echo \"$x\" '-G'", "gls --time-style=long-iso -l; echo \"$x\" '-G'"),
+    ("ls --time-style=long-iso ~/src", "gls --time-style=long-iso ~/src"),
+])
+def test_ls_with_plain_literal_words_is_still_rewritten(command, expected, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == expected
+
+
+def test_rg_hint_names_text_for_binary_files_separately():
+    reason = run("grep -rn foo src")["permissionDecisionReason"]
+    assert "--hidden --no-ignore" in reason and "--text" in reason and "binary" in reason
+    assert run("grep -rA3 foo src")["permissionDecisionReason"].count("--text") == 1       # the generic text carries it too
+
+
+@pytest.mark.parametrize("command", [
+    "grep -r --include='!notes.txt' needle src",        # a literal leading `!` would become an rg exclusion
+    "grep -r --exclude='!notes.txt' needle src",
+    "grep -r --include=\"!a\" needle src",
+    "grep -rn foo src 2>&1 > out.txt",                   # a redirection list that is not fully carried
+    "grep -rn foo src 2>&1 >out.txt 3>log",
+])
+def test_rg_hint_is_omitted_when_it_would_change_the_meaning(command):
+    reason = run(command)["permissionDecisionReason"]
+    assert "Corrected grep stage" not in reason and "rg -n -l" in reason
+
+
+@pytest.mark.parametrize("command, corrected", [
+    ("ggrep -rn foo src > out.txt 2>&1", "rg -n foo src > out.txt 2>&1"),
+    ("grep -rn foo src 2>&1 | head", "rg -n foo src 2>&1"),
+    ("grep -r --include='!.txt' needle src", None),
+    ("grep -r --include='a!b' needle src", "rg -g 'a!b' needle src"),
+    ("grep -R needle src", "rg --follow needle src"),
+    ("grep -rR needle src", "rg --follow needle src"),
+    ("grep -R -R needle src", "rg --follow needle src"),                  # one --follow, however many -R
+    ("grep -r needle src", "rg needle src"),
+])
+def test_rg_hint_follow_and_redirection_cases(command, corrected):
+    reason = run(command)["permissionDecisionReason"]
+    if corrected is None:
+        assert "Corrected grep stage" not in reason
+    else:
+        assert "Corrected grep stage: " + corrected + " " in reason
+    if "-R" in command or "-rR" in command:
+        assert "--follow" in reason
+
+
+def test_rg_hint_says_r_follows_symlinks_only_for_capital_r():
+    assert "-R becomes --follow" in run("grep -R x d")["permissionDecisionReason"]
+
+
+def test_the_rewrite_path_shares_one_deadline_between_both_scans(monkeypatch, gtools_path):
+    gate = _load_gate()
+    for key in (G_DIR_ENV, OC_ENV):
+        monkeypatch.setenv(key, gtools_path["with"][key])
+    seen = []
+    real = gate.check_within_budget
+
+    def spy(cmd, deadline=None):
+        seen.append(deadline)
+        return real(cmd, deadline)
+
+    monkeypatch.setattr(gate, "check_within_budget", spy)
+    assert gate.rewrite_command("chmod --reference=a b") == "gchmod --reference=a b"
+    assert len(seen) == 2 and seen[0] is not None and seen[0] == seen[1]
+
+
+def test_an_exhausted_deadline_denies_instead_of_scanning_again():
+    gate = _load_gate()
+    reason, warn = gate.check_within_budget("echo hi", time.monotonic() - 1)
+    assert reason and "time budget" in reason and warn is None
+    reason, _ = gate.check_within_budget("echo hi", time.monotonic() + 30)
+    assert reason is None
+
+
+def test_an_exhausted_deadline_denies_before_forking_a_scan(monkeypatch):
+    gate = _load_gate()
+
+    def no_fork():
+        raise AssertionError("a scan was started with no time left")
+
+    monkeypatch.setattr(gate.os, "fork", no_fork)
+    reason, _ = gate.check_within_budget("echo hi", time.monotonic() - 1)
+    assert reason and "time budget" in reason
+
+
+def test_a_second_scan_after_the_deadline_passed_is_denied(monkeypatch, gtools_path):
+    gate = _load_gate()
+    for key in (G_DIR_ENV, OC_ENV):
+        monkeypatch.setenv(key, gtools_path["with"][key])
+    real = gate.check_within_budget
+    calls = []
+
+    def first_ok_then_expired(cmd, deadline=None):
+        calls.append(cmd)
+        return real(cmd, deadline) if len(calls) == 1 else real(cmd, time.monotonic() - 1)
+
+    monkeypatch.setattr(gate, "check_within_budget", first_ok_then_expired)
+    assert gate.rewrite_command("chmod --reference=a b") is None                # budget spent: no rewrite
+
+
+def test_the_hook_main_passes_one_deadline_through(monkeypatch, gtools_path):
+    r = run_hook("chmod --reference=a b", dict(gtools_path["with"], BASH_HABITS_GATE_BUDGET="30"))
+    out = hook_result(r)
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gchmod --reference=a b"

@@ -75,6 +75,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -114,9 +115,8 @@ XARGS_ARG = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d
 # Long xargs options that take a separate operand (GNU; macOS xargs is BSD but agents
 # often write GNU forms). Equals-attached forms (`--max-args=1`) are one word already.
 XARGS_LONG_ARG = frozenset({
-    "--max-args", "--max-chars", "--max-procs", "--arg-file", "--delimiter",
-    "--replace", "--eof", "--process-slot-var",
-})
+    "--max-args", "--max-chars", "--max-procs", "--arg-file", "--delimiter", "--process-slot-var",
+})                                       # not --replace/--eof/--max-lines: GNU takes their value only as `--opt=value`
 XARGS_NAMES = ("xargs", "gxargs")        # gxargs is GNU xargs: every scan reads past it like past xargs (adversary PR 2 round 8)
 XARGS_NOARG_CLUSTER = re.compile(r"-[0oprtxv]+[EIJLnPRSsda]")     # `-0n 1`: no-value flags, then a value option whose value is the next word
 XARGS_ATTACHED = re.compile(r"-[0oprtxv]*[EIJLnPRSsdaiel]\S*")    # `-n1`, `-d,`, `-i`, `-I{}`: the value (if any) is part of the word
@@ -158,7 +158,8 @@ TREE_GREP_REASON = (
     "`plocate -i NAME` when `/opt/homebrew/var/lib/plocate/plocate.db` is fresh enough "
     "(nightly 03:30; it does not search contents). `ggrep` is for one file that needs a "
     "GNU flag. On 2026-10-22 `grep -rl` over `~/src` and `~/ops` ran 38 min at one core. "
-    "`rg` skips hidden, gitignored and binary files (add `--hidden --no-ignore` when the search needs them)."
+    "`rg` skips hidden, gitignored and binary files (add `--hidden --no-ignore` for hidden or ignored files, `--text` for "
+    "binary ones)."
 )
 
 
@@ -1752,7 +1753,7 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     mask = _mask_literals(cmd)
     if mask is None:
         return None, False
-    gsed = shutil.which("gsed") or "gsed"
+    gsed = _which("gsed") or "gsed"
     arrays = _array_spans(mask)
     edits: list[tuple[int, int, str]] = []
     safe, base = True, 0
@@ -1768,8 +1769,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 break
         if found is not None:
             lo, hi = base + found.start(), base + found.end()
-            if any(a < lo < b for a, b in arrays) or re.search(r"(?:^|\s)PATH=", stage[:found.start()]):
-                return None, False                       # array data, or a PATH= assignment under which gsed may not be found
+            if any(a < lo < b for a, b in arrays):
+                return None, False                       # array data
             after = hi
             while after < len(mask) and mask[after].isspace():          # also newlines: `x=(\nsed a\n)`, `sed\n() {`
                 after += 1
@@ -1778,8 +1779,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 before -= 1
             if mask[after:after + 1] == "(" or mask[max(before - 2, 0):before] == "=(":
                 return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
-            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]):
-                edits.append((lo, hi, gsed))
+            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]) or PATH_CHANGE.search(mask[:lo]):
+                edits.append((lo, hi, gsed))             # root's PATH, or a PATH changed earlier: the absolute path, for the agent to re-run
                 safe = False
             else:
                 edits.append((lo, hi, "gsed"))
@@ -1816,10 +1817,14 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
 
 
 G_BREW = {"xargs": "findutils", "find": "findutils", "grep": "grep"}      # every other g-tool in the table is coreutils
+G_DIR_ENV = "BASH_HABITS_GATE_G_TOOLS_DIR"      # test hook: the one directory the g-tools are looked up in (explicit paths: PATH stays whole)
+OPEN_CLEAN_ENV = "BASH_HABITS_GATE_OPEN_CLEAN"  # test hook: replaces the open-clean path derived from this file's realpath
 OPEN_CLEAN_HOME = "~/src/djbclark-ade/bin/open-clean"
 OPEN_WORDS = ("open", "/usr/bin/open")
 SUDO_PREFIX = re.compile(r"(?:^|\s)sudo(?=\s)")
-PATH_PREFIX = re.compile(r"(?:^|\s)PATH=")
+# an assignment to, export of or unset of PATH (zsh's `path` array too) anywhere earlier in the command: `shutil.which` proves
+# nothing about the PATH a later word runs under, so the absolute path of the g-tool is written
+PATH_CHANGE = re.compile(r"(?<![\w$])(?:PATH|path)\s*\+?=|\b(?:export|typeset|declare|readonly|unset)\s+(?:-\S+\s+)*(?:PATH|path)\b")
 
 
 class Fix(NamedTuple):
@@ -1836,6 +1841,15 @@ class Fix(NamedTuple):
     notes: tuple
     names: tuple
     also: tuple
+
+
+def _which(name: str) -> str | None:
+    """Path of the executable `name`: found on PATH, or (tests) in the one directory BASH_HABITS_GATE_G_TOOLS_DIR names."""
+    directory = os.environ.get(G_DIR_ENV)
+    if directory is None:
+        return shutil.which(name)
+    path = os.path.join(directory, name)
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
 
 
 def _gate_modern_counts(cmd: str) -> tuple[int, int]:
@@ -1876,10 +1890,30 @@ def _open_clean_word() -> tuple[str, bool]:
     """(word to run instead of `open`, whether it is the real executable): bin/open-clean found from this file's realpath
     (the hook is symlinked into ~/.claude/hooks), else the home-checkout path for the agent to run."""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-    path = os.path.join(root, "bin", "open-clean")
+    path = os.environ.get(OPEN_CLEAN_ENV) or os.path.join(root, "bin", "open-clean")
     if os.path.isfile(path) and os.access(path, os.X_OK) and re.fullmatch(r"[\w./@+-]+", path):
         return path, True
     return OPEN_CLEAN_HOME, False
+
+
+LS_LITERAL = re.compile(r"[\w./,:=+@%^~-]+")
+
+
+def _ls_may_have_bsd_g(raw: str, masked: str) -> bool:
+    """True when the words after an `ls` (raw text; `masked` is the same span with literals blanked) may carry the BSD `-G`
+    (colour; GNU's `-G` means "no group"): an option-looking word with a `G`, or any word that is not plainly literal (a quote,
+    `$`, backslash, glob or backtick could spell one). Only the words up to the next `;`, `&&`, `||` or pipe count; after `--`
+    and in redirections nothing does."""
+    stop = re.search(r"&&|\|\||\|&|[;&|\n]", masked)
+    for word in (raw[:stop.start()] if stop else raw).split():
+        if word == "--":
+            return False
+        word = word.rstrip(")")
+        if not word or re.fullmatch(r"\d*[<>]\S*", word):
+            continue
+        if not LS_LITERAL.fullmatch(word) or (word.startswith("-") and not word.startswith("--") and "G" in word):
+            return True
+    return False
 
 
 def _plan_words(cmd: str, kind: str):
@@ -1911,10 +1945,6 @@ def _plan_words(cmd: str, kind: str):
             if xa and gnu_only("xargs", xa):
                 # no accept test: an `xargs` option that trips means the stage's first `xargs` word is the one `xargs_args` read
                 found.append((_stage_word(stage, ("xargs",), lambda pre, word: True), "xargs"))
-        if kind == "gnu" and found:
-            xa_any = xargs_args(stage, XARGS_NAMES)
-            if xa_any and not _xargs_resolved(xa_any):
-                return None                              # an xargs option this gate does not know: the inner command is not located
         for w, tool in found:
             if w is None:
                 return None
@@ -1938,14 +1968,14 @@ def _plan_words(cmd: str, kind: str):
                 names["`open-clean`"] = notes[f"bare `open` to `{text}` (`open` hands your environment to the app it starts)"] = 1
             else:
                 g = "g" + tool
-                found_g = shutil.which(g)
-                absolute = root or bool(PATH_PREFIX.search(prefix))      # root's PATH has no Homebrew; `PATH=...` may not either
+                found_g = _which(g)
+                absolute = root or bool(PATH_CHANGE.search(mask[:lo]))   # root's PATH has no Homebrew; an earlier PATH change may not either
                 text = (found_g or g) if absolute else g
                 if not found_g:
                     missing.append(f" (`{g}` is not on PATH: `brew install {G_BREW.get(tool, 'coreutils')}`.)")
                 if absolute:
                     safe = False
-                if tool == "ls" and any(re.fullmatch(r"-[A-Za-z]*G[A-Za-z]*", o) for o in option_words(command_word(stage)[1])):
+                if tool == "ls" and _ls_may_have_bsd_g(cmd[hi:], mask[hi:]):
                     # `ls -G` is colour on BSD and "no group" on GNU: a `missing` note makes this a deny the agent re-runs knowingly
                     missing.append(" (BSD `ls -G` means colour, GNU `gls -G` means no group: check which one you meant.)")
                 names[f"`{g}`"] = notes[f"`{tool}` to `{g}` (that option is GNU-only; this Mac's `{tool}` is BSD)"] = 1
@@ -1969,12 +1999,17 @@ def plan_fixes(cmd: str) -> Fix:
     planner works on the output of the one before and cross-checks its own positions against the gate's scan. Rule 4
     (recursive grep) is never rewritten: `rg` skips hidden, ignored and binary files and reads another regex dialect."""
     fixed, safe, missing, notes, names, also = cmd, True, [], [], [], []
+    mask = _mask_literals(cmd)
+    for a, b in (_mask_stages(mask) if mask is not None else ()):
+        xa = xargs_args(mask[a:b], XARGS_NAMES)
+        if xa and not _xargs_resolved(xa):
+            return Fix(None, False, (), (), (), ())      # an xargs option this gate does not know: the inner command is not located
     if _gate_sed_count(fixed):
         out, sed_safe = plan_sed_fix(fixed)
         if out is None:
             return Fix(None, False, (), (), (), ())
         fixed, safe = out, safe and sed_safe
-        if not shutil.which("gsed"):
+        if not _which("gsed"):
             missing.append(" (`gsed` is not on PATH: `brew install gnu-sed`.)")
         notes.append("bare `sed` to `gsed` (this Mac's `sed` is BSD sed)")
         names.append("`gsed`")
@@ -2010,6 +2045,7 @@ RG_NOTE = ("This replaces only the grep stage: keep the rest of the command (pip
            "rg's regex dialect is Rust's, not grep's (`\\|` and `\\(` match the characters literally, `|` and `(` are the "
            "operators, no backreferences); `-c` omits files with no match; `--include=GLOB` matched the basename in grep but "
            "`-g GLOB` matches the path (write `-g '**/GLOB'` for a basename anywhere).)")
+RG_FOLLOW = " Here -R becomes --follow (grep -R follows symlinks, grep -r does not; rg follows none unless told)."
 RG_REDIRECT = re.compile(r"(\d*>>?|\d*<|&>>?)(.*)")
 
 
@@ -2020,6 +2056,8 @@ def _rg_glob(raw: str, negate: bool) -> str | None:
     if not m:
         return None
     inner = next(g for g in m.groups() if g is not None)
+    if inner.startswith("!"):
+        return None                                      # grep reads a leading `!` literally; rg's -g reads it as an exclusion
     return "'" + ("!" if negate else "") + inner + "'"
 
 
@@ -2083,7 +2121,11 @@ def _rg_equivalent(cmd: str) -> str | None:
             else:
                 kept = "".join(c for c in r[1:] if c in RG_KEEP)
                 for c in r[1:]:
-                    if c in "rRE" or c in RG_KEEP:
+                    if c == "R":
+                        if "--follow" not in flags:
+                            flags.append("--follow")     # grep -R follows symlinks, -r does not; rg follows none by default
+                        continue
+                    if c in "rE" or c in RG_KEEP:
                         continue
                     if c == "L":
                         flags.append("--files-without-match")
@@ -2099,6 +2141,10 @@ def _rg_equivalent(cmd: str) -> str | None:
                 return None
             tail[-1] += mask[end:end + ampersand.end()]
             pending = False
+            rest = end + ampersand.end()
+            more = SED_STAGE_SPLIT.search(mask, rest)
+            if mask[rest:more.start() if more else len(mask)].strip():
+                return None                              # redirections after `2>&1` are not carried over: no exact suggestion
         elif mask[end:end + 2] == "&>":                    # `&>FILE` belongs to this grep, and the stage split before it
             return None
         if len(ops) < 2:
@@ -2113,7 +2159,9 @@ def tree_grep_reason(cmd: str) -> str:
         fixed = _rg_equivalent(cmd)
     except Exception:  # noqa: BLE001 - only a hint: a failure here must leave the deny exactly as it was
         fixed = None
-    return TREE_GREP_REASON if not fixed else TREE_GREP_REASON + " Corrected grep stage: " + fixed + " " + RG_NOTE
+    if not fixed:
+        return TREE_GREP_REASON
+    return TREE_GREP_REASON + " Corrected grep stage: " + fixed + " " + RG_NOTE + (RG_FOLLOW if "--follow" in fixed.split() else "")
 
 
 def check(cmd: str) -> tuple[str | None, str | None]:
@@ -2233,19 +2281,25 @@ def _check_guarded(cmd: str) -> tuple[str | None, str | None]:
         return None, None
 
 
-def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
+def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | None, str | None]:
     """`check(cmd)`, failing CLOSED when it runs past the budget: a gate killed by the hook timeout lets the command run
     unchecked (rounds 1 to 3 of PR 918 each found a quadratic scan, and `$((` x 2000 is slow on master too). `check` runs in
     a forked child that reports through a pipe; the parent waits with a timeout and kills the child. A signal timer is not
     enough in the parent: it works on this Python's `re`, but only because the regex engine polls for signals, which not every
     version does, and a thread cannot run while one C call holds the GIL. The child, though, arms SIGALRM at its default
     action (the kernel ends it, no Python handler runs) as a backstop, so a hook parent killed from outside never leaves it
-    burning a core (adversary PR 918 r4 L-2). Without `os.fork`, or when forking fails, `check` runs in-process (no budget)."""
+    burning a core (adversary PR 918 r4 L-2). Without `os.fork`, or when forking fails, `check` runs in-process (no budget).
+    `deadline` (a `time.monotonic()` value) ends the whole hook run: a rewrite scans the corrected command again with only the
+    time left, and none left denies like any expired budget (one hook run never costs two budgets)."""
     import math
     import select
     import signal
-    import time
     budget = _budget()
+    left = budget
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return BUDGET_REASON.format(budget=budget), None
     if not hasattr(os, "fork"):
         return _check_guarded(cmd)
     rfd = wfd = -1
@@ -2265,7 +2319,7 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
         try:
             os.close(rfd)
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
-            signal.alarm(int(math.ceil(budget)) + CHILD_GRACE)
+            signal.alarm(int(math.ceil(left)) + CHILD_GRACE)
             try:
                 payload = json.dumps(["ok", *check(cmd)])
             except (re.error, TypeError, AttributeError, IndexError):
@@ -2280,13 +2334,13 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
         finally:
             os._exit(status)
     os.close(wfd)
-    deadline = time.monotonic() + budget
+    stop = time.monotonic() + left
     chunks: list[bytes] = []
     timed_out = False
     try:
         while True:
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([rfd], [], [], left)[0]:
+            remaining = stop - time.monotonic()
+            if remaining <= 0 or not select.select([rfd], [], [], remaining)[0]:
                 timed_out = True
                 break
             chunk = os.read(rfd, 65536)
@@ -2315,7 +2369,8 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
     return (None, None) if kind == "skip" else (reason, warn)
 
 
-def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool) -> tuple[str | None, str | None, str | None]:
+def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool,
+                   deadline: float | None = None) -> tuple[str | None, str | None, str | None]:
     """(deny reason, warning, rewritten command) once rule 1, 3 or 6 fired first. A rewrite needs a client that accepts one
     (`rewrite`), every tool the corrected command names installed, a safe corrected command (`plan_fixes`) and no OTHER rule
     tripping on that command: the corrected command is checked afresh, so a denial the fixed stage had hidden still wins.
@@ -2325,7 +2380,7 @@ def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool) -> tu
         hint = ("replace each command-position `sed` yourself" if reason == SED_REASON and not any(_gate_modern_counts(cmd))
                 else "apply the fix to each command yourself, as the message above says")
         return reason + f" (This command is too complex to rewrite with certainty: {hint}.)", warn, None
-    other, other_warn = check_within_budget(plan.command)
+    other, other_warn = check_within_budget(plan.command, deadline)
     if other:
         return other + " (Also " + "; ".join(plan.also) + ".)", warn, None
     if rewrite and plan.safe and not plan.missing:
@@ -2337,10 +2392,11 @@ def rewrite_command(cmd: str) -> str | None:
     """The command Claude Code would run in place of `cmd` after this gate's rewrite (rules 1, 3, 6), or None when the gate
     would pass `cmd` or deny it. `rtk_hook.py` calls this: both hooks return `updatedInput` for one call and Claude Code
     keeps only one of them, so rtk's must carry exactly this correction, and nothing the gate would deny."""
-    reason, warn = check_within_budget(cmd)
+    deadline = time.monotonic() + _budget()
+    reason, warn = check_within_budget(cmd, deadline)
     if not _rewritable(reason):
         return None
-    return _resolve_fixes(cmd, reason, warn, rewrite=True)[2]
+    return _resolve_fixes(cmd, reason, warn, rewrite=True, deadline=deadline)[2]
 
 
 def main() -> None:
@@ -2363,13 +2419,14 @@ def main() -> None:
     if isinstance(cmd, list):                    # an argv such as ["bash", "-lc", "<script>"]
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
-    reason, warn = check_within_budget(cmd)
+    deadline = time.monotonic() + _budget()
+    reason, warn = check_within_budget(cmd, deadline)
     rewritten = None
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
         isolated = "/.claude/worktrees/" in str(data.get("cwd") or "") + "/"
         reason, warn, rewritten = _resolve_fixes(cmd, reason, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
-                                                                                and not isolated))
+                                                                                and not isolated), deadline=deadline)
     if rewritten is not None:
         tool_input = dict(data.get("tool_input") or {})
         tool_input["command"] = rewritten
