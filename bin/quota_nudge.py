@@ -123,7 +123,13 @@ def report(quota, *, profiles=None, config=CONFIG):
         base = dict(defaults)
         if derived:
             base["critical_left"], base["conserve_left"] = derived
-        limits = {**base, **cfg.get("pools", {}).get(pool, {})}
+        override = cfg.get("pools", {}).get(pool, {})
+        limits = {**base, **override}
+        # name the source of the lines actually used: an explicit `[pools.ID]` value replaces the derived/global one
+        basis = "floor_percent" if derived else "global"
+        overridden = {"critical_left", "conserve_left"} & set(override)
+        if overridden:
+            basis = "pool override" if len(overridden) == 2 else f"{basis} + pool override"
         critical, conserve, max_age = (limits[k] for k in
                                        ("critical_left", "conserve_left", "max_age_seconds"))
         if not (all(type(x) in (int, float) and math.isfinite(x)
@@ -149,7 +155,7 @@ def report(quota, *, profiles=None, config=CONFIG):
                        "profile": profiles.get(pool),
                        "account": info.get("account") if isinstance(info.get("account"), str) else None, "window": window,
                        "critical_left": critical, "conserve_left": conserve,
-                       "basis": "floor_percent" if derived else "global"})
+                       "basis": basis})
     return result
 
 

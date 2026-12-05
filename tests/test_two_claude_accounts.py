@@ -229,3 +229,43 @@ def test_reminder_prints_account_lines_and_the_other_account(capsys, monkeypatch
     out = capsys.readouterr().out
     assert "claude: ok (85% left)" in out and MAX in out and "lines 5/15 (floor_percent)" in out
     assert f"not launchable by default: {PRO}" in out
+
+
+def test_a_tighter_paseo_reading_keeps_the_aiuse_account_metadata(monkeypatch):
+    # PR 1313 review (codex P2, bugbot): the Paseo entry carries no account fields, and when its remaining is
+    # strictly lower `_merge_pool` used to take it wholesale, dropping the floor, identity and other accounts
+    providers = {"claude": claude([pro_row(50.0), max_row(85.0)], PRO, monkeypatch)}
+    assert providers["claude"]["other_accounts"] and providers["claude"]["floor_percent"] == 20.0
+    paseo = {"claude": {"remaining": 45.0, "age_s": 30.0, "windows": {"Claude Code weekly": 45.0}, "sublimits": {}}}
+    r._fold_paseo(providers, paseo)
+    entry = providers["claude"]
+    assert entry["remaining"] == 45.0                      # the tighter reading still wins
+    assert entry["account"] == PRO and entry["floor_percent"] == 20.0 and entry["monthly_price"] == 20.0
+    assert [o["account"] for o in entry["other_accounts"]] == [MAX]
+    row = advisory({"claude": entry})["claude"]
+    assert (row["level"], row["critical_left"], row["conserve_left"], row["basis"]) == ("conserve", 20, 60, "floor_percent")
+
+
+def test_a_looser_paseo_reading_and_a_cross_account_fold_keep_their_old_behaviour(monkeypatch):
+    providers = {"claude": claude([pro_row(50.0)], PRO, monkeypatch)}
+    r._fold_paseo(providers, {"claude": {"remaining": 90.0, "windows": {}, "sublimits": {}}})
+    assert providers["claude"]["remaining"] == 50.0 and providers["claude"]["account"] == PRO
+    # two accounts folded as accounts keep the winner's own identity, never a mixed one
+    merged = {}
+    r._merge_pool(merged, "claude", {"remaining": 85.0, "account": MAX, "floor_percent": 5.0, "windows": {}})
+    r._merge_pool(merged, "claude", {"remaining": 40.0, "account": PRO, "windows": {}}, accounts=True)
+    assert merged["claude"]["account"] == PRO and merged["claude"].get("floor_percent") is None
+
+
+def test_basis_names_the_pool_override_when_it_replaces_the_lines(tmp_path):
+    cfg = tmp_path / "c.toml"
+    quota = {"p": {"age_s": 1, "remaining": 25.0, "floor_percent": 20.0}}
+    head = "[thresholds]\ncritical_left=10\nconserve_left=30\nmax_age_seconds=60\ncritical_floor_multiple=1\nconserve_floor_multiple=3\n"
+    cfg.write_text(head + "[pools.p]\ncritical_left=5\nconserve_left=40\n")
+    assert nudge.report(quota, config=cfg, profiles={})[0]["basis"] == "pool override"
+    cfg.write_text(head + "[pools.p]\nconserve_left=40\n")
+    assert nudge.report(quota, config=cfg, profiles={})[0]["basis"] == "floor_percent + pool override"
+    cfg.write_text(head)
+    assert nudge.report(quota, config=cfg, profiles={})[0]["basis"] == "floor_percent"
+    cfg.write_text("[thresholds]\ncritical_left=10\nconserve_left=30\nmax_age_seconds=60\n[pools.p]\ncritical_left=5\n")
+    assert nudge.report(quota, config=cfg, profiles={})[0]["basis"] == "global + pool override"

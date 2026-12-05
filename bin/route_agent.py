@@ -1426,6 +1426,10 @@ def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None
     return bool(seen) and not (who[0] is not None and all(s == who for s in seen))
 
 
+# per-account metadata an aiuse row attaches to its pool entry (`_providers_from_available`); `_merge_pool` keeps it across a fold
+ACCOUNT_FIELDS = ("account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
+
+
 def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accounts: bool = False) -> None:
     """Fold one pool entry into `into`: the tightest known remaining wins and carries its bind.
 
@@ -1453,6 +1457,14 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
     if resets:
         merged["sublimit_resets"] = resets      # when each model sublimit (`fable`) next resets, for the wait message
     merged["remaining"] = e_rem if take_new else p_rem
+    if not accounts:
+        # the account metadata (`ACCOUNT_FIELDS`) belongs to the quota, not to whichever reading is tighter: a Paseo reading
+        # carries none, so a tighter one must not strip the aiuse row's floor, identity and other accounts (PR 1313 review)
+        for field in ACCOUNT_FIELDS:
+            if merged.get(field) is None:
+                kept = (prior if take_new else entry).get(field)
+                if kept is not None:
+                    merged[field] = kept
     into[key] = merged
 
 
