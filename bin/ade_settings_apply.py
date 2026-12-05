@@ -169,8 +169,8 @@ def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable
     caller-named opt-in (mirrors codex-env-policy-apply --allow-set-keys). A removal is also appended to ``added`` as
     a path string, and its path is appended to ``removed`` when a list is given, so the caller can exempt exactly
     those paths from the "live key would disappear" refusal. Values are never changed or reported, with one exception
-    (R2c): a live ``modelSettings[<model>].autoCompactWindow`` of exactly ``"auto"`` becomes the ADE window, and its
-    path is appended to ``rewritten`` when a list is given (the caller exempts it from the same refusal).
+    (R2c): a live ``modelSettings[<model>].autoCompactWindow`` or top-level ``autoCompactWindow`` of exactly ``"auto"``
+    becomes the ADE window, and its path is appended to ``rewritten`` when a list is given (the caller exempts it from the same refusal).
     """
     allow_add, allow_remove = frozenset(allow_env_add), frozenset(allow_env_remove)
     roots = default_roots(home) if roots is None else roots
@@ -257,6 +257,14 @@ def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable
         added.append(f"{path} (\"auto\" replaced by the ADE window)")
         if rewritten is not None:
             rewritten.append(path)
+    # R2c, top level: a live top-level "auto" (Claude Code's own 400k prompt writes it back) becomes the template's window
+    top = tmpl.get("autoCompactWindow")
+    if (merged.get("autoCompactWindow") == "auto" and isinstance(top, int) and not isinstance(top, bool) and top > 0):
+        merged["autoCompactWindow"] = top
+        skipped[:] = [x for x in skipped if x != "/autoCompactWindow (value differs)"]
+        added.append('/autoCompactWindow ("auto" replaced by the ADE window)')
+        if rewritten is not None:
+            rewritten.append("/autoCompactWindow")
     lr = ((live.get("sandbox") or {}).get("filesystem") or {}).get("denyRead")
     tr = ((tmpl.get("sandbox") or {}).get("filesystem") or {}).get("denyRead")
     if isinstance(lr, list) and isinstance(tr, list):

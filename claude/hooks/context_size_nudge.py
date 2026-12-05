@@ -605,17 +605,11 @@ def auto_window_entries(settings):
 
 
 def _auto_window_message(entries):
-    per_model = [e for e in entries if e != "top-level"]
     shown = ", ".join(entries[:4]) + (f" (+{len(entries) - 4} more)" if len(entries) > 4 else "")
-    fixes = []
-    if per_model:
-        fixes.append("`bin/ade-settings-apply --apply` (rule R2c) turns the per-model entries into 300000")
-    if "top-level" in entries:
-        fixes.append("the top-level key is not touched by the apply: set it to 300000 by hand")
     return ('Context-window setting drifted: the live ~/.claude/settings.json has autoCompactWindow "auto" '
             f"({shown}). Claude Code then compacts near 367k, past the 300k window this hook scores, so a "
-            "handoff or compaction you rely on may never fire. Ask the lead to fix it: " + "; ".join(fixes)
-            + ". An exception to 300k needs the operator-approved window exception.")
+            "handoff or compaction you rely on may never fire. Ask the lead to run `bin/ade-settings-apply --apply` "
+            "(rule R2c turns each into 300000). An exception to 300k needs the operator-approved window exception.")
 
 
 def env_window(raw):
