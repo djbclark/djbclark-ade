@@ -1554,7 +1554,8 @@ class Service:
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
-                requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False):
+                requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False,
+                window_exception=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1597,6 +1598,14 @@ class Service:
         explicit_goal = None if requested_goal is None else goal_ident(requested_goal)
         explicit_reason = None if requested_reason is None else reason_ident(requested_reason)
         explicit_worktrees = self._normalize_worktree_inputs(worktrees)
+        window_exc = None
+        if window_exception is not None:
+            # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
+            import ade_window_exception as wx
+            try:
+                window_exc = wx.resolve_for_handoff(window_exception, predecessor)
+            except wx.WindowExceptionError as exc:
+                raise SessionError(f'window exception refused, nothing created: {exc}') from None
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
             # replaces it, keeping the earlier reason as `refused_before`. Every other record is never replayed.
@@ -2007,6 +2016,10 @@ class Service:
             if isinstance(identity.get('labels'), dict):
                 identity['labels'].pop('ade.coord.role', None)
             token = str(uuid.uuid4())
+            if window_exc is not None and launch_source['Provider'] != 'claude':
+                raise SessionError(
+                    f'window exception {window_exc["id"]} sets a Claude Code environment variable; the successor '
+                    f'provider is {launch_source["Provider"]!r}: nothing created (omit --window-exception or keep Claude)')
             chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
             preserved, sha = self.checkpoint(checkpoint, token=token, max_bytes=chk_cap)
             record = {'schema_version': 1, 'kind': 'handoff', 'token': token, 'identity': identity,
@@ -2043,6 +2056,9 @@ class Service:
                               route=route, attempts=retry_history, excluded_pools=excluded)
             elif isinstance(plan, dict) and plan.get('mechanism') == 'first-real-turn':
                 record['requires_first_turn'] = True
+            if window_exc is not None:
+                record['window_exception'] = {'id': window_exc['id'], 'window': window_exc['window'],
+                                              'env': 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'}
             if refused_before is not None:
                 record['refused_before'] = refused_before
             if abandoned_attempts:
@@ -2152,6 +2168,11 @@ class Service:
                            'a substantive next-action summary. Do not run finish yet or write project files. '
                            f'{verifier} must run verify-turn after you become idle; only then may it '
                            'ask you to finish. A failed verification retains the predecessor.')
+            if window_exc is not None:
+                prompt += (f' This session was launched with the operator-approved context-window exception '
+                           f'{window_exc["id"]}: CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]} '
+                           f'(default 300000); it ends with this session, so a further handoff starts at the default '
+                           f'unless you request and get another (bin/ade-window-exception).')
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
                 goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()
@@ -2159,11 +2180,16 @@ class Service:
                     tuple(a for k, v in PI_GOAL_PACING_ENV for a in ('--env', f'{k}={v}'))
                     if launch_source['Provider'] == 'pi' else ()
                 )
+                window_args = (
+                    ('--env', f'CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]}',
+                     '--label', 'ade.window_exception=' + window_exc['id'])
+                    if window_exc is not None else ()
+                )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
                 result = self.native('agent', 'run', *where, '--cwd', cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
                                      *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
-                                     *thinking_args, *goal_args, *pi_env_args, '--no-wait', '--label',
+                                     *thinking_args, *goal_args, *pi_env_args, *window_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
                                      '--', prompt, detached=True)
@@ -2171,6 +2197,12 @@ class Service:
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
                 record['status'] = 'awaiting-ack'
+                if window_exc is not None:
+                    try:
+                        wx.consume(window_exc['id'], record['successor'])
+                    except (wx.WindowExceptionError, OSError) as exc:  # the successor exists: report, never undo the handoff
+                        record['window_exception']['ledger_error'] = str(exc)[:200]
+                        self.progress(f'warning: window exception {window_exc["id"]} launched but not marked used: {exc}')
                 if carried_goal is not None:
                     self.inspect_goal_carry(record)
                     if record.get('goal_harness') != 'native' or record.get('goal_state') != 'verified_active':

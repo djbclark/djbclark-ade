@@ -1,0 +1,319 @@
+"""Per-session context-window exception (issue #1301 part 2, 2026-12-05): ledger, operator approval, the
+`ade-self-session handoff --window-exception` launch, the hook's env parsing and `bin/context-watch`.
+Every test uses a scratch ledger (ADE_WINDOW_EXCEPTION_STATE) and fakes the Touch ID dialog; nothing reads or
+writes the real ~/.claude or the real ledger."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import ade_window_exception as wx  # noqa: E402
+from test_context_watch import ID_A, SESS_A, Box, assistant  # noqa: E402
+from test_self_session import (  # noqa: E402
+    PRED,
+    SUCC,
+    _cross_setup,
+    run_args,
+    setup as self_session_setup,  # noqa: F401
+    ss,
+)
+
+HOOK = ROOT / "claude" / "hooks" / "context_size_nudge.py"
+OTHER = "33333333-3333-4333-8333-333333333333"
+
+
+@pytest.fixture(autouse=True)
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv(wx.STATE_ENV, str(tmp_path / "wx-state"))
+    return tmp_path / "wx-state" / "ledger.jsonl"
+
+
+def approved(agent=PRED, window=600_000, reason="whole-corpus read"):
+    st = wx.request(agent, window, reason)
+    return wx.approve(st["id"], confirm=lambda text: None)
+
+
+# ---- ledger ----------------------------------------------------------------------------------------------
+
+
+def test_request_approve_consume_round_trip_logs_reason_and_approval(ledger):
+    st = wx.request(PRED, 600_000, "  migrate   the\tcorpus ")
+    assert st["status"] == "requested" and st["reason"] == "migrate the corpus"
+    seen = []
+    st = wx.approve(st["id"], confirm=seen.append)
+    assert st["status"] == "approved" and st["approved_by"] == "operator via sudo-ask"
+    assert PRED in seen[0] and "600000" in seen[0] and "migrate the corpus" in seen[0]  # the dialog shows what is approved
+    assert wx.resolve_for_handoff(st["id"], PRED)["window"] == 600_000
+    st = wx.consume(st["id"], SUCC)
+    assert st["status"] == "consumed" and st["successor"] == SUCC
+    lines = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert [x["event"] for x in lines] == ["requested", "approved", "consumed"]
+    assert oct(ledger.stat().st_mode & 0o777) == "0o600"
+    assert wx.exception_for_agent(SUCC)["window"] == 600_000
+    assert wx.exception_for_agent(PRED) is None
+
+
+def test_no_approval_means_no_exception():
+    st = wx.request(PRED, 600_000, "r")
+    with pytest.raises(wx.WindowExceptionError, match="not approved"):
+        wx.resolve_for_handoff(st["id"], PRED)
+
+
+def test_a_refused_dialog_records_nothing():
+    st = wx.request(PRED, 600_000, "r")
+
+    def refuse(text):
+        raise wx.WindowExceptionError("the operator did not confirm")
+
+    with pytest.raises(wx.WindowExceptionError):
+        wx.approve(st["id"], confirm=refuse)
+    assert wx.load()[st["id"]]["status"] == "requested"
+
+
+@pytest.mark.parametrize("window", [300_000, 299_999, 1_000_001, 0, -5, "600000", 600000.0, True, None])
+def test_window_must_exceed_the_default_and_fit_1m(window):
+    with pytest.raises(wx.WindowExceptionError, match="window"):
+        wx.request(PRED, window, "r")
+
+
+@pytest.mark.parametrize("reason", ["", "   ", None, "x" * 201, 5])
+def test_reason_is_required_and_bounded(reason):
+    with pytest.raises(wx.WindowExceptionError, match="reason"):
+        wx.request(PRED, 600_000, reason)
+
+
+def test_agent_must_be_a_full_uuid():
+    with pytest.raises(wx.WindowExceptionError, match="UUID"):
+        wx.request("11111111", 600_000, "r")
+
+
+def test_dialog_that_would_be_cut_off_is_refused_at_request_time():
+    with pytest.raises(wx.WindowExceptionError, match="too long"):
+        wx.request(PRED, 600_000, "é" * 150)
+
+
+def test_expired_request_and_expired_approval_fail_closed():
+    st = wx.request(PRED, 600_000, "r", ttl_s=60, now=1_000.0)
+    with pytest.raises(wx.WindowExceptionError, match="expired"):
+        wx.approve(st["id"], confirm=lambda t: None, now=2_000.0)
+    st = wx.request(PRED, 600_000, "r", ttl_s=3600, now=1_000.0)
+    wx.approve(st["id"], confirm=lambda t: None, now=1_100.0)
+    with pytest.raises(wx.WindowExceptionError, match="expired"):
+        wx.resolve_for_handoff(st["id"], PRED, now=5_000.0)
+
+
+def test_wrong_agent_and_second_use_are_refused():
+    st = approved()
+    with pytest.raises(wx.WindowExceptionError, match="not the handing-off agent"):
+        wx.resolve_for_handoff(st["id"], OTHER)
+    wx.consume(st["id"], SUCC)
+    with pytest.raises(wx.WindowExceptionError, match="consumed"):
+        wx.resolve_for_handoff(st["id"], PRED)
+    with pytest.raises(wx.WindowExceptionError, match="not an approved unused"):
+        wx.consume(st["id"], OTHER)
+
+
+def test_forged_or_malformed_ledger_lines_grant_nothing(ledger):
+    st = wx.request(PRED, 600_000, "r")
+    # approval whose digest does not match, an approval for an unknown id, a torn line, a request with a bad digest
+    with ledger.open("a") as f:
+        f.write(json.dumps({"event": "approved", "id": st["id"], "digest": "0" * 64}) + "\n")
+        f.write(json.dumps({"event": "approved", "id": "wx-000000000000", "digest": "0" * 64}) + "\n")
+        f.write('{"event": "approved", "id"\n')
+        f.write(json.dumps({"event": "requested", "id": "wx-aaaaaaaaaaaa", "agent": PRED, "window": 900000,
+                            "reason": "r", "expires_epoch": 9999999999, "digest": "bad"}) + "\n")
+        f.write(json.dumps({"event": "consumed", "id": st["id"], "successor": SUCC}) + "\n")
+    states = wx.load()
+    assert states[st["id"]]["status"] == "requested" and "wx-aaaaaaaaaaaa" not in states
+    with pytest.raises(wx.WindowExceptionError):
+        wx.resolve_for_handoff(st["id"], PRED)
+    assert wx.exception_for_agent(SUCC) is None
+
+
+def test_first_request_for_an_id_wins(ledger):
+    st = wx.request(PRED, 600_000, "r")
+    line = json.loads(ledger.read_text().splitlines()[0])
+    line.update(window=1_000_000, digest=wx._digest(PRED, 1_000_000, "r", line["expires_epoch"]))
+    with ledger.open("a") as f:
+        f.write(json.dumps(line) + "\n")
+    assert wx.load()[st["id"]]["window"] == 600_000
+
+
+def test_unreadable_ledger_means_no_exception_for_readers(ledger):
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("x" * (wx.LEDGER_READ_MAX + 1))
+    assert wx.exception_for_agent(SUCC) is None
+    with pytest.raises(wx.WindowExceptionError):
+        wx.load()
+
+
+def test_confirm_uses_sudo_ask_no_window_with_a_scrubbed_env(monkeypatch, tmp_path):
+    fake = tmp_path / "sudo-ask"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(wx, "SUDO_ASK", fake)
+    monkeypatch.setenv("BASH_ENV", "/tmp/evil")
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(argv=argv, env=kw["env"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(wx.subprocess, "run", fake_run)
+    wx.confirm_with_operator("hello")
+    assert seen["argv"][:3] == [str(fake), "--no-window", "-k"] and seen["argv"][-1] == "hello"
+    assert "BASH_ENV" not in seen["env"]
+    monkeypatch.setattr(wx.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
+    with pytest.raises(wx.WindowExceptionError, match="did not confirm"):
+        wx.confirm_with_operator("hello")
+
+
+def test_cli_request_then_show_and_list(capsys, monkeypatch):
+    monkeypatch.setenv("PASEO_AGENT_ID", PRED)
+    assert wx.main(["request", "--window", "700000", "--reason", "big read"]) == 0
+    eid = json.loads(capsys.readouterr().out)["id"]
+    assert wx.main(["show", eid]) == 0 and json.loads(capsys.readouterr().out)["status"] == "requested"
+    assert wx.main(["list"]) == 0 and eid in capsys.readouterr().out
+    assert wx.main(["request", "--window", "100", "--reason", "x"]) == 1
+
+
+# ---- handoff ---------------------------------------------------------------------------------------------
+
+
+def test_handoff_with_exception_sets_env_label_records_and_consumes(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    call = run_args(native)
+    assert call[call.index("--env") + 1] == "CLAUDE_CODE_AUTO_COMPACT_WINDOW=600000"
+    labels = [call[i + 1] for i, a in enumerate(call) if a == "--label"]
+    assert "ade.window_exception=" + st["id"] in labels
+    assert call.index("--env") < call.index("--")
+    assert record["window_exception"] == {"id": st["id"], "window": 600_000, "env": "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW=600000" in call[-1] and st["id"] in call[-1]
+    done = wx.load()[st["id"]]
+    assert done["status"] == "consumed" and done["successor"] == record["successor"]
+    assert wx.exception_for_agent(record["successor"])["window"] == 600_000
+
+
+def test_handoff_without_exception_keeps_the_default(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert "--env" not in call and "window_exception" not in record
+    assert not any(a.startswith("ade.window_exception") for a in call)
+
+
+@pytest.mark.parametrize("case", ["unapproved", "other-agent", "expired", "consumed", "missing", "bad-id"])
+def test_handoff_refuses_before_creating_anything_unless_approved(self_session_setup, case):
+    service, native, checkpoint = self_session_setup
+    if case == "unapproved":
+        eid = wx.request(PRED, 600_000, "r")["id"]
+    elif case == "other-agent":
+        eid = approved(agent=OTHER)["id"]
+    elif case == "expired":
+        st = wx.request(PRED, 600_000, "r", ttl_s=60, now=1_000.0)
+        wx.approve(st["id"], confirm=lambda t: None, now=1_001.0)
+        eid = st["id"]
+    elif case == "consumed":
+        eid = approved()["id"]
+        wx.consume(eid, OTHER)
+    elif case == "missing":
+        eid = "wx-000000000000"
+    else:
+        eid = "not-an-id"
+    with pytest.raises(ss.SessionError, match="window exception refused"):
+        service.handoff(checkpoint, quiesced=True, window_exception=eid)
+    assert not any(a[4:6] == ["agent", "run"] for a, _ in native.calls)
+
+
+def test_handoff_refuses_a_non_claude_successor(self_session_setup):
+    service, native, checkpoint = _cross_setup(
+        self_session_setup, succ_modes=[{"id": "default"}, {"id": "plan"}, {"id": "full-access"}])
+    eid = approved()["id"]
+    with pytest.raises(ss.SessionError, match="successor provider is 'antigravity'"):
+        service.handoff(checkpoint, quiesced=True, window_exception=eid,
+                        requested_provider="antigravity/gemini-4-neon", requested_thinking="high")
+    assert not any(a[4:6] == ["agent", "run"] for a, _ in native.calls)
+    assert wx.load()[eid]["status"] == "approved"  # still unused
+
+
+# ---- the hook --------------------------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def hook():
+    spec = importlib.util.spec_from_file_location("nudge_wx_under_test", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("raw, window", [
+    ("600000", 600_000), ("500k", 500_000), ("500K", 500_000), ("1M", 1_000_000), (" 1m ", 1_000_000),
+    ("200", 100_000), ("99999", 100_000),  # below the 100k minimum: Claude Code uses 100k
+    ("", None), ("0", None), ("auto", None), ("1.5M", None), ("-5", None), ("5 00", None), ("9" * 13, None),
+    ("20000000", None), ("10000001", None), (None, None), (600000, None),
+])
+def test_env_window_reads_what_claude_code_reads(hook, raw, window):
+    assert hook.env_window(raw) == window
+
+
+def test_compaction_wall_honours_a_numeric_and_suffixed_env(hook, monkeypatch):
+    settings = {"autoCompactWindow": 300_000}
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "600000")
+    assert hook.compaction_wall(settings, "claude-sonnet-5-5") == 567_000
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1M")
+    assert hook.compaction_wall(settings, "claude-sonnet-5-5") == 967_000
+    assert hook.compaction_wall(settings, "claude-haiku-5-5") == 167_000  # a model's own 200k window still caps it
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "junk")
+    assert hook.compaction_wall(settings, "claude-sonnet-5-5") == 267_000  # unusable: settings, as Claude Code does
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    assert hook.compaction_wall(settings, "claude-sonnet-5-5") == 267_000  # default stays 300k without an exception
+
+
+def test_launched_window_stands_in_for_another_sessions_env(hook, monkeypatch):
+    settings = {"autoCompactWindow": 300_000}
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000")
+    assert hook.compaction_wall(settings, "m", launched_window=700_000) == 667_000
+    assert hook.compaction_wall(settings, "m", launched_window="bad") == 167_000  # unusable value: the env as before
+
+
+# ---- context-watch ---------------------------------------------------------------------------------------
+
+
+def test_context_watch_scores_an_exception_agent_against_its_launch_window(tmp_path, ledger):
+    box = Box(tmp_path)
+    box.settings(autoCompactWindow=300000)
+    box.agent(ID_A, "excepted", SESS_A)
+    box.transcript(SESS_A, [assistant(1000, 250000, 0)])
+    env = {wx.STATE_ENV: str(ledger.parent)}
+    base = json.loads(box.run("--json", env=env).stdout)[0]
+    assert base["ceiling"] == 267000 and base["window_exception"] is None
+
+    st = approved(agent=PRED, window=600_000)
+    wx.consume(st["id"], ID_A)  # ID_A is the successor the handoff created
+    row = json.loads(box.run("--json", env=env).stdout)[0]
+    assert row["ceiling"] == 567000 and row["window_exception"] == st["id"]
+    line = box.run(env=env).stdout.strip()
+    assert "251k/567k" in line and f"window exception {st['id']}" in line
+
+
+def test_context_watch_ignores_an_unapproved_or_unused_exception(tmp_path, ledger):
+    box = Box(tmp_path)
+    box.settings(autoCompactWindow=300000)
+    box.agent(ID_A, "x", SESS_A)
+    box.transcript(SESS_A, [assistant(1000, 50000, 0)])
+    wx.request(ID_A, 600_000, "never approved")
+    approved(agent=PRED, window=600_000)  # approved but never consumed by a handoff
+    row = json.loads(box.run("--json", env={wx.STATE_ENV: str(ledger.parent)}).stdout)[0]
+    assert row["ceiling"] == 267000 and row["window_exception"] is None
