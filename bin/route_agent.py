@@ -2775,10 +2775,17 @@ def reservation_peers(pool: str, quota: dict[str, Any] | None = None) -> set[str
     return set(shared_pool_peers({pool}, _known_services(quota))) | {pool}
 
 
-def reading_epoch(age: float | None, now: float | None = None) -> float | None:
-    """When the quota reading was captured (epoch), from its age; None when the age is unknown (then no reading proves a
-    released reservation reconciled, and its estimate keeps counting until the ledger's settle limit)."""
-    return None if age is None else (time.time() if now is None else now) - age
+def reading_epoch(quota: dict[str, Any] | None, now: float | None = None) -> Callable[[dict[str, Any]], float | None]:
+    """`row -> when the quota reading of THAT row's pool was captured` (epoch), from the pool's own `age_s` (the payload-level age
+    is no proof: a fresh payload can carry an old row of one pool). None when the pool has no reading or no age: nothing then
+    proves the released reservation reconciled, and its estimate keeps counting until the ledger's settle limit."""
+    t = time.time() if now is None else now
+
+    def at(row: dict[str, Any]) -> float | None:
+        info = (quota or {}).get(row["pool"])
+        age = _clean_age(info.get("age_s")) if isinstance(info, dict) else None
+        return None if age is None else t - age
+    return at
 
 
 def subtract_reservations(quota: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -4756,7 +4763,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     cmd = args.command
     try:
         if cmd == "release":
-            row = _ledger.release(args.id, unused=args.unused)
+            row = _ledger.release(args.id, unused=args.unused, holder=args.holder)
             if row is None:
                 print(f"route_agent release: no active reservation {args.id} (expired, reconciled or never recorded)", file=sys.stderr)
                 return 66
@@ -4766,21 +4773,21 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 _ledger_print(row, args.json)
             return 0
         if cmd == "renew":
-            row = _ledger.renew(args.id, args.ttl)
+            row = _ledger.renew(args.id, args.ttl, holder=args.holder)
             if row is None:
                 print(f"route_agent renew: no active held reservation {args.id}", file=sys.stderr)
                 return 66
             _ledger_print(row, args.json)
             return 0
         if cmd == "attach":
-            row = _ledger.attach(args.id, args.consumer)
+            row = _ledger.attach(args.id, args.consumer, holder=args.holder)
             if row is None:
                 print(f"route_agent attach: no active reservation {args.id}", file=sys.stderr)
                 return 66
             _ledger_print(row, args.json)
             return 0
         quota, age = load_snapshot()
-        reading_at = reading_epoch(age)
+        reading_at = reading_epoch(quota)
         if cmd == "ls":
             v = _ledger.view(reading_at=reading_at)
             if v.error:
@@ -4806,7 +4813,9 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         info = quota.get(svc.name) or {}
         estimate = args.estimate if args.estimate is not None else estimate_floor(svc, "frontier", info, args.repo)[0]
         gate = frontier_gate()
-        cap = frontier_per_wave(svc.name, gate, quota)
+
+        def cap(rows: list[dict[str, Any]]) -> int:
+            return frontier_per_wave(svc.name, gate, subtract_reservations(quota, rows))   # the same inputs `plan` uses
 
         def admit(rows: list[dict[str, Any]]) -> str | None:
             # every active reservation (the holder's own too) is already spoken for: subtract them, then ask the usual fit
@@ -4863,14 +4872,17 @@ def main(argv: list[str] | None = None) -> int:
     rl = sub.add_parser("release", help="the consumer finished: free the slot; its estimate keeps counting until a newer quota reading")
     rl.add_argument("id")
     rl.add_argument("--unused", action="store_true", help="the launch never happened (nothing spent): drop the row outright")
+    rl.add_argument("--holder", help="only if this agent id holds it (guards against freeing another lead's slot with a pasted id)")
     rl.add_argument("--json", action="store_true")
     rn = sub.add_parser("renew", help="extend a held reservation's ceiling to now + TTL (never shortens)")
     rn.add_argument("id")
     rn.add_argument("--ttl", type=float, default=_ledger.DEFAULT_TTL_S, metavar="SECONDS")
+    rn.add_argument("--holder", help="only if this agent id holds it")
     rn.add_argument("--json", action="store_true")
     at = sub.add_parser("attach", help="record the consumer agent id(s) of a reservation once they exist")
     at.add_argument("id")
     at.add_argument("--consumer", action="append", required=True, help="full agent id (repeatable)")
+    at.add_argument("--holder", help="only if this agent id holds it")
     at.add_argument("--json", action="store_true")
     ls = sub.add_parser("ls", help="the active frontier reservations (held, and released ones not yet reconciled); exit 1 when the ledger is unreadable")
     ls.add_argument("--pool", help="only this pool and the services sharing its quota")
@@ -4978,11 +4990,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(e))
         skip |= operator_disabled() | expanded_pool_skip
         holder = (args.holder or os.environ.get("PASEO_AGENT_ID") or "").strip() or None
-        ledger = _ledger.view(reading_at=reading_epoch(age))
-        if ledger.error is None and _ledger.unsettled(ledger.rows, time.time(), reading_epoch(age)):
+        ledger = _ledger.view(reading_at=reading_epoch(quota))
+        if ledger.error is None and _ledger.unsettled(ledger.rows, time.time(), reading_epoch(quota)):
             # a consumer finished since the last reading: re-read fresh quota (past the 30 s memo) instead of trusting the estimate
             quota, age = load_snapshot(bypass_memo=True)
-            ledger = _ledger.view(reading_at=reading_epoch(age))
+            ledger = _ledger.view(reading_at=reading_epoch(quota))
         refusals: list[str | None] = []
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
                     repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role,

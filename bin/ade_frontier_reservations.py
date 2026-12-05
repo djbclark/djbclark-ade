@@ -13,7 +13,9 @@ settle_until}`:
 * `settling`: released, but the pool's quota reading may not yet include what the consumer spent. The estimate keeps being
   subtracted from headroom (the slot is free again, so the cap no longer counts it) until a reading CAPTURED AFTER `released_at`
   arrives (refreshed reconciliation: the next plan re-reads fresh quota instead of trusting the estimate) or `SETTLE_MAX_S`
-  passes. The reading time is supplied by the caller (`reading_at`, an epoch); unknown means "not yet reconciled".
+  passes. The reading time is supplied by the caller per row (`reading_at`: an epoch, or a callable `row -> epoch | None`, so
+  each pool is judged by ITS OWN reading's capture time, not the payload's); unknown means "not yet reconciled". Readers apply
+  reconciliation; a write never prunes a settling row early, only `settle_until` does.
 * `consumers` are the full agent ids that actually draw on the pool (`reserve --consumer`, `attach` after launch), so one
   coordinator can prove which consumers hold a pool (`ls --pool P --json`).
 
@@ -28,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import os
 import random
 import time
@@ -43,6 +46,8 @@ MAX_TTL_S = 24 * 3600.0
 SETTLE_MAX_S = 30 * 60.0                          # aiuse refreshes every 15 min; give it two cycles, then stop trusting the estimate
 LOCK_WAIT_S = 10.0
 STATES = ("held", "settling")
+MAX_EPOCH = 1e11                                  # year 5138: anything past it is corrupt, not a timestamp
+Reading = float | Callable[[dict[str, Any]], float | None] | None
 
 
 class LedgerError(Exception):
@@ -65,17 +70,22 @@ def ledger_path() -> Path:
 
 
 def _num(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _epoch(x: Any) -> bool:
+    return _num(x) and 0 <= x < MAX_EPOCH
 
 
 def _valid_row(x: Any) -> bool:
     return (isinstance(x, dict)
             and all(isinstance(x.get(k), str) and x[k] for k in ("id", "pool", "holder", "kind"))
             and x.get("state") in STATES
-            and all(_num(x.get(k)) for k in ("created", "until", "estimate_pct"))
+            and all(_epoch(x.get(k)) for k in ("created", "until"))
+            and _num(x.get("estimate_pct")) and 0 <= x["estimate_pct"] <= 100
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
-            and (x["state"] == "held" or (_num(x.get("released_at")) and _num(x.get("settle_until")))))
+            and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
 
 
 def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
@@ -85,11 +95,11 @@ def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
         text = path.read_text()
     except FileNotFoundError:
         return []
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise LedgerError(f"cannot read {path}: {exc.__class__.__name__}") from exc
     try:
         data = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise LedgerError(f"{path} is not valid JSON ({exc}); move it aside after checking who holds what") from exc
     if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("r"), list):
         raise LedgerError(f"{path} has no schema {SCHEMA} reservation list")
@@ -143,14 +153,20 @@ def is_held(row: dict[str, Any], now: float) -> bool:
     return row["state"] == "held" and row["until"] > now
 
 
-def is_settling(row: dict[str, Any], now: float, reading_at: float | None) -> bool:
+def reconciled(row: dict[str, Any], reading_at: Reading) -> bool:
+    """Was a quota reading of this row's pool captured after the row's release? (None or a None result: unknown, so no.)"""
+    at = reading_at(row) if callable(reading_at) else reading_at
+    return at is not None and at >= row["released_at"]
+
+
+def is_settling(row: dict[str, Any], now: float, reading_at: Reading) -> bool:
     """A released row whose estimate still counts: not yet past SETTLE_MAX_S and no reading captured after the release."""
     if row["state"] != "settling" or row["settle_until"] <= now:
         return False
-    return not (reading_at is not None and reading_at >= row["released_at"])
+    return not reconciled(row, reading_at)
 
 
-def active(rows: list[dict[str, Any]], now: float, reading_at: float | None = None) -> list[dict[str, Any]]:
+def active(rows: list[dict[str, Any]], now: float, reading_at: Reading = None) -> list[dict[str, Any]]:
     """The rows that still matter: held and unexpired, or settling and unreconciled."""
     return [x for x in rows if is_held(x, now) or is_settling(x, now, reading_at)]
 
@@ -159,32 +175,36 @@ def new_id(now: float) -> str:
     return f"fr-{int(now * 1000):x}-{random.randrange(1 << 24):06x}"
 
 
-def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: int, estimate_pct: float,
+def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: int | Callable[[list[dict[str, Any]]], int],
+            estimate_pct: float,
             ttl: float = DEFAULT_TTL_S, repo: str = "", slice_: str = "", consumers: list[str] | None = None,
             kind: str = "frontier", admit: Callable[[list[dict[str, Any]]], str | None] | None = None,
-            now: float | None = None, reading_at: float | None = None,
+            now: float | None = None, reading_at: Reading = None,
             path: Path | None = None) -> dict[str, Any]:
     """Atomically take one frontier slot on `pool`. Under the lock: re-read, prune, refuse when `cap` (or more) held rows already sit
-    on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`), refuse when `admit(active rows)` returns a reason (the
-    headroom check, with every active reservation already subtracted), else record the row and return it. LedgerError: unreadable,
+    on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`; `cap` may be a callable of the counted rows, evaluated
+    inside the lock), refuse when `admit(rows)` returns a reason (the headroom check; `rows` are the held and the UNRECONCILED
+    settling reservations), else record the row and return it. LedgerError: unreadable,
     unlockable or unwritable ledger, nothing recorded. Exactly `cap` of N racing callers win: the check and the write share the lock."""
     path = path or ledger_path()
     if not holder or not pool:
         raise ValueError("pool and holder are required")
-    if not 0 < ttl <= MAX_TTL_S:
+    if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
-    if estimate_pct < 0:
-        raise ValueError("estimate_pct must be >= 0")
+    if not (math.isfinite(estimate_pct) and 0 <= estimate_pct <= 100):
+        raise ValueError("estimate_pct must be a finite percentage in [0, 100]")
     t = time.time() if now is None else now
     names = set(peers) | {pool}
     with _locked(path):
-        keep = active(read_rows(path), t, reading_at)
+        keep = active(read_rows(path), t)                      # a write prunes by expiry only, never by reconciliation
+        counted = [x for x in keep if x["state"] == "held" or not reconciled(x, reading_at)]
+        limit = cap(counted) if callable(cap) else cap
         held = [x for x in keep if x["state"] == "held" and x["pool"] in names]
-        if len(held) >= cap:
+        if len(held) >= limit:
             who = ", ".join(f"{x['holder']} ({x['repo'] or '-'}/{x['slice'] or '-'})" for x in held) or "-"
-            raise Refused(f"cap: {len(held)} frontier reservation(s) held on {pool} (cap {cap}): {who}")
+            raise Refused(f"cap: {len(held)} frontier reservation(s) held on {pool} (cap {limit}): {who}")
         if admit is not None:
-            why = admit(keep)
+            why = admit(counted)
             if why:
                 raise Refused(why)
         row = {"id": new_id(t), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
@@ -195,17 +215,18 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
 
 
 def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | None], *, now: float | None,
-            reading_at: float | None, path: Path | None) -> dict[str, Any] | None:
+            holder: str | None, path: Path | None) -> dict[str, Any] | None:
     """Apply `fn(row, now)` to the active row `rid` under the lock (its result replaces the row; None drops it). Returns the
-    resulting row (or the dropped one), None when `rid` is not active (never recorded, expired, or reconciled)."""
+    resulting row (or the dropped one), None when `rid` is not active (never recorded or expired) or `holder` is given and is not
+    the row's holder (the optional guard against freeing someone else's slot with a pasted id)."""
     path = path or ledger_path()
     t = time.time() if now is None else now
     with _locked(path):
-        keep = active(read_rows(path), t, reading_at)
+        keep = active(read_rows(path), t)
         out: list[dict[str, Any]] = []
         hit: dict[str, Any] | None = None
         for x in keep:
-            if x["id"] == rid:
+            if x["id"] == rid and (holder is None or x["holder"] == holder):
                 hit = fn(dict(x), t)
                 if hit is not None:
                     out.append(hit)
@@ -217,7 +238,7 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
         return hit
 
 
-def release(rid: str, *, unused: bool = False, now: float | None = None, reading_at: float | None = None,
+def release(rid: str, *, unused: bool = False, holder: str | None = None, now: float | None = None,
             path: Path | None = None) -> dict[str, Any] | None:
     """The consumer finished: `held` becomes `settling` (the slot frees, the estimate keeps counting until a reading captured
     after now arrives). Releasing a settling row again changes nothing. `unused=True` (the launch never happened, nothing was
@@ -228,27 +249,29 @@ def release(rid: str, *, unused: bool = False, now: float | None = None, reading
         if row["state"] == "held":
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)
         return row
-    return _mutate(rid, fn, now=now, reading_at=reading_at, path=path)
+    return _mutate(rid, fn, now=now, holder=holder, path=path)
 
 
-def renew(rid: str, ttl: float, *, now: float | None = None, path: Path | None = None) -> dict[str, Any] | None:
+def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,
+          path: Path | None = None) -> dict[str, Any] | None:
     """Push a held row's `until` to now + ttl (never shortening it). None: not an active held reservation."""
-    if not 0 < ttl <= MAX_TTL_S:
+    if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         if row["state"] == "held":
             row["until"] = max(row["until"], t + ttl)
         return row
-    got = _mutate(rid, fn, now=now, reading_at=None, path=path)
+    got = _mutate(rid, fn, now=now, holder=holder, path=path)
     return got if got is not None and got["state"] == "held" else None
 
 
-def attach(rid: str, consumers: list[str], *, now: float | None = None, path: Path | None = None) -> dict[str, Any] | None:
+def attach(rid: str, consumers: list[str], *, holder: str | None = None, now: float | None = None,
+           path: Path | None = None) -> dict[str, Any] | None:
     """Record the consumer agent id(s) once they exist (the launch comes after the reservation). None: not active."""
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         row["consumers"] = sorted(set(row["consumers"]) | set(consumers))
         return row
-    return _mutate(rid, fn, now=now, reading_at=None, path=path)
+    return _mutate(rid, fn, now=now, holder=holder, path=path)
 
 
 @dataclass
@@ -258,7 +281,7 @@ class View:
     error: str | None = None
 
 
-def view(*, now: float | None = None, reading_at: float | None = None, path: Path | None = None) -> View:
+def view(*, now: float | None = None, reading_at: Reading = None, path: Path | None = None) -> View:
     """An unlocked read (writers replace the file atomically, so a reader sees one whole version). Never raises."""
     t = time.time() if now is None else now
     try:
@@ -267,6 +290,6 @@ def view(*, now: float | None = None, reading_at: float | None = None, path: Pat
         return View([], str(exc))
 
 
-def unsettled(rows: list[dict[str, Any]], now: float, reading_at: float | None) -> bool:
+def unsettled(rows: list[dict[str, Any]], now: float, reading_at: Reading) -> bool:
     """Is some released row still waiting for a reading captured after its release? (`plan` then re-reads fresh quota.)"""
     return any(is_settling(x, now, reading_at) for x in rows)

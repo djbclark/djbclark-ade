@@ -279,8 +279,7 @@ def test_cli_plan_skips_a_pool_another_lead_reserved_and_names_none_when_alone(c
 
 
 def test_cli_a_released_estimate_holds_headroom_until_a_fresher_reading(cli, path):
-    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0})
-    cli.state["age"] = 600.0                                                  # captured 10 minutes ago
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 600.0})      # codex's reading was captured 10 minutes ago
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "30", "--json")
     assert rc == 0
     assert cli("release", json.loads(out)["id"])[0] == 0                      # released now, after that reading was captured
@@ -288,9 +287,20 @@ def test_cli_a_released_estimate_holds_headroom_until_a_fresher_reading(cli, pat
     assert rc == 75 and "headroom" in err                                     # 80 - 30 = 50 left: under the 60% frontier estimate floor
     rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
     assert json.loads(out)["slices"][0]["service"] != "codex"
-    cli.state["age"] = 0.0                                                    # a reading captured after the release: reconciled
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 0.0})  # a reading of codex captured after the release
     rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
     assert rc == 0, err
+
+
+def test_cli_another_pools_fresh_reading_does_not_reconcile_a_stale_codex_row(cli):
+    """Adversary MED-1: the payload can be fresh while one pool's own row is old; each release is judged by its OWN pool's reading."""
+    cli.state["age"] = 0.0
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 900.0}, claude={"remaining": 90.0, "age_s": 0.0})
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "30", "--json")
+    assert rc == 0 and cli("release", json.loads(out)["id"])[0] == 0
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 75
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0})                # no per-pool age at all: unknown, never reconciled
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 75
 
 
 def test_cli_plan_rereads_quota_past_the_memo_when_a_release_is_unsettled(cli):
@@ -326,3 +336,71 @@ def test_cli_usage_errors(cli):
     assert cli("reserve", "--kinds", "code", "--pool", "codex", "--holder", "A")[0] == 2
     assert cli("reserve", "--kinds", "frontier", "--pool", "nope", "--holder", "A")[0] == 2
     assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A", "--ttl", "0")[0] == 2
+
+
+def test_cli_holder_guard_on_release_renew_attach(cli):
+    rid = json.loads(cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")[1])["id"]     # holder ME
+    for verb in (("release",), ("renew",), ("attach", "--consumer", "c")):
+        assert cli(*verb[:1], rid, *verb[1:], "--holder", "OTHER")[0] == 66
+    assert cli("release", rid, "--holder", "ME")[0] == 0
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-1", "101", "500"])
+def test_cli_estimate_must_be_a_finite_percentage(cli, bad):
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A", "--estimate", bad)[0] == 2
+
+
+# -- hostile or damaged ledger contents (adversary MED-2, LOW-1) ----------------------------------------------------
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -5.0, 150.0])
+def test_reserve_refuses_a_non_finite_or_out_of_range_estimate(path, bad):
+    with pytest.raises(ValueError, match="percentage"):
+        take(path, estimate_pct=bad)
+
+
+def test_rows_with_a_hostile_estimate_or_timestamp_fail_closed(path):
+    good = take(path)
+    for field, value in (("estimate_pct", -10), ("estimate_pct", 1e9), ("until", 1e300), ("created", -1), ("until", "x")):
+        path.write_text(json.dumps({"schema": 1, "r": [{**good, field: value}]}))
+        with pytest.raises(led.LedgerError, match="schema"):
+            led.read_rows(path)
+    path.write_text('{"schema": 1, "r": [{"id": "x", "estimate_pct": NaN}]}')
+    with pytest.raises(led.LedgerError):
+        led.read_rows(path)
+
+
+def test_undecodable_and_deeply_nested_files_are_ledger_errors_not_tracebacks(path):
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(led.LedgerError):
+        led.read_rows(path)
+    path.write_text("[" * 200000)
+    with pytest.raises(led.LedgerError):
+        led.read_rows(path)
+
+
+def test_a_write_never_prunes_a_reconciled_settling_row_early(path):
+    """Adversary MED-1, second half: a reading that reconciles one caller's view must not delete the row for everyone."""
+    row = take(path)
+    led.release(row["id"], now=T0 + 10, path=path)
+    take(path, holder="B", pool="claude", now=T0 + 20, reading_at=T0 + 15)         # a reader that sees it reconciled writes
+    assert [x["state"] for x in led.read_rows(path)] == ["settling", "held"]       # still there for a caller with an older reading
+    assert led.view(now=T0 + 21, reading_at=T0 + 5, path=path).rows[0]["state"] == "settling"
+
+
+def test_the_cap_may_be_a_callable_of_the_counted_rows_and_admit_sees_only_unreconciled_rows(path):
+    row = take(path, cap=1)
+    led.release(row["id"], now=T0 + 10, path=path)
+    seen = []
+    take(path, holder="B", cap=lambda rows: seen.append([x["id"] for x in rows]) or 1, reading_at=lambda r: T0 + 50, now=T0 + 60,
+         admit=lambda rows: seen.append(("admit", [x["id"] for x in rows])))
+    assert seen == [[], ("admit", [])]                                              # reconciled: neither the cap nor admit counts it
+
+
+def test_release_renew_attach_with_the_wrong_holder_change_nothing(path):
+    row = take(path)
+    assert led.release(row["id"], holder="B", path=path, now=T0 + 1) is None
+    assert led.renew(row["id"], 60, holder="B", path=path, now=T0 + 1) is None
+    assert led.attach(row["id"], ["x"], holder="B", path=path, now=T0 + 1) is None
+    assert led.read_rows(path)[0] == row
+    assert led.release(row["id"], holder="A", path=path, now=T0 + 1)["state"] == "settling"
