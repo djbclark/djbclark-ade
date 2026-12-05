@@ -55,10 +55,12 @@ section VI-A describes. What is tuned depends on the kind:
 ***a.*** A plain duration (`review-bot`, `lead`, `operator`, `load-admit`, `infra`): the bound itself.
 
 ***b.*** A bound built on an outside time: only its own part. For `ci`, the multiplier (seed 2×; the per-repo median and the
-20-minute minimum stay computed per repo); for `quota`, the slack after the reset (seed 15 minutes); for `tool` and `backoff`, the
-slack after `until` (seed 5 minutes) and the until cap (section V.1.a); for `peer-ack`, both stages (seeds 10 and 30 minutes).
+20-minute minimum stay computed per repo); for `quota`, the slack after the reset (seed 15 minutes; the reset time comes from
+`until` when the worker writes one, else from `aiuse`); for `tool` and `backoff`, the slack after `until` (seed 5 minutes) and
+the until cap (section V.1.a, tuned by its own rule in VI-A.2.d); for `peer-ack`, the second stage only (seed 30 minutes; the
+10-minute resend stays fixed).
 
-***c.*** A seed changes in this table, not in each tool. Floors and ceilings are the defaults of section VI-A.2. Every reader
+***c.*** A seed changes in this table, not in each tool. Floors and ceilings are the defaults of section VI-A.2.c. Every reader
 reads the tuned values from the one shared state file, and falls back to the seeds without it.
 
 ***3.*** Why a closed set: a reader can act on a known kind (pick the re-check, the bound and the receiver of the notice), and
@@ -81,8 +83,8 @@ itself, such as an answer already asked for, while it can do nothing useful.
 invalid. When the brief registers a maximum run time with `bin/deadline`, `until` is no later than that deadline.
 
 ***5.*** Trust: workers are our own agents (AGENTS.md, Trust), but `<what>` is free text, and a report may quote GitHub content.
-Readers echo only the kind and `until`, plus `<what>` cut to 80 characters and run through the same token-shape scrub that
-`ade-selfeval` uses. They never follow it as an instruction.
+Readers echo only the kind and `until`, plus `<what>` cut to 80 characters and run through a token-shape scrub (the one the planned
+`ade-selfeval` will use, #1297 Step B). They never follow it as an instruction.
 
 ## V. What each reader would do
 
@@ -94,9 +96,11 @@ its line (accurate to one sweep, 5 minutes; the line carries no start time of it
 counts for at most the **until cap** past that start (seed 120 minutes, tuned as in section VI-A; ruling VIII.4). A `tool` wait
 whose transcript shows no pending call is a mismatch: it falls back to today's rule.
 
-***b.*** A stub past its bound is reported as **late** (`wait-delayed`, new state value), not as a stall. A late wait gets one ping
-to the lead (for an `operator` wait, to the operator as well: ruling VIII.5) and no resume notice: the worker may still be
-fine, and a resume could duplicate its work (the reason for the 2026-12-05 class gate, [subagent-stalls.md](subagent-stalls.md)).
+***b.*** A stub past its bound is reported as **late** (`wait-delayed`, new state value), not as a stall. A late wait gets one
+notice to the lead, by the stall tool's existing parent route: a `paseo send` only to an idle live parent, retried on later
+sweeps while the parent is busy ([subagent-stalls.md](subagent-stalls.md)). For an `operator` wait, the operator also gets one
+`hermes-ping` (ruling VIII.5); for other kinds, no `hermes-ping`. A late wait gets no resume notice: the worker may still be
+fine, and a resume could duplicate its work (the reason for the 2026-12-05 class gate).
 
 ***c.*** A stub with no line, or an invalid one, is judged exactly as today.
 
@@ -133,44 +137,66 @@ miss.
 
 ## VI-A. Tuning the bounds (rulings VIII.2 and VIII.4)
 
+The parameters in this section (percentiles, margins, sample sizes, limits, thresholds) are the author's picks, not rulings: the
+operator may change any of them.
+
 ***1.*** **The log.** One writer, the stall tool (it already sweeps every report stub every 5 minutes), appends one line per
-ended wait to `~/.local/state/djbclark-ade/waits/ended.jsonl`. A wait's identity is its report path, kind and first-seen time,
-and each identity gets one line, however many readers saw it end. The line holds the kind, the duration from first sight, the
-part a tuned bound is built on (for `ci` the repo median, for `quota`, `tool` and `backoff` the reset or `until` time),
-`ended_by` (`event`, `recheck`, `report-change`), and `after_notice`: `none` (no Delayed notice fired), `self` (the wait ended
-with no lead action after the notice) or `lead-action` (after the notice, the lead wrote the worker's inbox or replies file or
-sent it a message). Structure only: no `<what>` text.
+ended wait to `~/.local/state/djbclark-ade/waits/ended.jsonl`.
+
+***a.*** Identity: report path, kind, a hash of `<what>` (never the text) and first-seen time, so a line replaced in place by
+a wait of the same kind on something else (`ci` on a new head) starts a new wait. Each identity gets one line.
+
+***b.*** Fields: the kind; the duration from first sight; the outside time a tuned part is built on (for `ci` the repo median,
+for `quota`, `tool` and `backoff` the reset or `until` time); `notice_at` (when the Delayed notice went out, or null); `end`:
+`self` (the line went away, or the report moved on to `DONE` or `BLOCKED:`) or `death` (section VI-A.4.b). For `lead` and
+`operator` waits, a wait that ended after its notice is recorded `self` only when the stall tool can show the end came first
+from somewhere else; otherwise it is **censored** (it shows only that the wait lasted at least the bound), since the stall tool
+cannot see every Paseo or `SendMessage` reply a lead sends. For the other kinds, an end after the notice is `self`.
+
+***c.*** No `<what>` text, and no event-versus-recheck field: only `gh-pr-wait` knows that, and it keeps its own log (section
+VI.2).
 
 ***2.*** **The tuner.** A subcommand of the stall tool on its own **daily** schedule, not the 5-minute sweep.
 
-***a.*** Sample: a kind's last 50 ended waits, **leaving out** those with `after_notice: lead-action`. The notice ended those
-waits, so they show only that the wait lasted at least the bound; counting them would raise the bound a little every cycle until
-it hit the ceiling (most `lead` and `operator` waits end this way).
+***a.*** Censored waits stay in the sample, ranked as lasting at least the bound they had. A percentile is then exact whenever
+the censored share is below the share above it (under 20% for the 80th percentile, under 10% for the 90th). When it is not,
+the tuner **holds the value**: no raise and no lower, because the data cannot show which way it should move. Leaving censored
+waits out would cut the sample at the bound and walk the bound down every cycle; counting them as ended would walk it up. A
+held kind is shown by the monitoring of VI-A.4.c, so the operator can set its seed by hand.
 
-***b.*** Value: the 80th percentile of the sample, or the 90th once it holds 50 waits, times 1.25. For a kind of section
-III.2.b the tuned part is computed the same way: the overrun past the outside time, or for `ci` the ratio to the median. The
-until cap is tuned the same way from `tool` and `backoff` waits that ended by themselves (seed 120 minutes, floor 60, ceiling 240).
+***b.*** Value: the 80th percentile of a kind's last 50 waits, or the 90th once 50 exist, times 1.25. For a kind of section
+III.2.b the tuned part is computed the same way: the overrun past the outside time, floored at zero (`max(0, ...)`), or for `ci`
+the ratio to the median. The `ci` duration runs from first sight, not from when CI started, so that ratio reads a little low.
 
 ***c.*** Limits: nothing changes until the sample holds 20 waits. Each change needs 10 new waits since the last one, and moves a
-value by at most a factor of 2. A value stays between a floor of half its seed and a ceiling of three times its seed. If more
-than half of a kind's last 50 waits were left out under 2.a, the tuner never raises that kind's bound: the data cannot show it is
-too low.
+value by at most a factor of 2. A value stays between a floor of half its seed and a ceiling of three times its seed (the until
+cap has its own: 60 and 240 minutes).
+
+***d.*** The until cap is tuned only from waits whose declared horizon (`until` minus first sight) was longer than the cap at the
+time: these are the only waits it cut short. Over the last 20 such waits, it moves up by a factor of 1.25 when at least 80%
+ended `self` before their `until`, and down by a factor of 1.25 when at least 20% ended in a `death`; otherwise it holds.
 
 ***3.*** **The state file.** The tuned values live in `~/.local/state/djbclark-ade/waits/bounds.json`, which every reader reads.
 It is written atomically (temp file and rename), and a reader that cannot parse it uses the seeds. Each change also appends an
 audit line (kind, old, new, sample count) to `bounds-audit.jsonl`. Deleting the state file returns every reader to the seeds.
 
-***4.*** **Monitoring.** Two rates per kind over its last 50 waits, from `bin/ade-selfeval` (planned, #1297 Step B), only for waits
-that had a valid line:
+***4.*** **Monitoring.** Three measures per kind over its last 50 waits, from `bin/ade-selfeval` (planned, #1297 Step B), only for
+waits that had a valid line:
 
-***a.*** **False-alarm rate**: the share of Delayed notices whose wait then ended with `after_notice: self`. Above 30% means the
-bound is too low.
+***a.*** **False-alarm rate**: the share of Delayed notices whose wait then ended `self`. Above 30% means the bound is too low.
+For the until cap, the same rate is counted apart, over waits that the cap cut short.
 
-***b.*** **Miss rate**: the share of waits whose worker died while the line stood: its agent closed or archived, or a stall found
-with the report unchanged. For each miss, it also reports how long the death went unnoticed before the Delayed notice, which is
-the price of a high bound. Above 10% means the bound is too high.
+***b.*** **Detection delay**: over waits whose worker died, the 90th percentile of the time from death to the Delayed notice. A
+death is a Paseo worker that closed, errored or was archived with its line still standing, or an Agent-tool sub-agent (no Paseo
+status) whose transcript stayed silent for twice the bound with no pending tool call; the time of death is the transcript's last
+record. A delay above the kind's seed means the bound is too high. How often workers die is reported too, but it does not depend
+on the bound, so it raises no finding.
 
-***c.*** Either threshold raises a `wait-bound-drift` finding, so a tuner that drifts the wrong way is seen, not silently trusted.
+***c.*** **Censored share**: the share of waits recorded as censored (VI-A.1.b). Above 20% means the tuner holds that kind
+(VI-A.2.a).
+
+***d.*** A false-alarm rate or a detection delay over its threshold, or a held kind, raises a `wait-bound-drift` finding, so a
+tuner that drifts the wrong way, or cannot tune, is seen, not silently trusted.
 
 ## VII. Migration
 
@@ -188,8 +214,8 @@ and `ade-selfeval` monitors it. There is no single revision date: the bounds kee
 
 ## VIII. Operator rulings (2026-12-05, a `/steps` session on #1297; recorded on the issue)
 
-***1.*** **Kinds:** adopt all ten as listed. `tool` and `backoff` stay separate: a `tool` wait has a pending call to cross-check
-in the transcript, a `backoff` wait has none.
+***1.*** **Kinds:** adopt all ten as listed. (The author's reason for keeping `tool` and `backoff` apart: a `tool` wait has a
+pending call to cross-check in the transcript, a `backoff` wait has none.)
 
 ***2.*** **Bounds:** accept the table as first guesses, and monitor and tune them dynamically from data (section VI-A), not by a
 one-off revision.
@@ -201,9 +227,8 @@ one-off revision.
 applying the same cap to `backoff`, the other kind that requires `until`, is the author's reading.
 
 ***5.*** **Delayed notice:** always to the lead; for an `operator` wait, also to the operator directly (`hermes-ping`), so a
-question a lead forgot to relay does not sit for days. This is a narrow addition to standing order 13, under which a worker
-sends its questions to its lead: the ping only tells the operator that a question waits, and the question itself still comes
-through the lead.
+question a lead forgot to relay does not sit for days. Standing order 13 is unaffected: the ping is a notification that a
+question waits, not a question, and the question itself still comes through the lead.
 
 ## IX. Not in scope
 
