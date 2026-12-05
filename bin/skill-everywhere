@@ -545,6 +545,9 @@ copy_target() {  # copy_target <dir>; uses $bin $name $src $mode $dry
 }
 
 rc=0
+for name in "$@"; do  # explicit names get the same check as --all names: `./graft` must not dodge the self-managed list
+  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "error: unsafe skill name: $name" >&2; exit 2; }
+done
 paseo_named=0  # `--remove paseo` names the paseo step explicitly
 # Skill links can be healthy while Codex's shared instructions point at a
 # retired home-agents.md location. Report that separately in read-only checks.
@@ -592,7 +595,10 @@ for name in "$@"; do
     # ~/.gemini/skills/graft; `graft` rewrites it on every init or version bump). Such a target is left to the tool,
     # and a link of ours already there is removed.
     if [[ " $self_managed " == *" $bin:$name "* ]]; then
-      if [[ -L $link && "$(grealpath "$link" 2>/dev/null)" == "$(grealpath "$src" 2>/dev/null)" ]]; then
+      # Ours only when both paths resolve (two failed resolutions are both empty and must not compare equal).
+      lreal=""; sreal=""
+      if [[ -L $link ]]; then lreal=$(grealpath -- "$link" 2>/dev/null) || lreal=""; sreal=$(grealpath -- "$src" 2>/dev/null) || sreal=""; fi
+      if [[ -L $link && -n $lreal && $lreal == "$sreal" ]]; then
         if [[ $mode == check ]]; then
           printf '  %-13s linked, but %s rewrites it in place (run without --check to unlink)\n' "$bin" "$name"
           if ((all)); then rc=1; fi
@@ -600,6 +606,12 @@ for name in "$@"; do
           act "unlink $link ($name rewrites it in place)" rm "$link"
           ((dry)) || { _ledger_del_entry link "$link"; printf '  %-13s unlinked (%s rewrites it in place)\n' "$bin" "$name"; }
         fi
+      elif [[ -L $link ]]; then
+        # Not ours, so never removed here; but the tool writes through any symlink, so it is a gap to report.
+        printf '  %-13s other link -> %s (%s rewrites through it; left alone)\n' "$bin" "$(greadlink "$link")" "$name"
+        if [[ $mode == check ]]; then
+          if ((all)); then rc=1; fi
+        else echo "warning: $link is a symlink that $name rewrites through; left alone" >&2; fi
       else printf '  %-13s self-managed by %s; not linked\n' "$bin" "$name"; fi
       continue
     fi

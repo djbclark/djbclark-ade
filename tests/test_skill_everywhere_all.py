@@ -1623,3 +1623,53 @@ def test_global_hygiene_flags_and_migrates_collie_materialize_and_dangling_bg(ca
     assert not gemini_file.is_symlink() and gemini_file.read_text() == "# custom user rules\n"
     assert run(catalog, "--check", "--all").returncode == 0
 
+
+
+def _gemini_setup(catalog):
+    home, public, _, env = catalog
+    source = skill(public, "graft")
+    skill(public, "steps")
+    gemini = home / ".gemini" / "skills"
+    gemini.mkdir(parents=True)
+    return home, public, source, gemini, (*catalog[:3], dict(env, SKILL_EVERYWHERE_ONLY="gemini"))
+
+
+def test_graft_dry_run_and_remove_on_our_gemini_link(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    (gemini / "graft").symlink_to(source, target_is_directory=True)
+    dry = run(gc, "--dry-run", "graft")
+    assert dry.returncode == 0 and (gemini / "graft").is_symlink()
+    removed = run(gc, "--remove", "graft")
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not (gemini / "graft").is_symlink() and (source / "SKILL.md").is_file()
+    (gemini / "graft").mkdir()
+    assert run(gc, "--remove", "graft").returncode == 0 and (gemini / "graft").is_dir()
+
+
+def test_graft_other_symlinks_in_gemini_are_gaps_and_never_removed(catalog, tmp_path):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    other = skill(tmp_path, "otherskill")
+    for target in (public / "steps", other, tmp_path / "nowhere" / "graft"):  # another skill, another checkout, dangling
+        link = gemini / "graft"
+        link.symlink_to(target, target_is_directory=True)
+        checked = run(gc, "--check", "--all")
+        assert checked.returncode == 1 and "rewrites through it" in checked.stdout, checked.stdout
+        applied = run(gc, "--all")
+        assert applied.returncode == 0 and link.is_symlink() and link.readlink() == target
+        assert "rewrites through" in applied.stderr
+        link.unlink()
+
+
+def test_graft_is_still_linked_into_other_targets(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    applied = run(catalog, "--all")  # SKILL_EVERYWHERE_ONLY=codex
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert (home / ".agents" / "skills" / "graft").readlink() == source
+    assert not (gemini / "graft").exists()
+
+
+@pytest.mark.parametrize("name", ["./graft", "graft/", "../graft", ".graft"])
+def test_explicit_names_must_be_safe(catalog, name):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    result = run(gc, name)
+    assert result.returncode == 2 and not (gemini / "graft").exists() and not (gemini / "graft").is_symlink()

@@ -2228,3 +2228,13 @@ def test_libexec_copy_check_behind_new_upstream_reports_missing(env):
     row = json.loads(r.stdout)["libexec_copies"]["mcp-lazy"]
     assert row["state"] == "missing"
     assert not (env.home / ".local" / "libexec" / "ade" / "mcp-lazy").exists()
+
+
+def test_self_managed_skill_states_are_classified_not_stuck():
+    """skill-everywhere's graft/gemini rows: self-managed is ok, our link a tool rewrites is fixable (link mode unlinks it)."""
+    mod = load_module()
+    assert mod.classify("self-managed by graft; not linked") == "ok"
+    assert mod.classify("linked, but graft rewrites it in place (run without --check to unlink)") == "fixable"
+    assert mod.classify("other link -> /x/graft (graft rewrites through it; left alone)") == "stuck"
+    rows = mod.parse_skill_check("== graft\n  gemini        self-managed by graft; not linked\n")
+    assert rows == [("graft", "gemini", "self-managed by graft; not linked")]
