@@ -175,7 +175,6 @@ def outward_write(argv: list[str]) -> dict | None:
     if not lead or lead[0][1] not in ("pr", "issue", "api"):
         return None
     idx, sub = lead[0]
-    _, pre_flags = _split(argv[:idx], ITEM_VALUE_FLAGS)
     if sub == "api":
         pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
         method = next((v.lstrip("=") for f, v in reversed(flags) if f in ("-X", "--method")), None)
@@ -192,11 +191,12 @@ def outward_write(argv: list[str]) -> dict | None:
         return None
     vidx, verb = verb_at[0]
     rest = argv[idx + 1:]
-    # The leaf command then parses every word but the verb with its own flags (`gh pr --squash 5 merge` merges #5), and a short flag
-    # can be a switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split with the verb's set.
-    pos, flags = _split(rest[:vidx] + rest[vidx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, verb), frozenset()))
+    # The leaf command then parses every word but the group and the verb with its own flags, those before the group too
+    # (`gh pr --squash 5 merge` and `gh --squash 5 pr merge` both merge #5; CodeRabbit on PR 1343), and a short flag can be a
+    # switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split with the verb's set.
+    pos, flags = _split(argv[:idx] + rest[:vidx] + rest[vidx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, verb), frozenset()))
     pos = [verb, *pos]
-    repo = next((v for f, v in reversed(pre_flags + flags) if f in ("-R", "--repo")), None)
+    repo = next((v for f, v in reversed(flags) if f in ("-R", "--repo")), None)
     target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
     return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}
 

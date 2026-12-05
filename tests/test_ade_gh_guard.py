@@ -671,6 +671,7 @@ def test_a_ctrl_c_raised_from_inside_the_block_call_still_restores_the_callers_m
     (["pr", "--squash", "5", "merge"], "merge"),
     (["pr", "-d", "5", "merge"], "merge"),
     (["issue", "--edit-last", "5", "comment"], "comment"),
+    (["--squash", "5", "pr", "merge"], "merge"),
 ])
 def test_a_switch_before_the_verb_does_not_hide_a_write_from_the_audit(world, args, verb):
     """Adversary review of the #1323 fix: cobra takes any flag before the verb as taking the next word, so `gh pr --squash 5 merge`
