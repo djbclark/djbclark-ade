@@ -5,3 +5,7 @@
 ### Changed
 
 - The send guard's refusals about a dead repo lead (an archived lead, and `enrolled authority unavailable; no local fallback`) and `ade-lead-of REPO` now name the target's state (archived, closed, gone) and the repo, and print the exact `ade-lead-of ensure REPO` command, instead of a dead end; `discover_live_candidates` no longer counts a closed or errored agent as a live lead. Docs: `docs/archived-send-guard.md`, `docs/self-session.md`, `docs/orchestration-practices.md`, `skills/self-handoff`. (#PR)
+
+### Fixed
+
+- The send guard no longer refuses `enrolled authority unavailable; no local fallback` for an enrolled lead whose owner lives on another host (the local inspect said not found): such an owner is the authoritative redirect target, a closed but not archived owner always passes, an archived enrolled owner honours `ADE_ALLOW_ARCHIVED_SEND=<its full id>` written before `paseo` in the command (the enrolled path used to drop it), and a real authority failure still refuses and now names its code. `docs/archived-send-guard.md` says where the override is read. (#PR)

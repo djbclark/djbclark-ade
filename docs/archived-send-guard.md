@@ -156,6 +156,27 @@ must reach it (the 2026-11-29 QA soak drained the bigmac owner and the guard the
 record without a usable owner id, a read error or a generation mismatch refuses with `enrolled authority unavailable; no local
 fallback`, never a legacy pass. `current_role` stays active-only for lead succession and `ade-revive`.
 
+**Closed is a resting state; an owner on another host is not a failure (2026-12-05).** The enrolled branch used to refuse with
+`enrolled authority unavailable; no local fallback` whenever it could not `paseo agent inspect` the role's owner, which includes
+the common case where the owner lives on another host (`lead_paseo` and `lead_djbclark-ade` are owned by vps-hub agents; every
+old local lead of those roles is an alias, so a send to it read the role, redirected to the remote owner and then failed the local
+inspect with not-found). Now: (1) an owner Paseo does not know here (`LookupError`) is **redirected to** (or passed, when it is the
+target) as the authoritative owner, state unchecked; the send itself reports a wrong host. (2) A `closed` but not archived owner
+reads `Archived: false` and passes or redirects as always: a send resumes it, no override needed. (3) An **archived** enrolled owner
+is refused unless the command carries `ADE_ALLOW_ARCHIVED_SEND=<the owner's full id>` and the send is addressed to that owner
+itself (an alias is replaced, so the override still never beats a redirect: send to the owner instead, the refusal says so).
+(4) A role the broker cannot read, a generation mismatch, a retired or non-active role, a missing owner id or any inspect error
+other than not-found still refuses with `enrolled authority unavailable; no local fallback`, now followed by the coordination
+error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.
+
+**Where to set the override.** The Claude hook is a PreToolUse hook: it sees the tool call (the command text), not the
+environment the command will run in, so it deliberately reads `ADE_ALLOW_ARCHIVED_SEND=<id>` (and `ADE_ALLOW_REPLACED_SEND=<id>`)
+**only as an assignment written before `paseo` in the same simple command**: `ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`
+or `env ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`. A prior `export ADE_ALLOW_ARCHIVED_SEND=<id>;` in a separate command, the
+shell's own environment and the MCP `send_agent_prompt` tool are never seen by the hook. The PATH shim (`libexec/agent-bin/paseo`,
+`bin/ade-paseo-guard`) and in-repo senders read their own process environment, so the same prefix works there too. Before this
+fix the prefix reached the hook intact and `guard()` dropped it on the enrolled path, which is why it appeared to do nothing.
+
 Trade-offs of reaching a draining owner (adversary review, 2026-11-29; all fail closed or best-effort, none reaches a stale
 or replaced agent): (a) any sender's message (completion notices, deadline wakes, peer sends) can now start a turn on a
 draining owner, so a controlled `ade-coord handoff transfer` can find the predecessor busy and refuse with

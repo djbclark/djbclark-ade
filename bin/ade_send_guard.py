@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -430,19 +431,34 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send", **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
-    (`log_override`, `log_resume`)."""
+    (`log_override`, `log_resume`). An enrolled role's owner unknown to this Paseo (another host) is the authoritative target, not a
+    failure; an archived enrolled owner honours ADE_ALLOW_ARCHIVED_SEND=<its id> (docs/archived-send-guard.md, 2026-12-05)."""
     env = os.environ if env is None else env
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
+    allow = env.get(ALLOW_ENV) or False
     try:
         enrolled = message_owner(target)
         if enrolled is not None:
-            record = paseo_inspect(paseo, env=env)(enrolled)
+            try:
+                record = paseo_inspect(paseo, env=env)(enrolled)
+            except LookupError:
+                record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
+            if record is None:
+                # The authority itself was read: the owner is authoritative. A closed or remote lead is a resting state, not an
+                # authority failure (2026-12-05: every send to an alias of a vps-hub lead refused as "authority unavailable").
+                return Decision(REDIRECT if enrolled != target else PASS, enrolled,
+                                "authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
             if record.get("Archived") is not False:
-                return Decision(REFUSE, target, "enrolled owner is archived or unavailable")
+                if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too
+                    return Decision(PASS, target, f"{enrolled} is the enrolled role owner and is archived: resumed on {ALLOW_ENV}")
+                return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
+                                f"run it. To resume it on purpose, send to {enrolled} itself with {ALLOW_ENV}={enrolled} written in "
+                                "the same command before `paseo`")
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
-    except Exception:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
+    except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
-        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + _dead_lead_note(target, paseo, env, kw))
+        code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
+        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
     inspect_fn = paseo_inspect(paseo, env=env)
     if "find_candidates" not in kw:
@@ -455,7 +471,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             home=kw.get("home"),
             env=env,
         )
-    d = decide(target, inspect_fn, allow_archived=env.get(ALLOW_ENV) or False,
+    d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
     if d.replaced_by:
         log_override(d, log_path, source)
