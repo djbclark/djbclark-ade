@@ -423,10 +423,17 @@ def _backtick_bodies(text: str) -> list[str]:
 
 
 def words(stage: str) -> list[str]:
-    """A stage's words; `$(`, backticks and `(` start a command, so they split too, and so does a `{` that starts a word (a
-    brace group). A `{` glued to a word (`--replace={}`, `-i{}`, `A={}`, `${x}`) is part of that word: splitting it there
-    left `}` as the "command" of `xargs --replace={} open {}` and hid the `open` (adversary PR 2 round 10)."""
-    return [w for w in re.split(r"\s+|\$\(|`|\(|(?<![^\s(`;&|)])\{", stage) if w]
+    """A stage's words; `$(`, backticks, `(` and `{` start a command, so they split too. Only an option word (`--replace={}`,
+    `-i{}`) or an assignment (`A={}`) keeps a glued brace: splitting there left `}` as the "command" of `xargs --replace={} open
+    {}` and hid the `open` (adversary PR 2 round 10). Any other word still splits, so `open{,}` (the shell runs `open open`)
+    reads as `open`."""
+    out: list[str] = []
+    for word in re.split(r"\s+|\$\(|`|\(", stage):
+        if word.startswith("-") or re.match(r"\w+=", word):
+            out.append(word)
+        else:
+            out.extend(part for part in word.split("{") if part)
+    return [w for w in out if w]
 
 
 def _skip_xargs_opts(w: list[str]) -> list[str]:
@@ -2158,7 +2165,7 @@ def _rg_equivalent(cmd: str) -> str | None:
                 prefix = "--" + name + eq
                 if not eq and name in ("recursive", "extended-regexp"):
                     continue
-                if eq and name in ("include", "exclude", "exclude-dir"):
+                if eq and name in ("include", "exclude-dir"):      # not --exclude: rg's `!G` also prunes a directory named G, grep's skips files only
                     glob = _rg_glob(r[len(prefix):], name != "include")
                     if glob is None or (name == "exclude-dir" and "/" in glob[1:-1]):
                         return None                          # grep matches a slash pattern against the name only; rg reads it as a path

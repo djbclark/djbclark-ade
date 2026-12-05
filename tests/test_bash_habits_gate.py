@@ -2229,7 +2229,7 @@ def test_open_without_an_executable_open_clean_denies_with_the_home_path(gtools_
     ("grep --recursive --include='*.py' foo src", "rg -g '*.py' foo src"),
     ("grep -rn --include=*.py foo src", "rg -n -g '*.py' foo src"),
     ("grep -rn --exclude-dir=node_modules foo .", "rg -n -g '!node_modules/' foo ."),         # directory-only: a FILE of that name is still searched
-    ("grep -r --exclude='*.log' foo .", "rg -g '!*.log' foo ."),
+    ("grep -r --exclude-dir='*.log' foo .", "rg -g '!*.log/' foo ."),
     ("grep -r --exclude-dir=\"a b\" foo .", "rg -g '!a b/' foo ."),
     ("ggrep -rL foo src", "rg --files-without-match foo src"),        # grep -L is files-without-match; rg -L means --follow
     ("grep -rh foo src", "rg --no-filename foo src"),                  # grep -h is no-filename; rg -h is help
@@ -2871,7 +2871,7 @@ def test_xargs_behind_a_timeout_wrapper_has_its_gnu_options_seen(gtools_path):
 
 @pytest.mark.parametrize("command, corrected", [
     ("ggrep -r --exclude-dir=cache needle src", "rg -g '!cache/' needle src"),         # a FILE named cache is still searched
-    ("ggrep -r --exclude=cache needle src", "rg -g '!cache' needle src"),               # --exclude is for files
+    ("ggrep -r --exclude=cache needle src", None),                                      # rg cannot skip files only: a directory `cache` would be pruned too
     ("ggrep -r --exclude-dir=a/b needle src", None),                                    # grep and rg read a slash differently
     ("ggrep -r --exclude-dir='*.d' needle src", "rg -g '!*.d/' needle src"),
 ])
@@ -2881,3 +2881,17 @@ def test_rg_hint_exclude_dir_is_directory_only(command, corrected):
         assert "Corrected grep stage" not in reason
     else:
         assert "Corrected grep stage: " + corrected + " " in reason
+
+
+# Round 13: brace expansion in the command word, and --exclude
+@pytest.mark.parametrize("command", ["open{,} .", "/usr/bin/open{,} .", "echo a; open{,} -a Foo", "xargs open{,}"])
+def test_a_brace_expansion_of_open_is_still_denied(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "open-clean" in out and "NOTHING in this command ran" in out, out
+
+
+def test_words_splits_a_glued_brace_except_in_options_and_assignments():
+    gate = _load_gate()
+    assert gate.words("open{,} .") == ["open", ",}", "."]
+    assert gate.words("xargs --replace={} open {}") == ["xargs", "--replace={}", "open", "}"]
+    assert gate.words("A={} open x") == ["A={}", "open", "x"]
