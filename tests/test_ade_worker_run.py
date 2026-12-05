@@ -3914,3 +3914,13 @@ def test_rename_main_never_takes_a_herdr_lead(env, monkeypatch):
     log = _fake_xmsg(env, monkeypatch)
     r = env.run("rename-main", "--lead", "herdr")
     assert r.returncode == 1 and "full agent id" in r.stderr and not log.exists()
+
+
+def test_own_pane_id_inside_a_paseo_agent_launches_as_that_agent(env, monkeypatch):
+    monkeypatch.setenv("HERDR_PANE_ID", "w3H:p2D")  # PASEO_AGENT_ID=LEAD stays set by the fixture
+    log = _fake_xmsg(env, monkeypatch)
+    r = env.run("--lead", "w3H:p2D", "--slice", "alpha", "--window-middle", "Wave 7", "--cwd", "/repo",
+                "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 0, r.stderr
+    run = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
+    assert f"ade.lead={LEAD}" in run and not log.exists()

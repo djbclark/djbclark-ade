@@ -124,3 +124,14 @@ def test_plan_warns_about_another_panes_lead_but_not_the_sessions_own():
 def test_plan_pane_lead_with_a_paseo_caller_gets_no_foreign_lead_warning():
     _, err = _slices(*ARGS, "--lead", "w3H:p2D", env={"PASEO_AGENT_ID": UUID, "HERDR_PANE_ID": "w3H:p2D"})
     assert "not the caller's own id" not in err
+
+
+def test_resolve_lead_own_pane_id_with_a_paseo_caller_is_the_caller_without_binding(tmp_path):
+    log = tmp_path / "bind.log"
+    s = tmp_path / "xmsg"
+    s.write_text(f"#!/bin/sh\necho bound >> {log}\nexit 1\n")
+    s.chmod(0o755)
+    env = {"ADE_XMSG_BIN": str(s), "PASEO_AGENT_ID": UUID, "HERDR_PANE_ID": "w3H:p2D"}
+    assert hl.resolve_lead("w3H:p2D", env) == UUID and not log.exists()
+    with pytest.raises(ValueError, match="not this session's Herdr pane"):  # another pane still needs --on-behalf-of-lead
+        hl.resolve_lead("w9:p1", env)

@@ -63,8 +63,9 @@ def resolve_lead(value: str, env: Mapping[str, str] | None = None, on_behalf: bo
     if UUID_RE.fullmatch(v) or not is_herdr_lead(v):
         return v
     caller = (env.get("PASEO_AGENT_ID") or "").strip()
-    if v.lower() in LEAD_TOKENS and UUID_RE.fullmatch(caller):
-        return caller
+    own_pane = (env.get(HERDR_PANE_ENV) or "").strip()
+    if UUID_RE.fullmatch(caller) and (v.lower() in LEAD_TOKENS or (v == own_pane and PANE_RE.fullmatch(v))):
+        return caller  # a Paseo agent that happens to run in a Herdr pane is itself the lead; its own pane is no other binding
     pane = pane_for(v, env, on_behalf)
     try:
         proc = subprocess.run([xmsg_bin(env), "herdr-bind", "--pane", pane, "--json"], capture_output=True, text=True,
