@@ -23,7 +23,11 @@ FENCED = "example:\n```\n%s\n```\n" % APPROVE
 
 FAKE = """#!/usr/bin/env python3
 import hashlib, json, os, sys
-rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": os.getcwd()}
+try:
+    cwd = os.getcwd()
+except OSError:
+    cwd = None
+rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": cwd}
 if os.environ.get("FAKE_READ_STDIN"):
     raw = sys.stdin.buffer.read()
     rec["stdin"] = raw.decode("utf-8", "replace") if len(raw) < 100000 else ""
@@ -31,6 +35,14 @@ if os.environ.get("FAKE_READ_STDIN"):
     rec["stdin_sha256"] = hashlib.sha256(raw).hexdigest()
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(rec) + "\\n")
+if os.environ.get("FAKE_SLEEP"):
+    import time
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
+if os.environ.get("FAKE_SIGNAL"):
+    import signal
+    if int(os.environ["FAKE_SIGNAL"]) != signal.SIGKILL:
+        signal.signal(int(os.environ["FAKE_SIGNAL"]), signal.SIG_DFL)
+    os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 
@@ -308,6 +320,21 @@ def test_a_write_the_gate_cannot_read_is_refused_and_a_read_is_not(guard, monkey
     assert execs and execs[0][1:] == ["pr", "view", "5"]
 
 
+def test_a_write_refused_because_the_gate_cannot_read_it_is_recorded(guard, monkeypatch, world):
+    """Adversary re-review of PR 1307 (N5): every refused write gets its `refused` line, this path too."""
+    import adversary_marker_gate as gate
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot parse")
+    monkeypatch.setattr(gate, "judge", boom)
+    monkeypatch.setattr(os, "execv", lambda path, argv: None)
+    log = world["tmp"] / "audit.jsonl"
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT_FILE": str(log)}
+    assert guard.run(["pr", "comment", "5", "--body", "bodytextword"], env=env) == guard.EXIT_REFUSED
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["refused"] and "bodytextword" not in json.dumps(rows)
+
+
 def test_the_helper_pops_the_real_gh_variable_and_runs_the_real_gh_by_its_path(guard, monkeypatch, world):
     seen = []
     monkeypatch.setattr(os, "execv", lambda path, argv: seen.append((path, argv, os.environ.get("ADE_REAL_GH"))))
@@ -360,3 +387,166 @@ def test_q117_shim_argv_never_expands_backticks_or_command_substitutions(world):
     # Direct `--body-file` on a doc whose example markers are properly fenced/inline still passes.
     assert run(world, "pr", "create", "--title", "t", "--body-file", "docs/code-review.md").returncode == 0
     assert len(calls(world)) == 4
+
+
+# ---- outward-write audit (2026-12-05, issue 1297 finding 7) ---------------------------------------------------
+
+
+def audit_rows(world):
+    path = world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "comment", "12", "--body", "secret-ish body text"],
+    ["issue", "create", "--title", "a title", "--body", "b"],
+    ["-R", "o/r", "pr", "merge", "12", "--squash"],
+    ["api", "-X", "PATCH", "repos/o/r/issues/1", "-f", "state=closed"],
+    ["api", "repos/o/r/issues/1/comments", "-f", "body=prose"],
+])
+def test_an_outward_write_gets_a_started_and_a_done_line_with_no_body_text(world, args):
+    r = run(world, *args)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [args]
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "done"]
+    assert rows[0]["id"] == rows[1]["id"]
+    text = (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").read_text()
+    for word in ("secret-ish", "a title", "prose", "closed"):
+        assert word not in text
+    assert (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").stat().st_mode & 0o077 == 0
+
+
+def test_a_failed_write_is_recorded_as_failed_and_its_exit_status_is_kept(world):
+    r = run(world, "pr", "comment", "9", "--body", "x", env_extra={"FAKE_EXIT": "5"})
+    assert r.returncode == 5
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["exit"] == 5
+
+
+@pytest.mark.parametrize("args", [["pr", "view", "1"], ["issue", "list"], ["api", "repos/o/r/pulls/1"],
+                                  ["api", "-X", "GET", "repos/o/r/issues", "-f", "state=open"]])
+def test_a_read_is_not_audited(world, args):
+    assert run(world, *args).returncode == 0
+    assert audit_rows(world) == []
+
+
+def test_a_refused_write_is_recorded_as_refused_and_nothing_runs(world):
+    r = run(world, "pr", "comment", "1", "--body", APPROVE)
+    assert r.returncode == 4
+    assert calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]
+
+
+def test_an_audit_that_cannot_be_written_never_stops_the_write(world):
+    blocker = world["tmp"] / "not-a-dir"
+    blocker.write_text("")
+    r = run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT_FILE": str(blocker / "w.jsonl")})
+    assert r.returncode == 0
+    assert [c["argv"] for c in calls(world)] == [["pr", "comment", "1", "--body", "x"]]
+
+
+def test_the_audit_can_be_turned_off(world):
+    assert run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT": "0"}).returncode == 0
+    assert audit_rows(world) == [] and len(calls(world)) == 1
+
+
+@pytest.mark.parametrize("args,endpoint,target", [
+    (["api", "-f", "body=confidential/design notes", "repos/o/r/issues/1/comments"], "repos/o/r/issues/1/comments", None),
+    (["api", "--method", "PATCH", "-H", "Accept: x/y", "repos/o/r/pulls/2"], "repos/o/r/pulls/2", None),
+    (["api", "-XPOST", "--raw-field=title=a/b", "repos/o/r/issues"], "repos/o/r/issues", None),
+    (["pr", "comment", "--body", "42 and 7", "7"], None, "7"),
+    (["pr", "comment", "7", "--body", "42"], None, "7"),
+    (["issue", "close", "-c", "see/also", "#9"], None, "9"),
+    (["pr", "review", "-a", "12"], None, "12"),
+    (["pr", "review", "-r", "12", "-b", "fix 42"], None, "12"),
+    (["pr", "merge", "-s", "-d", "34"], None, "34"),
+    (["pr", "create", "-a", "someone", "-t", "42"], None, None),
+])
+def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args, endpoint, target):
+    """Codex on PR 1307: a value given to a flag before the positional must not be logged as the endpoint or the target."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"]
+    if endpoint is not None:
+        assert rows[0]["endpoint"] == endpoint
+    else:
+        assert rows[0]["target"] == target
+    logged = json.dumps([[r.get(k) for k in ("sub", "verb", "endpoint", "target", "repo")] for r in rows])
+    for word in ("confidential", "Accept", "title=", "42", "see/also"):
+        assert word not in logged
+
+
+@pytest.mark.parametrize("sig", [2, 9, 15])
+def test_a_write_whose_gh_dies_of_a_signal_ends_the_caller_the_same_way(world, sig):
+    """Adversary reviews of PR 1307: a shell loop stops on ^C only when its child died of SIGINT, not when it exited 130; a gh killed
+    by SIGKILL must not read as 126 "cannot run" (a caller would retry a write that may have happened)."""
+    r = run(world, "pr", "close", "1", env_extra={"FAKE_SIGNAL": str(sig)})
+    assert r.returncode == -sig
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["signal"] == sig
+
+
+def test_ctrl_c_stops_a_shell_loop_of_writes(world):
+    """^C reaches the whole foreground group; bash leaves the loop only when its child died of SIGINT (adversary, PR 1307)."""
+    import signal
+    import time
+    script = world["tmp"] / "loop.sh"
+    script.write_text(f'for n in 1 2 3; do "{SHIM}" pr close "$n"; done\necho loop-finished\n')
+    proc = subprocess.Popen(["bash", str(script)], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "5"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert "loop-finished" not in out
+    assert len(calls(world)) == 1
+
+
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_a_signal_sent_to_the_waiter_alone_stops_gh(world, sig):
+    """Adversary re-review of PR 1307 (N2): `kill -INT <pid>` of the waiter alone must still stop the write, as it did with exec."""
+    import signal
+    import time
+    proc = subprocess.Popen([str(SHIM), "pr", "close", "1"], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "20"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    started = time.time()
+    proc.send_signal(getattr(signal, sig))
+    proc.communicate(timeout=30)
+    assert time.time() - started < 10
+    assert proc.returncode == -getattr(signal, sig)
+    assert [row["state"] for row in audit_rows(world)] == ["started", "failed"]
+
+
+def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
+    """Adversary review of PR 1307: os.getcwd() failing must run gh, not return 126."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    code = (f"import os, subprocess, sys; os.chdir({str(gone)!r}); os.rmdir({str(gone)!r}); "
+            f"sys.exit(subprocess.run([{str(SHIM)!r}, 'pr', 'merge', '5', '--squash']).returncode)")
+    r = subprocess.run([sys.executable, "-c", code], env=world["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [["pr", "merge", "5", "--squash"]]
+
+
+@pytest.mark.parametrize("args,audited", [
+    (["pr", "new", "--title", "t", "--body", "b"], True),
+    (["issue", "new", "--title", "t", "--body", "b"], True),
+    (["pr", "revert", "12"], True),
+    (["api", "graphql", "-f", "query=query { viewer { login } }"], False),
+    (["api", "graphql", "-f", "query=mutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-F", "query=@q.graphql"], True),
+    (["api", "graphql", "-f", "query=# a note\nmutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-f", "query=fragment F on Issue { id } mutation M { x }"], True),
+    (["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"], True),
+    (["api", "graphql", "-f", "query=# no mutation here\nquery { viewer { login } }"], False),
+    (["label", "create", "x", "--description", "api", "-X", "POST", "SOMETEXT"], False),
+    (["api", "-X=GET", "repos/o/r"], False),
+])
+def test_the_write_classifier_on_aliases_graphql_and_stray_words(world, args, audited):
+    assert run(world, *args).returncode == 0
+    assert bool(audit_rows(world)) is audited

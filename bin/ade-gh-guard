@@ -15,19 +15,32 @@ the real `argv` (no shell re-quoting or command-substitution expansion on alread
 (`--body-file -`, `-F-`, `--input -`, `-F body=@-`) is spooled whole (never cut: gh submits every byte) into a private temp file, judged via `stdin_path`, then handed to the real gh as its fd 0.
 Fails closed ONLY for a write that takes a body and that this gate cannot read (an error in `judge`); everything else that goes wrong runs the real gh.
 The real gh is ADE_REAL_GH (the shim passes it to this helper alone, which pops it) or the first non-shim `gh` on PATH; it is run with os.execv.
+
+AUDIT (2026-12-05, issue 1297 finding 7): an outward write (`pr`/`issue` create, edit, comment, review, close, reopen, merge, ...; `api` with
+a write method or fields) is not exec'd but run as a child: one JSONL line `started` is written BEFORE it (so a crash leaves a trace), one
+`done` or `failed` with its exit code after; a refused write gets one `refused` line. The lines carry the subcommand, verb or method, repo,
+target number or endpoint and a pairing id, never body text. File: ADE_GH_AUDIT_FILE, else ~/.local/state/djbclark-ade/gh-audit/writes.jsonl
+(mode 0600). ADE_GH_AUDIT=0 turns it off (exec as before). An audit that cannot be written never stops the write: it runs unaudited.
 Limits: docs/adversary-gh-shim.md.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
+import secrets
+import signal
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 EXIT_REFUSED = 4
 SHIM_MARKER = b"# ade-gh-shim:"  # in the first lines of every copy of libexec/agent-bin/gh
+# Signals the audit waiter passes on to gh (docs/adversary-gh-shim.md section E).
+FORWARDED = (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP)
 CHUNK = 1 << 20  # the stdin spool is copied whole, a chunk at a time: the real gh gets every byte (the gate bounds its own reads, MAX_TEXT)
 
 
@@ -57,6 +70,212 @@ def reads_stdin(argv: list[str]) -> bool:
     """True when an argument tells gh to read a body or payload from stdin (`-`, `--body-file=-`, `-F-`, `-F body=@-`, `--input -`)."""
     return any(a == "-" or a.endswith("=-") or a.endswith("@-") or (len(a) == 3 and a[0] == "-" and a[1] != "-" and a[2] == "-")
                for a in argv)
+
+
+WRITE_VERBS = {
+    "pr": frozenset({"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert", "ready", "lock", "unlock",
+                     "update-branch"}),
+    "issue": frozenset({"create", "new", "edit", "comment", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin",
+                        "develop"}),
+}
+# Flags that take a value, so the next word is that value and never a positional (Codex on PR 1307: `gh api -f 'body=a/b' ENDPOINT`
+# must not log the field as the endpoint). An unknown flag is taken as a switch: at worst a target or endpoint is then missed or a
+# word mistaken for one, and the target is only ever recorded when it is all digits.
+API_VALUE_FLAGS = frozenset({"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq",
+                             "-t", "--template", "-p", "--preview", "--hostname", "--cache"})
+API_FIELD_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+ITEM_VALUE_FLAGS = frozenset({"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head",
+                              "-l", "--label", "-a", "--assignee", "-m", "--milestone", "-p", "--project", "-r", "--reviewer",
+                              "-T", "--template", "-c", "--comment", "-A", "--author-email", "--subject", "--match-head-commit",
+                              "--reason", "--duplicate-of", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee",
+                              "--add-project", "--remove-project", "--add-reviewer", "--remove-reviewer",
+                              "--event", "-n", "--name", "--branch-repo", "--base-branch", "--type", "--add-type", "--recover"})
+
+# Short flags that are switches for one verb although another verb gives them a value: `pr review` -a/-c/-r are --approve,
+# --comment and --request-changes; `pr merge` -m/-r/-s/-d are --merge, --rebase, --squash and --delete-branch.
+VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
+
+
+def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tuple[str, str]]]:
+    """(positionals, [(flag, value)]) of `words`: `--flag=value`, `--flag value`, `-fVALUE` (one-letter flag with the value attached)
+    and `-f value` for the flags in `value_flags`; anything else that starts with `-` is a switch; everything after `--` is positional."""
+    pos: list[str] = []
+    flags: list[tuple[str, str]] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            pos.extend(words[i + 1:])
+            break
+        if w.startswith("--") and "=" in w:
+            name, value = w.split("=", 1)
+            flags.append((name, value))
+        elif w in value_flags:
+            flags.append((w, words[i + 1] if i + 1 < len(words) else ""))
+            i += 1
+        elif len(w) > 2 and w[0] == "-" and w[1] != "-" and w[:2] in value_flags:
+            flags.append((w[:2], w[2:]))
+        elif w.startswith("-") and w != "-":
+            flags.append((w, ""))
+        else:
+            pos.append(w)
+        i += 1
+    return pos, flags
+
+
+def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
+    """Could this `gh api graphql` call be a mutation? Judged on the `query` field only (never logged), on the safe side: the word
+    `mutation` anywhere outside a `#` comment counts (a document may define a fragment or a query before it, and `operationName`
+    picks which runs), and a query read from a file or stdin (`query=@...`, `--input`) cannot be judged here: both are audited."""
+    for f, v in flags:
+        if f == "--input":
+            return True
+        if f in ("-f", "-F", "--field", "--raw-field") and v.startswith("query="):
+            q = v[len("query="):]
+            if q.startswith("@") or re.search(r"\bmutation\b", re.sub(r"#[^\n]*", "", q)):
+                return True
+    return False
+
+
+def outward_write(argv: list[str]) -> dict | None:
+    """The audit record's fields when `argv` (gh's arguments) is an outward write, else None. Structure only, never a body."""
+    # The subcommand is gh's first positional (gh takes no flags before it); an `api` word deeper in another command is a value.
+    lead, _ = _split(argv, ITEM_VALUE_FLAGS)
+    if not lead or lead[0] not in ("pr", "issue", "api"):
+        return None
+    idx = argv.index(lead[0])
+    sub = argv[idx]
+    _, pre_flags = _split(argv[:idx], ITEM_VALUE_FLAGS)
+    if sub == "api":
+        pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
+        method = next((v.lstrip("=") for f, v in reversed(flags) if f in ("-X", "--method")), None)
+        has_fields = any(f in API_FIELD_FLAGS for f, _ in flags)
+        method = (method or ("POST" if has_fields else "GET")).upper()
+        if method in ("GET", "HEAD"):
+            return None
+        if pos and pos[0] == "graphql" and not _graphql_mutation(flags):
+            return None                                # a GraphQL query is a read, though gh POSTs it
+        endpoint = pos[0] if pos else ""
+        return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": None}
+    pos, _ = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
+    if not pos or pos[0] not in WRITE_VERBS[sub]:
+        return None
+    # A short flag can be a switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split again with the verb's set.
+    pos, flags = _split(argv[idx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, pos[0]), frozenset()))
+    repo = next((v for f, v in reversed(pre_flags + flags) if f in ("-R", "--repo")), None)
+    target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
+    return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}
+
+
+def audit_file(env) -> Path | None:
+    if (env.get("ADE_GH_AUDIT") or "1") == "0":
+        return None
+    named = env.get("ADE_GH_AUDIT_FILE")
+    if named:
+        return Path(named)
+    home = env.get("HOME")
+    return Path(home) / ".local/state/djbclark-ade/gh-audit/writes.jsonl" if home else None
+
+
+def audit_line(path: Path, rec: dict) -> bool:
+    """Append one JSONL line (file created 0600, directory 0700). False when it could not be written: the caller runs gh anyway."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError as exc:
+        print(f"ade-gh-guard: audit not written ({exc}); running gh unaudited", file=sys.stderr)
+        return False
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
+    """Run the real gh as a child between a `started` and a `done`/`failed` line, and end the way gh ended: its exit status, or
+    death by the same signal (a shell loop stops on ^C only when its child died of SIGINT: adversary review of PR 1307)."""
+    try:  # everything before the fork is the audit's own work: any failure here runs gh unaudited, never stops it
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = None                                 # a removed working directory (a worktree deleted under a shell)
+        rec = {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": cwd, "state": "started", **fields}
+        if not audit_line(path, rec):
+            raise OSError("started line not written")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)  # held until the handlers below are in place
+        try:
+            pid = os.fork()
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            raise
+    except Exception as exc:  # noqa: BLE001
+        print(f"ade-gh-guard: running gh unaudited ({type(exc).__name__}: {exc})", file=sys.stderr)
+        os.execv(real, [real, *args])
+    if pid == 0:                                   # the child: exactly what the exec path runs, with the caller's signal mask
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            os.execv(real, [real, *args])
+        except OSError as exc:
+            print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
+        os._exit(126)
+    # From here nothing may raise into run()'s "cannot run" (126): gh is running, and may already have written.
+    # Every signal a caller or the terminal sends this waiter goes on to gh (the terminal's ^C reaches gh twice, which is harmless);
+    # the waiter stays alive to record the end, then dies of gh's own signal. Once gh is reaped, nothing is forwarded to its pid.
+    reaped = []
+    def forward(signum, _frame):
+        if not reaped:
+            try:
+                os.kill(pid, signum)
+            except OSError:
+                pass
+    old = {sig: signal.signal(sig, forward) for sig in FORWARDED}
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    reaped.append(True)
+    code = os.waitstatus_to_exitcode(status)
+    rc = code if code >= 0 else 128 - code
+    audit_line(path, {**rec, "time": _now(), "state": "done" if rc == 0 else "failed", "exit": rc,
+                      **({"signal": -code} if code < 0 else {})})
+    if code < 0:                                       # die of gh's signal, so the caller sees what it would have seen
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            if -code != signal.SIGKILL:                # SIGKILL has no handler to reset (EINVAL): it is sent as is
+                signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        except (OSError, ValueError):
+            pass                                       # fall back to the 128+N exit status
+    for sig, handler in old.items():
+        signal.signal(sig, handler)
+    return rc
+
+
+def audit_refused(args: list[str], env) -> None:
+    """One `refused` line for a refused outward write. Its own guard: an audit bug must never turn a refusal into a run."""
+    try:
+        fields = outward_write(args)
+        path = audit_file(env)
+        if fields and path:
+            try:
+                cwd = os.getcwd()
+            except OSError:
+                cwd = None
+            audit_line(path, {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": cwd, "state": "refused",
+                              **fields})
+    except Exception as exc:  # noqa: BLE001
+        print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 def refuse(found: str) -> int:
@@ -114,12 +333,14 @@ def run(argv: list[str], env=None) -> int:
         except Exception as exc:  # noqa: BLE001 - a write this gate cannot read is refused; a read is not
             if gate.loose_write("gh " + " ".join(args)):
                 print(f"ade-gh-guard: {type(exc).__name__}: {exc}; refusing a write it cannot read", file=sys.stderr)
+                audit_refused(args, env)
                 return EXIT_REFUSED
             found = ""
         finally:
             for leftover in {stdin_path, inspect_path} - {None}:
                 os.unlink(leftover)
         if found:
+            audit_refused(args, env)
             return refuse(found)
     except Exception as exc:  # noqa: BLE001 - an accident guard: its own bug runs the real gh, never blocks it
         print(f"ade-gh-guard: {type(exc).__name__}: {exc}; running gh unguarded", file=sys.stderr)
@@ -130,6 +351,14 @@ def run(argv: list[str], env=None) -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     try:
+        fields = outward_write(args)
+        path = audit_file(env) if fields else None
+    except Exception as exc:  # noqa: BLE001 - the audit's own bug never stops gh
+        print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+        fields = path = None
+    try:
+        if fields and path:
+            return run_audited(real, args, path, fields)
         os.execv(real, [real, *args])
     except OSError as exc:
         print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
