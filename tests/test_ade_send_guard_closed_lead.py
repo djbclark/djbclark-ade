@@ -182,3 +182,17 @@ def test_cli_not_found_match_is_the_agent_not_found_text(monkeypatch):
         fake(1, '{"error": {"code": "AGENT_NOT_FOUND", "message": "Agent not found: x"}}', "")("x")
     with pytest.raises(OSError):  # some other daemon-side failure that merely says "not found" is not the agent's absence
         fake(1, "", "route /v1/foo not found")("x")
+
+
+@pytest.mark.parametrize("bad", ["--host=evil.example", "-h", "not-a-uuid", OWNER.upper(), OWNER[:8], OWNER + " --json", ""])
+def test_a_malformed_broker_owner_id_is_refused_never_redirected(monkeypatch, tmp_path, bad):
+    """D: the broker's owner string becomes a `paseo send` argv element: only a full canonical agent id is ever redirected to."""
+    seen = []
+    wire(monkeypatch, {}, owner=bad)
+    px = FakePaseo({})
+    monkeypatch.setattr(guard, "paseo_inspect", lambda *a, **k: (lambda ident: seen.append(ident) or px.inspect(ident)))
+    for target in (ALIAS, OWNER):
+        d = run(target, {}, tmp_path)
+        assert d.action == guard.REFUSE and d.target == target and "malformed" in d.reason
+        assert bad == "" or bad not in d.reason  # the untrusted text is never echoed
+    assert seen == []  # and never handed to paseo, not even to inspect

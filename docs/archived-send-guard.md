@@ -77,13 +77,24 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   `The <repo> lead (<7> (<full id>)) is <archived|closed|gone|in error>. A fresh <repo> lead opens by default ... run
   `~/src/djbclark-ade/bin/ade-lead-of ensure <repo>``.
 - A `closed` or `error` lead no longer counts as a live candidate in `discover_live_candidates`.
-- **The coordination authority outranks this host's Paseo (adversary review of PR 1331, 2026-12-05).** Before `ensure` treats a
-  `gone`, `archived` or `closed` recorded lead as dead it asks `ade_coord.message_owner(<id>)`. An id that belongs to an enrolled
-  role held by another owner, or that is the owner itself but unknown to this Paseo (another host: `lead_paseo` and
-  `lead_djbclark-ade` belong to vps-hub agents), is **held**: `ensure` opens nothing and exits `4` (`status: enrolled`, the
-  owner named). A coordination read that fails stops `ensure` with exit `1` (fail closed). The same check keeps `ade-lead-of
-  list --check` (`held:` instead of the command, `held` in `--json`), `get` and the send-guard hints from advertising `ensure`
-  for such a lead. An enrolled role owner that this Paseo knows is archived or closed still gets a fresh lead.
+- **The coordination authority outranks this host's Paseo (adversary review of PR 1331, 2026-12-05, rounds 1 and 2).** Before
+  `ensure` opens a fresh lead it asks `ade_coord.message_owner` twice: about the dead recorded lead's id (an alias of an enrolled
+  role) and about the repo's own role `lead_<repo>`, because a recorded lead that was never aliased reads "not enrolled" while the
+  role is active and owned elsewhere (ShizukuPlus: role `lead_ShizukuPlus` owned by an agent on another host). It asks about the
+  role even when no lead is recorded. **Held** (`ensure` opens nothing, exits `4`, `status: enrolled`, the owner named) when the
+  role has an owner other than an agent this Paseo knows is archived: an owner on another host (`gone` here), an owner that is
+  live, and an owner that is **closed here without being archived**, because a closed agent is a normal resting state that the
+  send guard still reaches and resumes (operator ruling 2026-12-05), so a second lead would sit beside it. Only an owner archived
+  on this Paseo releases the hold (the guard refuses an archived owner). A coordination read, or the inspect of the role's
+  owner, that fails stops `ensure` with exit `1` (fail closed) and names the code (for example `ROLE_RETIRED`); `ade-lead-of set
+  REPO <full id>` records a lead without opening one. The same check keeps `ade-lead-of list --check` (`held:` instead of the
+  command, `held` in `--json`), `get` and the send-guard hints from advertising `ensure` for such a repo. **Open (issue filed):**
+  after `ensure` replaces a closed lead that is not enrolled, a message to that old lead still resumes it (no succession link is
+  written).
+- **The broker's owner id is validated before it is used.** `guard()` redirects to or passes an enrolled owner only when it is a
+  full canonical lowercase UUID; any other string (an option such as `--host=...`, a prefix, trailing text) is refused as
+  `enrolled owner id is malformed` without being echoed or handed to `paseo`, and `bin/ade-paseo-guard` refuses any redirect
+  target that is not a full id before it edits `paseo send`'s argv.
 
 ### Own archived workers (operator ruling, 2026-11-21)
 

@@ -410,8 +410,9 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
     if target.startswith("-"):  # an option, never an agent: nothing to inspect (decide() skips it too)
         return ""
     try:
+        inspect_fn = paseo_inspect(paseo, env=env)
         try:
-            record = paseo_inspect(paseo, env=env)(target)
+            record = inspect_fn(target)
         except LookupError:
             record = None
         state = "gone" if record is None else lead_of.lead_state(record)
@@ -423,12 +424,12 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
             repo = lead_of.infer_repo_from_agent(record)
         if repo is None:
-            hold = lead_of._hold_for_hint(ident, state)
+            hold = lead_of._hold_for_hint(ident, state, None, inspect_fn)
             if hold:
                 return f" The target {ident} is {state} on this Paseo, but {hold}: `ensure` does not apply; message the owner on its host."
             return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
                     f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
-        return " " + lead_of.dead_lead_text(repo, ident, state)
+        return " " + lead_of.dead_lead_text(repo, ident, state, inspect_fn)
     except Exception:  # noqa: BLE001 - a hint must never change the refusal
         return ""
 
@@ -443,6 +444,11 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     allow = env.get(ALLOW_ENV) or False
     try:
         enrolled = message_owner(target)
+        if enrolled is not None and not succ.UUID_RE.fullmatch(enrolled):
+            # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
+            # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
+            return Decision(REFUSE, target, "enrolled owner id is malformed (not a full agent id): nothing was sent; "
+                            "the coordination record needs the operator")
         if enrolled is not None:
             try:
                 record = paseo_inspect(paseo, env=env)(enrolled)

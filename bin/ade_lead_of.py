@@ -473,28 +473,55 @@ def _coord():
     return module
 
 
-def enrolled_hold(lead_id: str, state: str) -> str | None:
-    """Why a dead-looking `lead_id` must NOT be replaced by `ensure`, or None when nothing holds it back (not enrolled, or it is
-    the role owner itself and Paseo here knows it is dead). The coordination authority outranks this host's Paseo: an agent that is
-    an alias of an enrolled role whose owner is another agent, or the owner itself on another host (`gone` here), is held by that
-    owner, and a second local lead would sit beside it unreconciled (adversary review of PR 1331, 2026-12-05). Raises when the
-    authority cannot be read: the caller fails closed."""
-    owner = _coord().message_owner(lead_id)
-    if owner is None:
-        return None
-    if owner != lead_id:
-        return f"the enrolled role it belongs to is owned by {owner[:7]} ({owner})"
-    if state == "gone":
-        return f"it is the enrolled role owner and is not on this Paseo (another host: {lead_id[:7]} ({lead_id}))"
+def _archived_here(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> bool:
+    """True only when this Paseo knows `agent_id` and it is archived. `gone` (another host) and any other answer are False; an
+    inspect failure other than not-found raises, so the caller fails closed."""
+    try:
+        info = inspect(agent_id)
+    except LookupError:
+        return False
+    return lead_state(info) == "archived"
+
+
+def enrolled_hold(lead_id: str | None, state: str, repo: str | None = None,
+                  inspect: Callable[[str], dict[str, Any]] | None = None) -> str | None:
+    """Why a dead-looking `lead_id` (or, when none is recorded, the repo itself) must NOT get a fresh lead from `ensure`, or None
+    when nothing holds it back. The coordination authority outranks this host's Paseo, and it is asked twice: about the dead id
+    (an alias of an enrolled role) and about the repo's own role `lead_<repo>`, because a recorded lead that was never aliased
+    reads as "not enrolled" while its role is active and owned elsewhere (adversary review of PR 1331 round 2, finding A). The
+    role's owner holds unless it is archived on this Paseo: an owner that is closed here (not archived) is a normal resting
+    state that the send guard still reaches and resumes (operator ruling 2026-12-05), so a second lead would sit beside it
+    (finding B); an owner on another host (`gone` here) holds too. `inspect` reads another owner's state; without it an owner
+    other than `lead_id` always holds. Raises when the authority or the inspect cannot be read: the caller fails closed."""
+    coord = _coord()
+    owners: dict[str, str] = {}
+    keys = [k for k in (lead_id, f"lead_{repo}" if repo else None) if k]
+    for key in keys:
+        owner = coord.message_owner(key)
+        if owner is not None:
+            owners.setdefault(owner, key)
+    for owner, key in owners.items():
+        if owner == lead_id:
+            if state == "archived":
+                continue
+            if state == "gone":
+                return f"it is the enrolled role owner and is not on this Paseo (another host: {lead_id[:7]} ({lead_id}))"
+            return (f"it is the enrolled role owner and reads {state} here, not archived: the send guard still reaches and resumes "
+                    f"it, so a second lead would sit beside it ({lead_id[:7]} ({lead_id}))")
+        if inspect is not None and _archived_here(inspect, owner):
+            continue
+        what = "the enrolled role it belongs to" if key == lead_id else f"the enrolled role {key}"
+        return f"{what} is owned by {owner[:7]} ({owner})"
     return None
 
 
-def _hold_for_hint(lead_id: str | None, state: str) -> str | None:
+def _hold_for_hint(lead_id: str | None, state: str, repo: str | None = None,
+                   inspect: Callable[[str], dict[str, Any]] | None = None) -> str | None:
     """`enrolled_hold` for a printed hint: an unreadable authority also holds the hint back (never advertise `ensure` on a guess)."""
-    if not lead_id:
+    if not lead_id and not repo:
         return None
     try:
-        return enrolled_hold(lead_id, state)
+        return enrolled_hold(lead_id, state, repo, inspect)
     except Exception:  # noqa: BLE001
         return "the coordination authority cannot be read here"
 
@@ -504,12 +531,13 @@ def ensure_command(repo: str) -> str:
     return f"{ENSURE_BIN} ensure {validate_repo(repo)}"
 
 
-def dead_lead_text(repo: str, lead_id: str | None, state: str) -> str:
+def dead_lead_text(repo: str, lead_id: str | None, state: str,
+                   inspect: Callable[[str], dict[str, Any]] | None = None) -> str:
     """One sentence naming the dead recorded lead's state and the exact command that opens a fresh one; when the coordination
     authority holds the lead (another owner, or another host), no `ensure` is advertised."""
     who = f"{lead_id[:7]} ({lead_id})" if lead_id else "none recorded"
     what = {"gone": "gone (unknown to Paseo)", "archived": "archived", "closed": "closed", "error": "in error"}.get(state, state)
-    hold = _hold_for_hint(lead_id, state)
+    hold = _hold_for_hint(lead_id, state, repo, inspect)
     if hold:
         return (f"The {repo} lead ({who}) reads {what} on this Paseo, but {hold}: `ensure` does not apply (it would open a second "
                 f"lead beside the owner). Message or resume the owner on its host.")
@@ -910,7 +938,7 @@ def candidates_hint_for_refusal(
         row = dict(target_record) if isinstance(target_record, Mapping) else {}
         is_lead = target_id in (recorded, res.get("stale_record")) or (target_id and not _is_worker_row(row))
         if target_id and is_lead:
-            return " " + dead_lead_text(repo, target_id, lead_state(row) if lead_state(row) != "unknown" else "archived")
+            return " " + dead_lead_text(repo, target_id, lead_state(row) if lead_state(row) != "unknown" else "archived", inspect)
     return ""
 
 
@@ -1163,18 +1191,21 @@ def ensure_repo_lead(
     phome = home if home is not None else succ.default_home(e)
     rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
 
-    def held_refusal(dead: str, st: str, src: Any) -> dict[str, Any] | None:
-        """A refusal result when the coordination authority holds `dead` (see `enrolled_hold`); EnsureError when it cannot be read."""
+    def held_refusal(dead: str | None, st: str, src: Any) -> dict[str, Any] | None:
+        """A refusal result when the coordination authority holds `dead` or the repo's role (see `enrolled_hold`); EnsureError when
+        it cannot be read."""
         try:
-            why = enrolled_hold(dead, st)
+            why = enrolled_hold(dead, st, clean, inspect)
         except Exception as exc:  # noqa: BLE001 - fail closed: a configured authority that cannot answer is never "not enrolled"
-            raise EnsureError(f"cannot read the coordination authority for {dead} ({type(exc).__name__}); refusing to open a lead "
-                              "on a guess") from None
+            code = f" {exc}" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
+            raise EnsureError(f"cannot read the coordination authority for {dead or clean} ({type(exc).__name__}{code}); refusing to "
+                              f"open a lead on a guess (`{ENSURE_BIN} set {clean} <full id>` records a lead without opening one)") from None
         if why is None:
             return None
+        lead = f"recorded lead {dead[:7]} ({dead}) reads {st} on this Paseo, but " if dead else "has no recorded lead here, but "
         return {"status": "enrolled", "repo": clean, "lead": dead, "state": st, "source": src,
-                "message": f"{clean}'s recorded lead {dead[:7]} ({dead}) reads {st} on this Paseo, but {why}; nothing opened "
-                           "(a second lead would sit beside the owner). Message or resume the owner on its host."}
+                "message": f"{clean}'s {lead}{why}; nothing opened (a second lead would sit beside the owner). Message or resume "
+                           "the owner (on its host when it is not on this Paseo)."}
 
     def decide() -> tuple[dict[str, Any] | None, str | None, str, str]:
         """`(refusal, dead_id, state, cwd)`: a refusal result, or what to replace and where to open the new lead."""
@@ -1220,6 +1251,10 @@ def ensure_repo_lead(
                 held = held_refusal(dead_id, st, src)
                 if held is not None:
                     return held, None, "enrolled", ""
+        if dead_id is None:  # no recorded lead at all: the repo's own role may still be active and owned elsewhere
+            held = held_refusal(None, "none", src)
+            if held is not None:
+                return held, None, "enrolled", ""
         where = _lead_cwd(clean, cwd, rec, e)
         return None, dead_id, state, where
 
@@ -1264,7 +1299,8 @@ def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Ma
     raise EnsureError(f"no checkout of {repo} found (tried {', '.join(cands)}); pass --cwd DIR")
 
 
-def _format_human(res: dict[str, Any], stale_state: str = "unknown") -> str:
+def _format_human(res: dict[str, Any], stale_state: str = "unknown",
+                  inspect: Callable[[str], dict[str, Any]] | None = None) -> str:
     repo = res["repo"]
     if res.get("lead"):
         desig = format_designation(
@@ -1276,7 +1312,7 @@ def _format_human(res: dict[str, Any], stale_state: str = "unknown") -> str:
         tag = "verified" if res.get("verified") else f"unverified ({res.get('source')})"
         text = f"{repo}: {desig} [{tag}]"
         if res.get("verified") and res.get("state") in ("closed", "error"):
-            text += "\n  " + dead_lead_text(repo, res["lead"], res["state"])
+            text += "\n  " + dead_lead_text(repo, res["lead"], res["state"], inspect)
         return text
     cands = res.get("candidates") or []
     if cands:
@@ -1290,7 +1326,7 @@ def _format_human(res: dict[str, Any], stale_state: str = "unknown") -> str:
     stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
     text = f"{repo}: no live lead found{stale}{extra}"
     if res.get("source") == "none":
-        hold = _hold_for_hint(res.get("stale_record"), stale_state)
+        hold = _hold_for_hint(res.get("stale_record"), stale_state, repo, inspect)
         text += (f"\n  No live {repo} lead here, but {hold}: `ensure` does not apply." if hold else
                  f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo)}`")
     return text
@@ -1366,7 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
             for r in rows:
                 r["state"] = probe_state(check_inspect, r["lead"])[0]
                 if r["state"] in DEAD_STATES:
-                    hold = _hold_for_hint(r["lead"], r["state"])
+                    hold = _hold_for_hint(r["lead"], r["state"], r["repo"], check_inspect)
                     if hold:
                         r["held"] = hold
                     else:
@@ -1462,7 +1498,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
         stale = res.get("stale_record")
-        print(_format_human(res, probe_state(get_inspect, stale)[0] if stale and res.get("source") == "none" else "unknown"))
+        print(_format_human(res, probe_state(get_inspect, stale)[0] if stale and res.get("source") == "none" else "unknown", get_inspect))
     if res.get("verified") and res.get("lead"):
         return EXIT_OK
     if res.get("lead"):
