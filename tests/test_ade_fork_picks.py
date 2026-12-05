@@ -108,7 +108,13 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 40
+    assert len(by_id) == 41
+    disable_updates = by_id["desktop-disable-app-updates"]
+    assert disable_updates["component"] == "paseo"
+    assert disable_updates["repo"] == "frdminc/paseo"
+    assert disable_updates["commit"] == "5094601c6eab854c5a70efb56cd4a0d5ee06b2a8"
+    assert disable_updates["targets"] == ["desktop-build-10"]
+    assert disable_updates["status"] == "queued"
     pi_goal_pace = by_id["pi-goal-pace-continuations"]
     assert pi_goal_pace["component"] == "pi-goal"
     assert pi_goal_pace["repo"] == "djbclark/pi-goal"

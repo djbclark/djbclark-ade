@@ -541,3 +541,15 @@ upstream = "https://github.com/Michaelliv/pi-goal/pull/19"
 trial_required = false
 order = 97
 notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard"
+
+[[pick]]
+id = "desktop-disable-app-updates"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "5094601c6eab854c5a70efb56cd4a0d5ee06b2a8"
+intent = "fork desktop builds ship a Resources/disable-app-updates marker (or PASEO_DISABLE_APP_UPDATES=1) so the in-app updater, Update-available callout, Install and install-on-quit are inert"
+target = "desktop-build-10"
+status = "queued"
+trial_required = false
+order = 98
+notes = "operator rule relayed 2026-12-05: only our fork builds are installed, by the cutover flow, never through the Paseo UI. Written by paseo-repo agent 194191ab-f10f-4ced-8b47-c1d438361d10 on branch fork/disable-app-updates (one commit on fork main dc9b900d8 = fork 9); touches packages/desktop assets/disable-app-updates, src/features/app-update-policy.ts (+test), src/features/auto-updater.ts (isPackaged gate), electron-builder.yml (extraResources; publish: null kept). 92/92 updater/policy tests on that base. The cutover check that the marker is a regular file in the new bundle is specified in RUNBOOK rev 27 (~/.local/state/agent-reports/1c8935a7-b4c1-48ee-803f-111b5dd40cf3/install-drafts-rev27/RUNBOOK.md). Upstream: flag-gated with upstream behaviour unchanged; filing as an upstream feature Discussion is still open (order 8)."
