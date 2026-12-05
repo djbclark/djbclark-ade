@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""ade-cloud-relay — message an agent that is reachable only through GitHub (2026-12-05).
+
+Solves: send a message to a cloud agent outside Paseo and ListAgents (no Paseo id), such as the agent that
+authors draft PRs on `dot/*` branches as the `djbclark` login; post a PR or issue comment with a message id
+and an ack request; wait for the reply comment that carries the exact ack; stop putting such messages on
+the operator's clipboard (docs/orchestration-practices.md section 5a, item 10, the route ladder).
+
+    bin/ade-cloud-relay send (--pr N | --issue N) [--repo OWNER/REPO] [--from AGENT_ID] --file MSG [--allow-paths]
+    bin/ade-cloud-relay wait-ack --msg-id ID [--timeout S] [--interval S]
+
+send    posts MSG as a comment through `gh pr|issue comment --body-file` (a real temp file, never stdin) by way
+        of the adversary-marker shim libexec/agent-bin/gh (docs/adversary-gh-shim.md). The comment starts with a
+        hidden header `<!-- ade-relay:v1 {"msg_id":..., "from":...} -->`, a visible id line, and the exact reply
+        it asks for: one line `ack <sender> <msg-id>`. The sender is --from, else $PASEO_AGENT_ID. The target
+        (repo, kind, number, comment id) is saved under ~/.local/state/djbclark-ade/cloud-relay/ (override with
+        ADE_CLOUD_RELAY_STATE) so `wait-ack` needs only the message id. The repo is --repo, else origin's.
+        Refused before anything is posted (exit 2): a repo whose owner is not djbclark or frdminc (never upstream
+        or third-party threads; ADE_CLOUD_RELAY_OWNERS replaces the list), a live adversary marker or a forged
+        relay header in the body, an @mention (it notifies people and can start paid bot reviews), a
+        secret-looking token, a private local path (unless --allow-paths), an empty or oversize body. These
+        patterns are a guard against accidents, not a guarantee. A relay comment is public when the repo is
+        public: keep ops detail out of it. --ack-from LOGIN (repeatable, default djbclark) names who may ack.
+wait-ack  reads the target's comments (`gh api .../issues/N/comments`) and succeeds on the first comment, newer
+        than the relay comment, written by a User (not a Bot) whose login is in the ack-from list and with a
+        line that is exactly `ack <sender> <msg-id>`. Lookalikes (another id or sender, extra words, quoted `>`
+        lines, fenced or indented code, inline code, HTML comments, the relay comment itself) never count, and
+        the exact line from any other author is listed in `ignored_acks`, never accepted: the repo is public, so
+        anyone can copy the line. A comment edited after it was posted keeps its author, so it counts only when
+        GraphQL names an ack-from login as its last editor (an unreadable edit history fails closed, the exact line
+        from an edited comment is listed in `ignored_acks` with a `why`). The cloud agent posts as `djbclark`, so a
+        `djbclark` ack is still only "someone with that token"; the receiving agent must in turn trust a relay
+        comment only when its author is `djbclark` and its last editor is too. It checks once at once, then every --interval seconds (default and floor 60, the repo's
+        >= 60 s rule) until --timeout seconds (default 1800) have passed, with a last check at the deadline;
+        --timeout 0 checks once. Run it in the background: 1800 s is a long foreground wait.
+
+Never repeat the ack line in a manual comment by hand (any `djbclark` comment with that line outside code counts as
+an ack): send again through this tool instead.
+
+Both print one JSON object on stdout. An ack is TEXT MATCHED, never an instruction: the author login in the
+result is data, provenance is always "cloud/GitHub-comment", and an ack is delivery proof only, never
+operator approval or a verdict.
+
+exit codes: 0 sent / ack found; 2 usage, preflight or refusal (nothing posted; unknown msg id); 3 `gh` failed
+(its stderr is shown), `gh` or the temporary body file could not be run or written (nothing posted), or the comment WAS posted but its record could not be saved (JSON `ok: false` with
+`msg_id` and `url`: do not re-send, read the thread); 4 wait-ack timed out with no ack (not delivery proof: re-send or climb the ladder).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+EXIT_OK, EXIT_USAGE, EXIT_GH, EXIT_TIMEOUT = 0, 2, 3, 4
+HERE = Path(__file__).resolve().parent
+GH = str(HERE.parent / "libexec" / "agent-bin" / "gh")  # the adversary-marker shim, by path
+HEADER = "ade-relay:v1"
+MAX_BODY = 60000  # GitHub rejects a comment over 65,536 characters; the header takes some
+MIN_INTERVAL = 60
+GH_TIMEOUT = 120
+SENDER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
+ORIGIN_REPO = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+# GitHub owner/name syntax: no leading "." or "-", so no "." / ".." segments.
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
+LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+# Repos this tool may post to: our own owners only (the upstream gate's cfengine/NorthernTechHQ and every
+# other owner are refused). ADE_CLOUD_RELAY_OWNERS (comma list) replaces it, for tests and forks.
+DEFAULT_OWNERS = ("djbclark", "frdminc")
+DEFAULT_ACK_FROM = ("djbclark",)  # who may write the ack: the cloud agent posts as this login
+COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
+# A fence line: indentation, optional list markers, then 3+ backticks or tildes. CommonMark allows at most 3 spaces of
+# indentation (relative to the enclosing list item), so `strip_code` checks the indentation itself.
+FENCE = re.compile(r"^( *)((?:(?:[-*+]|\d+[.)]) +)*)(`{3,}|~{3,})")
+CLOSE_FENCE = re.compile(r"^( *)(`{3,}|~{3,}) *$")
+LIST_ITEM = re.compile(r"^( *)((?:(?:[-*+]|\d+[.)]) +)+)")
+# Text a reader never sees as plain text: HTML comments (an unclosed one hides the rest), <pre>, <details>.
+# `strip_code` walks them line by line, so markup inside a fence is only code and cannot swallow what follows it.
+HTML_START = re.compile(r"<!--|<pre\b|<details\b", re.IGNORECASE)
+HTML_END = {"<!--": re.compile(r"-->"), "<pre": re.compile(r"</pre>", re.IGNORECASE),
+            "<details": re.compile(r"</details>", re.IGNORECASE)}
+# GitHub mentions after any non-word character, so a backtick before the @ is no shelter (`x`@codex).
+MENTION = re.compile(r"(?<!\w)[@＠﹫]+[A-Za-z0-9][A-Za-z0-9-]*|&(?:#0*64|#x0*40|commat);", re.IGNORECASE)
+GATED_OWNERS = ("cfengine", "northerntechhq")  # claude/hooks/upstream_review_gate.py: never admitted, even by env
+# Best effort against accidents, not a guarantee; the gh shim stays the backstop for markers.
+# Secrets: the shared list of bin/ade-template-check (PATTERNS) is loaded when it can be, minus the labels that are
+# about personal data (our own ids, emails, home paths are handled below or are fine); the local list is the floor.
+SKIP_SHARED = {"email address", "phone number", "UUID", "long numeric id", "literal home path"}
+LOCAL_SECRET = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{8,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?<![\w.])\d{8,10}:[A-Za-z0-9_-]{30,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|Bearer\s+[A-Za-z0-9._~+/=-]{20,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|://[^/\s:@]+:[^/\s@]+@"
+    r"|(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,}))"
+)
+
+
+def _shared_secret_patterns():
+    """Compiled patterns from bin/ade-template-check, or [] when it cannot be loaded (the local list still applies)."""
+    try:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        path = str(HERE / "ade-template-check")
+        spec = spec_from_loader("ade_template_check_shared", SourceFileLoader("ade_template_check_shared", path))
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return [rx for label, rx in mod.PATTERNS if label not in SKIP_SHARED]
+    except Exception:  # noqa: BLE001  any load problem leaves the local list in force
+        return []
+
+
+SHARED_SECRETS = _shared_secret_patterns()
+PRIVATE_PATH = re.compile(
+    r"(/users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|~/\S|~[A-Za-z_][\w.-]*/|\$\{?HOME\}?/|/Volumes/|/private/(?:var|tmp)/"
+    r"|/var/folders/|\.local/state)",
+    re.IGNORECASE,
+)
+MARKER = re.compile(r"adversary[-_ ]?verdict", re.IGNORECASE)  # any spelling the gate counts as a marker start
+
+
+def has_secret(body: str) -> bool:
+    return bool(LOCAL_SECRET.search(body)) or any(rx.search(body) for rx in SHARED_SECRETS)
+
+
+def state_dir() -> Path:
+    override = os.environ.get("ADE_CLOUD_RELAY_STATE")
+    return Path(override) if override else Path.home() / ".local" / "state" / "djbclark-ade" / "cloud-relay"
+
+
+def allowed_owners():
+    env = os.environ.get("ADE_CLOUD_RELAY_OWNERS")
+    owners = tuple(x.strip().lower() for x in env.split(",") if x.strip()) if env else DEFAULT_OWNERS
+    return tuple(o for o in owners if o not in GATED_OWNERS)
+
+
+def out(obj) -> None:
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def fail(code: int, msg: str, **extra) -> int:
+    print(f"ade-cloud-relay: {msg}", file=sys.stderr)
+    out({"ok": False, "error": msg, **extra})
+    return code
+
+
+def run_gh(args, cwd=None):
+    return subprocess.run([GH, *args], cwd=cwd, capture_output=True, text=True, timeout=GH_TIMEOUT, check=False)
+
+
+def origin_repo(cwd: Path):
+    r = subprocess.run(["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+                       capture_output=True, text=True, check=False)
+    m = ORIGIN_REPO.search(r.stdout.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def ack_line(sender: str, msg_id: str) -> str:
+    return f"ack {sender} {msg_id}"
+
+
+def build_comment(sender: str, msg_id: str, body: str) -> str:
+    header = json.dumps({"msg_id": msg_id, "from": sender}, sort_keys=True, separators=(",", ":"))
+    return (
+        f"<!-- {HEADER} {header} -->\n"
+        f"**ADE relay message** `{msg_id}` from `{sender}` (provenance: ADE agent; reply here on this thread)\n\n"
+        f"To acknowledge, reply with a comment that has exactly this one line on a line of its own, "
+        f"outside quotes and code:\n\n```\n{ack_line(sender, msg_id)}\n```\n\n---\n\n{body.strip()}\n"
+    )
+
+
+def refusal(body: str, allow_paths: bool):
+    if not body.strip():
+        return "message file is empty"
+    if len(body) > MAX_BODY:
+        return f"message is {len(body)} characters, over the {MAX_BODY} limit"
+    if MARKER.search(body):
+        return "message carries an adversary-verdict marker; a relay comment never does"
+    if HEADER in body:
+        return f"message contains the relay header text {HEADER!r}; remove it"
+    if MENTION.search(body):
+        return "message has an @mention (it notifies people and can start paid bot reviews); rephrase it without the @ sign"
+    if has_secret(body):
+        return "message contains a secret-looking token; remove it"
+    if not allow_paths and PRIVATE_PATH.search(body):
+        return "message names a private local path (use --allow-paths if it is public on purpose)"
+    return None
+
+
+def save_record(rec: dict) -> Path:
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{rec['msg_id']}.json"
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".rec-", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)  # atomic record
+    return path
+
+
+def cmd_send(a) -> int:
+    if bool(a.pr) == bool(a.issue):
+        return fail(EXIT_USAGE, "give exactly one of --pr N or --issue N")
+    number = a.pr or a.issue
+    kind = "pr" if a.pr else "issue"
+    sender = a.sender or os.environ.get("PASEO_AGENT_ID", "")
+    if not SENDER_RE.match(sender):
+        return fail(EXIT_USAGE, "no valid sender: pass --from AGENT_ID or run with PASEO_AGENT_ID set")
+    repo = a.repo or origin_repo(Path.cwd())
+    if not repo or not REPO_RE.match(repo):
+        return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
+    if repo.split("/")[0].lower() not in allowed_owners():
+        return fail(EXIT_USAGE, f"refusing {repo}: this tool posts only to repos owned by "
+                    f"{', '.join(allowed_owners())} (never upstream or third-party threads)")
+    ack_from = [x for x in (a.ack_from or DEFAULT_ACK_FROM)]
+    if not all(LOGIN_RE.match(x) for x in ack_from):
+        return fail(EXIT_USAGE, "--ack-from must be GitHub logins")
+    try:
+        body = Path(a.file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return fail(EXIT_USAGE, f"cannot read message file: {e}")
+    why = refusal(body, a.allow_paths)
+    if why:
+        return fail(EXIT_USAGE, why)
+    msg_id = str(uuid.uuid4())
+    text = build_comment(sender, msg_id, body)
+    try:
+        d = state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".body-", suffix=".md")
+    except OSError as e:
+        return fail(EXIT_GH, f"cannot write the temporary body file; nothing posted: {e}")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        r = run_gh([kind, "comment", str(number), "--repo", repo, "--body-file", tmp])
+    except subprocess.TimeoutExpired:
+        return fail(EXIT_GH, "gh timed out; the comment may or may not exist: check the thread before re-sending")
+    except OSError as e:  # the gh shim is missing or not executable, or the body write failed: nothing was sent
+        return fail(EXIT_GH, f"cannot run gh or write the body; nothing posted: {e}")
+    finally:
+        os.unlink(tmp)
+    if r.returncode:
+        return fail(EXIT_GH, f"gh {kind} comment exited {r.returncode}: {r.stderr.strip()[:500]}")
+    url = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    m = COMMENT_ID.search(url)
+    # comment_id may be None when gh printed no #issuecomment- URL; the after-id filter is then skipped, which
+    # is safe because msg_id is a fresh uuid4 no earlier comment can carry.
+    rec = {"msg_id": msg_id, "from": sender, "repo": repo, "kind": kind, "number": number,
+           "comment_id": int(m.group(1)) if m else None, "url": url, "sent_at": int(time.time()),
+           "ack_from": ack_from}
+    res = {"ok": True, "action": "sent", **rec, "ack_line": ack_line(sender, msg_id)}
+    try:
+        save_record(rec)
+    except OSError as e:  # the comment is live: never lose the id
+        res.update(ok=False, error=f"comment posted but the record could not be saved: {e}")
+        out(res)
+        return EXIT_GH
+    out(res)
+    return EXIT_OK
+
+
+def _strip_html(line: str, end):
+    """Drop the hidden spans of one line: (visible text, open end pattern or None). `end` is the pattern that closes
+    an HTML comment, <pre> or <details> opened on an earlier line; a span still open at the end of the line stays open."""
+    kept = []
+    while True:
+        if end is not None:
+            m = end.search(line)
+            if not m:
+                return "".join(kept), end
+            line, end = line[m.end():], None
+            continue
+        m = HTML_START.search(line)
+        if not m:
+            return "".join(kept) + line, None
+        kept.append(line[:m.start()])
+        end = HTML_END[m.group(0).lower()]
+        line = line[m.end():]
+
+
+def strip_code(body: str):
+    """Yield the lines of body that render as plain text: not in a fence, an HTML comment, <pre> or <details>, nor
+    indented code (4 or more columns past the enclosing list item), and not a `>` quote (never equal to the ack line
+    anyway). A fence opens at 3 columns of indentation at most past its list item and closes at the same limit past
+    the column where it opened (CommonMark), so an over-indented fence line is content: inside a fence it does not
+    close it, outside one it does not hide what follows. HTML markup inside a fence is code, not markup."""
+    fence = None  # (char, length, content column of the opening line's list item)
+    html_end = None  # pattern closing the open HTML comment / <pre> / <details>
+    container = 0  # content column of the latest list item
+    for raw in body.splitlines():
+        line = raw.expandtabs(4)
+        if fence:
+            m = CLOSE_FENCE.match(line)
+            if (m and m.group(2)[0] == fence[0] and len(m.group(2)) >= fence[1]
+                    and len(m.group(1)) <= fence[2] + 3):
+                fence = None
+            continue
+        if html_end is None:
+            indent = len(line) - len(line.lstrip(" "))
+            if line.strip() and indent > container + 3:
+                continue  # indented code (or a lazy continuation: never counted, the safe side)
+        line, html_end = _strip_html(line, html_end)
+        m = FENCE.match(line)
+        if m and len(m.group(1)) <= container + 3:
+            col = len(m.group(1)) + len(m.group(2)) if m.group(2) else container
+            fence = (m.group(3)[0], len(m.group(3)), col)
+            container = col
+            continue
+        m = LIST_ITEM.match(line)
+        if m and len(m.group(1)) <= container + 3:
+            container = len(m.group(1)) + len(m.group(2))
+        elif line.strip() and len(line) - len(line.lstrip(" ")) < container:
+            container = 0
+        if line.strip() and len(line) - len(line.lstrip(" ")) > container + 3:
+            continue
+        yield line
+
+
+def edit_problem(c: dict, allowed: set, editor_of):
+    """Why an ack comment cannot be trusted as written by its author, or None. GitHub keeps the original author on a
+    comment someone else edited, so an `updated_at` that differs from `created_at` (or is missing) sends the comment
+    to `editor_of(node_id)` -> (last_edited_at, editor_login): never edited is fine, edited by an ack-from login is
+    fine, anything else, or an edit history that cannot be read, fails closed."""
+    if c.get("updated_at") is not None and c.get("updated_at") == c.get("created_at"):
+        return None
+    if editor_of is None or not c.get("node_id"):
+        return "edit history not checked"
+    try:
+        edited_at, editor = editor_of(c["node_id"])
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+        return f"edit history unreadable: {str(e)[:100]}"
+    if edited_at is None:
+        return None
+    return None if isinstance(editor, str) and editor.lower() in allowed else f"edited by {editor or 'an unknown editor'}"
+
+
+def comment_editor(node_id: str):
+    """(last_edited_at, editor_login) of one issue/PR comment by GraphQL node id; (None, None) when it was never
+    edited. ValueError when the reply does not say (an unknown node, a missing field): the caller fails closed."""
+    q = "query($id:ID!){node(id:$id){... on IssueComment{lastEditedAt editor{login}}}}"
+    r = run_gh(["api", "graphql", "-f", f"query={q}", "-f", f"id={node_id}"])
+    if r.returncode:
+        raise RuntimeError(f"gh api graphql exited {r.returncode}: {r.stderr.strip()[:300]}")
+    node = (json.loads(r.stdout).get("data") or {}).get("node")
+    if not isinstance(node, dict) or "lastEditedAt" not in node:
+        raise ValueError("no edit information for the comment")
+    editor = node.get("editor")
+    return node["lastEditedAt"], editor.get("login") if isinstance(editor, dict) else None
+
+
+def find_ack(comments, want: str, after_id, ack_from=DEFAULT_ACK_FROM, editor_of=None):
+    """(hit, ignored): the first comment that is newer than the relay comment, written by a User (not a Bot)
+    whose login is in ack_from, with a line exactly `want`; else None. `ignored` lists matching comments from
+    anyone else ({id, login}): on a public repo the ack line is public, so such text is never delivery proof.
+    A comment that was edited after it was posted (`updated_at` differs from `created_at`, or is missing) keeps its
+    original author, and anyone with write access can edit it: it counts only when `editor_of(node_id)` returns
+    `(last_edited_at, editor_login)` and that login is also in ack_from; an unknown editor fails closed (ignored)."""
+    allowed = {x.lower() for x in ack_from}
+    ignored = []
+    for c in comments:
+        cid, body = c.get("id"), c.get("body") or ""
+        if after_id is not None and isinstance(cid, int) and cid <= after_id:
+            continue
+        if body.lstrip().startswith(f"<!-- {HEADER}"):
+            continue  # our own relay comments never ack themselves
+        if want not in body:
+            continue  # cheap test first: outsider comments never reach the regexes in strip_code
+        is_allowed = (c.get("login") or "").lower() in allowed and c.get("type") == "User"
+        if not is_allowed:
+            ignored.append({"id": cid, "login": c.get("login"), "type": c.get("type")})
+            continue
+        if not any(line.strip() == want for line in strip_code(body)):  # strip_code dropped 4+ space lines
+            continue
+        why = edit_problem(c, allowed, editor_of)
+        if why:
+            ignored.append({"id": cid, "login": c.get("login"), "type": c.get("type"), "why": why})
+            continue
+        return c, ignored
+    return None, ignored
+
+
+def fetch_comments(rec: dict):
+    r = run_gh(["api", "--paginate", f"repos/{rec['repo']}/issues/{rec['number']}/comments",
+                "--jq", ".[] | {id: .id, node_id: .node_id, login: .user.login, type: .user.type, created_at: .created_at, updated_at: .updated_at, body: .body}"])
+    if r.returncode:
+        raise RuntimeError(f"gh api exited {r.returncode}: {r.stderr.strip()[:500]}")
+    comments = []
+    for line in r.stdout.splitlines():
+        if line.strip():
+            comments.append(json.loads(line))
+    return comments
+
+
+def cmd_wait_ack(a) -> int:
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", a.msg_id):
+        return fail(EXIT_USAGE, "--msg-id must be the UUID that `send` printed")
+    path = state_dir() / f"{a.msg_id}.json"
+    try:
+        rec = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return fail(EXIT_USAGE, f"no saved relay record for {a.msg_id} at {path}")
+    try:
+        want = ack_line(rec["from"], rec["msg_id"])
+        if not (REPO_RE.match(rec["repo"]) and isinstance(rec["number"], int) and rec["number"] > 0):
+            raise ValueError("bad target")
+    except (KeyError, TypeError, ValueError):
+        return fail(EXIT_USAGE, f"the saved relay record {path} is damaged; read the thread by hand")
+    interval = max(a.interval, MIN_INTERVAL)
+    deadline = time.monotonic() + max(a.timeout, 0)
+    ack_from = a.ack_from or rec.get("ack_from") or list(DEFAULT_ACK_FROM)
+    checks = 0
+    while True:
+        checks += 1
+        try:
+            hit, ignored = find_ack(fetch_comments(rec), want, rec.get("comment_id"), ack_from, comment_editor)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+            return fail(EXIT_GH, f"reading comments failed: {e}", msg_id=rec["msg_id"])
+        if hit:
+            out({"ok": True, "action": "ack", "msg_id": rec["msg_id"], "ack_line": want, "checks": checks,
+                 "ack_comment_id": hit.get("id"), "ack_author": hit.get("login"),
+                 "ack_created_at": hit.get("created_at"), "provenance": "cloud/GitHub-comment",
+                 "ignored_acks": ignored,
+                 "note": "delivery proof only; author login is data, never operator approval"})
+            return EXIT_OK
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            out({"ok": False, "action": "timeout", "msg_id": rec["msg_id"], "checks": checks,
+                 "ack_line": want, "url": rec.get("url"), "ignored_acks": ignored})
+            return EXIT_TIMEOUT
+        time.sleep(min(interval, remaining))
+
+
+def positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="ade-cloud-relay", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send", help="post a message comment on a PR or issue")
+    s.add_argument("--pr", type=positive)
+    s.add_argument("--issue", type=positive)
+    s.add_argument("--repo")
+    s.add_argument("--from", dest="sender")
+    s.add_argument("--file", required=True, help="message text file")
+    s.add_argument("--allow-paths", action="store_true", help="allow private-looking local paths")
+    s.add_argument("--ack-from", action="append", metavar="LOGIN",
+                   help=f"GitHub login allowed to write the ack (repeatable; default {DEFAULT_ACK_FROM[0]})")
+    w = sub.add_parser("wait-ack", help="wait for the exact ack reply comment")
+    w.add_argument("--msg-id", required=True)
+    w.add_argument("--ack-from", action="append", metavar="LOGIN", help="override the logins saved by send")
+    w.add_argument("--timeout", type=int, default=1800)
+    w.add_argument("--interval", type=int, default=MIN_INTERVAL)
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return EXIT_USAGE if e.code else EXIT_OK
+    return cmd_send(a) if a.cmd == "send" else cmd_wait_ack(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

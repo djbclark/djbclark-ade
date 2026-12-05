@@ -1333,6 +1333,89 @@ def _aiuse_identity(row: dict[str, Any], family: Any) -> tuple[str | None, Any]:
     return (acct[0], org), family
 
 
+CSWAP_SEQUENCE = Path.home() / ".claude-swap-backup" / "sequence.json"
+
+
+def _email(value: Any) -> str | None:
+    return value.strip().lower() or None if isinstance(value, str) else None
+
+
+def _live_claude_login() -> str | None:
+    """The email of the LIVE default Claude login (`oauthAccount.emailAddress` of `~/.claude.json`;
+    `ROUTE_AGENT_CLAUDE_JSON` overrides the path), the identity a Paseo-launched worker runs as. cswap reads the same
+    field (`_get_current_identity_triple`). `$CLAUDE_CONFIG_DIR` is ignored on purpose: the daemon launches workers on the
+    default login, whatever per-terminal `cswap run N` profile the planner itself runs in. Only that one field is read;
+    anything unreadable is None."""
+    path = os.environ.get("ROUTE_AGENT_CLAUDE_JSON") or str(Path.home() / ".claude.json")
+    try:
+        return _email(json.loads(Path(path).read_text())["oauthAccount"]["emailAddress"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _cswap_active_email() -> str | None:
+    """cswap's record of its active slot's email (`sequence.json`: `activeAccountNumber` and that slot's `email`
+    only; `CSWAP_SEQUENCE_JSON` overrides the path), or None. It is a record of the last SWITCH, not the live login."""
+    path = Path(os.environ.get("CSWAP_SEQUENCE_JSON") or CSWAP_SEQUENCE)
+    try:
+        raw = json.loads(path.read_text())
+        return _email(raw["accounts"][str(raw["activeAccountNumber"])]["email"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def active_claude_account() -> str | None:
+    """The email (lower-cased) of the Claude account a default `claude` launch uses now, or None when unknown.
+
+    The LIVE login (`_live_claude_login`) is the truth: an in-session `/login` re-points it without a cswap switch, so
+    cswap's `sequence.json` record can be stale. The record is only a cross-check: when it names another account than the
+    live login the answer is None (unknown, the old fail-closed fold), never either account. No readable live login is
+    None as well. `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT`, when SET, overrides both (fixtures and tests; an empty value means
+    unknown; never export it in a long-lived shell, it would outlive the next switch or `/login`). 2026-12-05, two Claude
+    accounts."""
+    env = os.environ.get("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT")
+    if env is not None:
+        return _email(env)
+    live = _live_claude_login()
+    if live is None:
+        return None
+    seen = _cswap_active_email()
+    return live if seen in (None, live) else None
+
+
+def _price(value: Any) -> float | None:
+    """A plan price in USD: a finite, non-negative number (not a percentage, so never clamped to 100)."""
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Split `aiuse --available` rows into (rows that feed the `claude` pool, other Claude accounts' readings).
+
+    Two Claude subscriptions share one aiuse `pool_id`/family and differ only by `account`; a default `claude` launch runs
+    as the LIVE login (`active_claude_account`), so only that account's rows may fund the pool. Another account's row is kept aside as
+    information (`other_accounts` on the pool entry), never as headroom: the Pro account's 5-hour window must not read as the
+    Max account's quota, nor the reverse. `active` None (unknown) or no row naming an account changes nothing: the
+    existing fail-closed fold stays. A row without an `account` is kept (it cannot be shown to be another account)."""
+    if active is None:
+        return rows, []
+    kept: list[Any] = []
+    others: list[dict[str, Any]] = []
+    for row in rows:
+        acct = row.get("account") if isinstance(row, dict) and row.get("provider") == "claude" else None
+        if isinstance(acct, str) and acct.strip() and acct.strip().lower() != active:
+            if row.get("pool_family") in (None, "default"):
+                usable = row.get("usable_now") is not False and row.get("state") != "blocked"
+                others.append({"account": acct.strip(),
+                               "remaining": _pct(row.get("headroom_percent")) if usable else 0.0,
+                               "binding_window": row.get("binding_window"), "usable_now": row.get("usable_now"),
+                               "floor_percent": _pct(row.get("floor_percent")),
+                               "monthly_price": _price(row.get("monthly_price")),
+                               "launchable": False})
+            continue
+        kept.append(row)
+    return kept, others
+
+
 def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None, Any]) -> bool:
     """Whether a reading folds into a pool key as ANOTHER account (`_merge_pool(accounts=True)`, fail closed).
 
@@ -1341,6 +1424,10 @@ def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None
     merge at all, and an unidentified account (no `account`/`id`, or an aiuse `account` with no organization field: `_aiuse_identity`) cannot be shown to be the same, so it counts as another
     one (rt-01 D1 behaviour, kept)."""
     return bool(seen) and not (who[0] is not None and all(s == who for s in seen))
+
+
+# per-account metadata an aiuse row attaches to its pool entry (`_providers_from_available`); `_merge_pool` keeps it across a fold
+ACCOUNT_FIELDS = ("account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
 
 
 def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accounts: bool = False) -> None:
@@ -1370,6 +1457,14 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
     if resets:
         merged["sublimit_resets"] = resets      # when each model sublimit (`fable`) next resets, for the wait message
     merged["remaining"] = e_rem if take_new else p_rem
+    if not accounts:
+        # the account metadata (`ACCOUNT_FIELDS`) belongs to the quota, not to whichever reading is tighter: a Paseo reading
+        # carries none, so a tighter one must not strip the aiuse row's floor, identity and other accounts (PR 1313 review)
+        for field in ACCOUNT_FIELDS:
+            if merged.get(field) is None:
+                kept = (prior if take_new else entry).get(field)
+                if kept is not None:
+                    merged[field] = kept
     into[key] = merged
 
 
@@ -1388,6 +1483,7 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
     present it fills `windows`, `sublimits` and the bind fields and can only tighten the
     row's `remaining`, never loosen it. Malformed rows raise (the caller falls back)."""
     pools: dict[str, Any] = {}
+    rows, other_claude = _active_claude_rows(rows, active_claude_account())   # only the ACTIVE Claude account funds `claude`
     foreign: list[tuple[str, float]] = []
     errored: set[str] = set()                       # providers with an error row: an account whose quota is unknown
     key_provider: dict[str, str] = {}               # pool key -> the provider whose rows built it
@@ -1434,6 +1530,12 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
             "binding_window": row.get("binding_window"),
             "available_at": row.get("available_at"),
             "requires_operator_approval": row.get("requires_operator_approval"),
+            # the account's own price-scaled floor (aiuse json-contract 'Headroom floors'): `quota_nudge` derives its
+            # per-account wrap-up lines from it (2026-12-05)
+            "account": row.get("account") if isinstance(row.get("account"), str) else None,
+            "floor_percent": _pct(row.get("floor_percent")),
+            "headroom_above_floor_percent": _pct(row.get("headroom_above_floor_percent")),
+            "monthly_price": _price(row.get("monthly_price")),
         }
         if row.get("binding_window"):
             entry["windows"][row["binding_window"]] = None if top is None else round(top, 1)
@@ -1485,6 +1587,8 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
         cur = pools.get(fkey)
         if cur is not None and cur.get("remaining") is not None and rem < cur["remaining"]:
             cur["remaining"] = rem
+    if other_claude and "claude" in pools:
+        pools["claude"]["other_accounts"] = other_claude      # information only: a default launch cannot use them
     for key, entry in pools.items():
         if key_provider.get(key) in errored:
             # the error row's pool family is unknown, so every pool its provider built stays unknown for the plenty gate

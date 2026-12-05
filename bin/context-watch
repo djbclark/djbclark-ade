@@ -39,6 +39,13 @@ window at the model's), unknown for any other id. The model is the agent's provi
 disagreed with the hook). Not read: project-level settings, `--autocompact`, other models' windows. The hook's tiers (hard = wall - 50k,
 boundary = wall - 80k and at least 120k) derive from the same wall, so the band printed here is the one the hook uses.
 
+Per-session window exception (2026-12-05, issue #1301): an agent whose handoff successor was launched with an
+approved exception (`bin/ade-window-exception`, `ade-self-session handoff --window-exception`) is scored against
+that launch window from the exception ledger instead of this process's own env var (a paseo-source agent only; the
+line gains `window exception wx-...`; JSON field `window_exception`). The ledger records the LAUNCH value: if Paseo
+drops `--env` on a resume, Claude compacts at the default again while this line still shows the exception, and only
+that session's own hook (it reads its real env) is exact. No approved, consumed record: the default, as before.
+
 Agent text (titles, cwd) and ids are untrusted: text goes through `clean_text` (escape sequences, control,
 bidi and zero-width characters out; copied from session-finder's fleet.py on 2026-11-06 so this tool no
 longer imports it) and onto one line; ids must match the uuid pattern (PASEO_ID) before they reach a path or an argv.
@@ -60,7 +67,7 @@ Which agents (--source, default auto):
 hides agents whose nudge band is below BAND (ok < early < boundary < hard < wall); unknown sizes
 (`?` / `compacted`) are hidden the same way. --json prints a list of records (id, short_id, title,
 cwd, session, transcript, source, status, tokens, ceiling, pct, headroom, nudge_band, nudge_level,
-nudge_growth, paseo_window, paseo_pct), sorted like the text; status is ok, compacted, no-session,
+nudge_growth, paseo_window, paseo_pct, window_exception), sorted like the text; status is ok, compacted, no-session,
 no-transcript or unreadable. nudge_band / paseo_* are set only on status=ok; nudge_level is the
 hook's last fired level from ~/.claude/state/context-nudges.json when that session has an entry
 (None otherwise); nudge_growth is tokens minus that entry's baseline when the baseline is an int.
@@ -83,6 +90,7 @@ sys.dont_write_bytecode = True  # before the imports by path below: "nothing is 
 # Urgency ladder shared by --min-band and the line label; keep in sync with nudge_band().
 BAND_ORDER = ("ok", "early", "boundary", "hard", "wall")
 HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "context_size_nudge.py"
+WINDOW_EXCEPTION = Path(__file__).resolve().parent / "ade_window_exception.py"
 _loaded = {}
 
 # A Paseo agent id or a Claude session id: a uuid, checked before either reaches a path or an argv.
@@ -111,6 +119,15 @@ def _import(name, path):
 
 def _hook():
     return _import("context_size_nudge", HOOK)
+
+
+def window_exception(agent_id):
+    """The approved per-session window exception this agent was launched with (ade_window_exception ledger:
+    `bin/ade-self-session handoff --window-exception`), else None. Any ledger problem is None: the default stays."""
+    try:
+        return _import("ade_window_exception", WINDOW_EXCEPTION).exception_for_agent(agent_id)
+    except Exception:  # noqa: BLE001 - the ledger is optional; a failure to load it never hides an agent
+        return None
 
 
 def read_settings():
@@ -172,11 +189,11 @@ def nudge_band(tokens, ceiling, growth=None):
     return "ok"
 
 
-def ceiling(settings, model=None):
+def ceiling(settings, model=None, launched_window=None):
     """Tokens at which Claude Code auto-compacts this agent: the hook's compaction_wall (ONE copy, 2026-11-21).
     See there: min(configured window, the model's window) less AUTO_COMPACT_BUFFER, env first, then
     `modelSettings[<model>]`, then `autoCompactWindow`; nothing known: 300k (267k), as the hook falls back."""
-    return _hook().compaction_wall(settings, model)
+    return _hook().compaction_wall(settings, model, launched_window)
 
 
 def projects_dir():
@@ -272,7 +289,9 @@ def measure(row, transcript, settings, model=None, nudge_state=None):
     row["paseo_window"] = row["paseo_pct"] = None
     if not model and transcript:
         model = hook._last_assistant_model(transcript)
-    limit = row["ceiling"] = ceiling(settings, model)
+    exc = window_exception(row["id"]) if row.get("source") == "paseo" else None
+    row["window_exception"] = exc["id"] if exc else None
+    limit = row["ceiling"] = ceiling(settings, model, exc["window"] if exc else None)
     if transcript is None:
         row["status"] = row.get("status") or "no-transcript"
         return row
@@ -366,8 +385,9 @@ def format_row(row):
         band = row.get("nudge_band") or "ok"
         paseo = row.get("paseo_pct")
         paseo_bit = f" · paseo~{round(paseo)}%" if isinstance(paseo, (int, float)) else ""
+        exc_bit = f" · window exception {_plain(row['window_exception'])}" if row.get("window_exception") else ""
         return (f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) "
-                f"{band} · {wall}{paseo_bit}")
+                f"{band} · {wall}{paseo_bit}{exc_bit}")
     return f"{head} compacted" if row["status"] == "compacted" else f"{head} ?"
 
 
