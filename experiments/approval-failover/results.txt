@@ -1,0 +1,21 @@
+PASS run 1: dual-route concurrent duplicate: one commit
+PASS run 1: SIGKILL leader: existing receipt recovered, retries cannot overwrite or fire again
+PASS run 1: two surviving members accept a new decision
+PASS run 1: revoked epoch fences a stale approval
+PASS run 1: one surviving member can show cached pending state but cannot confirm or apply
+PASS run 1: quorum recovery reconciles uncertain result; conflicting retry does not reapply
+PASS run 2: dual-route concurrent duplicate: one commit
+PASS run 2: SIGKILL leader: existing receipt recovered, retries cannot overwrite or fire again
+PASS run 2: two surviving members accept a new decision
+PASS run 2: revoked epoch fences a stale approval
+PASS run 2: one surviving member can show cached pending state but cannot confirm or apply
+PASS run 2: quorum recovery reconciles uncertain result; conflicting retry does not reapply
+PASS run 3: dual-route concurrent duplicate: one commit
+PASS run 3: SIGKILL leader: existing receipt recovered, retries cannot overwrite or fire again
+PASS run 3: two surviving members accept a new decision
+PASS run 3: revoked epoch fences a stale approval
+PASS run 3: one surviving member can show cached pending state but cannot confirm or apply
+PASS run 3: quorum recovery reconciles uncertain result; conflicting retry does not reapply
+PASS two-voter run 1: healthy pair accepted; one loss prevented new acceptance
+PASS two-voter run 2: healthy pair accepted; one loss prevented new acceptance
+PASS two-voter run 3: healthy pair accepted; one loss prevented new acceptance
