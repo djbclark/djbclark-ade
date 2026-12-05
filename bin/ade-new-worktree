@@ -2,7 +2,7 @@
 """ade-new-worktree — create a claimed task worktree from the remote's real default branch (2026-12-04).
 
     ade-new-worktree --repo NAME_OR_PATH --name SLUG [--branch BRANCH]
-                     [--ownerless | --owner-agent ID] [--root DIR] [--claims-bin PATH]
+                     [--owner-agent ID | --ownerless] [--root DIR] [--claims-bin PATH]
 
 A lead once typed `git worktree add -b X PATH origin/main` into a repo whose default is `master`
 (the docs showed a literal `origin/master`, so the example was copied and edited by guess). This
@@ -18,8 +18,12 @@ tool resolves the base instead of guessing it:
      `origin/HEAD` is reported on stderr. `git remote set-head` is never run.
   3. `git worktree add -b BRANCH <root>/<repo>-<slug>-wt <base sha>` (root default `~/src`; the
      checkout named by --repo is never edited, switched or stashed; a dirty tree does not matter);
-  4. claim it with `ade_claims.py new --path WT` (default `--ownerless`, for a lead that binds the
-     worker later with `ade_claims.py bind-owner`; `--owner-agent ID` names the owner now);
+  4. claim it with `ade_claims.py new --path WT`, owned by the caller as the git guard will see it: the identity
+     `ade_claims.caller_ident()` resolves (`ADE_CLAIM_ID`, else the Claude session id, else `PASEO_AGENT_ID`; an
+     Agent-tool sub-agent or REPL call has an empty `PASEO_AGENT_ID` and gets its session id). `--owner-agent ID`
+     names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
+     none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
+     (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
   5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"}.
 
 --branch defaults to SLUG. --root is made absolute and may not lie inside the checkout or any linked worktree of the repo. GIT_DIR,
@@ -153,9 +157,24 @@ def resolve_base(repo: Path) -> tuple[str, str]:
     )
 
 
-def claim(path: Path, claims_bin: str, owner_agent: str | None, branch: str) -> str:
-    cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", f"ade-new-worktree {branch}"]
-    cmd += ["--owner-agent", owner_agent] if owner_agent else ["--ownerless"]
+def caller_owner_flags() -> list[str]:
+    """`ade_claims.py new` owner flags for the identity the git guard resolves for this process (`caller_ident`), else []."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import ade_claims  # type: ignore[import-not-found]
+    ident = ade_claims.caller_ident()
+    if not ident:
+        return []
+    paseo = getattr(ident, "paseo_agent", None)  # a Paseo id rides along with a Claude session id
+    if ade_claims.is_paseo_agent_id(paseo):
+        return ["--owner-agent", paseo]
+    # A bare Claude session id or ADE_CLAIM_ID is no Paseo agent: as owner.agent it would read as a gone agent and the
+    # ade-claim plugin would rebind it to the next agent opened in the worktree; as owner.session it is the guard's own key.
+    return ["--owner-session", str(ident)]
+
+
+def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str) -> str:
+    cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", f"ade-new-worktree {branch}", *owner_flags]
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:
@@ -174,6 +193,12 @@ def run(a: argparse.Namespace) -> dict:
         raise Refusal(f"--name must match {SLUG_RE.pattern}: {a.name!r}")
     if a.owner_agent is not None and not a.owner_agent.strip():
         raise Refusal("--owner-agent is empty")
+    owner_flags = ["--owner-agent", a.owner_agent] if a.owner_agent else ["--ownerless"] if a.ownerless else caller_owner_flags()
+    if not owner_flags:
+        raise Refusal(
+            "no owner: PASEO_AGENT_ID, ADE_CLAIM_ID and the Claude session id are all unset, so the git guard cannot "
+            "name you. Nothing was created. Pass --owner-agent <your agent id>, or pass --ownerless and then run "
+            f"`python3 -I {HERE / 'ade_claims.py'} bind-owner --id <claim_id from the JSON> --owner-agent <your agent id>`")
     main, name = repo_main(a.repo)
     branch = a.branch or a.name
     if branch.startswith("-") or not valid_branch(main, branch):
@@ -208,7 +233,10 @@ def run(a: argparse.Namespace) -> dict:
     if w.returncode != 0:
         raise Refusal(f"git worktree add failed: {w.stderr.strip()[:300]}", 4)
     claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
-    cid = claim(wt, claims_bin, a.owner_agent, branch)
+    cid = claim(wt, claims_bin, owner_flags, branch)
+    if owner_flags == ["--ownerless"]:
+        print(f"ade-new-worktree: claim {cid} has no owner; bind it before the first commit: python3 -I "
+              f"{HERE / 'ade_claims.py'} bind-owner --id {cid} --owner-agent <agent id>", file=sys.stderr)
     return {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
 
 
@@ -218,8 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", required=True, help="slug: worktree is <root>/<repo>-<slug>-wt")
     ap.add_argument("--branch", help="new branch name (default: the slug)")
     g = ap.add_mutually_exclusive_group()
-    g.add_argument("--ownerless", action="store_true", help="claim with no owner (default); bind it later")
-    g.add_argument("--owner-agent", help="Paseo agent id that owns the claim now")
+    g.add_argument("--ownerless", action="store_true", help="claim with no owner; bind it later (default: the caller's guard identity)")
+    g.add_argument("--owner-agent", help="agent id that owns the claim (default: the caller's guard identity)")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
     ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     a = ap.parse_args(argv)

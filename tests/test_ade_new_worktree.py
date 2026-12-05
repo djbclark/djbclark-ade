@@ -58,15 +58,32 @@ def env(tmp_path, monkeypatch):
     stub.write_text(STUB)
     monkeypatch.setenv("STUB_OUT", str(out))
     monkeypatch.delenv("STUB_FAIL", raising=False)
+    for k in IDENT_VARS:  # in-process main() runs read the guard identity from os.environ: fix it, whatever runs the suite
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PASEO_AGENT_ID", CALLER)
     return {"out": out, "stub": stub, "root": tmp_path / "wts"}
 
 
-def run_tool(env, co, *extra, name="slice"):
+CALLER = "bb7b92ed-4e31-47e5-a7ae-2fb2747afccd"
+IDENT_VARS = ("ADE_CLAIM_ID", "PASEO_AGENT_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ACP_RUN_AGENT")
+
+
+def caller_env(paseo=CALLER, session=None):
+    """The guard's identity inputs, fixed: PASEO_AGENT_ID (blank = an Agent-tool sub-agent) and the Claude session id."""
+    e = {k: v for k, v in GIT_ENV.items() if k not in IDENT_VARS and not k.startswith("CODEX_")}
+    if paseo is not None:
+        e["PASEO_AGENT_ID"] = paseo
+    if session:
+        e["CLAUDE_CODE_SESSION_ID"] = session
+    return e
+
+
+def run_tool(env, co, *extra, name="slice", ident=None):
     env["root"].mkdir(exist_ok=True)
     return subprocess.run(
         [sys.executable, str(TOOL), "--repo", str(co), "--name", name, "--root", str(env["root"]),
          "--claims-bin", str(env["stub"]), *extra],
-        capture_output=True, text=True, env={**GIT_ENV, "STUB_OUT": str(env["out"]),
+        capture_output=True, text=True, env={**(ident or caller_env()), "STUB_OUT": str(env["out"]),
                                              **({"STUB_FAIL": "1"} if os.environ.get("STUB_FAIL") else {})})
 
 
@@ -124,13 +141,61 @@ def test_neither_branch_refuses_and_creates_nothing(tmp_path, env):
     assert "slice" not in git("branch", "--list", cwd=co)
 
 
-def test_claim_call_ownerless_default(tmp_path, env):
+def test_claim_call_owned_by_paseo_agent_id_default(tmp_path, env):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = run_tool(env, co)
     argv = json.loads(env["out"].read_text())
     assert r.returncode == 0
     assert argv[0] == "new" and argv[argv.index("--path") + 1] == str(env["root"] / "proj-slice-wt")
+    assert argv[argv.index("--owner-agent") + 1] == CALLER and "--ownerless" not in argv
+
+
+def test_empty_paseo_agent_id_owner_is_the_claude_session_id(tmp_path, env):
+    """An Agent-tool sub-agent or REPL call: PASEO_AGENT_ID is empty, the guard names the Claude session id."""
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = run_tool(env, co, ident=caller_env(paseo="", session=CALLER))
+    argv = json.loads(env["out"].read_text())
+    assert r.returncode == 0, r.stderr
+    assert argv[argv.index("--owner-session") + 1] == CALLER and "--owner-agent" not in argv and "--ownerless" not in argv
+
+
+def test_paseo_agent_id_wins_over_the_session_id_as_owner(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    other = "8ec213c7-f373-4829-88a2-5a1c8fe6b8b4"
+    assert run_tool(env, co, ident=caller_env(paseo=CALLER, session=other)).returncode == 0
+    argv = json.loads(env["out"].read_text())
+    assert argv[argv.index("--owner-agent") + 1] == CALLER
+
+
+def test_non_uuid_identities_are_session_owners(tmp_path, env):
+    """ADE_CLAIM_ID and a harness-label PASEO_AGENT_ID are no Paseo agent: owner.session, which is_mine accepts."""
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = run_tool(env, co, ident={**caller_env(paseo=CALLER), "ADE_CLAIM_ID": "some-claim-id"})
+    assert r.returncode == 0, r.stderr
+    argv = json.loads(env["out"].read_text())
+    assert argv[argv.index("--owner-session") + 1] == "some-claim-id" and "--owner-agent" not in argv
+    r = run_tool(env, co, name="other", ident=caller_env(paseo="codex"))
+    assert r.returncode == 0, r.stderr
+    argv = json.loads(env["out"].read_text())
+    assert argv[argv.index("--owner-session") + 1] == "codex" and "--owner-agent" not in argv
+
+
+def test_no_resolvable_identity_refuses_before_creating_anything(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = run_tool(env, co, ident=caller_env(paseo=""))
+    assert r.returncode == 2
+    assert "--owner-agent" in r.stderr and "bind-owner --id" in r.stderr and "ade_claims.py" in r.stderr
+    assert not (env["root"] / "proj-slice-wt").exists() and not env["out"].exists()
+    assert "slice" not in git("branch", "--list", cwd=co)
+
+
+def test_explicit_ownerless_still_works_and_names_the_bind_owner_line(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = run_tool(env, co, "--ownerless", ident=caller_env(paseo=""))
+    argv = json.loads(env["out"].read_text())
+    assert r.returncode == 0, r.stderr
     assert "--ownerless" in argv and "--owner-agent" not in argv
+    assert "bind-owner --id stub-claim-id --owner-agent" in r.stderr
 
 
 def test_claim_call_with_owner_agent(tmp_path, env):
@@ -183,7 +248,7 @@ def test_linked_worktree_as_repo_names_the_main_checkout(tmp_path, env):
 def test_bad_arguments_refused(tmp_path, env, extra, msg):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--root", str(env["root"]),
-                        "--claims-bin", str(env["stub"]), *extra], capture_output=True, text=True, env=GIT_ENV)
+                        "--claims-bin", str(env["stub"]), *extra], capture_output=True, text=True, env=caller_env())
     assert r.returncode == 2 and msg in r.stderr
     assert not env["root"].exists() or not list(env["root"].iterdir())
 
@@ -223,13 +288,20 @@ def test_real_claims_tool_end_to_end(tmp_path, env, monkeypatch):
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "state"))
     env["root"].mkdir()
     r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--name", "e2e", "--root", str(env["root"])],
-                       capture_output=True, text=True, env={**GIT_ENV, "ADE_STATE_DIR": str(tmp_path / "state")})
+                       capture_output=True, text=True, env={**caller_env(paseo="", session=CALLER), "ADE_STATE_DIR": str(tmp_path / "state")})
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     assert j["base"] == "origin/master" and j["claim_id"]
     lst = subprocess.run([sys.executable, str(ROOT / "bin" / "ade_claims.py"), "list", "--json"],
                          capture_output=True, text=True, env={**GIT_ENV, "ADE_STATE_DIR": str(tmp_path / "state")})
     assert j["claim_id"] in lst.stdout
+    # the owner is the caller: the guard's own is_mine accepts it (the bug: no owner, the claim id stood in for it)
+    sys.path.insert(0, str(ROOT / "bin"))
+    import ade_claims
+    claim = next(c for c in json.loads(lst.stdout) if c["id"] == j["claim_id"])
+    # a bare session id is owner.session, never a Paseo-shaped owner.agent the ade-claim plugin could rebind as "gone"
+    assert claim["owner"]["session"] == CALLER and not claim["owner"]["agent"]
+    assert ade_claims._bind_owner_shape(claim) is None and ade_claims.is_mine(claim, CALLER)
 
 
 def test_renamed_remote_default_is_not_stale(tmp_path, env):
@@ -261,7 +333,7 @@ def test_relative_root_is_made_absolute_and_not_inside_checkout(tmp_path, env):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--name", "rel", "--root", "relroot",
                         "--claims-bin", str(env["stub"])], cwd=tmp_path, capture_output=True, text=True,
-                       env={**GIT_ENV, "STUB_OUT": str(env["out"])})
+                       env={**caller_env(), "STUB_OUT": str(env["out"])})
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     assert j["path"] == str(tmp_path.resolve() / "relroot" / "proj-rel-wt")
@@ -342,7 +414,7 @@ def test_git_location_vars_are_scrubbed(tmp_path, env):
         [sys.executable, str(TOOL), "--repo", str(co), "--name", "scrub", "--root", str(env["root"]),
          "--claims-bin", str(env["stub"])],
         capture_output=True, text=True,
-        env={**GIT_ENV, "STUB_OUT": str(env["out"]), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+        env={**caller_env(), "STUB_OUT": str(env["out"]), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
              "GIT_COMMON_DIR": str(other / ".git"), "GIT_INDEX_FILE": str(other / ".git" / "index")})
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
