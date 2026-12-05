@@ -188,6 +188,59 @@ unanimous to keep 300,000. Raise it only per model or launch, on evidence (for
 example Fable at about 400k after 20+ compactions in one session), never
 globally. See `~/ops/site-private-djbclark/memory/feedback_self_compact.md`.
 
+**Per-model windows (2026-12-05, issue #1301; the "400k limit" some sessions showed).** The 300,000
+above is the top-level `autoCompactWindow`, and Claude Code ranks a per-model value above it: a
+window saved for the current model in `modelSettings[<model>].autoCompactWindow` beats the top-level
+key in the same file ([model-config docs](https://code.claude.com/docs/en/model-config)).
+The value `"auto"` there means "the window Anthropic tuned for this model". For a model with a native
+1M window, `auto` is **400K**, so the session compacts near 367K and its context readout shows a
+400k limit ([Compaction near 400K on a 1M model](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)).
+Claude Code itself wrote those `"auto"` entries into `~/.claude/settings.json` (its one-time
+"Autocompact now defaults to 400k tokens" prompt, or `/autocompact auto`), not our template, so on
+2026-12-05 about a dozen entries (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5*`, haiku,
+mythos, older opus) silently overrode the 300k. Precedence, highest first (same docs): the
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` env var, the `--autocompact` flag for one launch (it beats every
+settings scope), settings scopes by their usual order (managed first), and within one file the
+per-model `modelSettings` entry (`/autocompact N`) over the top-level `autoCompactWindow`; with none
+set, the model default (`auto`).
+
+The fix is in `bin/ade-settings-apply` (`docs/claude-settings-apply.md`, rule R2c): the template
+gives every `modelSettings` entry `"autoCompactWindow": 300000`, and the apply rewrites a live
+per-model value that is exactly `"auto"` to the template's window for that model, else the
+template's top-level 300000, also for models the template does not list. A live number (a window
+chosen with `/autocompact 500k`) is a deliberate choice and is never touched. `ade update` re-applies
+this, so an `auto` that Claude Code writes again (a fresh model id, the 400k prompt) is corrected at
+the next update, not at once; answer that prompt with **Keep** or close it.
+`context_size_nudge.py` and `context-watch` still read `"auto"` as unset (section 6 item 2), so they
+scored such a session against 267k while Claude Code compacted near 367k; with no `"auto"` left in
+live settings the two agree.
+
+### Proposed: per-session window exception (not built)
+
+Status: a proposal for the operator (issue #1301 part 2), not implemented and not wired anywhere. Need:
+an agent whose work really justifies more than 300k (a long migration, a whole-corpus read) has no way
+to ask for it today except the operator typing `/autocompact` himself. Facts from the docs above that
+bound the design: only a launch-time flag or env var, or a saved `modelSettings` number, changes what
+Claude Code really does; a state file read by our hook and `context-watch` changes only what they
+report, not when Claude compacts.
+
+1. **Operator runs `/autocompact N` (zero code).** Saved per model into `modelSettings` and kept by
+   rule R2c. Cheapest, but it is global for that model until someone undoes it, it logs no reason, and
+   every other session on that model inherits it.
+2. **Launch-time window, requested by the agent, approved by the operator.** The agent asks its lead
+   (a `/steps` card: window, reason, expiry); on yes, `bin/ade-self-session` hands off into a
+   successor launched with `claude --autocompact N` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW=N` (the hook
+   already reads that env var, since it is a child of the session). One session only, ends with that
+   session, nothing persists in settings. Costs one handoff.
+3. **Ledger plus readers.** A small file under `~/.local/state/djbclark-ade/` (agent id, window, reason,
+   approved by, expiry) that `context_size_nudge.py` and `context-watch` honour when scoring tiers, and
+   that gives the reason an audit trail. Alone it is advisory (Claude would still compact at 300k, so
+   the readouts would lie), so it only makes sense together with option 2.
+
+Recommendation: option 2 with the option-3 ledger line as its record, so the real window, the nudge
+tiers and the logged reason agree; option 1 stays the operator's own manual path. Awaiting the
+operator's choice: nothing here is built until he picks.
+
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
 > **Archive (2026-11-09).** OpenCode is not a current TUI under the Pi-only
@@ -379,7 +432,8 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    minus `AUTO_COMPACT_BUFFER` (33,000). Window = min(configured, model window). Configured: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
    of the `context-watch` process (assumed to beat settings), else `modelSettings[<model>].autoCompactWindow`,
    else `autoCompactWindow` of `~/.claude/settings.json` (300,000 today, so 267,000); `"auto"` counts as
-   unset. Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
+   unset (Claude Code itself uses 400K for `auto` on a native 1M model, so a live `"auto"` makes this
+   readout understate the real ceiling; `ade-settings-apply` rewrites it, section 2). Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
    unknown for any other id; the model comes from the provider string (`claude/<model>`), else the
    transcript's newest assistant record. With neither: 1M when settings `model` carries `[1m]`, else
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the
