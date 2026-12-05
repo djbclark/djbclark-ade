@@ -492,7 +492,7 @@ def test_skills_stderr_warnings_surface():
     ("not installed (no /x/agent-data/workflows)", "unknown"),
     ("missing", "missing"), ("dangling -> /x", "dangling"), ("other link -> /x", "elsewhere"),
     ("chained via /x", "elsewhere"), ("real dir/file (not ours)", "elsewhere"), ("stale copy", "elsewhere"),
-    ("weird", "other")])
+    ("self-managed by graft; not linked", "ok"), ("weird", "other")])
 def test_classify(state, want):
     assert cw.classify_skill_state(state) == want
 

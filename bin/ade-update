@@ -487,6 +487,10 @@ def classify(state):
     re-renders them), `real dir/file (not ours)`, `copy of a removed skill` and `unsafe source symlink` (the skill
     holds a link that leaves it; the helper refuses to copy it, 2026-10-23) stay stuck (round 15)."""
     state = re.sub(r" \(.*\)$", "", state)
+    if state.startswith("self-managed"):  # the skill's own tool owns the entry (graft in ~/.gemini/skills)
+        return "ok"
+    if state.startswith("linked, but "):  # our link where the tool rewrites in place: link mode unlinks it
+        return "fixable"
     if state in OK_LINK_STATES or state == "copied" or state.startswith(("via ", "not installed")):
         return "ok"
     if state in ("missing", "stale copy") or state.startswith(("dangling", "chained")):

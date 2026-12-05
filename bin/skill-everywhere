@@ -303,6 +303,8 @@ gemini|~/.gemini/skills
 cursor-agent|via ~/.claude/skills
 grokbot|copy ~/agent-data/workflows
 '
+# `<target>:<skill>` pairs where the skill's own tool writes SKILL.md in place, so no link into our tracked source.
+self_managed='gemini:graft'
 
 mode=link dry=0 all=0 adopt_legacy=0
 while [[ ${1:-} == -* ]]; do
@@ -543,6 +545,9 @@ copy_target() {  # copy_target <dir>; uses $bin $name $src $mode $dry
 }
 
 rc=0
+for name in "$@"; do  # explicit names get the same check as --all names: `./graft` must not dodge the self-managed list
+  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "error: unsafe skill name: $name" >&2; exit 2; }
+done
 paseo_named=0  # `--remove paseo` names the paseo step explicitly
 # Skill links can be healthy while Codex's shared instructions point at a
 # retired home-agents.md location. Report that separately in read-only checks.
@@ -585,6 +590,40 @@ for name in "$@"; do
     if ! target_installed "$bin"; then printf '  %-13s not installed\n' "$bin"; continue; fi
     if [[ $dir == via* || $dir == x* ]]; then printf '  %-13s %s\n' "$bin" "${dir#x }"; continue; fi
     dir="${dir/#\~/$HOME}"; link="$dir/$name"
+    # A tool that rewrites its own skill file in place must not get a link into the tracked source: the write goes through
+    # the link and dirties the repo (2026-11-30: graft's Antigravity host overwrote skills/graft/SKILL.md via
+    # ~/.gemini/skills/graft; `graft` rewrites it on every init or version bump). Such a target is left to the tool,
+    # and a link of ours already there is removed.
+    if [[ " $self_managed " == *" $bin:$name "* ]]; then
+      # Ours only when both paths resolve (two failed resolutions are both empty and must not compare equal).
+      lreal=""; sreal=""
+      if [[ -L $link ]]; then lreal=$(grealpath -- "$link" 2>/dev/null) || lreal=""; sreal=$(grealpath -- "$src" 2>/dev/null) || sreal=""; fi
+      # A dangling link (its skill dir or worktree is gone) is also ours when its target is exactly <root>/<name> for one
+      # of our skill roots; one pointing anywhere else stays "other link".
+      ours_dangling=0
+      if [[ -L $link && ! -e $link ]]; then
+        ltarget=$(greadlink "$link")
+        for c in "$ade_root/$name" "$priv_root/$name" "$site_root/$name" "$handqa_root/$name" "$secretspec_root/$name" "$chrome_root/$name"; do
+          [[ $ltarget != "$c" ]] || ours_dangling=1
+        done
+      fi
+      if [[ -L $link ]] && { ((ours_dangling)) || [[ -n $lreal && $lreal == "$sreal" ]]; }; then
+        if [[ $mode == check ]]; then
+          printf '  %-13s linked, but %s rewrites it in place (run without --check to unlink)\n' "$bin" "$name"
+          if ((all)); then rc=1; fi
+        else
+          act "unlink $link ($name rewrites it in place)" rm "$link"
+          ((dry)) || { _ledger_del_entry link "$link"; printf '  %-13s unlinked (%s rewrites it in place)\n' "$bin" "$name"; }
+        fi
+      elif [[ -L $link ]]; then
+        # Not ours, so never removed here; but the tool writes through any symlink, so it is a gap to report.
+        printf '  %-13s other link -> %s (%s rewrites through it; left alone)\n' "$bin" "$(greadlink "$link")" "$name"
+        if [[ $mode == check ]]; then
+          if ((all)); then rc=1; fi
+        else echo "warning: $link is a symlink that $name rewrites through; left alone" >&2; fi
+      else printf '  %-13s self-managed by %s; not linked\n' "$bin" "$name"; fi
+      continue
+    fi
     if [[ -n ${gone_srcs[*]:-} && -L $link ]]; then  # --remove of a gone skill: whichever root this link names
       src="$ade_root/$name"
       for c in "${gone_srcs[@]}"; do [[ "$(greadlink "$link")" != "$c" ]] || src=$c; done
