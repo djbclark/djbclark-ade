@@ -1660,6 +1660,29 @@ def test_graft_other_symlinks_in_gemini_are_gaps_and_never_removed(catalog, tmp_
         link.unlink()
 
 
+def test_dangling_own_gemini_graft_link_is_removed_on_remove(catalog):
+    import shutil
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    link = gemini / "graft"
+    link.symlink_to(public / "graft", target_is_directory=True)
+    shutil.rmtree(source)  # the skill dir is gone: the link now dangles but still names our root exactly
+    assert link.is_symlink() and not link.exists()
+    applied = run(gc, "--remove", "graft")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not link.is_symlink()
+
+
+def test_dangling_link_into_another_own_root_is_removed_in_link_mode(catalog):
+    home, public, source, gemini, gc = _gemini_setup(catalog)
+    link = gemini / "graft"
+    # the source lives in the public root; the link names the (absent) private root: dangling, exactly one of our roots
+    link.symlink_to(catalog[1].parent / "private skills" / "graft", target_is_directory=True)
+    assert link.is_symlink() and not link.exists()
+    applied = run(gc, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not link.is_symlink()
+
+
 def test_graft_is_still_linked_into_other_targets(catalog):
     home, public, source, gemini, gc = _gemini_setup(catalog)
     applied = run(catalog, "--all")  # SKILL_EVERYWHERE_ONLY=codex

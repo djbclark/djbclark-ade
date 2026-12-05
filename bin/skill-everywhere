@@ -598,7 +598,16 @@ for name in "$@"; do
       # Ours only when both paths resolve (two failed resolutions are both empty and must not compare equal).
       lreal=""; sreal=""
       if [[ -L $link ]]; then lreal=$(grealpath -- "$link" 2>/dev/null) || lreal=""; sreal=$(grealpath -- "$src" 2>/dev/null) || sreal=""; fi
-      if [[ -L $link && -n $lreal && $lreal == "$sreal" ]]; then
+      # A dangling link (its skill dir or worktree is gone) is also ours when its target is exactly <root>/<name> for one
+      # of our skill roots; one pointing anywhere else stays "other link".
+      ours_dangling=0
+      if [[ -L $link && ! -e $link ]]; then
+        ltarget=$(greadlink "$link")
+        for c in "$ade_root/$name" "$priv_root/$name" "$site_root/$name" "$handqa_root/$name" "$secretspec_root/$name" "$chrome_root/$name"; do
+          [[ $ltarget != "$c" ]] || ours_dangling=1
+        done
+      fi
+      if [[ -L $link ]] && { ((ours_dangling)) || [[ -n $lreal && $lreal == "$sreal" ]]; }; then
         if [[ $mode == check ]]; then
           printf '  %-13s linked, but %s rewrites it in place (run without --check to unlink)\n' "$bin" "$name"
           if ((all)); then rc=1; fi

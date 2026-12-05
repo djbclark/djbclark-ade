@@ -754,7 +754,7 @@ def classify_skill_state(state: str) -> str:
     """ok | unknown | missing | dangling | elsewhere | other. Copy-target rows carry a
     trailing ``(<dest>)`` (``copied (/x)``), stripped first."""
     state = re.sub(r" \(.*\)$", "", state)
-    if state in ("linked", "copied", "present") or state.startswith("via "):
+    if state in ("linked", "copied", "present") or state.startswith(("via ", "self-managed by ")):
         return "ok"
     if state.startswith("not installed"):
         return "unknown"
