@@ -974,7 +974,9 @@ def test_live_auto_window_is_flagged_once_per_session(box):
 
 def test_top_level_auto_window_is_flagged(box):
     box.hook.SETTINGS_PATH.write_text(json.dumps({"autoCompactWindow": "auto"}))
-    assert "top-level" in box(50_000)
+    out = box(50_000)
+    assert "top-level" in out and "set it to 300000 by hand" in out
+    assert "ade-settings-apply" not in out  # the apply does not rewrite the top-level key
 
 
 def test_numeric_windows_are_not_flagged(box):
