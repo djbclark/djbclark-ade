@@ -55,10 +55,11 @@ def test_request_approve_consume_round_trip_logs_reason_and_approval(ledger):
     assert st["status"] == "approved" and st["approved_by"] == "operator via sudo-ask"
     assert PRED in seen[0] and "600000" in seen[0] and "migrate the corpus" in seen[0]  # the dialog shows what is approved
     assert wx.resolve_for_handoff(st["id"], PRED)["window"] == 600_000
-    st = wx.consume(st["id"], SUCC)
+    wx.reserve(st["id"], PRED, "tok")
+    st = wx.consume(st["id"], SUCC, "tok")
     assert st["status"] == "consumed" and st["successor"] == SUCC
     lines = [json.loads(x) for x in ledger.read_text().splitlines()]
-    assert [x["event"] for x in lines] == ["requested", "approved", "consumed"]
+    assert [x["event"] for x in lines] == ["requested", "approved", "reserved", "consumed"]
     assert oct(ledger.stat().st_mode & 0o777) == "0o600"
     assert wx.exception_for_agent(SUCC)["window"] == 600_000
     assert wx.exception_for_agent(PRED) is None
@@ -117,11 +118,12 @@ def test_wrong_agent_and_second_use_are_refused():
     st = approved()
     with pytest.raises(wx.WindowExceptionError, match="not the handing-off agent"):
         wx.resolve_for_handoff(st["id"], OTHER)
-    wx.consume(st["id"], SUCC)
+    wx.reserve(st["id"], PRED, "tok")
+    wx.consume(st["id"], SUCC, "tok")
     with pytest.raises(wx.WindowExceptionError, match="consumed"):
         wx.resolve_for_handoff(st["id"], PRED)
-    with pytest.raises(wx.WindowExceptionError, match="not an approved unused"):
-        wx.consume(st["id"], OTHER)
+    with pytest.raises(wx.WindowExceptionError, match="not a reserved unused"):
+        wx.consume(st["id"], OTHER, "tok")
 
 
 def test_forged_or_malformed_ledger_lines_grant_nothing(ledger):
@@ -330,7 +332,8 @@ def test_handoff_refuses_before_creating_anything_unless_approved(self_session_s
         eid = st["id"]
     elif case == "consumed":
         eid = approved()["id"]
-        wx.consume(eid, OTHER)
+        wx.reserve(eid, PRED, "tok")
+        wx.consume(eid, OTHER, "tok")
     elif case == "missing":
         eid = "wx-000000000000"
     else:
@@ -483,7 +486,7 @@ def test_reserve_is_a_checked_transition_under_the_lock(ledger):
     assert wx.reserve(st["id"], PRED, "t1")["status"] == "reserved"
     with pytest.raises(wx.WindowExceptionError, match="reserved"):
         wx.reserve(st["id"], PRED, "t2")  # the second taker loses
-    assert wx.consume(st["id"], SUCC)["status"] == "consumed"
+    assert wx.consume(st["id"], SUCC, "t1")["status"] == "consumed"
     # a forged `reserved` line with the wrong digest or before approval changes nothing
     req = wx.request(PRED, 600_000, "r")
     with ledger.open("a") as f:
@@ -545,7 +548,8 @@ def test_context_watch_scores_an_exception_agent_against_its_launch_window(tmp_p
     assert base["ceiling"] == 267000 and base["window_exception"] is None
 
     st = approved(agent=PRED, window=600_000)
-    wx.consume(st["id"], ID_A)  # ID_A is the successor the handoff created
+    wx.reserve(st["id"], PRED, "tok")
+    wx.consume(st["id"], ID_A, "tok")  # ID_A is the successor the handoff created
     row = json.loads(box.run("--json", env=env).stdout)[0]
     assert row["ceiling"] == 567000 and row["window_exception"] == st["id"]
     line = box.run(env=env).stdout.strip()
@@ -561,3 +565,56 @@ def test_context_watch_ignores_an_unapproved_or_unused_exception(tmp_path, ledge
     approved(agent=PRED, window=600_000)  # approved but never consumed by a handoff
     row = json.loads(box.run("--json", env={wx.STATE_ENV: str(ledger.parent)}).stdout)[0]
     assert row["ceiling"] == 267000 and row["window_exception"] is None
+
+
+def test_consume_needs_a_reservation_with_the_same_token():
+    """Adversary note on PR 1325: consume and the ledger fold accepted a still-`approved` exception, with no token."""
+    st = approved()
+    with pytest.raises(wx.WindowExceptionError, match="not a reserved unused"):
+        wx.consume(st["id"], SUCC, "tok")  # never reserved by any handoff
+    assert wx.load()[st["id"]]["status"] == "approved"
+    wx.reserve(st["id"], PRED, "tok")
+    with pytest.raises(wx.WindowExceptionError, match="another handoff token"):
+        wx.consume(st["id"], SUCC, "other")
+    with pytest.raises(wx.WindowExceptionError, match="token is required"):
+        wx.consume(st["id"], SUCC, "")
+    assert wx.load()[st["id"]]["status"] == "reserved"
+    assert wx.consume(st["id"], SUCC, "tok")["status"] == "consumed"
+
+
+def test_a_forged_consumed_line_cannot_spend_an_approved_exception(ledger):
+    st = approved()
+    with ledger.open("a") as f:
+        f.write(json.dumps({"event": "consumed", "id": st["id"], "successor": SUCC}) + "\n")
+    assert wx.load()[st["id"]]["status"] == "approved"
+    assert wx.exception_for_agent(SUCC) is None
+
+
+def test_an_absurdly_nested_ledger_line_is_skipped_not_raised(ledger):
+    st = approved()
+    with ledger.open("a") as f:
+        f.write("[" * 200_000 + "\n")
+    assert wx.load()[st["id"]]["status"] == "approved"  # RecursionError used to escape every reader
+    assert wx.exception_for_agent(SUCC) is None
+
+
+def test_settle_fails_closed_on_any_ledger_error(self_session_setup, monkeypatch):
+    """The settle step's docstring says it never raises: a forged or broken ledger must only set `ledger_error`."""
+    service, native, checkpoint = self_session_setup
+    st = approved()
+
+    def boom(*a, **kw):
+        raise wx.WindowExceptionError("ledger busy")
+
+    real = wx.consume
+    monkeypatch.setattr(wx, "consume", boom)
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    monkeypatch.setattr(wx, "consume", real)
+
+    def explode(*a, **kw):
+        raise RuntimeError("forged ledger line")
+
+    monkeypatch.setattr(wx, "load", explode)
+    record["window_exception"].pop("ledger_error", None)
+    assert service._settle_window_exception(record) is True
+    assert "forged ledger line" in record["window_exception"]["ledger_error"]
