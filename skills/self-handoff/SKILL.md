@@ -424,7 +424,9 @@ and the installed `ade-net-resume` / `ade-auto-permit` jobs and `fable-wait` fol
 chain (`docs/self-session.md` C0, C0a, C0c). After a manual handoff that never ran `finish`, run
 `~/src/djbclark-ade/bin/ade-self-session link --predecessor <OLD_UUID> --successor <NEW_UUID> --operator-attested [--repo <REPO>]`
 once the predecessor is archived so the completed succession link, `supervisor/lead`, legacy
-`ade-net-resume` plist, and `ade-lead-of` record are all updated cleanly.
+`ade-net-resume` plist, and `ade-lead-of` record are all updated cleanly. `finish` also replaces a repo-lead record
+whose lead is dead (archived, no live successor) when your chain is a lead of the same repo
+(`finish-stale-takeover`, `docs/self-session.md` C0c item 3); `ade-lead-of check` flags a record that stayed stale.
 
 **Placement & WORKER/OTHER box reuse:** Placement differs: workers go in the lead's one
 `WORKERS <repo>` box (structured `ade.box=WORKER`), and workers the operator asks for interactively in the lead's own

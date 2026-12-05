@@ -621,6 +621,40 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    window display names — always returning `verified: false` (exit `3` for a single unverified fallback unless `--allow-unverified`
    is set, exit `1` for none or ambiguous multiple candidates, exit `2` for usage/validation error). Unverified guesses are
    never used to auto-redirect sends.
+3. **Dead repo leads (2026-12-05).** The guard above kept `repo-leads/djbclark-ade.json` naming an archived lead with no recorded
+   successor for two days while the real lead chain finished three handoffs (each `skipped-not-repo-lead`). The guard still protects
+   a live lead; a **dead** one is now replaced by `finish` (never by `link`, which has its own forced `--repo` path).
+   `Service.stale_repo_lead_to_replace` (`bin/ade_self_session.py`) requires all of, each read from Paseo at that moment:
+   a. the recorded lead, its resolved succession end, and every agent reachable from them through **any** readable
+      `handoff-<id>.json` of this home (any status or age: an unfinished, `archive-unknown` or over-an-hour-old record is not a
+      link for the succession readers, yet still hides a live agent) are confirmed `Archived: true` (`ade_lead_of.assess_repo_lead`
+      state `stale`; Paseo unreadable, an agent Paseo does not know, an unreadable handoff record, a missing `Archived` flag, a
+      chain over 64 hops or a cyclic ledger all keep the guard, fail closed);
+   b. the finishing record came from `handoff` (`identity.labels['ade.chain']` present; it only excludes records without an
+      identity block, such as operator links), its successor is `Archived: false`, neither successor nor predecessor (its own
+      `ade.retired` stamp ignored, since `finish` sets it) is a worker row (`ade.lead`, `slice`, parent agent, watcher role,
+      `ade.box` other than `LEAD`, internal), the successor's own `ade.repo` label or cwd (worktrees resolve to their main
+      checkout) names the same repo as the record, and the predecessor's names it or nothing. Window and tab names are human
+      labels and are never evidence;
+   c. no other live lead-looking agent of the repo exists in `agent ls -a -g` besides successor and predecessor
+      (`discover_live_candidates`, a heuristic over labels: a partial listing is the residual risk; a failed listing counts as
+      "unknown"): with two candidates the operator picks with `link --operator-attested`.
+   Then `advance_repo_lead(..., takeover_of=<dead lead>)` swaps the record under the per-repo lock only if it still names exactly
+   that lead (compare-and-swap), with `source: "finish-stale-takeover"` and `replaced_lead: <dead lead>`; `record['repo_lead']` is
+   `{"status": "recorded", "source": "finish-stale-takeover", "replaced": "<dead lead>", ...}` and survives an idempotent re-run.
+   A refused takeover is the unchanged `skipped-not-repo-lead`.
+   **Detection without a finish:** `bin/ade-lead-of check [REPO ...] [--json]` is read-only and classes every recorded repo lead as
+   `live`, `stale`, `missing` (Paseo does not know the agent), `unknown` or `error`; exit `4` when any record is stale or missing,
+   `3` when only unverifiable, `0` when all are live. A stale row prints the remedy (with the single live candidate when there is one):
+   `ade-self-session link --predecessor DEAD --successor NEW --operator-attested --repo REPO`. `check --notify` hermes-pings each
+   newly stale record once (at most 3 pings per run; ledger `<state-dir>/repo-lead-stale-notices.json`, rewritten after each
+   delivered ping and dropped only on a positive `live` row, or when the record is gone on a run over every record, so an outage
+   or a run limited to some repos never causes repeats; `--dry-run` writes and sends nothing; exit `0` unless a ping failed;
+   the single live candidate is named in the remedy only for a proven-dead lead, never for `missing`, and the operator verifies
+   it first) and is the fourth step of `bin/ade-agent-sweep`
+   ([scheduling.md](scheduling.md)): notify-only, it never writes a repo-lead record.
+   Not done, on purpose: no check in `accept` (it would add Paseo calls to every handoff acceptance; the five-minute sweep gives
+   the early signal), and a `missing` lead is reported but never auto-replaced.
 
 ### C0d. Instruction-file SHA-256 digest (`instruction_digest`, Issue #1106)
 

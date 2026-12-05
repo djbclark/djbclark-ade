@@ -3344,7 +3344,9 @@ class Service:
         `record['predecessor']` (or already matches `successor`), unless `source == 'link'` with an
         explicit operator `--repo`. Never fails `finish` or `link` once the handoff record is
         written; outcomes are saved under `record['repo_lead']` (`recorded`,
-        `skipped-not-repo-lead`, `skipped-no-repo`, `error`) and retried on re-run."""
+        `skipped-not-repo-lead`, `skipped-no-repo`, `error`) and retried on re-run. `finish` alone may also replace
+        a lead proven dead (`stale_repo_lead_to_replace`): `recorded` with `source: finish-stale-takeover` and
+        `replaced: <dead lead>`."""
         info = {'status': 'skipped-no-repo'}
         try:
             lead_of = _load_sibling('ade_lead_of')
@@ -3382,13 +3384,36 @@ class Service:
                 prev = record.get('repo_lead')
                 if updated:
                     info = {'status': 'recorded', 'repo': repo_name, 'lead': successor}
+                    if (isinstance(prev, dict) and prev.get('replaced') and prev.get('repo') == repo_name
+                            and prev.get('lead') == successor):  # an idempotent re-run keeps the takeover on record
+                        info.update(source=prev.get('source'), replaced=prev['replaced'])
                     if not (isinstance(prev, dict) and prev.get('status') == 'recorded'
                             and prev.get('repo') == repo_name and prev.get('lead') == successor):
                         self.progress(f'repo lead record updated: {repo_name} -> {successor[:7]} ({successor})')
                 else:
-                    current_lead = rec_or_existing['lead']
-                    info = {'status': 'skipped-not-repo-lead', 'repo': repo_name, 'lead': current_lead}
-                    if not (isinstance(prev, dict) and prev.get('status') == 'skipped-not-repo-lead'
+                    dead = (self.stale_repo_lead_to_replace(repo_name, record, rec_or_existing)
+                            if source == 'finish' else None)
+                    if dead:
+                        updated, rec_or_existing = lead_of.advance_repo_lead(
+                            repo_name,
+                            successor,
+                            source='finish-stale-takeover',
+                            predecessor=record.get('predecessor'),
+                            cwd=record.get('cwd'),
+                            takeover_of=dead,
+                            state_dir=self.state,
+                            home=self.home,
+                            env=self.env,
+                        )
+                    if updated:
+                        info = {'status': 'recorded', 'repo': repo_name, 'lead': successor,
+                                'source': 'finish-stale-takeover', 'replaced': dead}
+                        self.progress(f'repo lead record for {repo_name} named dead lead {dead}; '
+                                      f'now {successor[:7]} ({successor})')
+                    else:
+                        current_lead = rec_or_existing['lead']
+                        info = {'status': 'skipped-not-repo-lead', 'repo': repo_name, 'lead': current_lead}
+                    if not updated and not (isinstance(prev, dict) and prev.get('status') == 'skipped-not-repo-lead'
                             and prev.get('repo') == repo_name and prev.get('lead') == current_lead):
                         self.progress(
                             f'repo lead record unchanged: {repo_name} is owned by '
@@ -3398,6 +3423,64 @@ class Service:
             info = {'status': 'error', 'reason': bounded(f'{type(exc).__name__}: {exc}', MESSAGE_LIMIT)}
         record['repo_lead'] = info
         self.save(target, record)
+
+    def stale_repo_lead_to_replace(self, repo_name, record, existing):
+        """The dead lead id `finish` may replace in `repo-leads/<repo>.json`, else None (fail closed; never raises).
+
+        `advance_repo_lead` refuses to overwrite a record naming a lead that is neither predecessor nor successor,
+        so a lead that died without a recorded successor kept the record forever (2026-12-05: two days). All of
+        these must hold, each read from Paseo now (structured fields only; window names are human labels, never
+        evidence):
+          1. the record's lead and every agent reachable from it through any readable handoff record of this home
+             (any status or age: an unfinished or stale record still hides a live agent) are `Archived: true`
+             (`ade_lead_of.assess_repo_lead` state `stale`; Paseo unreadable, an agent Paseo does not know, an
+             unreadable record, a missing flag and a cycle all mean no);
+          2. this record came from a self-handoff (`identity.labels['ade.chain']`, always set by `handoff`: it only
+             excludes records without an identity block) whose successor is live, neither successor nor predecessor
+             (its own `ade.retired` stamp ignored) is a worker row (`ade.lead`, `slice`, parent agent, watcher role,
+             box other than LEAD, internal), the successor's `ade.repo` label or cwd names this repo, and the
+             predecessor's names it or nothing;
+          3. no other live lead-looking agent of the repo exists in `agent ls -a -g` (`discover_live_candidates` without
+             the successor and predecessor; a heuristic over labels, so a partial listing is the residual risk): with
+             two candidates the operator decides with `link`."""
+        try:
+            lead_of = _load_sibling('ade_lead_of')
+            successor, predecessor = record.get('successor'), record.get('predecessor')
+            identity = record.get('identity') if isinstance(record.get('identity'), dict) else {}
+            labels = identity.get('labels') if isinstance(identity.get('labels'), dict) else {}
+            if not (isinstance(successor, str) and isinstance(predecessor, str) and labels.get('ade.chain')):
+                return None
+            verdict = lead_of.assess_repo_lead(existing, inspect=self.inspect, state_dir=self.state, home=self.home)
+            if verdict.get('state') != 'stale':
+                return None
+            succ_row, pred_row = self.inspect(successor), self.inspect(predecessor)
+
+            def without_retired(row):  # `finish` itself stamps `ade.retired` on the predecessor before a re-run
+                out = dict(row)
+                for key in ('Labels', 'labels'):
+                    if isinstance(out.get(key), dict):
+                        out[key] = {k: v for k, v in out[key].items() if k != 'ade.retired'}
+                return out
+
+            if (succ_row.get('Archived') is not False or lead_of._is_worker_row(succ_row)
+                    or lead_of._is_worker_row(without_retired(pred_row))):
+                return None
+            if lead_of.infer_repo_from_agent(succ_row) != repo_name:
+                return None
+            if lead_of.infer_repo_from_agent(pred_row) not in (None, repo_name):
+                return None
+            rows = self.native('agent', 'ls', '-a', '-g')  # `-a`: background-workspace leads count too
+            if not isinstance(rows, list):
+                return None
+            others = lead_of.discover_live_candidates(
+                repo_name, list_agents=lambda: rows, list_workspaces=lambda: self.native('workspace', 'ls'),
+                env=self.env, exclude={successor, predecessor},
+            )
+            if others:
+                return None
+            return existing['lead']
+        except Exception:  # noqa: BLE001 - any doubt keeps the guard: the record is left alone
+            return None
 
     def link(self, predecessor, successor, *, operator_attested=False, repo=None, reason=''):
         """Record an operator-attested completed succession link for a hand-replaced lead (Carried #105).
