@@ -94,7 +94,8 @@ PLAIN_FEEDERS = {"cat", "echo", "printf"}
 ENV_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 U_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen"}
+# `pr revert --body` is a new PR's body; `pr merge --body` is the merge commit's (issue #1310).
+TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "coproc", "time", "case", "in"}
 SHELL_C = re.compile(r"^-[A-Za-z]*c$")
@@ -108,7 +109,7 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-X", "--metho
 API_BODY_FLAG = re.compile(r"-[fF]|--field|--raw-field|--input")
 # the loose forms (a script's argv list, an unparseable command): `gh` then a group and a verb, quotes and commas between
 GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*(?:pr|issue)['",\s]+(?:-\S+\s+)*"""
-                           r"""(?:create|new|edit|comment|review|close|reopen)(?![\w-])""")
+                           r"""(?:create|new|edit|comment|review|close|reopen|merge|revert)(?![\w-])""")
 GH_API_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*api(?![\w-])""")
 API_FLAG_LOOSE = re.compile(r"""(?<![\w-])(?:-[fF]|--field|--raw-field|--input)""")
 

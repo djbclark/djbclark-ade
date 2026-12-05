@@ -134,6 +134,13 @@ def live(tmp_path):
     "gh pr reopen 41 -c " + q(APPROVE),
     "gh issue close 41 -c " + q(APPROVE),
     "gh pr create --title t --template live.md",
+    # body-taking verbs the gate once skipped (issue #1310)
+    "gh pr revert 41 --body " + q(APPROVE),
+    "gh pr revert 41 --body-file live.md",
+    "gh pr merge 41 --squash --body " + q(APPROVE),
+    "gh pr merge 41 --squash -b " + q(APPROVE),
+    "gh pr merge 41 --squash --body-file live.md",
+    "gh pr merge 41 --squash -F live.md",
     # wrappers (C1)
     "bash -c " + q("gh pr edit 41 --body " + q(APPROVE)),
     "sh -c " + q("gh pr edit 41 --body-file live.md"),
@@ -180,6 +187,9 @@ def test_a_command_shlex_cannot_parse_still_denies():
     "gh pr list --search 'adversary-verdict APPROVE'",
     "gh api repos/o/r/pulls/5",
     "gh pr merge 5 --squash",
+    "gh pr merge 5 --squash --match-head-commit " + SHA,
+    "gh pr revert 5",
+    "gh pr merge 5 --squash --body " + q("Adversary verdict: no findings (head %s)." % SHA),
     "git commit -m " + q("fix\n\n" + APPROVE),                                 # not a gh write: out of scope
     "echo " + q(APPROVE),
     "ls",
