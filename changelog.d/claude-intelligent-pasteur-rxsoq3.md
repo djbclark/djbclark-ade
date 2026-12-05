@@ -31,4 +31,4 @@
   gh does, so a value flag, a switch or an empty word there (`gh pr --subject x merge`, `gh pr --squash 5 merge`,
   `gh pr "" comment`) no longer hides a write from the judgement or the audit; a fenced example glued after a verb switch
   (`pr merge -m -b"```..."`) is no longer refused; and a ^C around the signal mask restores the caller's mask and dies of SIGINT
-  instead of exiting 130 with signals blocked, also in the unaudited fallback (#PR)
+  instead of exiting 130 with signals blocked, also in the unaudited fallback (#1343)
