@@ -222,7 +222,8 @@ moves.
 ***1.*** Step 1 (this document): the ruling. Nothing changes in behaviour.
 
 ***2.*** Step 2: readers first. `ade_subagent_stalls.py` and `ade-tidy` learn the line, with tests that a stub without the line is
-judged exactly as before. The stall tool also learns to join a `paseo run` worker's stub to its launch receipt (V.1.b.ii). Workers do not write the line yet, so nothing changes in practice.
+judged exactly as before. The stall tool also learns to join a `paseo run` worker's stub to its launch receipt (V.1.b.ii).
+Workers do not write the line yet, so nothing changes in practice.
 
 ***3.*** Step 3: writers. The footer rule from V.5 (including that `<what>` stays fixed for one wait), and `gh-pr-wait --report`.
 
