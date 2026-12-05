@@ -512,3 +512,15 @@ notes = "Injected by the Paseo daemon into agents it launches (not configured in
 [server.measured]
 measured_at = "2026-11-21"
 usage_30d = { claude_calls = 224, claude_sessions = 34, codex_calls = 1, codex_sessions = 1 }
+
+[[server]]
+id = "superlogical"
+transport = "local-http"
+url = "https://www.superlogical.com/rex/community-mcp"
+owner = "remote:www.superlogical.com"
+state = "added-2026-12-05"
+auth = { kind = "oauth-discord", keys = [], store = "mcp-oauth" }
+capabilities = ["rex-docs", "rex-changelog", "rex-discord-threads"]
+expected = { pi = "user" }
+doc = "https://www.superlogical.com/rex/docs/community/community-mcp"
+notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via docs form, djbclark@gmail.com). Sign in: pi mcp login superlogical."
