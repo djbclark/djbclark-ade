@@ -1161,7 +1161,10 @@ def test_bound_herdr_pi_caller_resolution_and_fail_closed_guards(tmp_path: Path)
 
         def runner(argv: list[str], **kwargs):
             prog = Path(argv[0]).name
-            if prog == "herdr" and argv[1:4] == ["agent", "list", "--json"]:
+            if prog == "herdr":
+                # Real herdr 0.9.5 takes no flag here: `herdr agent list --json` prints the usage line and exits 2.
+                if argv[1:] != ["agent", "list"]:
+                    return subprocess.CompletedProcess(argv, 2, "", "usage: herdr agent list\n")
                 if herdr_rc != 0:
                     return subprocess.CompletedProcess(argv, herdr_rc, "", "herdr unavailable\n")
                 return subprocess.CompletedProcess(

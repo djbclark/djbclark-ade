@@ -2162,7 +2162,7 @@ def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     main, wt = make_repo(tmp_path)
     for rel in ("bin", "docs"):
         (wt / rel).mkdir(exist_ok=True)
-    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py", "ade_no_report.py"):
+    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py", "ade_no_report.py", "ade_herdr_lead.py"):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
     (wt / "bin/ade-worker-run").chmod(0o755)
     (wt / "docs/dispatch-footer.md").write_text("footer\n")
@@ -3830,3 +3830,76 @@ def test_an_interactive_lead_placement_child_gets_no_receipt(env, monkeypatch):
     env.state(LEAD, "wks_ambient")
     r = env.run("--lead", LEAD, "--slice", "i", "--interactive", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
     assert not rdir.exists() or not list(rdir.iterdir()), r.stderr
+
+
+# ---- Herdr-hosted lead (2026-12-05): a pane has no $PASEO_AGENT_ID, `--lead herdr` binds it to its Paseo agent ----
+
+BOUND = "bbbbbbbb-1111-2222-3333-444444444444"  # the Paseo agent bound to the Herdr pane (herdr-generic)
+
+
+def _fake_xmsg(env, monkeypatch, *, rc=0, out=None):
+    """A stand-in `xmsg herdr-bind` that records its argv and prints the binding JSON (the real one talks to the daemon)."""
+    log = env.tmp / "xmsg-calls.txt"
+    script = env.tmp / "fake-xmsg"
+    body = json.dumps(out if out is not None else {"agentId": BOUND, "provider": "herdr-generic", "reused": True})
+    script.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\nif [ {rc} -ne 0 ]; then echo 'bind boom' >&2; exit {rc}; fi\necho '{body}'\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("ADE_XMSG_BIN", str(script))
+    return log
+
+
+def _herdr_session(monkeypatch):
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    monkeypatch.setenv("HERDR_PANE_ID", "w3H:p2D")
+
+
+@pytest.mark.parametrize("token", ["herdr", "none", "w3H:p2D"])
+def test_herdr_lead_spellings_launch_as_the_bound_paseo_agent(env, monkeypatch, token):
+    _herdr_session(monkeypatch)
+    log = _fake_xmsg(env, monkeypatch)
+    r = env.run("--lead", token, "--slice", "alpha", "--window-middle", "Wave 7", "--cwd", "/repo",
+                "--", "--provider", "claude/sonnet", "--no-wait", "BRIEF TEXT")
+    assert r.returncode == 0, r.stderr
+    assert log.read_text().split() == ["herdr-bind", "--pane", "w3H:p2D", "--json"]
+    run = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
+    labels = [run[i + 1] for i, x in enumerate(run) if x == "--label"]
+    assert labels[0] == f"ade.lead={BOUND}" and "none" not in " ".join(labels)
+    assert run[-1] == f"BRIEF TEXT\n\n{ftail(env, 'alpha')}".replace(LEAD, BOUND)
+
+
+def test_herdr_lead_without_a_pane_is_refused_before_any_paseo_call(env, monkeypatch):
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    log = _fake_xmsg(env, monkeypatch)
+    r = env.run("--lead", "none", "--slice", "alpha", "--cwd", "/repo", "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 1 and "HERDR_PANE_ID is not set" in r.stderr and not env.calls() and not log.exists()
+
+
+def test_herdr_lead_bind_failure_is_refused_and_launches_nothing(env, monkeypatch):
+    _herdr_session(monkeypatch)
+    _fake_xmsg(env, monkeypatch, rc=1)
+    r = env.run("--lead", "herdr", "--slice", "alpha", "--cwd", "/repo", "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 1 and "exited 1" in r.stderr and "bind boom" in r.stderr and ["run"] not in env.verbs()
+
+
+def test_herdr_lead_bind_returning_no_agent_id_is_refused(env, monkeypatch):
+    _herdr_session(monkeypatch)
+    _fake_xmsg(env, monkeypatch, out={"agentId": "not-a-uuid"})
+    r = env.run("--lead", "herdr", "--slice", "alpha", "--cwd", "/repo", "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 1 and "no agent id" in r.stderr and ["run"] not in env.verbs()
+
+
+def test_herdr_lead_inside_a_paseo_agent_is_the_agents_own_id_without_binding(env, monkeypatch):
+    log = _fake_xmsg(env, monkeypatch)  # PASEO_AGENT_ID=LEAD stays set by the fixture: Paseo mode wins
+    r = env.run("--lead", "none", "--slice", "alpha", "--window-middle", "Wave 7", "--cwd", "/repo",
+                "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 0, r.stderr
+    run = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
+    assert f"ade.lead={LEAD}" in run and not log.exists()
+
+
+def test_rename_main_never_takes_a_herdr_lead(env, monkeypatch):
+    _herdr_session(monkeypatch)
+    log = _fake_xmsg(env, monkeypatch)
+    r = env.run("rename-main", "--lead", "herdr")
+    assert r.returncode == 1 and "full agent id" in r.stderr and not log.exists()

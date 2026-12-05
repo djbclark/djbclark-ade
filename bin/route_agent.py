@@ -2772,6 +2772,25 @@ LEAD_PLACEHOLDER = "<lead>"        # emitted quoted ('<lead>'): an unquoted <...
 SLICE_PLACEHOLDER = "<slice>"
 # The shapes `ade-worker-run` accepts (LEAD_RE, SLICE_RE there); a value outside them is refused at launch, so say so at plan time.
 LEAD_SHAPE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+HERDR_LEAD = "herdr"                # --lead herdr: ade-worker-run binds this Herdr pane to its Paseo agent (bin/ade_herdr_lead.py)
+HERDR_PANE_SHAPE = re.compile(r"[A-Za-z0-9]+:p[A-Za-z0-9]+")
+
+
+def herdr_lead_spelling(value: str | None) -> bool:
+    """`herdr`, `none` or a Herdr pane id: ade-worker-run resolves each to the pane's bound Paseo agent."""
+    v = (value or "").strip()
+    return v.lower() in (HERDR_LEAD, "none") or bool(HERDR_PANE_SHAPE.fullmatch(v))
+
+
+def default_lead(explicit: str | None, env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
+    """The lead id a plan's dispatch line names: `--lead`, else $PASEO_AGENT_ID, else (a session in a Herdr pane has no
+    $PASEO_AGENT_ID) `herdr`. `--lead none` or `herdr` means the caller's own Paseo id when set, else the Herdr pane."""
+    env = os.environ if env is None else env
+    own = (env.get("PASEO_AGENT_ID") or "").strip() or None
+    in_herdr = bool((env.get("HERDR_PANE_ID") or "").strip())
+    if explicit and explicit.strip().lower() in (HERDR_LEAD, "none"):
+        return own or (HERDR_LEAD if in_herdr else None)
+    return explicit or own or (HERDR_LEAD if in_herdr else None)
 SLICE_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -2831,7 +2850,7 @@ class Choice:
                        "unless --on-behalf-of-lead is passed")
         if not pl.lead:
             out.append(f"no lead id: {LEAD_PLACEHOLDER} stays in the line (pass --lead; $PASEO_AGENT_ID was not set)")
-        elif not LEAD_SHAPE.fullmatch(pl.lead):
+        elif not LEAD_SHAPE.fullmatch(pl.lead) and not herdr_lead_spelling(pl.lead):
             out.append(f"lead {pl.lead!r} is not an agent id: ade-worker-run refuses it (pass your own full id)")
         if not pl.slice:
             out.append(f"no slice name: {SLICE_PLACEHOLDER} stays in the line (pass --slice, once per kind)")
@@ -4462,7 +4481,7 @@ ADJUST_EXIT_REFUSED = 3
 
 def add_placement_args(sp: argparse.ArgumentParser) -> None:
     """The `ade-worker-run` placement inputs `plan` and `adjust` put into every dispatch line (rd-01)."""
-    sp.add_argument("--lead", help="your own agent id, for ade-worker-run --lead (default: $PASEO_AGENT_ID)")
+    sp.add_argument("--lead", help="your own agent id, for ade-worker-run --lead (default: $PASEO_AGENT_ID, else `herdr` in a Herdr pane: ade-worker-run binds the pane to its Paseo agent; `none` means the same)")
     sp.add_argument("--slice", action="append", default=[], dest="slices",
                     help="slice name per kind, in --kinds order (repeat), for ade-worker-run --slice")
     sp.add_argument("--cwd", help="the WORKER box's directory (the repo checkout, ~/src/<repo>), for ade-worker-run --cwd; "
@@ -4477,7 +4496,7 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
     """Give every routed Choice its Placement, so its `dispatch` is an `ade-worker-run` line (rd-01, 2026-11-14)."""
     if args.slices and len(args.slices) != len(kinds):
         parser.error("--slice must be given once per kind, in --kinds order")
-    lead = args.lead or os.environ.get("PASEO_AGENT_ID") or None
+    lead = default_lead(args.lead)
     for i, row in enumerate(rows):
         choice = row[1]
         if choice is not None:

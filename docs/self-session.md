@@ -871,13 +871,14 @@ action before ending its turn:
 1. **Caller & standing-watcher guard.** Resolves the caller's full lowercase UUID
    from `$PASEO_AGENT_ID` (or `--self ID` for testing). When `$PASEO_AGENT_ID` is
    unset inside a bound Herdr agent pane (`$HERDR_PANE_ID` set; added 2026-11-29),
-   resolves the pane's `terminal_id` via `herdr agent list --json` and looks up
+   resolves the pane's `terminal_id` via `herdr agent list` and looks up
    a single live non-archived Paseo binding via
    `paseo ls -g --label ade.herdr-terminal=<terminal_id> --json` matching the
    expected provider (`herdr-pi` or `herdr-generic`), failing closed with exit 4
    if Herdr lookup fails, the pane is a plain shell, or zero/multiple bindings
    exist (never creates a binding and never guesses; `sweep --all` from a plain
-   Herdr operator shell keeps working without a binding). Verifies the caller via
+   Herdr operator shell keeps working without a binding; fixed 2026-12-05: the lookup is plain `herdr agent list`, since herdr
+   0.9.5 exits 2 on `--json`, and the bare Herdr session binds its pane first with `bin/xmsg herdr-bind --self`). Verifies the caller via
    `paseo agent inspect <self> --json`, and refuses if missing, invalid, already
    archived, or if the caller holds the registered standing watch/unstick role
    (`bin/load-watch watcher show --json`, mirroring `skills/loose/SKILL.md` Rule 4).
@@ -1024,3 +1025,14 @@ bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|
 1. **Pre-compaction cost/quality decision (`bin/ade_lifecycle.py`):** compares actual context utilization/headroom (auto-probed via `bin/context-watch --json` when omitted, with provider-specific active-transcript fallbacks for Antigravity and Pi/OpenCode sessions and fail-closed `unknown` when a transcript or model ceiling cannot be verified), expected next-work growth, compaction cost (~150k tokens) against cold-start + checkpoint + working-knowledge transfer cost, active transactions, and standing roles (`load-watch watcher show --json` with disk/chain fail-closed verification and merged disk/chain `ade.role`). `~81%` is an illustrative usual transfer zone for durable external-wait tails, not an unconditional cutoff: fresh successors (`< 60%`), active in-flight transactions below the wall (`< 88%`), deep `complex_code` working knowledge below the wall, and unavailable/stale/below-floor successor pools stay in-session (`keep_working`, or `compact` at `>= 88%` wall). When context utilization cannot be measured (`context.pct` is `null`, `compaction_risk: "unknown"`), top-level sessions that do not select `finish_archive` (including `done` sessions blocked by a standing role or unreadable claims) return the distinct `keep_working_context_unknown` decision (rather than `keep_working`) so callers never report an unmeasured session as verified-healthy. Standing roles and unreadable `ade_claims` never receive `finish_archive`.
 2. **Per-handoff route & effective router floor:** passing `--work-profile <PROFILE>` (or `--auto-route`) to `bin/ade-self-session handoff` evaluates eligible pools via `bin/route_agent.py plan --json` against each pool's **effective router floor** (`max(default_floor=15%, reserve_floor, plenty_min, estimate_floor, repo_scope_floor)` — surfacing why e.g. `codex` at 20% remaining is below its `estimate_floor(codex:judgment)=25%` even while above `aiuse`'s 5% display floor). Cheaper qualified leads are preferred for `external_waits`/`coordination`; `complex_code`/`security_review` escalate to `judgment`; frontier models (`astra`, `fable`) are never automatically selected or inherited on handoff (explicit `--provider PROVIDER/MODEL` is required); unattended mode is verified via `mode_plan` (keeping non-Pi -> Pi cross-provider handoffs blocked unless explicitly requested); and `lifecycle_routing` is recorded on the handoff transaction (and `--record-decision` appends an atomic `0600` `O_NOFOLLOW` JSONL line with 1 MiB tail rotation to `<state-dir>/lifecycle-decisions.jsonl`).
 3. **Canonical YAML `goal:` serialization & validation:** `claude/hooks/handoff-tools/session_log.py` serializes frontmatter with `width=10000` for single-line scalars and YAML `|` block scalars for multiline strings so long or multiline `goal:` values never wrap into multiline unquoted plain scalars, and `bin/ade_handoff_verify.py` rejects multiline unquoted `goal:` scalars (while accepting YAML `>` / `|` block scalars including indent-before-chomp headers like `>2-` and balanced internal quotes) to align with `bin/ade_self_session.py:checkpoint_frontmatter_goal`.
+
+### H.1 Delegating from a Herdr pane (2026-12-05)
+
+A Herdr-hosted session has no `$PASEO_AGENT_ID`, so it cannot be a Paseo lead until its pane has a Paseo binding. To hand work
+to a new Paseo tab: `route_agent.py plan ... --cwd ~/src/REPO` (no `--lead`; in a Herdr pane it emits `--lead herdr`, as does
+`--lead none`), then run the `Choice.dispatch` line as printed. `ade-worker-run --lead herdr|none|<pane id>` binds the pane to
+its Paseo agent through `bin/xmsg herdr-bind --pane <pane> --json` (`bin/ade_herdr_lead.py`; reuses a live `herdr-pi` /
+`herdr-generic` binding, creates one when the pane runs a detected agent, never for a plain shell) and launches with that
+agent id as `ade.lead`, so worker reports and acks reach the pane through the binding. Fails closed (exit 1, nothing launched)
+when `$HERDR_PANE_ID` is unset, the bind fails or returns no agent id. Inside a Paseo agent `herdr`/`none` is the agent's own
+id. `rename-main` still takes a full id. Finishing: `bin/ade-request-archive` resolves the same binding.
