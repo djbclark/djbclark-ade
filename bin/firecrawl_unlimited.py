@@ -83,18 +83,7 @@ UNLIMITED_PROVIDERS = frozenset(p for p, (cls, _) in PROVIDER_POLICY.items() if 
 BACKEND_PROVIDER = {"primary": "searxng-web", "fallback": "firecrawl-cloud"}
 
 
-def canonical_route(path: str) -> str:
-    """One canonical, lower-case route for a request target, used ONLY to decide whether strict mode applies
-    (forwarding keeps the raw target). It over-matches on purpose: any spelling an upstream could read as
-    /ade/... or /search (fragment, ';' parameters, repeated or backslash separators, dot segments, repeated
-    percent-encoding) collapses to the same route, so a trick can only land a request in strict mode, never
-    around it."""
-    p = path.split("#", 1)[0].split("?", 1)[0]  # the raw target's own delimiters, once
-    for _ in range(5):
-        q = urllib.parse.unquote(p).replace("\x00", "")  # a decoded '#' or '?' is data, not a delimiter
-        if q == p:
-            break
-        p = q
+def _normalize(p: str) -> str:
     segs: list[str] = []
     for seg in p.replace("\\", "/").split("/"):
         seg = seg.split(";", 1)[0].strip()
@@ -108,9 +97,42 @@ def canonical_route(path: str) -> str:
     return "/" + "/".join(segs).lower()
 
 
+def canonical_routes(path: str) -> list[str]:
+    """Every route an upstream might read from a request target: the raw target normalized after 0..5 rounds of
+    percent-decoding (a server that decodes once, twice or never must not see something strict mode did not).
+    '#' and '?' are split once, on the raw target only; a decoded one is data. The last entry is the deepest."""
+    p = path.split("#", 1)[0].split("?", 1)[0]
+    routes = [_normalize(p)]
+    for _ in range(5):
+        q = urllib.parse.unquote(p).replace("\x00", "")
+        if q == p:
+            break
+        p = q
+        r = _normalize(p)
+        if r not in routes:
+            routes.append(r)
+    return routes
+
+
+def canonical_route(path: str) -> str:
+    """The deepest-decoded route, used to SERVE a request that strict mode already owns (forwarding keeps the raw
+    target; whether strict mode applies is decided over `canonical_routes`, so a trick can only land a request in
+    strict mode, never around it)."""
+    return canonical_routes(path)[-1]
+
+
+def is_ade_route(path: str) -> bool:
+    return any((r + "/").startswith("/ade/") for r in canonical_routes(path))
+
+
 def default_provider(path: str) -> str:
     """The provider the DEFAULT route would use for `path`; strict refusals are booked against it."""
     route = canonical_route(path)
+    for cand in canonical_routes(path):  # a content route under ANY decoding counts as one
+        if cand.endswith("/search") or any(cand.endswith(x) or f"{x}/" in cand
+                                           for x in ("/scrape", "/crawl", "/map", "/extract", "/batch/scrape")):
+            route = cand
+            break
     if route.endswith("/search/developer"):
         return "github-search"
     if route.endswith("/search"):
@@ -255,22 +277,25 @@ def selector_state(headers: dict, path: str, body: bytes | None) -> tuple[bool, 
     problem = ""
     if selected and (len(values) != 1 or values[0] != SELECTOR_VALUE):
         problem = "bad-selector-value"
-    route = canonical_route(path)
-    if body and default_provider(path) != "firecrawl-cloud":
+    if body:
+        content = default_provider(path) != "firecrawl-cloud"
         # A content-route body we cannot read as plain JSON could still carry the selector once the upstream
         # decodes it (gzip, or nesting deeper than Python allows): refuse it locally rather than forward it.
         enc = [v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"]
-        if any(e not in ("", "identity") for e in enc):
+        if content and any(e not in ("", "identity") for e in enc):
             return True, "encoded-body"
         try:
             doc = json.loads(body)
         except (ValueError, RecursionError):
-            return True, "unparseable-body"
+            doc = None
+            if content:
+                return True, "unparseable-body"
+        # A top-level `providers` key is the selector on EVERY route, so it can never ride to a provider.
         if isinstance(doc, dict) and "providers" in doc:
             selected = True
             if doc["providers"] != SELECTOR_VALUE or (values and values[0] != SELECTOR_VALUE):
                 problem = "bad-selector-value"
-    if route == UNLIMITED_ROUTE:
+    if UNLIMITED_ROUTE in canonical_routes(path):
         selected = True
     return selected, problem
 
@@ -300,7 +325,7 @@ class Unlimited:
                 return no_route("method-not-allowed", "counters are read with GET", 405)
             return _json(200, {"success": True, **self.counters.snapshot()})
         origin = default_provider(path)
-        if (route + "/").startswith("/ade/") and route != UNLIMITED_ROUTE:
+        if is_ade_route(path) and route != UNLIMITED_ROUTE:
             return self._refuse(origin, "unknown-ade-route", "unknown ADE route", 404)
         _, problem = selector_state(headers, path, body)
         if problem:

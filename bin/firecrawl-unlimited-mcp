@@ -80,7 +80,8 @@ def call_search(args: dict, env=os.environ, timeout: float = 30.0) -> tuple[bool
         base + ROUTE, data=json.dumps({**args, "providers": "unlimited"}).encode(), method="POST",
         headers={"Content-Type": "application/json", "X-Firecrawl-Providers": "unlimited",
                  **({"Authorization": f"Bearer {key}"} if key else {})})
-    opener = urllib.request.build_opener(_NoRedirect)
+    # No environment proxy: the query and the router's bearer token go to the loopback router or nowhere.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:
         with opener.open(req, timeout=timeout) as resp:
             return False, resp.read().decode("utf-8", "replace")

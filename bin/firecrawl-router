@@ -832,7 +832,7 @@ class Router:
     def _selector_requested(self, path: str, headers: dict, body: bytes | None) -> bool:
         if _UNLIMITED_MOD is not None:
             return _UNLIMITED_MOD.selector_state(headers, path, body)[0] or \
-                (_UNLIMITED_MOD.canonical_route(path) + "/").startswith("/ade/")
+                _UNLIMITED_MOD.is_ade_route(path)
         # Module missing: still fail closed on anything that could carry the selector (over-matching is fine).
         raw = path.lower()
         for _ in range(4):

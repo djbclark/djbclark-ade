@@ -415,7 +415,22 @@ class RequestTargetTricks(StrictBase):
         st, hdrs, _ = self.req("POST", "/v2/search", {"query": "plain"}, [("Content-Encoding", "identity")])
         self.assertEqual(hdrs["X-Firecrawl-Backend"], "primary")
         self.req("POST", "/v2/agent", raw=b"{not json")
-        self.assertEqual(len(self.p.seen), 2)
+        self.assertEqual(len(self.p.seen), 2)  # unparseable non-content bodies still forward unchanged
+
+    def test_encoded_dots_cannot_hide_an_ade_or_search_route(self):
+        make_corpus(self.corpus_path)
+        for path in ("/ade/%252e%252e/v1/search/unlimited", "/ade/%2e%2e/v1/other", "/v2/%252e%252e/ade/v1/x"):
+            st, hdrs, _ = self.req("POST", path, {"query": "agent"})  # no selector but the path itself
+            self.assertEqual(hdrs.get("X-Firecrawl-Backend"), "local-unlimited", path)
+            self.assertIn(st, (200, 400, 404), path)
+        self.assert_no_upstream()
+
+    def test_body_selector_on_any_route_is_refused_locally(self):
+        make_corpus(self.corpus_path)
+        for path in ("/v2/agent", "/v2/monitor", "/v1/anything"):
+            st, _, doc = self.req("POST", path, {"prompt": "x", "providers": "unlimited"})
+            self.assertEqual((st, doc["reason"]), (400, "unsupported-route"), path)
+        self.assert_no_upstream()
 
     def test_canonical_route(self):
         self.assertEqual(fu.canonical_route("/V2//./x/../Search/?a=b#c"), "/v2/search")
@@ -550,6 +565,15 @@ class McpTool(StrictBase):
         bad = mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "firecrawl_search"}}, {})
         self.assertEqual(bad["error"]["code"], -32602)
         self.assert_no_upstream()
+
+    def test_environment_proxies_are_ignored(self):
+        make_corpus(self.corpus_path)
+        dead = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+                "all_proxy": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9", "no_proxy": "", "NO_PROXY": ""}
+        with unittest.mock.patch.dict(os.environ, dead):
+            res = self.call({"query": "agent"})
+        self.assertFalse(res["isError"], res)
+        self.assertIn("local-corpus", res["content"][0]["text"])
 
     def test_non_loopback_router_url_is_refused(self):
         for url in ("https://api.firecrawl.dev", "http://example.com", "http://u:p@127.0.0.1:1", ""):
