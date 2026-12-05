@@ -399,3 +399,52 @@ def test_main_still_refuses_any_other_disappearing_key_even_with_a_remove_flag(t
     monkeypatch.setattr(sa, "merge", lambda live, t, h, roots=None, **kw: (kw["removed"].append("/env/A") or {"env": {}}, ["x"], []))
     rc = sa.main(["--home", HOME, "--live", str(lp), "--template", str(tp), "--apply", "--allow-env-remove", "A"])
     assert rc == 1 and json.loads(lp.read_text()) == lv and not list(tmp_path.glob("*.bak-*"))
+
+
+# R2c (issue 1301, 2026-12-05): a per-model "auto" window is pinned to the template's top-level window.
+_WIN_TMPL = {"autoCompactWindow": 300000, "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}
+
+
+def _win_live():
+    return {
+        "autoCompactWindow": 300000,
+        "modelSettings": {
+            "claude-opus-5-5": {"effortLevel": "high", "autoCompactWindow": "auto"},
+            "claude-sonnet-5-5": {"autoCompactWindow": "auto"},
+            "claude-fable-5-2": {"autoCompactWindow": 400000},  # the operator's per-model exception: kept
+            "claude-haiku-5-5": {"effortLevel": "low"},         # no window key: falls to the top-level 300k, untouched
+        },
+    }
+
+
+def test_auto_per_model_window_is_pinned_to_the_template_top_level_value():
+    removed, pinned = [], []
+    merged, added, _ = sa.merge(_win_live(), _WIN_TMPL, HOME, ROOTS, removed=removed, pinned=pinned)
+    ms = merged["modelSettings"]
+    assert ms["claude-opus-5-5"] == {"effortLevel": "high", "autoCompactWindow": 300000}
+    assert ms["claude-sonnet-5-5"]["autoCompactWindow"] == 300000
+    assert ms["claude-fable-5-2"]["autoCompactWindow"] == 400000      # a number is never replaced
+    assert "autoCompactWindow" not in ms["claude-haiku-5-5"]
+    assert pinned == ["/modelSettings/claude-opus-5-5/autoCompactWindow", "/modelSettings/claude-sonnet-5-5/autoCompactWindow"]
+    assert sum("pinned to 300000" in x for x in added) == 2
+    assert not sa.refuse_if_dropped(_win_live(), merged, pinned)       # exactly the pinned paths are exempt
+    assert sa.refuse_if_dropped(_win_live(), merged) != []             # and only with the exemption
+
+
+def test_pin_needs_a_whole_number_template_window():
+    for bad in ("auto", True, 0, -5, 2.5, None):
+        t = {"autoCompactWindow": bad}
+        merged, added, _ = sa.merge(_win_live(), t, HOME, ROOTS)
+        assert merged["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"] == "auto", bad
+        assert not any("pinned" in x for x in added)
+
+
+def test_pin_is_idempotent_and_end_to_end_apply_writes_it(tmp_path):
+    r, lp = _end_to_end(tmp_path, _win_live(), _WIN_TMPL, "--apply")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(lp.read_text())
+    assert out["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"] == 300000
+    assert out["modelSettings"]["claude-fable-5-2"]["autoCompactWindow"] == 400000
+    assert len(list(tmp_path.glob("*.bak-*"))) == 1
+    r2, _ = _end_to_end(tmp_path, out, _WIN_TMPL, "--apply")
+    assert r2.returncode == 0 and "nothing to add" in r2.stdout and len(list(tmp_path.glob("*.bak-*"))) == 1

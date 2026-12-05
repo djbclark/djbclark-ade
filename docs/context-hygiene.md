@@ -188,6 +188,55 @@ unanimous to keep 300,000. Raise it only per model or launch, on evidence (for
 example Fable at about 400k after 20+ compactions in one session), never
 globally. See `~/ops/site-private-djbclark/memory/feedback_self_compact.md`.
 
+### 2.1 The 300k window holds per model, not just on paper (issue 1301, 2026-12-05)
+
+Claude Code resolves a session's window as: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then `--autocompact`,
+then `modelSettings[<model>].autoCompactWindow` (what `/autocompact` saves), then the top-level
+`autoCompactWindow` ([model-config docs](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)).
+`"auto"` is a value, not "unset": it means "the window tuned for the model", about 400k on the 1M models
+([Default auto-compact thresholds](https://code.claude.com/docs/en/model-config.md#default-auto-compact-thresholds)),
+and it **beats the top-level 300,000**. The live `~/.claude/settings.json` held `"auto"` for 12 models
+(claude-opus-5-5, claude-sonnet-5-5, claude-fable-5*, mythos, opus-4-x, haiku), so those sessions compacted near
+400k less the buffer while the hook and `context-watch` (which treat `"auto"` as unset and fall to 300k) promised a 267k wall: the
+"400k limit" the operator saw is that `"auto"` window, and every nudge fired about 100k early. Fix:
+
+1. **`bin/ade_settings_apply.py` rule R2c** (`ade update` runs it; [`claude-settings-apply.md`](claude-settings-apply.md)) replaces each live
+   `modelSettings.<model>.autoCompactWindow` that is exactly `"auto"` with the template's top-level `autoCompactWindow`
+   (300,000). A number is never replaced, so a per-model value saved on purpose (below) survives every update. Haiku gets 300,000 too;
+   Claude Code caps it at the model's 200k and `compaction_wall` takes the minimum.
+2. `/autocompact auto` or `--autocompact auto` undoes it for one model or launch, and the next `ade update` pins it again. That is
+   deliberate: the way to a bigger window is the exception path, so the reason is logged.
+
+### 2.2 Asking for a larger window: the exception path (issue 1301, 2026-12-05)
+
+There was no way for an AI to ask for more than 300k when the work justified it (one 40-file migration, a long
+single-thread review). Now: `bin/ade-context-window-exception` and an append-only ledger,
+`~/.claude/state/context-window-exceptions.jsonl` (mode 0600, one JSON event per line: `request`, `grant`, `revoke`; each with time, user and reason).
+
+1. **Request (the AI).** `ade-context-window-exception request --session ID --window TOKENS --reason "<why, 20+ characters>"`
+   (window 100,000..1,000,000). The first hard-tier nudge of a session prints this command with the session id filled in. A request changes
+   nothing.
+2. **Decide (the operator).** Ask djbclark with the reason and the cost: every compaction re-writes ~72k tokens at the
+   cache's 2x rate, and a later wall means a bigger cache re-write per request until then. An AI never grants for itself.
+3. **Grant (after the yes).** `ade-context-window-exception grant ID --operator-said "<their words>" --applied-via VIA [--window N] [--ttl-hours H]`,
+   VIA one of `autocompact`, `launch-flag`, `env`. The window may be lowered from the request, never raised; default expiry 48 h, at most 168 h.
+   `--applied-via` says how the window really reached Claude Code: the operator typed `/autocompact N` in that session, the session
+   was launched with `--autocompact N`, or with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=N`. A grant Claude Code never received would make the hook
+   and `context-watch` promise a wall that is not there, so the ledger is a record of an applied window, not a way to apply it.
+   The AI cannot type `/autocompact`; the operator does, or relaunches the agent.
+4. **Honoured.** `compaction_wall(settings, model, session)` in `claude/hooks/context_size_nudge.py` (the one copy; `bin/context-watch`
+   imports it) resolves: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` of the hook's own process, then an **active** grant for that session id
+   (granted, applied, not revoked, unexpired, window within 100k..1M, the request and grant naming the same session), then
+   `modelSettings`, then the top-level window, always capped at the model's own window. Every tier of the nudge derives from that wall, and
+   `context-watch` ends the line with `· exception` (JSON `window_exception` = the request id). Another session is untouched.
+5. **End.** `revoke ID [--why ...]`, or expiry. `list [--session ID] [--json]` shows each request: requested, active, inactive
+   (expired or superseded), revoked.
+
+The ledger is an audit trail, not an authentication boundary: "never grant for yourself" is policy, and the quoted operator words on every
+grant make a breach visible. `/autocompact N` saves per model and so outlives the session and the ledger entry; `/autocompact 300k` (or
+`auto`, then `ade update`) puts it back. A sub-agent's own window (`--autocompact` per subagent) is out of scope here. Tests:
+`tests/test_context_window_exception.py`.
+
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
 > **Archive (2026-11-09).** OpenCode is not a current TUI under the Pi-only
@@ -377,9 +426,10 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    output) prints `?` although the transcript is fine.
 2. **Ceiling, per agent.** The hook's `compaction_wall` (one copy since 2026-11-21): the agent's window
    minus `AUTO_COMPACT_BUFFER` (33,000). Window = min(configured, model window). Configured: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
-   of the `context-watch` process (assumed to beat settings), else `modelSettings[<model>].autoCompactWindow`,
-   else `autoCompactWindow` of `~/.claude/settings.json` (300,000 today, so 267,000); `"auto"` counts as
-   unset. Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
+   of the `context-watch` process (assumed to beat settings), else an active exception grant for the session (section 2.2), else
+   `modelSettings[<model>].autoCompactWindow`, else `autoCompactWindow` of `~/.claude/settings.json` (300,000 today, so
+   267,000); `"auto"` counts as unset here, though Claude Code itself reads it as its ~400k window, which is why
+   `ade update` pins every per-model `"auto"` to 300,000 (section 2.1). Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
    unknown for any other id; the model comes from the provider string (`claude/<model>`), else the
    transcript's newest assistant record. With neither: 1M when settings `model` carries `[1m]`, else
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the

@@ -21,6 +21,11 @@ Only ADE-owned parts are applied (operator ruling 2026-11-15, queue "st-apply"):
       dropped it on purpose; a stale or wrong template that still carries it removes nothing). An existing value is
       never changed (a flag flipping from "0" to "1" is still only listed as "value differs"). ``ade update``
       passes neither flag.
+  R2c. window pin (issue 1301, 2026-12-05): every live ``modelSettings.<model>.autoCompactWindow`` that is exactly ``"auto"``
+      (Claude Code's own per-model window, ~400k on the 1M models, which beats the top-level setting for that model) is
+      replaced by the template's top-level ``autoCompactWindow`` (300000), so the 300k decision holds per model. Only the
+      string ``"auto"`` is replaced: a number the operator or `/autocompact` saved (the per-model exception path,
+      docs/context-hygiene.md) is never touched. Skipped when the template has no whole-number window.
   R3. dry-run by default (key-path diff, never values). ``--apply`` copies the live file to
       ``settings.json.bak-<UTC stamp>`` (mode kept), then writes a temp file beside and ``os.replace``s it onto the
       realpath. It refuses (exit 1, nothing written) if any live key path would disappear, except exactly the
@@ -144,8 +149,30 @@ def secret_paths(d, p="") -> list:
     return out
 
 
+def pin_auto_windows(merged: dict, tmpl: dict, added: list, pinned: list | None = None) -> None:
+    """R2c: replace each ``"auto"`` per-model autoCompactWindow in ``merged`` by the template's top-level window.
+
+    Only the exact string ``"auto"`` is replaced (a number is the operator's per-model exception and stays). Each path is
+    appended to ``added`` and, when a list is given, to ``pinned`` so the caller can exempt exactly those value changes
+    from the "live value would change" refusal."""
+    want = tmpl.get("autoCompactWindow")
+    if isinstance(want, bool) or not isinstance(want, int) or want <= 0:
+        return
+    per_model = merged.get("modelSettings")
+    if not isinstance(per_model, dict):
+        return
+    for model in sorted(per_model):
+        entry = per_model[model]
+        if isinstance(entry, dict) and entry.get("autoCompactWindow") == "auto":
+            entry["autoCompactWindow"] = want
+            path = f"/modelSettings/{model}/autoCompactWindow"
+            added.append(f"{path} (\"auto\" pinned to {want})")
+            if pinned is not None:
+                pinned.append(path)
+
+
 def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable[str] = (),
-          allow_env_remove: Iterable[str] = (), removed: list | None = None):
+          allow_env_remove: Iterable[str] = (), removed: list | None = None, pinned: list | None = None):
     """Return (merged, added, not_applied): added/not_applied are lists of key-path strings.
 
     allow_env_add names env keys that may be added (in the template, absent from live, also when live has no env block);
@@ -238,6 +265,7 @@ def merge(live: dict, tmpl: dict, home: str, roots=None, allow_env_add: Iterable
         ev = s_.split(" ")[0]
         other_hooks[ev] = other_hooks.get(ev, 0) + 1
     skipped[:] = [x for x in skipped if not (x.startswith("/hooks/") and "(not ADE-owned" in x)] + [f"{ev}: {n} non-ADE hook(s)" for ev, n in other_hooks.items()]
+    pin_auto_windows(merged, tmpl, added, pinned)
     return merged, added, skipped
 
 
@@ -330,7 +358,9 @@ def main(argv=None) -> int:
         print(f"ade-settings-apply: cannot read inputs: {e.__class__.__name__}: {e}", file=sys.stderr)
         return 2
     removed: list = []
-    merged, added, skipped = merge(live, tmpl, home, allow_env_add=a.allow_env_add, allow_env_remove=a.allow_env_remove, removed=removed)
+    pinned: list = []
+    merged, added, skipped = merge(live, tmpl, home, allow_env_add=a.allow_env_add, allow_env_remove=a.allow_env_remove, removed=removed,
+                                   pinned=pinned)
     if a.render_template:
         bad = secret_paths(merged)
         if bad:
@@ -338,7 +368,7 @@ def main(argv=None) -> int:
             return 1
         print(unrender(json.dumps(merged, indent=2, ensure_ascii=False), home))
         return 0
-    dropped = refuse_if_dropped(live, merged, removed)
+    dropped = refuse_if_dropped(live, merged, removed + pinned)
     rep = {"live": str(live_p), "added": added, "removed": removed, "not_applied": skipped, "dropped": dropped, "applied": False, "backup": None,
            "sandbox_added": merged.get("sandbox") if "sandbox" not in live else None}
     rc = 0

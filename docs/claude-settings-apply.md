@@ -34,3 +34,8 @@ when the template and the live file exist. Operator ruling 2026-11-15; lead ruli
    (known gap, queue item 40).
 8. `--render-template` refuses (exit 1, key paths only) when the merged result holds a secret-shaped key or value, and replaces the
    home path only as a whole path prefix.
+9. **Window pin (R2c, issue 1301, 2026-12-05).** Every live `modelSettings.<model>.autoCompactWindow` that is exactly `"auto"` becomes the template's
+   top-level `autoCompactWindow` (300000): `"auto"` is Claude Code's own per-model window (~400k on the 1M models) and beats the top-level
+   key, so the 300k decision did not hold per model. A number (an operator's per-model exception) is never replaced; a template without a
+   whole-number window pins nothing. Each pin is listed as `+ /modelSettings/<model>/autoCompactWindow ("auto" pinned to 300000)`, and
+   exactly those value changes are exempt from the `--apply` refusal. `docs/context-hygiene.md` sections 2.1 and 2.2.

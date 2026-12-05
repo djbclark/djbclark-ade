@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""ade-context-window-exception: the operator-approved, per-session exception to the 300k compaction window (issue 1301, 2026-12-05).
+
+    ade-context-window-exception request --session ID --window TOKENS --reason TEXT
+    ade-context-window-exception grant   REQUEST_ID --operator-said TEXT --applied-via autocompact|launch-flag|env
+                                         [--window TOKENS] [--ttl-hours H]
+    ade-context-window-exception revoke  REQUEST_ID [--why TEXT]
+    ade-context-window-exception list    [--session ID] [--json]
+
+The standing window is 300,000 for every model (`ade-settings-apply` pins each per-model "auto"; docs/context-hygiene.md).
+A session whose work justifies more asks here instead of editing settings:
+
+  1. `request` (the AI): the session id (the hook's hard-tier nudge prints the whole command), the window wanted
+     (100,000..1,000,000) and the reason, one line. Nothing changes; the request is only logged.
+  2. The operator decides. The AI asks djbclark (a question card with the reason and the cost: a larger window means a
+     bigger cache re-write per compaction and a later wall); it never grants for itself.
+  3. `grant` (after the operator's yes): `--operator-said` quotes that yes, `--applied-via` says how the window really
+     reached Claude Code, because the hook and `context-watch` believe the grant and a window Claude Code never got
+     would make them promise a wall that is not there: `autocompact` (the operator typed `/autocompact N` in that
+     session), `launch-flag` (the session was started with `--autocompact N`), or `env`
+     (CLAUDE_CODE_AUTO_COMPACT_WINDOW=N at launch). The window may be lowered from the request, never raised; the grant
+     expires after --ttl-hours (default 48, at most 168).
+  4. `context_size_nudge.py` and `bin/context-watch` read the ledger through `compaction_wall`: an active grant for the
+     session id sets its window (an env window of the hook's own process still wins, as in Claude Code).
+  5. `revoke` ends it early; expiry ends it too. `list` shows every request and where it stands.
+
+The ledger is `~/.claude/state/context-window-exceptions.jsonl`: append-only, one JSON event per line (request, grant,
+revoke), each with its time, user and reason. It is an audit trail and a coordination record, not an authentication
+boundary: the "never grant for yourself" rule is policy (docs/context-hygiene.md), made visible by the quoted operator
+words on every grant. `/autocompact` saves per model in settings and so also outlives the session; revoking the ledger
+entry does not undo that (`/autocompact 300k` does, or the next `ade update` leaves a number alone on purpose).
+
+Exit 0 done, 1 refused (unknown or settled request, nothing written), 2 usage.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOOK = Path(__file__).resolve().parent.parent / "claude" / "hooks" / "context_size_nudge.py"
+SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+MAX_TTL_HOURS = 168
+DEFAULT_TTL_HOURS = 48
+_CTRL = re.compile("[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _hook():
+    spec = importlib.util.spec_from_file_location("context_size_nudge", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def one_line(text: str, limit: int = 500) -> str:
+    return " ".join(_CTRL.sub(" ", text).split())[:limit]
+
+
+def append_event(hook, event: dict) -> None:
+    """One line, appended under an flock, file 0600 in a 0700 directory (the nudge state's own convention)."""
+    path = Path(hook.EXCEPTIONS_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def base_event(kind: str, eid: str, **fields) -> dict:
+    now = time.time()
+    return {"ts": round(now, 3), "iso": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event": kind, "id": eid, "user": os.environ.get("USER", ""), **fields}
+
+
+def states(hook, now: float | None = None) -> dict:
+    """request id -> {id, session, window, reason, status, granted?}; status: requested, active, inactive (expired or superseded), revoked."""
+    now = time.time() if now is None else now
+    events = hook.read_exception_ledger()
+    out: dict = {}
+    for ev in events:
+        eid = ev["id"]
+        if ev["event"] == "request":
+            out.setdefault(eid, {"id": eid, "session": ev.get("session"), "window": ev.get("window"),
+                                 "reason": ev.get("reason"), "status": "requested", "iso": ev.get("iso")})
+        elif eid in out:
+            if ev["event"] == "grant":
+                out[eid].update(status="granted", granted=ev)
+            else:
+                out[eid].update(status="revoked", revoked=ev)
+    for eid, row in out.items():
+        if row["status"] == "granted":
+            active = hook.active_exception(row["session"], events, now)
+            row["status"] = "active" if active and active.get("id") == eid else "inactive"
+    return out
+
+
+def cmd_request(a, hook) -> int:
+    if not SESSION_RE.fullmatch(a.session):
+        print("ade-context-window-exception: --session must be a session id (letters, digits, . _ -)", file=sys.stderr)
+        return 2
+    if not hook.EXCEPTION_MIN_WINDOW <= a.window <= hook.EXCEPTION_MAX_WINDOW:
+        print(f"ade-context-window-exception: --window must be {hook.EXCEPTION_MIN_WINDOW}..{hook.EXCEPTION_MAX_WINDOW}", file=sys.stderr)
+        return 2
+    reason = one_line(a.reason)
+    if len(reason) < 20:
+        print("ade-context-window-exception: --reason needs at least 20 characters saying why the work needs the window", file=sys.stderr)
+        return 2
+    eid = "cwx-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
+    append_event(hook, base_event("request", eid, session=a.session, window=a.window, reason=reason))
+    print(json.dumps({"id": eid, "session": a.session, "window": a.window, "status": "requested"}))
+    print(f"requested {eid}. Not in effect. Ask the operator; after a yes, grant with: ade-context-window-exception grant {eid} "
+          f"--operator-said \"<their words>\" --applied-via autocompact|launch-flag|env", file=sys.stderr)
+    return 0
+
+
+def cmd_grant(a, hook) -> int:
+    row = states(hook).get(a.id)
+    if row is None or row["status"] not in ("requested", "inactive"):
+        print(f"ade-context-window-exception: {a.id}: " + ("unknown request" if row is None else f"is {row['status']}, not grantable"), file=sys.stderr)
+        return 1
+    said = one_line(a.operator_said)
+    if len(said) < 3:
+        print("ade-context-window-exception: --operator-said must quote the operator's approval", file=sys.stderr)
+        return 2
+    window = row["window"] if a.window is None else a.window
+    if (isinstance(window, bool) or not isinstance(window, int) or window > row["window"] or window < hook.EXCEPTION_MIN_WINDOW):
+        print(f"ade-context-window-exception: --window must be {hook.EXCEPTION_MIN_WINDOW}..{row['window']} (lower than the request, never above)", file=sys.stderr)
+        return 1
+    if not 0 < a.ttl_hours <= MAX_TTL_HOURS:
+        print(f"ade-context-window-exception: --ttl-hours must be above 0 and at most {MAX_TTL_HOURS}", file=sys.stderr)
+        return 2
+    event = base_event("grant", a.id, session=row["session"], window=window, applied_via=a.applied_via,
+                       operator_said=said, reason=row["reason"], expires=round(time.time() + a.ttl_hours * 3600, 3))
+    append_event(hook, event)
+    print(json.dumps({"id": a.id, "session": row["session"], "window": window, "wall": window - hook.AUTO_COMPACT_BUFFER,
+                      "expires": event["expires"], "status": "active"}))
+    return 0
+
+
+def cmd_revoke(a, hook) -> int:
+    row = states(hook).get(a.id)
+    if row is None:
+        print(f"ade-context-window-exception: {a.id}: unknown request", file=sys.stderr)
+        return 1
+    append_event(hook, base_event("revoke", a.id, session=row["session"], why=one_line(a.why or "")))
+    print(json.dumps({"id": a.id, "status": "revoked"}))
+    return 0
+
+
+def cmd_list(a, hook) -> int:
+    rows = [r for r in states(hook).values() if not a.session or r["session"] == a.session]
+    if a.json:
+        print(json.dumps([{k: v for k, v in r.items() if k not in ("granted", "revoked")} | {
+            "expires": (r.get("granted") or {}).get("expires")} for r in rows], indent=2))
+        return 0
+    for r in rows:
+        extra = f" expires {datetime.fromtimestamp(r['granted']['expires'], timezone.utc):%Y-%m-%d %H:%MZ}" if r["status"] == "active" else ""
+        print(f"{r['id']} {r['status']:<9} {r['session']} {r['window']:,}{extra} :: {r['reason']}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("request")
+    p.add_argument("--session", required=True)
+    p.add_argument("--window", type=int, required=True)
+    p.add_argument("--reason", required=True)
+    p = sub.add_parser("grant")
+    p.add_argument("id")
+    p.add_argument("--operator-said", required=True)
+    p.add_argument("--applied-via", required=True, choices=("autocompact", "launch-flag", "env"))
+    p.add_argument("--window", type=int)
+    p.add_argument("--ttl-hours", type=float, default=DEFAULT_TTL_HOURS)
+    p = sub.add_parser("revoke")
+    p.add_argument("id")
+    p.add_argument("--why")
+    p = sub.add_parser("list")
+    p.add_argument("--session")
+    p.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    hook = _hook()
+    return {"request": cmd_request, "grant": cmd_grant, "revoke": cmd_revoke, "list": cmd_list}[a.cmd](a, hook)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -56,6 +56,7 @@ def settings_file(monkeypatch, tmp_path_factory):
     path = tmp_path_factory.mktemp("claude") / "settings.json"
     path.write_text(json.dumps({"autoCompactWindow": 300_000}))
     monkeypatch.setattr(nudge, "SETTINGS_PATH", path)
+    monkeypatch.setattr(nudge, "EXCEPTIONS_PATH", path.parent / "exceptions.jsonl")  # never the host ledger (issue 1301)
     return path
 
 

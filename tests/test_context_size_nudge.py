@@ -22,6 +22,7 @@ def box(tmp_path, monkeypatch, capsys):
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
     monkeypatch.setattr(hook, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(hook, "EXCEPTIONS_PATH", tmp_path / "exceptions.jsonl")  # never the host ledger (issue 1301)
     # Default to Paseo mode so existing Paseo-mode assertions stay deterministic in CI (where PASEO_AGENT_ID is unset).
     monkeypatch.setenv("PASEO_AGENT_ID", "11111111-1111-4111-8111-111111111111")
     monkeypatch.delenv("HERDR_ENV", raising=False)
@@ -141,8 +142,10 @@ def test_posttooluse_json_matches_plain_prompt_messages(box):
     sentence = ("this reminder runs when a prompt is submitted and between tool rounds "
                 f"(at most every {box.hook.POST_TOOL_CHECK_SECONDS} s).")
     assert sentence in plain and "runs only when a prompt is submitted" not in plain
-    assert json.loads(output) == {"hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": plain.rstrip("\n")}}
+    # the hard tier's exception-request line names the session id (issue 1301): compare with the two ids made equal
+    assert (json.loads(output)["hookSpecificOutput"]["additionalContext"].replace("--session tool", "--session S")
+            == plain.rstrip("\n").replace("--session prompt", "--session S"))
+    assert json.loads(output)["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
     assert plain.startswith("Context is large:")
     assert [r["event"] for r in box.records()] == ["UserPromptSubmit"] * 3 + ["PostToolUse"] * 3
 
