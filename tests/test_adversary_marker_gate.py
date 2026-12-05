@@ -893,3 +893,10 @@ def test_an_empty_word_before_the_verb_is_not_the_verb(argv):
     """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` before the verb."""
     g = gate.gh_invocation(argv)
     assert g[:2] == ("pr", "comment") and gate.is_write(*g[:3])
+
+
+@pytest.mark.parametrize("argv", [["gh", "pr", "--", "x", "comment", "5"], ["gh", "--", "pr", "comment", "5"], ["gh", "pr", "--", "comment"]])
+def test_a_double_dash_before_the_verb_ends_the_verb_search(argv):
+    """Cursor Bugbot on PR 1343: cobra stops looking for the group and verb at `--`, so gh runs no write; the hook must not take
+    `--` as a flag that eats the next word and then find a verb gh never runs (the shim's audit already stops there)."""
+    assert not gate.is_write(*gate.gh_invocation(argv)[:3])

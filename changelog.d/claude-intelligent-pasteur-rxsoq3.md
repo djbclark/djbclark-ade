@@ -28,8 +28,9 @@
   `issue develop -c`/`-l` as switches, and still judged a write from a removed working directory when it named no
   relative file, and refused such a write even with a flag value before its verb (`gh pr -R o/r merge`) (#1322)
 - The `gh` write guard (`claude/hooks/adversary_marker_gate.py` and `bin/ade-gh-guard`) now reads the words before a verb the way
-  gh does, so a value flag, a switch or an empty word there (`gh pr --subject x merge`, `gh pr --squash 5 merge`,
-  `gh pr "" comment`) no longer hides a `gh pr` or `gh issue` write from the judgement or the audit (a flag before
-  `api`, as in `gh -X POST api ...`, still hides one from the audit: #1345); a fenced example glued after a verb switch
+  gh does: a value flag, a switch or an empty word there (`gh pr --subject x merge`, `gh pr --squash 5 merge`,
+  `gh pr "" comment`) no longer hides a `gh pr` or `gh issue` write from the judgement or the audit (a flag before `api`,
+  as in `gh -X POST api ...`, still hides one from the audit: #1345), and a `--` there ends the verb search as in gh, so
+  the judgement no longer refuses a verb gh would never run; a fenced example glued after a verb switch
   (`pr merge -m -b"```..."`) is no longer refused; and a ^C around the signal mask restores the caller's mask and dies of SIGINT
   instead of exiting 130 with signals blocked, also in the unaudited fallback (#1343)

@@ -335,6 +335,8 @@ def gh_invocation(words):
         pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")   # before the verb: cobra's rule (an endpoint is not a verb)
         if skip:
             skip = False
+        elif a == "--" and pre_verb:
+            break                                    # cobra ends its group/verb search at `--`: gh then runs no verb
         elif a.startswith("-"):
             if pre_verb:
                 switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())

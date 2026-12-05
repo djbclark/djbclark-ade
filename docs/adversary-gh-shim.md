@@ -32,7 +32,7 @@ directory the shim cannot read (removed, or a parent it may not search) is judge
 refused when it names one, since that file cannot be judged; the write is recognized by the gate's own parser as well as the loose
 pattern, so a flag value between group and verb (`gh pr -R o/r merge`) cannot slip past (Cursor Bugbot, PR 1322). Before the verb
 that parser, and the audit's for a `pr` or `issue` verb, follow gh's own (cobra's) rule: every `--flag` and every two-letter `-x` without `=` takes the next word,
-except help (and `--version` at the root), and an empty word or a bare `-` is skipped, so `gh pr --subject x merge 5 ...` and
+except help (and `--version` at the root), an empty word or a bare `-` is skipped, and `--` ends the search (gh then runs no verb), so `gh pr --subject x merge 5 ...` and
 `gh pr "" comment ...` are judged, and `gh pr --squash 5 merge` audited, as the writes they are (issue #1323). A verb's own switches (`pr merge -m`/`-r`, `pr review`
 `-a`/`-r`) take no value, so a glued fenced example after one (`-m -b"```..."`) is read as an example, not refused.
 
