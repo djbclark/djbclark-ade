@@ -66,6 +66,14 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a
   live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), Paseo unreachable, a stale or ambiguous router
   answer, a failed launch or an unreadable succession ledger (exit `1`) all open nothing and leave the record as it was.
+- **Same death test as `finish`** (round 4): before opening, `ensure` walks every handoff hop from the dead lead (any status,
+  any age: `archive-unknown`, `started`, an old `acknowledged`; the shared `walk_handoff_successors`, which `assess_repo_lead`
+  also uses) and counts every live top-level agent of the repo with no lead label (`live_rivals_in_repo`). A live successor
+  or rival opens nothing (exit `4`, naming it: `set REPO <id>` records it); a hop Paseo cannot show or read fails closed
+  (exit `1`). A truly dead lead with no live successor or rival still gets a fresh lead.
+- **Exit `4` means opposite things per subcommand**: `ensure` exits `4` when it opened nothing because the repo is already
+  covered (healthy); `check` exits `4` when a recorded lead is stale (unhealthy). Read the code together with the subcommand
+  that ran (`ade-lead-of --help`); the numbers are shared for compatibility, not renumbered.
 - **It never sends**: the dead lead is not messaged, resumed or un-archived (that stays the operator's
   `ADE_ALLOW_ARCHIVED_SEND`, and a closed lead that holds work worth resuming is still resumed with a plain `paseo send`, item 9 of
   `~/CLAUDE.md`, before this command is chosen). The PreToolUse hook stays fast and side-effect free: it only reads and prints.

@@ -750,3 +750,87 @@ def test_get_plain_text_withholds_ensure_for_a_held_stale_lead(world, monkeypatc
     _coord_fake(monkeypatch, {})
     lead_of.main([*base, "get", "secretspec-all"])
     assert "ade-lead-of ensure secretspec-all" in capsys.readouterr().out
+
+
+# --- round 4 (adversary M1 at 5cbd42b): ensure uses #1315's death test, never opens beside a live successor or rival ---
+
+from test_ade_lead_succession import write_link  # noqa: E402
+
+_REPO_LABELS = {"ade.repo": "secretspec-all"}
+
+
+@pytest.mark.parametrize("a_state, hop", [
+    ({"Archived": True}, {"status": "archive-unknown"}),
+    ({"Archived": True}, {"status": "acknowledged", "acknowledged_at": "2020-01-01T00:00:00Z"}),
+    ({"Archived": False, "Status": "closed"}, {"status": "started"}),
+    ({"Archived": False, "Status": "closed"}, {"status": "archive-unknown"}),
+])
+@pytest.mark.parametrize("labelled", [False, True])
+def test_ensure_never_opens_beside_a_live_successor_behind_an_unfinished_hop(world, a_state, hop, labelled):
+    """The four probe cases, with and without an `ade.repo` label on the live successor."""
+    px = Paseo({A: dict(a_state), C: {"Archived": False, "Status": "idle", "Labels": dict(_REPO_LABELS) if labelled else {}}})
+    record(world)
+    write_link(world["state"], world["home"], A, C, **hop)
+    out = px.ensure(world)
+    assert out["status"] in ("live", "candidate") and C in out["message"], out
+    assert px.launches == [] and recorded(world) == A
+    # the successor's own `finish` is not refused afterwards: the record still names A, so the chain advances to C
+    ok, rec = lead_of.advance_repo_lead("secretspec-all", C, predecessor=A, state_dir=world["state"],
+                                        repo_leads_dir=world["rdir"], home=world["home"])
+    assert ok is True and rec["lead"] == C and recorded(world) == C
+
+
+def test_ensure_cli_exits_4_for_a_live_successor_behind_an_unfinished_hop(world, monkeypatch, capsys):
+    px = Paseo({A: {"Archived": True}, C: {"Archived": False, "Status": "idle", "Labels": {}}})
+    record(world)
+    write_link(world["state"], world["home"], A, C, status="archive-unknown")
+    base = _cli_world(monkeypatch, world, px)
+    rc = lead_of.main([*base, "ensure", "secretspec-all", "--cwd", str(world["checkout"])])
+    assert rc == lead_of.EXIT_LIVE == 4 and px.launches == []
+
+
+def test_ensure_refuses_beside_a_live_unlabelled_rival_found_by_cwd(world):
+    """`live_rivals_in_repo` also counts a live top-level agent whose cwd is the repo, with no lead label at all."""
+    px = Paseo({A: {"Archived": True}, C: {"Archived": False, "Status": "idle", "Labels": {}, "Cwd": str(world["checkout"])}})
+    record(world)
+    out = px.ensure(world)
+    assert out["status"] == "candidate" and C in out["message"] and px.launches == [] and recorded(world) == A
+
+
+def test_ensure_with_no_record_still_refuses_beside_a_live_rival(world):
+    px = Paseo({C: {"Archived": False, "Status": "idle", "Labels": {}, "Cwd": str(world["checkout"])}})
+    out = px.ensure(world)
+    assert out["status"] == "candidate" and px.launches == []
+
+
+def test_ensure_fails_closed_when_a_handoff_hop_cannot_be_seen_or_read(world):
+    px = Paseo({A: {"Archived": True}})  # C is unknown to Paseo: a hop we cannot see is no proof of death
+    record(world)
+    write_link(world["state"], world["home"], A, C, status="archive-unknown")
+    with pytest.raises(lead_of.EnsureError, match="cannot prove"):
+        px.ensure(world)
+    px.agents[C] = {"Archived": True}
+    (world["state"] / f"handoff-{C}.json").write_text("{")  # exists but unreadable
+    with pytest.raises(lead_of.EnsureError, match="cannot prove"):
+        px.ensure(world)
+    assert px.launches == []
+
+
+def test_a_truly_dead_lead_with_archived_successors_and_no_rival_still_gets_a_fresh_lead(world):
+    px = Paseo({A: {"Archived": True}, C: {"Archived": True}})
+    record(world)
+    write_link(world["state"], world["home"], A, C, status="archive-unknown")
+    out = px.ensure(world)
+    assert out["status"] == "opened" and len(px.launches) == 1 and recorded(world) == out["lead"]
+
+
+def test_ensure_shares_the_one_hop_walk_with_assess_repo_lead():
+    src = Path(lead_of.__file__).read_text()
+    assert src.count("handoff-{node}.json") == 1  # one hop walk, not a second copy in ensure
+
+
+def test_help_says_exit_4_differs_per_subcommand(capsys):
+    with pytest.raises(SystemExit):
+        lead_of.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "MEANS OPPOSITE THINGS" in out and "HEALTHY" in out and "UNHEALTHY" in out

@@ -24,8 +24,10 @@ Exit codes for `bin/ade-lead-of`:
   1  no lead found or multiple ambiguous candidates; `ensure`: could not open one (Paseo, router or launch failure)
   2  invalid usage or repo/UUID validation failure
   3  unverified fallback guess (single candidate or Paseo unavailable to confirm a recorded lead)
-  4  `ensure` only: nothing to open, a live lead (or live candidate) of the repo exists, or the coordination authority holds the lead
-  4  `check` only: a recorded repo lead is stale (archived, or gone from Paseo, with no live successor)
+  4  MEANS OPPOSITE THINGS per subcommand: read it only together with the subcommand that ran.
+     `ensure`: HEALTHY, nothing was opened because a live lead, a live handoff successor, a live agent of the repo or the
+       coordination authority already covers the repo (use the lead named in the message)
+     `check`: UNHEALTHY, a recorded repo lead is stale (archived, or gone from Paseo, with no live successor)
 
 Stale records (2026-12-05): `ade-self-session finish` never overwrites another chain's live lead, but a recorded
 lead that is archived with no live successor is dead. `assess_repo_lead` classes a record (`live`, `stale`,
@@ -66,8 +68,8 @@ EXIT_OK = 0
 EXIT_NOT_FOUND = 1
 EXIT_USAGE = 2
 EXIT_UNVERIFIED = 3
-EXIT_LIVE = 4  # `ensure`: a live lead exists
-EXIT_STALE = 4  # `check`: a recorded lead is stale
+EXIT_LIVE = 4  # `ensure`: a live lead exists, nothing opened (HEALTHY; the same number is UNHEALTHY for `check`: see EXIT_STALE)
+EXIT_STALE = 4  # `check`: a recorded lead is stale (UNHEALTHY; the same number is HEALTHY for `ensure`: see EXIT_LIVE)
 
 ENSURE_BIN = "~/src/djbclark-ade/bin/ade-lead-of"  # the canonical checkout's helper: the text a refusal tells an agent to run
 DEAD_STATES = frozenset(("archived", "closed", "error", "gone"))
@@ -911,6 +913,60 @@ def resolve_repo_lead(
     }
 
 
+def walk_handoff_successors(
+    recorded: str,
+    resolved: str,
+    *,
+    inspect: Callable[[str], dict[str, Any]],
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Walk every handoff hop reachable from `recorded` and `resolved` (any status, any age) and confirm each is archived.
+
+    Returns `(problem, tails)`. `problem` is None when every reachable agent is archived; else a partial assessment:
+    `{"state": "live", "resolved": ID, "reason": ...}` for a live successor, or `{"reason": ...}` (no state: the caller keeps
+    its own `unknown`) when a hop cannot be read or seen, so death is unproven. `tails` are the visited agents with no handoff
+    record of their own. Shared by `assess_repo_lead` and `ensure` so the two never disagree about who is dead."""
+    seen = {recorded, resolved}
+    queue = [recorded, resolved]
+    tails: list[str] = []  # visited agents with no handoff record of their own: the nodes `link --predecessor` can still name
+    while queue:
+        node = queue.pop()
+        path = Path(state_dir if state_dir is not None else succ.default_state_dir()) / f"handoff-{node}.json"
+        raw = succ._read_record(path)
+        if raw is None:
+            if os.path.lexists(path):
+                return {"reason": f"handoff record of {node} exists but is unreadable"}, tails
+            tails.append(node)
+            continue
+        nxt = raw.get("successor")
+        if raw.get("kind") != "handoff" or raw.get("predecessor") != node or not isinstance(nxt, str) \
+                or not UUID_RE.fullmatch(nxt) or nxt == node:
+            continue
+        if home is not None:
+            try:
+                if Path(str(raw.get("home"))).resolve() != Path(home).resolve():
+                    continue
+            except (OSError, RuntimeError, ValueError):  # which home the hop belongs to is unknown: cannot rule out a live successor
+                return {"reason": f"handoff record of {node} has an unresolvable home"}, tails
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        if len(seen) > 64:
+            return {"reason": "handoff chain too long to verify"}, tails
+        try:
+            nxt_info = inspect(nxt)
+        except Exception as exc:  # noqa: BLE001 - LookupError included: a hop we cannot see is not proof
+            return {"reason": f"successor {nxt} unverifiable ({type(exc).__name__})"}, tails
+        flag = nxt_info.get("Archived") if isinstance(nxt_info, dict) else None
+        if flag is False:
+            return {"state": "live", "resolved": nxt, "reason": f"successor {nxt} is live (unfinished or stale handoff record)"}, tails
+        if flag is not True:
+            return {"reason": f"successor {nxt} not confirmed archived"}, tails
+        queue.append(nxt)
+    return None, tails
+
+
 def assess_repo_lead(
     rec: Mapping[str, Any],
     *,
@@ -959,43 +1015,9 @@ def assess_repo_lead(
             return {**out, "state": "live", "reason": f"recorded lead {recorded} is live (unarchived) though its succession ends at {resolved}"}
         if rec_flag is not True:
             return {**out, "reason": f"recorded lead {recorded} not confirmed archived"}
-    seen = {recorded, resolved}
-    queue = [recorded, resolved]
-    tails: list[str] = []  # visited agents with no handoff record of their own: the nodes `link --predecessor` can still name
-    while queue:
-        node = queue.pop()
-        path = Path(state_dir if state_dir is not None else succ.default_state_dir()) / f"handoff-{node}.json"
-        raw = succ._read_record(path)
-        if raw is None:
-            if os.path.lexists(path):
-                return {**out, "reason": f"handoff record of {node} exists but is unreadable"}
-            tails.append(node)
-            continue
-        nxt = raw.get("successor")
-        if raw.get("kind") != "handoff" or raw.get("predecessor") != node or not isinstance(nxt, str) \
-                or not UUID_RE.fullmatch(nxt) or nxt == node:
-            continue
-        if home is not None:
-            try:
-                if Path(str(raw.get("home"))).resolve() != Path(home).resolve():
-                    continue
-            except (OSError, RuntimeError, ValueError):  # which home the hop belongs to is unknown: cannot rule out a live successor
-                return {**out, "reason": f"handoff record of {node} has an unresolvable home"}
-        if nxt in seen:
-            continue
-        seen.add(nxt)
-        if len(seen) > 64:
-            return {**out, "reason": "handoff chain too long to verify"}
-        try:
-            nxt_info = inspect(nxt)
-        except Exception as exc:  # noqa: BLE001 - LookupError included: a hop we cannot see is not proof
-            return {**out, "reason": f"successor {nxt} unverifiable ({type(exc).__name__})"}
-        flag = nxt_info.get("Archived") if isinstance(nxt_info, dict) else None
-        if flag is False:
-            return {**out, "state": "live", "resolved": nxt, "reason": f"successor {nxt} is live (unfinished or stale handoff record)"}
-        if flag is not True:
-            return {**out, "reason": f"successor {nxt} not confirmed archived"}
-        queue.append(nxt)
+    problem, tails = walk_handoff_successors(recorded, resolved, inspect=inspect, state_dir=state_dir, home=home)
+    if problem is not None:
+        return {**out, **problem}
     dead_end = resolved if resolved in tails else (tails[0] if tails else None)
     return {**out, "state": "stale", "dead_end": dead_end,
             "reason": "recorded lead and every handoff successor is archived"}
@@ -1496,6 +1518,7 @@ def ensure_repo_lead(
             raise EnsureError(f"lead succession is inconsistent ({res.get('reason')}); ask the operator")
         if src == "record-unconfirmed":
             raise EnsureError("paseo cannot confirm the recorded lead; refusing to open a lead on a guess")
+        agents = list_agents()  # one listing for the rival check below, taken under the lock
         dead_id: str | None = None
         state = "none"
         if res.get("verified") and res.get("lead"):
@@ -1530,6 +1553,28 @@ def ensure_repo_lead(
             held = held_refusal(None, "none", src)
             if held is not None:
                 return held, None, "enrolled", ""
+        # Never open beside a lead #1315's own death test still sees: `assess_repo_lead` and `finish` count a live agent behind a
+        # handoff hop of ANY status or age (archive-unknown, started, an old acknowledged), and `live_rivals_in_repo` counts a
+        # live top-level agent of the repo with no lead label. Same walk, same rivals, so `ensure` and `finish` never disagree.
+        if dead_id is not None:
+            problem, _tails = walk_handoff_successors(dead_id, dead_id, inspect=inspect, state_dir=sdir, home=phome)
+            if problem is not None:
+                if problem.get("state") == "live":
+                    succ_id = problem["resolved"]
+                    return {"status": "live", "repo": clean, "lead": succ_id, "state": "live", "source": "handoff-successor",
+                            "message": (f"{clean}'s recorded lead {dead_id[:7]} is {state}, but its handoff successor {succ_id[:7]} "
+                                        f"({succ_id}) is live ({problem['reason']}); nothing opened. Use it, or record it: "
+                                        f"`{ENSURE_BIN} set {clean} {succ_id}`")}, None, "live", ""
+                raise EnsureError(f"cannot prove {dead_id} has no live successor ({problem.get('reason')}); refusing to open a lead on a guess")
+        # `ensure` keeps its rule that a closed or errored agent is dead (it cannot be a lead to use), so such rows are not rivals
+        running = [r for r in agents if not (isinstance(r, Mapping) and str(r.get("status") or r.get("Status") or "").lower() in ("closed", "error"))]
+        rivals = live_rivals_in_repo(clean, running, exclude={dead_id} if dead_id else ())
+        if rivals:
+            ids = ", ".join(f"{r[:7]} ({r})" for r in rivals[:5])
+            return {"status": "candidate", "repo": clean, "lead": None, "source": "live-rival",
+                    "candidates": [{"id": r, "reason": "live agent of the repo"} for r in rivals],
+                    "message": (f"{clean} has live agent(s) of its own that would sit beside a new lead: {ids}; nothing opened. If one "
+                                f"is the lead, record it: `{ENSURE_BIN} set {clean} <full id>`")}, None, "candidate", ""
         where = _lead_cwd(clean, cwd, rec, e)
         return None, dead_id, state, where
 
