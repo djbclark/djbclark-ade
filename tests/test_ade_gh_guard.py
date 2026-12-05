@@ -320,6 +320,27 @@ def test_a_write_the_gate_cannot_read_is_refused_and_a_read_is_not(guard, monkey
     assert execs and execs[0][1:] == ["pr", "view", "5"]
 
 
+@pytest.mark.parametrize("args", [
+    ["pr", "-R", "o/r", "merge", "5", "--body-file", "rel.md"],
+    ["pr", "--repo", "o/r", "revert", "5", "--body-file", "rel.md"],
+    ["pr", "-R", "o/r", "comment", "5", "--body-file", "rel.md"],
+])
+def test_a_write_with_a_flag_before_its_verb_is_refused_when_the_cwd_is_unreadable(guard, monkeypatch, world, args):
+    """Cursor Bugbot on PR 1322: getcwd can fail while relative files stay readable (EACCES on a parent); a write the loose
+    regex misses because a flag value sits between group and verb must still be refused, not run unjudged."""
+    (world["work"] / "rel.md").write_text(APPROVE)
+    monkeypatch.chdir(world["work"])
+
+    def no_cwd():
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(os, "getcwd", no_cwd)
+    execs = []
+    monkeypatch.setattr(os, "execv", lambda path, argv: execs.append(argv))
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT": "0"}
+    assert guard.run(args, env=env) == guard.EXIT_REFUSED
+    assert execs == []
+
+
 def test_a_write_refused_because_the_gate_cannot_read_it_is_recorded(guard, monkeypatch, world):
     """Adversary re-review of PR 1307 (N5): every refused write gets its `refused` line, this path too."""
     import adversary_marker_gate as gate

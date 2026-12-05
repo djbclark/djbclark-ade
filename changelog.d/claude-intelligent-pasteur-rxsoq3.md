@@ -18,4 +18,4 @@
 - `bin/ade-gh-guard` audited any `gh api graphql` query containing `mutation` (a `#` inside a string no longer hid one),
   held signals from before the `started` line, gave a ^C in the child the default action instead of a traceback, read
   `issue develop -c`/`-l` as switches, and still judged a write from a removed working directory when it named no
-  relative file (#1322)
+  relative file, and refused such a write even with a flag value before its verb (`gh pr -R o/r merge`) (#1322)

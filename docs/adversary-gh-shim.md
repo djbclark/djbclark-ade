@@ -27,7 +27,10 @@ exit status and environment (the helper pops `ADE_REAL_GH`; only when the real `
 a re-entry counter capped at 8, exit 127).
 
 D. Failure modes: it **fails open** on its own failure (no `python3`, no helper, an error before the judgement: the real `gh` runs, one line on
-stderr); it **fails closed only** for a write that takes a body that the gate could not read (an exception inside `judge`).
+stderr); it **fails closed only** for a write that takes a body that the gate could not read (an exception inside `judge`). A working
+directory the shim cannot read (removed, or a parent it may not search) is judged with `/` when the write names no relative file, and
+refused when it names one, since that file cannot be judged; the write is recognized by the gate's own parser as well as the loose
+pattern, so a flag value between group and verb (`gh pr -R o/r merge`) cannot slip past (Cursor Bugbot, PR 1322).
 
 E. **Write audit (2026-12-05, issue #1297 finding 7).** For an outward write the helper no longer execs: it writes one JSONL line `started`,
 runs the real `gh` as a child, and writes one `done` or `failed` line with the exit status (128+N for a signal); a refused write gets one
@@ -47,8 +50,9 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
   field value is never logged as the endpoint), and on the end line `exit`. **Never** a title, body, field value or file content.
 - **File**: `~/.local/state/djbclark-ade/gh-audit/writes.jsonl` (directory 0700, file 0600), append-only; `ADE_GH_AUDIT_FILE` names another file,
   `ADE_GH_AUDIT=0` turns the audit off (plain exec, as before).
-- **Fail open**: an audit that cannot be written, or any failure before the fork (a removed working directory, a failed `fork`), prints one
-  stderr line and runs `gh` unaudited by plain exec; the audit's own bug never turns a refusal into a run or a run into a refusal.
+- **Fail open**: an audit that cannot be written, or any failure before the fork (a failed `fork`), prints one
+  stderr line and runs `gh` unaudited by plain exec; the audit's own bug never turns a refusal into a run or a run into a refusal. A removed
+  working directory is not such a failure: the write is audited with `"cwd": null`.
 - **Signals**: the waiter passes `SIGINT`, `SIGQUIT`, `SIGTERM` and `SIGHUP` on to `gh` and stays alive to write the end line (they are
   held from before the `started` line until the waiter's handlers are in place, so none is lost, kills the waiter early or leaves a
   `started` line with no `gh` run, and a ^C landing in the child before `exec` gets the default action, not a Python traceback; the terminal's ^C reaches `gh` twice, which is harmless). Once `gh` is
