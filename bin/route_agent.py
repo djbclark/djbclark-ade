@@ -1333,6 +1333,55 @@ def _aiuse_identity(row: dict[str, Any], family: Any) -> tuple[str | None, Any]:
     return (acct[0], org), family
 
 
+CSWAP_SEQUENCE = Path.home() / ".claude-swap-backup" / "sequence.json"
+
+
+def active_claude_account() -> str | None:
+    """The email of the Claude account a default `claude` launch uses now (lower-cased), or None when unknown.
+
+    `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` wins when SET (an empty value means "unknown": tests and hosts without cswap).
+    Otherwise cswap's own record `~/.claude-swap-backup/sequence.json` (`CSWAP_SEQUENCE_JSON` overrides the path) names the
+    active slot (`activeAccountNumber`) and its email; only those two non-secret fields are read. Anything unreadable or
+    malformed is None, which keeps the fail-closed fold of `_providers_from_available` (2026-12-05, two Claude accounts)."""
+    env = os.environ.get("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT")
+    if env is not None:
+        return env.strip().lower() or None
+    path = Path(os.environ.get("CSWAP_SEQUENCE_JSON") or CSWAP_SEQUENCE)
+    try:
+        raw = json.loads(path.read_text())
+        slot = raw["activeAccountNumber"]
+        email = raw["accounts"][str(slot)]["email"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return email.strip().lower() or None if isinstance(email, str) else None
+
+
+def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Split `aiuse --available` rows into (rows that feed the `claude` pool, other Claude accounts' readings).
+
+    Two Claude subscriptions share one aiuse `pool_id`/family and differ only by `account`; a default `claude` launch runs
+    as cswap's ACTIVE account, so only that account's rows may fund the pool. Another account's row is kept aside as
+    information (`accounts` on the pool entry), never as headroom: the Pro account's 5-hour window must not read as the
+    Max account's quota, nor the reverse. `active` None (unknown) or no row naming an account changes nothing: the
+    existing fail-closed fold stays. A row without an `account` is kept (it cannot be shown to be another account)."""
+    if active is None:
+        return rows, []
+    kept: list[Any] = []
+    others: list[dict[str, Any]] = []
+    for row in rows:
+        acct = row.get("account") if isinstance(row, dict) and row.get("provider") == "claude" else None
+        if isinstance(acct, str) and acct.strip() and acct.strip().lower() != active:
+            if row.get("pool_family") in (None, "default"):
+                others.append({"account": acct.strip(), "remaining": _pct(row.get("headroom_percent")),
+                               "binding_window": row.get("binding_window"), "usable_now": row.get("usable_now"),
+                               "floor_percent": _pct(row.get("floor_percent")),
+                               "monthly_price": _pct(row.get("monthly_price")),
+                               "launchable": False})
+            continue
+        kept.append(row)
+    return kept, others
+
+
 def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None, Any]) -> bool:
     """Whether a reading folds into a pool key as ANOTHER account (`_merge_pool(accounts=True)`, fail closed).
 
@@ -1388,6 +1437,7 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
     present it fills `windows`, `sublimits` and the bind fields and can only tighten the
     row's `remaining`, never loosen it. Malformed rows raise (the caller falls back)."""
     pools: dict[str, Any] = {}
+    rows, other_claude = _active_claude_rows(rows, active_claude_account())   # only the ACTIVE Claude account funds `claude`
     foreign: list[tuple[str, float]] = []
     errored: set[str] = set()                       # providers with an error row: an account whose quota is unknown
     key_provider: dict[str, str] = {}               # pool key -> the provider whose rows built it
@@ -1434,6 +1484,11 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
             "binding_window": row.get("binding_window"),
             "available_at": row.get("available_at"),
             "requires_operator_approval": row.get("requires_operator_approval"),
+            # the account's own price-scaled floor (aiuse json-contract 'Headroom floors'): `quota_nudge` derives its
+            # per-account wrap-up lines from it (2026-12-05)
+            "account": row.get("account"), "floor_percent": _pct(row.get("floor_percent")),
+            "headroom_above_floor_percent": _pct(row.get("headroom_above_floor_percent")),
+            "monthly_price": _pct(row.get("monthly_price")),
         }
         if row.get("binding_window"):
             entry["windows"][row["binding_window"]] = None if top is None else round(top, 1)
@@ -1485,6 +1540,8 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
         cur = pools.get(fkey)
         if cur is not None and cur.get("remaining") is not None and rem < cur["remaining"]:
             cur["remaining"] = rem
+    if other_claude and "claude" in pools:
+        pools["claude"]["other_accounts"] = other_claude      # information only: a default launch cannot use them
     for key, entry in pools.items():
         if key_provider.get(key) in errored:
             # the error row's pool family is unknown, so every pool its provider built stays unknown for the plenty gate
