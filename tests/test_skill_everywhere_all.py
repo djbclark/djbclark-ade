@@ -393,6 +393,29 @@ def test_all_repairs_chained_and_dangling_links(catalog, tmp_path):
     assert run(catalog, "--check", "--all").returncode == 0
 
 
+def test_graft_is_never_linked_into_gemini_because_graft_rewrites_it_in_place(catalog):
+    """2026-11-30: graft's Antigravity host wrote its stock text through ~/.gemini/skills/graft into the tracked source."""
+    home, public, _, env = catalog
+    source = skill(public, "graft")
+    skill(public, "steps")
+    gemini = home / ".gemini" / "skills"
+    gemini.mkdir(parents=True)
+    (gemini / "graft").symlink_to(source, target_is_directory=True)  # the pre-fix state
+    gemini_catalog = (*catalog[:3], dict(env, SKILL_EVERYWHERE_ONLY="gemini"))
+    checked = run(gemini_catalog, "--check", "--all")
+    assert checked.returncode == 1 and "rewrites it in place" in checked.stdout
+    applied = run(gemini_catalog, "--all")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert not (gemini / "graft").exists() and not (gemini / "graft").is_symlink()
+    assert (gemini / "steps").readlink() == public / "steps"
+    assert (source / "SKILL.md").is_file()
+    assert run(gemini_catalog, "--check", "--all").returncode == 0
+    (gemini / "graft").mkdir()  # graft's own real dir is left alone, no error
+    (gemini / "graft" / "SKILL.md").write_text("graft's own\n")
+    assert run(gemini_catalog, "--all").returncode == 0
+    assert (gemini / "graft" / "SKILL.md").read_text() == "graft's own\n"
+
+
 @pytest.mark.parametrize("args", [("--all", "steps"), ("--all", "--remove"), ("--remove", "--all")])
 def test_all_rejects_names_or_bulk_removal_before_writing(catalog, args):
     home, public, _, _ = catalog
