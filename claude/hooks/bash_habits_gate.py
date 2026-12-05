@@ -1709,8 +1709,7 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 break
         if found is not None:
             lo, hi = base + found.start(), base + found.end()
-            nxt = mask[hi:hi + 1]
-            if nxt == "(" or (mask[max(lo - 2, 0):lo] == "=(" and lo >= 2):
+            if re.match(r"[ \t]*\(", mask[hi:hi + 64]) or re.search(r"=\([ \t]*\Z", mask[max(lo - 64, 0):lo]):
                 return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
             if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]):
                 edits.append((lo, hi, gsed))

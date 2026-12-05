@@ -182,6 +182,8 @@ def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
 
 @pytest.mark.parametrize("command", [
     "x=(sed a)",                              # array data, not a command
+    "x=( sed a ); sed p f",
+    "sed () { gsed \"$@\"; }; sed p f",
     "sed() { gsed \"$@\"; }; sed p f",        # a function named sed would call itself
     "sed -i \\\n '' 's/a/b/' f",              # `-i` then a backslash-newline empty string: GNU would read '' as the script
     "sed -i $'' 's/a/b/' f",

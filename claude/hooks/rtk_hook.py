@@ -9,6 +9,7 @@ failed there (2026-10-12, plektra broker-fix agent). There the command runs as
 written; everywhere else rtk rewrites it as before.
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -24,10 +25,10 @@ def _with_gsed(event: dict, raw: str) -> str:
     Any problem leaves `raw` as it was."""
     try:
         command = (event.get("tool_input") or {}).get("command")
-        if event.get("tool_name") != "Bash" or not isinstance(command, str) or "sed" not in command:
+        if os.environ.get("BASH_HABITS_GATE_OFF") or event.get("tool_name") != "Bash" \
+                or not isinstance(command, str) or "sed" not in command:
             return raw
         import importlib.util
-        import os
         spec = importlib.util.spec_from_file_location(
             "bash_habits_gate", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bash_habits_gate.py"))
         gate = importlib.util.module_from_spec(spec)
