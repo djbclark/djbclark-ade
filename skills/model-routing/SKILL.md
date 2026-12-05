@@ -174,7 +174,9 @@ slice (exit 3, `REFUSED`: report it, do not re-route by hand), and never targets
 E0. At batch start run `python3 bin/quota_nudge.py` for per-pool advisory levels and active
 operator spending profiles, then use E1 and plan normally. `route_agent.py show` includes
 the same reminder. Profiles expire on read and never change eligibility, gates, or Pi acceptance.
-See [quota advisories](../../docs/quota-advisory.md) for thresholds and profile commands.
+See [quota advisories](../../docs/quota-advisory.md) for thresholds and profile commands. With two Claude accounts
+(Max 20x and Pro) only the live login's account funds `claude`, and the wrap-up lines are per account (price-scaled
+`floor_percent`: Max 5/15, Pro 20/60 percent left; the 10/30 globals are the fallback).
 
 E1. Probes, in this order, per batch: `aiuse --available --json 2>/dev/null` (exit 3 = nothing usable; read
 `.available[]`: `provider`, `pool_family`, `usable_now`, `headroom_percent`, `binding_window`; top-level `fresh` and
