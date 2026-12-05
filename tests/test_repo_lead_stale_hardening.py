@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import ade_lead_of as lead_of  # noqa: E402
 from test_ade_lead_succession import write_link  # noqa: E402
 from test_repo_lead_stale import (  # noqa: E402,F401
-    DEAD, HEIR, PRED, finish_chain, inspect_of, isolated, rec_for, stored,
+    DEAD, HEIR, PRED, SUCC, finish_chain, inspect_of, isolated, rec_for, stored,
 )
 
 
@@ -62,8 +62,45 @@ def test_live_agent_behind_an_unfinished_or_stale_handoff_record_keeps_the_recor
     assert assess()["state"] == "unknown"
 
 
-def stale_rows(*repos, state="stale", lead=DEAD):
-    return [{"repo": r, "recorded": lead, "state": state, "remedy": "ade-self-session link ..."} for r in repos]
+def test_archived_successor_does_not_take_over(tmp_path):
+    """`finish` refuses an archived successor earlier, so the guard itself is asserted on a finished chain."""
+    service, native, rec_path, finished, state, home = finish_chain(tmp_path)
+    assert finished["repo_lead"]["status"] == "recorded"
+    record = json.loads(rec_path.read_text())
+    existing = {"lead": DEAD}
+    assert service.stale_repo_lead_to_replace("paseo", record, existing) == DEAD
+    native.rows[SUCC]["Archived"] = True
+    assert service.stale_repo_lead_to_replace("paseo", record, existing) is None
+
+
+def test_record_without_a_chain_identity_does_not_take_over(tmp_path):
+    def edit(rec_path):
+        rec = json.loads(rec_path.read_text())
+        rec["identity"]["labels"].pop("ade.chain", None)
+        rec_path.write_text(json.dumps(rec))
+
+    _, _, _, finished, state, home = finish_chain(tmp_path, edit_record=edit)
+    assert finished["repo_lead"]["status"] == "skipped-not-repo-lead"
+    assert stored(state, home)["lead"] == DEAD
+
+
+def test_handoff_hop_of_another_home_or_without_archived_flag(tmp_path):
+    state, home, rec = rec_for(tmp_path, DEAD)
+    agents = {DEAD: {"Archived": True}, HEIR: {"Archived": True}}
+    assess = lambda: lead_of.assess_repo_lead(rec, inspect=inspect_of(agents), state_dir=state, home=home)  # noqa: E731
+    other = tmp_path / "other-home"
+    other.mkdir()
+    write_link(state, other, DEAD, HEIR)  # a record of another PASEO_HOME is not this home's hop
+    agents[HEIR] = {"Archived": False}
+    assert assess()["state"] == "stale"
+    write_link(state, home, DEAD, HEIR)
+    agents[HEIR] = {"Name": "no flag"}
+    assert assess()["state"] == "unknown"
+
+
+def stale_rows(*repos, state="stale", lead=DEAD, candidates=True):
+    return [{"repo": r, "recorded": lead, "state": state, "remedy": "ade-self-session link ...",
+             "candidates": [{"id": HEIR}] if candidates else []} for r in repos]
 
 
 def fake_ping(tmp_path, exit_code=0):
@@ -122,5 +159,50 @@ def test_notice_ledger_tolerates_a_malformed_or_symlinked_file(tmp_path):
     elsewhere.write_text(json.dumps({"a": {"lead": DEAD}}))
     elsewhere.chmod(0o600)
     ledger.symlink_to(elsewhere)
-    events = lead_of._notify_stale(stale_rows("a"), ledger=ledger, hermes_ping=ping, dry_run=False)
-    assert count(log) == 2 and any("not written" in e or "symlink" in e for e in events)  # a symlink is never followed
+    # a symlink is never followed, and a ledger that cannot be written pings nothing (it would repeat every run)
+    events = lead_of._notify_stale(stale_rows("c"), ledger=ledger, hermes_ping=ping, dry_run=False)
+    assert count(log) == 1 and any("notice ledger not written" in e for e in events)
+    assert json.loads(elsewhere.read_text()) == {"a": {"lead": DEAD}}
+
+
+def test_unwritable_ledger_fails_the_run_instead_of_repeating_pings(tmp_path, monkeypatch):
+    """L2 (2026-12-05): an unwritable ledger exits nonzero and pings nothing, run after run."""
+    state, home, _ = rec_for(tmp_path, DEAD)
+    ping, log = fake_ping(tmp_path)
+    live_row = {"id": HEIR, "labels": {"ade.repo": "myrepo", "ade.box": "LEAD", "ade.chain": HEIR},
+                "cwd": str(tmp_path), "status": "idle"}
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: inspect_of({DEAD: {"Id": DEAD, "Archived": True}}))
+    monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: (lambda: [live_row]))
+    monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *a, **k: (lambda: []))
+    monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "ws-state"))
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}")
+    elsewhere.chmod(0o600)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "repo-lead-stale-notices.json").symlink_to(elsewhere)
+    args = ["--state-dir", str(state), "--paseo-home", str(home), "check", "--notify", "--hermes-ping", str(ping)]
+    for _ in range(2):
+        assert lead_of.main(args) == lead_of.EXIT_NOT_FOUND
+    assert count(log) == 0
+
+
+# ---- what is worth a ping (adversary M2, 2026-12-05) --------------------------------------------------------------
+
+
+def test_notify_pings_only_a_stale_record_with_a_live_lead(tmp_path):
+    ledger = tmp_path / "ledger.json"
+    ping, log = fake_ping(tmp_path)
+    rows = [
+        *stale_rows("idle-repo", candidates=False),      # last lead archived itself: normal lifecycle
+        *stale_rows("remote-role", state="missing"),     # Paseo cannot resolve the lead (another host): not stale
+        *stale_rows("unclear", state="unknown"),
+        *stale_rows("real"),                              # archived lead, a live lead exists that the record does not name
+    ]
+    events = lead_of._notify_stale(rows, ledger=ledger, hermes_ping=ping, dry_run=False)
+    assert count(log) == 1 and events == ["pinged: real"] and "real" in log.read_text()
+    assert list(json.loads(ledger.read_text())) == ["real"]
+    lead_of._notify_stale(rows, ledger=ledger, hermes_ping=ping, dry_run=False)
+    assert count(log) == 1  # one stale record pings once
+    dry = lead_of._notify_stale([*stale_rows("idle-repo", candidates=False), *stale_rows("fresh")], ledger=tmp_path / "l2.json",
+                                hermes_ping=ping, dry_run=True)
+    assert [e for e in dry if e.startswith("dry-run")] == [e for e in dry if "fresh" in e] and len(dry) == 1

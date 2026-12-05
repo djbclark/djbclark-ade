@@ -3440,9 +3440,11 @@ class Service:
              (its own `ade.retired` stamp ignored) is a worker row (`ade.lead`, `slice`, parent agent, watcher role,
              box other than LEAD, internal), the successor's `ade.repo` label or cwd names this repo, and the
              predecessor's names it or nothing;
-          3. no other live lead-looking agent of the repo exists in `agent ls -a -g` (`discover_live_candidates` without
-             the successor and predecessor; a heuristic over labels, so a partial listing is the residual risk): with
-             two candidates the operator decides with `link`."""
+          3. no other live agent of the repo exists in `agent ls -g` besides successor and predecessor: neither a
+             lead-looking one (`discover_live_candidates`, a heuristic over labels) nor ANY live non-worker top-level
+             agent whose `ade.repo` label or cwd names the repo (`live_rivals_in_repo`: a fresh lead that never handed off
+             carries no lead label, adversary M1 2026-12-05). A background-workspace row counts when it is listed; one
+             `-g` does not list stays the residual risk. With a rival the operator decides with `link`."""
         try:
             lead_of = _load_sibling('ade_lead_of')
             successor, predecessor = record.get('successor'), record.get('predecessor')
@@ -3469,12 +3471,15 @@ class Service:
                 return None
             if lead_of.infer_repo_from_agent(pred_row) not in (None, repo_name):
                 return None
-            rows = self.native('agent', 'ls', '-a', '-g')  # `-a`: background-workspace leads count too
+            rows = self.native('agent', 'ls', '-g')  # live rows only: `-a` adds every archived agent (7 MB, 6 s on 2026-12-05)
             if not isinstance(rows, list):
                 return None
+            skip = {successor, predecessor}
+            if lead_of.live_rivals_in_repo(repo_name, rows, exclude=skip):
+                return None  # an unlabelled live lead of this repo must keep the record
             others = lead_of.discover_live_candidates(
                 repo_name, list_agents=lambda: rows, list_workspaces=lambda: self.native('workspace', 'ls'),
-                env=self.env, exclude={successor, predecessor},
+                env=self.env, exclude=skip,
             )
             if others:
                 return None

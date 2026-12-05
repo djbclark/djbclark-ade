@@ -40,7 +40,7 @@ def isolated(tmp_path, monkeypatch):
 
 
 class LabelledNative(Native):
-    """`agent ls -g` answers `ls_rows` (rows with labels) when set; everything else is the shared stub."""
+    """A plain `agent ls -g` after the archive answers `ls_rows` (rows with labels) when set; the rest is the shared stub."""
 
     def __init__(self, root):
         super().__init__(root)
@@ -48,7 +48,7 @@ class LabelledNative(Native):
         self.ls_error = False
 
     def __call__(self, argv, **kwargs):
-        if len(argv) > 4 and argv[4:7] == ["agent", "ls", "-a"] and argv[-1] == "-g":
+        if len(argv) == 7 and argv[4:7] == ["agent", "ls", "-g"]:
             # finish's own listing check runs before the archive; the failure and the rows apply from then on
             archived = self.rows[PRED]["Archived"]
             if self.ls_error and archived:
@@ -64,7 +64,7 @@ def agent_row(agent, *, archived, cwd, **extra):
             "PendingPermissions": [], "Cwd": str(cwd), "Mode": "bypassPermissions", "ParentAgentId": None, **extra}
 
 
-def finish_chain(tmp_path, *, dead_row="archived", tweak=None, repo="paseo", write_record=True):
+def finish_chain(tmp_path, *, dead_row="archived", tweak=None, repo="paseo", write_record=True, edit_record=None):
     """Chain PRED -> SUCC in repo `repo` (cwd named like it) finishes while repo-leads/<repo>.json names DEAD."""
     repo_dir = tmp_path / repo
     repo_dir.mkdir()
@@ -99,6 +99,8 @@ def finish_chain(tmp_path, *, dead_row="archived", tweak=None, repo="paseo", wri
     native.rows[PRED]["Status"] = "idle"
     if tweak:
         tweak(native, repo_dir)
+    if edit_record:
+        edit_record(rec_path)
     finished = service.finish(rec_path, stable=0, timeout=0, poll=0.5)
     return service, native, rec_path, finished, state, home
 
@@ -183,6 +185,45 @@ def test_another_live_lead_candidate_blocks_takeover(tmp_path):
     _, _, _, finished, state, home = finish_chain(tmp_path, tweak=tweak)
     assert finished["repo_lead"]["status"] == "skipped-not-repo-lead"
     assert stored(state, home)["lead"] == DEAD
+
+
+def test_unlabelled_live_lead_of_the_repo_blocks_takeover(tmp_path):
+    """M1 (2026-12-05): a fresh lead that never handed off has no lead label, no chain and no registered window."""
+    def tweak(native, repo_dir):
+        native.ls_rows = [{"id": RIVAL, "labels": {}, "cwd": str(repo_dir), "background": False}]
+
+    _, _, _, finished, state, home = finish_chain(tmp_path, tweak=tweak)
+    assert finished["repo_lead"] == {"status": "skipped-not-repo-lead", "repo": "paseo", "lead": DEAD}
+    assert stored(state, home)["lead"] == DEAD
+
+
+def test_unlabelled_rows_that_are_not_rivals_do_not_block_takeover(tmp_path):
+    """Workers, archived rows and agents of another repo are not rivals (the fix must not freeze every takeover)."""
+    def tweak(native, repo_dir):
+        native.ls_rows = [
+            {"id": RIVAL, "labels": {"ade.lead": SUCC}, "cwd": str(repo_dir)},                 # a worker
+            {"id": HEIR, "labels": {}, "cwd": str(repo_dir), "archived": True},                # archived
+            {"id": "99999999-9999-4999-8999-999999999999", "labels": {}, "cwd": str(tmp_path)},  # another place
+        ]
+
+    _, _, _, finished, state, home = finish_chain(tmp_path, tweak=tweak)
+    assert finished["repo_lead"]["status"] == "recorded" and finished["repo_lead"]["replaced"] == DEAD
+
+
+def test_live_rivals_in_repo_unit(tmp_path):
+    repo = tmp_path / "paseo"
+    repo.mkdir()
+    rows = [
+        {"id": RIVAL, "labels": {}, "cwd": str(repo)},
+        {"id": HEIR, "labels": {"ade.repo": "paseo"}, "cwd": str(tmp_path)},
+        {"id": DEAD, "labels": {"ade.repo": "paseo"}, "Archived": True},
+        {"id": SUCC, "labels": {"ade.repo": "other"}, "cwd": str(repo)},                       # label beats cwd
+        {"id": PRED, "labels": {"ade.repo": "paseo"}, "background": True},                    # background still counts
+        {"id": "88888888-8888-4888-8888-888888888888", "labels": {"ade.box": "WORKER", "ade.repo": "paseo"}},
+    ]
+    assert lead_of.live_rivals_in_repo("paseo", rows) == [RIVAL, HEIR, PRED]
+    assert lead_of.live_rivals_in_repo("paseo", rows, exclude={RIVAL, PRED}) == [HEIR]
+    assert lead_of.live_rivals_in_repo("paseo", None) == []
 
 
 def test_agent_listing_failure_blocks_takeover(tmp_path):
@@ -278,7 +319,10 @@ def test_check_notify_pings_once_per_stale_record_and_resets_on_recovery(tmp_pat
     ping.chmod(0o755)
     agents = {DEAD: {"Id": DEAD, "Archived": True}}
     monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: inspect_of(agents))
-    monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: (lambda: []))
+    live_row = {"id": RIVAL, "labels": {"ade.repo": "myrepo", "ade.box": "LEAD", "ade.chain": RIVAL},
+                "cwd": str(tmp_path), "status": "idle"}
+    other_row = {**live_row, "id": HEIR, "labels": {"ade.repo": "other", "ade.box": "LEAD", "ade.chain": HEIR}}
+    monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: (lambda: [live_row, other_row]))
     monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *a, **k: (lambda: []))
     monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "ws-state"))
     args = ["--state-dir", str(state), "--paseo-home", str(home), "check", "--notify", "--hermes-ping", str(ping)]

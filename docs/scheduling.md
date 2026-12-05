@@ -61,8 +61,8 @@ Checked-in ADE jobs under `config/launchd/` include `com.djbclark.deadline-sweep
 [`launchd/com.djbclark.ade-agent-sweep.plist`](../launchd/com.djbclark.ade-agent-sweep.plist)
 uses `ade-job-run` and `StartInterval=300` to run [`bin/ade-agent-sweep`](../bin/ade-agent-sweep).
 Each tick runs `ade-supervisor-scan`, `ade-progress scan --yes`,
-`ade-subagent-stalls --notify`, and `ade-lead-of check --notify` (a stale repo-lead record, one
-`hermes-ping` per record; [self-session C0c](self-session.md)) in that order. Each step gets up to 180 seconds.
+`ade-subagent-stalls --notify`, and `ade-lead-of check --notify` (a stale repo-lead record with a live lead the
+record does not name, one `hermes-ping` per record, never an idle repo or an unresolvable lead; [self-session C0c](self-session.md)) in that order. Each step gets up to 180 seconds.
 A failed, unstartable, or timed-out step is logged, and the sweep continues. A nonzero
 child exit makes the sweep exit 1, including the stalls scanner's exit 1 when stalls exist.
 Each monitor keeps its existing state. The sweep defaults `ADE_PASEO_CACHE_TTL` to `10` for

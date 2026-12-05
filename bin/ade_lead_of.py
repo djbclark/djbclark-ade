@@ -552,6 +552,38 @@ def discover_live_candidates(
     return [item[2] for item in scored if item[0] == best_tier]
 
 
+def live_rivals_in_repo(
+    repo: str,
+    rows: Any,
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Ids of every live, non-worker, top-level agent in `rows` whose `ade.repo` label or cwd names `repo`.
+
+    Unlike `discover_live_candidates`, no lead label, registered window or `ade.chain` is needed: a fresh lead that has
+    never handed off carries none of them, yet it is exactly the live lead a takeover must not displace (adversary M1,
+    2026-12-05). A `background` row still counts (this guard fails closed; `_is_worker_row` would drop it). Not a
+    candidate finder: nothing here proposes a successor, it only says "someone else lives here"."""
+    clean = validate_repo(repo)
+    excluded = set(exclude)
+    if not isinstance(rows, list):
+        return []
+    out: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        aid = row.get("id") or row.get("Id")
+        if not isinstance(aid, str) or not UUID_RE.fullmatch(aid) or aid in excluded or aid in out:
+            continue
+        if _is_archived_row(row):
+            continue
+        if _is_worker_row({k: v for k, v in row.items() if k != "background"}):
+            continue
+        if infer_repo_from_agent(row) == clean:
+            out.append(aid)
+    return out
+
+
 def _follow_live_acknowledged(
     current: str,
     inspect: Callable[[str], dict[str, Any]],
@@ -848,7 +880,10 @@ NOTIFY_PING_TIMEOUT = 20
 
 def _notify_stale(rows: list[Mapping[str, Any]], *, ledger: Path, hermes_ping: Path | None, dry_run: bool,
                   full_run: bool = False) -> list[str]:
-    """Ping once per (repo, recorded lead) that is stale or missing.
+    """Ping once per (repo, recorded lead) that is a real stale record: `stale` (the lead and everything behind it proven
+    archived) AND at least one live lead-looking candidate of the repo, so a live lead exists that the record fails to
+    name. Never `missing` (Paseo cannot resolve the lead: it may be a role held on another host) and never a repo with no
+    live lead (an idle repo whose last lead archived itself is the normal lifecycle). Such rows stay in `check` output.
 
     The ledger entry of a repo is dropped only on a positive `live` row (so a recurrence pings as new) or, on a run over every
     record (`full_run`), when the record is gone: an outage (`unknown`, `error`) or a run limited to some repos never clears
@@ -865,18 +900,20 @@ def _notify_stale(rows: list[Mapping[str, Any]], *, ledger: Path, hermes_ping: P
             data.pop(repo)
             changed = True
 
-    def save() -> None:
+    def save() -> bool:
         try:
             _write_atomic(ledger, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         except OSError as exc:
             events.append(f"notice ledger not written: {exc}")
+            return False
+        return True
 
-    if changed and not dry_run:
-        save()
+    due = [(k, v) for k, v in sorted(by_repo.items())
+           if v["state"] == "stale" and v.get("candidates") and data.get(k, {}).get("lead") != v["recorded"]]
+    if not dry_run and (changed or due) and not save():
+        return events  # an unwritable ledger would re-ping the same records every run: ping nothing, fail the run
     pings = 0
-    for repo, row in sorted((k, v) for k, v in by_repo.items() if v["state"] in ("stale", "missing")):
-        if data.get(repo, {}).get("lead") == row["recorded"]:
-            continue
+    for repo, row in due:
         text = f"{repo}: repo-lead record names {row['recorded']} ({row['state']}). {row.get('remedy', '')}"
         if dry_run:
             events.append(f"dry-run: would hermes-ping: {text}")
@@ -896,8 +933,9 @@ def _notify_stale(rows: list[Mapping[str, Any]], *, ledger: Path, hermes_ping: P
             continue
         if proc.returncode == 0:
             data[repo] = {"lead": row["recorded"], "notified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-            save()
             events.append(f"pinged: {repo}")
+            if not save():
+                break  # the delivered ping cannot be recorded: stop here rather than ping more records
         else:
             events.append(f"hermes-ping rc={proc.returncode} for {repo}")
     return events
@@ -1186,7 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
     ck.add_argument("repo", nargs="*", help="limit to these repos (default: every recorded repo lead)")
     ck.add_argument("--json", action="store_true")
     ck.add_argument("--notify", action="store_true",
-                    help="hermes-ping each newly stale record once; exit 0 unless a ping failed (for ade-agent-sweep)")
+                    help="hermes-ping each real stale record once (archived lead AND a live lead the record does not name; never missing or idle repos); exit 0 unless a ping or the ledger failed (for ade-agent-sweep)")
     ck.add_argument("--dry-run", action="store_true", help="with --notify: print the pings, send and record nothing")
     ck.add_argument("--hermes-ping", type=Path, default=Path.home() / ".local" / "bin" / "hermes-ping")
 
@@ -1229,7 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
                                    hermes_ping=args.hermes_ping, dry_run=args.dry_run, full_run=not args.repo)
             for event in events:
                 print(f"ade-lead-of: {event}", file=sys.stderr)
-            return EXIT_NOT_FOUND if any(e.startswith(("hermes-ping", "no hermes-ping")) for e in events) else EXIT_OK
+            return EXIT_NOT_FOUND if any(e.startswith(("hermes-ping", "no hermes-ping", "notice ledger")) for e in events) else EXIT_OK
         if any(r["state"] in ("stale", "missing") for r in rows):
             return EXIT_STALE
         if any(r["state"] in ("unknown", "error") for r in rows):
