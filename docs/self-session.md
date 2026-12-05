@@ -1034,5 +1034,6 @@ to a new Paseo tab: `route_agent.py plan ... --cwd ~/src/REPO` (no `--lead`; in 
 its Paseo agent through `bin/xmsg herdr-bind --pane <pane> --json` (`bin/ade_herdr_lead.py`; reuses a live `herdr-pi` /
 `herdr-generic` binding, creates one when the pane runs a detected agent, never for a plain shell) and launches with that
 agent id as `ade.lead`, so worker reports and acks reach the pane through the binding. Fails closed (exit 1, nothing launched)
-when `$HERDR_PANE_ID` is unset, the bind fails or returns no agent id. Inside a Paseo agent `herdr`/`none` is the agent's own
-id. `rename-main` still takes a full id. Finishing: `bin/ade-request-archive` resolves the same binding.
+when `$HERDR_PANE_ID` is unset, the bind fails or returns no agent id. Inside a Paseo agent (`$PASEO_AGENT_ID` set), `herdr`,
+`none` and that session's own `$HERDR_PANE_ID` all mean the agent itself: its own id, no binding, with or without
+`--on-behalf-of-lead`; only a different pane id is bound. `rename-main` still takes a full id. Finishing: `bin/ade-request-archive` resolves the same binding.
