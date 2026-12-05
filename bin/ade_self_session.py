@@ -3471,7 +3471,7 @@ class Service:
                 return None
             if lead_of.infer_repo_from_agent(pred_row) not in (None, repo_name):
                 return None
-            rows = self.native('agent', 'ls', '-g')  # live rows only: `-a` adds every archived agent (7 MB, 6 s on 2026-12-05)
+            rows = self.native('agent', 'ls', '-g', '--background')  # live rows only (`-a` adds every archived agent: 7 MB, 6 s on 2026-12-05); `--background` since a plain `-g` hides background agents
             if not isinstance(rows, list):
                 return None
             skip = {successor, predecessor}

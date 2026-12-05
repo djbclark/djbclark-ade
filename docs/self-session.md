@@ -636,13 +636,13 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
       `ade.box` other than `LEAD`, internal), the successor's own `ade.repo` label or cwd (worktrees resolve to their main
       checkout) names the same repo as the record, and the predecessor's names it or nothing. Window and tab names are human
       labels and are never evidence;
-   c. no other live agent of the repo exists in `agent ls -g` (live rows only: `-a` adds every archived agent, 7 MB and 6 s on
+   c. no other live agent of the repo exists in `agent ls -g --background` (live rows only: `-a` adds every archived agent, 7 MB and 6 s on
       2026-12-05) besides successor and predecessor, neither a lead-looking one (`discover_live_candidates`, a heuristic over
       labels) nor **any** live non-worker top-level agent whose `ade.repo` label or cwd names the repo
       (`ade_lead_of.live_rivals_in_repo`; a fresh lead that never handed off has no lead label, chain or registered window, and
       must keep the record; a listed background row counts too; a failed listing counts as "unknown"): with a rival the operator
       picks with `link --operator-attested`. The record only ever moves from the lead it names right now (compare-and-swap below),
-      never from an unrelated session; one a plain `-g` does not list stays the residual risk.
+      never from an unrelated session; one the listing still does not show stays the residual risk.
    Then `advance_repo_lead(..., takeover_of=<dead lead>)` swaps the record under the per-repo lock only if it still names exactly
    that lead (compare-and-swap), with `source: "finish-stale-takeover"` and `replaced_lead: <dead lead>`; `record['repo_lead']` is
    `{"status": "recorded", "source": "finish-stale-takeover", "replaced": "<dead lead>", ...}` and survives an idempotent re-run.

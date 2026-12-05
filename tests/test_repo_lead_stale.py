@@ -40,7 +40,7 @@ def isolated(tmp_path, monkeypatch):
 
 
 class LabelledNative(Native):
-    """A plain `agent ls -g` after the archive answers `ls_rows` (rows with labels) when set; the rest is the shared stub."""
+    """An `agent ls -g --background` after the archive answers `ls_rows` (rows with labels) when set; the rest is the shared stub."""
 
     def __init__(self, root):
         super().__init__(root)
@@ -48,11 +48,12 @@ class LabelledNative(Native):
         self.ls_error = False
 
     def __call__(self, argv, **kwargs):
-        if len(argv) == 7 and argv[4:7] == ["agent", "ls", "-g"]:
+        if len(argv) == 8 and argv[4:8] == ["agent", "ls", "-g", "--background"]:
             # finish's own listing check runs before the archive; the failure and the rows apply from then on
             archived = self.rows[PRED]["Archived"]
             if self.ls_error and archived:
                 return subprocess.CompletedProcess(argv, 1, "", "boom")
+            self.background_listings = getattr(self, "background_listings", 0) + 1
             if self.ls_rows is not None:
                 rows = [{"id": PRED}, *self.ls_rows]
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
@@ -194,6 +195,35 @@ def test_unlabelled_live_lead_of_the_repo_blocks_takeover(tmp_path):
 
     _, _, _, finished, state, home = finish_chain(tmp_path, tweak=tweak)
     assert finished["repo_lead"] == {"status": "skipped-not-repo-lead", "repo": "paseo", "lead": DEAD}
+    assert stored(state, home)["lead"] == DEAD
+
+
+def test_takeover_listing_asks_for_background_agents(tmp_path):
+    """N1 (2026-12-05): a plain `agent ls -g` hides background agents, so a background lead of the repo went unseen."""
+    def tweak(native, repo_dir):
+        native.ls_rows = [{"id": RIVAL, "labels": {}, "cwd": str(repo_dir), "background": True}]
+
+    _, native, _, finished, state, home = finish_chain(tmp_path, tweak=tweak)
+    assert native.background_listings  # the rival is visible only through the `--background` listing (LabelledNative)
+    assert finished["repo_lead"] == {"status": "skipped-not-repo-lead", "repo": "paseo", "lead": DEAD}
+    assert stored(state, home)["lead"] == DEAD
+
+
+def test_link_never_takes_over_a_stale_record(tmp_path):
+    """L3 residual: only `finish` may replace a dead lead (source == 'finish'); `link` of an unrelated pair keeps it."""
+    repo_dir = tmp_path / "paseo"
+    repo_dir.mkdir()
+    state, home = tmp_path / "state", tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("paseo", DEAD, source="finish", state_dir=state, home=home)
+    native = Native(repo_dir)
+    native.rows[DEAD] = agent_row(DEAD, archived=True, cwd=repo_dir)
+    native.rows[PRED] = agent_row(PRED, archived=True, cwd=repo_dir)
+    native.rows[SUCC] = agent_row(SUCC, archived=False, cwd=repo_dir)
+    service = ss.Service(state, home, env={"PASEO_HOME": str(home)}, runner=native)
+    rec = service.link(PRED, SUCC, operator_attested=True, reason="test")
+    assert rec["repo_lead"]["status"] == "skipped-not-repo-lead"
+    assert "replaced" not in rec["repo_lead"]
     assert stored(state, home)["lead"] == DEAD
 
 
