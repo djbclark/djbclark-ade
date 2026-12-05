@@ -6,24 +6,28 @@
    BSD choice (root/NOPASSWD scripts) and passes. Since 2026-12-04 Claude Code gets `updatedInput` (command with each
    command-position `sed` changed to `gsed`, no `permissionDecision`, so the normal permission prompts still apply) plus an
    `additionalContext` note; Codex/Cursor, a missing `gsed`, `sudo`, BSD `-i ''`, an ambiguous scan or another tripped rule
-   deny, naming the corrected command (`plan_sed_fix`, `_resolve_sed`; docs/bash-habits-gate.md).
+   deny, naming the corrected command (`plan_sed_fix`, `_resolve_fixes`; docs/bash-habits-gate.md).
 2. A display filter's exit status read as the command's (deny). `cmd | tail -2 && next` hands
    `&&` tail's status, which is always 0: on 2026-10-18 a refused `git merge --ff-only ... |
    tail -2 && git push` still pushed. Same for `||`, and for `$?` read right after the pipeline.
    Filters whose status is the point (rg, grep, jq, awk) pass, as does any command that sets
    `pipefail` or reads PIPESTATUS.
-3. A GNU-only option on a bare BSD tool (deny). `chmod --reference=a b; mv -f b a` on 2026-10-18:
+3. A GNU-only option on a bare BSD tool (rewrite to the `g` tool, else deny). `chmod --reference=a b; mv -f b a` on 2026-10-18:
    BSD chmod rejected the option, the `mv` still ran and a live hook lost its execute bit. The
    table below lists only options probed to fail on this Mac (chmod, chown, cp, mv, rm, mkdir,
    touch, ln, wc, cut, tr, du, df, stat, date, readlink, realpath take no long option at all; ls,
    head, tail, xargs, grep and find have a short list); `--help`/`--version` and anything not
-   probed pass. The reason names the g-prefixed tool (`gchmod`); `/bin/chmod` also passes.
+   probed pass. The reason names the g-prefixed tool (`gchmod`); `/bin/chmod` also passes. Since 2026-12-05 Claude Code gets
+   `updatedInput` with each stage that trips rewritten to its `g` twin (`chmod` -> `gchmod`, an `xargs` whose own option trips ->
+   `gxargs`), under the same conditions as rule 1 (`plan_fixes`, `_plan_words`, `_resolve_fixes`); else the denial names the
+   exact corrected command.
 4. A recursive grep (deny). On 2026-10-22 `/usr/bin/grep -rl` walked `~/src` and `~/ops`
    for 38 minutes at one core while the machine was swapping. BSD `grep` and `ggrep` both
    walk every file; content search is `rg -n -l PAT PATH` with a real scope (setup-modern-cli).
    A filename uses `plocate -i NAME` when `/opt/homebrew/var/lib/plocate/plocate.db` is fresh
    enough (nightly 03:30). `ggrep` stays for one file that needs a GNU flag. A pipe or a
-   single file with no `-r`/`-R` passes.
+   single file with no `-r`/`-R` passes. Never rewritten (`rg` skips hidden, ignored and binary files and reads another regex
+   dialect); since 2026-12-05 the denial names the exact `rg` command when every flag has a proven rg meaning (`_rg_equivalent`).
 5. `sudo -n` without `-k` (warning only). A cached ticket (sudoers.d/10-timestamp-global makes
    it machine-wide) lets `sudo -n` run anything, so it proves nothing about a NOPASSWD rule:
    on 2026-10-18 a "narrow rule" check passed for a command the rule never allowed.
@@ -32,7 +36,9 @@
    it starts: an agent's `open -a` left CLAUDE_CODE_CHILD_SESSION in Quicksilver, then Ghostty and
    every shell in it. The command word `open` or `/usr/bin/open` (any pipeline segment, past
    VAR=x, `env`, `sudo`, `xargs`, `timeout`) is denied and bin/open-clean is named. `env -i ...
-   open` and `open-clean` pass; so do `xdg-open`, `opencode`, `open` as an argument or in quotes.
+   open` and `open-clean` pass; so do `xdg-open`, `opencode`, `open` as an argument or in quotes. Since 2026-12-05 Claude Code gets
+   `updatedInput` with that word changed to the absolute path of bin/open-clean (found from this file's realpath), under the
+   same conditions as rule 1; else the denial names the exact corrected command.
 
 7. `gh run watch` / `gh pr checks --watch` (deny, 2026-11-14) and a parallel `gh` fan-out
    (warning). Every agent shares one GitHub token with a 5000/h API quota (REST and GraphQL are counted separately); four `gh run watch`
@@ -70,6 +76,7 @@ import re
 import shutil
 import sys
 from functools import lru_cache
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 
@@ -103,13 +110,46 @@ SHORT_BAD = {
     "xargs": r"-[0oprtx]*[daiel]", "grep": r"-[abcEFGHhIiJLlMnOopqRrSsUVvwXxZz]*P",
 }
 # `xargs` options that take the next word, so it is not mistaken for the command.
-XARGS_ARG = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"})
+XARGS_ARG = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d", "-a"})
 # Long xargs options that take a separate operand (GNU; macOS xargs is BSD but agents
 # often write GNU forms). Equals-attached forms (`--max-args=1`) are one word already.
 XARGS_LONG_ARG = frozenset({
     "--max-args", "--max-chars", "--max-procs", "--arg-file", "--delimiter",
-    "--replace", "--eof",
+    "--replace", "--eof", "--process-slot-var",
 })
+XARGS_NAMES = ("xargs", "gxargs")        # gxargs is GNU xargs: every scan reads past it like past xargs (adversary PR 2 round 8)
+XARGS_NOARG_CLUSTER = re.compile(r"-[0oprtxv]+[EIJLnPRSsda]")     # `-0n 1`: no-value flags, then a value option whose value is the next word
+XARGS_ATTACHED = re.compile(r"-[0oprtxv]*[EIJLnPRSsdaiel]\S*")    # `-n1`, `-d,`, `-i`, `-I{}`: the value (if any) is part of the word
+XARGS_KNOWN_LONG = frozenset({
+    "null", "delimiter", "arg-file", "max-args", "max-lines", "max-chars", "max-procs", "replace", "eof", "interactive",
+    "no-run-if-empty", "open-tty", "verbose", "exit", "show-limits", "process-slot-var", "help", "version",
+})
+
+
+def _xargs_takes_value(a: str) -> bool:
+    """True when the xargs option word `a` takes the NEXT word as its value."""
+    return a in XARGS_ARG or a in XARGS_LONG_ARG or bool(XARGS_NOARG_CLUSTER.fullmatch(a))
+
+
+def _xargs_resolved(xa: list[str]) -> bool:
+    """True when every option word before the command of an `xargs` (the words after `xargs`) is one this gate knows, so the
+    inner command word was found for certain. An unknown option may take a value, and the word after it would then be read as
+    the command while the real one hides behind it: such an xargs is never rewritten to `gxargs`."""
+    i = 0
+    while i < len(xa):
+        a = xa[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            return True
+        if a.startswith("--"):
+            name, eq, _ = a[2:].partition("=")
+            if name not in XARGS_KNOWN_LONG:
+                return False
+            i += 2 if (not eq and a in XARGS_LONG_ARG) else 1
+        elif re.fullmatch(r"-[0oprtxv]+", a) or XARGS_ATTACHED.fullmatch(a) or _xargs_takes_value(a):
+            i += 2 if _xargs_takes_value(a) else 1
+        else:
+            return False
+    return True
 # Recursive grep/ggrep (2026-10-22). A leading -H/-L/-P on find is unrelated and is left alone.
 TREE_GREP = frozenset({"grep", "ggrep", "egrep", "fgrep", "gegrep", "gfgrep"})
 TREE_GREP_REASON = (
@@ -117,7 +157,8 @@ TREE_GREP_REASON = (
     "(always a path; site-djbclark skill setup-modern-cli). A filename uses "
     "`plocate -i NAME` when `/opt/homebrew/var/lib/plocate/plocate.db` is fresh enough "
     "(nightly 03:30; it does not search contents). `ggrep` is for one file that needs a "
-    "GNU flag. On 2026-10-22 `grep -rl` over `~/src` and `~/ops` ran 38 min at one core."
+    "GNU flag. On 2026-10-22 `grep -rl` over `~/src` and `~/ops` ran 38 min at one core. "
+    "`rg` skips hidden, gitignored and binary files (add `--hidden --no-ignore` when the search needs them)."
 )
 
 
@@ -382,7 +423,7 @@ def _skip_xargs_opts(w: list[str]) -> list[str]:
             return w[1:]
         if not a.startswith("-") or a == "-":
             break
-        if a in XARGS_ARG or a in XARGS_LONG_ARG:
+        if _xargs_takes_value(a):
             w = w[2:] if len(w) > 1 else []
             continue
         # Combined short opts that end in a takes-arg letter (`-n1` is one word; `-n` alone
@@ -400,9 +441,9 @@ def command_word(stage: str) -> tuple[str, list[str]]:
         head = w[0]
         if re.fullmatch(r"\w+=\S*", head) or head in WRAPPERS:
             w = w[1:]
-        elif head in ("sudo", "xargs", "timeout", "gtimeout"):
+        elif head in ("sudo", "timeout", "gtimeout", *XARGS_NAMES):
             w = w[1:]
-            if head == "xargs":
+            if head in XARGS_NAMES:
                 w = _skip_xargs_opts(w)
             else:
                 while w and w[0].startswith("-"):
@@ -461,8 +502,9 @@ def gnu_only(tool: str, args: list[str]) -> str | None:
     return None
 
 
-def xargs_args(stage: str) -> list[str]:
-    """The words after an `xargs` that starts this stage (past VAR=x, wrappers, sudo), else []."""
+def xargs_args(stage: str, names: tuple = ("xargs",)) -> list[str]:
+    """The words after an `xargs` that starts this stage (past VAR=x, wrappers, sudo), else []. Only `xargs` is the subject
+    of rule 3 (`gxargs` takes GNU options), so `names` is widened only to locate the inner command."""
     w = words(stage)
     while w:
         if re.fullmatch(r"\w+=\S*", w[0]) or w[0] in WRAPPERS:
@@ -472,7 +514,7 @@ def xargs_args(stage: str) -> list[str]:
             while w and w[0].startswith("-"):
                 w = w[1:]
         else:
-            return w[1:] if w[0] == "xargs" else []
+            return w[1:] if w[0] in names else []
     return []
 
 
@@ -503,9 +545,9 @@ def bare_open(stage: str) -> bool:
                 w = w[2:] if w[0] in ("-u", "-C", "-S", "-P") else w[1:]
         elif re.fullmatch(r"\w+=\S*", head) or head in WRAPPERS:
             w = w[1:]
-        elif head in ("sudo", "xargs", "timeout", "gtimeout"):
+        elif head in ("sudo", "timeout", "gtimeout", *XARGS_NAMES):
             w = w[1:]
-            if head == "xargs":
+            if head in XARGS_NAMES:
                 w = _skip_xargs_opts(w)
             else:
                 while w and w[0].startswith("-"):
@@ -1773,6 +1815,307 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     return fixed, safe
 
 
+G_BREW = {"xargs": "findutils", "find": "findutils", "grep": "grep"}      # every other g-tool in the table is coreutils
+OPEN_CLEAN_HOME = "~/src/djbclark-ade/bin/open-clean"
+OPEN_WORDS = ("open", "/usr/bin/open")
+SUDO_PREFIX = re.compile(r"(?:^|\s)sudo(?=\s)")
+PATH_PREFIX = re.compile(r"(?:^|\s)PATH=")
+
+
+class Fix(NamedTuple):
+    """What `plan_fixes` found for a command that tripped rule 1, 3 or 6.
+
+    command: the corrected command, or None when the command is too ambiguous to correct with certainty.
+    safe:    False when the correction is for the agent to re-run, never applied silently (sudo, PATH=, BSD `sed -i ''`).
+    missing: parenthesised notes for the deny message, one per tool that is not installed; a rewrite needs none.
+    notes:   what a rewrite changed, for the `additionalContext` note; names: what to write next time.
+    also:    how to phrase each fix when another rule's denial wins ("Also <also>.")."""
+    command: str | None
+    safe: bool
+    missing: tuple
+    notes: tuple
+    names: tuple
+    also: tuple
+
+
+def _gate_modern_counts(cmd: str) -> tuple[int, int]:
+    """(rule 3 trips, rule 6 trips) the habits gate's own scan finds in `cmd`; a stage that trips by its own tool and by its
+    `xargs` options counts twice, as the planner edits two words."""
+    _closing_paren_table.cache_clear()
+    gnu = opened = 0
+    for view in command_views(strip_literals(cmd)):
+        for pipeline in re.split(r"&&|\|\||;|\n|&", view):
+            for stage in re.split(r"\|&?", pipeline):
+                tool, args = command_word(stage)
+                gnu += bool(gnu_only(tool, args))
+                opened += bare_open(stage)
+                xa = xargs_args(stage)
+                gnu += bool(xa and gnu_only("xargs", xa))
+    return gnu, opened
+
+
+def _mask_stages(mask: str):
+    """(start, end) of every stage of the masked command, split as `plan_sed_fix` splits it."""
+    base = 0
+    for m in list(SED_STAGE_SPLIT.finditer(mask)) + [None]:
+        end = m.start() if m else len(mask)
+        yield base, end
+        base = m.end() if m else end
+
+
+def _stage_word(stage: str, targets: tuple, accept):
+    """The first word of the masked `stage` spelled like one of `targets`, when `accept(text before it, word)` says it is
+    the command word being looked for (a later one cannot be it when this one is not); else None."""
+    for w in re.finditer(r"\S+", stage):
+        if w.group() in targets:
+            return w if accept(stage[:w.start()], w.group()) else None
+    return None
+
+
+def _open_clean_word() -> tuple[str, bool]:
+    """(word to run instead of `open`, whether it is the real executable): bin/open-clean found from this file's realpath
+    (the hook is symlinked into ~/.claude/hooks), else the home-checkout path for the agent to run."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    path = os.path.join(root, "bin", "open-clean")
+    if os.path.isfile(path) and os.access(path, os.X_OK) and re.fullmatch(r"[\w./@+-]+", path):
+        return path, True
+    return OPEN_CLEAN_HOME, False
+
+
+def _plan_words(cmd: str, kind: str):
+    """(corrected command, safe, missing, notes, names) for every command-position word that rule 3 (kind "gnu": the
+    GNU-only tool or the `xargs` itself becomes its `g` twin) or rule 6 (kind "open": `open` becomes bin/open-clean) denies,
+    or None. The positions come from `_mask_literals` (so a word in a quote, comment, escape or heredoc is never touched) and
+    are cross-checked against the gate's own scan: both must count the same words and the corrected command must hold none.
+    Array data, a function named like the tool, a command over SED_REWRITE_MAX characters: None. Not safe to apply silently:
+    a `sudo` stage or (gnu) a `PATH=` prefix (the absolute path is written), or a tool that is not installed."""
+    if len(cmd) > SED_REWRITE_MAX:
+        return None
+    mask = _mask_literals(cmd)
+    if mask is None:
+        return None
+    arrays = _array_spans(mask)
+    edits: dict[int, tuple[int, str]] = {}
+    safe, missing, notes, names = True, [], {}, {}
+    for base, end in _mask_stages(mask):
+        stage = mask[base:end]
+        found: list[tuple[object, str]] = []
+        if kind == "open":
+            if bare_open(stage):
+                found.append((_stage_word(stage, OPEN_WORDS, lambda pre, word: bare_open(pre + " " + word)), "open"))
+        else:
+            tool, args = command_word(stage)
+            if tool and gnu_only(tool, args):
+                found.append((_stage_word(stage, (tool,), lambda pre, word: command_word(pre + " " + word)[0] == word), tool))
+            xa = xargs_args(stage)
+            if xa and gnu_only("xargs", xa):
+                # no accept test: an `xargs` option that trips means the stage's first `xargs` word is the one `xargs_args` read
+                found.append((_stage_word(stage, ("xargs",), lambda pre, word: True), "xargs"))
+        if kind == "gnu" and found:
+            xa_any = xargs_args(stage, XARGS_NAMES)
+            if xa_any and not _xargs_resolved(xa_any):
+                return None                              # an xargs option this gate does not know: the inner command is not located
+        for w, tool in found:
+            if w is None:
+                return None
+            lo, hi = base + w.start(), base + w.end()
+            if any(a < lo < b for a, b in arrays):
+                return None                              # array data: not a command
+            after = hi
+            while after < len(mask) and mask[after].isspace():
+                after += 1
+            before = lo
+            while before > 0 and mask[before - 1].isspace():
+                before -= 1
+            if mask[after:after + 1] == "(" or mask[max(before - 2, 0):before] == "=(":
+                return None                              # `chmod() { ...; }` and `x=(chmod a)`: a name or data, not a command
+            prefix = stage[:w.start()]
+            root = bool(SUDO_PREFIX.search(" " + prefix))
+            if kind == "open":
+                text, real = _open_clean_word()
+                if not real:
+                    missing.append(f" (`bin/open-clean` is not an executable file next to this hook: run `{OPEN_CLEAN_HOME}`.)")
+                names["`open-clean`"] = notes[f"bare `open` to `{text}` (`open` hands your environment to the app it starts)"] = 1
+            else:
+                g = "g" + tool
+                found_g = shutil.which(g)
+                absolute = root or bool(PATH_PREFIX.search(prefix))      # root's PATH has no Homebrew; `PATH=...` may not either
+                text = (found_g or g) if absolute else g
+                if not found_g:
+                    missing.append(f" (`{g}` is not on PATH: `brew install {G_BREW.get(tool, 'coreutils')}`.)")
+                if absolute:
+                    safe = False
+                if tool == "ls" and any(re.fullmatch(r"-[A-Za-z]*G[A-Za-z]*", o) for o in option_words(command_word(stage)[1])):
+                    # `ls -G` is colour on BSD and "no group" on GNU: a `missing` note makes this a deny the agent re-runs knowingly
+                    missing.append(" (BSD `ls -G` means colour, GNU `gls -G` means no group: check which one you meant.)")
+                names[f"`{g}`"] = notes[f"`{tool}` to `{g}` (that option is GNU-only; this Mac's `{tool}` is BSD)"] = 1
+            if root:
+                safe = False
+            edits[lo] = (hi, text)
+    trips = _gate_modern_counts(cmd)[0 if kind == "gnu" else 1]
+    if not edits or len(edits) != trips:
+        return None
+    fixed = cmd
+    for lo, (hi, text) in sorted(edits.items(), reverse=True):
+        fixed = fixed[:lo] + text + fixed[hi:]
+    if _gate_modern_counts(fixed)[0 if kind == "gnu" else 1]:
+        return None
+    return fixed, safe, tuple(dict.fromkeys(missing)), tuple(notes), tuple(names)
+
+
+def plan_fixes(cmd: str) -> Fix:
+    """One corrected command for every rule the gate can fix by changing a word: rule 1 (`sed` -> `gsed`, `plan_sed_fix`),
+    rule 3 (GNU-only option on a bare BSD tool -> that tool's `g` twin) and rule 6 (bare `open` -> bin/open-clean). Each
+    planner works on the output of the one before and cross-checks its own positions against the gate's scan. Rule 4
+    (recursive grep) is never rewritten: `rg` skips hidden, ignored and binary files and reads another regex dialect."""
+    fixed, safe, missing, notes, names, also = cmd, True, [], [], [], []
+    if _gate_sed_count(fixed):
+        out, sed_safe = plan_sed_fix(fixed)
+        if out is None:
+            return Fix(None, False, (), (), (), ())
+        fixed, safe = out, safe and sed_safe
+        if not shutil.which("gsed"):
+            missing.append(" (`gsed` is not on PATH: `brew install gnu-sed`.)")
+        notes.append("bare `sed` to `gsed` (this Mac's `sed` is BSD sed)")
+        names.append("`gsed`")
+        also.append("write `gsed`, not bare `sed`")
+    for kind in ("gnu", "open"):
+        if _gate_modern_counts(fixed)[0 if kind == "gnu" else 1]:
+            out = _plan_words(fixed, kind)
+            if out is None:
+                return Fix(None, False, (), (), (), ())
+            fixed, kind_safe, kind_missing, kind_notes, kind_names = out
+            safe = safe and kind_safe
+            missing += kind_missing
+            notes += kind_notes
+            names += kind_names
+            also.append("use the GNU tool " + " or ".join(kind_names) + ", not the BSD one" if kind == "gnu"
+                        else f"launch with `{OPEN_CLEAN_HOME}`, not bare `open`")
+    if fixed == cmd:
+        return Fix(None, False, (), (), (), ())
+    return Fix(fixed, safe, tuple(dict.fromkeys(missing)), tuple(notes), tuple(names), tuple(also))
+
+
+GNU_REASON_MARK = " is GNU-only and this Mac's `"
+
+
+def _rewritable(reason: str | None) -> bool:
+    """True for the reasons of rules 1, 3 and 6: the ones `plan_fixes` can correct."""
+    return bool(reason) and (reason in (SED_REASON, OPEN_REASON)
+                             or (reason.startswith("`") and GNU_REASON_MARK in reason[:200]))
+
+
+RG_KEEP = frozenset("nilcwvHoF")                      # grep short options that mean the same to rg
+RG_NOTE = ("This replaces only the grep stage: keep the rest of the command (pipes, `;`, redirections) as it was. Also check: "
+           "rg's regex dialect is Rust's, not grep's (`\\|` and `\\(` match the characters literally, `|` and `(` are the "
+           "operators, no backreferences); `-c` omits files with no match; `--include=GLOB` matched the basename in grep but "
+           "`-g GLOB` matches the path (write `-g '**/GLOB'` for a basename anywhere).)")
+RG_REDIRECT = re.compile(r"(\d*>>?|\d*<|&>>?)(.*)")
+
+
+def _rg_glob(raw: str, negate: bool) -> str | None:
+    """`'GLOB'` (or `'!GLOB'`) for rg's `-g` from a grep `--include=`/`--exclude=` value: one plain word or one quoted
+    string without expansions."""
+    m = re.fullmatch(r"'([^'$`\\]+)'|\"([^\"'$`\\]+)\"|([\w.*?\[\]/+@-]+)", raw)
+    if not m:
+        return None
+    inner = next(g for g in m.groups() if g is not None)
+    return "'" + ("!" if negate else "") + inner + "'"
+
+
+def _rg_equivalent(cmd: str) -> str | None:
+    """The `rg` command for the first recursive-grep stage of `cmd`, built from the raw words, or None unless every flag has a
+    proven rg meaning: -r/-R/--recursive/-E dropped; -n -i -l -c -w -v -H -o -F kept; -L is `--files-without-match` (rg's
+    -L follows symlinks) and -h is `--no-filename` (rg's -h is help); --include/--exclude/--exclude-dir become `-g` globs. A
+    pattern, at least one path, no wrapper before `grep` (the stage is replaced whole) and plain redirections only."""
+    if len(cmd) > SED_REWRITE_MAX:
+        return None
+    mask = _mask_literals(cmd)
+    if mask is None:
+        return None
+    for base, end in _mask_stages(mask):
+        stage = mask[base:end]
+        tool, args = command_word(stage)
+        if not tree_grep(tool, args):
+            continue
+        spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", stage)]
+        if not spans or stage[spans[0][0]:spans[0][1]] != tool:
+            return None
+        flags: list[str] = []
+        if os.path.basename(tool).endswith("fgrep"):
+            flags.append("-F")
+        ops: list[str] = []
+        tail: list[str] = []
+        dashdash = pending = False
+        for lo, hi in spans[1:]:
+            m, r = stage[lo:hi], cmd[base + lo:base + hi]
+            if ")" in m:
+                return None
+            if pending:
+                tail.append(r)
+                pending = False
+                continue
+            redirect = RG_REDIRECT.fullmatch(m)
+            if redirect:
+                tail.append(r)
+                pending = not redirect.group(2)
+                continue
+            if "<" in m or ">" in m:
+                return None
+            if dashdash or not m.startswith("-") or m == "-":
+                if not dashdash and re.match(r"""["']-""", r):
+                    return None                              # a quoted operand that starts with `-` is an option to both tools
+                ops.append(r)
+            elif m == "--":
+                dashdash = True
+            elif m.startswith("--"):
+                name, eq, _value = r[2:].partition("=")
+                prefix = "--" + name + eq
+                if not eq and name in ("recursive", "extended-regexp"):
+                    continue
+                if eq and name in ("include", "exclude", "exclude-dir"):
+                    glob = _rg_glob(r[len(prefix):], name != "include")
+                    if glob is None:
+                        return None
+                    flags += ["-g", glob]
+                    continue
+                return None
+            else:
+                kept = "".join(c for c in r[1:] if c in RG_KEEP)
+                for c in r[1:]:
+                    if c in "rRE" or c in RG_KEEP:
+                        continue
+                    if c == "L":
+                        flags.append("--files-without-match")
+                    elif c == "h":
+                        flags.append("--no-filename")
+                    else:
+                        return None
+                if kept:
+                    flags.append("-" + kept)
+        if pending:                                      # `2>&1`: the stage split at its `&`
+            ampersand = re.match(r"&(\d+|-)", mask[end:])
+            if not ampersand:
+                return None
+            tail[-1] += mask[end:end + ampersand.end()]
+            pending = False
+        elif mask[end:end + 2] == "&>":                    # `&>FILE` belongs to this grep, and the stage split before it
+            return None
+        if len(ops) < 2:
+            return None
+        return " ".join(["rg", *flags, *(["--"] if dashdash else []), *ops, *tail])
+    return None
+
+
+def tree_grep_reason(cmd: str) -> str:
+    """TREE_GREP_REASON, plus the exact `rg` command when `_rg_equivalent` can prove one. Never changes the verdict."""
+    try:
+        fixed = _rg_equivalent(cmd)
+    except Exception:  # noqa: BLE001 - only a hint: a failure here must leave the deny exactly as it was
+        fixed = None
+    return TREE_GREP_REASON if not fixed else TREE_GREP_REASON + " Corrected grep stage: " + fixed + " " + RG_NOTE
+
+
 def check(cmd: str) -> tuple[str | None, str | None]:
     """(deny reason, warning) for a Bash command line."""
     _closing_paren_table.cache_clear()
@@ -1805,7 +2148,7 @@ def check(cmd: str) -> tuple[str | None, str | None]:
                     return SED_REASON, None
                 tool, args = command_word(stage)
                 if tree_grep(tool, args):
-                    return TREE_GREP_REASON, None
+                    return tree_grep_reason(cmd), None
                 if bare_open(stage):
                     return OPEN_REASON, None
                 flag = gnu_only(tool, args)
@@ -1972,21 +2315,32 @@ def check_within_budget(cmd: str) -> tuple[str | None, str | None]:
     return (None, None) if kind == "skip" else (reason, warn)
 
 
-def _resolve_sed(cmd: str, warn: str | None, rewrite: bool) -> tuple[str | None, str | None, str | None]:
-    """(deny reason, warning, rewritten command) once rule 1 fired. A rewrite needs a client that accepts one
-    (`rewrite`), `gsed` on PATH, a safe corrected command (`plan_sed_fix`) and no OTHER rule tripping on that
-    command: the corrected command is checked afresh, so a denial the sed stage had hidden still wins. Every other
-    case denies, with the corrected command line in the message when one could be built."""
-    fixed, safe = plan_sed_fix(cmd)
-    if fixed is None:
-        return SED_REASON + " (This command is too complex to rewrite with certainty: replace each command-position `sed` yourself.)", warn, None
-    other, other_warn = check_within_budget(fixed)
+def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool) -> tuple[str | None, str | None, str | None]:
+    """(deny reason, warning, rewritten command) once rule 1, 3 or 6 fired first. A rewrite needs a client that accepts one
+    (`rewrite`), every tool the corrected command names installed, a safe corrected command (`plan_fixes`) and no OTHER rule
+    tripping on that command: the corrected command is checked afresh, so a denial the fixed stage had hidden still wins.
+    Every other case denies, with the corrected command line in the message when one could be built."""
+    plan = plan_fixes(cmd)
+    if plan.command is None:
+        hint = ("replace each command-position `sed` yourself" if reason == SED_REASON and not any(_gate_modern_counts(cmd))
+                else "apply the fix to each command yourself, as the message above says")
+        return reason + f" (This command is too complex to rewrite with certainty: {hint}.)", warn, None
+    other, other_warn = check_within_budget(plan.command)
     if other:
-        return other + " (Also write `gsed`, not bare `sed`.)", warn, None
-    if rewrite and safe and shutil.which("gsed"):
-        return None, other_warn or warn, fixed
-    why = "" if shutil.which("gsed") else " (`gsed` is not on PATH: `brew install gnu-sed`.)"
-    return SED_REASON + " Re-run this corrected command: " + fixed + why, warn, None
+        return other + " (Also " + "; ".join(plan.also) + ".)", warn, None
+    if rewrite and plan.safe and not plan.missing:
+        return None, other_warn or warn, plan.command
+    return reason + " Re-run this corrected command: " + plan.command + "".join(plan.missing), warn, None
+
+
+def rewrite_command(cmd: str) -> str | None:
+    """The command Claude Code would run in place of `cmd` after this gate's rewrite (rules 1, 3, 6), or None when the gate
+    would pass `cmd` or deny it. `rtk_hook.py` calls this: both hooks return `updatedInput` for one call and Claude Code
+    keeps only one of them, so rtk's must carry exactly this correction, and nothing the gate would deny."""
+    reason, warn = check_within_budget(cmd)
+    if not _rewritable(reason):
+        return None
+    return _resolve_fixes(cmd, reason, warn, rewrite=True)[2]
 
 
 def main() -> None:
@@ -2011,18 +2365,19 @@ def main() -> None:
     cmd = str(cmd or "")
     reason, warn = check_within_budget(cmd)
     rewritten = None
-    if reason == SED_REASON:
+    if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
         isolated = "/.claude/worktrees/" in str(data.get("cwd") or "") + "/"
-        reason, warn, rewritten = _resolve_sed(cmd, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
-                                                                      and not isolated))
+        reason, warn, rewritten = _resolve_fixes(cmd, reason, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
+                                                                                and not isolated))
     if rewritten is not None:
         tool_input = dict(data.get("tool_input") or {})
         tool_input["command"] = rewritten
+        plan = plan_fixes(cmd)
         note = (warn + " " if warn else "") + (
-            "The habits gate rewrote bare `sed` to `gsed` (this Mac's `sed` is BSD sed); the command now running is: "
+            "The habits gate rewrote " + ", ".join(plan.notes) + "; the command now running is: "
             + (rewritten if len(rewritten) <= 600 else rewritten[:600] + " ...")
-            + " Write `gsed` yourself next time; this rewrite is only a safety net.")
+            + " Write " + " and ".join(plan.names) + " yourself next time; this rewrite is only a safety net.")
         # no permissionDecision: the changed command goes through the normal permission rules and prompts
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": tool_input,
                                                  "additionalContext": note}}))
