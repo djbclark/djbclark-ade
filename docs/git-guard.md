@@ -8,6 +8,34 @@ rules, shim rules). The module docstring of `ade_claims.py` is the rule-by-rule 
 summary. Tests: `tests/test_ade_git_hooks.py` (the real git, the hooks), `tests/test_ade_git_guard.py` (the shim, the
 claim library).
 
+## Workspace rules and exceptions
+
+For [standing order 9](../AGENTS.md), create a Paseo worktree with
+`paseo run --new-workspace worktree` or use `git worktree add -b NAME ~/src/djbclark-ade-NAME-wt origin/master`.
+Record the base, claim the workspace, push there and remove it after merge.
+Paseo copies `paseo.json`. Claude Code and `ade_fork_controller.py` read
+`.worktreeinclude`, empty in this repo. Claims record the owner and expiry
+(default 72 hours). Check them with `ade-git-guard claim ls`. The one-writer
+rule applies independently of hook installation or enforcement mode.
+
+Before dispatch, run `git status` and `git log -3` and verify the previous
+writer's processes have exited. A reviewer running tests counts as a writer.
+Have the owner move foreign edits. To set aside your own changes, save a patch
+with `git diff > PATCH` before restoring the selected paths, or make a WIP
+commit on your own branch. All worktrees share the stash stack.
+
+The exclusive-worktree rule has three exceptions:
+
+1. Read-only inspection.
+2. A designated promoter's serialized, clean, approved `git merge --ff-only`
+   of a primary checkout or `~/ops` master to a published revision.
+3. Installs, runtime health and non-repository maintenance on the real target.
+   Edit dotfiles and installed tools in their source workspace, then install
+   through the normal path. Orders 11 and 12 still govern authorization.
+
+Until the ops-promotion pilot passes, deployments from `~/ops` retain the
+plain-master practice in home rule 21.
+
 ## Why two enforcement points (2026-10-25)
 
 Nine adversary rounds (r1-r9) each found another argv spelling of the same final event: git writes `refs/heads/<claimed>`

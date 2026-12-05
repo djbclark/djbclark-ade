@@ -32,7 +32,7 @@ read [AGENTS.md](AGENTS.md) (`CLAUDE.md` links to it) first; this page is the ma
 | `agents/<tui>/*.tmpl` | live Claude, Codex and Hermes config templates (opencode tmpl is residual packaging); secrets as `{{ secret "NAME" }}`; `bin/ade-template-check` is their gate ([agents/README.md](agents/README.md)) |
 | `config/` | `ade.toml` (routing, model tiers, frontier allowance, install catalog, context budget), `secret-deny.toml`, `pr-policy.toml`, schemas |
 | `opencode-plugins/`, `omp/` | OpenCode plugins; omp's commands — Pi is the sole 3rd-party TUI policy ([docs/tui-security-and-pi-migration.md](docs/tui-security-and-pi-migration.md)) |
-| `docs/` | AGENTS.md lists the live docs; `docs/history/` holds retired designs and records, `docs/slim/` the slim-down's plan and log |
+| `docs/` | the [task reference](#task-reference) indexes the operating docs; `docs/history/` holds retired designs and records, `docs/slim/` the slim-down's plan and log |
 | `changelog.d/`, `graft/` | one changelog fragment per PR (review rule 10); the generated context graph (`graft build`) |
 
 ## Install and update (this machine)
@@ -81,7 +81,29 @@ and the Codex local review (now the `adversary-marker` Action and `bin/review-pr
 zcode, kiro, goose, qwen, devin, copilot CLI, cline, muse and grok CLI integrations; fifteen site skills and five
 tools moved to site-djbclark. Retired designs are in [`docs/history/`](docs/history/), the old README at tag
 `pre-slim-2026-11-06`, each retired TUI's lessons in [docs/tui-lessons-learned.md](docs/tui-lessons-learned.md).
-Every live doc is in AGENTS.md's "Read before acting" table; [docs/queue.md](docs/queue.md) holds what is carried.
+[docs/queue.md](docs/queue.md) holds what is carried.
+
+## Task reference
+
+Read the matching reference before working on its subject. Design studies describe proposals and their implementation status.
+
+**Routing and quota** — [model routing](docs/model-routing.md), [frontier allowance](docs/gates.md), [Pi pool acceptance](docs/pi-defaults.md). Proposed routing changes — [adaptive model effort](docs/dynamic-model-effort.md), [dated quota and price changes](docs/dated-quota-overrides.md).
+
+**Agent dispatch and recovery** — [orchestration practices](docs/orchestration-practices.md), [dispatch footer](docs/dispatch-footer.md), [bound long waits](docs/deadline.md), [detect stalled workers](docs/subagent-stalls.md), [measure context use](docs/context-hygiene.md), [session replacement and finish requests](docs/self-session.md), [launch a successor](skills/self-handoff/SKILL.md), [graph audit](.claude/workflows/graph-audit.js). Recovery and verification designs — [verify-until-pass](docs/ade-verifycmd.md), [checkpoint](docs/checkpoint.md).
+
+**Workspace ownership and operations** — [git guard](docs/git-guard.md), [workspace layout](docs/workspace-layout.md), [workspace setup hooks and services](docs/paseo-workspace-setup.md), [inspect the Paseo GUI](skills/ade-paseo-gui/SKILL.md), [tidy finished workspaces](skills/tidy/SKILL.md), [broadcast and quiesce agents](skills/tell-all-local/SKILL.md), [schedule jobs](docs/scheduling.md), [Paseo host RAM plugins](docs/paseo-host-ram-plugins.md), [desktop load and freeze controls](docs/gui-hog-dialog.md). Worktree pilot proposal — [jj worktree pilot](docs/jj-vs-paseo-worktrees.md).
+
+**Trust, permissions and review** — [peer trust](docs/peer-trust.md), [archived send guard](docs/archived-send-guard.md), [approval window](docs/approval-window.md), [GitHub write guard](docs/adversary-gh-shim.md), [threat model](docs/threat-model.md), [code review](docs/code-review.md), [review boundary](docs/review-boundary.md).
+
+**Publishing and CI** — [upstream review gate](docs/upstream-review-gate.md), [secret-read exclusions](docs/secret-deny.md), [Claude denyRead trial](docs/claude-denyread-trial.md), [PR authorship policy](docs/pr-policy.md), [wait for PR checks and reviews](skills/gh-event-streams/SKILL.md). Signed message design — [signed agent messages](docs/signed-agent-message.md).
+
+**Cross-host coordination** — [NATS enrollment and inboxes](docs/nats-coordination.md), [per-host coordination daemon](docs/nats-plugin-packaging-and-scale.md). Cloud integration design — [S9 cloud to Paseo](docs/s9-cloud-paseo.md).
+
+**Tools, skills and integrations** — [maintain fork cherry-picks](docs/fork-picks.md), [update non-brew tools](docs/ade-tool-updates.md), [background Claude Code Mode worker](docs/claude-codemode-worker.md), [install skills across clients](docs/skill-everywhere.md), [skill inventory](docs/skills.md).
+
+**Assets, QA and developer tools** — [generate images, game art and video](docs/rfab-api.md), [device QA layout](docs/qa-harness.md), [operate a real Android device](docs/handqa.md), [search before building tools](docs/tool-discovery.md), [audit repository security and maintenance](docs/repo-preflight.md), [run correctness lint](docs/lint-gate.md), [MCP roster](docs/mcp-servers.md), [handoff aliases](docs/hand-alias.md), [post-edit syntax checks](docs/post-edit-check.md), [OpenCode 2 plugin contract](docs/opencode-plugin-v2.md). Integration studies and offline prototypes — [normalize offline chat exports](docs/ingest-web-ai.md), [MCP discovery and footprint](docs/mcp-on-demand.md), [tendcf module readiness](docs/tendcf-module-readiness.md).
+
+**Project history and dependencies** — [slim-down plan](docs/slim/PLAN.md), [decision log](docs/slim/log.md), [Wave 6 deletions](docs/slim/wave6-follow-up.md), [paseo only rearchitecture](docs/paseo-only-rearchitecture.md), [upstream issue drafts](docs/upstream-issues.md), [retired TUI lessons](docs/tui-lessons-learned.md), [external dependencies](vendor/README.md). Carried work and blockers — [queue](docs/queue.md).
 
 ## Roster
 

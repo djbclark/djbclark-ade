@@ -413,7 +413,11 @@ def test_real_repo_check_refs_has_zero_unresolved(tmp_path, monkeypatch):
     d = json.loads(out)
     assert d["refs"]["counts"]["unresolved"] == 0, [f for f in d["findings"] if f["check"] == "unresolved-ref"]
     assert d["refs"]["counts"]["retired-toolchain"] == 0, [f for f in d["findings"] if f["check"] == "retired-toolchain-ref"]
-    assert d["refs"]["counts"]["resolved"] >= 50
+    # Verify the scanner reached the real merge instruction even as the doc index changes size.
+    assert any(
+        item["path"] == "AGENTS.md" and item["ref"] == "bin/ade-merge-ready" and item["category"] == "resolved"
+        for item in d["refs"]["items"]
+    )
 
 
 # --- #1111: canonical toolchain retirements, cross-repo check-refs, --scan-dir, --refs-only ---
