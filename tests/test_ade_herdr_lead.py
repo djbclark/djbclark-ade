@@ -110,3 +110,17 @@ def test_plan_lead_none_inside_a_paseo_agent_is_its_own_id():
 def test_plan_still_flags_a_garbage_lead():
     slices, err = _slices(*ARGS, "--lead", "lead-abc", env=HERDR_ENV)
     assert "not an agent id" in err
+
+
+def test_plan_warns_about_another_panes_lead_but_not_the_sessions_own():
+    _, err = _slices(*ARGS, "--lead", "w9:p1", env=HERDR_ENV)
+    assert "not this session's Herdr pane (w3H:p2D)" in err
+    _, err = _slices(*ARGS, "--lead", "w9:p1", env=PLAIN_ENV)
+    assert "not this session's Herdr pane (unset)" in err
+    _, err = _slices(*ARGS, "--lead", "w3H:p2D", env=HERDR_ENV)
+    assert "Herdr pane" not in err
+
+
+def test_plan_pane_lead_with_a_paseo_caller_gets_no_foreign_lead_warning():
+    _, err = _slices(*ARGS, "--lead", "w3H:p2D", env={"PASEO_AGENT_ID": UUID, "HERDR_PANE_ID": "w3H:p2D"})
+    assert "not the caller's own id" not in err

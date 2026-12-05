@@ -2846,7 +2846,12 @@ class Choice:
         if not self.model.split():
             out.append(f"no model profile for {self.kind or 'this kind'} on {self.service.acp_agent}: replace the quoted "
                        f"--provider placeholder with an id from `paseo provider models {self.service.acp_agent}`")
-        if pl.lead and pl.caller and pl.lead != pl.caller:
+        if pl.lead and herdr_lead_spelling(pl.lead):
+            own_pane = (os.environ.get("HERDR_PANE_ID") or "").strip()
+            if HERDR_PANE_SHAPE.fullmatch(pl.lead) and pl.lead != own_pane:
+                out.append(f"lead {pl.lead} is not this session's Herdr pane ({own_pane or 'unset'}): ade-worker-run refuses it "
+                           "unless --on-behalf-of-lead is passed")
+        elif pl.lead and pl.caller and pl.lead != pl.caller:
             out.append(f"lead {pl.lead} is not the caller's own id ({pl.caller}): ade-worker-run refuses it "
                        "unless --on-behalf-of-lead is passed")
         if not pl.lead:
