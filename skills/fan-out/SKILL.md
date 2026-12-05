@@ -74,7 +74,7 @@ sub-agent's final message: the harness cuts that at 4,000 characters.
 
 A slice that edits code gets its own linked worktree (AGENTS.md order 9). Create and claim it with
 `~/src/djbclark-ade/bin/ade-new-worktree --repo <repo> --name NAME` (fetches `origin`, resolves the base from
-`refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`, refuses when none exists; makes
+the remote's own HEAD (`ls-remote`), else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`, refuses when none exists; makes
 `~/src/<repo>-NAME-wt` on branch `NAME`, claims it ownerless for you to bind to the worker, and prints one JSON line with
 `path`, `branch`, `base`, `base_sha` and `claim_id`). Never type a literal `origin/master` or `origin/main`: repos differ,
 and a hand-typed `git worktree add -b NAME PATH origin/<guess>` fails on the wrong guess; by hand, after
