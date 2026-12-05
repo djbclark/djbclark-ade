@@ -114,3 +114,10 @@ def _no_real_admission_dir(monkeypatch, tmp_path_factory):
         patched = lambda: d   # noqa: E731
         patched.real = real   # the one test of the real derivation reaches it here
         monkeypatch.setattr(mod, "canonical_admission_dir", patched)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_frontier_ledger(monkeypatch, tmp_path_factory):
+    """`route_agent.py plan` reads the machine-wide frontier reservation ledger (2026-12-05): no test may read or write the real one.
+    A child process inherits this env var; a test of the ledger itself points it at its own file."""
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(tmp_path_factory.mktemp("frontier-ledger") / "frontier-reservations.json"))

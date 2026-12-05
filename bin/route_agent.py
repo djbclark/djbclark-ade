@@ -114,6 +114,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import glob
 import json
 import math
@@ -137,6 +138,7 @@ try:
     import ade_config  # versioned config and isolated legacy routing override
     from ade_mcp_on_demand import is_task_profile
     import ade_gates  # the frontier gate: config/gates.toml [frontier], docs/gates.md
+    import ade_frontier_reservations as _ledger  # the machine-wide frontier reservation ledger (docs/gates.md)
     import model_family as _family  # model families (gpt-*-astra) → the newest catalog id
     import model_tiers as _model_tiers  # config/model-tiers.toml roles → ids
 except ImportError as _ade_missing:
@@ -147,10 +149,10 @@ except ImportError as _ade_missing:
     # is a bug and surfaces with its traceback.
     _here = Path(__file__).resolve().parent
     if (__name__ != "__main__" or not isinstance(_ade_missing, ModuleNotFoundError)
-            or _ade_missing.name not in ("ade_config", "ade_gates", "ade_mcp_on_demand", "model_family", "model_tiers")
+            or _ade_missing.name not in ("ade_config", "ade_gates", "ade_frontier_reservations", "ade_mcp_on_demand", "model_family", "model_tiers")
             or (_here / f"{_ade_missing.name}.py").is_file()):
         raise
-    sys.stderr.write("route_agent.py: cannot route standalone, the djbclark-ade modules (ade_config, ade_gates, "
+    sys.stderr.write("route_agent.py: cannot route standalone, the djbclark-ade modules (ade_config, ade_gates, ade_frontier_reservations, "
                      f"model_family, model_tiers) and config/ are not beside this file ({_ade_missing})\n")
     raise SystemExit(2) from None
 
@@ -2764,6 +2766,39 @@ def frontier_per_wave(pool: str, gate: dict[str, float] | None = None, quota: di
     return closed if block else cap
 
 
+# -- frontier reservations (2026-12-05) -----------------------------------------------------------------------------
+# The machine-wide ledger (bin/ade_frontier_reservations.py, docs/gates.md "Frontier reservations") makes the per-wave
+# frontier cap and the pool headroom count what OTHER leads have already reserved, through their consumers' completion.
+
+def reservation_peers(pool: str, quota: dict[str, Any] | None = None) -> set[str]:
+    """Every service name sharing `pool`'s quota (a reservation on antigravity-neon also holds antigravity-carbon)."""
+    return set(shared_pool_peers({pool}, _known_services(quota))) | {pool}
+
+
+def reading_epoch(age: float | None, now: float | None = None) -> float | None:
+    """When the quota reading was captured (epoch), from its age; None when the age is unknown (then no reading proves a
+    released reservation reconciled, and its estimate keeps counting until the ledger's settle limit)."""
+    return None if age is None else (time.time() if now is None else now) - age
+
+
+def subtract_reservations(quota: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """A copy of `quota` with each reservation's `estimate_pct` taken off the remaining and every window of its pool (and of the
+    services sharing that pool), floored at 0. `rows` are the ledger rows to count; the caller picks whose."""
+    out = copy.deepcopy(quota)
+    for row in rows:
+        est = float(row["estimate_pct"])
+        for name in reservation_peers(row["pool"], quota):
+            info = out.get(name)
+            if not isinstance(info, dict):
+                continue
+            if info.get("remaining") is not None:
+                info["remaining"] = max(0.0, float(info["remaining"]) - est)
+            wins = info.get("windows")
+            if isinstance(wins, dict):
+                info["windows"] = {k: (None if v is None else max(0.0, float(v) - est)) for k, v in wins.items()}
+    return out
+
+
 # The placed launcher (rd-01, 2026-11-14): a bare `paseo run` has no workspace, and `paseo run --cwd` is ignored by Paseo
 # (getpaseo/paseo#9699), so a worker launched from a plan line landed in the caller's own workspace. `ade-worker-run` is not
 # on PATH; the checkout path is the one the fan-out skill and the load-watch lines use.
@@ -3781,8 +3816,18 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          refusals: list[str | None] | None = None,
          scope_repo: str | None = None,
          role: str | None = None,
+         reservations: list[dict[str, Any]] | None = None,
+         reservation_error: str | None = None,
+         holder: str | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
+
+    `reservations` (the active rows of the frontier ledger, `_ledger.view`) are other leads' capacity already spoken for:
+    those held by anyone but `holder` (None: everyone) are subtracted from pool headroom (`subtract_reservations`) and each
+    `held` one counts against its pool's frontier per-wave cap, so two repos cannot both take the last frontier slot. The
+    holder's own reservations are not counted: re-planning the slice it already reserved must not block itself (`reserve`
+    counts every row, so it cannot over-reserve). `reservation_error` (an unreadable ledger) fails closed: every `frontier`
+    slice comes back None with that reason in `refusals`. None for both (the default) leaves a plan as it was before the ledger.
 
     `kind_exclude` (route_adjust, W8) holds pools off per kind (`route(avoid=)`, so the quality band
     keeps its anchor); it is soft: a kind that finds no room, or only a choice `reject` refuses, is routed
@@ -3801,7 +3846,19 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     frontier: dict[str, int] = {}
     full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     out: list[tuple[str, Choice | None]] = []
+    if reservations:
+        others = [x for x in reservations if holder is None or x["holder"] != holder]
+        for x in others:
+            if x["state"] == "held":
+                for n in reservation_peers(x["pool"], quota):
+                    frontier[n] = frontier.get(n, 0) + 1
+        quota = subtract_reservations(quota or {}, others)
     for kind in kinds:
+        if kind == "frontier" and reservation_error:
+            if refusals is not None:
+                refusals.append(f"frontier reservation ledger unreadable, failing closed: {reservation_error}")
+            out.append((kind, None))
+            continue
         skip = full | {s.name for s in discover(quota or {})
                        if canary_pool(s) in canaries}
         if kind == "frontier":
@@ -4671,6 +4728,112 @@ def _models_command(args: argparse.Namespace) -> int:
     return 1 if any(r["source"] == "unresolved" for r in rows) else 0
 
 
+def _holder_of(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    holder = (args.holder or os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not holder:
+        parser.error("--holder is required (the full Paseo agent id of the lead holding the reservation; "
+                     "default $PASEO_AGENT_ID, unset here)")
+    return holder
+
+
+def _ledger_print(row: dict[str, Any] | list[dict[str, Any]], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(row, indent=1, sort_keys=True))
+        return
+    for x in row if isinstance(row, list) else [row]:
+        left = ""
+        if x["state"] == "held":
+            left = f" until {datetime.fromtimestamp(x['until'], UTC).strftime('%Y-%m-%d %H:%MZ')}"
+        else:
+            left = f" released {datetime.fromtimestamp(x['released_at'], UTC).strftime('%H:%MZ')}, estimate counts until reconciled"
+        print(f"{x['id']}  {x['state']:8} {x['pool']}  holder={x['holder']}  {x['repo'] or '-'}/{x['slice'] or '-'}  "
+              f"estimate={x['estimate_pct']:g}%  consumers={','.join(x['consumers']) or '-'}{left}")
+
+
+def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """`reserve` / `release` / `renew` / `attach` / `ls` on the frontier ledger. Exit 0 done, 75 reserve refused (cap or headroom),
+    66 no such active reservation, 1 ledger unreadable / unlockable / unwritable (nothing changed: fail closed), 2 usage."""
+    cmd = args.command
+    try:
+        if cmd == "release":
+            row = _ledger.release(args.id, unused=args.unused)
+            if row is None:
+                print(f"route_agent release: no active reservation {args.id} (expired, reconciled or never recorded)", file=sys.stderr)
+                return 66
+            if args.unused:
+                print(f"{args.id} dropped (unused)")
+            else:
+                _ledger_print(row, args.json)
+            return 0
+        if cmd == "renew":
+            row = _ledger.renew(args.id, args.ttl)
+            if row is None:
+                print(f"route_agent renew: no active held reservation {args.id}", file=sys.stderr)
+                return 66
+            _ledger_print(row, args.json)
+            return 0
+        if cmd == "attach":
+            row = _ledger.attach(args.id, args.consumer)
+            if row is None:
+                print(f"route_agent attach: no active reservation {args.id}", file=sys.stderr)
+                return 66
+            _ledger_print(row, args.json)
+            return 0
+        quota, age = load_snapshot()
+        reading_at = reading_epoch(age)
+        if cmd == "ls":
+            v = _ledger.view(reading_at=reading_at)
+            if v.error:
+                print(f"route_agent ls: {v.error}", file=sys.stderr)
+                return 1
+            rows = [x for x in v.rows if not args.pool or x["pool"] in reservation_peers(args.pool, quota)]
+            if args.check_holders:
+                live_rows, why = paseo_agent_rows()
+                ids = None if live_rows is None else {
+                    str(a.get("id")) for a in live_rows if isinstance(a, dict) and not a.get("archived")
+                    and str(a.get("status") or "").lower() not in ("closed", "error")}
+                rows = [{**x, "holder_live": None if ids is None else x["holder"] in ids} for x in rows]
+            _ledger_print(rows, args.json)
+            return 0
+        # reserve
+        kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
+        if kinds != ["frontier"]:
+            parser.error("--kinds must be exactly `frontier` (the only reserved kind)")
+        holder = _holder_of(args, parser)
+        svc = BY_NAME.get(args.pool)
+        if svc is None:
+            parser.error(f"unknown pool {args.pool!r}; a service name (route_agent.py services), e.g. codex, claude, antigravity-neon")
+        info = quota.get(svc.name) or {}
+        estimate = args.estimate if args.estimate is not None else estimate_floor(svc, "frontier", info, args.repo)[0]
+        gate = frontier_gate()
+        cap = frontier_per_wave(svc.name, gate, quota)
+
+        def admit(rows: list[dict[str, Any]]) -> str | None:
+            # every active reservation (the holder's own too) is already spoken for: subtract them, then ask the usual fit
+            if not pool_usable(svc, "frontier", subtract_reservations(quota, rows), repo=args.repo):
+                return (f"headroom: {svc.name} cannot take a frontier slice after the {len(rows)} active reservation(s) "
+                        "are subtracted (pool short, not ready, or under the slice estimate)")
+            return None
+
+        row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota), cap=cap,
+                              estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
+                              consumers=args.consumer, admit=admit, reading_at=reading_at)
+    except _ledger.Refused as exc:
+        print(f"route_agent reserve: refused: {exc.reason}", file=sys.stderr)
+        return 75
+    except _ledger.LedgerError as exc:
+        print(f"route_agent {cmd}: frontier ledger unusable, failing closed: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.json:
+        _ledger_print(row, True)
+    else:
+        print(row["id"])
+    return 0
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Route work to a vendor")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4685,6 +4848,34 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--role", default=None, help="agent role for keeper reservations and per-role substrate constraints (e.g. keeper or thought-thread)")
     r.add_argument("--brief", help="the slice's brief file (accepted and ignored since 2026-11-06, when the "
                    "Jev shadow ask was removed)")
+    rs = sub.add_parser("reserve", help="take one frontier slot on a pool machine-wide, held until release/expiry (exit 75 refused, 1 ledger unusable)")
+    rs.add_argument("--kinds", required=True, help="`frontier` (the only reserved kind)")
+    rs.add_argument("--pool", required=True, help="service name of the pool, e.g. codex, claude, antigravity-neon")
+    rs.add_argument("--holder", help="full Paseo agent id of the lead holding the slot (default $PASEO_AGENT_ID)")
+    rs.add_argument("--repo", help="repository of the slice (also selects [dispatch.repo_overrides] estimate floors)")
+    rs.add_argument("--slice", help="slice name, for the record")
+    rs.add_argument("--ttl", type=float, default=_ledger.DEFAULT_TTL_S, metavar="SECONDS",
+                    help=f"ceiling the hold lasts without a release (default {_ledger.DEFAULT_TTL_S:g}, max {_ledger.MAX_TTL_S:g}); `renew` extends")
+    rs.add_argument("--estimate", type=float, default=None, metavar="PCT",
+                    help="percent of the pool's headroom this consumer is expected to spend (default: the slice's estimate floor)")
+    rs.add_argument("--consumer", action="append", default=[], help="full agent id that will consume the pool (repeatable; `attach` adds later)")
+    rs.add_argument("--json", action="store_true")
+    rl = sub.add_parser("release", help="the consumer finished: free the slot; its estimate keeps counting until a newer quota reading")
+    rl.add_argument("id")
+    rl.add_argument("--unused", action="store_true", help="the launch never happened (nothing spent): drop the row outright")
+    rl.add_argument("--json", action="store_true")
+    rn = sub.add_parser("renew", help="extend a held reservation's ceiling to now + TTL (never shortens)")
+    rn.add_argument("id")
+    rn.add_argument("--ttl", type=float, default=_ledger.DEFAULT_TTL_S, metavar="SECONDS")
+    rn.add_argument("--json", action="store_true")
+    at = sub.add_parser("attach", help="record the consumer agent id(s) of a reservation once they exist")
+    at.add_argument("id")
+    at.add_argument("--consumer", action="append", required=True, help="full agent id (repeatable)")
+    at.add_argument("--json", action="store_true")
+    ls = sub.add_parser("ls", help="the active frontier reservations (held, and released ones not yet reconciled); exit 1 when the ledger is unreadable")
+    ls.add_argument("--pool", help="only this pool and the services sharing its quota")
+    ls.add_argument("--check-holders", action="store_true", help="add holder_live from `paseo ls` (informational; expiry is what reaps a row)")
+    ls.add_argument("--json", action="store_true")
     pl = sub.add_parser("plan", help="assign a wave of slice kinds to services now")
     pl.add_argument("--kinds", required=True,
                     help="comma list, hardest first, e.g. code,code,research,bulk")
@@ -4699,6 +4890,8 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--min-headroom", type=float, default=15.0)
     pl.add_argument("--repo", help="repository the slices work in, for [dispatch.repo_overrides] (default: the repo of --cwd, else of the caller's cwd)")
     pl.add_argument("--role", default=None, help="agent role for keeper reservations and per-role substrate constraints (e.g. keeper or thought-thread)")
+    pl.add_argument("--holder", help="full Paseo agent id of the planning lead: its own frontier reservations are not subtracted "
+                    "(default $PASEO_AGENT_ID; unset: every reservation counts)")
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
@@ -4767,6 +4960,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "models":
         return _models_command(args)
 
+    if args.command in ("reserve", "release", "renew", "attach", "ls"):
+        return _ledger_command(args, parser)
+
     quota, age = load_snapshot()
 
     if args.command == "plan":
@@ -4781,8 +4977,18 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             parser.error(str(e))
         skip |= operator_disabled() | expanded_pool_skip
+        holder = (args.holder or os.environ.get("PASEO_AGENT_ID") or "").strip() or None
+        ledger = _ledger.view(reading_at=reading_epoch(age))
+        if ledger.error is None and _ledger.unsettled(ledger.rows, time.time(), reading_epoch(age)):
+            # a consumer finished since the last reading: re-read fresh quota (past the 30 s memo) instead of trusting the estimate
+            quota, age = load_snapshot(bypass_memo=True)
+            ledger = _ledger.view(reading_at=reading_epoch(age))
+        refusals: list[str | None] = []
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
-                    repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role)
+                    repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role,
+                    reservations=ledger.rows, reservation_error=ledger.error, holder=holder, refusals=refusals)
+        if ledger.error and "frontier" not in kinds:
+            print(f"WARNING: frontier reservation ledger unreadable ({ledger.error}); this plan ignores reservations", file=sys.stderr)
         if args.brief and len(args.brief) != len(kinds):
             parser.error("--brief must be given once per kind, in --kinds order")
         apply_placement(rows, args, parser, kinds)
@@ -4804,8 +5010,8 @@ def main(argv: list[str] | None = None) -> int:
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
                             "model_note": c.model_note if c else "",
                             "remaining": c.remaining if c else None,
-                            "why": c.why if c else unrouted_why(k, quota, skip)}
-                           for k, c in rows]}, indent=1))
+                            "why": c.why if c else (refusals[i] if i < len(refusals) and refusals[i] else unrouted_why(k, quota, skip))}
+                           for i, (k, c) in enumerate(rows)]}, indent=1))
         else:
             for pool in sorted(CANARY_POOLS):
                 print(f"canary pool {pool}: max=1; verify one successful turn before adding agents")
@@ -4820,7 +5026,7 @@ def main(argv: list[str] | None = None) -> int:
                       "is capability-only for unmeasured pools", file=sys.stderr)
             for i, (k, c) in enumerate(rows, 1):
                 if c is None:
-                    print(f"{i}. {k:10} -> (none: {unrouted_why(k, quota, skip)}; "
+                    print(f"{i}. {k:10} -> (none: {refusals[i - 1] if i - 1 < len(refusals) and refusals[i - 1] else unrouted_why(k, quota, skip)}; "
                           "re-plan at the next boundary)")
                     for note in keeper_skip_notes(k, quota, args.role):
                         print(f"   skipped {note}")

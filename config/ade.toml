@@ -207,6 +207,7 @@ frontier_models = ["gpt-*-astra", "fable"]
 # kept so either id shape matches — legacy `*-xhigh` stays excluded, while separated-effort specs match on the
 # base model id (`gemini-*-neon`, `gemini-*-carbon`).
 frontier_slice_models = ["gemini-*-neon", "gemini-*-neon-high", "gemini-*-carbon", "gemini-*-carbon-high", "grok-*"]
+# 2026-12-05: frontier slots are enforced by the machine-wide reservation ledger instead (docs/gates.md section D); this table stays unused.
 # Optional hard cap per service. Empty on purpose (operator 2026-10-18: the in-flight quota reservation replaced
 # `codex = 1`). Since 2026-11-14 nothing enforces this table (`route_agent.py policy` only prints it) and nothing
 # reads `ACP_DISPATCH_INFLIGHT`: the reservation and the cap went with bin/acp-dispatch (docs/slim/log.md, Lost on purpose).

@@ -143,10 +143,17 @@ windows are short (`route_agent.py show`), select a fresh eligible pool through 
 an archived TUI or infer that a manual Pi smoke test authorizes automatic routing. When those windows are short,
 Agent-tool sub-agents run with `model: "sonnet"`; Claude code slices use Sonnet.
 D5. **Quota fit uses `[dispatch.estimate_floor]` (and repo overrides for tendcf / nix2cf).** `route_agent.py plan` /
-`pool_fits` refuse a slice that does not fit the **current** remaining reading. They do **not** yet subtract sibling
-in-flight reservations across a parallel wave (that was the retired Wave 6 dispatch shim's write-and-recheck path).
-Until a native reservation lands: re-run `plan` immediately before each `paseo run`, and do not launch more same-pool
-slices from one plan snapshot than the floor estimate fits in remaining.
+`pool_fits` refuse a slice that does not fit the **current** remaining reading. A plan alone does not know what a sibling lead
+launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, `docs/gates.md` section D):
+`plan` subtracts the other holders' live reservations from pool headroom and from the per-wave cap; `reserve` takes the slot
+atomically; `release` frees it. Before EVERY frontier launch (cross-family review included):
+`route_agent.py plan --kinds frontier --holder "$PASEO_AGENT_ID" --repo REPO` (choose from it), then
+`route_agent.py reserve --kinds frontier --pool POOL --holder "$PASEO_AGENT_ID" --repo REPO --slice NAME --ttl 10800`
+(exit 0 prints the reservation id; **75 = refused, hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
+launch, `route_agent.py attach ID --consumer <full agent id>`, and `route_agent.py release ID` only when the consumer has
+finished (`release ID --unused` if the launch never happened; `renew ID` for a run past its TTL). Non-frontier kinds still rely on
+re-running `plan` just before each `paseo run` and on not launching more same-pool slices from one snapshot than the floor
+estimate fits in remaining.
 D5b. **A quota window that already reset reads fresh, not as its old reading (2026-11-20).** Never dispatch from memory of a pool's
 state: before any quota-sensitive dispatch, re-probe `aiuse --available --json` (or `route_agent.py plan` fresh), and if a
 window's `resets_at` has passed, treat the old 0%/tight reading as refilled — `route_agent.py` now reads such a window as

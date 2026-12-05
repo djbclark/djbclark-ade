@@ -1,0 +1,5 @@
+### Added
+- Added the machine-wide frontier-capacity reservation ledger (`bin/ade_frontier_reservations.py`, `~/.local/state/djbclark-ade/frontier-reservations.json`, flock plus atomic replace) and `route_agent.py reserve | release | renew | attach | ls`: a frontier slot is taken atomically per pool, held through the consumer's completion (TTL ceiling, `renew`), recorded with holder, repo, slice and consumer agent ids, and after `release` its estimate keeps counting until a quota reading captured after the release arrives (#PR)
+
+### Changed
+- `route_agent.py plan` subtracts other holders' live frontier reservations from pool headroom and from the per-wave frontier cap, re-reads quota past its memo while a release is unreconciled, and fails closed (frontier slices unrouted) on an unreadable ledger; `plan --holder` skips the planning lead's own rows (#PR)

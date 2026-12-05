@@ -87,3 +87,44 @@ with `fstat` on the opened fd; the counter is written before the log row. Its se
 symlink into the shared `~/src/djbclark-ade` checkout.
 C5. **To close the allowance:** a PR setting `[frontier]` back to the code defaults (`frontier1_judged`,
 `frontier2_judged`, `frontier1_agent_calls_per_day` 0; per-wave keys 1).
+
+## D. Frontier reservations: the machine-wide ledger (2026-12-05)
+
+D1. **Why.** `plan` judged a frontier slice against the current quota reading and the per-wave cap of ONE plan call, and
+`inflight_cap = {}` in `config/ade.toml` is unenforced, so two repos could both take the last slot (the tendcf lead's cross-family
+review rule was blocked on this). The ledger is the shared state: `~/.local/state/djbclark-ade/frontier-reservations.json`
+(`ADE_FRONTIER_RESERVATIONS` overrides it, for tests), written by `bin/ade_frontier_reservations.py` under an exclusive flock on
+`<ledger>.lock` with a temp-file write, fsync and `os.replace` (the pattern of `bin/load-watch`'s `agent-reservations.json`).
+D2. **Commands** (`bin/route_agent.py`; all take `--json`): `reserve --kinds frontier --pool POOL --holder ID --repo R --slice S
+--ttl SECONDS [--estimate PCT] [--consumer ID]...` prints the reservation id (exit 0), 75 when refused (cap or headroom), 1 when
+the ledger is unreadable, 2 usage; `release ID [--unused]` (66: no such active reservation); `renew ID --ttl S`; `attach ID
+--consumer ID`; `ls [--pool P] [--check-holders]` (1 on an unreadable ledger). `POOL` is a service name (`codex`, `claude`,
+`antigravity-neon`); services sharing one quota pool (`shares_pool`: Neon and Carbon) share one slot. `--holder` defaults to
+`$PASEO_AGENT_ID`; `--estimate` defaults to the slice's estimate floor for that pool and repo (`[dispatch.estimate_floor]`,
+repo overrides).
+D3. **What `reserve` checks, atomically under the lock.** (a) The held reservations on the pool (and its shared-quota peers) are
+fewer than `frontier_per_wave(pool)`, the standing per-wave number read as a machine-wide concurrent cap (`frontier2_per_wave = 1`:
+one Astra slice at a time). (b) After every active reservation's estimate is subtracted from the pool's remaining and windows, the
+pool still passes `pool_usable` (readiness, the Fable floor, the estimate fit). Exactly `cap` of N racing callers win.
+D4. **What `plan` does with it.** `plan` reads the ledger (an unlocked read: writers replace the file atomically) and, for
+reservations held by anyone but `--holder` (default `$PASEO_AGENT_ID`; unset counts every row), (a) counts each `held` one against
+its pool's per-wave frontier cap, so a pool whose slot another lead holds is not offered, and (b) subtracts its estimate from
+the pool's headroom. The holder's own rows are skipped so a re-plan for the slice it already reserved does not block itself;
+`reserve` still counts every row, so a holder cannot over-reserve. **Fail closed:** a ledger that exists but is not valid
+(JSON, schema, duplicate ids) is never read as empty and never overwritten: every `frontier` slice of the plan comes back
+unrouted with the reason, and `reserve` exits 1; non-frontier kinds plan as before with a warning. A missing file is empty.
+D5. **Held through completion (not just launch).** A reservation stays `held` until `release` (the consumer finished) or its
+`until` (the `--ttl` ceiling, default 3 h, max 24 h; `renew` extends). It is not released by launching. Expiry is the backstop for
+a holder that died; `ls --check-holders` adds `holder_live` from `paseo ls` for a human to judge, and does not reap.
+D6. **Refreshed reconciliation.** `release` turns a row `settling`: the slot is free again (the cap counts only `held`), but the
+estimate keeps being subtracted from headroom until a quota reading CAPTURED AFTER the release exists (the reading's age gives its
+capture time; an unknown age never reconciles) or 30 minutes pass (`SETTLE_MAX_S`). While any release is unreconciled, `plan`
+re-reads the quota past `route_agent`'s 30 s memo instead of trusting the reserved estimate; once a newer reading arrives the
+row stops counting and the reading alone is trusted. aiuse's cache refreshes every 15 minutes, so run `aiuse --available --live`
+to shorten the wait.
+D7. **Consumer identity.** Each row records `holder` (the lead that owns the slot), `repo`, `slice` and `consumers` (the full agent
+ids that actually draw on the pool; `--consumer` at reserve time, `attach` after launch). `ls --pool POOL --json` lists every
+holder and consumer on a pool, so one coordinator can prove exactly who holds it before it launches.
+D8. **Limits.** The estimate is a planning number, not a measurement: the next reading is the truth (D6). The Fable sublimit of the
+Claude pool is not tracked separately from the pool's remaining. `inflight_cap` in `config/ade.toml` stays unused: the ledger's
+cap is the per-wave frontier number. Only the `frontier` kind is reserved.
