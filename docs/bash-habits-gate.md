@@ -11,6 +11,23 @@ stderr and Cursor's user/agent messages. Warnings continue to allow execution.
 Checks include bare BSD `sed`, recursive `grep`, GNU-only flags on BSD tools
 and pipelines that mistake a filter's status for the producing command's.
 
+**Bare `sed` is rewritten, not denied (2026-12-04, Claude Code).** When the only problem is a command-position `sed`
+(after `|`, `;`, `&&`, `||`, `$(`, a backtick, `xargs`, `env`, `VAR=x`, ...; never inside quotes, comments, heredoc bodies or
+as an argument, and never `/usr/bin/sed`, which stays the deliberate-BSD escape), the hook returns
+`hookSpecificOutput.updatedInput` with the whole `tool_input` and `command` changed to `gsed`, plus an
+`additionalContext` note saying what was rewritten and to write `gsed` next time. It sets **no `permissionDecision`**
+(Claude Code docs, Hooks reference, PreToolUse decision control: with none, the changed input still goes through the normal
+permission rules and prompts; `"allow"` would skip the user's prompts, and in auto mode Claude Code may deny a changed call once,
+after which the agent re-issues it). The rewrite is made only when
+every one of these holds, else the command is denied as before, now with the exact corrected command in the message
+(`Re-run this corrected command: ...`): `gsed` is on PATH; the position scan (a length-preserving mask of the raw command)
+and the gate's own scan count the same `sed` words and the corrected command has none left; the corrected command passes
+every other rule (a command that also trips another rule is denied for that rule, nothing is rewritten); no `sudo` stage
+(root's PATH has no Homebrew, so the denial names the absolute `gsed` path); no BSD `sed -i ''` (GNU reads the `''` as the
+script, so the denial shows `-i` without it). Codex (`--codex`) and Cursor (`--cursor`) have no input-rewrite output, so they
+deny with the corrected command. Agents should still write `gsed` themselves: the rewrite is a safety net, and a client
+without hook rewriting (or a command run outside the hook) still hits BSD `sed`.
+
 **GitHub watchers (2026-11-14).** `gh run watch` and `gh pr checks --watch` are denied (found through `timeout`, `bg`,
 `rtk` (also `rtk proxy`), `sudo -u X`, `env -i`/`env -u X`/`env -C DIR`, `nice -n N`/`nice --adjustment N`, quoted and unquoted assignments after `env`/`sudo` and their options, in any order (`env -i "PATH=$PATH" gh ...`, `env -i A=1 "B=$X" gh ...`; a quoted `"VAR=$?"` is not recognised), combined options ending in a value option (`env -iu X`, `sudo -Hu me`), `command -p`, `exec -a NAME`, a redirection glued to the command word (`gh>log run watch 9`), env prefixes (a wrapper option value that is itself named `gh` is handled: the first four `gh` words are each tried as the command; a real `gh` after four decoys named `gh` is not checked), `-R`, `&&`/`;`/subshells, `do`/`then`, backslash-newline, `$(...)` and backtick
 substitutions (also inside double quotes) and the body of `bash -c '...'`; quoted text and heredoc bodies
