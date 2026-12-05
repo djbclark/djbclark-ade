@@ -187,8 +187,11 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
 9. **All development happens in an exclusively claimed task workspace, never in a shared checkout** (operator, 2026-10-25; Paseo
    wording 2026-11-07). Every source edit, stage, commit, build, test and one-line docs or queue change, in every repo, happens in
    a linked worktree created from a recorded base: a Paseo worktree (`paseo run --new-workspace worktree …`; Paseo copies
-   `paseo.json` only, while `.worktreeinclude` is read by Claude Code and `ade_fork_controller.py`, empty for this repo) or `git worktree add -b NAME ~/src/djbclark-ade-NAME-wt
-   origin/master`; push there, remove the worktree after the merge. `~/src/<repo>` is a reference and integration checkout: it
+   `paseo.json` only, while `.worktreeinclude` is read by Claude Code and `ade_fork_controller.py`, empty for this repo) or, best, `bin/ade-new-worktree --repo djbclark-ade --name NAME` (fetches, resolves the
+   base from the remote's own HEAD (else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`), creates `~/src/djbclark-ade-NAME-wt` and claims it), or by hand
+   (`git fetch origin`, then `git worktree add -b NAME ~/src/djbclark-ade-NAME-wt refs/remotes/origin/HEAD`, which git
+   resolves itself; never type or guess `origin/main` or `origin/master`: repos differ and a stale `origin/HEAD` is
+   possible, which the helper checks against the remote); push there, remove the worktree after the merge. `~/src/<repo>` is a reference and integration checkout: it
    may sit on another session's branch or carry its uncommitted edits (2026-10-24: three sessions collided; 2026-10-25: an
    unrelated session's edit sat in this checkout's tree), so nothing is edited or committed there. **One writer at a time per
    workspace**: a build slice, its repair slice and the adversary share it in turn, and only after the previous writer's

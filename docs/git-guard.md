@@ -98,7 +98,7 @@ worktrees. Git can copy worktree config when creating a sibling, so the alias
 requires that branch binding and is skipped when the current branch differs.
 Branch-scoped keys take precedence over the worktree-scoped aliases.
 A mismatched upstream inherited
-from `git worktree add -b NAME PATH origin/master` is skipped with a stderr
+from `git worktree add -b NAME PATH refs/remotes/origin/HEAD` (the hand route; `bin/ade-new-worktree` starts from a sha, so its branches have no upstream) is skipped with a stderr
 notice naming it and explaining the opt-in; it is never an implicit push target.
 
 Publishing fetches an existing target and rebases onto it when needed. A dirty
