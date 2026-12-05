@@ -247,8 +247,8 @@ exception (fail closed). Nothing in the live `~/.claude` changes and no setting 
    again unless it gets its own exception.
 4. **Ledger**: `~/.local/state/djbclark-ade/window-exceptions/ledger.jsonl` (`ADE_WINDOW_EXCEPTION_STATE`
    overrides), append-only, mode 0600, flock-guarded: `requested` (agent, window, reason, expiry, digest),
-   `approved` (digest must match; `approved_by`), `reserved` (digest, handoff token), `consumed` (successor). The first valid `requested` line for an id wins;
-   an approval with another digest, torn lines and unreadable files grant nothing. It is a record, not a lock
+   `approved` (digest must match; `approved_by`), `reserved` (digest, handoff token), `consumed` (successor; only after a `reserved` line carrying the same handoff token). The first valid `requested` line for an id wins;
+   an approval with another digest, torn or absurdly nested lines and unreadable files grant nothing. It is a record, not a lock
    against a same-user agent that edits the file; the dialog is what the operator actually approves.
 5. **Readers**: the hook already reads the session's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (it is a child of the
    session). 2026-12-05 fix: it now parses what Claude Code parses (`600000`, `500k`, `1M`, below 100000 counts as

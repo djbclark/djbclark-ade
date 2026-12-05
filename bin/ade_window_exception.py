@@ -158,8 +158,8 @@ def _events() -> list[dict]:
     for line in raw.decode("utf-8", "replace").splitlines():
         try:
             ev = json.loads(line)
-        except ValueError:
-            continue  # a torn or foreign line grants nothing
+        except (ValueError, RecursionError):
+            continue  # a torn, foreign or absurdly nested line grants nothing (and never raises past here)
         if isinstance(ev, dict) and isinstance(ev.get("id"), str) and ID_RE.fullmatch(ev["id"]):
             out.append(ev)
     return out
@@ -170,7 +170,7 @@ def fold(events: list[dict]) -> dict[str, dict]:
 
     The first valid `requested` line for an id wins (an invalid first line is skipped, so a later valid one counts);
     `approved` and `reserved` count only with the matching digest; `reserved` only after an approval; `consumed`
-    only after an approval or a reservation."""
+    only after a reservation."""
     states: dict[str, dict] = {}
     for ev in events:
         eid = ev["id"]
@@ -195,7 +195,7 @@ def fold(events: list[dict]) -> dict[str, dict]:
         elif (kind == "reserved" and cur["status"] == "approved" and ev.get("digest") == cur["digest"]
               and isinstance(ev.get("token"), str)):
             cur.update(status="reserved", token=ev["token"][:120], reserved_at=ev.get("ts"))
-        elif kind == "consumed" and cur["status"] in ("approved", "reserved"):
+        elif kind == "consumed" and cur["status"] == "reserved":
             succ = ev.get("successor")
             if isinstance(succ, str) and UUID_RE.fullmatch(succ):
                 cur.update(status="consumed", successor=succ, consumed_at=ev.get("ts"))
@@ -315,15 +315,20 @@ def reserve(eid, predecessor: str, token: str, *, now: float | None = None) -> d
     return load()[eid]
 
 
-def consume(eid: str, successor: str) -> dict:
+def consume(eid: str, successor: str, token: str) -> dict:
     """Mark `eid` used by the successor the handoff created (single use). The ledger line is the reason/approval record.
-    Allowed from `reserved` (the handoff path) or `approved`."""
+    Only a `reserved` exception whose reservation carries this handoff `token` can be consumed: an `approved` one was
+    never taken by any handoff, and another handoff's reservation is not ours to spend."""
     if not isinstance(successor, str) or not UUID_RE.fullmatch(successor):
         raise WindowExceptionError("successor must be a full agent UUID")
+    if not isinstance(token, str) or not token:
+        raise WindowExceptionError("a handoff token is required to consume an exception")
     with _locked():
         st = fold(_events()).get(eid)
-        if st is None or st["status"] not in ("approved", "reserved"):
-            raise WindowExceptionError(f"{eid} is not an approved unused exception")
+        if st is None or st["status"] != "reserved":
+            raise WindowExceptionError(f"{eid} is not a reserved unused exception")
+        if st.get("token") != token:
+            raise WindowExceptionError(f"{eid} was reserved by another handoff token")
         _append_unlocked({"event": "consumed", "id": eid, "ts": _iso(_now()), "successor": successor})
     return load()[eid]
 

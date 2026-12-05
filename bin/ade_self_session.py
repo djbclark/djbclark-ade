@@ -2216,7 +2216,7 @@ class Service:
                 record['status'] = 'awaiting-ack'
                 if window_exc is not None:
                     try:
-                        wx.consume(window_exc['id'], record['successor'])
+                        wx.consume(window_exc['id'], record['successor'], token)
                     except (wx.WindowExceptionError, OSError) as exc:  # the successor exists: report, never undo the handoff
                         record['window_exception']['ledger_error'] = str(exc)[:200]
                         self.progress(f'warning: window exception {window_exc["id"]} launched but not marked used: {exc}')
@@ -2588,10 +2588,8 @@ class Service:
             if st is not None and st['status'] == 'consumed' and st.get('successor') == successor:
                 pass  # already settled (the earlier consume landed): only clear a stale ledger_error
             else:
-                if st is not None and st['status'] == 'reserved' and st.get('token') != record.get('token'):
-                    raise wx.WindowExceptionError('reserved by another handoff token')
-                wx.consume(wexc['id'], successor)
-        except (wx.WindowExceptionError, OSError) as exc:  # a ledger problem leaves the record as it was
+                wx.consume(wexc['id'], successor, record.get('token'))  # refuses a missing/foreign token itself
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise: any ledger problem leaves the record as it was
             msg = str(exc)[:200]
             if wexc.get('ledger_error') == msg:
                 return False
