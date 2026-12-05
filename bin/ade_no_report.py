@@ -521,7 +521,7 @@ def _prune(cfg: Config, rd: Path) -> None:
         try:
             if rec and rec.get("state") in TERMINAL and float(rec.get("created_at", cutoff)) < cutoff:
                 p.unlink()
-        except OSError:
+        except Exception:  # noqa: BLE001 - a corrupt terminal receipt must not stop the pass
             pass
 
 

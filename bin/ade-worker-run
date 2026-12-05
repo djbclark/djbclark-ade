@@ -1627,7 +1627,7 @@ def launch(opts, rest: list[str]) -> int:
                         f"worker {'stopped (interrupted, not archived)' if stopped else 'NOT stopped: stop or archive it now'}\n"
                     )
                     claim_out.update({"claimId": cid, "claimError": str(exc), "claimStopped": stopped})
-        if report_info and not claim_out.get("claimStopped"):  # a worker stopped for a foreign claim is no missing report
+        if report_info and not main_place and not claim_out.get("claimStopped"):  # no receipt for a stopped worker or an interactive (--placement lead) child
             write_launch_receipt(report_info, reserved, agent_id, lead, name, eff_cwd, wks)
     finally:
         if lock is not None:

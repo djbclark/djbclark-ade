@@ -560,3 +560,10 @@ def test_list_shows_receipts_and_scan_with_none_is_quiet(w, tmp_path):
     # options before the subcommand are an error, never a silently live scan; options alone mean a scan
     assert run_cli("--dry-run", "scan", "--state-dir", str(tmp_path / "empty")).returncode == 2
     assert run_cli("--grace-s", "5", "--state-dir", str(tmp_path / "empty")).returncode == 0
+
+
+def test_a_corrupt_terminal_receipt_never_stops_the_prune_or_the_pass(w):
+    bad = json.loads(w.receipt.read_text())
+    bad.update(agent_id="00000000-1111-4222-8333-444444444444", state=nr.REPORTED, created_at="not-a-number")
+    (w.state / "receipts" / (bad["agent_id"] + ".json")).write_text(json.dumps(bad))
+    assert w.scan()[WORKER] == "grace-started"

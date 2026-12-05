@@ -3821,3 +3821,12 @@ def test_an_unwritable_receipt_directory_never_fails_the_launch(env, monkeypatch
     r = launch(env)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["agentId"] == AGENT and "warning: no NO-REPORT receipt" in r.stderr
+
+
+def test_an_interactive_lead_placement_child_gets_no_receipt(env, monkeypatch):
+    """adversary r2 L1: a human-interactive child may open with a text-only question; that is not a missing report."""
+    rdir = _receipts(env, monkeypatch)
+    env.data["agents"] = [{"id": LEAD, "status": "running"}]
+    env.state(LEAD, "wks_ambient")
+    r = env.run("--lead", LEAD, "--slice", "i", "--interactive", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
+    assert not rdir.exists() or not list(rdir.iterdir()), r.stderr
