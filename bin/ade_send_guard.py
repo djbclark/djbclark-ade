@@ -64,9 +64,48 @@ class Decision:
     replaced_by: str = ""  # set on a `pass` that ignored a redirect (ADE_ALLOW_REPLACED_SEND): the successor it skipped
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
+    server_id: str | None = None  # resolved remote route, never an address inferred from the caller text
 
     def as_dict(self) -> dict:
-        return {"action": self.action, "target": self.target, "reason": self.reason}
+        out = {"action": self.action, "target": self.target, "reason": self.reason}
+        if self.server_id:
+            out["server_id"] = self.server_id
+        return out
+
+
+def guard_registered(target, fleet, *, state_dir=None, home=None):
+    """Strict, host-qualified decision for a fleet send. Never resumes an archive."""
+    try:
+        info = succ.registered_lead(target, fleet, state_dir, home, allow_draining=True)
+    except LookupError:
+        return Decision(REFUSE, target, "agent or its successor not found on the reachable registered hosts")
+    except (succ.SuccessionError, _coord().CoordinationError, paseo_client.DaemonError, OSError) as exc:
+        return Decision(REFUSE, target, f"registered-host recipient could not be verified: {exc}")
+    if info.get("Archived") is not False:
+        return Decision(REFUSE, target, "resolved agent is archived; no verified live successor")
+    resolved = info["Id"]
+    return Decision(PASS if resolved == target else REDIRECT, resolved, server_id=info["ServerId"])
+
+
+def send_registered(fleet, decision, prompt, *, sender, message_id):
+    """Submit one guarded prompt over the exact resolved server, without write retries."""
+    if decision.action == REFUSE or decision.server_id is None:
+        raise ValueError(decision.reason or "send needs a verified registered-host route")
+    if decision.target == sender:
+        raise ValueError("refusing a send to the caller itself")
+    if fleet.inspect(sender, fleet.local_server).get("Archived") is not False:
+        raise ValueError("sender must be an unarchived agent on the local daemon")
+    with fleet.connect(decision.server_id) as ws:
+        current = ws.fetch_agent(decision.target)
+        if current.get("id") != decision.target or current.get("archivedAt"):
+            raise ValueError("recipient changed or was archived before dispatch")
+        receipt = ws.send_agent_message(
+            decision.target, prompt, sender=sender, sender_server=fleet.local_server, message_id=message_id,
+        )
+    return {
+        "status": receipt.get("deliveryStatus") or "sent", "agent_id": decision.target,
+        "server_id": decision.server_id, "message_id": message_id,
+    }
 
 
 
@@ -514,6 +553,26 @@ def _guard_remote(
     return Decision(PASS, target)
 
 
+def _registered_legacy_route(target, paseo, env, state_dir, home):
+    if not succ.UUID_RE.fullmatch(target) or paseo_client.transport_mode(cli_override=paseo, env=env) != "daemon":
+        return None
+    from ade_paseo_fleet import Fleet
+
+    try:
+        with Fleet(paseo_client.PaseoClient(env=env, timeout=5)) as fleet:
+            route = guard_registered(target, fleet, state_dir=state_dir, home=home)
+            if route.server_id and route.server_id != fleet.local_server:
+                # Legacy callers still execute the local CLI. Never give them
+                # a remote UUID as though it were a local destination.
+                return Decision(REFUSE, target, "recipient is on a registered remote host; use ade-send",
+                                server_id=route.server_id)
+            if route.action == REDIRECT:
+                return Decision(REDIRECT, route.target, "verified successor on this daemon")
+    except (paseo_client.DaemonError, OSError):
+        pass
+    return None
+
+
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send",
           remote_host: str | None = None, **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
@@ -521,10 +580,20 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     (`log_override`, `log_resume`). When `remote_host` is set, checks NATS enrolled authority first and then inspects the
     target on the remote daemon fail-closed (`_guard_remote`, CRITICAL-3 / ls-02)."""
     env = os.environ if env is None else env
-    message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     allow = env.get(ALLOW_ENV) or False
+    coord = _coord()
+    daemon = remote_host is None and paseo_client.transport_mode(cli_override=paseo, env=env) == "daemon"
     try:
-        enrolled = message_owner(target)
+        if daemon:
+            owner = coord.message_owner_address(target)
+            enrolled = owner["agent"] if owner is not None else None
+            if owner is not None:
+                with paseo_client.PaseoClient(env=env, timeout=5).websocket() as ws:
+                    if ws.server_info.get("serverId") != owner["server"]:
+                        return Decision(REFUSE, target, "broker owner is on another registered host; use ade-send",
+                                        server_id=owner["server"])
+        else:
+            enrolled = coord.message_owner(target)
         if enrolled is not None and not succ.UUID_RE.fullmatch(enrolled):
             # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
             # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
@@ -596,6 +665,10 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         )
     d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
+    if d.reason.startswith(("unknown to paseo:", "paseo could not inspect the target:", f"{target} is archived")) or d.resumed:
+        registered = _registered_legacy_route(target, paseo, env, kw.get("state_dir"), kw.get("home"))
+        if registered is not None:
+            return registered
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:
