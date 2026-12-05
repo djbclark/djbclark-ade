@@ -22,12 +22,32 @@ One module, no copy: a change to the marker rules in the hook is a change to the
 `-F body=@-`) is spooled whole (no size cap: the real `gh` submits exactly the bytes the caller sent) into a private temp file, judged via `stdin_path`
 (the gate reads no file over `MAX_FILE`, 256 KiB: a stdin larger than that is judged on its first 256 KiB, and still reaches `gh` whole), and handed to the real `gh` as its fd 0.
 
-C. A refusal is exit 4 and one line on stderr; nothing runs. Everything else is `os.execv(real_gh, [real_gh, *argv])`: same argv, stdin,
+C. A refusal is exit 4 and one line on stderr; nothing runs. Everything else (an outward write: a child, see E) is `os.execv(real_gh, [real_gh, *argv])`: same argv, stdin,
 exit status and environment (the helper pops `ADE_REAL_GH`; only when the real `gh` is itself a script does the shim set `ADE_GH_SHIM_DEPTH`,
 a re-entry counter capped at 8, exit 127).
 
 D. Failure modes: it **fails open** on its own failure (no `python3`, no helper, an error before the judgement: the real `gh` runs, one line on
 stderr); it **fails closed only** for a write that takes a body that the gate could not read (an exception inside `judge`).
+
+E. **Write audit (2026-12-05, issue #1297 finding 7).** For an outward write the helper no longer execs: it writes one JSONL line `started`,
+runs the real `gh` as a child, and writes one `done` or `failed` line with the exit status (128+N for a signal); a refused write gets one
+`refused` line. A `started` with no partner means the write was cut off while in flight (crash, kill, power loss), so the record shows a write
+that may or may not have reached GitHub, which an exec'd `gh` never left behind.
+
+- **Writes**: `pr` `create`, `edit`, `comment`, `review`, `close`, `reopen`, `merge`, `ready`, `lock`, `unlock`, `update-branch`; `issue` `create`,
+  `edit`, `comment`, `close`, `reopen`, `delete`, `transfer`, `lock`, `unlock`, `pin`, `unpin`, `develop`; `api` with `-X`/`--method` other than
+  `GET`/`HEAD`, or with a field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) and no method, as `gh` itself then sends `POST`. Reads are
+  exec'd as before and leave no line.
+- **Fields**: time (UTC), a pairing `id`, the helper's pid, cwd, `state`, `sub`, `verb` (or the HTTP method), `repo` (`-R`/`--repo`), the target
+  number or the `api` endpoint without its query string, and on the end line `exit`. **Never** a title, body, field value or file content.
+- **File**: `~/.local/state/djbclark-ade/gh-audit/writes.jsonl` (directory 0700, file 0600), append-only; `ADE_GH_AUDIT_FILE` names another file,
+  `ADE_GH_AUDIT=0` turns the audit off (plain exec, as before).
+- **Fail open**: an audit that cannot be written prints one stderr line and runs `gh` unaudited; the audit's own bug never turns a refusal into a run
+  or a run into a refusal.
+- **Signals**: the waiter ignores `SIGINT`/`SIGQUIT` (the terminal sends them to the foreground group, so `gh` gets them and the waiter lives to write
+  the end line) and passes `SIGTERM`/`SIGHUP` on to `gh`. A `SIGKILL` of the waiter leaves `gh` running and the `started` line unpaired: the
+  correct reading, since the outcome is then unknown.
+- **Readers**: none yet; `bin/ade-selfeval` (issue #1297 Step B) is the planned one (unpaired `started` lines, repeated `failed` writes).
 
 ## B. Install
 
@@ -53,4 +73,5 @@ limits listed in rule 14 (PR 749's record holds the lexing rounds; no new lexer 
 
 `tests/test_ade_gh_guard.py`: a fake real `gh` that records argv, stdin and environment; pass-through of reads and clean writes (same argv, stdin,
 exit status), the marker in each body route (inline, `--body-file`, `-F`, `@file`, `--input`, stdin, JSON payload, GraphQL), recursion and shim-copy
-skipping, an environment with no shim variable for a binary `gh`, no `python3`, and a write the gate cannot read.
+skipping, an environment with no shim variable for a binary `gh`, no `python3`, and a write the gate cannot read; the write audit (started/done pairing, failed with the exit status kept, reads not audited, refused, no body text,
+file mode, an unwritable audit that still runs the write, the off switch).

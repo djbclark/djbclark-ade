@@ -360,3 +360,65 @@ def test_q117_shim_argv_never_expands_backticks_or_command_substitutions(world):
     # Direct `--body-file` on a doc whose example markers are properly fenced/inline still passes.
     assert run(world, "pr", "create", "--title", "t", "--body-file", "docs/code-review.md").returncode == 0
     assert len(calls(world)) == 4
+
+
+# ---- outward-write audit (2026-12-05, issue 1297 finding 7) ---------------------------------------------------
+
+
+def audit_rows(world):
+    path = world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "comment", "12", "--body", "secret-ish body text"],
+    ["issue", "create", "--title", "a title", "--body", "b"],
+    ["-R", "o/r", "pr", "merge", "12", "--squash"],
+    ["api", "-X", "PATCH", "repos/o/r/issues/1", "-f", "state=closed"],
+    ["api", "repos/o/r/issues/1/comments", "-f", "body=prose"],
+])
+def test_an_outward_write_gets_a_started_and_a_done_line_with_no_body_text(world, args):
+    r = run(world, *args)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [args]
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "done"]
+    assert rows[0]["id"] == rows[1]["id"]
+    text = (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").read_text()
+    for word in ("secret-ish", "a title", "prose", "closed"):
+        assert word not in text
+    assert (world["tmp"] / ".local/state/djbclark-ade/gh-audit/writes.jsonl").stat().st_mode & 0o077 == 0
+
+
+def test_a_failed_write_is_recorded_as_failed_and_its_exit_status_is_kept(world):
+    r = run(world, "pr", "comment", "9", "--body", "x", env_extra={"FAKE_EXIT": "5"})
+    assert r.returncode == 5
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["exit"] == 5
+
+
+@pytest.mark.parametrize("args", [["pr", "view", "1"], ["issue", "list"], ["api", "repos/o/r/pulls/1"],
+                                  ["api", "-X", "GET", "repos/o/r/issues", "-f", "state=open"]])
+def test_a_read_is_not_audited(world, args):
+    assert run(world, *args).returncode == 0
+    assert audit_rows(world) == []
+
+
+def test_a_refused_write_is_recorded_as_refused_and_nothing_runs(world):
+    r = run(world, "pr", "comment", "1", "--body", APPROVE)
+    assert r.returncode == 4
+    assert calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]
+
+
+def test_an_audit_that_cannot_be_written_never_stops_the_write(world):
+    blocker = world["tmp"] / "not-a-dir"
+    blocker.write_text("")
+    r = run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT_FILE": str(blocker / "w.jsonl")})
+    assert r.returncode == 0
+    assert [c["argv"] for c in calls(world)] == [["pr", "comment", "1", "--body", "x"]]
+
+
+def test_the_audit_can_be_turned_off(world):
+    assert run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT": "0"}).returncode == 0
+    assert audit_rows(world) == [] and len(calls(world)) == 1

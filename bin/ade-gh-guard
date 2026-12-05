@@ -15,14 +15,24 @@ the real `argv` (no shell re-quoting or command-substitution expansion on alread
 (`--body-file -`, `-F-`, `--input -`, `-F body=@-`) is spooled whole (never cut: gh submits every byte) into a private temp file, judged via `stdin_path`, then handed to the real gh as its fd 0.
 Fails closed ONLY for a write that takes a body and that this gate cannot read (an error in `judge`); everything else that goes wrong runs the real gh.
 The real gh is ADE_REAL_GH (the shim passes it to this helper alone, which pops it) or the first non-shim `gh` on PATH; it is run with os.execv.
+
+AUDIT (2026-12-05, issue 1297 finding 7): an outward write (`pr`/`issue` create, edit, comment, review, close, reopen, merge, ...; `api` with
+a write method or fields) is not exec'd but run as a child: one JSONL line `started` is written BEFORE it (so a crash leaves a trace), one
+`done` or `failed` with its exit code after; a refused write gets one `refused` line. The lines carry the subcommand, verb or method, repo,
+target number or endpoint and a pairing id, never body text. File: ADE_GH_AUDIT_FILE, else ~/.local/state/djbclark-ade/gh-audit/writes.jsonl
+(mode 0600). ADE_GH_AUDIT=0 turns it off (exec as before). An audit that cannot be written never stops the write: it runs unaudited.
 Limits: docs/adversary-gh-shim.md.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import secrets
+import signal
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
@@ -57,6 +67,111 @@ def reads_stdin(argv: list[str]) -> bool:
     """True when an argument tells gh to read a body or payload from stdin (`-`, `--body-file=-`, `-F-`, `-F body=@-`, `--input -`)."""
     return any(a == "-" or a.endswith("=-") or a.endswith("@-") or (len(a) == 3 and a[0] == "-" and a[1] != "-" and a[2] == "-")
                for a in argv)
+
+
+WRITE_VERBS = {
+    "pr": frozenset({"create", "edit", "comment", "review", "close", "reopen", "merge", "ready", "lock", "unlock", "update-branch"}),
+    "issue": frozenset({"create", "edit", "comment", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin", "develop"}),
+}
+VALUE_FLAGS = frozenset({"-R", "--repo"})
+API_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+
+
+def outward_write(argv: list[str]) -> dict | None:
+    """The audit record's fields when `argv` (gh's arguments) is an outward write, else None. Structure only, never a body."""
+    idx = next((i for i, a in enumerate(argv) if a in ("pr", "issue", "api")), None)
+    if idx is None:
+        return None
+    sub, rest = argv[idx], argv[idx + 1:]
+    repo = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a in VALUE_FLAGS), None)
+    repo = repo or next((a.split("=", 1)[1] for a in rest if a.startswith("--repo=")), None)
+    if sub == "api":
+        method = None
+        for i, a in enumerate(rest):
+            if a in ("-X", "--method") and i + 1 < len(rest):
+                method = rest[i + 1]
+            elif a.startswith("--method="):
+                method = a.split("=", 1)[1]
+            elif a.startswith("-X") and len(a) > 2:
+                method = a[2:]
+        has_fields = any(a in API_FIELD_FLAGS or any(a.startswith(f + "=") for f in API_FIELD_FLAGS if f.startswith("--"))
+                         or (len(a) > 2 and a[:2] in ("-f", "-F") and not a.startswith("--")) for a in rest)
+        method = (method or ("POST" if has_fields else "GET")).upper()
+        if method in ("GET", "HEAD"):
+            return None
+        endpoint = next((a for a in rest if not a.startswith("-") and (a.startswith("/") or "/" in a or a == "graphql")), "")
+        return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": repo}
+    verb, skip = None, False
+    for a in rest:
+        if skip:
+            skip = False
+            continue
+        if a in VALUE_FLAGS:
+            skip = True
+            continue
+        if not a.startswith("-"):
+            verb = a
+            break
+    if verb not in WRITE_VERBS[sub]:
+        return None
+    after = rest[rest.index(verb) + 1:]
+    target = next((a.lstrip("#") for a in after if a.lstrip("#").isdigit()), None)
+    return {"sub": sub, "verb": verb, "target": target, "repo": repo}
+
+
+def audit_file(env) -> Path | None:
+    if (env.get("ADE_GH_AUDIT") or "1") == "0":
+        return None
+    named = env.get("ADE_GH_AUDIT_FILE")
+    if named:
+        return Path(named)
+    home = env.get("HOME")
+    return Path(home) / ".local/state/djbclark-ade/gh-audit/writes.jsonl" if home else None
+
+
+def audit_line(path: Path, rec: dict) -> bool:
+    """Append one JSONL line (file created 0600, directory 0700). False when it could not be written: the caller runs gh anyway."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError as exc:
+        print(f"ade-gh-guard: audit not written ({exc}); running gh unaudited", file=sys.stderr)
+        return False
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
+    """Run the real gh as a child between a `started` and a `done`/`failed` line; return its exit status (128+N for signal N)."""
+    rec = {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": os.getcwd(), "state": "started", **fields}
+    if not audit_line(path, rec):
+        os.execv(real, [real, *args])
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:                                   # the child: exactly what the exec path runs
+        try:
+            os.execv(real, [real, *args])
+        except OSError as exc:
+            print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
+        os._exit(126)
+    # The terminal sends ^C and ^\ to the whole foreground group: gh gets them; this waiter must not die before it records the end.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, _frame: os.kill(pid, signum))
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    rc = code if code >= 0 else 128 - code
+    audit_line(path, {**rec, "time": _now(), "state": "done" if rc == 0 else "failed", "exit": rc})
+    return rc
 
 
 def refuse(found: str) -> int:
@@ -120,6 +235,14 @@ def run(argv: list[str], env=None) -> int:
             for leftover in {stdin_path, inspect_path} - {None}:
                 os.unlink(leftover)
         if found:
+            try:  # its own guard: an audit bug must never turn a refusal into a run
+                fields = outward_write(args)
+                path = audit_file(env)
+                if fields and path:
+                    audit_line(path, {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": os.getcwd(),
+                                      "state": "refused", **fields})
+            except Exception as exc:  # noqa: BLE001
+                print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
             return refuse(found)
     except Exception as exc:  # noqa: BLE001 - an accident guard: its own bug runs the real gh, never blocks it
         print(f"ade-gh-guard: {type(exc).__name__}: {exc}; running gh unguarded", file=sys.stderr)
@@ -130,6 +253,14 @@ def run(argv: list[str], env=None) -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     try:
+        fields = outward_write(args)
+        path = audit_file(env) if fields else None
+    except Exception as exc:  # noqa: BLE001 - the audit's own bug never stops gh
+        print(f"ade-gh-guard: audit skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+        fields = path = None
+    try:
+        if fields and path:
+            return run_audited(real, args, path, fields)
         os.execv(real, [real, *args])
     except OSError as exc:
         print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
