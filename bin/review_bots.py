@@ -409,6 +409,62 @@ def _edited(node: dict[str, Any], where: str) -> dt.datetime:
     return base
 
 
+# A bot that auto-resolves a thread (CodeRabbit) EDITS its anchor comment AFTER the operator's reply to append a status
+# line. That edit moves `lastEditedAt` past the reply, so the reply read as stale and the thread as untriaged
+# (PR 1299, 2026-12-05). Only an edit that changes the finding is a new finding; a status line is not.
+_BOT_STATUS_LINE_RE = re.compile(
+    r"^[ \t]*(?:\u2705|\u2611\ufe0f?)?[ \t]*(?:Addressed in commits?|Confirmed as addressed by)\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+EDIT_HISTORY_MAX = 10          # `userContentEdits(first:N)`; a longer history is not read whole (fail closed)
+EDIT_CLOCK_SKEW = dt.timedelta(seconds=2)
+
+
+def _finding_text(body: str) -> str:
+    """The finding itself: the body without the bot's own resolution status lines, whitespace collapsed."""
+    return " ".join(_BOT_STATUS_LINE_RE.sub(" ", body or "").split())
+
+
+def _edit_versions(node: dict[str, Any], created: dt.datetime, last_edit: dt.datetime) -> list[tuple[dt.datetime, str]] | None:
+    """The comment's body versions, oldest first, or None when the history cannot be trusted whole: no history, a
+    truncated or deleted one, a first version that is not the original, a last version that is not the current body."""
+    ue = node.get("userContentEdits")
+    nodes = ue.get("nodes") if isinstance(ue, dict) else None
+    if not isinstance(nodes, list) or not nodes or ue.get("totalCount") != len(nodes) or len(nodes) > EDIT_HISTORY_MAX:
+        return None
+    versions: list[tuple[dt.datetime, str]] = []
+    for n in nodes:
+        if not isinstance(n, dict) or n.get("deletedAt") or not isinstance(n.get("diff"), str):
+            return None
+        try:
+            versions.append((_ts(n.get("editedAt"), "edit history"), n["diff"]))
+        except GhError:
+            return None
+    versions.sort(key=lambda v: v[0])
+    if len(versions) < 2 or abs(versions[0][0] - created) > EDIT_CLOCK_SKEW or abs(versions[-1][0] - last_edit) > EDIT_CLOCK_SKEW:
+        return None
+    if _finding_text(versions[-1][1]) != _finding_text(node.get("body") or ""):
+        return None
+    return versions
+
+
+def _finding_floor(node: dict[str, Any], where: str) -> dt.datetime:
+    """The time after which an owner reply triages this bot comment: its creation, moved forward only by an edit that
+    changed the finding text (a resolution status line does not). Anything unreadable falls back to `lastEditedAt`."""
+    created = _ts(node.get("createdAt"), where)
+    if not node.get("lastEditedAt"):
+        return created
+    last_edit = max(created, _ts(node["lastEditedAt"], where))
+    versions = _edit_versions(node, created, last_edit)
+    if versions is None:
+        return last_edit
+    floor = created
+    for (_, before), (at, after) in zip(versions, versions[1:], strict=False):
+        if _finding_text(before) != _finding_text(after):
+            floor = max(floor, at)
+    return floor
+
+
 # ---------------------------------------------------------------- gh (read-only)
 
 def assert_read_only_gh_argv(args: tuple[str, ...] | list[str]) -> None:
@@ -479,6 +535,7 @@ EDITOR = ""   # an edited owner comment is never a triage, so who edited it is n
 THREAD_FIELDS = (
     f"isResolved isOutdated resolvedBy{{__typename login ... on User{{databaseId}}}} "
     "comments(first:100){pageInfo{hasNextPage} nodes{databaseId createdAt lastEditedAt "
+    f"userContentEdits(first:{EDIT_HISTORY_MAX}){{totalCount nodes{{editedAt deletedAt diff}}}} "
     f"body path line url originalCommit{{oid}} {EDITOR} {ACTOR}}}}}"
 )
 REVIEW_FIELDS = f"databaseId state body createdAt lastEditedAt url commit{{oid}} {ACTOR}"
@@ -600,7 +657,7 @@ def _thread_findings(threads: list[dict[str, Any]], bots: tuple[Bot, ...], repo:
         # `isResolved` counts only when the operator resolved it: a PR author, a writer or the bot itself (which
         # auto-resolves from model output that can carry injected PR text) can click Resolve too.
         resolved = bool(t.get("isResolved")) and is_owner_actor(t.get("resolvedBy"))
-        floor = _edited(anchor, f"PR#{pr} thread")
+        floor = _finding_floor(anchor, f"PR#{pr} thread")
         reply = next(
             (
                 c for c in cs[ai + 1:]
