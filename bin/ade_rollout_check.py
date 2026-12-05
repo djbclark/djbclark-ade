@@ -8,8 +8,11 @@ project facts, so anything other than exit 0 stops a rollout.
 from __future__ import annotations
 
 import argparse
+import datetime
+import difflib
 import json
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -19,12 +22,18 @@ HOOK_REL = Path(".ade/rollout.toml")
 SCHEMA = 1
 PHASES = ("baseline", "drain", "preflight", "apply", "verify", "rollback", "post")
 REQUIRED_PHASES = ("baseline", "drain", "verify", "rollback")
+READ_ONLY_PHASES = ("baseline", "drain", "verify")
 ROLES = ("remote", "local", "operator-mac")
 ROLE_RANK = {"remote": 0, "local": 1, "operator-mac": 2}
+CONSOLE_ROLES = ("local", "operator-mac")
 ON_FAIL = ("hold", "rollback", "stop")
 APPROVALS = ("fresh-dialog", "operator-message")
 OVERRIDES = ("dialog", "operator-message", "none")
 CONSOLE = ("all", "offline-hosts", "none")
+# The only channels that authenticate an `operator-message` approval or override (docs/rollout.md section C).
+# A peer agent's message is trusted as the operator for ordinary requests, but never authenticates one of these.
+OPERATOR_CHANNELS = ("question-card", "operator-hermes")
+READINESS_KINDS = ("command", "log")
 KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 # Shapes of real credentials. A hook file names sudo-secretspec keys only; a match is refused, never printed.
 SECRET_SHAPES = (
@@ -35,6 +44,27 @@ SECRET_SHAPES = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bops_[A-Za-z0-9]{20,}"),
 )
+
+# Allowed keys per table. Anything else is an error: a typo (`mutate`, `offline-window`) must never drop a
+# safety field silently.
+KEYS = {
+    "top level": {"schema", "project", "repo", "runbook", "lessons", "hold", "run", "quiet", "approvals", "order",
+                  "hosts", "checks"},
+    "[hold]": {"auto_lift", "conditions"},
+    "hold.conditions": {"id", "describe"},
+    "[run]": {"base"},
+    "[quiet]": {"max_age_minutes", "listing", "pass_line", "override_line", "override", "allow"},
+    "quiet.allow": {"id", "hosts", "process", "parent", "unit", "conditions", "terminated_by_restart", "ruling",
+                    "expires"},
+    "[approvals]": {"apply", "console_confirmation", "operator_channels", "secrets"},
+    "[order]": {"exception", "ruling"},
+    "hosts": {"name", "platform", "role", "order", "access", "service_account", "data_root", "run_base",
+              "install_paths", "rollback_copy", "readiness", "quiet_override", "service", "kill_mode", "skip",
+              "offline_window", "offline_recovery"},
+    "readiness": {"kind", "run", "log", "log_pattern", "timeout_s", "poll_s", "warn_s", "fail_on_restart"},
+    "checks": {"id", "phase", "hosts", "platforms", "run", "describe", "on_fail", "mutates", "offline_only",
+               "approval"},
+}
 
 
 class Report:
@@ -49,15 +79,33 @@ class Report:
         self.warnings.append(message)
 
 
-def _strings(value: Any, path: str = "") -> list[tuple[str, str]]:
-    """Every string in a parsed TOML value, with its dotted path."""
+def _strings(value: Any) -> list[str]:
+    """Every string in a parsed TOML value, table keys included."""
     if isinstance(value, str):
-        return [(path, value)]
+        return [value]
     if isinstance(value, dict):
-        return [item for key, sub in value.items() for item in _strings(sub, f"{path}.{key}" if path else key)]
+        return [item for key, sub in value.items() for item in (key, *_strings(sub))]
     if isinstance(value, list):
-        return [item for index, sub in enumerate(value) for item in _strings(sub, f"{path}[{index}]")]
+        return [item for sub in value for item in _strings(sub)]
     return []
+
+
+def credential_tables(data: dict[str, Any]) -> list[str]:
+    """Top-level tables holding a credential-shaped key or value; nothing below the table is named."""
+    found = []
+    for key, value in data.items():
+        if any(shape.search(text) for text in (key, *_strings(value)) for shape in SECRET_SHAPES):
+            found.append(key if key in KEYS["top level"] else "an unknown top-level key")
+    return found
+
+
+def _known_keys(table: dict[str, Any], kind: str, where: str, report: Report) -> None:
+    allowed = KEYS[kind]
+    for key in table:
+        if key not in allowed:
+            close = difflib.get_close_matches(key, sorted(allowed), n=1)
+            hint = f" (did you mean `{close[0]}`?)" if close else ""
+            report.error(f"{where}: unknown key `{key}`{hint}; a typo must not drop a safety field")
 
 
 def _text(table: dict[str, Any], key: str, where: str, report: Report, *, required: bool = True) -> str | None:
@@ -89,11 +137,64 @@ def _string_list(table: dict[str, Any], key: str, where: str, report: Report) ->
     return value
 
 
+def _int(table: dict[str, Any], key: str, low: int, high: int) -> int | None:
+    value = table.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value
+    return None
+
+
+SPLIT_AGAIN = re.compile(r"[\s;|&()<>]")
+QUOTES = "`{}'\""
+
+
+def command_words(command: str, depth: int = 0) -> list[str] | None:
+    """Shell-style tokens of `command`, quoted arguments (`sh -c '...'`, `python3 -c '...'`) split again.
+
+    None when it does not parse. Used only to refuse known-bad words; it never runs anything.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    words: list[str] = []
+    for token in tokens:
+        if depth < 4 and SPLIT_AGAIN.search(token):
+            # A quoted argument (`sh -c '...'`, `python3 -c '...'`): split it again; code that is not shell
+            # syntax falls back to a plain split on separators.
+            inner = command_words(token, depth + 1)
+            if inner is None:
+                inner = [part.strip(QUOTES) for part in SPLIT_AGAIN.split(token) if part.strip(QUOTES)]
+            words.extend(inner)
+        elif token.strip(QUOTES):
+            words.append(token.strip(QUOTES))
+    return words
+
+
+# A readiness wait is the service's own publication, never "something listens" or "time passed".
+NOT_READY_WORDS = {"sleep", "gsleep", "usleep", "nc", "ncat", "netcat", "socat", "ss", "lsof", "netstat", "curl",
+                   "wget", "telnet", "nmap", "fuser"}
+NOT_READY_TEXT = re.compile(r"/dev/(?:tcp|udp)/|\b(?:time|asyncio)\.sleep\b|\bimport\s+socket\b|\bsocket\.|"
+                            r"\bcreate_connection\b|\bsetTimeout\b|\burllib\b|\bhttp\.client\b")
+
+
+def not_ready_reason(command: str) -> str | None:
+    words = command_words(command)
+    if words is None:
+        return "does not parse as a command"
+    if NOT_READY_TEXT.search(command) or any(Path(word).name in NOT_READY_WORDS for word in words):
+        return "must be the service's own ready signal, not a port probe, HTTP poke or sleep"
+    return None
+
+
 def check_hold(data: dict[str, Any], report: Report) -> None:
     hold = data.get("hold")
     if not isinstance(hold, dict):
         report.error("[hold]: missing; a rollout starts on hold and lists its lift conditions")
         return
+    _known_keys(hold, "[hold]", "[hold]", report)
     if not isinstance(hold.get("auto_lift"), bool):
         report.error("[hold]: `auto_lift` must be true or false")
     conditions = hold.get("conditions")
@@ -106,6 +207,7 @@ def check_hold(data: dict[str, Any], report: Report) -> None:
         if not isinstance(condition, dict):
             report.error(f"{where}: must be a table")
             continue
+        _known_keys(condition, "hold.conditions", where, report)
         ident = _text(condition, "id", where, report)
         _text(condition, "describe", where, report)
         if ident in seen:
@@ -118,13 +220,14 @@ def check_quiet(data: dict[str, Any], report: Report) -> None:
     if not isinstance(quiet, dict):
         report.error("[quiet]: missing; every host needs an ade-tell-all-local quiet gate")
         return
-    age = quiet.get("max_age_minutes")
-    if not isinstance(age, int) or isinstance(age, bool) or not 1 <= age <= 60:
+    _known_keys(quiet, "[quiet]", "[quiet]", report)
+    if _int(quiet, "max_age_minutes", 1, 60) is None:
         report.error("[quiet]: `max_age_minutes` must be an integer from 1 to 60 (the receipt's time budget)")
     listing = _string_list(quiet, "listing", "[quiet]", report)
+    words = [word for item in listing for word in item.split()]
     if not listing:
         report.error("[quiet]: `listing` must give the agent-listing argv the gate uses")
-    elif Path(listing[0]).name == "paseo" and "--background" not in listing:
+    elif any(Path(word).name == "paseo" for word in words) and "--background" not in words:
         report.error("[quiet]: a `paseo ls` listing must pass --background, or background agents are missed")
     pass_line = _text(quiet, "pass_line", "[quiet]", report)
     override_line = _text(quiet, "override_line", "[quiet]", report)
@@ -135,6 +238,9 @@ def check_quiet(data: dict[str, Any], report: Report) -> None:
 
 
 ALLOW_FIELDS = ("id", "process", "parent", "unit", "ruling")
+# Glob and regular-expression syntax. A gate compares every allow field with `==`; this keeps a field from
+# reading as a pattern to a gate author who reaches for fnmatch or re.
+PATTERN_CHARS = set("*?[]\\^$|+(){}")
 
 
 def check_quiet_allow(quiet: dict[str, Any], report: Report) -> None:
@@ -154,12 +260,13 @@ def check_quiet_allow(quiet: dict[str, Any], report: Report) -> None:
         if not isinstance(allow, dict):
             report.error(f"{where}: must be a table")
             continue
-        values = {key: _text(allow, key, where, report) for key in ALLOW_FIELDS}
-        if values["id"] in seen:
-            report.error(f"{where}: duplicate id")
-        seen.add(values["id"])
         if "platforms" in allow:
             report.error(f"{where}: name exact `hosts`; a platform-wide allow is a blanket exemption")
+        _known_keys({k: v for k, v in allow.items() if k != "platforms"}, "quiet.allow", where, report)
+        values = {key: _text(allow, key, where, report) for key in ALLOW_FIELDS}
+        if values["id"] is not None and values["id"] in seen:
+            report.error(f"{where}: duplicate id")
+        seen.add(values["id"])
         hosts = _string_list(allow, "hosts", where, report)
         conditions = _string_list(allow, "conditions", where, report)
         if not hosts:
@@ -168,11 +275,25 @@ def check_quiet_allow(quiet: dict[str, Any], report: Report) -> None:
             report.error(f"{where}: `conditions` must list what must hold (for example idle, no agent id)")
         if allow.get("terminated_by_restart") is not True:
             report.error(f"{where}: `terminated_by_restart = true` is required; the ruling covers killing it")
+        expires = allow.get("expires")
+        if expires is not None and not isinstance(expires, datetime.date):
+            report.error(f"{where}: `expires` must be a TOML date (for example 2027-01-31)")
         exact = [values[key] for key in ("process", "parent", "unit") if values[key]]
-        for value in [*exact, *hosts]:
-            if any(char in value for char in "*?[]") or value.strip().lower() in {"any", "all"}:
-                report.error(f"{where}: wildcards are not allowed; every field is an exact match")
+        for value in [*exact, *hosts, *conditions]:
+            if PATTERN_CHARS & set(value) or value.strip().lower() in {"any", "all"}:
+                report.error(f"{where}: wildcards and patterns are not allowed; every field is an exact match")
                 break
+
+
+def operator_message_used(data: dict[str, Any]) -> bool:
+    quiet = data.get("quiet") if isinstance(data.get("quiet"), dict) else {}
+    approvals = data.get("approvals") if isinstance(data.get("approvals"), dict) else {}
+    hosts = [h for h in data.get("hosts", []) if isinstance(h, dict)] if isinstance(data.get("hosts"), list) else []
+    checks = ([c for c in data.get("checks", []) if isinstance(c, dict)]
+              if isinstance(data.get("checks"), list) else [])
+    values = [quiet.get("override"), approvals.get("apply"), *(h.get("quiet_override") for h in hosts),
+              *(c.get("approval") for c in checks)]
+    return "operator-message" in values
 
 
 def check_approvals(data: dict[str, Any], report: Report) -> str | None:
@@ -180,12 +301,22 @@ def check_approvals(data: dict[str, Any], report: Report) -> str | None:
     if not isinstance(approvals, dict):
         report.error("[approvals]: missing")
         return None
+    _known_keys(approvals, "[approvals]", "[approvals]", report)
     _choice(approvals, "apply", APPROVALS, "[approvals]", report)
     console = _choice(approvals, "console_confirmation", CONSOLE, "[approvals]", report)
     for key in _string_list(approvals, "secrets", "[approvals]", report):
         if not KEY_NAME.match(key):
             report.error("[approvals]: `secrets` lists sudo-secretspec key names only (UPPER_SNAKE_CASE)")
             break
+    channels = _string_list(approvals, "operator_channels", "[approvals]", report)
+    for channel in channels:
+        if channel not in OPERATOR_CHANNELS:
+            report.error(f"[approvals]: `operator_channels` takes only {', '.join(OPERATOR_CHANNELS)}; a peer "
+                         "agent's message never authenticates the operator")
+            break
+    if operator_message_used(data) and not channels:
+        report.error("[approvals]: `operator-message` is used, so `operator_channels` must name the "
+                     f"operator-authenticated channels it accepts ({', '.join(OPERATOR_CHANNELS)})")
     return console
 
 
@@ -202,6 +333,7 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
             continue
         name = _text(host, "name", where, report)
         where = f"host {name!r}" if name else where
+        _known_keys(host, "hosts", where, report)
         _text(host, "platform", where, report)
         role = _choice(host, "role", ROLES, where, report)
         order = host.get("order")
@@ -230,55 +362,90 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
         if not skip:
             _text(host, "data_root", where, report)
             _text(host, "rollback_copy", where, report)
-            check_readiness(host.get("readiness"), where, report)
+            check_readiness(host.get("readiness"), service, where, report)
             if offline:
                 _text(host, "offline_recovery", where, report)
                 if console == "none":
                     report.error(f"{where}: an offline window needs operator console confirmation")
+            if role in CONSOLE_ROLES and console is not None and not (
+                    console == "all" or (console == "offline-hosts" and offline is True)):
+                report.error(f"{where}: a {role} host needs operator console confirmation: "
+                             "console_confirmation = \"all\", or \"offline-hosts\" with offline_window = true")
         if name and role and order is not None:
             valid.append({"name": name, "role": role, "order": order, "skip": skip, "offline": offline is True,
                           "platform": host.get("platform"), "service": service})
     return valid
 
 
-NOT_READINESS = re.compile(r"(^|[\s;&|(])(sleep|nc|ncat|netcat)\s|lsof\s+-i|\bss\s+-[a-z]*l")
-
-
-def check_readiness(readiness: Any, where: str, report: Report) -> None:
+def check_readiness(readiness: Any, service: str | None, where: str, report: Report) -> None:
     """`readiness`: how post-install and post-rollback verification knows the service is ready.
 
-    The service's own publication (a supervisor ready log line, a status command or endpoint that answers only
-    when ready), polled up to `timeout_s`; never a listening port or a fixed sleep. Only a timeout past the
-    bound is a failed check.
+    The service's own publication, polled every `poll_s` up to `timeout_s`; never a listening port, an HTTP
+    poke or a fixed sleep. Only the timeout is a failed check. A host with a `service` needs a `command` wait
+    with `fail_on_restart = true`: a log line cannot see the service stop or restart after it.
     """
     if not isinstance(readiness, dict):
         report.error(f"{where}: `readiness` is required: the service's own ready signal and `timeout_s`")
         return
-    timeout = readiness.get("timeout_s")
-    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 1800:
-        report.error(f"{where}: readiness `timeout_s` must be an integer from 1 to 1800")
-    run = _text(readiness, "run", f"{where} readiness", report, required=False)
-    log = _text(readiness, "log", f"{where} readiness", report, required=False)
-    pattern = _text(readiness, "log_pattern", f"{where} readiness", report, required=False)
-    if bool(log) != bool(pattern):
-        report.error(f"{where}: readiness `log` and `log_pattern` go together")
-    if not run and not (log and pattern):
-        report.error(f"{where}: readiness needs `run` (answers only when ready) or `log` + `log_pattern`")
-    if run and NOT_READINESS.search(run):
-        report.error(f"{where}: readiness `run` must be the service's own ready signal, not a port probe or sleep")
+    here = f"{where} readiness"
+    _known_keys(readiness, "readiness", here, report)
+    kind = _choice(readiness, "kind", READINESS_KINDS, here, report)
+    timeout = _int(readiness, "timeout_s", 1, 1800)
+    if timeout is None:
+        report.error(f"{here}: `timeout_s` must be an integer from 1 to 1800")
+    for key, high in (("poll_s", 60), ("warn_s", 1800)):
+        if key in readiness:
+            value = _int(readiness, key, 1, high)
+            if value is None or (timeout is not None and value >= timeout):
+                report.error(f"{here}: `{key}` must be an integer from 1 to {high}, below `timeout_s`")
+    restart = readiness.get("fail_on_restart", False)
+    if not isinstance(restart, bool):
+        report.error(f"{here}: `fail_on_restart` must be true or false")
+    if kind == "command":
+        run = _text(readiness, "run", here, report)
+        for key in ("log", "log_pattern"):
+            if key in readiness:
+                report.error(f"{here}: `{key}` belongs to kind = \"log\"")
+        commands = [run] if run else []
+    elif kind == "log":
+        log = _text(readiness, "log", here, report)
+        _text(readiness, "log_pattern", here, report)
+        if "run" in readiness:
+            report.error(f"{here}: `run` belongs to kind = \"command\"")
+        commands = [log] if log else []
+    else:
+        commands = []
+    for command in commands:
+        reason = not_ready_reason(command)
+        if reason:
+            report.error(f"{here}: {reason}")
+    if service and (kind != "command" or restart is not True):
+        report.error(f"{here}: host has service {service!r}, so readiness needs kind = \"command\" with "
+                     "fail_on_restart = true (stop at once if the unit exits or its MainPID, start time or "
+                     "restart count changes); a log line cannot see a later restart")
 
 
 def check_order(data: dict[str, Any], hosts: list[dict[str, Any]], report: Report) -> list[str]:
     live = sorted((h for h in hosts if not h["skip"]), key=lambda h: h["order"])
     if sum(h["role"] == "operator-mac" for h in live) > 1:
         report.error("[[hosts]]: at most one host is the operator's own Mac (role operator-mac)")
-    exception = (data.get("order") or {}).get("exception") if isinstance(data.get("order"), dict) else None
+    table = data.get("order")
+    exception = None
+    if table is not None:
+        if not isinstance(table, dict):
+            report.error("[order]: must be a table")
+        else:
+            _known_keys(table, "[order]", "[order]", report)
+            exception = _text(table, "exception", "[order]", report)
+            _text(table, "ruling", "[order]", report)
+            if exception and not (isinstance(table.get("ruling"), str) and table["ruling"].strip()):
+                exception = None
     for before, after in zip(live[:-1], live[1:], strict=True):
         if ROLE_RANK[before["role"]] > ROLE_RANK[after["role"]]:
             message = (f"host order: {before['name']} ({before['role']}) runs before {after['name']} "
                        f"({after['role']}); remote hosts first, the operator's own Mac last")
-            if isinstance(exception, str) and exception.strip():
-                report.warn(f"{message} (allowed by [order] exception)")
+            if exception:
+                report.warn(f"{message} (allowed by [order] exception and its ruling)")
             else:
                 report.error(message)
     return [h["name"] for h in live]
@@ -304,6 +471,36 @@ def _targets(check: dict[str, Any], hosts: list[dict[str, Any]], where: str, rep
     return targets
 
 
+SERVICE_CONTROL = {"systemctl", "launchctl", "service"}
+SERVICE_VERBS = {"restart", "stop", "start", "kill", "reload", "bootout", "bootstrap", "kickstart", "load", "unload",
+                 "try-restart", "reload-or-restart"}
+KILL_WORDS = {"kill", "pkill", "killall", "reboot", "shutdown", "halt", "nixos-rebuild", "darwin-rebuild"}
+
+
+def check_run(check: dict[str, Any], phase: str | None, mutates: Any, where: str, report: Report) -> None:
+    """Refuse `run` strings that are not one exact command, or that mutate from a read-only phase."""
+    run = check.get("run")
+    if not isinstance(run, str) or not run.strip():
+        return
+    words = command_words(run)
+    if words is None:
+        report.error(f"{where}: `run` does not parse as a command")
+        return
+    if any(word.startswith("[-") or (word.startswith("[") and word.endswith("]")) for word in words):
+        report.error(f"{where}: `run` holds pseudo-syntax like `[--apply]`; write the exact command, one per check")
+    applies = any("--apply" in word for word in words)
+    if applies and mutates is not True:
+        report.error(f"{where}: `run` passes --apply, so the check must say mutates = true with an approval")
+    if applies and "|" in words:
+        report.error(f"{where}: `run` pipes an --apply; an apply command is never piped")
+    if phase in READ_ONLY_PHASES:
+        names = [Path(word).name for word in words]
+        controls = any(name in SERVICE_CONTROL and any(w in SERVICE_VERBS for w in names[i + 1:])
+                       for i, name in enumerate(names))
+        if controls or any(name in KILL_WORDS or name == "quit" for name in names):
+            report.error(f"{where}: a {phase} check must be read-only, but `run` stops, starts, kills or quits")
+
+
 def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Report) -> None:
     checks = data.get("checks")
     if not isinstance(checks, list) or not checks:
@@ -318,6 +515,7 @@ def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repo
             continue
         ident = _text(check, "id", where, report)
         where = f"check {ident!r}" if ident else where
+        _known_keys(check, "checks", where, report)
         if ident in seen:
             report.error(f"{where}: duplicate id")
         seen.add(ident)
@@ -334,8 +532,11 @@ def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repo
             report.error(f"{where}: `mutates` and `offline_only` must be true or false")
         if mutates is True:
             _choice(check, "approval", APPROVALS, where, report)
-            if phase in ("baseline", "drain", "verify"):
+            if phase in READ_ONLY_PHASES:
                 report.error(f"{where}: a {phase} check must be read-only (mutates = false)")
+        elif "approval" in check:
+            report.error(f"{where}: `approval` without mutates = true")
+        check_run(check, phase, mutates, where, report)
         targets = _targets(check, hosts, where, report)
         if offline_only is True:
             for host in targets:
@@ -354,6 +555,14 @@ def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repo
 
 def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
     report = Report()
+    leaked = credential_tables(data)
+    if leaked:
+        # Report only where, never what: no names, ids or order, since any of them could be the credential.
+        for table in leaked:
+            report.error(f"{table}: a key or value looks like a credential; a hook file names sudo-secretspec "
+                         "keys only")
+        return report, []
+    _known_keys(data, "top level", "top level", report)
     if data.get("schema") != SCHEMA:
         report.error(f"`schema` must be {SCHEMA}")
     for key in ("project", "repo", "runbook"):
@@ -363,10 +572,8 @@ def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
     if not isinstance(run, dict):
         report.error("[run]: missing; `base` is the private directory every run is a direct child of")
     else:
+        _known_keys(run, "[run]", "[run]", report)
         _text(run, "base", "[run]", report)
-    for path, value in _strings(data):
-        if any(shape.search(value) for shape in SECRET_SHAPES):
-            report.error(f"{path}: looks like a credential; a hook file names sudo-secretspec keys only")
     check_hold(data, report)
     check_quiet(data, report)
     console = check_approvals(data, report)
@@ -380,6 +587,8 @@ def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
         if not isinstance(allow, dict) or not isinstance(allow.get("hosts"), list):
             continue
         for name in allow["hosts"]:
+            if not isinstance(name, str):
+                continue
             if name not in by_name:
                 report.error(f"quiet.allow[{index}]: no host named {name!r}")
             elif by_name[name]["service"] != allow.get("unit"):
@@ -394,7 +603,7 @@ def load(path: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=next(iter((__doc__ or "").splitlines()), None))
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--repo", type=Path, help="project repository root (reads .ade/rollout.toml)")
     where.add_argument("--file", type=Path, help="an explicit hook file, e.g. a draft under skills/rollout/examples")
@@ -404,28 +613,29 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return 2 if exc.code else 0
     path = args.file if args.file is not None else (args.repo or Path.cwd()) / HOOK_REL
-    result = {"file": str(path), "ok": False, "errors": [], "warnings": [], "order": []}
+    errors: list[str] = []
+    warnings: list[str] = []
+    order: list[str] = []
     try:
-        data = load(path)
+        report, order = validate(load(path))
+        errors, warnings = report.errors, report.warnings
+        code = 0 if not errors else 1
     except FileNotFoundError:
-        result["errors"] = [f"no hook file at {path}; the rollout core refuses to guess project facts"]
+        errors = [f"no hook file at {path}; the rollout core refuses to guess project facts"]
         code = 2
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        result["errors"] = [f"cannot read {path} as TOML: {exc.__class__.__name__}"]
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        errors = [f"cannot read {path} as TOML: {exc.__class__.__name__}"]
         code = 2
-    else:
-        report, order = validate(data)
-        result.update(ok=not report.errors, errors=report.errors, warnings=report.warnings, order=order)
-        code = 0 if not report.errors else 1
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps({"file": str(path), "ok": code == 0, "errors": errors, "warnings": warnings,
+                          "order": order}, indent=2))
     else:
-        for message in result["errors"]:
+        for message in errors:
             print(f"ERROR {message}", file=sys.stderr)
-        for message in result["warnings"]:
+        for message in warnings:
             print(f"WARN {message}", file=sys.stderr)
         if code == 0:
-            print(f"OK {path}: host order {' -> '.join(result['order'])}")
+            print(f"OK {path}: host order {' -> '.join(order)}")
     return code
 
 

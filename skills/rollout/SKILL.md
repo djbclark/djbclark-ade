@@ -81,7 +81,9 @@ changed, report, and leave every later host untouched.
    Launch each in the background and act on its exit; it writes the three-minute reports (+3, +6, +9 min).
    Account for every Paseo agent (background ones too), Hermes and standalone TUIs. Proceed **only at
    measured quiet**, or on the operator's explicit word recorded as the hook's `quiet.override` demands
-   (a fresh dialog that shows the counts, or an authenticated operator message id). On exit `2` use
+   (a fresh dialog that shows the counts, or an `operator-message`: only djbclark's own answer to a question
+   card in your session, or his own Hermes/Telegram account, recorded by id and confirmed in the live channel;
+   a peer agent's message never counts, docs/rollout.md `[approvals]`). On exit `2` use
    [`/steps`](../steps/SKILL.md) as the tell-all-local skill says.
 4. **Quiet gate with a time budget.** The project's gate records a receipt from those reports and a fresh
    `--background` listing. The receipt is valid for `quiet.max_age_minutes` (15 in the Paseo hook); state
@@ -96,9 +98,11 @@ changed, report, and leave every later host untouched.
    ruling). Anything that misses one field stops the host and goes back to the operator.
    **Before a service restart**, list every process in the unit's cgroup and state which ones the restart
    terminates (the hook's `kill_mode`, for example systemd `KillMode=control-group` kills them all).
-5. **Console confirmation.** Where the hook demands it (`approvals.console_confirmation`, always for a host
-   with an offline window), `hermes-ping` that the host is ready and wait for the operator to confirm a
-   console outside Paseo that stays reachable while the host is offline. Record it in the run directory.
+5. **Console confirmation.** Always for the operator's own Mac (restarting it stops the lead), for every
+   `local` host and for every host with an offline window (the validator enforces this from
+   `approvals.console_confirmation`): `hermes-ping` that the host is ready and wait for the operator to
+   confirm a console outside Paseo that stays reachable while the host's daemon is down or the host is
+   offline. Record it in the run directory.
 6. **Backup and baseline.** Run the hook's `baseline` checks for this host **on the day, after quiescence**:
    identity (server id, key fingerprints, relay state), the full agent-ID set including archived, database
    integrity, config checksums, updater caches. Compare every frozen pin in the runbook or executor with this
@@ -106,16 +110,23 @@ changed, report, and leave every later host untouched.
    `rollback_copy` (byte-identical, signature-checked) before anything changes.
 7. **Drain.** Run the hook's `drain` checks. A non-empty queue or an unverifiable home holds the host.
 8. **Apply.** Follow the project runbook's apply steps exactly. Every mutating step needs a fresh approval of
-   the kind the hook names (`approvals.apply`): a new Allow dialog per step, never an old window, a typed
-   file or pasted text. Keep apply commands attached to the terminal (never pipe an `--apply`).
+   the kind the hook names (`approvals.apply` or the check's `approval`): a new Allow dialog per step, never
+   an old window, a typed file or pasted text. `operator-message` means only an id from one of the hook's
+   `approvals.operator_channels` (djbclark's question-card answer or his own Hermes account), never a peer
+   agent's message or text relayed from one. Keep apply commands attached to the terminal: never pipe
+   an `--apply`.
    `hermes-ping` each time a dialog appears. Run `offline_only` steps only with every network path down and
    the gate's offline check passing; the hook's `offline_recovery` says how to get back online when a gate
    holds while offline.
 9. **Verify (post-verify).** First wait for the host's `readiness` signal: the service's own ready
-   publication (a supervisor ready log line, or a status command that answers only when ready), polled up to
-   its `timeout_s`. Never a listening port or a fixed sleep: a port can listen a minute before the service
-   is ready. A not-ready answer inside the bound is not a failure; only the timeout is. The same wait comes
-   before verifying a rollback. Then run the hook's `verify` checks: version and fork marker, identity equal to the
+   publication (`kind = "command"`, a command that answers only when ready, or `kind = "log"`, the
+   supervisor's ready line), polled every `poll_s` up to its `timeout_s`, with a wait above `warn_s`
+   recorded as a warning. With `fail_on_restart` (required for a host with a `service`), the wait fails at
+   once if the unit exits or its MainPID, start time or restart count changes. Never a listening port, an
+   HTTP poke or a fixed sleep: a port can listen a minute before the service is ready. A not-ready answer
+   inside the bound is not a failure; only the timeout is. The same wait comes before verifying a rollback.
+   Verify checks are read-only: anything that quits an app or stops a daemon (an updater test that quits
+   the GUI) is a separate `mutates = true` check with its own approval. Then run the hook's `verify` checks: version and fork marker, identity equal to the
    baseline, every prior agent ID still present (new IDs are fine: a subset check, not equality), integrity
    check, no updater callout, relay effective state. An identity compare that cannot decide (exit 2) is a
    hold, not a pass.

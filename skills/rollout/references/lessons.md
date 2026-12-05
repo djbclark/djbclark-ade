@@ -69,7 +69,12 @@ project-specific ones go to the project's own `lessons` file (hook field).
    "Worker ready" only at +62 s. The rollback to the previous build then hit the same `DAEMON_NOT_READY`.
    **Rule:** post-install and post-rollback verification first wait for the service's own readiness
    publication, bounded by the hook's `readiness.timeout_s` (required per host, validator check); never a
-   port-listen probe or a fixed sleep; only a timeout past the bound counts as a failed check.
+   port-listen probe or a fixed sleep; only a timeout past the bound counts as a failed check. The fix in
+   FLEET rev 37 (`fork10_wait_ready.py`) polls every 5 s for the live supervisor's PID, listener and server id
+   in `paseo.pid`, warns above 120 s, gives up at 300 s, and fails at once if systemd reports the unit stopped
+   or its MainPID, start time or NRestarts changed: a log line alone cannot see a crash loop that logged
+   "ready" once. Hence `readiness.fail_on_restart = true` for any host with a `service`. Quitting a Mac GUI
+   also stops its daemon (C7), so a verify step never quits it: that is a mutating check with its own dialog.
 
 ## B. Smaller fork 10 findings worth keeping
 

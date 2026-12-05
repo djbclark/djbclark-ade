@@ -48,7 +48,7 @@ role = "remote"
 order = 1
 data_root = "/var/lib/demo"
 rollback_copy = "previous deploy ref"
-readiness = { log = "journalctl -u demo.service", log_pattern = "ready", timeout_s = 120 }
+readiness = { kind = "log", log = "journalctl -u demo.service", log_pattern = "ready", timeout_s = 120 }
 
 [[hosts]]
 name = "bigmac"
@@ -57,7 +57,7 @@ role = "operator-mac"
 order = 2
 data_root = "~/.demo"
 rollback_copy = "~/.local/state/demo-rollback/app"
-readiness = { run = "demo status --ready", timeout_s = 120 }
+readiness = { kind = "command", run = "demo status --ready", timeout_s = 120 }
 offline_window = true
 offline_recovery = "keep the app open and ask the lead"
 
@@ -151,9 +151,12 @@ def test_operator_mac_before_a_remote_host_is_refused(tmp_path):
     assert any("operator's own Mac last" in e for e in errors)
 
 
-def test_order_exception_downgrades_to_a_warning(tmp_path):
+def test_order_exception_with_a_ruling_downgrades_to_a_warning(tmp_path):
     text = MINIMAL.replace('order = 2\ndata_root = "~/.demo"', 'order = 0\ndata_root = "~/.demo"')
     text += '\n[order]\nexception = "the remote host depends on the Mac build"\n'
+    errors = errors_for(tmp_path, text)
+    assert any("missing `ruling`" in e for e in errors) and any("Mac last" in e for e in errors)
+    text += 'ruling = "operator 2026-12-05T22:00:00Z, question card"\n'
     code, result = run_json("--repo", str(write(tmp_path, text).parent.parent))
     assert code == 0, result
     assert any("exception" in w for w in result["warnings"])
@@ -248,7 +251,11 @@ def test_skipped_host_needs_no_checks_and_is_left_out_of_the_order(tmp_path):
 
 
 SERVICE = 'rollback_copy = "previous deploy ref"\n'
-WITH_SERVICE = MINIMAL.replace(SERVICE, SERVICE + 'service = "demo.service"\nkill_mode = "control-group"\n', 1)
+LOG_READY = 'readiness = { kind = "log", log = "journalctl -u demo.service", log_pattern = "ready", timeout_s = 120 }'
+SERVICE_READY = ('readiness = { kind = "command", run = "demo-wait-ready", timeout_s = 300, poll_s = 5, '
+                 'warn_s = 120, fail_on_restart = true }')
+WITH_SERVICE = MINIMAL.replace(SERVICE, SERVICE + 'service = "demo.service"\nkill_mode = "control-group"\n', 1) \
+    .replace(LOG_READY, SERVICE_READY)
 ALLOW = """
 [[quiet.allow]]
 id = "plugin-helper"
@@ -285,28 +292,272 @@ def test_quiet_allow_must_be_narrow(tmp_path, change, expected):
     assert any(expected in e for e in errors), errors
 
 
-READY = 'readiness = { run = "demo status --ready", timeout_s = 120 }'
+BIGMAC_READY = 'readiness = { kind = "command", run = "demo status --ready", timeout_s = 120 }'
+
+
+def with_bigmac_ready(command: str) -> str:
+    return MINIMAL.replace(BIGMAC_READY, f"readiness = {{ kind = \"command\", run = {json.dumps(command)}, "
+                                         "timeout_s = 120 }")
 
 
 @pytest.mark.parametrize("replacement, expected", [
     ("", "`readiness` is required"),
-    ('readiness = { run = "demo status --ready" }', "timeout_s"),
-    ('readiness = { run = "demo status --ready", timeout_s = 0 }', "timeout_s"),
-    ('readiness = { timeout_s = 60 }', "needs `run`"),
-    ('readiness = { log = "demo.log", timeout_s = 60 }', "go together"),
-    ('readiness = { run = "sleep 60", timeout_s = 60 }', "not a port probe or sleep"),
-    ('readiness = { run = "nc -z localhost 6767", timeout_s = 60 }', "not a port probe or sleep"),
-    ('readiness = { run = "lsof -i :6767", timeout_s = 60 }', "not a port probe or sleep"),
+    ('readiness = { kind = "command", run = "demo status --ready" }', "timeout_s"),
+    ('readiness = { kind = "command", run = "demo status --ready", timeout_s = 0 }', "timeout_s"),
+    ('readiness = { run = "demo status --ready", timeout_s = 60 }', "`kind`"),
+    ('readiness = { kind = "port", run = "demo status --ready", timeout_s = 60 }', "`kind`"),
+    ('readiness = { kind = "command", timeout_s = 60 }', "missing `run`"),
+    ('readiness = { kind = "log", log = "demo.log", timeout_s = 60 }', "missing `log_pattern`"),
+    ('readiness = { kind = "command", run = "demo status", log = "x", timeout_s = 60 }', "belongs to kind"),
+    ('readiness = { kind = "command", run = "demo status", timeout_s = 60, poll_s = 60 }', "`poll_s`"),
+    ('readiness = { kind = "command", run = "demo status", timeout_s = 60, warn_s = 90 }', "`warn_s`"),
+    ('readiness = { kind = "command", run = "demo status", timeout_s = 60, fail_on_restart = "yes" }',
+     "fail_on_restart"),
 ])
-def test_readiness_is_the_service_own_signal_with_a_bound(tmp_path, replacement, expected):
-    errors = errors_for(tmp_path, MINIMAL.replace(READY, replacement))
+def test_readiness_is_structured_with_a_bound(tmp_path, replacement, expected):
+    errors = errors_for(tmp_path, MINIMAL.replace(BIGMAC_READY, replacement))
     assert any(expected in e for e in errors), errors
 
 
-def test_paseo_example_waits_for_worker_ready_on_linux():
+@pytest.mark.parametrize("command", [
+    "sleep 60",
+    "/bin/sleep 60",
+    "env FOO=1 timeout 5 sleep 1",
+    "sh -c 'sleep 5 && demo status'",
+    "python3 -c 'import time; time.sleep(60)'",
+    "python3 -c 'from time import sleep; sleep(60)'",
+    "nc -z localhost 6767",
+    "/usr/bin/ncat -z localhost 6767",
+    "lsof -i :6767",
+    "lsof -nP -iTCP:7263 -sTCP:LISTEN",
+    "ss -ltn",
+    "netstat -an | grep 7263",
+    "curl -s http://127.0.0.1:7263/",
+    "wget -qO- http://127.0.0.1:7263/",
+    "bash -c '</dev/tcp/127.0.0.1/7263'",
+    "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 7263))'",
+    "demo status && socat - TCP:127.0.0.1:7263",
+])
+def test_readiness_refuses_port_probes_and_sleeps(tmp_path, command):
+    errors = errors_for(tmp_path, with_bigmac_ready(command))
+    assert any("not a port probe, HTTP poke or sleep" in e for e in errors), errors
+
+
+def test_readiness_refuses_a_log_command_that_sleeps_and_an_unparsable_command(tmp_path):
+    log_sleep = MINIMAL.replace('log = "journalctl -u demo.service"', 'log = "sleep 60; journalctl -u demo"')
+    assert any("not a port probe" in e for e in errors_for(tmp_path, log_sleep))
+    assert any("does not parse" in e for e in errors_for(tmp_path, with_bigmac_ready("demo 'unterminated")))
+
+
+@pytest.mark.parametrize("command", ["demo status --ready", "paseo ls -g --background --json --home ~/.paseo",
+                                     "python3 -I -B kit/wait_ready.py --paseo-home \"$DATA_ROOT\""])
+def test_readiness_accepts_the_service_own_signal(tmp_path, command):
+    assert errors_for(tmp_path, with_bigmac_ready(command)) == []
+
+
+def test_a_service_host_needs_a_command_wait_that_fails_on_restart(tmp_path):
+    assert errors_for(tmp_path, WITH_SERVICE) == []
+    log_wait = WITH_SERVICE.replace(SERVICE_READY, LOG_READY)
+    assert any("fail_on_restart = true" in e for e in errors_for(tmp_path, log_wait))
+    no_restart = WITH_SERVICE.replace(", fail_on_restart = true", "")
+    assert any("fail_on_restart = true" in e for e in errors_for(tmp_path, no_restart))
+
+
+def test_paseo_example_waits_for_rev37_supervisor_publication():
     hosts = {h["name"]: h for h in rc.load(EXAMPLE)["hosts"]}
-    assert hosts["vps-hub"]["readiness"]["log_pattern"] == "Worker ready"
-    assert all("timeout_s" in hosts[n]["readiness"] for n in ("vps-hub", "dann", "vps-primary", "mac", "bigmac"))
+    for name in ("vps-hub", "dann", "vps-primary"):
+        ready = hosts[name]["readiness"]
+        assert ready["kind"] == "command" and "fork10_wait_ready.py" in ready["run"], name
+        assert (ready["timeout_s"], ready["poll_s"], ready["warn_s"]) == (300, 5, 120), name
+        assert ready["fail_on_restart"] is True, name
+    for name in ("mac", "bigmac"):
+        assert hosts[name]["readiness"]["timeout_s"] == 300, name
+
+
+def test_paseo_example_verify_never_quits_or_stops_anything():
+    checks = rc.load(EXAMPLE)["checks"]
+    for check in checks:
+        if check["phase"] in rc.READ_ONLY_PHASES:
+            text = f"{check.get('run', '')} {check.get('describe', '')}".lower()
+            assert "quit the" not in text and "restart" not in text, check["id"]
+    quit_check = next(c for c in checks if c["id"] == "mac-updater-online-quit")
+    assert quit_check["mutates"] is True and quit_check["approval"] == "fresh-dialog"
+    assert quit_check["phase"] not in rc.READ_ONLY_PHASES
+
+
+@pytest.mark.parametrize("phase", ["baseline", "drain", "verify"])
+def test_every_read_only_phase_refuses_a_mutating_check(tmp_path, phase):
+    text = MINIMAL + f'\n[[checks]]\nid = "x"\nphase = "{phase}"\nhosts = ["vps"]\nmutates = true\n' \
+        'approval = "fresh-dialog"\ndescribe = "change something"\non_fail = "hold"\n'
+    assert any(f"a {phase} check must be read-only" in e for e in errors_for(tmp_path, text))
+
+
+@pytest.mark.parametrize("command", ["systemctl restart demo.service", "/bin/launchctl kickstart -k gui/1/demo",
+                                     "osascript -e 'quit app \"Paseo\"'", "pkill -f demo", "kill 1234",
+                                     "sudo systemctl stop demo.service"])
+def test_a_verify_run_that_stops_or_quits_is_refused(tmp_path, command):
+    text = MINIMAL.replace('run = "demo verify"', f"run = {json.dumps(command)}")
+    assert any("stops, starts, kills or quits" in e for e in errors_for(tmp_path, text))
+
+
+@pytest.mark.parametrize("run, expected", [
+    ('CS stop|snapshot --run-dir \\"$RUN\\" --apply', "pipes an --apply"),
+    ('CS rollback --run-dir \\"$RUN\\" [--apply]', "pseudo-syntax"),
+])
+def test_run_is_one_exact_command(tmp_path, run, expected):
+    text = MINIMAL.replace('describe = "restore the snapshot"', f'run = "{run}"')
+    assert any(expected in e for e in errors_for(tmp_path, text))
+
+
+def test_apply_without_mutates_and_approval_without_mutates_are_refused(tmp_path):
+    text = MINIMAL.replace('run = "demo verify"', 'run = "demo swap --apply"')
+    assert any("passes --apply" in e for e in errors_for(tmp_path, text))
+    text = MINIMAL.replace('run = "demo verify"', 'run = "demo verify"\napproval = "fresh-dialog"')
+    assert any("`approval` without mutates" in e for e in errors_for(tmp_path, text))
+
+
+@pytest.mark.parametrize("old, new, key", [
+    ('mutates = true\napproval = "fresh-dialog"', 'mutate = true\napproval = "fresh-dialog"', "mutate"),
+    ("offline_window = true", "offline_window = true\noffline-window = true", "offline-window"),
+    ('run = "demo verify"', 'run = "demo verify"\noffline_ony = true', "offline_ony"),
+    ("schema = 1", "schema = 1\nhook = 1", "hook"),
+    ("auto_lift = true", "auto_lift = true\nautolift = false", "autolift"),
+    ('base = "~/.local/state/demo-rollout"', 'base = "~/x"\nbsae = "~/y"', "bsae"),
+    ("max_age_minutes = 15", "max_age_minutes = 15\nmax_age = 99", "max_age"),
+    ('apply = "fresh-dialog"', 'apply = "fresh-dialog"\nconsole = "none"', "console"),
+    ("timeout_s = 120 }\noffline_window", "timeout_s = 120, failonrestart = true }\noffline_window",
+     "failonrestart"),
+    ('describe = "CI green on the exact SHA"', 'describe = "CI"\nstatus = "done"', "status"),
+])
+def test_unknown_keys_are_refused(tmp_path, old, new, key):
+    errors = errors_for(tmp_path, MINIMAL.replace(old, new, 1))
+    assert any(f"unknown key `{key}`" in e for e in errors), errors
+
+
+def test_typo_mutate_in_verify_no_longer_passes(tmp_path):
+    text = MINIMAL.replace('run = "demo verify"', 'run = "demo verify"\nmutate = true')
+    errors = errors_for(tmp_path, text)
+    assert any("unknown key `mutate` (did you mean `mutates`?)" in e for e in errors), errors
+
+
+def test_unknown_key_in_allow_and_order_is_refused(tmp_path):
+    allow = ALLOW.replace("terminated_by_restart = true", "terminated_by_restart = true\nscope = \"forever\"")
+    assert any("unknown key `scope`" in e for e in errors_for(tmp_path, with_allow(WITH_SERVICE, allow)))
+    text = MINIMAL + '\n[order]\nexception = "x"\nruling = "y"\nreason = "z"\n'
+    assert any("unknown key `reason`" in e for e in errors_for(tmp_path, text))
+
+
+NO_OFFLINE = MINIMAL.replace('offline_window = true\noffline_recovery = "keep the app open and ask the lead"\n', "")
+
+
+@pytest.mark.parametrize("console, ok", [("none", False), ("offline-hosts", False), ("all", True)])
+def test_the_operator_mac_always_needs_console_confirmation(tmp_path, console, ok):
+    text = NO_OFFLINE.replace('console_confirmation = "offline-hosts"', f'console_confirmation = "{console}"')
+    errors = errors_for(tmp_path, text)
+    assert ok == (not any("operator-mac host needs operator console confirmation" in e for e in errors)), errors
+    assert ok == (errors == [])
+
+
+def test_a_local_host_needs_console_confirmation_and_ranks_after_remote(tmp_path):
+    local = '\n[[hosts]]\nname = "mac"\nplatform = "macos"\nrole = "local"\norder = {order}\n' \
+        'data_root = "~/.demo"\nrollback_copy = "copy"\n' \
+        'readiness = { kind = "command", run = "demo status --ready", timeout_s = 120 }\n'
+    base = MINIMAL.replace('order = 2\ndata_root = "~/.demo"', 'order = 5\ndata_root = "~/.demo"')
+    errors = errors_for(tmp_path, base + local.replace("{order}", "3"))
+    assert any("local host needs operator console confirmation" in e for e in errors), errors
+    offline = local + 'offline_window = true\noffline_recovery = "ask the lead"\n'
+    assert errors_for(tmp_path, base + offline.replace("{order}", "3")) == []
+    errors = errors_for(tmp_path, base + offline.replace("{order}", "0"))
+    assert any("mac (local) runs before vps (remote)" in e for e in errors), errors
+
+
+def test_operator_message_needs_operator_channels(tmp_path):
+    text = MINIMAL.replace('override = "dialog"', 'override = "operator-message"')
+    assert any("`operator_channels` must name" in e for e in errors_for(tmp_path, text))
+    peer = text.replace('secrets = ["DEMO_DEPLOY_TOKEN"]',
+                        'secrets = ["DEMO_DEPLOY_TOKEN"]\noperator_channels = ["agent-message"]')
+    assert any("peer agent's message never authenticates" in e for e in errors_for(tmp_path, peer))
+    card = text.replace('secrets = ["DEMO_DEPLOY_TOKEN"]',
+                        'secrets = ["DEMO_DEPLOY_TOKEN"]\noperator_channels = ["question-card"]')
+    assert errors_for(tmp_path, card) == []
+    approval = MINIMAL.replace('approval = "fresh-dialog"', 'approval = "operator-message"')
+    assert any("`operator_channels` must name" in e for e in errors_for(tmp_path, approval))
+
+
+def test_paseo_example_operator_channels_are_operator_only():
+    approvals = rc.load(EXAMPLE)["approvals"]
+    assert approvals["operator_channels"] == ["question-card", "operator-hermes"]
+    assert set(approvals["operator_channels"]) <= set(rc.OPERATOR_CHANNELS)
+
+
+@pytest.mark.parametrize("change", [
+    ('hosts = ["vps"]', 'hosts = ["any"]'),
+    ('hosts = ["vps"]', 'hosts = ["ALL"]'),
+    ('process = "codex app-server"', 'process = "codex.+"'),
+    ('process = "codex app-server"', 'process = "^codex"'),
+    ('process = "codex app-server"', 'process = "codex app-server\\\\b"'),
+    ('parent = "plugin-process.js"', 'parent = "plugin-process.js|node"'),
+    ('unit = "demo.service"', 'unit = "demo.(service)"'),
+    ('conditions = ["idle", "no agent id"]', 'conditions = ["*", "no agent id"]'),
+    ('conditions = ["idle", "no agent id"]', 'conditions = ["idle", "any"]'),
+])
+def test_quiet_allow_refuses_wildcards_and_patterns(tmp_path, change):
+    errors = errors_for(tmp_path, with_allow(WITH_SERVICE, ALLOW.replace(*change)))
+    assert any("wildcards and patterns are not allowed" in e for e in errors), errors
+
+
+def test_quiet_allow_ids_are_unique_and_expires_is_a_date(tmp_path):
+    errors = errors_for(tmp_path, with_allow(WITH_SERVICE, ALLOW + ALLOW))
+    assert any("quiet.allow[1]: duplicate id" in e for e in errors), errors
+    dated = ALLOW.replace("terminated_by_restart = true", "terminated_by_restart = true\nexpires = 2027-01-31")
+    assert errors_for(tmp_path, with_allow(WITH_SERVICE, dated)) == []
+    vague = ALLOW.replace("terminated_by_restart = true", 'terminated_by_restart = true\nexpires = "soon"')
+    assert any("`expires`" in e for e in errors_for(tmp_path, with_allow(WITH_SERVICE, vague)))
+
+
+def test_quiet_allow_hosts_that_are_not_strings_do_not_crash(tmp_path):
+    errors = errors_for(tmp_path, with_allow(WITH_SERVICE, ALLOW.replace('hosts = ["vps"]', "hosts = [{a = 1}]")))
+    assert any("`hosts` must be a list of non-empty strings" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("listing", ['["env", "paseo", "ls", "-g", "--json"]',
+                                     '["sh", "-c", "paseo ls -g --json"]',
+                                     '["/usr/local/bin/paseo", "ls", "-g", "--json"]'])
+def test_a_wrapped_paseo_listing_still_needs_background(tmp_path, listing):
+    text = MINIMAL.replace('listing = ["paseo", "ls", "-g", "--background", "--json"]', f"listing = {listing}")
+    assert any("--background" in e for e in errors_for(tmp_path, text))
+
+
+TOKEN = "ghp_" + "A" * 36
+
+
+@pytest.mark.parametrize("old, new", [
+    ('name = "vps"', f'name = "{TOKEN}"'),
+    ('id = "verify"', f'id = "{TOKEN}"'),
+    ('base = "~/.local/state/demo-rollout"', f'base = "~/x"\n{TOKEN} = "y"'),
+    ("schema = 1", f'schema = 1\n{TOKEN} = "y"'),
+])
+def test_a_credential_in_a_name_or_key_is_never_echoed(tmp_path, old, new):
+    code, result = run_json("--repo", str(write(tmp_path, MINIMAL.replace(old, new, 1)).parent.parent))
+    assert code == 1
+    assert result["order"] == []
+    assert any("looks like a credential" in e for e in result["errors"])
+    assert TOKEN not in json.dumps(result)
+
+
+def test_invalid_utf8_and_deep_nesting_are_exit_2_with_json(tmp_path):
+    path = write(tmp_path, "")
+    path.write_bytes(b'schema = 1\nproject = "\xff\xfe"\n')
+    code, result = run_json("--repo", str(tmp_path))
+    assert code == 2 and result["ok"] is False
+    path.write_text("x = " + "[" * 5000 + "]" * 5000 + "\n")
+    code, result = run_json("--repo", str(tmp_path))
+    assert code == 2 and result["ok"] is False
+
+
+def test_main_survives_without_a_docstring(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc, "__doc__", None)
+    assert rc.main(["--repo", str(write(tmp_path, MINIMAL).parent.parent)]) == 0
 
 
 def test_service_without_kill_mode_is_refused(tmp_path):
@@ -314,11 +565,18 @@ def test_service_without_kill_mode_is_refused(tmp_path):
     assert any("kill_mode" in e for e in errors)
 
 
-def test_paseo_example_allow_is_linux_only():
+def test_paseo_example_allow_is_exactly_the_ruling():
     data = rc.load(EXAMPLE)
     (allow,) = data["quiet"]["allow"]
+    assert set(allow) == {"id", "hosts", "process", "parent", "unit", "conditions", "terminated_by_restart",
+                          "ruling"}
     assert allow["hosts"] == ["vps-hub", "dann", "vps-primary"]
+    assert allow["process"] == "codex app-server"
     assert allow["unit"] == "paseo.service" and allow["parent"] == "plugin-process.js"
+    assert allow["conditions"] == ["idle", "no open rollout JSONL",
+                                   "no Paseo agent or session id in its environment", "socket stdio, no tty"]
+    assert allow["terminated_by_restart"] is True
+    assert "2026-12-05T22:21:26Z" in allow["ruling"] and "9989e1d7-833d-47d1-91c9-154ea4c9060b" in allow["ruling"]
 
 
 def test_docs_full_example_is_valid(tmp_path):

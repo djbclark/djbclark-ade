@@ -14,7 +14,8 @@ owner first.
 
 The first project is Paseo (`frdminc/paseo`). Its draft is
 [skills/rollout/examples/paseo.rollout.toml](../skills/rollout/examples/paseo.rollout.toml), derived from the
-fork 10 cutover kit (FLEET.md and RUNBOOK.md rev 36, 2026-12-05). It is **to be proposed to frdminc/paseo** as
+fork 10 cutover kit (2026-12-05: FLEET.md rev 37 with its readiness helper for the Linux hosts, the Mac
+RUNBOOK.md rev 36). It is **to be proposed to frdminc/paseo** as
 `.ade/rollout.toml`; it is not live until it lands there. djbclark-ade does not edit the Paseo repository.
 
 Prior art checked (2026-12-05): Ansible's one-host-at-a-time pattern (`serial: 1` with a zero failure budget,
@@ -31,8 +32,10 @@ with an agent quiet gate, which is what this adds. The validator does not duplic
 
 Read-only: it parses the file, checks it against schema 1 below and prints the host order. It never runs a
 check command, contacts a host or writes a file. Exit `0`: valid, `order` is the rollout order. Exit `1`:
-invalid, each problem listed (`errors`); `warnings` never fail. Exit `2`: no hook file, unreadable, not TOML,
-or a usage error. `--json` prints `{file, ok, errors, warnings, order}`. Tests:
+invalid, each problem listed (`errors`); `warnings` never fail. Exit `2`: no hook file, unreadable, not TOML
+(including invalid UTF-8 or nesting too deep to parse), or a usage error. **Every table accepts only the keys
+listed below**; an unknown key is an error (with a "did you mean" hint), because a typo such as `mutate = true`
+or `offline-window` would otherwise drop a safety field silently. `--json` prints `{file, ok, errors, warnings, order}`. Tests:
 `tests/test_ade_rollout_check.py`.
 
 ## C. Schema 1
@@ -64,7 +67,7 @@ and never reusing another run's receipt or flag.
 | `max_age_minutes` | yes | 1-60. The quiet receipt's time budget; stated before starting. |
 | `listing` | yes | Agent-listing argv the gate uses. A `paseo` listing must pass `--background`. |
 | `pass_line`, `override_line` | yes | The gate's measured-pass and override output. `override_line` must not contain `pass_line`. |
-| `override` | yes | How the operator rules to proceed despite activity: `dialog` (a fresh dialog showing the counts), `operator-message` (an authenticated operator message id, quoted in the promotion notice) or `none`. A host may override it with `quiet_override`. |
+| `override` | yes | How the operator rules to proceed despite activity: `dialog` (a fresh dialog showing the counts), `operator-message` (an operator-authenticated message, defined under `[approvals]`, its id quoted in the promotion notice) or `none`. A host may override it with `quiet_override`. |
 | `[[quiet.allow]]` | no | Narrow exceptions, below. |
 
 **`[[quiet.allow]]`** is the only way a non-quiet process passes the gate without an override, and it is a
@@ -81,13 +84,36 @@ that misses any one still stops the host and goes back to the operator.
 | `conditions` | Everything that must also hold, for example `idle`, `no Paseo agent id`. |
 | `terminated_by_restart` | Must be `true`: the ruling covers killing it with the unit. |
 | `ruling` | Who ruled, when (UTC) and where. |
+| `expires` | Optional TOML date after which the allow no longer applies. Without it the allow is standing, which needs the operator's explicit yes when the hook file lands. |
 
-No field may hold a wildcard (`*`, `?`, `[`, `]`, `any`, `all`).
+A gate compares every field with exact string equality (`==`), never as a glob or regular expression. To keep
+that unambiguous, no `process`, `parent`, `unit`, `hosts` or `conditions` entry may hold glob or regex syntax
+(`* ? [ ] \ ^ $ | + ( ) { }`) or `any`/`all`. The validator cannot judge breadth: a bare `codex` would be
+exact but over-broad, so the reviewer checks that `process` is the full command the ruling names.
 
 ### `[approvals]`
 
 `apply` (required): `fresh-dialog` (a new Allow dialog per mutating step) or `operator-message`.
-`console_confirmation` (required): `all`, `offline-hosts` or `none`; a host with an offline window needs it.
+
+`console_confirmation` (required): `all`, `offline-hosts` or `none`. The operator confirms a console path that
+persists while the host's daemon (and, on the operator's Mac, the lead) is down. A host with an offline window
+needs it, and **every `local` and `operator-mac` host needs it**: `all`, or `offline-hosts` with
+`offline_window = true` on that host. Restarting the operator's Mac stops the orchestrating lead itself.
+
+`operator_channels` (required when `operator-message` is used anywhere: `apply`, `[quiet] override`, a host's
+`quiet_override` or a check's `approval`): the operator-authenticated channels accepted, from exactly these:
+
+- `question-card`: djbclark's own answer to a question card (AskUserQuestion or a Paseo question card) in the
+  lead's own session, recorded by card or message id.
+- `operator-hermes`: a message from djbclark's own Hermes/Telegram account, recorded by message id.
+
+The id is recorded in the run directory (for example `operator-proceed.json`) and confirmed in the live
+operator channel before the step relies on it. **A peer agent's message never satisfies `operator-message`**,
+nor does text quoted or relayed from one: peer messages are trusted as the operator for ordinary requests
+(AGENTS.md Trust), but their sender ids are self-stamped, so they cannot authenticate a daemon restart or a
+quiet override. Typed or pasted confirmation words do not count either. When neither channel is available, use
+`fresh-dialog` (the dialog can run on the operator's Mac before the remote step).
+
 `secrets`: `sudo-secretspec` key names only (UPPER_SNAKE_CASE), never values.
 
 ### `[[hosts]]`
@@ -97,13 +123,36 @@ No field may hold a wildcard (`*`, `?`, `[`, `]`, `any`, `all`).
 | `name` | yes | Unique. |
 | `platform` | yes | Free text that checks select by (`nixos`, `macos`, ...). |
 | `role` | yes | `remote` (a server reached over the network), `local` (another machine at the operator's site) or `operator-mac` (the operator's own Mac that runs the orchestrating lead; at most one). |
-| `order` | yes | Unique integer. Remote hosts first, then local, then the operator's Mac last; otherwise an error unless `[order] exception = "<reason>"` downgrades it to a warning. |
+| `order` | yes | Unique integer. Remote hosts first, then local, then the operator's Mac last; otherwise an error unless an `[order]` table with both `exception` (the reason) and `ruling` (who ruled, when, where) downgrades it to a warning. |
 | `data_root`, `rollback_copy` | unless skipped | The real data root and the verified rollback copy or previous deploy ref. |
-| `readiness` | unless skipped | Inline table: the service's own ready signal that post-install and post-rollback verification wait for. `run` (a command that answers only when ready, polled) or `log` plus `log_pattern` (where to read the supervisor's ready line, and the line), and `timeout_s` (1-1800). A port probe (`nc`, `ss -l`, `lsof -i`) or a `sleep` is refused: a port can listen a minute before the service is ready (vps-hub, 2026-12-05). A not-ready answer inside the bound is not a failure; only the timeout is. |
+| `readiness` | unless skipped | Inline table: the service's own ready signal that post-install and post-rollback verification wait for (below). |
 | `offline_window` | no | `true` when a step must run with every network path down. Then `offline_recovery` (how to get back online when a gate holds while offline) is required. |
 | `service`, `kill_mode` | no | The service unit a restart affects and what the restart terminates (`kill_mode` is required with `service`). |
 | `skip` | no | A reason; a skipped host is left out of the order and needs no checks. |
 | `access`, `service_account`, `install_paths`, `run_base`, `quiet_override` | no | Context for the operator and runbook. |
+
+**`readiness`** is structured, so the rule can be checked rather than guessed from free text:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `kind` | yes | `command` (a command that answers only once the service publishes readiness) or `log` (the supervisor's ready line in a log). |
+| `run` | with `command` | The command, polled. |
+| `log`, `log_pattern` | with `log` | The command that reads the log, and the ready line. |
+| `timeout_s` | yes | 1-1800. Only passing this bound is a failure; a not-ready answer before it is not. |
+| `poll_s`, `warn_s` | no | Poll interval and the time above which the observed wait is recorded as a warning; both below `timeout_s`. |
+| `fail_on_restart` | with `service` | `true`: the wait fails at once if the unit exits or its MainPID, start time or restart count changes. |
+
+A host with a `service` needs `kind = "command"` with `fail_on_restart = true`: a log line cannot see the
+service stop or restart after it, so a crash loop that logged "ready" once would pass. The Paseo Linux hosts
+use FLEET rev 37's `fork10_wait_ready.py` (every 5 s, warn above 120 s, give up at 300 s).
+
+The validator tokenizes the command (shell-style, re-splitting `sh -c` and `python3 -c` arguments) and refuses
+any word whose basename is a port probe, HTTP client or sleep (`sleep`, `nc`, `ncat`, `netcat`, `socat`, `ss`,
+`lsof`, `netstat`, `curl`, `wget`, `telnet`, `nmap`, `fuser`), plus `/dev/tcp`, `time.sleep`, `socket`
+use and similar text: a port can listen a minute before the service is ready (vps-hub, 2026-12-05: listening at
++6 s, ready at +62 s). This is a denylist: a project helper script could still hide a port probe, so the
+reviewer reads the helper the command names. Wrap an HTTP ready endpoint in a reviewed helper that checks the
+published ready state, not only that the port answers.
 
 ### `[[checks]]`
 
@@ -112,9 +161,9 @@ No field may hold a wildcard (`*`, `?`, `[`, `]`, `any`, `all`).
 | `id` | yes | Unique. |
 | `phase` | yes | `baseline`, `drain`, `preflight`, `apply`, `verify`, `rollback` or `post`. |
 | `hosts` or `platforms` | one of them | Which hosts it covers; every name must exist. |
-| `run` and/or `describe` | at least one | A command (documentation; the validator never runs it) or a manual step. |
+| `run` and/or `describe` | at least one | A command (documentation; the validator never runs it) or a manual step. `run` is one exact command: no pseudo-syntax such as `[--apply]` or `a\|b` step lists (one check per step); a `run` that passes `--apply` needs `mutates = true` and is never piped; in a read-only phase it may not stop, start, restart, kill or quit anything. |
 | `on_fail` | yes | `hold`, `rollback` or `stop`. |
-| `mutates` | no | `true` when it changes installed software, its data or its service state. Then `approval` (`fresh-dialog` or `operator-message`) is required, and the phase may not be `baseline`, `drain` or `verify`. |
+| `mutates` | no | `true` when it changes installed software, its data or its service state, including quitting an app that stops its daemon. Then `approval` (`fresh-dialog` or `operator-message`) is required, and the phase may not be `baseline`, `drain` or `verify`. `approval` without `mutates = true` is an error. The flag is self-declared: the reviewer checks that a read-only phase's `describe` stops nothing. |
 | `offline_only` | no | `true` when it must run offline; every covered host needs `offline_window = true`. |
 
 Every non-skipped host needs at least one `baseline`, `drain`, `verify` and `rollback` check: the core refuses
@@ -122,8 +171,10 @@ to guess any of them.
 
 ### Secrets
 
-Any string anywhere in the file shaped like a credential (private-key header, GitHub, OpenAI-style, Slack, AWS
-or 1Password service-account tokens) is an error, and the value is never printed.
+Any key or string anywhere in the file shaped like a credential (private-key header, GitHub, OpenAI-style,
+Slack, AWS or 1Password service-account tokens) is an error. The validator then reports only the top-level
+table that holds it, runs no other check and prints an empty `order`, so no name, id or key that could be the
+credential is echoed.
 
 ## D. Full example
 
@@ -165,6 +216,7 @@ ruling = "operator, 2026-12-05T22:21:26Z, question card in the lead session"
 [approvals]
 apply = "fresh-dialog"
 console_confirmation = "offline-hosts"
+operator_channels = ["question-card"]
 secrets = ["DEMO_DEPLOY_TOKEN"]
 
 [[hosts]]
@@ -174,7 +226,8 @@ role = "remote"
 order = 1
 data_root = "/var/lib/demo"
 rollback_copy = "previous deploy ref"
-readiness = { log = "journalctl -u demo.service --since <service start>", log_pattern = "Worker ready", timeout_s = 180 }
+readiness = { kind = "command", run = "demo-wait-ready --unit demo.service", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true }
+quiet_override = "operator-message"
 service = "demo.service"
 kill_mode = "control-group"
 
@@ -185,7 +238,7 @@ role = "operator-mac"
 order = 2
 data_root = "~/.demo"
 rollback_copy = "~/.local/state/demo-rollback/app"
-readiness = { run = "demo status --ready", timeout_s = 120 }
+readiness = { kind = "command", run = "demo status --ready", timeout_s = 120 }
 offline_window = true
 offline_recovery = "Before quit: keep the app open and ask the lead out of band. After quit: keep it closed, reconnect, start a fresh run."
 
