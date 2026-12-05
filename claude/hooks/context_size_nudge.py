@@ -588,12 +588,134 @@ def model_window(model):
     return DEFAULT_MODEL_WINDOW if "haiku" in name else None
 
 
-def compaction_wall(settings=None, model=None):
+# 2026-12-05 (issue 1301): the per-session exception path. The standing window is 300k for every model
+# (ade-settings-apply pins each per-model "auto"); a session whose work justifies more asks with
+# `bin/ade-context-window-exception request`, the operator approves, and `grant` records it in this append-only
+# ledger (one JSON object per line: request / grant / revoke events, each with the reason). compaction_wall
+# honours an ACTIVE grant for the session id, but only where the window cannot be observed from here (adversary
+# review of 34721ca9, M2): Claude Code's precedence is env > --autocompact > modelSettings > top-level, so
+#   launch-flag  honoured by the hook and context-watch (an argv flag, invisible to both; it beats modelSettings);
+#   env          honoured by context-watch only (`session_env_visible=False`): the hook IS a child of the session and
+#                already reads the real CLAUDE_CODE_AUTO_COMPACT_WINDOW itself, so a ledger claim adds nothing there;
+#   autocompact  a record only: `/autocompact N` is saved per model in settings.json, which both tools already read, so
+#                the real window is the saved number and the ledger entry must never override it (an undone
+#                `/autocompact 300k` with a still-active grant would otherwise leave the nudges 500k too late).
+# The reader fails safe: any unreadable, oversized, malformed or non-finite entry is skipped, never raised.
+EXCEPTIONS_PATH = Path.home() / ".claude" / "state" / "context-window-exceptions.jsonl"
+EXCEPTION_MIN_WINDOW = 100_000   # Claude Code's own floor for autoCompactWindow
+EXCEPTION_MAX_WINDOW = 1_000_000
+EXCEPTION_DEFAULT_TTL = 48 * 3600
+EXCEPTION_MAX_TTL = 168 * 3600   # a grant that outlives its own ts by more than this is junk
+EXCEPTION_APPLIED_VIA = ("autocompact", "launch-flag", "env")
+EXCEPTION_LEDGER_TAIL = 1 << 20  # only the last 1 MiB is read (the newest events are last)
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == value and value not in (float("inf"), float("-inf")))
+
+
+def read_exception_ledger(path=None):
+    """Every well-formed event of the exceptions ledger (a list of dicts; anything wrong with the file: []).
+
+    Opened O_NOFOLLOW | O_NONBLOCK and read only when it is a regular file, at most the last EXCEPTION_LEDGER_TAIL bytes
+    (a FIFO, device or symlink, or a huge file, cannot stall the hook's 2 s budget). A line that is not a JSON object with a
+    string id, a known event and a finite numeric ts is skipped; no exception leaves this function."""
+    try:
+        fd = os.open(path or EXCEPTIONS_PATH, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError, TypeError):
+        return []
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return []
+        offset = max(0, info.st_size - EXCEPTION_LEDGER_TAIL)
+        os.lseek(fd, offset, os.SEEK_SET)
+        raw = os.read(fd, EXCEPTION_LEDGER_TAIL)
+        text = raw.decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return []
+    finally:
+        os.close(fd)
+    lines = text.splitlines()
+    if offset:
+        lines = lines[1:]  # the first line of a tail read is cut
+    events = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError, MemoryError):
+            continue
+        if (isinstance(event, dict) and isinstance(event.get("id"), str)
+                and event.get("event") in ("request", "grant", "revoke") and _finite_number(event.get("ts"))):
+            events.append(event)
+    return events
+
+
+def active_exception(session, events=None, now=None, session_env_visible=True, include_record_only=False):
+    """The newest active grant for `session` as a dict (id, window, reason, expires, applied_via), else None. Never raises.
+
+    Active: the id's latest event is a grant (a later revoke ends it), `applied_via` is a way the hook or context-watch
+    cannot see for themselves (launch-flag always; env only when `session_env_visible` is False, i.e. for context-watch:
+    the hook reads its own env; autocompact never, see the block comment above), the window is a whole number in
+    EXCEPTION_MIN_WINDOW..EXCEPTION_MAX_WINDOW, and `expires` is finite, ahead of `now`, and at most EXCEPTION_MAX_TTL
+    after the grant's own ts. A grant that names a different session, or has no prior request for its id, never counts."""
+    try:
+        return _active_exception(session, events, now, session_env_visible, include_record_only)
+    except Exception:
+        return None
+
+
+def _active_exception(session, events, now, session_env_visible, include_record_only):
+    if not isinstance(session, str) or not session:
+        return None
+    events = read_exception_ledger() if events is None else events
+    now = time.time() if now is None else now
+    honoured = ("launch-flag",) if session_env_visible else ("launch-flag", "env")
+    if include_record_only:  # the CLI's own listing: an `autocompact` grant is shown as active but never sets a wall
+        honoured += ("autocompact",)
+    requested, latest = {}, {}
+    for event in events:
+        eid = event["id"]
+        if event["event"] == "request":
+            requested.setdefault(eid, event.get("session"))
+        else:
+            latest[eid] = event
+    best = None
+    for eid, event in latest.items():
+        if event["event"] != "grant" or requested.get(eid) != session or event.get("session") != session:
+            continue
+        window, expires, ts = event.get("window"), event.get("expires"), event.get("ts")
+        if (event.get("applied_via") not in honoured
+                or isinstance(window, bool) or not isinstance(window, int)
+                or not EXCEPTION_MIN_WINDOW <= window <= EXCEPTION_MAX_WINDOW
+                or not _finite_number(expires) or not _finite_number(ts)
+                or expires <= now or not 0 < expires - ts <= EXCEPTION_MAX_TTL):
+            continue
+        if best is None or ts >= best["ts"]:
+            best = event
+    return best
+
+
+def _exception_note(session_id, wall):
+    """One line for the hard tier: how to ask for a larger window, and that only the operator grants it."""
+    return (
+        f"If a larger window is justified for this session's work, request one (never grant it yourself; the operator "
+        f"approves, then applies it with /autocompact or a launch flag): bin/ade-context-window-exception request "
+        f"--session {session_id} --window <tokens> --reason \"<why>\" (now {wall + AUTO_COMPACT_BUFFER:,}; "
+        f"docs/context-hygiene.md section 2)."
+    )
+
+
+def compaction_wall(settings=None, model=None, session=None, session_env_visible=True):
     """Tokens at which Claude Code auto-compacts this session: its window minus AUTO_COMPACT_BUFFER.
 
     Window = min(the configured window, the model's window). Configured: CLAUDE_CODE_AUTO_COMPACT_WINDOW of this
-    process (the hook is a child of the session, so it is the session's own), else settings
-    `modelSettings[<model>].autoCompactWindow`, else `autoCompactWindow`. With none configured: the model window
+    process (the hook is a child of the session, so it is the session's own), else an active operator-approved
+    `launch-flag` exception for `session` (active_exception, 2026-12-05; context-watch passes
+    `session_env_visible=False`, which also honours `env` grants), else settings `modelSettings[<model>].autoCompactWindow`, else
+    `autoCompactWindow`. A `"auto"` value is no configuration here, although Claude Code then uses its own per-model
+    window (~400k on the 1M models): ade-settings-apply pins those to 300k, so none should remain. With none configured: the model window
     when the id names one; else 1M when settings `model` carries `[1m]`; else the AUTO_COMPACT_WINDOW fallback
     (300k, today's 267k wall). Not knowable here, so not read: project-level settings, `--autocompact`, the
     `modelSettings` key format beyond an exact model id, the window of any model but Haiku/`[1m]` ids.
@@ -605,6 +727,9 @@ def compaction_wall(settings=None, model=None):
         configured = _window(int(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "")))
     except ValueError:
         pass
+    if configured is None and session:  # an --autocompact launch flag beats modelSettings in Claude Code
+        granted = active_exception(session, session_env_visible=session_env_visible)
+        configured = _window(granted.get("window")) if granted else None
     per_model = settings.get("modelSettings")
     per_model = per_model.get(model) if isinstance(per_model, dict) and model else None
     if configured is None and isinstance(per_model, dict):
@@ -1286,7 +1411,7 @@ def _check_state(data, event, session_id, transcript_path):
         saved_wall = session_state.get("wall")
         if not (_is_int(saved_wall) and saved_wall > 0):
             try:
-                saved_wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path))
+                saved_wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path), session_id)
             except Exception:
                 saved_wall = AUTO_COMPACT_WALL
         if peak is not None:
@@ -1307,7 +1432,7 @@ def _check_state(data, event, session_id, transcript_path):
     # This session's real wall (settings read once, the model from the transcript tail): every
     # handoff/compact tier below derives from it. Anything unreadable: today's 267k fallback.
     try:
-        wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path))
+        wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path), session_id)
     except Exception:
         wall = AUTO_COMPACT_WALL
     session_state["wall"] = wall
@@ -1367,8 +1492,11 @@ def _check_state(data, event, session_id, transcript_path):
         if level == 1:
             messages.append((_early_message(total, growth), "early"))
         else:
-            messages.append((_ask_message(total, growth, repeat=fired >= 2,
-                                         successor=get_successor(), wall=wall, mode=mode, role=role), "ask"))
+            ask = _ask_message(total, growth, repeat=fired >= 2,
+                               successor=get_successor(), wall=wall, mode=mode, role=role)
+            if not active_exception(session_id):
+                ask += " " + _exception_note(session_id, wall)
+            messages.append((ask, "ask"))
             session_state["last_hard_nudge"] = now
             session_state["hard_repeat_count"] = 0
     elif level >= 2 and fired >= 2:

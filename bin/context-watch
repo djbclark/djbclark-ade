@@ -31,7 +31,8 @@ transcript is read (the hook's limit): an agent whose newest usage block is furt
 Ceiling, per agent: the hook's `compaction_wall` (one copy, imported, 2026-11-21): its compaction window minus
 AUTO_COMPACT_BUFFER (33k). Window = min(configured, model window). Configured: CLAUDE_CODE_AUTO_COMPACT_WINDOW of THIS process
 (assumed to beat settings; the agent's own env is unknowable here; the hook itself, a child of the session, sees the real one),
-else `modelSettings[<model>].autoCompactWindow`, else `autoCompactWindow` of ~/.claude/settings.json (300k -> 267k); `"auto"` or
+else an active operator-approved exception for the session (`bin/ade-context-window-exception`, 2026-12-05: the line ends `· exception`,
+JSON `window_exception` holds its id), else `modelSettings[<model>].autoCompactWindow`, else `autoCompactWindow` of ~/.claude/settings.json (300k -> 267k); `"auto"` or
 no value (or one that is not a whole number in 34k..10M) is no configuration. Model window: 1M for `[1m]` ids, 200k for Haiku (Claude Code caps the
 window at the model's), unknown for any other id. The model is the agent's provider string
 (`claude/<model>`), else the transcript's newest assistant record. Neither configured nor known:
@@ -172,11 +173,12 @@ def nudge_band(tokens, ceiling, growth=None):
     return "ok"
 
 
-def ceiling(settings, model=None):
+def ceiling(settings, model=None, session=None):
     """Tokens at which Claude Code auto-compacts this agent: the hook's compaction_wall (ONE copy, 2026-11-21).
     See there: min(configured window, the model's window) less AUTO_COMPACT_BUFFER, env first, then
-    `modelSettings[<model>]`, then `autoCompactWindow`; nothing known: 300k (267k), as the hook falls back."""
-    return _hook().compaction_wall(settings, model)
+    an active operator-approved exception for the session (2026-12-05), `modelSettings[<model>]`, then `autoCompactWindow`;
+    nothing known: 300k (267k), as the hook falls back."""
+    return _hook().compaction_wall(settings, model, session, session_env_visible=False)
 
 
 def projects_dir():
@@ -272,7 +274,9 @@ def measure(row, transcript, settings, model=None, nudge_state=None):
     row["paseo_window"] = row["paseo_pct"] = None
     if not model and transcript:
         model = hook._last_assistant_model(transcript)
-    limit = row["ceiling"] = ceiling(settings, model)
+    limit = row["ceiling"] = ceiling(settings, model, row.get("session"))
+    granted = hook.active_exception(row.get("session"), session_env_visible=False)
+    row["window_exception"] = granted["id"] if granted else None
     if transcript is None:
         row["status"] = row.get("status") or "no-transcript"
         return row
@@ -366,8 +370,9 @@ def format_row(row):
         band = row.get("nudge_band") or "ok"
         paseo = row.get("paseo_pct")
         paseo_bit = f" · paseo~{round(paseo)}%" if isinstance(paseo, (int, float)) else ""
+        exc_bit = " · exception" if row.get("window_exception") else ""
         return (f"{head} {_k(tokens)}/{_k(limit)} ({round(100 * tokens / limit)}%) "
-                f"{band} · {wall}{paseo_bit}")
+                f"{band} · {wall}{paseo_bit}{exc_bit}")
     return f"{head} compacted" if row["status"] == "compacted" else f"{head} ?"
 
 
