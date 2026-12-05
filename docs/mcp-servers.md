@@ -31,6 +31,16 @@ why, and how to re-enable. This table is otherwise the 2026-08-23 snapshot.
 
 **TUI wiring doctor (2026-11-13; registry cutover 2026-11-25).** `ade-install doctor` / `just install-doctor` prints one `tui/<id>` summary row per current TUI (the `targets` table of [bin/skill-everywhere](../bin/skill-everywhere) is the one roster: claude, codex, pi, hermes, gemini, cursor-agent, grokbot), then detail rows. MCP: each server in [config/mcp-registry.toml](../config/mcp-registry.toml) (also rendered into [mcp-on-demand.md](mcp-on-demand.md) §2.1 via `bin/mcp-registry --md`; checked by `bin/mcp-registry --check`; `config/mcp-clients.toml` was folded into it) × each client in its `expected` map (`user`, `user-lazy`, `on-demand`, `denied`, `absent`, `project:<path>`) is `ok` or a `warn` (`missing`, `wrong-url`, `wrong-command`, `unwrapped`, `wrong-type`, `disabled`, `drift`) with the exact fix, read from `~/.claude.json` + `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json` or `~/.hermes/config.yaml` (key names, commands/args and URLs only — never `env` or secrets; Pi, Gemini and Grok Bot have no checked config and report `unknown`). Skills: `skill-everywhere --check --all` states become ok / missing / dangling / points elsewhere, with `bin/skill-everywhere --all` as the fix. Gaps are advisory (exit 0); only an unreadable registry or client config (or a registry without `skill-everywhere`, or the reverse) fails the run; no client config is ever edited and no fix is ever run (the one subprocess is the read-only `skill-everywhere --check --all`, which may render a temporary Grok Bot copy under `$TMPDIR`).
 
+## ExtraBar on demand (2026-12-05)
+
+`extrabar` (`/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp`, a stdio helper for ExtraBar.app menu-bar control) is **not** in any
+client's user scope any more: it spawned one process per client session (26 alive on bigmac, some over a day old, about 3 load per core)
+for 0 calls in 30 days. Registry state: `expected = on-demand` for claude, codex and cursor-agent (`config/mcp-registry.toml`), and
+`config/mcp-on-demand.toml` carries the command. Attach it for one task with `ade-worker-run --mcp extrabar`, or
+`python3 bin/ade_mcp_on_demand.py snippet extrabar claude --write` / `... codex`. ExtraBar.app stays installed. The Claude desktop extension
+`local.mcpb.appit-studio.extrabar` is an app setting that spawns its own helper per session; the operator disables it in Claude desktop
+(Settings, Extensions, ExtraBar). The Codex template no longer carries `[mcp_servers.extrabar]`.
+
 ## Reality Fabricator on demand (added 2026-11-25)
 
 Attach only when the operator explicitly requests RFab for the task. Use the

@@ -56,7 +56,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `rfab` | stdio `ade-mcp-rfab` (per-session) | — | env `RFAB_API_KEY` (sudo-secretspec) | image-generation, video-generation, game-art, media, sprites | on-demand | on-demand |  |  |
 | `beeper` | local `127.0.0.1:23373/v0/mcp` (app:Beeper Desktop) | in-app | oauth | chat, messaging, discord, signal, whatsapp, telegram, slack, google-messages | user | user | user |  |
 | `warpbuild` | remote `mcp.warpbuild.com/mcp` (remote:warpbuild) | 0 | oauth | ci, github-actions-runners | user | user |  |  |
-| `extrabar` | stdio `/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp` (app:ExtraBar.app) | 5 MB, shared | none | macos-menubar | user | user | user |  |
+| `extrabar` | stdio `/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp` (app:ExtraBar.app) | 5 MB per session | none | macos-menubar | on-demand | on-demand | on-demand |  |
 | `bezalel` | remote `mcp.bezalel.sh/mcp` (remote:bezalel) | 0 | bearer `Authorization`, `MCP_BEZALEL_API_KEY` (sudo-secretspec) | health, finance, cards, email, imessage, chat, memory, skills, computer, sandbox, connectors, photos:app-created-only | denied | user |  | user |
 | `hermes` | local `127.0.0.1:18790/mcp` (launchd:com.djbclark.hermes-mcp-bridge) | shared | none | messaging, telegram, discord, approvals |  | user |  |  |
 | `siyuan` | local `127.0.0.1:6806/mcp` (app:SiYuan) | in-app | none | notes, pkm | denied | user |  | user |
@@ -272,7 +272,7 @@ A shared process is only correct when the server keeps no per-client state:
    trailhq/Graft#584). A shared copy would answer for the wrong repo.
 3. **per-session**: chrome-devtools keeps the selected page and its one CDP connection as server state; two sessions
    on one copy would act on each other's selected tab. Each start also shows Chrome's Allow dialog.
-4. **external-app**: Beeper Desktop, SiYuan, ExtraBar: the app is the server and is already one process.
+4. **external-app**: Beeper Desktop, SiYuan: the app is the server and is already one process. (ExtraBar was listed here until 2026-12-05; its `extrabar-mcp` is a stdio helper, one child per client session, so it is **per-session** and on demand, see 5.4.)
 
 So the 12 GB in 1.2 is in exactly the two servers a single shared process cannot serve. The answer for them is
 *not starting them*, not sharing them.
@@ -282,7 +282,7 @@ So the 12 GB in 1.2 is in exactly the two servers a single shared process cannot
 1. **Trim first (c).** Take `graft` out of `~/.claude.json` and `~/.codex/config.toml` again. That restores the
    2026-10-18 ruling, and the 1.3 drift shows a reconcile writes it back, so the doctor must flag the return (Phase 1).
    Saves ~3.3 GB at today's session count, for 4 calls a month that the `graft` CLI already covers. Disable or remove the
-   zero-call Codex stdio entries (`ghost-os`, `cua-driver`, `cow`, `extrabar`) at the operator's choice; they are small,
+   zero-call Codex stdio entries (`ghost-os`, `cua-driver`, `cow`) at the operator's choice (`extrabar` went on demand 2026-12-05); they are small,
    so this is tidiness, not memory.
 2. **chrome-devtools becomes on-demand (b).** Remove it from user scope in Claude Code and Codex; keep it reachable two
    ways: (i) at launch, a proposed `bin/ade-worker-run --mcp chrome-devtools` flag (or a Paseo provider profile) adds a generated
@@ -640,7 +640,7 @@ footprint column is the one that predicts memory pressure; both are given becaus
 |---|---|---|
 | chrome-devtools-mcp | **On demand** (2b: `--mcp` flag, then lazy wrapper) | chrome-devtools-mcp 1.13.0 `--help` has no HTTP or SSE transport; its flags (`--browserUrl`, `--wsEndpoint`, `--autoConnect`) only say which Chrome it drives. The selected page is process state (5.2). 4 calls in 30 days (2.3) against 4.4 GB footprint |
 | graft mcp | **On demand** (2a: remove from user scope; the CLI covers it) | `graft mcp --help`: "Serve the graph over MCP (stdio)", repository root `[dir]` defaults to the nearest ancestor of the cwd with a `graft/` index, so a shared copy answers for one repo. 3 calls in 30 days against 1.9 GB footprint |
-| extrabar | Unchanged | 3 copies, 6 MB each; the app is the server (5.2 item 4). Not worth a daemon |
+| extrabar | **On demand** (2026-12-05: removed from Claude, Codex and Cursor user scope; startable with `ade-worker-run --mcp extrabar`) | `extrabar-mcp` is a stdio child per client session, not the app: bigmac ran 26 copies, some over a day old, about 3 load per core, for 0 calls in 30 days. Registry `expected = on-demand`; the Claude desktop extension `local.mcpb.appit-studio.extrabar` is an ExtraBar.app setting and stays the operator's |
 | ghost-os, cua-driver, cow, aws-mcp, node_repl (Codex, Cursor) | Unchanged (2d may disable the zero-call ones) | 2-6 MB each |
 | basic-memory, firecrawl, crawl4ai, arxiv, paper-search, hermes | Unchanged: already shared loopback daemons | One process each since 2026-09/10 (section 2.1) |
 | marksman, basedpyright, typescript-language-server + tsserver | **Not shared; guarded and capped** (12.3) | An LSP server holds one workspace's parsed files and open-buffer text per client. Two sessions in one repo (4 of the 8 marksman and 3 of the 7 basedpyright here are in `~/src/djbclark-ade`) would share files on disk but not unsaved buffers, and the protocol has no per-client isolation, so a shared server can show one session another's diagnostics |
