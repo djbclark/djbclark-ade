@@ -233,3 +233,87 @@ def test_wait_ack_unknown_id_and_gh_failure(env):
     mid = sent(tmp_path, e)
     r = relay({**e, "FAKE_API_FAIL": "1"}, "wait-ack", "--msg-id", mid, "--timeout", "0")
     assert r.returncode == 3
+
+
+SECRETS = [
+    "glpat-" + "a1b2c3d4" * 3,
+    "sk_live_" + "a1b2c3d4e5f6",
+    "hf_" + "a1B2c3D4" * 4,
+    "npm_" + "a1B2c3D4" * 4,
+    "123456789:" + "AbCdEfGhIj" * 4,
+    "aws_secret_access_key = " + "wJalrXUtnFEMI/K7MDENG" * 2,
+    '{"api_key": "abcd1234efgh5678"}',
+    "https://user:hunter2pass@example.com/x",
+    "pypi-" + "AgEIcHlwaS5vcmc" * 2,
+]
+PATHS = ["~/kb/raw/book.md", "~/Library/Application Support/x", "~/s/foo", "${HOME}/x", "/users/someone/x",
+         "~root/x", "/Volumes/Backup/x", "/private/tmp/claude-502/x"]
+MARKERS = ["adversary_verdict:v1", "adversary verdict:v1", "ADVERSARY-VERDICT {}", "<!-- adversary-verdict:v1 {} -->"]
+MENTIONS = ["`x`@codex", "&#64;codex", "&#x40;codex", "&commat;codex", "\uff20codex", "a-@codex", "@@codex", "`@codex`"]
+CLEAN = ["Please mark #1273 ready; run the focused tests.", "mail me at a@b.com about the key: value pairs",
+         "version 1.2.3 of the token bucket docs", "see docs/orchestration-practices.md item 10"]
+
+
+@pytest.mark.parametrize("text", SECRETS + PATHS + MARKERS + MENTIONS)
+def test_send_refuses_more_unsafe_shapes(env, text):
+    tmp_path, log, _, _, e = env
+    r = send(tmp_path, e, "context: " + text + "\n")
+    assert r.returncode == 2 and not log.exists(), text
+
+
+@pytest.mark.parametrize("text", CLEAN)
+def test_send_allows_clean_text(env, text):
+    tmp_path, log, _, _, e = env
+    assert send(tmp_path, e, text + "\n").returncode == 0
+
+
+@pytest.mark.parametrize("n", ["0", "-3"])
+def test_non_positive_numbers_are_usage_errors(env, n):
+    tmp_path, log, _, _, e = env
+    msg = tmp_path / "m.md"
+    msg.write_text("hi\n")
+    r = relay(e, "send", "--pr", n, "--repo", "djbclark/r", "--from", SENDER, "--file", str(msg))
+    assert r.returncode == 2 and not log.exists()
+
+
+def test_unwritable_state_dir_is_exit_3_and_posts_nothing(env):
+    tmp_path, log, _, _, e = env
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    r = send(tmp_path, {**e, "ADE_CLOUD_RELAY_STATE": str(blocker / "sub")})
+    assert r.returncode == 3 and not log.exists()
+
+
+def test_missing_gh_shim_is_exit_3_not_a_traceback(env, monkeypatch):
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    tmp_path, log, _, _, e = env
+    spec = spec_from_loader("cloud_relay_mod", SourceFileLoader("cloud_relay_mod", str(SCRIPT)))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "GH", str(tmp_path / "no-such-gh"))
+    for k, v in e.items():
+        monkeypatch.setenv(k, v)
+    msg = tmp_path / "m.md"
+    msg.write_text("hi\n")
+    rc = mod.main(["send", "--pr", "1", "--repo", "djbclark/r", "--from", SENDER, "--file", str(msg)])
+    assert rc == 3
+    assert not [p for p in (tmp_path / "state").iterdir() if p.name.startswith(".body-")]
+
+
+def test_wait_ack_ignores_hidden_and_listed_code_and_unclosed_comment(env):
+    tmp_path, _, _, comments, e = env
+    mid = sent(tmp_path, e)
+    add_comment(comments, 501, f"- ```\n  ack {SENDER} {mid}\n  ```")  # fence inside a list item
+    add_comment(comments, 502, f"hello\n<!-- never closed\nack {SENDER} {mid}\n")  # unclosed comment hides the rest
+    add_comment(comments, 503, f"<details>\nack {SENDER} {mid}\n</details>")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 4
+    add_comment(comments, 504, f"ok\nack {SENDER} {mid}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
+
+
+def test_wait_ack_damaged_record_is_usage_error(env):
+    tmp_path, _, _, _, e = env
+    mid = sent(tmp_path, e)
+    (tmp_path / "state" / f"{mid}.json").write_text("{}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 2
