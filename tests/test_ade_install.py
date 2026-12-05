@@ -2256,3 +2256,46 @@ def test_doctor_missing_pi_extension_fails_and_scoped_doctor_skips_it(tmp_path):
                        runner=lambda argv, cwd: subprocess.CompletedProcess(argv, 0, "", ""),
                        wiring_home=home)
     assert not any(o.id == "pi-extension-paths" for o in obs)
+
+
+@pytest.mark.parametrize(
+    ("system", "platforms", "cls", "expected"),
+    [
+        ("Darwin", ["mac"], "offered", True),
+        ("Linux", ["mac"], "offered", False),
+        ("Linux", ["mac"], "hard", False),
+        ("Linux", ["mac", "linux"], "hard", True),
+        ("Linux", [], "offered", True),
+        ("Darwin", ["linux"], "offered", False),
+    ],
+)
+def test_expected_on_host_honours_platforms(monkeypatch, system, platforms, cls, expected):
+    """A component whose `platforms` excludes this OS is never expected (so never a doctor gap)."""
+    monkeypatch.setattr(ai.platform, "system", lambda: system)
+    row = {"id": "x", "class": cls, "chosen": True, "platforms": platforms}
+    assert ai.expected_on_host(row) is expected
+
+
+def test_absent_platforms_key_is_unrestricted(monkeypatch):
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    assert ai.expected_on_host({"id": "x", "class": "offered", "chosen": True}) is True
+
+
+def test_mac_only_rows_do_not_fail_doctor_on_linux(monkeypatch):
+    """The Rex rows are chosen and mac-only: on Linux they are not probed and not required."""
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    by_id = {c["id"]: c for c in ai.load_catalog(root=REPO).components}
+    for cid in ("rex", "rex-server", "antigravity-cli"):
+        row = by_id[cid]
+        assert row["platforms"] == ["mac"]
+        assert not ai.expected_on_host(row)
+        obs = ai.observe_component(row, root=REPO)
+        assert obs.status == "unchosen"
+        assert "platforms=['mac']" in obs.detail
+    monkeypatch.setattr(ai.platform, "system", lambda: "Darwin")
+    assert ai.expected_on_host(by_id["rex"]) and ai.expected_on_host(by_id["rex-server"])
+    # update-plan is catalog policy only: it still lists the chosen rows on any OS.
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    assert ai.expected_installed(by_id["rex"])
+    plan = {s["id"]: s for s in ai.plan(ai.load_catalog(root=REPO))}
+    assert plan["rex"]["action"] == "skip" and "excludes this machine" in plan["rex"]["reason"]

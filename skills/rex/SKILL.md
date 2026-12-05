@@ -4,10 +4,10 @@ description: Use the rex CLI to manage Rex sessions, open tabs, arrange panes, r
 metadata:
   rex-stub: "2"
 ---
-<!-- Installed by "rex skill setup". Remove it with "rex skill remove". -->
+<!-- Managed by djbclark-ade: edit this file in the repo. Never run "rex skill setup" or "rex skill remove" once it is linked. -->
 
 Run `rex __internal skill` and follow the guide it prints. The guide comes from
 the installed Rex CLI, so it describes the commands available in that version.
 
-If the command fails, the installed Rex version predates the guide. Start with
-`rex whoami --json`, then use `rex --help` and `rex COMMAND --help`.
+If the command fails, the installed Rex version predates the guide. Run
+`rex whoami --json` to see what is installed, then ask the operator how to proceed.
