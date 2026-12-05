@@ -2173,6 +2173,13 @@ class Service:
                            f'{window_exc["id"]}: CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]} '
                            f'(default 300000); it ends with this session, so a further handoff starts at the default '
                            f'unless you request and get another (bin/ade-window-exception).')
+            if window_exc is not None:
+                # Take the single use under the ledger lock BEFORE the launch: a launch that times out or returns a bad
+                # receipt leaves the exception reserved (spent); it is never released, a new request is needed.
+                try:
+                    window_exc = wx.reserve(window_exception, predecessor, token)
+                except (wx.WindowExceptionError, OSError) as exc:
+                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
                 goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()

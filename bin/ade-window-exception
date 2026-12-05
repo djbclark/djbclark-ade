@@ -2,7 +2,7 @@
 """ade-window-exception: request, approve and list per-session context-window exceptions.
 
     ade-window-exception request --window 600000 --reason "whole-corpus read" [--agent ID] [--ttl-hours H]
-    ade-window-exception approve ID     # operator: sudo-ask Allow dialog + Touch ID; records only on success
+    ade-window-exception approve ID     # operator: sudo-ask Allow dialog (a click); records only on success
     ade-window-exception show ID | list
 
 Then `ade-self-session handoff --window-exception ID ...` launches the successor with

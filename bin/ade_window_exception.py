@@ -2,19 +2,26 @@
 
 The default Claude auto-compact window stays 300000 (docs/context-hygiene.md section 2). A session whose work
 really needs more (a long migration, a whole-corpus read) asks for one exception, the operator approves it with a
-fresh sudo-ask Allow dialog plus Touch ID, and `bin/ade-self-session handoff --window-exception ID` launches the
+fresh sudo-ask Allow dialog (a mouse click on Allow; sudo-ask's final step is a NOPASSWD `sudo -k /usr/bin/printf`
+here, so no Touch ID is asked), and `bin/ade-self-session handoff --window-exception ID` launches the
 successor with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<window>` (the env var beats every settings scope, `--autocompact`
 and `/autocompact`: code.claude.com/docs/en/model-config). Nothing in `~/.claude` changes; the exception ends with
 that one session. This module is the ledger and the checks; the launch is `ade_self_session.py`.
 
 Ledger: `<state>/ledger.jsonl`, append-only, one JSON event per line, folded on read:
 
-    requested  id, agent, window, reason, expires_epoch, digest      (first line for an id wins)
+    requested  id, agent, window, reason, expires_epoch, digest      (first valid line for an id wins)
     approved   id, digest, approved_by                                (only after the dialog succeeds)
+    reserved   id, digest, token                                      (a handoff is about to launch: single use is taken here)
     consumed   id, successor                                          (the handoff created the successor)
 
+A `reserved` exception is not usable. It is written under the ledger lock BEFORE the successor launch, so a launch that
+times out, returns a bad receipt or fails to write `consumed` can never be repeated with the same id. A reserved
+exception whose launch failed stays spent (it never goes back to `approved`): the operator files and approves a new
+request. That costs one more dialog and closes the reuse edge for good.
+
 Fail closed: an id with no `approved` line whose digest matches its `requested` line, an expired or already
-consumed one, a different agent, a window outside 300001..1000000, malformed or unreadable ledger lines: no
+consumed or reserved one, a different agent, a window outside 300001..1000000, malformed or unreadable ledger lines: no
 exception, the default window stays. The ledger is a record, not a lock against a same-user agent that edits it
 (the same stated limit as `ade-merge-ready approve-post`); the dialog text shows the operator exactly what is
 approved.
@@ -22,11 +29,13 @@ approved.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -47,7 +56,15 @@ ENV_VAR = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 LABEL = "ade.window_exception"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ID_RE = re.compile(r"wx-[0-9a-f]{12}")
-SUDO_ASK = Path(os.path.expanduser("~")) / ".local" / "bin" / "sudo-ask"
+
+
+def _account_home() -> Path:
+    """The account's home directory from the password database, never `$HOME` (an agent can repoint that), as
+    `bin/ade-merge-ready` `_account_home()` does."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+SUDO_ASK = _account_home() / ".local" / "bin" / "sudo-ask"
 AUTH_TIMEOUT = 700  # sudo-ask waits up to 600 s for a click
 DIALOG_COST_MAX = 620  # sudo-ask cuts its argv display at 700 characters; a cut dialog hides the reason
 
@@ -58,7 +75,7 @@ class WindowExceptionError(Exception):
 
 def state_dir() -> Path:
     raw = os.environ.get(STATE_ENV)
-    return Path(raw) if raw else Path.home() / ".local/state/djbclark-ade/window-exceptions"
+    return Path(raw) if raw else _account_home() / ".local/state/djbclark-ade/window-exceptions"
 
 
 def _ledger_path() -> Path:
@@ -97,20 +114,31 @@ def _digest(agent: str, window: int, reason: str, expires_epoch: int) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def _append(event: dict) -> None:
+@contextlib.contextmanager
+def _locked():
+    """The ledger lock (an exclusive flock on `ledger.lock`), held while a read-check-append is made."""
     d = state_dir()
     d.mkdir(parents=True, mode=0o700, exist_ok=True)
     lock = os.open(d / "ledger.lock", os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        fd = os.open(_ledger_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        yield
     finally:
         os.close(lock)
+
+
+def _append_unlocked(event: dict) -> None:
+    fd = os.open(_ledger_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _append(event: dict) -> None:
+    with _locked():
+        _append_unlocked(event)
 
 
 def _events() -> list[dict]:
@@ -138,10 +166,11 @@ def _events() -> list[dict]:
 
 
 def fold(events: list[dict]) -> dict[str, dict]:
-    """id -> {id, status requested|approved|consumed, agent, window, reason, expires_epoch, successor, ...}.
+    """id -> {id, status requested|approved|reserved|consumed, agent, window, reason, expires_epoch, successor, ...}.
 
-    The first `requested` line for an id wins; `approved` counts only with the matching digest; `consumed` only
-    after an approval."""
+    The first valid `requested` line for an id wins (an invalid first line is skipped, so a later valid one counts);
+    `approved` and `reserved` count only with the matching digest; `reserved` only after an approval; `consumed`
+    only after an approval or a reservation."""
     states: dict[str, dict] = {}
     for ev in events:
         eid = ev["id"]
@@ -163,7 +192,10 @@ def fold(events: list[dict]) -> dict[str, dict]:
             continue
         elif kind == "approved" and cur["status"] == "requested" and ev.get("digest") == cur["digest"]:
             cur.update(status="approved", approved_by=str(ev.get("approved_by", ""))[:80], approved_at=ev.get("ts"))
-        elif kind == "consumed" and cur["status"] == "approved":
+        elif (kind == "reserved" and cur["status"] == "approved" and ev.get("digest") == cur["digest"]
+              and isinstance(ev.get("token"), str)):
+            cur.update(status="reserved", token=ev["token"][:120], reserved_at=ev.get("ts"))
+        elif kind == "consumed" and cur["status"] in ("approved", "reserved"):
             succ = ev.get("successor")
             if isinstance(succ, str) and UUID_RE.fullmatch(succ):
                 cur.update(status="consumed", successor=succ, consumed_at=ev.get("ts"))
@@ -196,8 +228,10 @@ def dialog_text(state: dict) -> str:
     text = (f"ADE context-window exception {state['id']}: agent {state['agent']} may run one successor at "
             f"{state['window']} tokens (default {DEFAULT_WINDOW}) until handoff, valid to "
             f"{_iso(state['expires_epoch'])}. Reason: {state['reason']}")
-    cost = sum(1 if (c.isalnum() and c.isascii()) or c in "._-/" else 2 if c.isascii() else 4 * len(c.encode())
-               for c in text)
+    # sudo-ask's quote_arg wraps the whole argument in single quotes and turns each `'` into `'\''` (4 characters);
+    # it cuts the displayed argv at 700. A cut dialog would hide the reason, so count the worst case here.
+    cost = sum(1 if (c.isalnum() and c.isascii()) or c in "._-/" else 4 if c == "'" else 2 if c.isascii()
+               else 4 * len(c.encode()) for c in text)
     if cost > DIALOG_COST_MAX:
         raise WindowExceptionError("request text is too long for one confirmation dialog; shorten the reason")
     return text
@@ -206,8 +240,6 @@ def dialog_text(state: dict) -> str:
 def _auth_env() -> dict[str, str]:
     """A scrubbed environment for sudo-ask (a bash script: an inherited BASH_ENV, ENV, SHELLOPTS or exported
     function can make it exit 0 before its dialog). Never copy the caller's env."""
-    import pwd
-
     pw = pwd.getpwuid(os.getuid())
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name}
     if os.environ.get("LANG"):
@@ -216,12 +248,14 @@ def _auth_env() -> dict[str, str]:
 
 
 def confirm_with_operator(text: str) -> None:
-    """Fresh Touch ID through `sudo-ask --no-window -k` (an Allow dialog showing `text`, then sudo), else
-    `sudo -k /usr/bin/true`. Raises WindowExceptionError unless it exits 0. Never skipped by a flag or env var."""
-    if SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK):
-        argv = [str(SUDO_ASK), "--no-window", "-k", "/usr/bin/printf", "%s\\n", text]
-    else:
-        argv = ["/usr/bin/sudo", "-k", "/usr/bin/true"]
+    """The operator's fresh confirmation through `sudo-ask --no-window -k`: an Allow dialog showing `text` (a mouse
+    click; the final `sudo -k /usr/bin/printf` is NOPASSWD on this machine, so Touch ID is not asked). Raises
+    WindowExceptionError unless it exits 0. sudo-ask is found through the password database, never `$HOME`, and when
+    it is missing this REFUSES: there is no fallback, because `sudo -k /usr/bin/true` is NOPASSWD here, shows no text
+    and would record an approval nobody gave. Never skipped by a flag or env var."""
+    if not (SUDO_ASK.is_file() and os.access(SUDO_ASK, os.X_OK)):
+        raise WindowExceptionError(f"sudo-ask not found at {SUDO_ASK}: no confirmation dialog possible, nothing approved")
+    argv = [str(SUDO_ASK), "--no-window", "-k", "/usr/bin/printf", "%s\\n", text]
     try:
         p = subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=AUTH_TIMEOUT, env=_auth_env(), check=False)
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -246,11 +280,7 @@ def approve(eid: str, *, confirm=confirm_with_operator, now: float | None = None
     return load()[eid]
 
 
-def resolve_for_handoff(eid, predecessor: str, *, now: float | None = None) -> dict:
-    """The approved, unexpired, unconsumed exception `eid` bound to `predecessor`, else WindowExceptionError."""
-    if not isinstance(eid, str) or not ID_RE.fullmatch(eid):
-        raise WindowExceptionError("window exception id must look like wx-<12 hex>")
-    st = load().get(eid)
+def _check_usable(st, eid: str, predecessor: str, now: float | None) -> dict:
     if st is None:
         raise WindowExceptionError(f"no such window exception: {eid}")
     if st["status"] != "approved":
@@ -263,14 +293,38 @@ def resolve_for_handoff(eid, predecessor: str, *, now: float | None = None) -> d
     return st
 
 
+def resolve_for_handoff(eid, predecessor: str, *, now: float | None = None) -> dict:
+    """The approved, unexpired, unreserved, unconsumed exception `eid` bound to `predecessor`, else WindowExceptionError."""
+    if not isinstance(eid, str) or not ID_RE.fullmatch(eid):
+        raise WindowExceptionError("window exception id must look like wx-<12 hex>")
+    return _check_usable(load().get(eid), eid, predecessor, now)
+
+
+def reserve(eid, predecessor: str, token: str, *, now: float | None = None) -> dict:
+    """Take the single use BEFORE the successor launch: under the ledger lock, re-check that `eid` is still approved,
+    unexpired and for `predecessor`, then append `reserved` (bound to the handoff `token`). A reserved exception is
+    not usable and is never released: a launch that fails afterwards leaves it spent and needs a new request."""
+    if not isinstance(eid, str) or not ID_RE.fullmatch(eid):
+        raise WindowExceptionError("window exception id must look like wx-<12 hex>")
+    if not isinstance(token, str) or not token:
+        raise WindowExceptionError("a handoff token is required to reserve an exception")
+    with _locked():
+        st = _check_usable(fold(_events()).get(eid), eid, predecessor, now)
+        _append_unlocked({"event": "reserved", "id": eid, "ts": _iso(_now() if now is None else now),
+                          "digest": st["digest"], "token": token})
+    return load()[eid]
+
+
 def consume(eid: str, successor: str) -> dict:
-    """Mark `eid` used by the successor the handoff created (single use). The ledger line is the reason/approval record."""
+    """Mark `eid` used by the successor the handoff created (single use). The ledger line is the reason/approval record.
+    Allowed from `reserved` (the handoff path) or `approved`."""
     if not isinstance(successor, str) or not UUID_RE.fullmatch(successor):
         raise WindowExceptionError("successor must be a full agent UUID")
-    st = load().get(eid)
-    if st is None or st["status"] != "approved":
-        raise WindowExceptionError(f"{eid} is not an approved unused exception")
-    _append({"event": "consumed", "id": eid, "ts": _iso(_now()), "successor": successor})
+    with _locked():
+        st = fold(_events()).get(eid)
+        if st is None or st["status"] not in ("approved", "reserved"):
+            raise WindowExceptionError(f"{eid} is not an approved unused exception")
+        _append_unlocked({"event": "consumed", "id": eid, "ts": _iso(_now()), "successor": successor})
     return load()[eid]
 
 
@@ -306,7 +360,7 @@ def main(argv=None) -> int:
     r.add_argument("--reason", required=True)
     r.add_argument("--agent", default=os.environ.get("PASEO_AGENT_ID"), help="default: PASEO_AGENT_ID")
     r.add_argument("--ttl-hours", type=float, default=APPROVAL_TTL_S / 3600)
-    a = sub.add_parser("approve", help="operator approval: opens the sudo-ask dialog (Touch ID); records only on success")
+    a = sub.add_parser("approve", help="operator approval: opens the sudo-ask Allow dialog; records only on success")
     a.add_argument("id")
     s = sub.add_parser("show")
     s.add_argument("id")
@@ -317,7 +371,7 @@ def main(argv=None) -> int:
             st = request(args.agent or "", args.window, args.reason, ttl_s=int(args.ttl_hours * 3600))
             print(json.dumps(st, sort_keys=True))
             print(f"requested {st['id']}: now run `ade-window-exception approve {st['id']}` "
-                  "(the operator confirms with Touch ID), then `ade-self-session handoff --window-exception "
+                  "(the operator clicks Allow in the sudo-ask dialog), then `ade-self-session handoff --window-exception "
                   f"{st['id']} ...`", file=sys.stderr)
         elif args.cmd == "approve":
             print(json.dumps(approve(args.id), sort_keys=True))

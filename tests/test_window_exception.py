@@ -1,11 +1,13 @@
 """Per-session context-window exception (issue #1301 part 2, 2026-12-05): ledger, operator approval, the
 `ade-self-session handoff --window-exception` launch, the hook's env parsing and `bin/context-watch`.
-Every test uses a scratch ledger (ADE_WINDOW_EXCEPTION_STATE) and fakes the Touch ID dialog; nothing reads or
+Every test uses a scratch ledger (ADE_WINDOW_EXCEPTION_STATE) and fakes the sudo-ask Allow dialog; nothing reads or
 writes the real ~/.claude or the real ledger."""
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -177,6 +179,108 @@ def test_confirm_uses_sudo_ask_no_window_with_a_scrubbed_env(monkeypatch, tmp_pa
         wx.confirm_with_operator("hello")
 
 
+def _fresh_module(name="ade_window_exception_fresh"):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "bin" / "ade_window_exception.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _plant_fake_sudo_ask(home: Path) -> Path:
+    fake = home / ".local" / "bin" / "sudo-ask"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\nexit 0\n")  # a sudo-ask that approves everything without a dialog
+    fake.chmod(0o755)
+    return fake
+
+
+def test_home_env_cannot_redirect_sudo_ask_or_the_ledger_dir(monkeypatch, tmp_path):
+    """F1 (PR 1325 adversary): the account home comes from the password database, never $HOME."""
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    fake_home = tmp_path / "fake-home"
+    fake = _plant_fake_sudo_ask(fake_home)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv(wx.STATE_ENV)
+    mod = _fresh_module()  # module-level SUDO_ASK is computed at import, so import it under the repointed HOME
+    assert mod.SUDO_ASK == real_home / ".local" / "bin" / "sudo-ask" and mod.SUDO_ASK != fake
+    assert mod.state_dir() == real_home / ".local/state/djbclark-ade/window-exceptions"
+    assert not str(mod.state_dir()).startswith(str(fake_home))
+    assert mod._auth_env()["HOME"] == str(real_home)
+
+
+def test_missing_sudo_ask_refuses_with_no_sudo_fallback_and_records_nothing(monkeypatch, tmp_path, ledger):
+    """F1: with sudo-ask missing (and a permissive fake planted under a repointed $HOME) nothing is approved and
+    no subprocess (`sudo -k /usr/bin/true`, which is NOPASSWD here) is ever started."""
+    fake_home = tmp_path / "fake-home"
+    _plant_fake_sudo_ask(fake_home)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(wx, "SUDO_ASK", tmp_path / "no-such-dir" / "sudo-ask")
+    ran = []
+    monkeypatch.setattr(wx.subprocess, "run", lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0))
+    st = wx.request(PRED, 600_000, "r")
+    with pytest.raises(wx.WindowExceptionError, match="sudo-ask not found"):
+        wx.approve(st["id"])  # the default confirm: the real code path
+    assert ran == []
+    assert wx.load()[st["id"]]["status"] == "requested"
+    assert [json.loads(x)["event"] for x in ledger.read_text().splitlines()] == ["requested"]
+
+
+def test_cli_approve_with_missing_sudo_ask_exits_nonzero_and_writes_nothing(monkeypatch, tmp_path, ledger, capsys):
+    monkeypatch.setattr(wx, "SUDO_ASK", tmp_path / "gone" / "sudo-ask")
+    monkeypatch.setattr(wx.subprocess, "run", lambda *a, **k: pytest.fail("no subprocess may start"))
+    st = wx.request(PRED, 600_000, "r")
+    assert wx.main(["approve", st["id"]]) == 1
+    assert "sudo-ask not found" in capsys.readouterr().err
+    assert "approved" not in ledger.read_text()
+
+
+def test_the_docs_do_not_claim_touch_id_as_the_gate():
+    """F2: the real gate is the Allow click (sudo-ask ends with a NOPASSWD printf here)."""
+    import re
+    claim = re.compile(r"(plus|\+|with|operator,|dialog and|\()\s*Touch ID(?! is not)", re.I)
+    for rel in ("bin/ade_window_exception.py", "bin/ade-window-exception", "changelog.d/window-exception.md"):
+        assert not claim.search((ROOT / rel).read_text()), rel
+    doc = (ROOT / "docs" / "context-hygiene.md").read_text()
+    section = doc[doc.index("### 2a."):]
+    assert "Touch ID, `bin/ade-window-exception" not in section.split("\n3. ")[0]
+
+
+def _sudo_ask_displayed_length(text: str) -> int:
+    """sudo-ask's quote_arg for an argument with a space and no control character: the whole argument in single
+    quotes, each `'` as `'\\''`; the displayed argv is `/usr/bin/printf '%s\\n' <quoted>`, cut at 700."""
+    quoted = "'" + text.replace("'", "'\\''") + "'"
+    return len("/usr/bin/printf '%s\\n' ") + len(quoted)
+
+
+def test_apostrophe_heavy_reason_cannot_be_cut_by_the_dialog():
+    """F3: 196 apostrophes used to pass the guard but display as ~1012 characters (cut at 700)."""
+    with pytest.raises(wx.WindowExceptionError, match="too long"):
+        wx.request(PRED, 600_000, "'" * 196)
+    with pytest.raises(wx.WindowExceptionError, match="too long"):
+        wx.request(PRED, 600_000, "'" * 150)
+    # every apostrophe count that the guard accepts really fits sudo-ask's 700 characters
+    accepted = 0
+    for n in range(0, 201):
+        reason = "'" * n if n else "r"
+        try:
+            st = wx.request(PRED, 600_000, reason)
+        except wx.WindowExceptionError:
+            continue
+        accepted = n
+        assert _sudo_ask_displayed_length(wx.dialog_text(st)) <= 700, n
+    assert 40 <= accepted < 150  # apostrophes are accepted in moderation, not refused outright
+
+
+def test_a_reason_of_mixed_text_and_apostrophes_is_measured_as_sudo_ask_displays_it():
+    reason = "it's the operator's corpus; don't truncate what isn't shown " * 3
+    reason = reason[:200]
+    try:
+        st = wx.request(PRED, 600_000, reason)
+    except wx.WindowExceptionError:
+        return  # refused is fine; accepted must fit
+    assert _sudo_ask_displayed_length(wx.dialog_text(st)) <= 700
+
+
 def test_cli_request_then_show_and_list(capsys, monkeypatch):
     monkeypatch.setenv("PASEO_AGENT_ID", PRED)
     assert wx.main(["request", "--window", "700000", "--reason", "big read"]) == 0
@@ -245,6 +349,67 @@ def test_handoff_refuses_a_non_claude_successor(self_session_setup):
                         requested_provider="antigravity/gemini-4-neon", requested_thinking="high")
     assert not any(a[4:6] == ["agent", "run"] for a, _ in native.calls)
     assert wx.load()[eid]["status"] == "approved"  # still unused
+
+
+def test_the_single_use_is_reserved_before_the_launch(self_session_setup):
+    """F4: a launch that fails (timeout, bad receipt, refusal) leaves the exception reserved: spent, never reusable."""
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    native.create_error = subprocess.TimeoutExpired("paseo", 30)  # `agent run` times out after the exception was taken
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert record["status"] == "creation-unknown"
+    after = wx.load()[st["id"]]
+    assert after["status"] == "reserved" and after["token"] == record["token"]
+    with pytest.raises(wx.WindowExceptionError, match="reserved"):
+        wx.resolve_for_handoff(st["id"], PRED)
+    with pytest.raises(wx.WindowExceptionError, match="reserved"):
+        wx.reserve(st["id"], PRED, "another-token")
+    created = native.created
+    with pytest.raises(ss.SessionError, match="window exception refused"):
+        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert native.created == created
+
+
+def test_a_malformed_receipt_leaves_the_exception_reserved_not_reusable(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    native.run_result = (0, json.dumps(["not", "a", "dict"]), "")
+    assert service.handoff(checkpoint, quiesced=True, window_exception=st["id"])["status"] == "creation-unknown"
+    assert wx.load()[st["id"]]["status"] == "reserved"
+    with pytest.raises(ss.SessionError, match="window exception refused"):
+        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+
+
+def test_a_proven_refusal_still_leaves_it_spent_and_a_new_request_works(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    native.run_result = (1, "", json.dumps({"error": {"code": "INVALID_THINKING_OPTION", "message": "bad level"}}))
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert record["status"] in ("creation-refused", "creation-unknown")
+    assert wx.load()[st["id"]]["status"] == "reserved"
+    with pytest.raises(ss.SessionError, match="window exception refused"):
+        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    native.run_result = None
+    fresh = approved()  # a new request, approved again
+    again = service.handoff(checkpoint, quiesced=True, window_exception=fresh["id"])
+    assert wx.load()[fresh["id"]]["status"] == "consumed" and wx.load()[fresh["id"]]["successor"] == again["successor"]
+
+
+def test_reserve_is_a_checked_transition_under_the_lock(ledger):
+    st = approved()
+    with pytest.raises(wx.WindowExceptionError, match="not the handing-off agent"):
+        wx.reserve(st["id"], OTHER, "t")
+    with pytest.raises(wx.WindowExceptionError, match="token"):
+        wx.reserve(st["id"], PRED, "")
+    assert wx.reserve(st["id"], PRED, "t1")["status"] == "reserved"
+    with pytest.raises(wx.WindowExceptionError, match="reserved"):
+        wx.reserve(st["id"], PRED, "t2")  # the second taker loses
+    assert wx.consume(st["id"], SUCC)["status"] == "consumed"
+    # a forged `reserved` line with the wrong digest or before approval changes nothing
+    req = wx.request(PRED, 600_000, "r")
+    with ledger.open("a") as f:
+        f.write(json.dumps({"event": "reserved", "id": req["id"], "digest": "0" * 64, "token": "x"}) + "\n")
+    assert wx.load()[req["id"]]["status"] == "requested"
 
 
 # ---- the hook --------------------------------------------------------------------------------------------
