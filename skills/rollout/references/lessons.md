@@ -70,10 +70,13 @@ project-specific ones go to the project's own `lessons` file (hook field).
    **Rule:** post-install and post-rollback verification first wait for the service's own readiness
    publication, bounded by the hook's `readiness.timeout_s` (required per host, validator check); never a
    port-listen probe or a fixed sleep; only a timeout past the bound counts as a failed check. The fix in
-   FLEET rev 37 (`fork10_wait_ready.py`) polls every 5 s for the live supervisor's PID, listener and server id
-   in `paseo.pid`, warns above 120 s, gives up at 300 s, and fails at once if systemd reports the unit stopped
-   or its MainPID, start time or NRestarts changed: a log line alone cannot see a crash loop that logged
-   "ready" once. Hence `readiness.fail_on_restart = true` for any host with a `service`. Quitting a Mac GUI
+   FLEET rev 38 (`fork10_wait_ready.py`, two-phase) records the supervisor with `--capture` as the service user
+   just before activation (separate files for rollout and rollback), then after success polls every 5 s for a
+   NEW supervisor (other PID, later start, NRestarts 0) publishing its own PID, listener and server id in
+   `paseo.pid`, warns above 120 s, gives up at 300 s, and fails at once if systemd reports the unit stopped or
+   the identity changed. Rev 37 took the old supervisor only when the wait started, so a restart that never
+   happened (or a crash loop before the wait) passed. Hence `readiness.fail_on_restart = true` plus the hook's
+   `capture`, `rollback_capture` and `rollback_run` for every host an apply or rollback check activates. Quitting a Mac GUI
    also stops its daemon (C7), so a verify step never quits it: that is a mutating check with its own dialog.
 
 ## B. Smaller fork 10 findings worth keeping

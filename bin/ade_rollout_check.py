@@ -32,7 +32,9 @@ OVERRIDES = ("dialog", "operator-message", "none")
 CONSOLE = ("all", "offline-hosts", "none")
 # The only channels that authenticate an `operator-message` approval or override (docs/rollout.md section C).
 # A peer agent's message is trusted as the operator for ordinary requests, but never authenticates one of these.
-OPERATOR_CHANNELS = ("question-card", "operator-hermes")
+# A Hermes/Telegram message is a notification route only (hermes-ping): the lead can read it only through the
+# Hermes peer, so nothing independent of that peer confirms it, and the channel is not accepted.
+OPERATOR_CHANNELS = ("question-card",)
 READINESS_KINDS = ("command", "log")
 KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 # Shapes of real credentials. A hook file names sudo-secretspec keys only; a match is refused, never printed.
@@ -61,7 +63,8 @@ KEYS = {
     "hosts": {"name", "platform", "role", "order", "access", "service_account", "data_root", "run_base",
               "install_paths", "rollback_copy", "readiness", "quiet_override", "service", "kill_mode", "skip",
               "offline_window", "offline_recovery"},
-    "readiness": {"kind", "run", "log", "log_pattern", "timeout_s", "poll_s", "warn_s", "fail_on_restart"},
+    "readiness": {"kind", "run", "log", "log_pattern", "timeout_s", "poll_s", "warn_s", "fail_on_restart",
+                  "capture", "rollback_capture", "rollback_run"},
     "checks": {"id", "phase", "hosts", "platforms", "run", "describe", "on_fail", "mutates", "offline_only",
                "approval"},
 }
@@ -174,18 +177,43 @@ def command_words(command: str, depth: int = 0) -> list[str] | None:
 
 
 # A readiness wait is the service's own publication, never "something listens" or "time passed".
-NOT_READY_WORDS = {"sleep", "gsleep", "usleep", "nc", "ncat", "netcat", "socat", "ss", "lsof", "netstat", "curl",
-                   "wget", "telnet", "nmap", "fuser"}
-NOT_READY_TEXT = re.compile(r"/dev/(?:tcp|udp)/|\b(?:time|asyncio)\.sleep\b|\bimport\s+socket\b|\bsocket\.|"
-                            r"\bcreate_connection\b|\bsetTimeout\b|\burllib\b|\bhttp\.client\b")
+NOT_READY_WORDS = {"sleep", "gsleep", "usleep", "socat", "ss", "lsof", "netstat", "curl", "wget", "telnet", "nmap",
+                   "fuser", "ping", "ping6", "fping", "http", "https", "xh", "httpie", "wscat", "websocat"}
+NET_TOOL = re.compile(r"^(?:nc|ncat|netcat)(?:\.\w+)*$")  # nc, ncat, nc.openbsd, netcat.traditional
+NOT_READY_TEXT = re.compile(
+    r"/dev/(?:tcp|udp)/|\b(?:time|asyncio)\.sleep\b|\b(?:import|from)\s+(?:socket|requests|httpx|urllib|http)\b|"
+    r"\bsocket\.(?:socket|create_connection|connect|getaddrinfo)\b|\bcreate_connection\b|\bsetTimeout\b|"
+    r"\burllib\b|\bhttp\.client\b|\brequests\.(?:get|post|head|put|request|Session)\b|\bhttpx\.|"
+    r"\b__import__\b|\bnet\.(?:connect|createConnection|Socket)\b|\brequire\(\s*['\"](?:net|http|https)['\"]|"
+    r"\bfetch\(|\bTCPSocket\b|IO::Socket\b|Net::HTTP\b|\s-r\s*socket\b|\bread\s+-t\b|"
+    r"\btail\s+-\w*f\w*\s+/dev/(?:null|zero)")
+# A bare `<name>` in a `run` is a placeholder to a reader and a redirection to a shell: it would read stdin from a
+# file `name` and redirect to a path at the filesystem root. Write an environment variable such as "$KIT" instead.
+PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
 
 
 def not_ready_reason(command: str) -> str | None:
     words = command_words(command)
     if words is None:
         return "does not parse as a command"
-    if NOT_READY_TEXT.search(command) or any(Path(word).name in NOT_READY_WORDS for word in words):
+    names = [Path(word).name for word in words]
+    if NOT_READY_TEXT.search(command) or any(name in NOT_READY_WORDS or NET_TOOL.match(name) for name in names):
         return "must be the service's own ready signal, not a port probe, HTTP poke or sleep"
+    return None
+
+
+def placeholder_reason(command: str) -> str | None:
+    if PLACEHOLDER.search(command):
+        return ("holds a `<placeholder>`, which a shell reads as a redirection; write an environment variable "
+                'such as "$KIT" and document it in the file header')
+    return None
+
+
+def redirect_target(words: list[str]) -> str | None:
+    """The file the last `> FILE` (or `>> FILE`) of a tokenized command writes, if any."""
+    for index in range(len(words) - 2, -1, -1):
+        if words[index] in (">", ">>"):
+            return words[index + 1]
     return None
 
 
@@ -311,8 +339,10 @@ def check_approvals(data: dict[str, Any], report: Report) -> str | None:
     channels = _string_list(approvals, "operator_channels", "[approvals]", report)
     for channel in channels:
         if channel not in OPERATOR_CHANNELS:
+            hint = ("; a Hermes/Telegram message is a notification only, since the lead can read it only through "
+                    "the Hermes peer" if channel == "operator-hermes" else "")
             report.error(f"[approvals]: `operator_channels` takes only {', '.join(OPERATOR_CHANNELS)}; a peer "
-                         "agent's message never authenticates the operator")
+                         f"agent's message never authenticates the operator{hint}")
             break
     if operator_message_used(data) and not channels:
         report.error("[approvals]: `operator-message` is used, so `operator_channels` must name the "
@@ -373,7 +403,8 @@ def check_hosts(data: dict[str, Any], report: Report, console: str | None) -> li
                              "console_confirmation = \"all\", or \"offline-hosts\" with offline_window = true")
         if name and role and order is not None:
             valid.append({"name": name, "role": role, "order": order, "skip": skip, "offline": offline is True,
-                          "platform": host.get("platform"), "service": service})
+                          "platform": host.get("platform"), "service": service,
+                          "readiness": host.get("readiness")})
     return valid
 
 
@@ -381,8 +412,10 @@ def check_readiness(readiness: Any, service: str | None, where: str, report: Rep
     """`readiness`: how post-install and post-rollback verification knows the service is ready.
 
     The service's own publication, polled every `poll_s` up to `timeout_s`; never a listening port, an HTTP
-    poke or a fixed sleep. Only the timeout is a failed check. A host with a `service` needs a `command` wait
-    with `fail_on_restart = true`: a log line cannot see the service stop or restart after it.
+    poke or a fixed sleep. Only the timeout is a failed check. A host with a `service`, and any host an apply or
+    rollback check activates, needs a `command` wait with `fail_on_restart = true` and a pre-activation capture
+    (`check_restart_evidence`): a log line cannot see a restart, and a wait without a capture cannot tell one that
+    never happened.
     """
     if not isinstance(readiness, dict):
         report.error(f"{where}: `readiness` is required: the service's own ready signal and `timeout_s`")
@@ -416,13 +449,64 @@ def check_readiness(readiness: Any, service: str | None, where: str, report: Rep
     else:
         commands = []
     for command in commands:
-        reason = not_ready_reason(command)
-        if reason:
-            report.error(f"{here}: {reason}")
+        for reason in (not_ready_reason(command), placeholder_reason(command)):
+            if reason:
+                report.error(f"{here}: {reason}")
     if service and (kind != "command" or restart is not True):
         report.error(f"{here}: host has service {service!r}, so readiness needs kind = \"command\" with "
-                     "fail_on_restart = true (stop at once if the unit exits or its MainPID, start time or "
-                     "restart count changes); a log line cannot see a later restart")
+                     "fail_on_restart = true (a new supervisor identity measured against a pre-activation "
+                     "capture, unchanged through the wait); a log line cannot see a later restart")
+    check_restart_evidence(readiness, kind, restart is True, here, report)
+
+
+EVIDENCE = (("capture", "run"), ("rollback_capture", "rollback_run"))
+
+
+def check_restart_evidence(readiness: dict[str, Any], kind: Any, restart: bool, here: str, report: Report) -> None:
+    """`fail_on_restart = true` is measured against a record taken just before the activation.
+
+    A wait that learns the supervisor only when it starts passes against an old process that never restarted, or
+    one that crash-looped earlier. So the hook names, for the rollout and again for each rollback, a `capture`
+    command that writes the pre-activation record to a file (`> FILE`), and a wait that reads that file.
+    """
+    present = [key for key in ("capture", "rollback_capture", "rollback_run") if key in readiness]
+    if not restart:
+        if present:
+            report.error(f"{here}: {', '.join(f'`{key}`' for key in present)} belong with fail_on_restart = true")
+        return
+    if kind != "command":
+        report.error(f"{here}: fail_on_restart = true needs kind = \"command\"")
+        return
+    targets = []
+    for capture_key, wait_key in EVIDENCE:
+        capture = _text(readiness, capture_key, here, report)
+        if wait_key == "run":  # already validated as the readiness command itself
+            wait = readiness.get("run") if isinstance(readiness.get("run"), str) else None
+        else:
+            wait = _text(readiness, wait_key, here, report)
+            for reason in (not_ready_reason(wait), placeholder_reason(wait)) if wait else ():
+                if reason:
+                    report.error(f"{here}: `{wait_key}` {reason}")
+        if capture is None:
+            continue
+        for reason in (not_ready_reason(capture), placeholder_reason(capture)):
+            if reason:
+                report.error(f"{here}: `{capture_key}` {reason}")
+        target = redirect_target(command_words(capture) or [])
+        if target is None:
+            report.error(f"{here}: `{capture_key}` must write the pre-activation record to a file (`> FILE`) "
+                         "that the wait reads")
+            continue
+        targets.append(target)
+        words = command_words(wait) if wait else None
+        if words is not None and not any(word == target and (i == 0 or not words[i - 1].endswith(">"))
+                                         for i, word in enumerate(words)):
+            report.error(f"{here}: `{wait_key}` must read the file {target!r} that `{capture_key}` wrote "
+                         "(for example `--before FILE`); a wait that does not read the capture cannot tell a "
+                         "restart that never happened")
+    if len(targets) == 2 and targets[0] == targets[1]:
+        report.error(f"{here}: `capture` and `rollback_capture` need separate files; a rollback must never "
+                     "reuse the rollout's record")
 
 
 def check_order(data: dict[str, Any], hosts: list[dict[str, Any]], report: Report) -> list[str]:
@@ -471,10 +555,38 @@ def _targets(check: dict[str, Any], hosts: list[dict[str, Any]], where: str, rep
     return targets
 
 
-SERVICE_CONTROL = {"systemctl", "launchctl", "service"}
 SERVICE_VERBS = {"restart", "stop", "start", "kill", "reload", "bootout", "bootstrap", "kickstart", "load", "unload",
-                 "try-restart", "reload-or-restart"}
+                 "try-restart", "reload-or-restart", "disable", "mask", "isolate"}
+CONTAINER_VERBS = {"restart", "stop", "kill", "rm", "start", "pause", "down", "delete", "scale", "drain", "cordon"}
+NETWORK_DOWN = {"down", "off", "-setairportpower", "-setnetworkserviceenabled", "-setv4off", "-setv6off"}
+# (commands, a word that must come first or None, the verbs that stop, start, restart or take something down)
+LIFECYCLE = (
+    ({"systemctl", "launchctl", "service"}, None, SERVICE_VERBS),
+    ({"paseo"}, "daemon", {"stop", "restart", "start", "kill"}),
+    ({"brew"}, "services", {"start", "restart", "stop", "run", "kill", "cleanup"}),
+    ({"docker", "podman", "nerdctl", "kubectl"}, None, CONTAINER_VERBS),
+    ({"tailscale"}, None, {"down", "logout"}),
+    ({"ifconfig", "ip", "nmcli", "networksetup", "wg-quick", "ifdown"}, None, NETWORK_DOWN),
+)
 KILL_WORDS = {"kill", "pkill", "killall", "reboot", "shutdown", "halt", "nixos-rebuild", "darwin-rebuild"}
+
+
+def changes_lifecycle(names: list[str]) -> bool:
+    """True when a tokenized command stops, starts, restarts, kills or removes something. A denylist, best effort:
+    `mutates` is self-declared and the reviewer reads the rest."""
+    for index, name in enumerate(names):
+        later = names[index + 1:]
+        if name == "rm" and any((w.startswith("-") and not w.startswith("--") and set(w[1:]) & set("rR"))
+                                or w == "--recursive" for w in later):
+            return True
+        for commands, first, verbs in LIFECYCLE:
+            if name in commands and (first is None or first in later):
+                after = later if first is None else later[later.index(first) + 1:]
+                if any(word in verbs for word in after):
+                    return True
+        if name in KILL_WORDS or name == "quit" or name == "ifdown":
+            return True
+    return False
 
 
 def check_run(check: dict[str, Any], phase: str | None, mutates: Any, where: str, report: Report) -> None:
@@ -482,6 +594,9 @@ def check_run(check: dict[str, Any], phase: str | None, mutates: Any, where: str
     run = check.get("run")
     if not isinstance(run, str) or not run.strip():
         return
+    reason = placeholder_reason(run)
+    if reason:
+        report.error(f"{where}: `run` {reason}")
     words = command_words(run)
     if words is None:
         report.error(f"{where}: `run` does not parse as a command")
@@ -494,15 +609,14 @@ def check_run(check: dict[str, Any], phase: str | None, mutates: Any, where: str
     if applies and "|" in words:
         report.error(f"{where}: `run` pipes an --apply; an apply command is never piped")
     if phase in READ_ONLY_PHASES:
-        names = [Path(word).name for word in words]
-        controls = any(name in SERVICE_CONTROL and any(w in SERVICE_VERBS for w in names[i + 1:])
-                       for i, name in enumerate(names))
-        if controls or any(name in KILL_WORDS or name == "quit" for name in names):
+        if changes_lifecycle([Path(word).name for word in words]):
             report.error(f"{where}: a {phase} check must be read-only, but `run` stops, starts, kills or quits")
 
 
-def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Report) -> None:
+def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Report) -> set[str]:
+    """Validate `[[checks]]`; returns the names of hosts that a mutating apply or rollback check activates."""
     checks = data.get("checks")
+    activated: set[str] = set()
     if not isinstance(checks, list) or not checks:
         report.error("[[checks]]: at least one check is required")
         checks = []
@@ -545,12 +659,31 @@ def check_checks(data: dict[str, Any], hosts: list[dict[str, Any]], report: Repo
         if phase:
             for host in targets:
                 covered[host["name"]].add(phase)
+                if mutates is True and phase in ("apply", "rollback"):
+                    activated.add(host["name"])
     for host in hosts:
         if host["skip"]:
             continue
         missing = [phase for phase in REQUIRED_PHASES if phase not in covered[host["name"]]]
         if missing:
             report.error(f"host {host['name']!r}: no {', '.join(missing)} check; the core refuses to guess them")
+    return activated
+
+
+def check_activation_waits(hosts: list[dict[str, Any]], activated: set[str], report: Report) -> None:
+    """A readiness wait that follows an activation (any mutating apply or rollback check) needs restart evidence.
+
+    Without a pre-activation capture, a restart that never happened (an unchanged unit, a skipped activation,
+    an old daemon that kept running) or a crash loop before the wait would pass it.
+    """
+    for host in hosts:
+        readiness = host["readiness"]
+        if host["skip"] or host["name"] not in activated or host["service"] or not isinstance(readiness, dict):
+            continue  # a service host, or a missing or malformed readiness, already has its own error
+        if readiness.get("kind") != "command" or readiness.get("fail_on_restart") is not True:
+            report.error(f"host {host['name']!r}: an apply or rollback check activates it, so its readiness needs "
+                         "kind = \"command\" with fail_on_restart = true and a pre-activation `capture`: a "
+                         "restart that never happened must never pass the wait")
 
 
 def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
@@ -579,7 +712,7 @@ def validate(data: dict[str, Any]) -> tuple[Report, list[str]]:
     console = check_approvals(data, report)
     hosts = check_hosts(data, report, console)
     order = check_order(data, hosts, report)
-    check_checks(data, hosts, report)
+    check_activation_waits(hosts, check_checks(data, hosts, report), report)
     quiet = data.get("quiet")
     allows = quiet.get("allow", []) if isinstance(quiet, dict) else []
     by_name = {h["name"]: h for h in hosts}

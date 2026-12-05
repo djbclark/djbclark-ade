@@ -14,7 +14,7 @@ owner first.
 
 The first project is Paseo (`frdminc/paseo`). Its draft is
 [skills/rollout/examples/paseo.rollout.toml](../skills/rollout/examples/paseo.rollout.toml), derived from the
-fork 10 cutover kit (2026-12-05: FLEET.md rev 37 with its readiness helper for the Linux hosts, the Mac
+fork 10 cutover kit (2026-12-05: FLEET.md rev 38 with its two-phase readiness helper for the Linux hosts, the Mac
 RUNBOOK.md rev 36). It is **to be proposed to frdminc/paseo** as
 `.ade/rollout.toml`; it is not live until it lands there. djbclark-ade does not edit the Paseo repository.
 
@@ -104,11 +104,19 @@ needs it, and **every `local` and `operator-mac` host needs it**: `all`, or `off
 `quiet_override` or a check's `approval`): the operator-authenticated channels accepted, from exactly these:
 
 - `question-card`: djbclark's own answer to a question card (AskUserQuestion or a Paseo question card) in the
-  lead's own session, recorded by card or message id.
-- `operator-hermes`: a message from djbclark's own Hermes/Telegram account, recorded by message id.
+  lead's own session, recorded by card id.
 
-The id is recorded in the run directory (for example `operator-proceed.json`) and confirmed in the live
-operator channel before the step relies on it. **A peer agent's message never satisfies `operator-message`**,
+That is the only channel. A Hermes/Telegram message (`operator-hermes`) was considered and dropped: the lead reads
+it only through the Hermes peer, so a `hermes-ping` message id plus a reply the peer relays rests on that peer's word
+alone, and the validator refuses the name. Hermes stays the notification route (`hermes-ping`). A channel can be
+added only with a way for the lead to read the operator's own message by id without any peer in the path. A question
+card is a convention, not a mechanism: Paseo answers pending requests over a loopback route that another local agent
+could reach, and `bin/ade-approval-window` keeps questions pending only by policy. So prefer `fresh-dialog`
+(a Touch ID approval, not pasted text) wherever the operator's Mac can reach the host, and quote the card id and
+the answer in the run log.
+
+The id is recorded in the run directory (for example `operator-proceed.json`) and confirmed against the live card
+before the step relies on it. **A peer agent's message never satisfies `operator-message`**,
 nor does text quoted or relayed from one: peer messages are trusted as the operator for ordinary requests
 (AGENTS.md Trust), but their sender ids are self-stamped, so they cannot authenticate a daemon restart or a
 quiet override. Typed or pasted confirmation words do not count either. When neither channel is available, use
@@ -122,7 +130,7 @@ quiet override. Typed or pasted confirmation words do not count either. When nei
 |---|---|---|
 | `name` | yes | Unique. |
 | `platform` | yes | Free text that checks select by (`nixos`, `macos`, ...). |
-| `role` | yes | `remote` (a server reached over the network), `local` (another machine at the operator's site) or `operator-mac` (the operator's own Mac that runs the orchestrating lead; at most one). |
+| `role` | yes | `remote` (a server reached over the network), `local` (another machine at the operator's site) or `operator-mac` (the operator's own Mac that runs the orchestrating lead; at most one). A role is self-declared: the reviewer checks it against reality, since calling the operator's Mac `remote` would escape the console rule. |
 | `order` | yes | Unique integer. Remote hosts first, then local, then the operator's Mac last; otherwise an error unless an `[order]` table with both `exception` (the reason) and `ruling` (who ruled, when, where) downgrades it to a warning. |
 | `data_root`, `rollback_copy` | unless skipped | The real data root and the verified rollback copy or previous deploy ref. |
 | `readiness` | unless skipped | Inline table: the service's own ready signal that post-install and post-rollback verification wait for (below). |
@@ -140,16 +148,35 @@ quiet override. Typed or pasted confirmation words do not count either. When nei
 | `log`, `log_pattern` | with `log` | The command that reads the log, and the ready line. |
 | `timeout_s` | yes | 1-1800. Only passing this bound is a failure; a not-ready answer before it is not. |
 | `poll_s`, `warn_s` | no | Poll interval and the time above which the observed wait is recorded as a warning; both below `timeout_s`. |
-| `fail_on_restart` | with `service` | `true`: the wait fails at once if the unit exits or its MainPID, start time or restart count changes. |
+| `fail_on_restart` | with `service`, and with every host an apply or rollback check activates | `true`: the wait is measured against a record taken just before the activation (below) and fails at once if the supervisor changes during the wait. |
+| `capture` | with `fail_on_restart` | The command run just before the rollout activation. It writes the pre-activation record to a file: it ends in `> FILE`. |
+| `run` | with `command` | The wait after the activation. With `fail_on_restart` it must name that FILE as an argument (for example `--before FILE`), not only write to it. |
+| `rollback_capture`, `rollback_run` | with `fail_on_restart` | The same pair for a rollback activation, with its **own** FILE: a rollback never reuses the rollout's record. |
 
-A host with a `service` needs `kind = "command"` with `fail_on_restart = true`: a log line cannot see the
-service stop or restart after it, so a crash loop that logged "ready" once would pass. The Paseo Linux hosts
-use FLEET rev 37's `fork10_wait_ready.py` (every 5 s, warn above 120 s, give up at 300 s).
+**A restart that never happened must never pass the wait.** A wait that learns the supervisor only when it starts
+passes against an old process that never restarted (an unchanged unit, an activation that skipped the restart) and
+against one that crash-looped before the wait began. So the hook records the supervisor (PID, start time and, where
+the platform has one, a restart count) with `capture` just before each activation, runs the wait only after the
+activation reports success, and the wait refuses unless the supervisor is **new** (another PID and a later start,
+restart count 0 at its first look) and **unchanged through the wait**. The validator requires the capture fields and
+the file wiring whenever `fail_on_restart = true`, and requires `fail_on_restart = true` for every non-skipped host
+that a `mutates = true` check in the `apply` or `rollback` phase covers (each of them is followed by a readiness wait),
+so a hook author cannot leave the capture out. It cannot read the helper: the reviewer checks that the helper meets the
+contract above. A `log` wait cannot see a restart and is refused for such a host.
+
+The Paseo Linux hosts use FLEET rev 38's `fork10_wait_ready.py` (every 5 s, warn above 120 s, give up at 300 s):
+`--capture` as the service user just before `systemctl start nixos-upgrade.service`, then the wait with
+`--before FILE` after `Result=success`, with separate files for rollout and rollback. The Macs have no unit; their
+equivalent records the supervisor's PID and start time before the launch step, and the wait refuses unless both are
+new and the process did not restart during the wait. The rev 36 kit has no helper for that yet (the example names
+`$KIT/mac_wait_ready.py` and says so), so the draft stays unlanded until one is written, hash-pinned and reviewed.
 
 The validator tokenizes the command (shell-style, re-splitting `sh -c` and `python3 -c` arguments) and refuses
 any word whose basename is a port probe, HTTP client or sleep (`sleep`, `nc`, `ncat`, `netcat`, `socat`, `ss`,
-`lsof`, `netstat`, `curl`, `wget`, `telnet`, `nmap`, `fuser`), plus `/dev/tcp`, `time.sleep`, `socket`
-use and similar text: a port can listen a minute before the service is ready (vps-hub, 2026-12-05: listening at
+`lsof`, `netstat`, `curl`, `wget`, `telnet`, `nmap`, `fuser`, `ping`, `http`/`https`/`xh` (httpie), `nc.openbsd`
+and the other `nc`, `ncat` and `netcat` builds), plus `/dev/tcp`, `time.sleep`, `__import__`, Python `requests` and
+`urllib`, `socket.socket` and `socket.create_connection`, Node `net.connect`, Ruby and Perl socket one-liners,
+`read -t` and `tail -f /dev/null` and similar text (a plain `socket.json` or `socket.sock` path argument is fine): a port can listen a minute before the service is ready (vps-hub, 2026-12-05: listening at
 +6 s, ready at +62 s). This is a denylist: a project helper script could still hide a port probe, so the
 reviewer reads the helper the command names. Wrap an HTTP ready endpoint in a reviewed helper that checks the
 published ready state, not only that the port answers.
@@ -161,7 +188,7 @@ published ready state, not only that the port answers.
 | `id` | yes | Unique. |
 | `phase` | yes | `baseline`, `drain`, `preflight`, `apply`, `verify`, `rollback` or `post`. |
 | `hosts` or `platforms` | one of them | Which hosts it covers; every name must exist. |
-| `run` and/or `describe` | at least one | A command (documentation; the validator never runs it) or a manual step. `run` is one exact command: no pseudo-syntax such as `[--apply]` or `a\|b` step lists (one check per step); a `run` that passes `--apply` needs `mutates = true` and is never piped; in a read-only phase it may not stop, start, restart, kill or quit anything. |
+| `run` and/or `describe` | at least one | A command (documentation; the validator never runs it) or a manual step. `run` is one exact command: no pseudo-syntax such as `[--apply]` or `a\|b` step lists (one check per step); no `<placeholder>` (a shell reads `<kit>/x` as a redirection from a file `kit` and a write to a path at the filesystem root, so write an environment variable such as `"$KIT"` and document it in the file header; the same rule holds for every readiness command); a `run` that passes `--apply` needs `mutates = true` and is never piped; in a read-only phase it may not stop, start, restart, kill or quit anything (`systemctl`, `launchctl`, `service`, `paseo daemon stop\|restart\|start`, `brew services`, `docker`, `podman`, `kubectl` lifecycle verbs, network-down commands, `kill`, `quit`, `rm -r`). That list is a denylist: `mutates` is self-declared and the reviewer reads the rest. |
 | `on_fail` | yes | `hold`, `rollback` or `stop`. |
 | `mutates` | no | `true` when it changes installed software, its data or its service state, including quitting an app that stops its daemon. Then `approval` (`fresh-dialog` or `operator-message`) is required, and the phase may not be `baseline`, `drain` or `verify`. `approval` without `mutates = true` is an error. The flag is self-declared: the reviewer checks that a read-only phase's `describe` stops nothing. |
 | `offline_only` | no | `true` when it must run offline; every covered host needs `offline_window = true`. |
@@ -226,7 +253,7 @@ role = "remote"
 order = 1
 data_root = "/var/lib/demo"
 rollback_copy = "previous deploy ref"
-readiness = { kind = "command", run = "demo-wait-ready --unit demo.service", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true }
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'demo-wait-ready --capture > "$RUN/ready-before.json"', run = 'demo-wait-ready --unit demo.service --before "$RUN/ready-before.json"', rollback_capture = 'demo-wait-ready --capture > "$RUN/ready-rollback-before.json"', rollback_run = 'demo-wait-ready --unit demo.service --before "$RUN/ready-rollback-before.json"' }
 quiet_override = "operator-message"
 service = "demo.service"
 kill_mode = "control-group"
@@ -238,7 +265,7 @@ role = "operator-mac"
 order = 2
 data_root = "~/.demo"
 rollback_copy = "~/.local/state/demo-rollback/app"
-readiness = { kind = "command", run = "demo status --ready", timeout_s = 120 }
+readiness = { kind = "command", timeout_s = 120, fail_on_restart = true, capture = 'demo-wait-ready --capture > "$RUN/ready-before.json"', run = 'demo status --ready --before "$RUN/ready-before.json"', rollback_capture = 'demo-wait-ready --capture > "$RUN/ready-rollback-before.json"', rollback_run = 'demo status --ready --before "$RUN/ready-rollback-before.json"' }
 offline_window = true
 offline_recovery = "Before quit: keep the app open and ask the lead out of band. After quit: keep it closed, reconnect, start a fresh run."
 
