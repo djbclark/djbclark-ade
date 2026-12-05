@@ -184,8 +184,21 @@ def test_a_report_that_lands_while_the_marker_is_written_empties_our_marker(w, m
         return ok
     monkeypatch.setattr(nr, "_create_marker", create_then_worker_writes)
     assert w.scan(100) == {WORKER: nr.RACED}
-    assert w.done.read_text() == "" and not w.sender.sent       # an ordinary empty done marker, no notice
+    assert not w.done.exists() and not w.sender.sent            # our untouched marker is removed: no `.done` beside a half-written report
     assert w.rec()["state"] == nr.RACED
+
+
+def test_a_raced_marker_the_worker_already_touched_is_emptied_not_removed(w, monkeypatch):
+    w.scan()
+    real = nr._create_marker
+
+    def create_then_worker_touches(rec, text):
+        ident = real(rec, text)
+        w.report.write_text("STATUS: working\nraced\n")
+        os.utime(w.done, ns=(1, 1))                              # the worker's own `touch` moved the mtime
+        return ident
+    monkeypatch.setattr(nr, "_create_marker", create_then_worker_touches)
+    assert w.scan(100) == {WORKER: nr.RACED} and w.done.exists() and w.done.read_text() == ""
 
 
 def test_a_marker_the_worker_created_first_is_never_overwritten(w, monkeypatch):
@@ -290,6 +303,67 @@ def test_a_sender_that_raises_is_retried_not_fatal(w):
     assert w.rec()["state"] == nr.MARKED
 
 
+def test_a_missing_marker_directory_still_notifies_and_never_stops_the_pass(tmp_path):
+    w = World(tmp_path)
+    ghost = tmp_path / "gone" / "x-report.md"                    # a brief-labelled report in a directory nobody made
+    other = "11111111-2222-4333-8444-555555555555"
+    nr.write_receipt(agent_id=other, lead=LEAD, cwd=str(tmp_path), report=str(ghost), done=str(ghost) + ".done", stub=None,
+                     state_dir=w.state, now=T0)
+    w.scan()
+    c = w.cfg()
+    w.clock += 100
+    res = nr.scan(c)
+    assert res == {WORKER: nr.NOTIFIED, other: nr.NOTIFIED}      # the broken one did not stop the good one, and its lead was told
+    assert any("done marker not written" in x for x in c.warnings)
+    assert any("could not be written" in t for _, t in w.sender.sent)
+    assert not ghost.parent.exists()
+
+
+def test_one_receipt_that_raises_never_stops_the_others(w):
+    bad = json.loads(w.receipt.read_text())
+    bad.update(agent_id="00000000-1111-4222-8333-444444444444", created_at="not-a-number")
+    (w.state / "receipts" / (bad["agent_id"] + ".json")).write_text(json.dumps(bad))
+    c = w.cfg()
+    res = nr.scan(c)
+    assert res == {WORKER: "grace-started"} and any("judging failed" in x for x in c.warnings)
+
+
+def test_a_send_with_an_unknown_outcome_is_never_repeated(w):
+    w.sender.outcome = "unknown"
+    w.scan()
+    assert w.scan(100) == {WORKER: nr.NOTIFIED} and w.rec()["notice"] == "unconfirmed"
+    w.sender.outcome = "sent"
+    w.scan(100)
+    assert len(w.sender.sent) == 1
+
+
+def test_a_guard_refusal_is_final_not_probed_every_run(w):
+    w.sender.outcome = "refused"
+    w.scan()
+    assert w.scan(100) == {WORKER: nr.NOTIFIED} and w.rec()["notice"] == "refused-by-guard" and w.done.exists()
+    w.scan(100)
+    assert len(w.sender.sent) == 1
+
+
+def test_a_report_written_while_the_notice_waits_cancels_the_notice(w):
+    w.sender.outcome = "later"
+    w.scan()
+    w.scan(100)
+    w.report.write_text("STATUS: done\nreal report\nDONE\n")
+    w.sender.outcome = "sent"
+    n = len(w.sender.sent)
+    assert w.scan(60) == {WORKER: nr.REPORTED} and len(w.sender.sent) == n and w.rec()["notice"] == "skipped-late-report"
+
+
+def test_terminal_receipts_are_pruned_after_the_limit_and_pending_ones_never(tmp_path):
+    w = World(tmp_path)
+    w.report.write_text("STATUS: done\nDONE\n")
+    w.scan()                                                      # -> reported
+    w.clock += 20 * 86400
+    nr.scan(w.cfg())
+    assert not w.receipt.exists()
+
+
 def test_dry_run_writes_nothing(w):
     w.scan()
     w.clock += 100
@@ -328,7 +402,8 @@ def test_write_receipt_validates_and_is_private(tmp_path):
                          state_dir=tmp_path / "s")
     assert p.stat().st_mode & 0o077 == 0
     assert (tmp_path / "s").stat().st_mode & 0o077 == 0 and (tmp_path / "s/receipts").stat().st_mode & 0o077 == 0
-    for bad in ({"agent_id": "nope"}, {"lead": "main"}, {"report": "relative.md"}, {"done": "/r/x\n.done"}, {"cwd": ""}):
+    for bad in ({"agent_id": "nope"}, {"lead": "main"}, {"report": "relative.md"}, {"done": "/r/x\n.done"}, {"cwd": ""},
+                {"done": "/elsewhere/a-report.md.done"}, {"slice_name": "no spaces; rm"}):
         kw = dict(agent_id=WORKER, lead=LEAD, cwd="/x", report="/r/a-report.md", done="/r/a-report.md.done", stub=None, state_dir=tmp_path / "s")
         kw.update(bad)
         with pytest.raises(nr.NoReportError):
@@ -365,8 +440,8 @@ def test_stub_identity_is_none_for_anything_but_the_exact_stub(tmp_path):
 # ---------------------------------------------------------------- the daemon probe
 
 class FakeClient:
-    def __init__(self, info, entries=None, exc=None):
-        self.info, self.entries, self.exc = info, entries or [], exc
+    def __init__(self, info, entries=None, exc=None, older=False):
+        self.info, self.entries, self.exc, self.older = info, entries or [], exc, older
 
     def inspect_agent(self, agent_id, cli_shape=True):
         if self.exc:
@@ -374,7 +449,7 @@ class FakeClient:
         return self.info
 
     def iter_agent_timeline_pages(self, agent_id, limit=None):
-        yield self.entries, "default", False
+        yield self.entries, "default", self.older
 
 
 def entries(*types):
@@ -392,10 +467,17 @@ def test_probe_sees_the_observed_turn_as_ended():
 
 
 @pytest.mark.parametrize("types,ended", [(("user_message",), False), (("user_message", "plugin"), False),
-                                          (("user_message", "tool_call"), True), (("user_message", "error"), True),
-                                          (("user_message", "assistant_message", "user_message"), False), ((), False)])
-def test_probe_turn_ended_needs_an_entry_after_the_last_user_message(types, ended):
+                                          (("user_message", "tool_call"), False), (("user_message", "error"), True),
+                                          (("user_message", "reasoning", "tool_call", "assistant_message"), False),
+                                          (("user_message", "assistant_message", "user_message", "assistant_message"), False),
+                                          (("assistant_message", "user_message", "assistant_message"), False), ((), False)])
+def test_probe_flags_only_a_first_turn_with_an_answer_and_no_tool_call(types, ended):
     assert nr.DaemonProbe(client=FakeClient(info(), entries(*types))).snapshot(WORKER).turn_ended is ended
+
+
+def test_probe_never_judges_a_history_longer_than_one_page():
+    c = FakeClient(info(), entries("user_message", "assistant_message"), older=True)
+    assert nr.DaemonProbe(client=c).snapshot(WORKER).turn_ended is False
 
 
 def test_probe_skips_the_timeline_for_a_busy_worker_and_reports_cards():
@@ -440,7 +522,25 @@ def test_sender_leaves_a_handed_off_or_refused_lead_alone(tmp_path, monkeypatch)
     monkeypatch.setattr(st, "_run_env", lambda *a, **k: sent.append(1))
     monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: parent)       # the guard refuses
     send = nr.make_sender(tmp_path, paseo=Path("/bin/true"), paseo_guard=Path("/bin/true"), daemon_url=None, warnings=[])
-    assert send(LEAD, "x") == "later" and not sent
+    assert send(LEAD, "x") == "refused" and not sent
+
+
+def test_sender_checks_the_successor_of_a_handed_off_lead_and_maps_outcomes(tmp_path, monkeypatch):
+    import ade_subagent_stalls as st
+    successor = "99999999-aaaa-4bbb-8ccc-333333333333"
+    checked, results = [], []
+    monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: successor)
+    monkeypatch.setattr(st, "parent_idle", lambda cfg, pid, warnings, run_state=None: checked.append(pid) or True)
+
+    class Proc:
+        def __init__(self, rc):
+            self.returncode, self.stderr = rc, ""
+    monkeypatch.setattr(st, "_run_env", lambda argv, env, warnings: results.pop(0))
+    send = nr.make_sender(tmp_path, paseo=Path("/bin/true"), paseo_guard=Path("/bin/true"), daemon_url=None, warnings=[])
+    for res, want in ((Proc(0), "sent"), (Proc(5), "sent"), (Proc(2), "later"), (Proc(1), "unknown"), (None, "unknown")):
+        results.append(res)
+        assert send(LEAD, "x") == want
+    assert set(checked) == {successor}                           # the idle check is on the agent the send will reach
 
 
 # ---------------------------------------------------------------- the commands
@@ -457,3 +557,6 @@ def test_list_shows_receipts_and_scan_with_none_is_quiet(w, tmp_path):
     assert r.returncode == 0 and r.stdout == ""
     assert run_cli("scan", "--grace-s", "-1", "--state-dir", str(tmp_path / "empty")).returncode == 2
     assert run_cli("scan", "--paseo", "relative/paseo", "--state-dir", str(tmp_path / "empty")).returncode == 2
+    # options before the subcommand are an error, never a silently live scan; options alone mean a scan
+    assert run_cli("--dry-run", "scan", "--state-dir", str(tmp_path / "empty")).returncode == 2
+    assert run_cli("--grace-s", "5", "--state-dir", str(tmp_path / "empty")).returncode == 0

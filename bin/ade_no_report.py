@@ -39,10 +39,11 @@ if _BIN_DIR not in sys.path:
 
 SCHEMA = 1
 STUB_TEXT = "STATUS: working\n"           # ade-worker-run's reservation, byte for byte
+SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 AGENT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 DEFAULT_GRACE_S = 90.0
 DEFAULT_MAX_AGE_H = 48.0
-TURN_ITEM_TYPES = frozenset({"assistant_message", "tool_call", "reasoning", "error", "todo", "compaction"})
+TURN_ITEM_TYPES = frozenset({"assistant_message", "reasoning", "error", "todo", "compaction"})   # what a zero-tool turn can leave
 
 # receipt states: `pending` is the only one that is judged again; the rest are outcomes.
 PENDING = "pending"
@@ -93,12 +94,13 @@ def _write_atomic(path: Path, data: dict) -> None:
 
 
 def _ensure_dir(d: Path) -> None:
+    created = not d.exists()
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = d.lstat()
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise NoReportError(f"{d} is not a directory of yours (a symlink or another user's)")
-    if st.st_mode & 0o077:
-        d.chmod(0o700)
+    if created and st.st_mode & 0o077:
+        d.chmod(0o700)                                # only a directory this call made: never re-mode one the operator pointed at
 
 
 def receipts_dir(state_dir: Path) -> Path:
@@ -135,6 +137,10 @@ def write_receipt(*, agent_id: str, lead: str, cwd: str, report: str, done: str,
     for label, p in (("cwd", cwd), ("report", report), ("done", done)):
         if _bad_path(p):
             raise NoReportError(f"{label} path {p!r} is not absolute or holds a control character")
+    if os.path.dirname(done) != os.path.dirname(report):
+        raise NoReportError("the done marker is not beside the report")
+    if slice_name and not SLICE_RE.fullmatch(slice_name):
+        raise NoReportError(f"unusable slice name {slice_name!r}")
     sd = Path(state_dir) if state_dir else default_state_dir()
     _ensure_dir(sd)
     _ensure_dir(receipts_dir(sd))
@@ -158,6 +164,10 @@ def load_receipt(path: Path) -> dict | None:
         return None
     if _bad_path(rec.get("report")) or _bad_path(rec.get("done")):
         return None
+    if os.path.dirname(rec["done"]) != os.path.dirname(rec["report"]):
+        return None                                   # the marker sits beside its report, never elsewhere
+    if not isinstance(rec.get("slice", ""), str) or (rec.get("slice") and not SLICE_RE.fullmatch(rec["slice"])):
+        return None
     if path.name != rec["agent_id"] + ".json":       # a receipt only ever speaks for its own file name
         return None
     stub = rec.get("stub")
@@ -173,7 +183,7 @@ class Snapshot:
     status: str
     archived: bool
     pending_permissions: int
-    turn_ended: bool                 # the first turn produced at least one entry after the launch brief
+    turn_ended: bool                 # eligible: the whole timeline is the launch brief, no tool call, and at least one answer or error
     updated_at: str
 
 
@@ -207,17 +217,21 @@ class DaemonProbe:
         return snap
 
     def _turn_ended(self, agent_id: str) -> bool:
-        """True when the latest turn left at least one entry (assistant text, a tool call, an error ...) after its user message in the
-        newest timeline page: an idle worker whose launch brief has no answer yet has not run its turn."""
+        """True only for the case a footer cannot cover: the whole timeline is the launch brief (exactly one user message), no tool call
+        at all, and the worker answered (assistant text, an error ...). A turn that called a tool, a second user message (a re-task, a
+        lead's message), or a history longer than one page is not this case and is never flagged: such a worker may be waiting on a
+        background job or on its lead, and the stalls and deadline tools judge it."""
         import ade_paseo_client as pc
         try:
-            for entries, _mode, _older in self.client.iter_agent_timeline_pages(agent_id, limit=200):
+            for entries, _mode, has_older in self.client.iter_agent_timeline_pages(agent_id, limit=200):
+                if has_older:
+                    return False
                 kinds = []
                 for e in entries:
                     item = e.get("item") if isinstance(e.get("item"), dict) else e
                     kinds.append(item.get("type") if isinstance(item, dict) else None)
-                last_user = max((i for i, k in enumerate(kinds) if k == "user_message"), default=-1)
-                return any(k in TURN_ITEM_TYPES for k in kinds[last_user + 1:])
+                return (kinds.count("user_message") == 1 and "tool_call" not in kinds and kinds[0:1] == ["user_message"]
+                        and any(k in TURN_ITEM_TYPES for k in kinds[1:]))
         except pc.DaemonError as exc:
             raise ProbeError(str(exc)) from exc
         return False
@@ -232,8 +246,9 @@ class Config:
     max_age_h: float = DEFAULT_MAX_AGE_H
     now: Callable[[], float] = time.time
     dry_run: bool = False
+    prune_days: float = 14.0
     probe: Any = None                                  # .snapshot(agent_id) -> Snapshot | None; default DaemonProbe
-    sender: Callable[[str, str], str] | None = None    # (lead, text) -> "sent" | "later" | "refused"; default: the stalls helpers
+    sender: Callable[[str, str], str] | None = None    # (lead, text) -> "sent" | "later" | "unknown" | "refused"; default: the stalls helpers
     warnings: list[str] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
 
@@ -268,7 +283,7 @@ def _settled(snap: Snapshot | None) -> bool:
 
 def marker_text(rec: dict, now: float) -> str:
     when = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return (f"NO-REPORT: worker {rec['agent_id']} ended its first turn with its report stub untouched and no done marker "
+    return (f"NO-REPORT: worker {rec['agent_id']} ended its first turn without calling any tool, its report stub untouched and no done marker "
             f"(machine-generated by ade-no-report-watch at {when}; launch {rec.get('launch_id', '?')}). "
             f"The stub {rec['report']} is kept as it was.\n")
 
@@ -276,31 +291,41 @@ def marker_text(rec: dict, now: float) -> str:
 def notice_text(rec: dict, now: float) -> str:
     sl = f" ({rec['slice']})" if rec.get("slice") else ""
     return (f"NO-REPORT (machine-generated by ade-no-report-watch, one per launch): worker {rec['agent_id']}{sl} ended its first turn "
-            f"with its report stub untouched and no done marker. Report {rec['report']} still reads `STATUS: working`; the done marker "
-            f"{rec['done']} now starts with `NO-REPORT:` so a wait on it wakes. Nothing was retried or archived: re-task the worker "
-            f"with `paseo send`, relaunch the slice, or archive it yourself.")
+            f"without calling any tool: its report stub is untouched and no done marker existed. Report {rec['report']} still reads "
+            f"`STATUS: working`; " + (f"the done marker {rec['done']} now starts with `NO-REPORT:` so a wait on it wakes. "
+                                       if rec.get("marker") != "failed" else f"the done marker could not be written ({rec.get('marker_error', '?')}). ")
+            + "Nothing was retried or archived: re-task the worker with `paseo send`, relaunch the slice, or archive it yourself.")
 
 
-def _create_marker(rec: dict, text: str) -> bool:
-    """Exclusive create of the done marker (never follows a symlink). False when it already exists: the worker or someone else won."""
+def _create_marker(rec: dict, text: str) -> list | None:
+    """Exclusive create of the done marker (never follows a symlink). None when it already exists: the worker or someone else won.
+    Otherwise [inode, mtime_ns] as written, so a later `touch` by the worker is told apart from our own file. Any other OSError
+    propagates (the caller records it)."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(rec["done"], flags, 0o600)
     except FileExistsError:
-        return False
+        return None
     with os.fdopen(fd, "w") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
-    return True
+        st = os.fstat(f.fileno())
+    return [st.st_ino, st.st_mtime_ns]
 
 
-def _neutralize_marker(rec: dict, text: str) -> None:
-    """A report appeared while the marker was written: turn our marker into an ordinary empty done marker, only when it still holds
-    exactly our text (never touch one the worker rewrote)."""
+def _neutralize_marker(rec: dict, text: str, ident: list) -> None:
+    """A report appeared while the marker was written. Our marker is removed when the worker has not touched it (same inode, same
+    mtime, same text): no `.done` may exist while its report is half-written. When the worker's own `touch` already claimed it (the
+    mtime moved), it is emptied instead, an ordinary done marker. A marker with other text is never touched."""
     try:
         with open(rec["done"], "r+") as f:
-            if f.read() == text:
+            st = os.fstat(f.fileno())
+            if f.read() != text or st.st_ino != ident[0]:
+                return
+            if st.st_mtime_ns == ident[1]:
+                os.unlink(rec["done"])
+            else:
                 f.seek(0)
                 f.truncate()
     except OSError:
@@ -376,20 +401,39 @@ def judge(cfg: Config, path: Path, rec: dict) -> str:
         cfg.events.append(f"dry-run: would write {rec['done']} and notify {rec['lead']} for worker {rec['agent_id']}")
         return "would-notify"
     text = marker_text(rec, now)
-    if not _create_marker(rec, text):
+    try:
+        ident = _create_marker(rec, text)
+    except OSError as exc:                  # a missing or unwritable directory: the lead still hears of it, in the notice
+        rec["marker"] = "failed"
+        rec["marker_error"] = f"{type(exc).__name__}: {exc.strerror or exc}"[:120]
+        cfg.warnings.append(f"{rec['agent_id']}: done marker not written: {rec['marker_error']}")
+        ident = "failed"
+    if ident is None:
         rec["state"] = REPORTED
         rec["reported_at"] = now
         _save(cfg, path, rec)
         return REPORTED
-    if report_state(rec, check_done=False) != "untouched":       # the marker is ours: look at the stub alone
-        _neutralize_marker(rec, text)
-        rec["state"] = RACED
-        _save(cfg, path, rec)
-        return RACED
+    if ident != "failed":
+        rec["marker"] = "written"
+        rec["marker_text"] = text
+        rec["marker_stat"] = ident
+        if report_state(rec, check_done=False) != "untouched":   # the marker is ours: look at the stub alone
+            _neutralize_marker(rec, text, ident)
+            rec["state"] = RACED
+            _save(cfg, path, rec)
+            return RACED
     rec["state"] = MARKED
     rec["marked_at"] = now
     _save(cfg, path, rec)
     return _notify(cfg, path, rec, now)
+
+
+def _marker_changed(rec: dict) -> bool:
+    try:
+        with open(rec["done"]) as f:
+            return f.read() != rec.get("marker_text")
+    except OSError:
+        return True
 
 
 def _notify(cfg: Config, path: Path, rec: dict, now: float) -> str:
@@ -405,6 +449,11 @@ def _notify(cfg: Config, path: Path, rec: dict, now: float) -> str:
         rec["notice"] = "never-sent"
         _save(cfg, path, rec)
         return EXPIRED
+    if report_state(rec, check_done=False) != "untouched" or (rec.get("marker") == "written" and _marker_changed(rec)):
+        rec["state"] = REPORTED                  # the worker reported while the notice waited: it would now be false
+        rec["notice"] = "skipped-late-report"
+        _save(cfg, path, rec)
+        return REPORTED
     if cfg.dry_run:
         cfg.events.append(f"dry-run: would notify {rec['lead']} for worker {rec['agent_id']}")
         return "would-notify"
@@ -416,10 +465,12 @@ def _notify(cfg: Config, path: Path, rec: dict, now: float) -> str:
     except Exception as exc:  # noqa: BLE001 - a failed send is retried by the next run, never a traceback
         cfg.warnings.append(f"{rec['agent_id']}: notice send failed: {type(exc).__name__}: {exc}")
         outcome = "later"
-    if outcome == "sent":
+    if outcome in ("sent", "unknown", "refused"):
+        # "unknown": a send was attempted and its result is not known (a timeout): at most once, so it is not repeated.
+        # "refused": the guard will never let this send through: stop probing every run.
         rec["state"] = NOTIFIED
         rec["notified_at"] = now
-        rec["notice"] = "sent"
+        rec["notice"] = {"sent": "sent", "unknown": "unconfirmed", "refused": "refused-by-guard"}[outcome]
         _save(cfg, path, rec)
         return NOTIFIED
     rec["state"] = MARKED                  # nothing went out: the lead was busy, archived or handed off; try again next run
@@ -445,21 +496,34 @@ def make_sender(home: Path, *, paseo: Path | None, paseo_guard: Path | None, dae
         if run_state["down"]:
             return "later"
         if target == lead:
-            warnings.append(f"send guard refuses a send to {lead}: not retried every run, left for the lead's own polling")
-            return "later"
+            warnings.append(f"send guard refuses a send to {lead}: no notice; the done marker is the outcome")
+            return "refused"
         if not st.parent_idle(scfg, target or lead, warnings, run_state):
             return "later"                    # a busy lead is never interrupted, an archived one never woken
         argv, env = st._send_argv_env(scfg, lead, text)
         proc = st._run_env(argv, env, warnings)
-        if proc is None or proc.returncode not in (0, 5):         # 5: queued agent-to-agent message (AGENTS.md order 10)
-            if proc is not None:
-                warnings.append(f"send to {lead} rc={proc.returncode}: {(proc.stderr or '').strip()[:200]}")
-            return "later"
-        return "sent"
+        if proc is None:
+            return "unknown"                  # a timeout or exec failure after the send began: it may have been delivered
+        if proc.returncode in (0, 5):         # 5: queued agent-to-agent message (AGENTS.md order 10)
+            return "sent"
+        warnings.append(f"send to {lead} rc={proc.returncode}: {(proc.stderr or '').strip()[:200]}")
+        return "later" if proc.returncode == 2 else "unknown"      # 2: not delivered (order 10); anything else may have been
     return send
 
 
 # ---------------------------------------------------------------- the scan
+
+def _prune(cfg: Config, rd: Path) -> None:
+    """Receipts in a terminal state and created more than cfg.prune_days ago are removed (a pending one is never pruned here: it expires first)."""
+    cutoff = cfg.now() - cfg.prune_days * 86400.0
+    for p in rd.glob("*.json"):
+        rec = load_receipt(p)
+        try:
+            if rec and rec.get("state") in TERMINAL and float(rec.get("created_at", cutoff)) < cutoff:
+                p.unlink()
+        except OSError:
+            pass
+
 
 def scan(cfg: Config) -> dict[str, str]:
     """One pass over every receipt under cfg.state_dir; returns {agent_id: event word}. One run at a time (an advisory lock)."""
@@ -467,7 +531,8 @@ def scan(cfg: Config) -> dict[str, str]:
     if not rd.is_dir():
         return {}
     _ensure_dir(cfg.state_dir)
-    lock = open(cfg.state_dir / "watch.lock", "w")
+    _ensure_dir(rd)
+    lock = os.fdopen(os.open(cfg.state_dir / "watch.lock", os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600), "w")
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -475,12 +540,18 @@ def scan(cfg: Config) -> dict[str, str]:
             cfg.events.append("another scan holds the lock; skipped")
             return {}
         out: dict[str, str] = {}
+        if not cfg.dry_run:
+            _prune(cfg, rd)
         for p in sorted(rd.glob("*.json")):
             rec = load_receipt(p)
             if rec is None:
                 cfg.warnings.append(f"{p.name}: unreadable or malformed receipt; ignored")
                 continue
-            res = judge(cfg, p, rec)
+            try:
+                res = judge(cfg, p, rec)
+            except Exception as exc:  # noqa: BLE001 - one bad receipt must never stop the pass over the others
+                cfg.warnings.append(f"{p.name}: judging failed: {type(exc).__name__}: {exc}")
+                continue
             out[rec["agent_id"]] = res
             if res in (NOTIFIED, MARKED, "notice-later", RACED):
                 cfg.events.append(f"{rec['agent_id']}: {res}")
@@ -491,19 +562,20 @@ def scan(cfg: Config) -> dict[str, str]:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="ade-no-report-watch", description=__doc__.split("\n\n")[0])
-    sub = ap.add_subparsers(dest="cmd")
-    sc = sub.add_parser("scan", help="one pass over every pending receipt (the default)")
-    for p in (ap, sc):
-        p.add_argument("--state-dir", type=Path, help="default: $ADE_NO_REPORT_DIR or ~/.local/state/djbclark-ade/no-report")
-        p.add_argument("--grace-s", type=float, default=DEFAULT_GRACE_S,
-                       help="the worker must stay settled and untouched this long before the recheck (default 90)")
-        p.add_argument("--max-age-h", type=float, default=DEFAULT_MAX_AGE_H, help="stop judging a receipt this old (default 48)")
-        p.add_argument("--dry-run", action="store_true", help="judge and print; write no marker, no notice, no receipt change")
-        p.add_argument("--json", action="store_true")
-        p.add_argument("--daemon-url")
-        p.add_argument("--paseo", type=Path)
-        p.add_argument("--paseo-guard", type=Path)
-        p.add_argument("--home", type=Path, help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sc = sub.add_parser("scan", help="one pass over every pending receipt (the default when only options are given)")
+    sc.add_argument("--state-dir", type=Path, help="default: $ADE_NO_REPORT_DIR or ~/.local/state/djbclark-ade/no-report")
+    sc.add_argument("--grace-s", type=float, default=DEFAULT_GRACE_S,
+                    help="the worker must stay settled and untouched this long before the recheck (default 90)")
+    sc.add_argument("--max-age-h", type=float, default=DEFAULT_MAX_AGE_H, help="stop judging a receipt this old (default 48)")
+    sc.add_argument("--prune-days", type=float, default=14.0, help="remove receipts in a final state this old (default 14)")
+    sc.add_argument("--dry-run", action="store_true", help="judge and print; write no marker, no notice, no receipt change")
+    sc.add_argument("--json", action="store_true")
+    sc.add_argument("--verbose", action="store_true", help="also print a line per receipt that is not in a final state")
+    sc.add_argument("--daemon-url")
+    sc.add_argument("--paseo", type=Path)
+    sc.add_argument("--paseo-guard", type=Path)
+    sc.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     ls = sub.add_parser("list", help="show every receipt and its state")
     ls.add_argument("--state-dir", type=Path)
     ls.add_argument("--json", action="store_true")
@@ -511,6 +583,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0].startswith("-") and argv[0] not in ("-h", "--help"):
+        argv = ["scan", *argv]                         # `ade-no-report-watch --dry-run`: options alone mean a scan
+    elif not argv:
+        argv = ["scan"]
     args = build_parser().parse_args(argv)
     home = getattr(args, "home", None) or Path.home()
     sd = args.state_dir or default_state_dir(home)
@@ -535,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         if tool is not None and not tool.is_absolute():
             print(f"ade-no-report-watch: {tool}: tool paths must be absolute", file=sys.stderr)
             return 2
-    cfg = Config(state_dir=sd, grace_s=args.grace_s, max_age_h=args.max_age_h, dry_run=args.dry_run)
+    cfg = Config(state_dir=sd, grace_s=args.grace_s, max_age_h=args.max_age_h, dry_run=args.dry_run, prune_days=args.prune_days)
     try:
         cfg.probe = DaemonProbe(url=args.daemon_url)
         cfg.sender = make_sender(home, paseo=args.paseo, paseo_guard=args.paseo_guard, daemon_url=args.daemon_url, warnings=cfg.warnings)
@@ -549,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(results, indent=1))
     else:
         for aid, res in results.items():
-            if res not in TERMINAL:
+            if args.verbose and res not in TERMINAL:
                 print(f"{res:14} {aid}")
     return 0
 

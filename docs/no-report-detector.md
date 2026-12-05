@@ -1,7 +1,7 @@
 # NO-REPORT detector (2026-12-04, issue #1287)
 
 `bin/ade-worker-run` writes a **launch receipt**; `bin/ade-no-report-watch` (module `bin/ade_no_report.py`) joins receipts to live
-workers and tells the lead when a worker's first turn ended with its report stub untouched. Zero model tokens. It never retries,
+workers and tells the lead when a worker's first turn ended **without calling any tool** and its report stub is untouched. Zero model tokens. It never retries,
 archives or edits a worker, and never touches the stub.
 
 ## Why
@@ -27,19 +27,25 @@ claim failure. A receipt that cannot be written is a stderr warning, never a fai
 1. Older than `--max-age-h` (48): `expired`.
 2. Report state: the stub replaced or rewritten (any change), or the done marker present: `reported`, nothing sent.
 3. Read the worker through the loopback daemon (read only): archived: `archived` (the lead's own act). Settled means status `idle`, no
-   pending permission or question card, and the first turn left an entry after the launch brief (assistant text, a tool call, an
-   error). Anything else (`running`, `initializing`, `closed`, `error`, a card, no turn yet) is `busy` and resets the grace clock.
-   Unreadable daemon: left as it was, judged next run.
+   pending permission or question card, and the timeline is exactly the launch brief (one user message) followed by an answer or
+   error with **no tool call at all** and no second page of history. Anything else (`running`, `initializing`, `closed`, `error`, a
+   card, no turn yet, a turn that called a tool, a re-task or any later user message) is `busy` and resets the grace clock. A worker
+   that used tools and went idle may be waiting on a background job or its lead: the stalls and deadline tools judge that, never this
+   one (`DECIDED`, adversary r1 M1). Unreadable daemon: left as it was, judged next run.
 4. Settled: the receipt records `idle_since` and the daemon's `updatedAt`; a changed `updatedAt` restarts the clock. After
    `--grace-s` (90) it looks again: stub, marker and a fresh daemon read must all still agree.
 5. Then, in order: **create the done marker exclusively** (`O_EXCL`, no symlink) with first line
-   `NO-REPORT: worker <id> ended its first turn with its report stub untouched ...`, so a waiter on `donePath` wakes and reads the
+   `NO-REPORT: worker <id> ended its first turn without calling any tool ...`, so a waiter on `donePath` wakes and reads the
    outcome; a marker that already exists means the worker won (`reported`). The stub is checked once more: a report that appeared
-   meanwhile empties our marker (only while it still holds exactly our text) and no notice goes out (`raced`).
+   meanwhile removes our marker when the worker has not touched it (same inode, mtime and text; no `.done` may sit beside a
+   half-written report) or empties it when the worker's own `touch` already claimed it, and no notice goes out (`raced`). A marker
+   that cannot be written (missing or unwritable directory) is recorded and the notice says so; one bad receipt never stops a pass.
 6. **One notice to the lead**, a machine-generated one-paragraph `paseo send --no-wait` through the ADE send guard shim, sent only
-   when the lead is `idle` and not archived (a busy lead is never interrupted, an archived one never woken, a handed-off or refused
-   one is left to the marker). Not sent now: state `marked`, retried each run. The receipt records `sending` before the send and a
-   run that finds `sending` never repeats it (`notified`, `notice: "unconfirmed"`): at most one notice per launch.
+   when the lead (or, after a self-handoff, its successor, which the shim redirects to) is `idle` and not archived: a busy lead is
+   never interrupted, an archived one never woken. Definitely not sent (busy lead, exit 2): state `marked`, retried each run, and
+   re-checked first: a report that appeared meanwhile cancels the notice (`skipped-late-report`). A send that was attempted with an
+   unknown result (timeout, other exit code) or a guard refusal is final (`notified`, `notice: "unconfirmed"` / `"refused-by-guard"`),
+   as is a crash between `sending` and its record: **at most one notice per launch**; the done marker already carries the outcome.
 
 State is in the receipt, so a restart or a watcher that attaches after the turn ended replays the same decision (the grace clock
 survives; a turn that ended an hour ago is judged on the next pass).
@@ -51,7 +57,10 @@ survives; a turn that ended an hour ago is judged on the next pass).
   `STATUS: working`. A worker the lead re-tasks later should `rm` the NO-REPORT marker first (`skills/fan-out` re-task rule: rename
   `.done` to `.done.rN`), since `touch` keeps its text.
 - Receipts expire after 48 h; a receipt for an agent the daemon does not know stays pending until then.
-- `ade-no-report-watch list [--json]` shows every receipt and its state; `--dry-run` judges and prints, writes nothing.
+- `ade-no-report-watch list [--json]` shows every receipt and its state; `scan --dry-run` judges and prints, writes nothing. Options
+  belong after the subcommand (`--dry-run scan` is an error; options alone mean `scan`). A receipt in a final state is removed after
+  `--prune-days` (14); the log shows warnings and events only (`--verbose` adds one line per open receipt).
+- A receipt is only accepted when the done marker sits beside the report and the slice name is a plain slice name.
 
 ## Install (operator; merging changes nothing live)
 
