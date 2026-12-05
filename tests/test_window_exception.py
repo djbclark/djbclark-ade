@@ -365,9 +365,9 @@ def test_the_single_use_is_reserved_before_the_launch(self_session_setup):
     with pytest.raises(wx.WindowExceptionError, match="reserved"):
         wx.reserve(st["id"], PRED, "another-token")
     created = native.created
-    with pytest.raises(ss.SessionError, match="window exception refused"):
-        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
-    assert native.created == created
+    # the same command again returns the ambiguous record (never replayed); no second launch, exception still spent
+    assert service.handoff(checkpoint, quiesced=True, window_exception=st["id"]) == record
+    assert native.created == created and wx.load()[st["id"]]["status"] == "reserved"
 
 
 def test_a_malformed_receipt_leaves_the_exception_reserved_not_reusable(self_session_setup):
@@ -376,8 +376,9 @@ def test_a_malformed_receipt_leaves_the_exception_reserved_not_reusable(self_ses
     native.run_result = (0, json.dumps(["not", "a", "dict"]), "")
     assert service.handoff(checkpoint, quiesced=True, window_exception=st["id"])["status"] == "creation-unknown"
     assert wx.load()[st["id"]]["status"] == "reserved"
-    with pytest.raises(ss.SessionError, match="window exception refused"):
-        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    created = native.created
+    again = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert again["status"] == "creation-unknown" and native.created == created  # no replay
 
 
 def test_a_proven_refusal_still_leaves_it_spent_and_a_new_request_works(self_session_setup):
@@ -393,6 +394,84 @@ def test_a_proven_refusal_still_leaves_it_spent_and_a_new_request_works(self_ses
     fresh = approved()  # a new request, approved again
     again = service.handoff(checkpoint, quiesced=True, window_exception=fresh["id"])
     assert wx.load()[fresh["id"]]["status"] == "consumed" and wx.load()[fresh["id"]]["successor"] == again["successor"]
+
+
+def test_replaying_a_consumed_exception_handoff_returns_the_existing_record(self_session_setup):
+    """Codex/Bugbot on PR 1325: a retry after lost output used to be refused as 'nothing created'."""
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    first = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert wx.load()[st["id"]]["status"] == "consumed"
+    created = native.created
+    again = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert again == first and native.created == created
+    assert wx.load()[st["id"]]["successor"] == first["successor"]
+
+
+def test_replay_with_an_exception_the_existing_record_never_used_is_refused_and_leaves_it_unused(self_session_setup):
+    service, native, checkpoint = self_session_setup
+    plain = service.handoff(checkpoint, quiesced=True)  # launched without any exception
+    other = approved()
+    created = native.created
+    with pytest.raises(ss.SessionError, match="not launched with this window exception"):
+        service.handoff(checkpoint, quiesced=True, window_exception=other["id"])
+    assert native.created == created and wx.load()[other["id"]]["status"] == "approved"
+    assert service.handoff(checkpoint, quiesced=True) == plain
+
+
+def test_a_refused_reserve_leaves_a_clean_refusal_not_a_stuck_creation_unknown(self_session_setup, monkeypatch):
+    """Adversary low on PR 1325: reserve ran after the record was saved, so a failed reserve stranded the handoff."""
+    service, native, checkpoint = self_session_setup
+    st = approved()
+
+    def boom(*a, **kw):
+        raise wx.WindowExceptionError("ledger busy")
+
+    real = wx.reserve
+    monkeypatch.setattr(wx, "reserve", boom)
+    with pytest.raises(ss.SessionError, match="window exception refused, nothing created: ledger busy"):
+        service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert list(service.state.glob("handoff-*.json")) == []  # no record, so nothing stuck as creation-unknown
+    assert native.created == 0 and wx.load()[st["id"]]["status"] == "approved"
+    monkeypatch.setattr(wx, "reserve", real)
+    ok = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])  # the very next try just works
+    assert ok["status"] == "awaiting-ack" and wx.load()[st["id"]]["status"] == "consumed"
+
+
+def test_reconcile_consumes_the_exception_of_a_recovered_successor(self_session_setup):
+    """Codex/Bugbot on PR 1325: a timed-out launch that did create the successor left the exception `reserved` and the
+    successor scored against the default ceiling."""
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    native.create_error = subprocess.TimeoutExpired("paseo", 30)
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert record["status"] == "creation-unknown" and wx.load()[st["id"]]["status"] == "reserved"
+    assert wx.exception_for_agent(SUCC) is None
+    fixed = service.reconcile(Path(record["record"]))
+    assert fixed["status"] == "awaiting-ack" and fixed["successor"] == SUCC
+    done = wx.load()[st["id"]]
+    assert done["status"] == "consumed" and done["successor"] == SUCC
+    assert wx.exception_for_agent(SUCC)["window"] == 600_000
+    assert "ledger_error" not in fixed["window_exception"]
+
+
+def test_reconcile_retries_a_consume_that_failed_after_a_good_launch(self_session_setup, monkeypatch):
+    service, native, checkpoint = self_session_setup
+    st = approved()
+    real = wx.consume
+
+    def boom(*a, **kw):
+        raise wx.WindowExceptionError("ledger busy")
+
+    monkeypatch.setattr(wx, "consume", boom)
+    record = service.handoff(checkpoint, quiesced=True, window_exception=st["id"])
+    assert record["status"] == "awaiting-ack" and "ledger busy" in record["window_exception"]["ledger_error"]
+    assert wx.load()[st["id"]]["status"] == "reserved"
+    monkeypatch.setattr(wx, "consume", real)
+    healed = service.reconcile(Path(record["record"]))
+    assert "ledger_error" not in healed["window_exception"]
+    assert wx.load()[st["id"]]["status"] == "consumed" and wx.load()[st["id"]]["successor"] == record["successor"]
+    assert service.reconcile(Path(record["record"]))["status"] == "awaiting-ack"  # idempotent once settled
 
 
 def test_reserve_is_a_checked_transition_under_the_lock(ledger):

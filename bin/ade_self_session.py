@@ -1600,12 +1600,7 @@ class Service:
         explicit_worktrees = self._normalize_worktree_inputs(worktrees)
         window_exc = None
         if window_exception is not None:
-            # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
             import ade_window_exception as wx
-            try:
-                window_exc = wx.resolve_for_handoff(window_exception, predecessor)
-            except wx.WindowExceptionError as exc:
-                raise SessionError(f'window exception refused, nothing created: {exc}') from None
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
             # replaces it, keeping the earlier reason as `refused_before`. Every other record is never replayed.
@@ -1788,7 +1783,20 @@ class Service:
                             req_wts.add(str(raw_p))
                     if req_wts != prior_wts:
                         raise SessionError('existing transaction has different intended worktrees; no create replayed')
+                if window_exception is not None and (
+                        not isinstance(existing.get('window_exception'), dict)
+                        or existing['window_exception'].get('id') != window_exception):
+                    raise SessionError('existing transaction was not launched with this window exception; '
+                                       'no create replayed')
                 return existing  # duplicate/ambiguous creation is never replayed
+            if window_exception is not None:
+                # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
+                # Checked only here, once a NEW launch is certain: a replay of a handoff that already used the
+                # exception (its approval is consumed) returns the existing record above instead of being refused.
+                try:
+                    window_exc = wx.resolve_for_handoff(window_exception, predecessor)
+                except wx.WindowExceptionError as exc:
+                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             if not quiesced:
                 raise SessionError('finish other writes/jobs and attest --quiesced first')
             self._check_public_checkpoint(checkpoint, allow_public=allow_public_checkpoint)
@@ -2089,6 +2097,15 @@ class Service:
             inst_digest = self._instruction_digest(cwd)
             if inst_digest is not None:
                 record['instruction_digest'] = inst_digest
+            if window_exc is not None:
+                # Take the single use under the ledger lock BEFORE the handoff record is saved and before the launch:
+                # a refused reserve leaves no record (a clean refusal, nothing created, never a stuck
+                # `creation-unknown`), and a launch that later times out or returns a bad receipt leaves the exception
+                # reserved (spent); `reconcile` consumes it when it recovers the successor. It is never released.
+                try:
+                    window_exc = wx.reserve(window_exception, predecessor, token)
+                except (wx.WindowExceptionError, OSError) as exc:
+                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
@@ -2173,13 +2190,6 @@ class Service:
                            f'{window_exc["id"]}: CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]} '
                            f'(default 300000); it ends with this session, so a further handoff starts at the default '
                            f'unless you request and get another (bin/ade-window-exception).')
-            if window_exc is not None:
-                # Take the single use under the ledger lock BEFORE the launch: a launch that times out or returns a bad
-                # receipt leaves the exception reserved (spent); it is never released, a new request is needed.
-                try:
-                    window_exc = wx.reserve(window_exception, predecessor, token)
-                except (wx.WindowExceptionError, OSError) as exc:
-                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
                 goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()
@@ -2561,6 +2571,35 @@ class Service:
             }
         return False, None, None
 
+    def _settle_window_exception(self, record):
+        """Mark the record's reserved window exception consumed by its recovered successor (issue #1301 part 2).
+
+        The handoff reserves the exception before the launch and consumes it on a parsed receipt; a launch whose receipt
+        was lost (timeout, malformed) or whose consume failed leaves it `reserved` while the successor runs with the
+        larger window. Returns True when the record changed (`ledger_error` set or cleared). Never raises: the
+        successor exists, so a ledger problem is reported and retried by the next reconcile, never undone."""
+        wexc = record.get('window_exception')
+        successor = record.get('successor')
+        if not isinstance(wexc, dict) or not isinstance(successor, str) or not successor:
+            return False
+        import ade_window_exception as wx
+        try:
+            st = wx.load().get(wexc.get('id'))
+            if st is not None and st['status'] == 'consumed' and st.get('successor') == successor:
+                pass  # already settled (the earlier consume landed): only clear a stale ledger_error
+            else:
+                if st is not None and st['status'] == 'reserved' and st.get('token') != record.get('token'):
+                    raise wx.WindowExceptionError('reserved by another handoff token')
+                wx.consume(wexc['id'], successor)
+        except (wx.WindowExceptionError, OSError) as exc:  # a ledger problem leaves the record as it was
+            msg = str(exc)[:200]
+            if wexc.get('ledger_error') == msg:
+                return False
+            wexc['ledger_error'] = msg
+            self.progress(f'warning: window exception {wexc.get("id")} not marked used: {exc}')
+            return True
+        return wexc.pop('ledger_error', None) is not None
+
     def reconcile(self, path):
         with self.transaction(self.load_record(path)) as (target, record):
             if not record or record.get('home') != str(self.home):
@@ -2569,6 +2608,9 @@ class Service:
                 raise SessionError('only predecessor or cross-agent requester reconciles an ambiguous creation')
             if record['status'] == 'awaiting-ack' and record.get('ack') is None and isinstance(record.get('successor'), str) and record['successor']:
                 dead, cause, info = self._inspect_successor_dead(record['successor'], token=record.get('token'), strict=True)
+                if not dead and isinstance(record.get('window_exception'), dict) and 'ledger_error' in record['window_exception']:
+                    if self._settle_window_exception(record):  # retry a consume that failed after a good launch
+                        self.save(target, record)
                 if dead:
                     record['status'] = 'successor-archived'
                     record['abandoned_successor'] = {
@@ -2605,6 +2647,7 @@ class Service:
                 record['status'] = 'first-turn-failed'
                 record['first_turn_failure'] = {'state': 'failed', 'cause': 'runtime-error-before-ack'}
             self.resolve_native_error(record)
+            self._settle_window_exception(record)  # the recovered successor really holds the exception's window
             self.save(target, record)
             return record
 
