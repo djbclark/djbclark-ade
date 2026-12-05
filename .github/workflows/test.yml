@@ -72,8 +72,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Keep the job name pytest-linux always green on docs/changelog-only changes so
-      # required checks stay satisfied without a ruleset edit. context-policy still runs.
+      # Reject unstamped PR fragments before installing tools, including when
+      # the suite selector would normally skip a changelog-only change.
+      - name: Validate changelog fragments
+        run: python3 bin/changelog-fold --check
+
+      # Keep pytest-linux reporting on docs/changelog-only changes so valid ones
+      # satisfy required checks without a ruleset edit. context-policy still runs.
       # Allowlist: CHANGELOG.md, changelog.d/**, docs/** — see docs/ci-notes.md.
       - name: Decide whether the full suite is required
         id: suite

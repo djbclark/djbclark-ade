@@ -180,6 +180,16 @@ Any other second row (a different account, or one with no account at all, which 
 stays None, and an unreadable row leaves an `(unmeasured)` None window so the measured account cannot open the plenty
 gate alone. A Fable cap row is no account of its own, so `cap_only` is gone. An unreadable Paseo report of another account
 adds that same marker to a measured pool (before, it was dropped and the pool could open on the other account).
+**Claude, two subscriptions (2026-12-05):** aiuse gives the $200 Max 20x and the $20 Pro the same `pool_id`/family, and a
+default `claude` launch runs as the live login, so the tightest-wins fold above let an idle or exhausted Pro
+account set the Max account's headroom (and the reverse). `route_agent.active_claude_account()` reads the LIVE login's
+email (`oauthAccount.emailAddress` of `~/.claude.json`), cross-checked against cswap's `sequence.json` record (stale after
+an in-session `/login`: a disagreement is unknown; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a fixture override, empty =
+unknown) and
+`_active_claude_rows` lets only that account's rows build the `claude` pool; the others ride along as `other_accounts`
+(information, never headroom). An active account absent from `--available` leaves the pool unreadable, not the other
+account's. Unknown active account keeps the fold above. The pool entry also carries `account`, `floor_percent`,
+`headroom_above_floor_percent`, `monthly_price` for the per-account wrap-up lines of `docs/quota-advisory.md`.
 A2c. **Default frontier order (rq-37, 2026-11-15; PR 708 Low 5; updated 2026-11-30).** `plan --kinds frontier` orders the pools that passed
 every gate by `[dispatch.repo_overrides.REPO] frontier_order` when the repository declares one (only tendcf: Astra,
 Fable, Neon, Carbon). `REPO` is the explicit `--repo`, else the repository of `--cwd` (`override_repo_of`, 2026-11-22; it used to be the
