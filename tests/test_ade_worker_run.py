@@ -83,7 +83,8 @@ elif a[0] == "run":
         else:  # a new file of the same text with another inode: the new one is made while the old one still exists
             Path(rp + ".new").write_text("STATUS: working\\n")
             os.replace(rp + ".new", rp)
-    print(json.dumps(d["run_out"]))
+    if not d.get("run_no_stdout"):
+        print(json.dumps(d["run_out"]))
     sys.exit(d.get("run_rc", 0))
 elif a[0] == "ls":
     rows = d["agents"]
@@ -954,6 +955,103 @@ def test_main_placement_window_missing_from_the_listing_refuses(main_env):
 def test_main_placement_refuses_window_middle(main_env):
     r = interactive(main_env, "--interactive", "--window-middle", "x")
     assert r.returncode == 1 and "--window-middle" in r.stderr and not main_env.calls()
+
+
+def error_line(r):
+    """The last stderr line: every refusal ends the run with exactly one `ade-worker-run: error: <reason>` line."""
+    lines = r.stderr.strip().splitlines()
+    assert lines and lines[-1].startswith("ade-worker-run: error: "), r.stderr
+    reason = lines[-1][len("ade-worker-run: error: "):]
+    assert reason.strip(), r.stderr
+    return reason
+
+
+def lead_refusal_window_middle(env):
+    return interactive(env, "--placement", "lead", "--window-middle", "tendcf nix-darwin", "--cwd", "/repo/lead"), "drop --window-middle"
+
+
+def lead_refusal_no_state_file(env):
+    (env.home / "agents/proj" / f"{LEAD}.json").unlink()
+    return interactive(env, "--placement", "lead"), "own window is unknown"
+
+
+def lead_refusal_window_not_listed(env):
+    env.data["workspaces"] = []
+    return interactive(env, "--placement", "lead"), "not in `paseo workspace ls"
+
+
+def lead_refusal_not_the_caller(env):
+    os.environ["PASEO_AGENT_ID"] = OTHER_LEAD
+    return interactive(env, "--placement", "lead", "--on-behalf-of-lead"), "run it as the lead itself"
+
+
+def lead_refusal_home_directory(env):
+    env.data["workspaces"][0]["cwd"] = os.path.expanduser("~")
+    return interactive(env, "--placement", "lead"), "outside the home directory"
+
+
+def lead_refusal_cwd_differs(env):
+    return interactive(env, "--placement", "lead", "--cwd", "/somewhere/else"), "paseo ignores --cwd"
+
+
+def lead_refusal_worker_box(env):
+    state = Path(os.environ["ADE_WORKER_RUN_STATE"])
+    state.mkdir(parents=True, exist_ok=True)
+    (state / f"{LEAD}.windows.json").write_text(json.dumps({
+        "windows": [LEAD_WKS], "entries": {LEAD_WKS: {"windowId": LEAD_WKS, "box": "WORKER", "repo": "repo", "lead": LEAD}}}))
+    return interactive(env, "--placement", "lead"), "registered as a WORKER box"
+
+
+def lead_refusal_run_fails_with_stderr_only(env):
+    env.data.update(run_rc=1, run_no_stdout=True, run_err="boom: provider unavailable\n")
+    return interactive(env, "--placement", "lead"), "paseo run failed (rc 1): boom: provider unavailable"
+
+
+def lead_refusal_run_fails_silently(env):
+    env.data.update(run_rc=1, run_no_stdout=True, run_err="")
+    return interactive(env, "--placement", "lead"), "paseo printed nothing"
+
+
+@pytest.mark.parametrize("scenario", [lead_refusal_window_middle, lead_refusal_no_state_file, lead_refusal_window_not_listed,
+                                      lead_refusal_not_the_caller, lead_refusal_home_directory, lead_refusal_cwd_differs,
+                                      lead_refusal_worker_box, lead_refusal_run_fails_with_stderr_only,
+                                      lead_refusal_run_fails_silently], ids=lambda f: f.__name__[len("lead_refusal_"):])
+def test_every_lead_placement_refusal_says_why_on_stderr(main_env, monkeypatch, scenario):
+    """2026-12-05: `--placement lead` with --window-middle exited 1 and its caller read the refusal as one more info line (`silent
+    exit 1`). Each refusal path under --placement lead ends stderr with one `error:` line that names its reason."""
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+    r, expected = scenario(main_env)
+    assert r.returncode == 1 and r.stdout == "", (r.returncode, r.stdout)
+    assert expected in error_line(r), r.stderr
+
+
+def test_a_refusal_quoting_multiline_control_byte_paseo_stderr_is_one_escaped_line(main_env, monkeypatch):
+    """PR 1330 review (adversary L1, Bugbot): paseo's stderr is quoted into the refusal, so a newline, ESC or BEL in it must not split
+    the `error:` line or reach the caller's terminal raw."""
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+    main_env.data.update(run_rc=1, run_no_stdout=True, run_err="line one\nline two\x1b]0;pwned\x07 tail\n")
+    r = interactive(main_env, "--placement", "lead")
+    assert r.returncode == 1
+    last = r.stderr.rstrip("\n").splitlines()[-1]
+    assert last.startswith("ade-worker-run: error: paseo run failed (rc 1): line one"), r.stderr
+    assert "line two" in last and "\\n" in last and "\\x1b" in last and "\\x07" in last, last
+    assert "\x1b" not in last and "\x07" not in last and "\r" not in last
+
+
+def test_a_refusal_with_no_message_still_prints_a_reason(env, monkeypatch, capsys):
+    """The backstop: an empty `Refused()` (a paseo or catalog error whose text is blank) still prints a reason and exits 1."""
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_empty_t", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ade_worker_run_empty_t", loader))
+    monkeypatch.syspath_prepend(str(ROOT / "bin"))
+    loader.exec_module(mod)
+
+    def refuse(opts, rest):
+        raise mod.Refused("")
+    monkeypatch.setattr(mod, "launch", refuse)
+    assert mod.main(["--lead", LEAD, "--slice", "alpha", "--placement", "lead", "--", "--no-wait", "B"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("ade-worker-run: error: refused with no reason recorded (Refused)"), err
 
 
 def test_default_placement_still_uses_the_workers_window(main_env):

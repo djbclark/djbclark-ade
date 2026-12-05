@@ -1442,7 +1442,8 @@ def launch(opts, rest: list[str]) -> int:
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
     if main_place and opts.window_middle is not None:
-        raise Refused("--window-middle sets a box's work metadata; --placement lead launches into the lead's own window")
+        raise Refused("--window-middle sets a box's work metadata; --placement lead launches into the lead's own window, which has "
+                      "none: drop --window-middle (or use --placement worker or other to name a box)")
     cwd = os.path.realpath(check_path_text("--cwd", opts.cwd or os.getcwd()))
     repo = opts.repo or wsn.repo_of(cwd)
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
@@ -1578,7 +1579,7 @@ def launch(opts, rest: list[str]) -> int:
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
             drop_stub()  # rc != 0: no agent was created, so no worker holds this path
-            raise Refused(f"paseo run failed (rc {rc}): {out.strip()[:300]}")
+            raise Refused(f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}")
         try:
             result = json.loads(out)
             agent_id = result["agentId"]
@@ -1891,7 +1892,12 @@ def main(argv: list[str]) -> int:
                 raise Refused(str(e)) from None
         return run(opts)
     except Refused as e:
-        sys.stderr.write(f"ade-worker-run: {e}\n")
+        # Every refusal is one `error:` line (never an empty one): a bare `ade-worker-run: <reason>` read like the info notes
+        # printed next to it, so a caller took the exit 1 for a silent failure (2026-12-05, `--placement lead` with --window-middle).
+        reason = esc(str(e).strip()) or f"refused with no reason recorded ({type(e).__name__}); this is a bug in ade-worker-run"
+        # esc() on the whole reason: any text a refusal quotes (paseo stderr, a window name) may hold newlines or ESC/BEL bytes, and a
+        # raw one splits the line or leaks an OSC sequence into the caller's terminal (PR 1330 review, adversary L1 and Bugbot).
+        sys.stderr.write(f"ade-worker-run: error: {reason}\n")
         return 1
 
 
