@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shlex
 import subprocess
 import sys
 import unicodedata
@@ -100,72 +102,195 @@ def test_keychain_lookup_is_attribute_only_never_dash_w():
 
 
 def _ready_fixture(tmp_path: Path, *, keychain: bool = True, plain: bool = False, email: str = "pro@example.org"):
-    d = tmp_path / "prof"
-    d.mkdir()
+    """A fake HOME with a default login (settings.json, CLAUDE.md, skills/) and a profile prepared the way `prepare` does."""
+    home = tmp_path / "home"
+    (home / ".claude" / "skills").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text('{"hooks": {}}')
+    (home / ".claude" / "CLAUDE.md").write_text("rules")
+    parent = home / ".claude-accounts"
+    d = parent / "prof"
+    for path in (parent, d):
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
     (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": email}}))
     if plain:
-        (d / ".credentials.json").write_text("{}")
+        (d / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {}}))
     acct = A.Account("pro", "pro@example.org", str(d), "claude-pro", "Claude (Pro)")
+    A.prepare(acct, home)
     cfg = tmp_path / "paseo.json"
     cfg.write_text(json.dumps({"agents": {"providers": {"claude-pro": A.provider_entry(acct)}}}))
-    return acct, cfg, _runner(keychain)
+    return acct, cfg, _runner(keychain), home
 
 
 @pytest.mark.skipif(not Path(A.SECURITY).exists(), reason="macOS security CLI only")
 def test_ready_when_signed_in_right_account_credential_stored_and_provider_points_here(tmp_path):
-    acct, cfg, run = _ready_fixture(tmp_path)
-    row = A.status_row(acct, paseo_config=cfg, run=run)
+    acct, cfg, run, home = _ready_fixture(tmp_path)
+    row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
     assert row["ready"] is True and row["next"] is None and all(row["checks"].values())
     assert row["keychain_service"] == A.keychain_service(acct.config_dir)
     assert "token" not in json.dumps(row).lower()
 
 
 def test_plain_credentials_file_counts_without_any_keychain_item(tmp_path):
-    acct, cfg, run = _ready_fixture(tmp_path, keychain=False, plain=True)
-    assert A.status_row(acct, paseo_config=cfg, run=run)["ready"] is True
+    acct, cfg, run, home = _ready_fixture(tmp_path, keychain=False, plain=True)
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["ready"] is True
 
 
 def test_wrong_account_signed_in_is_not_ready_and_asks_for_a_sign_in(tmp_path):
-    acct, cfg, run = _ready_fixture(tmp_path, plain=True, email="other@x.org")
-    row = A.status_row(acct, paseo_config=cfg, run=run)
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True, email="other@x.org")
+    row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
     assert row["ready"] is False and row["checks"]["signed_in_as_expected"] is False
     assert row["next"].startswith("operator: sign in once: env CLAUDE_CONFIG_DIR=")
 
 
 def test_no_credential_is_not_ready(tmp_path):
-    acct, cfg, run = _ready_fixture(tmp_path, keychain=False, plain=False)
-    row = A.status_row(acct, paseo_config=cfg, run=run)
+    acct, cfg, run, home = _ready_fixture(tmp_path, keychain=False, plain=False)
+    row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
     assert row["ready"] is False and row["checks"]["credential_stored"] is False
 
 
 def test_provider_missing_or_pointing_elsewhere_is_not_ready(tmp_path):
-    acct, cfg, run = _ready_fixture(tmp_path, plain=True)
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
     cfg.write_text(json.dumps({"agents": {"providers": {"claude-pro": {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}}}}))
-    row = A.status_row(acct, paseo_config=cfg, run=run)
+    row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
     assert row["checks"]["paseo_provider_defined"] and not row["checks"]["paseo_provider_points_here"]
     assert "paseo reload" in row["next"]
     cfg.write_text("{}")
-    assert A.status_row(acct, paseo_config=cfg, run=run)["checks"]["paseo_provider_defined"] is False
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["paseo_provider_defined"] is False
 
 
-def _cli(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-I", str(CLI), *args], capture_output=True, text=True, timeout=60)
+def _cli(*args: str, home: Path) -> subprocess.CompletedProcess[str]:
+    """Hermetic: HOME is a temp dir, so the operator's real ~/.paseo/config.json and ~/.claude are never read."""
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    return subprocess.run([sys.executable, "-I", str(CLI), *args], capture_output=True, text=True, timeout=60, env=env)
 
 
 def test_cli_provider_and_login_print_without_writing(tmp_path):
     cfg = _toml(tmp_path)
-    r = _cli("provider", "pro", "--config", str(cfg))
+    r = _cli("provider", "pro", "--config", str(cfg), home=tmp_path)
     assert r.returncode == 0
     entry = json.loads(r.stdout)["agents"]["providers"]["claude-pro"]
     assert entry["extends"] == "claude" and entry["env"]["CLAUDE_CONFIG_DIR"].endswith("/.claude-accounts/pro")
-    r = _cli("login", "pro", "--config", str(cfg))
+    r = _cli("login", "pro", "--config", str(cfg), home=tmp_path)
     assert r.returncode == 0 and r.stdout.split()[:2] == ["env", f"CLAUDE_CONFIG_DIR={entry['env']['CLAUDE_CONFIG_DIR']}"]
     assert r.stdout.strip().endswith("claude auth login")
 
 
 def test_cli_status_exit_codes(tmp_path):
     cfg = _toml(tmp_path, config_dir=str(tmp_path / "missing"))
-    r = _cli("status", "--config", str(cfg), "--json")
+    r = _cli("status", "--config", str(cfg), "--json", home=tmp_path)
     assert r.returncode == 1 and json.loads(r.stdout)[0]["ready"] is False
-    assert _cli("status", "nope", "--config", str(cfg)).returncode == 2
-    assert _cli("status", "--config", str(tmp_path / "absent.toml")).returncode == 2
+    assert _cli("status", "nope", "--config", str(cfg), home=tmp_path).returncode == 2
+    assert _cli("status", "--config", str(tmp_path / "absent.toml"), home=tmp_path).returncode == 2
+
+
+# --- repair round (adversary BLOCK on 4f44553): shared settings, private dir, guard, quoting, credential shape -------------
+
+def test_bare_profile_without_the_shared_settings_is_not_ready(tmp_path):
+    """HIGH 1: a profile with its own empty settings runs workers without the machine's hooks, deny rules and CLAUDE.md."""
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["ready"] is True
+    for name in A.REQUIRED_LINKS:
+        link = Path(acct.config_dir) / name
+        link.unlink()
+        row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
+        assert row["ready"] is False and row["checks"]["shared_settings"] is False, name
+        assert "prepare pro" in row["next"]
+        link.symlink_to(home / ".claude" / name)
+
+
+def test_link_to_another_file_or_a_copy_is_not_shared_settings(tmp_path):
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    other = tmp_path / "other-settings.json"
+    other.write_text("{}")
+    link = Path(acct.config_dir) / "settings.json"
+    link.unlink()
+    link.symlink_to(other)
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["shared_settings"] is False
+    link.unlink()
+    link.write_text('{"hooks": {}}')                       # a real copy drifts from ~/.claude: not shared either
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["shared_settings"] is False
+
+
+def test_optional_links_are_advisory_only(tmp_path):
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
+    assert row["optional_links"]["skills"] is True and row["optional_links"]["agents"] is False   # fixture has no agents/
+    assert row["ready"] is True
+
+
+def test_prepare_creates_private_dirs_links_inside_the_profile_and_never_overwrites(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text("S")
+    (home / ".claude" / "CLAUDE.md").write_text("C")
+    acct = A.Account("pro", "p@x.org", str(home / ".claude-accounts" / "pro"), "claude-pro", "L")
+    before = {p: p.read_text() for p in (home / ".claude").iterdir()}
+    out = A.prepare(acct, home)
+    assert A.dir_private(Path(acct.config_dir)) and A.dir_private(Path(acct.config_dir).parent)
+    assert all(A.link_state(acct, n, home) for n in A.REQUIRED_LINKS)
+    assert {p: p.read_text() for p in (home / ".claude").iterdir()} == before          # ~/.claude untouched
+    assert any("skipped agents" in line for line in out)
+    assert A.prepare(acct, home) == [line for line in A.prepare(acct, home)]            # idempotent
+    real = Path(acct.config_dir) / "settings.json"
+    real.unlink()
+    real.write_text("mine")
+    assert any(line.startswith("LEFT") for line in A.prepare(acct, home)) and real.read_text() == "mine"
+
+
+def test_world_readable_or_symlinked_profile_dir_is_not_ready(tmp_path):
+    """MEDIUM 2: Claude creates transcripts at 755 inside the dir, so the dir and its parent must be 0700."""
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    d = Path(acct.config_dir)
+    for path in (d, d.parent):
+        path.chmod(0o755)
+        row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
+        assert row["checks"]["dir_private"] is False and row["ready"] is False
+        path.chmod(0o700)
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["ready"] is True
+    moved = tmp_path / "elsewhere"
+    d.rename(moved)
+    d.symlink_to(moved)
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["dir_private"] is False
+
+
+@pytest.mark.parametrize("raw", ["~", "~/", "~/.claude", "~/.claude/", "~/.claude/.", "~/.claude/sub", "~/x/../.claude", "/h/.claude//"])
+def test_default_login_dir_is_refused_in_every_spelling(tmp_path, raw):
+    """LOW 3."""
+    with pytest.raises(A.AccountConfigError, match="default login"):
+        A.load_accounts(_toml(tmp_path, config_dir=raw), home=Path("/h"))
+
+
+def test_symlink_to_the_default_login_dir_is_refused(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / "alias").symlink_to(home / ".claude")
+    with pytest.raises(A.AccountConfigError, match="default login"):
+        A.load_accounts(_toml(tmp_path, config_dir=str(home / "alias")), home=home)
+
+
+def test_next_step_quotes_a_hostile_config_dir_like_the_login_command(tmp_path):
+    """LOW 4."""
+    d = tmp_path / "a b; touch pwned"
+    acct = A.Account("pro", "p@x.org", str(d), "claude-pro", "L")
+    checks = {k: True for k in ("dir_exists", "dir_private", "shared_settings")} | {"credential_stored": False, "signed_in_as_expected": False}
+    text = A.next_step(acct, checks)
+    assert text == "operator: sign in once: " + shlex.join(A.login_command(acct))
+    assert shlex.split(text.split(": ", 2)[2])[1] == f"CLAUDE_CONFIG_DIR={d}"
+
+
+def test_a_stray_empty_credentials_file_is_not_a_sign_in(tmp_path):
+    """LOW 7."""
+    acct, cfg, run, home = _ready_fixture(tmp_path, keychain=False, plain=False)
+    (Path(acct.config_dir) / ".credentials.json").write_text("{}")
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["credential_stored"] is False
+    (Path(acct.config_dir) / ".credentials.json").write_text("")
+    assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["credential_stored"] is False
+
+
+def test_cli_status_never_reads_the_real_home(tmp_path):
+    """LOW 5: with HOME pointing at an empty temp dir the default login's files are absent, so nothing can be ready."""
+    r = _cli("status", "--json", home=tmp_path)
+    rows = json.loads(r.stdout)
+    assert r.returncode == 1 and rows[0]["checks"]["paseo_provider_defined"] is False
+    assert rows[0]["config_dir"].startswith(str(tmp_path))

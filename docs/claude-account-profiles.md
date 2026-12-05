@@ -87,8 +87,19 @@ the hashed Keychain item for a non-default dir. So once `claude-pro` is defined 
 Usage screen should list the Pro account, with strict source scoping; confirm that with the live check below. No upstream issue is
 needed (nothing missing); if the live check shows the Pro account absent, file it as a bug against #11149.
 
+**A bare profile has NO hooks, deny rules or global instructions.** Each `CLAUDE_CONFIG_DIR` has its own settings, and this machine has no
+managed-settings file, so the secret-read deny list, the PreToolUse/Stop/UserPromptSubmit gates, the `permissions.deny` rules, the
+sandbox/env blocks and `~/.claude/CLAUDE.md` live only in `~/.claude`. A profile therefore **links** `settings.json` and `CLAUDE.md`
+(required) and `agents`, `skills`, `commands`, `rules` (advisory) from `~/.claude` (the layout cswap's own session profiles use);
+`ade-claude-account status` reports `ready` only when both required links resolve (realpath) to the `~/.claude` files, and a routing
+service for `claude-pro` must refuse a profile whose `status` is not `ready`. Deliberately NOT shared: user-scope MCP servers
+(they live in `~/.claude.json`, which is per login) and history/transcripts. The profile dir and its parent must be mode 0700 and
+real directories owned by you (Claude creates transcripts at 755 inside it); `status` checks that too (`dir_private`).
+
 ## E. One-time operator steps (nothing here is done by agents)
 
+0. `bin/ade-claude-account prepare pro`: creates `~/.claude-accounts/pro` mode 0700 and links the shared files into it. It writes only
+   inside the profile dir, never `~/.claude`, and never replaces a real file (it prints `LEFT ...` instead). Run it BEFORE the sign-in.
 1. `bin/ade-claude-account login pro` prints `env CLAUDE_CONFIG_DIR=/Users/djbclark/.claude-accounts/pro claude auth login`. Run it
    in a terminal and finish the browser OAuth as **djbclark@mit.edu**. This is the only interactive step.
 2. Add the `claude-pro` provider JSON (`bin/ade-claude-account provider pro`) under `agents.providers` in `~/.paseo/config.json`,
@@ -99,7 +110,7 @@ needed (nothing missing); if the live check shows the Pro account absent, file i
 ## F. The helper
 
 `bin/ade-claude-account` (module `bin/ade_claude_account.py`, config `config/claude-accounts.toml`): `status [ID] [--json]` (exit 0
-all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`. It is read-only: it reads `<dir>/.claude.json`
+all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`, and `prepare ID` (the only writer, profile dir only). `status` is read-only: it reads `<dir>/.claude.json`
 (`oauthAccount.emailAddress` only), the Paseo provider's `env.CLAUDE_CONFIG_DIR`, and asks the Keychain whether the hashed item
 exists (attribute lookup, never `-w`, so no decryption and no prompt). It never writes `~/.paseo/config.json`, never signs in and
 never prints a credential. Tests: `tests/test_ade_claude_account.py`.

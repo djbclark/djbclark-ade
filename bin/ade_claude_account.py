@@ -17,6 +17,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
+import stat
 import subprocess
 import tomllib
 import unicodedata
@@ -66,6 +68,21 @@ def expand_dir(raw: str, home: Path | None = None) -> str:
     return out
 
 
+def default_claude_dir(home: Path | None = None) -> Path:
+    return (home if home is not None else Path.home()) / ".claude"
+
+
+def _is_default_login_dir(config_dir: str, home: Path | None) -> bool:
+    """True for HOME itself, ~/.claude and anything under it, however spelled (trailing slash, `.`, `..`, symlinks)."""
+    base = home if home is not None else Path.home()
+    for cand in (os.path.normpath(config_dir), os.path.realpath(config_dir)):
+        for root in (os.path.normpath(str(base)), os.path.realpath(str(base))):
+            default = os.path.join(root, ".claude")
+            if cand == root or cand == default or cand.startswith(default + os.sep):
+                return True
+    return False
+
+
 def load_accounts(path: Path = DEFAULT_CONFIG, home: Path | None = None) -> list[Account]:
     try:
         data = tomllib.loads(Path(path).read_text())
@@ -86,8 +103,11 @@ def load_accounts(path: Path = DEFAULT_CONFIG, home: Path | None = None) -> list
         )
         if not _provider_id_ok(acct.paseo_provider) or not _provider_id_ok(acct.id):
             raise AccountConfigError(f"[[account]] {acct.id!r}: id and paseo_provider must match [a-z][a-z0-9-]*")
-        if acct.paseo_provider in ("claude", "codex") or acct.config_dir == expand_dir("~/.claude", home):
-            raise AccountConfigError(f"[[account]] {acct.id!r}: the default login is not a profile; use its own config dir")
+        if acct.paseo_provider in ("claude", "codex"):
+            raise AccountConfigError(f"[[account]] {acct.id!r}: paseo_provider must be a new profile id, not a built-in provider")
+        if _is_default_login_dir(acct.config_dir, home):
+            raise AccountConfigError(f"[[account]] {acct.id!r}: config_dir {acct.config_dir!r} is HOME or the default login's ~/.claude; "
+                                     "a profile needs its own directory")
         out.append(acct)
     for attr in ("id", "paseo_provider", "config_dir", "email"):
         values = [getattr(a, attr) for a in out]
@@ -113,6 +133,52 @@ def login_command(acct: Account) -> list[str]:
     return ["env", f"CLAUDE_CONFIG_DIR={acct.config_dir}", "claude", "auth", "login"]
 
 
+# What a profile must share with the default login so its workers run under the same hooks, deny rules and global
+# instructions (no managed-settings file exists on this machine, so they live only in ~/.claude). REQUIRED links are a
+# readiness condition; the others are advisory (skills/agents/commands are conveniences, not gates).
+REQUIRED_LINKS = ("settings.json", "CLAUDE.md")
+OPTIONAL_LINKS = ("agents", "skills", "commands", "rules")
+
+
+def link_state(acct: Account, name: str, home: Path | None = None) -> bool:
+    """`<profile>/<name>` is a symlink whose realpath is the default login's `<name>` (which must exist)."""
+    mine, theirs = Path(acct.config_dir) / name, default_claude_dir(home) / name
+    return mine.is_symlink() and theirs.exists() and os.path.realpath(mine) == os.path.realpath(theirs)
+
+
+def dir_private(path: Path) -> bool:
+    """lstat: a real directory (not a symlink), owned by this user, no group/other access."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0
+
+
+def prepare(acct: Account, home: Path | None = None) -> list[str]:
+    """Create the profile dir (and its parent) mode 0700 and link the shared files from the default login INTO THE PROFILE.
+    Never touches ~/.claude, never replaces an existing real file, never signs in. Returns what it did, one line each."""
+    done: list[str] = []
+    d = Path(acct.config_dir)
+    for path in (d.parent, d):
+        if not path.exists():
+            path.mkdir(mode=0o700)
+            done.append(f"created {path} (0700)")
+    default = default_claude_dir(home)
+    for name in REQUIRED_LINKS + OPTIONAL_LINKS:
+        target, link = default / name, d / name
+        if not target.exists():
+            done.append(f"skipped {name}: {target} does not exist")
+        elif link.is_symlink() or not link.exists():
+            if not link_state(acct, name, home):
+                link.unlink(missing_ok=True)
+                link.symlink_to(target)
+                done.append(f"linked {link} -> {target}")
+        else:
+            done.append(f"LEFT {link}: a real file or dir is there; move it aside to link it")
+    return done
+
+
 def profile_identity(config_dir: str) -> str | None:
     """`oauthAccount.emailAddress` of `<dir>/.claude.json` (lower-cased), or None. Nothing else is read."""
     try:
@@ -121,6 +187,16 @@ def profile_identity(config_dir: str) -> str | None:
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
     return mail.strip().lower() or None if isinstance(mail, str) else None
+
+
+def credentials_file_valid(config_dir: str) -> bool:
+    """`<dir>/.credentials.json` parses as an object holding a `claudeAiOauth` key. Only key presence is checked; no value is read
+    into the result, so a stray `{}` or an empty file is not a sign-in."""
+    try:
+        raw = json.loads((Path(config_dir) / ".credentials.json").read_text())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(raw, dict) and isinstance(raw.get("claudeAiOauth"), dict)
 
 
 def keychain_item_exists(service: str, *, run: Callable[..., Any] = subprocess.run) -> bool:
@@ -146,17 +222,20 @@ def paseo_provider_env_dir(provider: str, config_path: Path | None = None) -> tu
     return True, value if isinstance(value, str) else None
 
 
-def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
+def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable[..., Any] = subprocess.run,
+               home: Path | None = None) -> dict[str, Any]:
     """One account's readiness. `ready` needs: the dir, a sign-in as the RIGHT email, a stored credential, and the Paseo
     provider pointing at exactly this dir."""
     d = Path(acct.config_dir)
     identity = profile_identity(acct.config_dir)
-    plain = (d / ".credentials.json").is_file()
+    plain = credentials_file_valid(acct.config_dir)
     service = keychain_service(acct.config_dir)
     keychain = keychain_item_exists(service, run=run)
     defined, provider_dir = paseo_provider_env_dir(acct.paseo_provider, paseo_config)
     checks = {
         "dir_exists": d.is_dir(),
+        "dir_private": dir_private(d) and dir_private(d.parent),
+        "shared_settings": all(link_state(acct, n, home) for n in REQUIRED_LINKS),
         "signed_in_as_expected": identity == acct.email,
         "credential_stored": plain or keychain,
         "paseo_provider_defined": defined,
@@ -166,13 +245,16 @@ def status_row(acct: Account, *, paseo_config: Path | None = None, run: Callable
         "id": acct.id, "email": acct.email, "config_dir": acct.config_dir, "paseo_provider": acct.paseo_provider,
         "identity": identity, "keychain_service": service, "credentials_file": plain, "keychain_item": keychain,
         "checks": checks, "ready": all(checks.values()),
+        "optional_links": {n: link_state(acct, n, home) for n in OPTIONAL_LINKS},
         "next": next_step(acct, checks),
     }
 
 
 def next_step(acct: Account, checks: dict[str, bool]) -> str | None:
-    if not checks["dir_exists"] or not checks["credential_stored"] or not checks["signed_in_as_expected"]:
-        return "operator: sign in once: " + " ".join(login_command(acct))
+    if not checks["dir_exists"] or not checks["dir_private"] or not checks["shared_settings"]:
+        return f"operator: run `ade-claude-account prepare {acct.id}` first (private 0700 dir + settings.json/CLAUDE.md links)"
+    if not checks["credential_stored"] or not checks["signed_in_as_expected"]:
+        return "operator: sign in once: " + shlex.join(login_command(acct))
     if not checks["paseo_provider_defined"] or not checks["paseo_provider_points_here"]:
         return f"operator: add provider {acct.paseo_provider!r} to ~/.paseo/config.json (print it: ade-claude-account provider {acct.id}) and `paseo reload`"
     return None
