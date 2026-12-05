@@ -402,6 +402,31 @@ def log_revive(
     )
 
 
+def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
+    """When a refusal leaves the sender at a dead end, name why and what to run: the target's state (archived, closed, gone) and,
+    when it is a repo's lead, the exact `ade-lead-of ensure REPO` command that opens a fresh lead (operator ruling 2026-12-05).
+    Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
+    try:
+        try:
+            record = paseo_inspect(paseo, env=env)(target)
+        except LookupError:
+            record = None
+        state = "gone" if record is None else lead_of.lead_state(record)
+        if state not in lead_of.DEAD_STATES:
+            return ""
+        ident = record.get("Id") if isinstance(record, dict) and isinstance(record.get("Id"), str) else target
+        records = dict(state_dir=kw.get("state_dir"), home=kw.get("home"), env=env)
+        repo = lead_of.repo_for_lead_id(ident, **records)  # the repo this agent is the recorded lead of
+        if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
+            repo = lead_of.infer_repo_from_agent(record)
+        if repo is None:
+            return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
+                    f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
+        return " " + lead_of.dead_lead_text(repo, ident, state)
+    except Exception:  # noqa: BLE001 - a hint must never change the refusal
+        return ""
+
+
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send", **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
@@ -417,7 +442,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
     except Exception:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
-        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback")
+        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
     inspect_fn = paseo_inspect(paseo, env=env)
     if "find_candidates" not in kw:

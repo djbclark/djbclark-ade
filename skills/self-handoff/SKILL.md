@@ -421,7 +421,10 @@ the predecessor's id needs a hand step (2026-11-14; automatic `ade-net-resume` t
 `com.djbclark.ade-net-resume.plist` (and `--lead-file` installs read `supervisor/lead` each tick),
 and the repo-keyed lead record readable via `~/src/djbclark-ade/bin/ade-lead-of <REPO>`,
 and the installed `ade-net-resume` / `ade-auto-permit` jobs and `fable-wait` follow the completed
-chain (`docs/self-session.md` C0, C0a, C0c). After a manual handoff that never ran `finish`, run
+chain (`docs/self-session.md` C0, C0a, C0c). A repo whose recorded lead is closed, archived or gone (a lead that died with no
+handoff) gets a fresh one by default (operator, 2026-12-05): a refused send or `ade-lead-of REPO` prints the state and
+`~/src/djbclark-ade/bin/ade-lead-of ensure REPO`, which re-checks live, refuses while a lead is live, opens a routed top-level
+lead and records it, and never un-archives the dead one (`docs/archived-send-guard.md`). After a manual handoff that never ran `finish`, run
 `~/src/djbclark-ade/bin/ade-self-session link --predecessor <OLD_UUID> --successor <NEW_UUID> --operator-attested [--repo <REPO>]`
 once the predecessor is archived so the completed succession link, `supervisor/lead`, legacy
 `ade-net-resume` plist, and `ade-lead-of` record are all updated cleanly.

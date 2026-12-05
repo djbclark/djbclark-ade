@@ -1,0 +1,7 @@
+### Added
+
+- `bin/ade-lead-of ensure REPO` (`ade_lead_of.ensure_repo_lead`): when a repo's recorded lead is closed, archived or gone and no live candidate exists, opens a fresh top-level lead by the routed launch (`route_agent.py plan`, model and effort the router's) and records it as the repo lead, under the per-repo lock so two callers open one lead; refuses (exit 4) while a lead is live and never messages or un-archives the dead one; `--dry-run`, `--cwd`, `--json`. `ade-lead-of list --check` shows each recorded lead's live state (operator ruling 2026-12-05). (#PR)
+
+### Changed
+
+- The send guard's refusals about a dead repo lead (an archived lead, and `enrolled authority unavailable; no local fallback`) and `ade-lead-of REPO` now name the target's state (archived, closed, gone) and the repo, and print the exact `ade-lead-of ensure REPO` command, instead of a dead end; `discover_live_candidates` no longer counts a closed or errored agent as a live lead. Docs: `docs/archived-send-guard.md`, `docs/self-session.md`, `docs/orchestration-practices.md`, `skills/self-handoff`. (#PR)

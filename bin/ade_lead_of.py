@@ -13,11 +13,18 @@ Resolution order (`resolve_repo_lead`):
      + lead labels, registered `LEAD` window in `ade_ws_names`, or a lead label + repo cwd). Every fallback result carries
      `verified: false` and is NEVER used as an automatic send redirect.
 
+Default when the recorded lead is dead (operator ruling 2026-12-05: "You can always open a new lead if it doesnt exist"):
+`bin/ade-lead-of ensure REPO` re-checks the recorded lead live under the per-repo lock and, only when it is closed, archived or
+gone (and no live candidate exists), opens a fresh top-level lead by the routed launch (`route_agent.py plan`) and records it.
+It never messages, resumes or un-archives the dead lead. The refusal text of the send guard and `get` name the state and this
+exact command (`ensure_command`).
+
 Exit codes for `bin/ade-lead-of`:
-  0  resolved a verified live lead (or a single unverified fallback when `--allow-unverified` is set)
-  1  no lead found or multiple ambiguous candidates
+  0  resolved a verified live lead (or a single unverified fallback when `--allow-unverified` is set); `ensure`: opened one
+  1  no lead found or multiple ambiguous candidates; `ensure`: could not open one (Paseo, router or launch failure)
   2  invalid usage or repo/UUID validation failure
   3  unverified fallback guess (single candidate or Paseo unavailable to confirm a recorded lead)
+  4  `ensure` only: nothing to open, a live lead (or live candidate) of the repo exists
 """
 from __future__ import annotations
 
@@ -29,10 +36,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,11 +53,17 @@ REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 UUID_RE = succ.UUID_RE
 REPO_LEADS_ENV = "ADE_REPO_LEADS_DIR"
 MAX_RECORD_BYTES = 65536
+NIL_UUID = "00000000-0000-4000-8000-000000000000"  # fills the discarded `--lead` head of a router plan when no id is at hand
 
 EXIT_OK = 0
 EXIT_NOT_FOUND = 1
 EXIT_USAGE = 2
 EXIT_UNVERIFIED = 3
+EXIT_LIVE = 4
+
+ENSURE_BIN = "~/src/djbclark-ade/bin/ade-lead-of"  # the canonical checkout's helper: the text a refusal tells an agent to run
+DEAD_STATES = frozenset(("archived", "closed", "error", "gone"))
+STRIPPED_ENV = ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID")  # a new lead is top-level, never a child of the caller
 
 
 
@@ -162,8 +177,11 @@ def _repo_lead_lock(
     repo_leads_dir: Path | None = None,
     state_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
 ):
-    """Acquire an exclusive per-repo flock without following symlinks on the store dir or lock file."""
+    """Acquire an exclusive per-repo flock without following symlinks on the store dir or lock file.
+
+    `timeout` (seconds) polls instead of blocking forever and raises TimeoutError (an OSError) when the lock stays held."""
     path = repo_record_path(clean_repo, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
     parent = path.parent
     if not parent.exists() and not parent.is_symlink():
@@ -187,7 +205,18 @@ def _repo_lead_lock(
         lock_st = os.fstat(lock_fd)
         if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != os.geteuid() or (lock_st.st_mode & 0o022):
             raise OSError(f"lock path invalid, writable by others, or not owned by caller: {parent / lock_name}")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"repo lead lock for {clean_repo} still held after {timeout:g}s") from None
+                    time.sleep(0.05)
         yield
     finally:
         if lock_fd >= 0:
@@ -396,6 +425,57 @@ def _is_archived_row(row: Mapping[str, Any]) -> bool:
     return False
 
 
+def lead_state(info: Any) -> str:
+    """`live`, `archived`, `closed` or `error` for an inspect/ls record; `unknown` when it says none of them.
+    A closed or errored agent is not archived (a send would resume it), but it is not a working lead either."""
+    if not isinstance(info, Mapping):
+        return "unknown"
+    if _is_archived_row(info):
+        return "archived"
+    status = str(info.get("Status") or info.get("status") or "").strip().lower()
+    if status in ("closed", "error"):
+        return status
+    if info.get("Archived") is False or info.get("archived") is False:
+        return "live"
+    return "unknown"
+
+
+def probe_state(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> tuple[str, dict[str, Any] | None]:
+    """`(state, record)`: `gone` when Paseo does not know the agent, `unknown` when it cannot answer, else `lead_state`."""
+    try:
+        info = inspect(agent_id)
+    except LookupError:
+        return "gone", None
+    except Exception:  # noqa: BLE001 - Paseo unavailable: nothing is proven
+        return "unknown", None
+    return lead_state(info), info if isinstance(info, dict) else None
+
+
+def ensure_command(repo: str) -> str:
+    """The exact command that opens and records a fresh lead of `repo` (printed by every refusal about a dead lead)."""
+    return f"{ENSURE_BIN} ensure {validate_repo(repo)}"
+
+
+def dead_lead_text(repo: str, lead_id: str | None, state: str) -> str:
+    """One sentence naming the dead recorded lead's state and the exact command that opens a fresh one."""
+    who = f"{lead_id[:7]} ({lead_id})" if lead_id else "none recorded"
+    what = {"gone": "gone (unknown to Paseo)", "archived": "archived", "closed": "closed", "error": "in error"}.get(state, state)
+    return (f"The {repo} lead ({who}) is {what}. A fresh {repo} lead opens by default (operator ruling 2026-12-05): run "
+            f"`{ensure_command(repo)}`; it re-checks the lead live, refuses when one is live, opens one by the routed launch and "
+            f"records it, and never un-archives or messages the dead one.")
+
+
+def repo_for_lead_id(lead_id: str, *, repo_leads_dir: Path | None = None, state_dir: Path | None = None,
+                     home: Path | None = None, env: Mapping[str, str] | None = None) -> str | None:
+    """The repo whose recorded lead is `lead_id` (a full id or an id prefix of at least 7 hex digits), else None."""
+    if not isinstance(lead_id, str) or not re.fullmatch(r"[0-9a-f][0-9a-f-]{6,35}", lead_id):
+        return None
+    for rec in list_repo_leads(repo_leads_dir=repo_leads_dir, state_dir=state_dir, home=home, env=env):
+        if isinstance(rec.get("lead"), str) and rec["lead"].startswith(lead_id):
+            return rec["repo"]
+    return None
+
+
 def format_designation(
     agent_id: str,
     *,
@@ -474,7 +554,7 @@ def discover_live_candidates(
         raw_ws_id = row.get("workspaceId") if isinstance(row.get("workspaceId"), str) else row.get("WorkspaceId")
         ws_id = raw_ws_id if isinstance(raw_ws_id, str) else None
         is_reg_lead = bool(ws_id and ws_id in registered_lead_ws)
-        if _is_archived_row(row) or _is_worker_row(row):
+        if _is_archived_row(row) or _is_worker_row(row) or lead_state(row) in ("closed", "error"):
             continue
         labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else row.get("Labels")
         labels = labels if isinstance(labels, Mapping) else {}
@@ -634,6 +714,7 @@ def resolve_repo_lead(
                 "lead": resolved,
                 "short_id": resolved[:7],
                 "verified": True,
+                "state": lead_state(info),
                 "source": "record+succession" if resolved != recorded_id else "record",
                 "record": rec,
                 "workspace_id": ws_id,
@@ -770,6 +851,13 @@ def candidates_hint_for_refusal(
         return (
             f" Unverified live candidate lead(s) for {repo} (not redirected — verify before sending): {formatted}"
         )
+    if res.get("source") == "none":  # no live lead at all: when the refused target IS that lead, say what to run
+        rec = read_repo_lead(repo, repo_leads_dir=repo_leads_dir, state_dir=state_dir, home=home, env=env)
+        recorded = rec.get("lead") if rec else None
+        row = dict(target_record) if isinstance(target_record, Mapping) else {}
+        is_lead = target_id in (recorded, res.get("stale_record")) or (target_id and not _is_worker_row(row))
+        if target_id and is_lead:
+            return " " + dead_lead_text(repo, target_id, lead_state(row) if lead_state(row) != "unknown" else "archived")
     return ""
 
 
@@ -893,6 +981,216 @@ def paseo_list_workspaces_fn(paseo: str = "paseo", timeout: int = 10, env: Mappi
     return ws_cli
 
 
+class EnsureError(Exception):
+    """`ensure` could not decide or open (Paseo, router or launch failure); nothing is recorded."""
+
+
+def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    return {k: v for k, v in _env(env).items() if k not in STRIPPED_ENV}
+
+
+def plan_lead_launch(
+    repo: str,
+    *,
+    cwd: str,
+    lead_hint: str,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> list[str]:
+    """Fresh routed plan for one judgment slice; returns the `paseo run` flags the router chose (its `dispatch` line after `--`).
+
+    The model, effort, provider and mode come from the router (`bin/route_agent.py plan`), never from this module. `lead_hint`
+    only fills the line's `ade-worker-run --lead` head, which is discarded: this module launches a top-level lead, not a worker."""
+    argv = [sys.executable, str(Path(__file__).with_name("route_agent.py")), "plan", "--kinds", "judgment", "--json",
+            "--lead", lead_hint, "--slice", f"lead-{repo}", "--cwd", cwd, "--repo", repo]
+    try:
+        proc = runner(argv, env=dict(_env(env)), capture_output=True, text=True, timeout=90, check=False)
+        if proc.returncode != 0:
+            raise EnsureError(f"router plan failed (rc {proc.returncode}); no lead opened")
+        data = json.loads(proc.stdout)
+        slices = data["slices"]
+        if data.get("stale") is not False or len(slices) != 1:
+            raise EnsureError("router evidence is stale or ambiguous; no lead opened")
+        row = slices[0]
+        dispatch = row["dispatch"]
+        warnings = [w for w in (row.get("dispatch_warnings") or [])
+                    if not (isinstance(w, str) and w.startswith("lead ") and "is not the caller's own id" in w)]
+        if warnings:
+            raise EnsureError("router dispatch warnings: " + "; ".join(str(w) for w in warnings[:3]))
+        words = shlex.split(dispatch)
+        if not words or Path(words[0]).name != "ade-worker-run" or "--" not in words:
+            raise EnsureError("router chose a launch path with no `paseo run` flags (cursor-cloud?); no lead opened")
+        flags = words[words.index("--") + 1:]
+    except EnsureError:
+        raise
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise EnsureError(f"router evidence unavailable ({type(exc).__name__}); no lead opened") from None
+    if not flags or not all(isinstance(f, str) for f in flags):
+        raise EnsureError("router returned no launch flags; no lead opened")
+    return [f for f in flags if f != "--json"]
+
+
+def lead_brief(repo: str, cwd: str, predecessor: str | None, state: str) -> str:
+    who = f"{predecessor} (now {state})" if predecessor else "none on record"
+    return (
+        f"You are the new lead of the `{repo}` repository, opened by `ade-lead-of ensure {repo}` because its recorded lead "
+        f"({who}) was not live (operator ruling 2026-12-05: a repo's lead is opened by default when it does not exist). "
+        f"Your cwd is the primary checkout {cwd}: read its AGENTS.md first, then the session-handoff Tier 1 pointer for it "
+        f"(`/baton` reader protocol) and the repo's queue, and carry on the repo's open work under its standing orders. "
+        f"You are recorded as the repo lead already (`~/src/djbclark-ade/bin/ade-lead-of {repo}` shows you). Name your window "
+        f"with `ade-worker-run rename-lead`. Never message, resume or un-archive the predecessor: it is not a peer. "
+        f"Do your own edits only in a claimed worktree, never in the shared checkout."
+    )
+
+
+def launch_top_level_lead(
+    repo: str,
+    *,
+    cwd: str,
+    flags: list[str],
+    brief: str,
+    predecessor: str | None,
+    paseo: str = "paseo",
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    """`paseo run` the routed flags as a top-level lead (own workspace, caller's agent variables removed); returns the new agent id."""
+    argv = [paseo, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
+            "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"lead {repo}"]
+    if predecessor:
+        argv += ["--label", f"ade.predecessor={predecessor}"]
+    argv += ["--json", "--", brief]
+    try:
+        proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=300, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EnsureError(f"paseo run did not finish ({type(exc).__name__}); check `paseo ls -g --json` before retrying") from None
+    if proc.returncode != 0:
+        raise EnsureError(f"paseo run failed (rc {proc.returncode}): {(proc.stdout or proc.stderr or '').strip()[:300]}")
+    try:
+        agent_id = json.loads(proc.stdout)["agentId"]
+    except (ValueError, KeyError, TypeError):
+        agent_id = None
+    if not isinstance(agent_id, str) or not UUID_RE.fullmatch(agent_id):
+        raise EnsureError("paseo run exited 0 but printed no usable agentId; find the new lead with `paseo ls -g --json` "
+                          f"and record it with `{ENSURE_BIN} set {repo} <id>`")
+    return agent_id
+
+
+def ensure_repo_lead(
+    repo: str,
+    *,
+    inspect: Callable[[str], dict[str, Any]],
+    list_agents: Callable[[], list[dict[str, Any]]],
+    list_workspaces: Callable[[], list[dict[str, Any]]] | None = None,
+    plan: Callable[..., list[str]] | None = None,
+    launch: Callable[..., str] | None = None,
+    cwd: str | None = None,
+    dry_run: bool = False,
+    lock_timeout: float | None = 300.0,
+    paseo: str = "paseo",
+    state_dir: Path | None = None,
+    repo_leads_dir: Path | None = None,
+    home: Path | None = None,
+    ws_state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
+
+    Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
+    second waits, re-reads the record the first wrote and gets `status: live`. Dead means closed, archived or gone in Paseo
+    (never judged from the record alone), and no live candidate lead of the repo exists. Returns `status: opened` (with `lead`),
+    `dry-run`, `live` (a live lead exists: use it) or `candidate` (unrecorded live lead(s): record one with `set`); raises
+    EnsureError when Paseo, the router or the launch cannot answer. Never sends a message and never un-archives anything."""
+    clean = validate_repo(repo)
+    plan = plan if plan is not None else plan_lead_launch  # looked up at call time, so a test can replace the module's launchers
+    launch = launch if launch is not None else launch_top_level_lead
+    e = _env(env)
+    sdir = state_dir if state_dir is not None else succ.default_state_dir(e)
+    phome = home if home is not None else succ.default_home(e)
+    rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
+
+    def decide() -> tuple[dict[str, Any] | None, str | None, str, str]:
+        """`(refusal, dead_id, state, cwd)`: a refusal result, or what to replace and where to open the new lead."""
+        try:
+            list_agents()
+        except Exception as exc:  # noqa: BLE001
+            raise EnsureError(f"paseo cannot list agents ({type(exc).__name__}); refusing to open a lead on a guess") from None
+        rec = read_repo_lead(clean, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
+        res = resolve_repo_lead(clean, inspect=inspect, list_agents=list_agents, list_workspaces=list_workspaces,
+                                state_dir=sdir, repo_leads_dir=rdir, home=phome, ws_state_dir=ws_state_dir, env=e)
+        src = res.get("source")
+        if src == "error":
+            raise EnsureError(f"lead succession is inconsistent ({res.get('reason')}); ask the operator")
+        if src == "record-unconfirmed":
+            raise EnsureError("paseo cannot confirm the recorded lead; refusing to open a lead on a guess")
+        dead_id: str | None = None
+        state = "none"
+        if res.get("verified") and res.get("lead"):
+            st, _ = probe_state(inspect, res["lead"])
+            if st in ("closed", "error"):
+                dead_id, state = res["lead"], st
+            elif st == "live":
+                return {"status": "live", "repo": clean, "lead": res["lead"], "state": "live", "source": src,
+                        "message": f"{clean} already has a live lead {res['lead'][:7]} ({res['lead']}); nothing opened"}, None, st, ""
+            else:
+                raise EnsureError(f"cannot tell whether {res['lead']} is live (state {st}); refusing to open a lead on a guess")
+        elif res.get("lead") or res.get("candidates"):
+            cands = res.get("candidates") or [{"id": res["lead"]}]
+            ids = ", ".join(f"{c['id'][:7]} ({c['id']})" for c in cands[:5])
+            return {"status": "candidate", "repo": clean, "lead": res.get("lead"), "candidates": cands, "source": src,
+                    "message": (f"{clean} has live unrecorded lead candidate(s): {ids}; nothing opened. If one is the lead, record "
+                                f"it: `{ENSURE_BIN} set {clean} <full id>`")}, None, "candidate", ""
+        else:
+            stale = res.get("stale_record") or (rec["lead"] if rec else None)
+            if stale:
+                st, _ = probe_state(inspect, stale)
+                if st in ("live", "unknown"):
+                    raise EnsureError(f"cannot confirm that {stale} is dead (state {st}); refusing to open a lead")
+                dead_id, state = stale, st
+        where = _lead_cwd(clean, cwd, rec, e)
+        return None, dead_id, state, where
+
+    def open_one(dead_id: str | None, state: str, where: str) -> dict[str, Any]:
+        hint = dead_id if (dead_id and UUID_RE.fullmatch(dead_id)) else (e.get("PASEO_AGENT_ID") or NIL_UUID)
+        flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+        brief = lead_brief(clean, where, dead_id, state)
+        out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
+        if dry_run:
+            return {**out, "status": "dry-run", "message": f"would open a fresh {clean} lead in {where} with: paseo run {' '.join(shlex.quote(f) for f in flags)}"}
+        new_id = launch(clean, cwd=where, flags=flags, brief=brief, predecessor=dead_id, paseo=paseo, env=e)
+        try:
+            _write_repo_lead_unlocked(clean, new_id, source="auto-open", predecessor=dead_id if dead_id and UUID_RE.fullmatch(dead_id) else None,
+                                      cwd=where, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
+        except OSError as exc:
+            raise EnsureError(f"opened lead {new_id} but could not record it ({exc}); run `{ENSURE_BIN} set {clean} {new_id}`") from None
+        return {**out, "status": "opened", "lead": new_id,
+                "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
+                           f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}"}
+
+    if dry_run:
+        refusal, dead_id, state, where = decide()
+        return refusal if refusal is not None else open_one(dead_id, state, where)
+    with _repo_lead_lock(clean, repo_leads_dir=rdir, state_dir=sdir, env=e, timeout=lock_timeout):
+        refusal, dead_id, state, where = decide()  # re-checked under the lock: the loser of a race lands in `live` here
+        return refusal if refusal is not None else open_one(dead_id, state, where)
+
+
+def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Mapping[str, str]) -> str:
+    """The repo's primary checkout: `--cwd`, else `~/src/<repo>`, else the recorded lead's cwd resolved to its primary checkout."""
+    cands: list[str] = []
+    if cwd:
+        cands.append(os.path.expanduser(cwd))
+    else:
+        home = env.get("HOME") or str(Path.home())
+        cands.append(str(Path(home) / "src" / repo))
+        if rec and isinstance(rec.get("cwd"), str) and rec["cwd"]:
+            cands.append(ws_names.primary_checkout_of(rec["cwd"]))
+    for c in cands:
+        if os.path.isabs(c) and os.path.isdir(c):
+            return os.path.realpath(c)
+    raise EnsureError(f"no checkout of {repo} found (tried {', '.join(cands)}); pass --cwd DIR")
+
+
 def _format_human(res: dict[str, Any]) -> str:
     repo = res["repo"]
     if res.get("lead"):
@@ -903,7 +1201,10 @@ def _format_human(res: dict[str, Any]) -> str:
             tab=res.get("tab"),
         )
         tag = "verified" if res.get("verified") else f"unverified ({res.get('source')})"
-        return f"{repo}: {desig} [{tag}]"
+        text = f"{repo}: {desig} [{tag}]"
+        if res.get("verified") and res.get("state") in ("closed", "error"):
+            text += "\n  " + dead_lead_text(repo, res["lead"], res["state"])
+        return text
     cands = res.get("candidates") or []
     if cands:
         lines = [f"{repo}: ambiguous ({len(cands)} unverified live candidates):"]
@@ -914,14 +1215,17 @@ def _format_human(res: dict[str, Any]) -> str:
         return "\n".join(lines)
     extra = f" (reason: {res['reason']})" if res.get("reason") else ""
     stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
-    return f"{repo}: no live lead found{stale}{extra}"
+    text = f"{repo}: no live lead found{stale}{extra}"
+    if res.get("source") == "none":
+        text += f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo)}`"
+    return text
 
 
 _GLOBAL_VALUE_OPTS = frozenset(("--state-dir", "--repo-leads-dir", "--paseo-home", "--paseo"))
 
 
 def _insert_default_get(argv: list[str]) -> list[str]:
-    """Allow shorthand `ade-lead-of [global opts] REPO [get opts]` alongside explicit `get`/`set`/`list`."""
+    """Allow shorthand `ade-lead-of [global opts] REPO [get opts]` alongside explicit `get`/`set`/`list`/`ensure`."""
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
@@ -935,7 +1239,7 @@ def _insert_default_get(argv: list[str]) -> list[str]:
             continue
         if tok.startswith("-"):
             return argv
-        if tok not in ("get", "set", "list"):
+        if tok not in ("get", "set", "list", "ensure"):
             return [*argv[:idx], "get", *argv[idx:]]
         return argv
     return argv
@@ -965,6 +1269,14 @@ def main(argv: list[str] | None = None) -> int:
 
     ls_p = sub.add_parser("list", help="list all recorded repo leads")
     ls_p.add_argument("--json", action="store_true")
+    ls_p.add_argument("--check", action="store_true",
+                      help="also read each recorded lead's live state from Paseo (live, closed, archived, gone) and name the command for a dead one")
+
+    en = sub.add_parser("ensure", help="open and record a fresh lead of REPO when its recorded lead is closed, archived or gone")
+    en.add_argument("repo")
+    en.add_argument("--cwd", default=None, help="the repo's primary checkout (default ~/src/REPO)")
+    en.add_argument("--dry-run", action="store_true", help="decide and route, but launch and record nothing")
+    en.add_argument("--json", action="store_true")
 
     args = p.parse_args(raw)
     sdir = args.state_dir or succ.default_state_dir()
@@ -974,12 +1286,45 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "list":
         rows = list_repo_leads(repo_leads_dir=rdir, state_dir=sdir, home=phome, env=cli_env)
+        if args.check:
+            check_inspect = paseo_inspect_fn(args.paseo, env=cli_env)
+            for r in rows:
+                r["state"] = probe_state(check_inspect, r["lead"])[0]
+                if r["state"] in DEAD_STATES:
+                    r["ensure_command"] = ensure_command(r["repo"])
         if args.json:
             print(json.dumps(rows, indent=2, sort_keys=True))
         else:
             for r in rows:
-                print(f"{r['repo']}\t{r['lead'][:7]} ({r['lead']})\t{r.get('source', '')}\t{r.get('updated_at', '')}")
+                line = f"{r['repo']}\t{r['lead'][:7]} ({r['lead']})\t{r.get('source', '')}\t{r.get('updated_at', '')}"
+                if args.check:
+                    line += f"\t{r['state']}" + (f"\t{r['ensure_command']}" if r.get("ensure_command") else "")
+                print(line)
         return EXIT_OK
+
+    if args.cmd == "ensure":
+        try:
+            clean = validate_repo(args.repo)
+        except ValueError as exc:
+            print(f"ade-lead-of: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        try:
+            out = ensure_repo_lead(
+                clean,
+                inspect=paseo_inspect_fn(args.paseo, env=cli_env),
+                list_agents=paseo_list_agents_fn(args.paseo, env=cli_env),
+                list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
+                cwd=args.cwd, dry_run=args.dry_run, paseo=args.paseo,
+                state_dir=sdir, repo_leads_dir=rdir, home=phome, env=cli_env,
+            )
+        except (EnsureError, OSError) as exc:
+            print(f"ade-lead-of: ensure {clean}: {exc}", file=sys.stderr)
+            return EXIT_NOT_FOUND
+        if args.json:
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(out["message"])
+        return EXIT_LIVE if out["status"] in ("live", "candidate") else EXIT_OK
 
     if args.cmd == "set":
         try:

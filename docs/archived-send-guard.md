@@ -46,6 +46,38 @@ record's successor chain) or refused, and never resurrect it.
    A plain archived target (nothing replaced it) is let through in two cases only: the sender's own worker (logged, below)
    and the operator's `ADE_ALLOW_ARCHIVED_SEND=<its full id>`.
 
+### A dead repo lead opens a fresh one by default (operator ruling, 2026-12-05)
+
+Operator djbclark, 2026-12-05: "You can always open a new lead if it doesnt exist. tell djbclark-ade lead to make this default
+behavior." The trigger was a send to a repo's recorded lead (secretspec-all) that was closed in Paseo: `bin/ade-lead-of list`
+still named it, and the hook refused with `enrolled authority unavailable; no local fallback`, a dead end that named neither
+the state nor a way out. Now every refusal that concerns a dead lead says what state the target is in and runs into one command:
+
+- **`bin/ade-lead-of ensure REPO`** (`ade_lead_of.ensure_repo_lead`; `--cwd DIR`, `--dry-run`, `--json`). Under the per-repo lock
+  that `finish`, `link` and `set` share it re-reads the record and Paseo live. The lead is **dead** when Paseo reports it
+  `archived`, `closed` (or `error`), or does not know it (`gone`); the record is never trusted alone. Only then, and only when
+  no live unrecorded candidate lead of the repo exists either, it routes one `judgment` slice (`route_agent.py plan --json`:
+  fresh evidence, no warnings, model and effort the router's, never pinned here), launches a **top-level** lead from the
+  router's `paseo run` flags (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
+  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), writes the new id as the repo lead
+  (`source: auto-open`, still under the lock) and prints it in full. The new lead's brief tells it to read the repo's
+  `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
+- **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
+  concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a
+  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), Paseo unreachable, a stale or ambiguous router
+  answer, a failed launch or an unreadable succession ledger (exit `1`) all open nothing and leave the record as it was.
+- **It never sends**: the dead lead is not messaged, resumed or un-archived (that stays the operator's
+  `ADE_ALLOW_ARCHIVED_SEND`, and a closed lead that holds work worth resuming is still resumed with a plain `paseo send`, item 9 of
+  `~/CLAUDE.md`, before this command is chosen). The PreToolUse hook stays fast and side-effect free: it only reads and prints.
+- **Where the command is printed**: the `refuse` reason for an archived repo lead (via `candidates_hint_for_refusal`, which
+  still names a recorded live lead or live candidates first and prints the command only when none exists), the
+  `enrolled authority unavailable; no local fallback` refusal (`guard()` best-effort inspects the target and appends its state
+  and the command; a live target keeps the plain reason), `ade-lead-of REPO` (stale record, or a verified lead that is
+  `closed`) and `ade-lead-of list --check` (state per recorded lead plus the command for a dead one). The text, one line:
+  `The <repo> lead (<7> (<full id>)) is <archived|closed|gone|in error>. A fresh <repo> lead opens by default ... run
+  `~/src/djbclark-ade/bin/ade-lead-of ensure <repo>``.
+- A `closed` or `error` lead no longer counts as a live candidate in `discover_live_candidates`.
+
 ### Own archived workers (operator ruling, 2026-11-21)
 
 Operator ruling (djbclark, relayed by the stayturgid lead): "agents may un-archive their own archived workers WITHOUT asking the

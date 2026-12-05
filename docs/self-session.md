@@ -613,8 +613,13 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ```bash
    ~/src/djbclark-ade/bin/ade-lead-of REPO [--json] [--allow-unverified]
    ~/src/djbclark-ade/bin/ade-lead-of set REPO AGENT_ID [--cwd DIR] [--offline] [--json]
-   ~/src/djbclark-ade/bin/ade-lead-of list [--json]
+   ~/src/djbclark-ade/bin/ade-lead-of list [--json] [--check]
+   ~/src/djbclark-ade/bin/ade-lead-of ensure REPO [--cwd DIR] [--dry-run] [--json]
    ```
+   `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
+   re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
+   exists), opens a fresh routed top-level lead and records it (`source: auto-open`); exit `0` opened, `4` a live lead exists,
+   `1` could not open. `list --check` adds each lead's live state.
    Resolution checks the repo-keyed record first (following `ade_lead_succession` and confirming `Archived: false` via Paseo ->
    `verified: true`, exit `0`). When no live verified record exists, it discovers live non-worker candidates via structured
    metadata (`ade.repo` + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN`
