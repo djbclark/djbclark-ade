@@ -188,7 +188,9 @@ def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
     "sed \"-i\" '' -n 's/a/b/p' f",           # a quoted -i the mask hides: GNU would read '' as the script
     "sed -i \"$suffix\" -n p f",               # an expanded suffix may be empty at run time
     "sed -i\"$s\" p f",
-    "sed -i $x$y p f",                          # adversary round 4: empty at run time, GNU reads the next word as the script
+    "sed -i $x$y p f",
+    "sed -i$x p f",                             # adversary round 5: an expansion glued to the option
+    "sed -ni${x} p f",                          # adversary round 4: empty at run time, GNU reads the next word as the script
     "sed -i `true` p f",
     "sed -i \"${x:-}\" p f",
     "sed -i \"${x}\"'' p f",

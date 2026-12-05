@@ -1729,6 +1729,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 spelled = cmd[hi + w.start():hi + w.end()]
                 if spelled != w.group() and SED_I_WORD.match(re.sub(r"['\"\\$]", "", spelled)):
                     return None, False                   # `"-i"`, `-i"$s"`: an in-place option the mask cannot see
+                if SED_I_WORD.match(w.group()) and re.search(r"[$`]", w.group()):
+                    return None, False                   # `-i$x`: an expansion glued to the option may be its suffix or nothing
                 if not SED_I_WORD.fullmatch(w.group()):
                     continue
                 if k + 1 >= len(words_after):
