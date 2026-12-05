@@ -58,7 +58,6 @@ def env(tmp_path, monkeypatch):
     stub.write_text(STUB)
     monkeypatch.setenv("STUB_OUT", str(out))
     monkeypatch.delenv("STUB_FAIL", raising=False)
-    monkeypatch.delenv("ADE_CLAIMS_BIN", raising=False)
     return {"out": out, "stub": stub, "root": tmp_path / "wts"}
 
 
@@ -231,3 +230,83 @@ def test_real_claims_tool_end_to_end(tmp_path, env, monkeypatch):
     lst = subprocess.run([sys.executable, str(ROOT / "bin" / "ade_claims.py"), "list", "--json"],
                          capture_output=True, text=True, env={**GIT_ENV, "ADE_STATE_DIR": str(tmp_path / "state")})
     assert j["claim_id"] in lst.stdout
+
+
+def test_renamed_remote_default_is_not_stale(tmp_path, env):
+    """Remote renamed master -> main and advanced: origin/HEAD and a lingering origin/master are stale."""
+    bare = make_remote(tmp_path, ["master"], "master")
+    co = make_clone(tmp_path, bare)
+    assert git("symbolic-ref", "--short", "refs/remotes/origin/HEAD", cwd=co) == "origin/master"
+    git("branch", "-m", "master", "main", cwd=bare)
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=bare)
+    tree = git("rev-parse", "main^{tree}", cwd=bare)
+    new = git("commit-tree", tree, "-p", "main", "-m", "after rename", cwd=bare)
+    git("update-ref", "refs/heads/main", new, cwd=bare)
+    r = run_tool(env, co)
+    assert r.returncode == 0, r.stderr
+    j = json.loads(r.stdout)
+    assert j["base"] == "origin/main" and j["base_sha"] == new
+    assert "stale" in r.stderr
+    assert git("rev-parse", "HEAD", cwd=j["path"]) == new
+
+
+def test_ambiguous_main_and_master_warns(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master", "main"], "trunk"), unset_head=True)
+    r = run_tool(env, co)
+    assert r.returncode == 0 and json.loads(r.stdout)["base"] == "origin/main"
+    assert "both origin/main and origin/master exist" in r.stderr
+
+
+def test_relative_root_is_made_absolute_and_not_inside_checkout(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--name", "rel", "--root", "relroot",
+                        "--claims-bin", str(env["stub"])], cwd=tmp_path, capture_output=True, text=True,
+                       env={**GIT_ENV, "STUB_OUT": str(env["out"])})
+    assert r.returncode == 0, r.stderr
+    j = json.loads(r.stdout)
+    assert j["path"] == str(tmp_path.resolve() / "relroot" / "proj-rel-wt")
+    assert git("status", "--porcelain", cwd=co) == ""
+    inside = run_tool(env, co, "--root", str(co / "sub"), name="in")
+    assert inside.returncode == 2 and "lies inside the repository checkout" in inside.stderr
+
+
+def _load_tool():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("ade_new_worktree_mod", str(TOOL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_worktree_add_timeout_exits_4_naming_path(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    real = mod.git
+
+    def slow(repo, *args, **kw):
+        if args and args[0] == "worktree":
+            raise subprocess.TimeoutExpired(["git"], 1)
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", slow)
+    rc = mod.main(["--repo", str(co), "--name", "t", "--root", str(env["root"]), "--claims-bin", str(env["stub"])])
+    err = capsys.readouterr().err
+    assert rc == 4 and "timed out" in err and "proj-t-wt" in err
+
+
+def test_claim_timeout_exits_5_keeping_worktree(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    real_run = subprocess.run
+
+    def fake_run(cmd, *a, **kw):
+        if cmd[0] == sys.executable:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return real_run(cmd, *a, **kw)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    env["root"].mkdir()
+    rc = mod.main(["--repo", str(co), "--name", "c", "--root", str(env["root"]), "--claims-bin", str(env["stub"])])
+    err = capsys.readouterr().err
+    assert rc == 5 and "claim timed out" in err
+    assert (env["root"] / "proj-c-wt" / ".git").exists()

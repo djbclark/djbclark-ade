@@ -9,21 +9,26 @@ A lead once typed `git worktree add -b X PATH origin/main` into a repo whose def
 tool resolves the base instead of guessing it:
 
   1. fetch `origin` (timeout; a failed fetch is a refusal, never a stale base);
-  2. base = the target of `refs/remotes/origin/HEAD` when it points at a remote-tracking branch
-     that exists; else `git ls-remote --symref origin HEAD` (read-only, timeout) when that names
-     one that exists locally; else `origin/main`, then `origin/master`; else refuse (exit 2).
-     `git remote set-head` is never run: it would write a ref into the shared checkout.
+  2. base = the branch the remote's own HEAD names (`git ls-remote --symref origin HEAD`, read-only,
+     timeout; authoritative, because the local `refs/remotes/origin/HEAD` is set at clone time and
+     goes stale when the remote renames its default branch) when that branch exists locally after
+     the fetch; else the target of `refs/remotes/origin/HEAD` when it points at a remote-tracking
+     branch that exists; else `origin/main`, then `origin/master` (both present: `main`, with a
+     stderr warning); else refuse (exit 2). A remote HEAD that disagrees with the local
+     `origin/HEAD` is reported on stderr. `git remote set-head` is never run.
   3. `git worktree add -b BRANCH <root>/<repo>-<slug>-wt <base sha>` (root default `~/src`; the
      checkout named by --repo is never edited, switched or stashed; a dirty tree does not matter);
   4. claim it with `ade_claims.py new --path WT` (default `--ownerless`, for a lead that binds the
      worker later with `ade_claims.py bind-owner`; `--owner-agent ID` names the owner now);
   5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"}.
 
---branch defaults to SLUG. --claims-bin (or env ADE_CLAIMS_BIN) replaces bin/ade_claims.py (tests).
-A worktree whose claim then fails is kept and named in the error, never deleted.
+--branch defaults to SLUG. --root is made absolute and may not lie inside the repository checkout.
+--claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
+A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
-exit codes: 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch
-failed; 4 `git worktree add` failed; 5 worktree created but the claim failed.
+exit codes: 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
+ls-remote failed or timed out; 4 `git worktree add` failed or timed out (a partial worktree may
+remain); 5 worktree created but the claim failed or timed out.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ import sys
 from pathlib import Path
 
 NET_TIMEOUT = 120
+ADD_TIMEOUT = 900
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 HERE = Path(__file__).resolve().parent
 
@@ -47,7 +53,9 @@ class Refusal(Exception):
 
 
 def git(repo: Path, *args: str, timeout: int | None = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], check=False, capture_output=True, text=True, timeout=timeout)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", "-C", str(repo), *args], check=False, capture_output=True, text=True,
+                          timeout=timeout, env=env)
 
 
 def ref_sha(repo: Path, ref: str) -> str | None:
@@ -56,7 +64,7 @@ def ref_sha(repo: Path, ref: str) -> str | None:
 
 
 def valid_branch(repo: Path, name: str) -> bool:
-    return git(repo, "check-ref-format", "--branch", name).returncode == 0
+    return not name.startswith("-") and git(repo, "check-ref-format", f"refs/heads/{name}").returncode == 0
 
 
 def repo_main(spec: str) -> tuple[Path, str]:
@@ -76,34 +84,50 @@ def repo_main(spec: str) -> tuple[Path, str]:
 
 
 def resolve_base(repo: Path) -> tuple[str, str]:
-    """(base ref name like origin/master, its commit sha); raises Refusal."""
+    """(base ref name like origin/master, its commit sha); raises Refusal. Call right after a fetch."""
+    local = None  # what refs/remotes/origin/HEAD says, when it points at an existing branch
     r = git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if r.returncode == 0:
+    prefix = "refs/remotes/origin/"
+    if r.returncode == 0 and r.stdout.strip().startswith(prefix):
         full = r.stdout.strip()
-        prefix = "refs/remotes/origin/"
-        if full.startswith(prefix) and (sha := ref_sha(repo, full)):
-            return "origin/" + full[len(prefix):], sha
-    # origin/HEAD unset or dangling (init + remote add; clone --no-checkout of an empty remote;
-    # the remote renamed its default): ask the remote, read-only.
+        if sha := ref_sha(repo, full):
+            local = ("origin/" + full[len(prefix):], sha)
+    # The remote's own answer wins: origin/HEAD is only written at clone time and goes stale when the
+    # remote renames its default branch (the old origin/<name> then lingers until a prune).
+    remote = None
     ls = git(repo, "ls-remote", "--symref", "origin", "HEAD", timeout=NET_TIMEOUT)
-    if ls.returncode == 0:
-        m = re.match(r"^ref: refs/heads/(\S+)\s+HEAD$", ls.stdout.splitlines()[0] if ls.stdout else "")
-        if m and valid_branch(repo, m.group(1)) and (sha := ref_sha(repo, f"refs/remotes/origin/{m.group(1)}")):
-            return f"origin/{m.group(1)}", sha
-    for name in ("main", "master"):
-        if sha := ref_sha(repo, f"refs/remotes/origin/{name}"):
-            return f"origin/{name}", sha
+    if ls.returncode == 0 and ls.stdout:
+        m = re.match(r"^ref: refs/heads/(\S+)\s+HEAD$", ls.stdout.splitlines()[0])
+        if m and valid_branch(repo, m.group(1)) and (sha := ref_sha(repo, f"{prefix}{m.group(1)}")):
+            remote = (f"origin/{m.group(1)}", sha)
+    if remote:
+        if local and local[0] != remote[0]:
+            print(f"ade-new-worktree: warning: local {local[0]} (origin/HEAD) is stale; the remote's HEAD is "
+                  f"{remote[0]}; using {remote[0]}", file=sys.stderr)
+        return remote
+    if local:
+        return local
+    found = [(f"origin/{n}", sha) for n in ("main", "master") if (sha := ref_sha(repo, f"{prefix}{n}"))]
+    if len(found) == 2:
+        print("ade-new-worktree: warning: origin/HEAD is unresolved and both origin/main and origin/master exist; "
+              "using origin/main", file=sys.stderr)
+    if found:
+        return found[0]
     raise Refusal(
-        f"cannot resolve a base branch in {repo}: refs/remotes/origin/HEAD is unset or dangling and "
-        "neither origin/main nor origin/master exists after fetch. Check `git remote -v` and "
-        "`git branch -r`, then create the worktree by hand with an explicit base."
+        f"cannot resolve a base branch in {repo}: refs/remotes/origin/HEAD is unset or dangling, the remote "
+        "names no usable HEAD, and neither origin/main nor origin/master exists after fetch. Check "
+        "`git remote -v` and `git branch -r`, then create the worktree by hand with an explicit base."
     )
 
 
 def claim(path: Path, claims_bin: str, owner_agent: str | None, branch: str) -> str:
     cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", f"ade-new-worktree {branch}"]
     cmd += ["--owner-agent", owner_agent] if owner_agent else ["--ownerless"]
-    r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"worktree {path} was created but the claim timed out after 60s; check "
+                      f"`ade_claims.py list` before claiming it by hand: ade_claims.py new --path {path} ...", 5) from e
     if r.returncode != 0:
         raise Refusal(
             f"worktree {path} was created but the claim failed (rc={r.returncode}): "
@@ -121,8 +145,10 @@ def run(a: argparse.Namespace) -> dict:
     branch = a.branch or a.name
     if branch.startswith("-") or not valid_branch(main, branch):
         raise Refusal(f"not a valid branch name: {branch!r}")
-    root = Path(a.root).expanduser() if a.root else Path.home() / "src"
+    root = (Path(a.root).expanduser() if a.root else Path.home() / "src").resolve()
     wt = root / f"{name}-{a.name}-wt"
+    if root == main.resolve() or main.resolve() in root.parents:
+        raise Refusal(f"--root {root} lies inside the repository checkout {main}; use a directory outside it")
     if wt.exists():
         raise Refusal(f"{wt} already exists; pick another --name or reuse it")
     if git(main, "remote", "get-url", "origin").returncode != 0:
@@ -139,10 +165,14 @@ def run(a: argparse.Namespace) -> dict:
         raise Refusal("git ls-remote timed out", 3) from e
     if ref_sha(main, f"refs/heads/{branch}"):
         raise Refusal(f"branch {branch!r} already exists in {main}; pass --branch")
-    w = git(main, "worktree", "add", "-b", branch, str(wt), sha)
+    try:
+        w = git(main, "worktree", "add", "-b", branch, str(wt), sha, timeout=ADD_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git worktree add timed out after {ADD_TIMEOUT}s; {wt} and branch {branch!r} may be "
+                      "partly made: inspect and remove them with `git worktree remove` before retrying", 4) from e
     if w.returncode != 0:
         raise Refusal(f"git worktree add failed: {w.stderr.strip()[:300]}", 4)
-    claims_bin = a.claims_bin or os.environ.get("ADE_CLAIMS_BIN") or str(HERE / "ade_claims.py")
+    claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
     cid = claim(wt, claims_bin, a.owner_agent, branch)
     return {"path": str(wt), "branch": branch, "base": base, "base_sha": sha, "claim_id": cid, "repo": str(main)}
 
@@ -156,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--ownerless", action="store_true", help="claim with no owner (default); bind it later")
     g.add_argument("--owner-agent", help="Paseo agent id that owns the claim now")
     ap.add_argument("--root", help="directory for the worktree (default ~/src)")
-    ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: env ADE_CLAIMS_BIN, else bin/ade_claims.py)")
+    ap.add_argument("--claims-bin", help="ade_claims.py replacement (default: bin/ade_claims.py next to this tool)")
     a = ap.parse_args(argv)
     try:
         out = run(a)
