@@ -24,13 +24,14 @@ the site role and are not part of this release.
 ## The selector
 
 - Header `X-Firecrawl-Providers: unlimited` on `POST /v1/search` or `/v2/search`, or body field `"providers": "unlimited"`
-  there, or `POST /ade/v1/search/unlimited` (what the MCP tool calls). The router decides "strict or not" on a canonical
-  route (fragment, `;` parameters, repeated or backslash separators, dot segments and repeated percent-encoding removed),
-  so a spelling trick such as `//ade/...`, `/%61de/...` or `/v2/search#x` lands in strict mode, never around it.
-  On those content routes a body that cannot be read as plain JSON (a `Content-Encoding` other than identity, or JSON this
-router cannot parse) is a local 400 (`encoded-body`, `unparseable-body`), because an upstream might decode what the router
-cannot. A `providers` body key on any other content route (developer search, scrape, crawl, map, extract) is a selector too, so it
-  gets a 400 rather than reaching a limited provider.
+  there, or `POST /ade/v1/search/unlimited` (what the MCP tool calls). Strict-or-not is decided over every route an upstream might read from the target: the raw target normalized after
+  0..5 rounds of percent-decoding (fragment, `;` parameters, repeated or backslash separators and dot segments removed;
+  a decoded `#` or `?` is data), so `//ade/...`, `/%61de/...`, `/ade/%252e%252e/...` or `/v2/search#x` land in strict
+  mode, never around it. A top-level `providers` body key is a selector on every route (`/v2/agent` included) and gets a
+  400 where the route is not served locally. On content routes (search, developer search, scrape, crawl, map, extract) a
+  body that cannot be read as plain JSON (a `Content-Encoding` other than identity, or unparseable JSON) is a local 400
+  (`encoded-body`, `unparseable-body`), because an upstream might decode what the router cannot; on other routes such a
+  body is still forwarded (the header selector covers them).
 - The value must be exactly `unlimited`. A repeated header, a different value, a header/body disagreement: HTTP 400
   (`bad-selector-value`). The selector on any other route (scrape, crawl, map, developer search, agent): 400
   (`unsupported-route`). Fields other than `query`, `limit`, `providers`: 400 (`unsupported-field`).
