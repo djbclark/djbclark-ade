@@ -411,44 +411,58 @@ def _edited(node: dict[str, Any], where: str) -> dt.datetime:
 
 # A bot that auto-resolves a thread (CodeRabbit) EDITS its anchor comment AFTER the operator's reply to append a status
 # line. That edit moves `lastEditedAt` past the reply, so the reply read as stale and the thread as untriaged
-# (PR 1299, 2026-12-05). Only an edit that changes the finding is a new finding; a status line is not.
+# (PR 1299, 2026-12-05). Only an edit that changes the finding is a new finding; a status line is not. The strip is
+# exact (live CodeRabbit lines, probed on PR 1299), case-sensitive, needs the emoji, takes only the LAST line of the
+# body and removes it whole, and applies to the bots named here only: a status-shaped line anywhere else, or with
+# any other text after it, is finding text and reopens the thread.
+STATUS_LINE_BOT_IDS = frozenset({"coderabbit"})
 _BOT_STATUS_LINE_RE = re.compile(
-    r"^[ \t]*(?:\u2705|\u2611\ufe0f?)?[ \t]*(?:Addressed in commits?|Confirmed as addressed by)\b[^\n]*$",
-    re.IGNORECASE | re.MULTILINE,
+    r"\n{1,3}\u2705 (?:Addressed in commits? [0-9a-f]{7,40}(?: to [0-9a-f]{7,40})?"
+    r"|Confirmed as addressed by @[A-Za-z0-9-]+)[ \t\r\n]*\Z"
 )
 EDIT_HISTORY_MAX = 10          # `userContentEdits(first:N)`; a longer history is not read whole (fail closed)
 EDIT_CLOCK_SKEW = dt.timedelta(seconds=2)
+EDIT_FETCH_MAX = 100           # anchors whose history one evaluation reads (more: the rest fall back to lastEditedAt)
+EDIT_FETCH_CHUNK = 25
+_NODE_ID_RE = re.compile(r"[A-Za-z0-9_=+/-]{4,200}")
+EDIT_HISTORY_FIELDS = f"userContentEdits(first:{EDIT_HISTORY_MAX}){{totalCount nodes{{editedAt deletedAt diff}}}}"
 
 
-def _finding_text(body: str) -> str:
-    """The finding itself: the body without the bot's own resolution status lines, whitespace collapsed."""
-    return " ".join(_BOT_STATUS_LINE_RE.sub(" ", body or "").split())
+def _finding_text(body: str, bot: Bot) -> str:
+    """The finding itself: line endings and trailing whitespace normalised (indentation is kept: it can be meaning in
+    a code suggestion), and, for a bot in STATUS_LINE_BOT_IDS, its final resolution status line removed whole."""
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    if bot.id in STATUS_LINE_BOT_IDS:
+        text = _BOT_STATUS_LINE_RE.sub("", text, count=1)
+    return "\n".join(line.rstrip() for line in text.split("\n")).rstrip()
 
 
 def _edit_versions(node: dict[str, Any], created: dt.datetime, last_edit: dt.datetime) -> list[tuple[dt.datetime, str]] | None:
     """The comment's body versions, oldest first, or None when the history cannot be trusted whole: no history, a
-    truncated or deleted one, a first version that is not the original, a last version that is not the current body."""
+    truncated or deleted one, timestamps out of order, a first version that is not the original, a last version that is
+    not the current body byte for byte."""
     ue = node.get("userContentEdits")
     nodes = ue.get("nodes") if isinstance(ue, dict) else None
     if not isinstance(nodes, list) or not nodes or ue.get("totalCount") != len(nodes) or len(nodes) > EDIT_HISTORY_MAX:
         return None
     versions: list[tuple[dt.datetime, str]] = []
-    for n in nodes:
+    for n in reversed(nodes):       # GitHub lists the newest edit first: reverse it, never sort (ties keep their order)
         if not isinstance(n, dict) or n.get("deletedAt") or not isinstance(n.get("diff"), str):
             return None
         try:
             versions.append((_ts(n.get("editedAt"), "edit history"), n["diff"]))
         except GhError:
             return None
-    versions.sort(key=lambda v: v[0])
+    if any(b[0] < a[0] for a, b in zip(versions, versions[1:], strict=False)):
+        return None
     if len(versions) < 2 or abs(versions[0][0] - created) > EDIT_CLOCK_SKEW or abs(versions[-1][0] - last_edit) > EDIT_CLOCK_SKEW:
         return None
-    if _finding_text(versions[-1][1]) != _finding_text(node.get("body") or ""):
+    if versions[-1][1] != (node.get("body") or ""):
         return None
     return versions
 
 
-def _finding_floor(node: dict[str, Any], where: str) -> dt.datetime:
+def _finding_floor(node: dict[str, Any], bot: Bot, where: str) -> dt.datetime:
     """The time after which an owner reply triages this bot comment: its creation, moved forward only by an edit that
     changed the finding text (a resolution status line does not). Anything unreadable falls back to `lastEditedAt`."""
     created = _ts(node.get("createdAt"), where)
@@ -460,7 +474,7 @@ def _finding_floor(node: dict[str, Any], where: str) -> dt.datetime:
         return last_edit
     floor = created
     for (_, before), (at, after) in zip(versions, versions[1:], strict=False):
-        if _finding_text(before) != _finding_text(after):
+        if _finding_text(before, bot) != _finding_text(after, bot):
             floor = max(floor, at)
     return floor
 
@@ -534,8 +548,7 @@ ACTOR = "author{__typename login ... on User{databaseId}}"
 EDITOR = ""   # an edited owner comment is never a triage, so who edited it is not read
 THREAD_FIELDS = (
     f"isResolved isOutdated resolvedBy{{__typename login ... on User{{databaseId}}}} "
-    "comments(first:100){pageInfo{hasNextPage} nodes{databaseId createdAt lastEditedAt "
-    f"userContentEdits(first:{EDIT_HISTORY_MAX}){{totalCount nodes{{editedAt deletedAt diff}}}} "
+    "comments(first:100){pageInfo{hasNextPage} nodes{id databaseId createdAt lastEditedAt "
     f"body path line url originalCommit{{oid}} {EDITOR} {ACTOR}}}}}"
 )
 REVIEW_FIELDS = f"databaseId state body createdAt lastEditedAt url commit{{oid}} {ACTOR}"
@@ -628,36 +641,90 @@ def fetch_statuses(gh: GhRunner, repo: str, head: str) -> list[dict[str, Any]]:
 
 # ---------------------------------------------------------------- findings
 
+def _thread_anchor(t: dict[str, Any], bots: tuple[Bot, ...], pr: int) -> tuple[list[dict[str, Any]], Bot, int] | None:
+    """(the thread's comments, the bot, the index of the bot's finding comment), or None when it is not a bot finding."""
+    conn = t.get("comments") or {}
+    if (conn.get("pageInfo") or {}).get("hasNextPage"):
+        raise GhError(f"PR#{pr}: a review thread has more than 100 comments (cannot read it whole; fail closed)")
+    cs = [c for c in (conn.get("nodes") or []) if isinstance(c, dict)]
+    if not cs:
+        return None
+    for b in bots:
+        if b.thread_markers:
+            idx = [
+                i for i, c in enumerate(cs)
+                if actor_bot(c.get("author"), [b]) and any(m in (c.get("body") or "") for m in b.thread_markers)
+            ]
+            if idx:
+                return cs, b, idx[-1]
+        elif actor_bot(cs[0].get("author"), [b]):
+            return cs, b, 0
+    return None
+
+
+def _owner_resolved(t: dict[str, Any]) -> bool:
+    # `isResolved` counts only when the operator resolved it: a PR author, a writer or the bot itself (which
+    # auto-resolves from model output that can carry injected PR text) can click Resolve too.
+    return bool(t.get("isResolved")) and is_owner_actor(t.get("resolvedBy"))
+
+
+def _stale_owner_reply(cs: list[dict[str, Any]], ai: int, floor: dt.datetime, pr: int) -> bool:
+    return any(
+        owner_triage_author(c) and _triage_line(c.get("body") or "")
+        and _ts(c.get("createdAt"), f"PR#{pr} reply") > floor
+        for c in cs[ai + 1:]
+    )
+
+
+def load_edit_histories(gh: GhRunner, threads: list[dict[str, Any]], bots: tuple[Bot, ...], pr: int) -> None:
+    """Attach `userContentEdits` to the bot anchors that need it: edited after an owner triage reply, in a thread the
+    operator has not resolved (the only case where the floor decides the outcome). One batched `nodes(ids:)` query per
+    25 anchors; any failure leaves the anchor without history, so its floor is `lastEditedAt` (fail closed). The edit
+    history is never put in the per-thread query: nested under 100 threads x 100 comments it costs 101 points a page."""
+    want: dict[str, dict[str, Any]] = {}
+    for t in threads:
+        found = _thread_anchor(t, bots, pr)
+        if found is None or _owner_resolved(t):
+            continue
+        cs, _bot, ai = found
+        anchor = cs[ai]
+        cid = anchor.get("id")
+        if not anchor.get("lastEditedAt") or not isinstance(cid, str) or not _NODE_ID_RE.fullmatch(cid):
+            continue
+        try:
+            created = _ts(anchor.get("createdAt"), f"PR#{pr} thread")
+            edited = max(created, _ts(anchor["lastEditedAt"], f"PR#{pr} thread"))
+        except GhError:
+            continue
+        if _stale_owner_reply(cs, ai, created, pr) and not _stale_owner_reply(cs, ai, edited, pr):
+            want[cid] = anchor
+    ids = list(want)[:EDIT_FETCH_MAX]
+    for k in range(0, len(ids), EDIT_FETCH_CHUNK):
+        chunk = ids[k:k + EDIT_FETCH_CHUNK]
+        quoted = ",".join(json.dumps(i) for i in chunk)
+        query = f"query{{nodes(ids:[{quoted}]){{... on PullRequestReviewComment{{id {EDIT_HISTORY_FIELDS}}}}}}}"
+        try:
+            doc = json.loads(gh("api", "graphql", "-f", f"query={query}"))
+            got = doc["data"]["nodes"]
+            if doc.get("errors") or not isinstance(got, list):
+                continue
+        except (GhError, ValueError, KeyError, TypeError):
+            continue
+        for n in got:
+            if isinstance(n, dict) and n.get("id") in want and isinstance(n.get("userContentEdits"), dict):
+                want[n["id"]]["userContentEdits"] = n["userContentEdits"]
+
+
 def _thread_findings(threads: list[dict[str, Any]], bots: tuple[Bot, ...], repo: str, pr: int) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for t in threads:
-        conn = t.get("comments") or {}
-        if (conn.get("pageInfo") or {}).get("hasNextPage"):
-            raise GhError(f"PR#{pr}: a review thread has more than 100 comments (cannot read it whole; fail closed)")
-        cs = [c for c in (conn.get("nodes") or []) if isinstance(c, dict)]
-        if not cs:
-            continue
-        hit: tuple[Bot, int] | None = None
-        for b in bots:
-            if b.thread_markers:
-                idx = [
-                    i for i, c in enumerate(cs)
-                    if actor_bot(c.get("author"), [b]) and any(m in (c.get("body") or "") for m in b.thread_markers)
-                ]
-                if idx:
-                    hit = (b, idx[-1])
-                    break
-            elif actor_bot(cs[0].get("author"), [b]):
-                hit = (b, 0)
-                break
+        hit = _thread_anchor(t, bots, pr)
         if hit is None:
             continue
-        bot, ai = hit
+        cs, bot, ai = hit
         anchor = cs[ai]
-        # `isResolved` counts only when the operator resolved it: a PR author, a writer or the bot itself (which
-        # auto-resolves from model output that can carry injected PR text) can click Resolve too.
-        resolved = bool(t.get("isResolved")) and is_owner_actor(t.get("resolvedBy"))
-        floor = _finding_floor(anchor, f"PR#{pr} thread")
+        resolved = _owner_resolved(t)
+        floor = _finding_floor(anchor, bot, f"PR#{pr} thread")
         reply = next(
             (
                 c for c in cs[ai + 1:]
@@ -901,6 +968,7 @@ def evaluate(
         threads = fetch_connection(gh, repo, pr, "reviewThreads", THREAD_FIELDS)
         reviews = fetch_connection(gh, repo, pr, "reviews", REVIEW_FIELDS)
         comments = fetch_connection(gh, repo, pr, "comments", COMMENT_FIELDS)
+        load_edit_histories(gh, threads, bots, pr)
         findings += _thread_findings(threads, bots, repo, pr)
         findings += _top_findings("review", reviews, bots, comments, repo, pr)
         findings += _top_findings("issue_comment", comments, bots, comments, repo, pr)
