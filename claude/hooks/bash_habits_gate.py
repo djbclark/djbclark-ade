@@ -110,13 +110,46 @@ SHORT_BAD = {
     "xargs": r"-[0oprtx]*[daiel]", "grep": r"-[abcEFGHhIiJLlMnOopqRrSsUVvwXxZz]*P",
 }
 # `xargs` options that take the next word, so it is not mistaken for the command.
-XARGS_ARG = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s"})
+XARGS_ARG = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d", "-a"})
 # Long xargs options that take a separate operand (GNU; macOS xargs is BSD but agents
 # often write GNU forms). Equals-attached forms (`--max-args=1`) are one word already.
 XARGS_LONG_ARG = frozenset({
     "--max-args", "--max-chars", "--max-procs", "--arg-file", "--delimiter",
-    "--replace", "--eof",
+    "--replace", "--eof", "--process-slot-var",
 })
+XARGS_NAMES = ("xargs", "gxargs")        # gxargs is GNU xargs: every scan reads past it like past xargs (adversary PR 2 round 8)
+XARGS_NOARG_CLUSTER = re.compile(r"-[0oprtxv]+[EIJLnPRSsda]")     # `-0n 1`: no-value flags, then a value option whose value is the next word
+XARGS_ATTACHED = re.compile(r"-[0oprtxv]*[EIJLnPRSsdaiel]\S*")    # `-n1`, `-d,`, `-i`, `-I{}`: the value (if any) is part of the word
+XARGS_KNOWN_LONG = frozenset({
+    "null", "delimiter", "arg-file", "max-args", "max-lines", "max-chars", "max-procs", "replace", "eof", "interactive",
+    "no-run-if-empty", "open-tty", "verbose", "exit", "show-limits", "process-slot-var", "help", "version",
+})
+
+
+def _xargs_takes_value(a: str) -> bool:
+    """True when the xargs option word `a` takes the NEXT word as its value."""
+    return a in XARGS_ARG or a in XARGS_LONG_ARG or bool(XARGS_NOARG_CLUSTER.fullmatch(a))
+
+
+def _xargs_resolved(xa: list[str]) -> bool:
+    """True when every option word before the command of an `xargs` (the words after `xargs`) is one this gate knows, so the
+    inner command word was found for certain. An unknown option may take a value, and the word after it would then be read as
+    the command while the real one hides behind it: such an xargs is never rewritten to `gxargs`."""
+    i = 0
+    while i < len(xa):
+        a = xa[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            return True
+        if a.startswith("--"):
+            name, eq, _ = a[2:].partition("=")
+            if name not in XARGS_KNOWN_LONG:
+                return False
+            i += 2 if (not eq and a in XARGS_LONG_ARG) else 1
+        elif re.fullmatch(r"-[0oprtxv]+", a) or XARGS_ATTACHED.fullmatch(a) or _xargs_takes_value(a):
+            i += 2 if _xargs_takes_value(a) else 1
+        else:
+            return False
+    return True
 # Recursive grep/ggrep (2026-10-22). A leading -H/-L/-P on find is unrelated and is left alone.
 TREE_GREP = frozenset({"grep", "ggrep", "egrep", "fgrep", "gegrep", "gfgrep"})
 TREE_GREP_REASON = (
@@ -390,7 +423,7 @@ def _skip_xargs_opts(w: list[str]) -> list[str]:
             return w[1:]
         if not a.startswith("-") or a == "-":
             break
-        if a in XARGS_ARG or a in XARGS_LONG_ARG:
+        if _xargs_takes_value(a):
             w = w[2:] if len(w) > 1 else []
             continue
         # Combined short opts that end in a takes-arg letter (`-n1` is one word; `-n` alone
@@ -408,9 +441,9 @@ def command_word(stage: str) -> tuple[str, list[str]]:
         head = w[0]
         if re.fullmatch(r"\w+=\S*", head) or head in WRAPPERS:
             w = w[1:]
-        elif head in ("sudo", "xargs", "timeout", "gtimeout"):
+        elif head in ("sudo", "timeout", "gtimeout", *XARGS_NAMES):
             w = w[1:]
-            if head == "xargs":
+            if head in XARGS_NAMES:
                 w = _skip_xargs_opts(w)
             else:
                 while w and w[0].startswith("-"):
@@ -469,8 +502,9 @@ def gnu_only(tool: str, args: list[str]) -> str | None:
     return None
 
 
-def xargs_args(stage: str) -> list[str]:
-    """The words after an `xargs` that starts this stage (past VAR=x, wrappers, sudo), else []."""
+def xargs_args(stage: str, names: tuple = ("xargs",)) -> list[str]:
+    """The words after an `xargs` that starts this stage (past VAR=x, wrappers, sudo), else []. Only `xargs` is the subject
+    of rule 3 (`gxargs` takes GNU options), so `names` is widened only to locate the inner command."""
     w = words(stage)
     while w:
         if re.fullmatch(r"\w+=\S*", w[0]) or w[0] in WRAPPERS:
@@ -480,7 +514,7 @@ def xargs_args(stage: str) -> list[str]:
             while w and w[0].startswith("-"):
                 w = w[1:]
         else:
-            return w[1:] if w[0] == "xargs" else []
+            return w[1:] if w[0] in names else []
     return []
 
 
@@ -511,9 +545,9 @@ def bare_open(stage: str) -> bool:
                 w = w[2:] if w[0] in ("-u", "-C", "-S", "-P") else w[1:]
         elif re.fullmatch(r"\w+=\S*", head) or head in WRAPPERS:
             w = w[1:]
-        elif head in ("sudo", "xargs", "timeout", "gtimeout"):
+        elif head in ("sudo", "timeout", "gtimeout", *XARGS_NAMES):
             w = w[1:]
-            if head == "xargs":
+            if head in XARGS_NAMES:
                 w = _skip_xargs_opts(w)
             else:
                 while w and w[0].startswith("-"):
@@ -1877,6 +1911,10 @@ def _plan_words(cmd: str, kind: str):
             if xa and gnu_only("xargs", xa):
                 # no accept test: an `xargs` option that trips means the stage's first `xargs` word is the one `xargs_args` read
                 found.append((_stage_word(stage, ("xargs",), lambda pre, word: True), "xargs"))
+        if kind == "gnu" and found:
+            xa_any = xargs_args(stage, XARGS_NAMES)
+            if xa_any and not _xargs_resolved(xa_any):
+                return None                              # an xargs option this gate does not know: the inner command is not located
         for w, tool in found:
             if w is None:
                 return None
@@ -1907,6 +1945,9 @@ def _plan_words(cmd: str, kind: str):
                     missing.append(f" (`{g}` is not on PATH: `brew install {G_BREW.get(tool, 'coreutils')}`.)")
                 if absolute:
                     safe = False
+                if tool == "ls" and any(re.fullmatch(r"-[A-Za-z]*G[A-Za-z]*", o) for o in option_words(command_word(stage)[1])):
+                    # `ls -G` is colour on BSD and "no group" on GNU: a `missing` note makes this a deny the agent re-runs knowingly
+                    missing.append(" (BSD `ls -G` means colour, GNU `gls -G` means no group: check which one you meant.)")
                 names[f"`{g}`"] = notes[f"`{tool}` to `{g}` (that option is GNU-only; this Mac's `{tool}` is BSD)"] = 1
             if root:
                 safe = False
@@ -1965,8 +2006,10 @@ def _rewritable(reason: str | None) -> bool:
 
 
 RG_KEEP = frozenset("nilcwvHoF")                      # grep short options that mean the same to rg
-RG_NOTE = ("(rg's regex dialect is Rust's, not grep's: `\\|` and `\\(` match the characters literally, `|` and `(` are the "
-           "operators, and there are no backreferences; re-check a pattern that used them.)")
+RG_NOTE = ("This replaces only the grep stage: keep the rest of the command (pipes, `;`, redirections) as it was. Also check: "
+           "rg's regex dialect is Rust's, not grep's (`\\|` and `\\(` match the characters literally, `|` and `(` are the "
+           "operators, no backreferences); `-c` omits files with no match; `--include=GLOB` matched the basename in grep but "
+           "`-g GLOB` matches the path (write `-g '**/GLOB'` for a basename anywhere).)")
 RG_REDIRECT = re.compile(r"(\d*>>?|\d*<|&>>?)(.*)")
 
 
@@ -2070,7 +2113,7 @@ def tree_grep_reason(cmd: str) -> str:
         fixed = _rg_equivalent(cmd)
     except Exception:  # noqa: BLE001 - only a hint: a failure here must leave the deny exactly as it was
         fixed = None
-    return TREE_GREP_REASON if not fixed else TREE_GREP_REASON + " Corrected command: " + fixed + " " + RG_NOTE
+    return TREE_GREP_REASON if not fixed else TREE_GREP_REASON + " Corrected grep stage: " + fixed + " " + RG_NOTE
 
 
 def check(cmd: str) -> tuple[str | None, str | None]:

@@ -2231,7 +2231,7 @@ def test_recursive_grep_deny_carries_a_corrected_rg_command(command, corrected):
     out = run(command)
     assert out["permissionDecision"] == "deny"
     reason = out["permissionDecisionReason"]
-    assert "Corrected command: " + corrected in reason, reason
+    assert "Corrected grep stage: " + corrected in reason, reason
     assert "--hidden --no-ignore" in reason and "dialect" in reason
     assert "rg -n -l" in reason and "plocate" in reason                # the generic text stays
 
@@ -2265,7 +2265,7 @@ def test_recursive_grep_deny_keeps_the_generic_text_when_a_flag_is_not_proven(co
     out = run(command)
     assert out["permissionDecision"] == "deny"
     reason = out["permissionDecisionReason"]
-    assert "Corrected command" not in reason, reason
+    assert "Corrected grep stage" not in reason, reason
     assert "rg -n -l" in reason and "plocate" in reason and "--hidden --no-ignore" in reason
 
 
@@ -2277,9 +2277,9 @@ def test_recursive_grep_is_never_rewritten_even_with_every_g_tool_present(gtools
 
 def test_recursive_grep_corrected_command_is_in_codex_and_cursor_messages(gtools_path):
     codex = run_hook("grep -rn foo src", gtools_path["with"], "--codex")
-    assert codex.returncode == 2 and "Corrected command: rg -n foo src" in codex.stderr
+    assert codex.returncode == 2 and "Corrected grep stage: rg -n foo src" in codex.stderr
     cursor = json.loads(run_hook("grep -rn foo src", gtools_path["with"], "--cursor").stdout)
-    assert "Corrected command: rg -n foo src" in cursor["agent_message"]
+    assert "Corrected grep stage: rg -n foo src" in cursor["agent_message"]
 
 
 def _load_rtk(monkeypatch, path_env):
@@ -2391,3 +2391,79 @@ def test_rg_hint_failure_never_changes_the_verdict(monkeypatch):
     monkeypatch.setattr(gate, "_rg_equivalent", boom)
     assert gate.tree_grep_reason("grep -rn foo src") == gate.TREE_GREP_REASON
     assert gate.check("grep -rn foo src")[0] == gate.TREE_GREP_REASON
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Adversary round 8: xargs value options (-d, -a, ...) used to hide the inner command, and `gxargs` hid it after a rewrite.
+# ---------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("command, marker", [
+    ("xargs -d , grep -r y . < l", "rg -n -l"),
+    ("xargs -a l grep -r y .", "rg -n -l"),
+    ("ls --time-style=+%s; xargs -d , grep -r y .", "rg -n -l"),
+    ("gxargs -d , grep -r y . < l", "rg -n -l"),                          # an agent that already wrote gxargs
+    ("xargs --delimiter , grep -r y .", "rg -n -l"),
+    ("xargs --arg-file l grep -r y .", "rg -n -l"),
+    ("xargs -E END grep -r y .", "rg -n -l"),
+    ("xargs -0n 1 grep -r y .", "rg -n -l"),                              # a cluster that ends in a value option
+    ("xargs -d , grep -rP y . < l", "rg -n -l"),
+])
+def test_xargs_value_options_do_not_hide_an_inner_recursive_grep(command, marker, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out and marker in out, out
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("xargs -d , open < l", f"gxargs -d , {OPEN_CLEAN} < l"),
+    ("xargs -a l open", f"gxargs -a l {OPEN_CLEAN}"),
+    ("find . -printf x | xargs -d , open", f"gfind . -printf x | gxargs -d , {OPEN_CLEAN}"),
+    ("xargs -d , sed p < l", "gxargs -d , gsed p < l"),                  # the inner sed is corrected too, never left BSD
+    ("xargs --delimiter , sed p", "gxargs --delimiter , gsed p"),
+    ("xargs -E END -d , chmod --reference=a", "gxargs -E END -d , gchmod --reference=a"),
+    ("gxargs -d , sed p < l", "gxargs -d , gsed p < l"),                  # gxargs is xargs for every scan
+    ("gxargs -d , open", f"gxargs -d , {OPEN_CLEAN}"),
+    ("gxargs -a l chmod --reference=a", "gxargs -a l gchmod --reference=a"),
+    ("xargs -0n 1 sed p", "xargs -0n 1 gsed p"),
+])
+def test_xargs_value_options_the_inner_command_is_corrected_too(command, expected, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict), out
+    assert out["updatedInput"]["command"] == expected
+
+
+def test_xargs_value_option_rewrite_without_g_tools_names_both_words(gtools_path):
+    out = rewritten("xargs -d , sed p < l", gtools_path["without"])
+    assert isinstance(out, str) and "Re-run this corrected command: gxargs -d , gsed p < l" in out
+
+
+@pytest.mark.parametrize("command", [
+    "xargs -d , --foo bar sed p",              # an xargs option this gate does not know: the inner command cannot be located
+    "xargs -d , -Z open",                      # an unknown short option, as likely to take a value as not
+    "gxargs --foo cp --parents a",             # the same for a stage that already says gxargs
+])
+def test_xargs_with_an_unknown_option_is_never_rewritten(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "too complex to rewrite" in out, out
+
+
+def test_gxargs_is_transparent_to_the_command_word_scan():
+    gate = _load_gate()
+    assert gate.command_word("gxargs -d , sed p")[0] == "sed"
+    assert gate.command_word("xargs -a l sed p")[0] == "sed"
+    assert gate.command_word("xargs -0n 1 sed p")[0] == "sed"
+    assert gate.bare_open("gxargs -d , open")
+    assert gate.xargs_args("gxargs -d x rm") == []                       # gxargs's own options are GNU's: never a rule 3 trip
+
+
+def test_ls_with_bsd_g_is_denied_with_the_corrected_line_not_rewritten(gtools_path):
+    for command in ("ls -lG --time-style=long-iso", "ls -G --time-style=long-iso d"):
+        out = rewritten(command, gtools_path["with"])
+        assert isinstance(out, str) and "Re-run this corrected command: g" + command in out
+        assert "-G" in out and "BSD" in out
+    out = rewritten("ls -l --time-style=long-iso", gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gls -l --time-style=long-iso"
+
+
+def test_rg_hint_says_it_replaces_only_the_grep_stage_and_names_the_semantic_differences():
+    reason = run("grep -rl foo src | head")["permissionDecisionReason"]
+    assert "Corrected grep stage: rg -l foo src" in reason and "Corrected command" not in reason
+    assert "rest of the command" in reason and "-c" in reason and "basename" in reason

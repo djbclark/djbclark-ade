@@ -50,13 +50,12 @@ stage or a `PATH=` prefix (the absolute g-tool path is named), a g-tool that is 
 `~/src/djbclark-ade/bin/open-clean`), array data, `open() { ...; }`, an ambiguous scan (`$((chmod ...))`) and a command over
 100,000 characters all deny with the exact corrected command, or with "too complex to rewrite" when none could be built.
 `rtk_hook.py` calls the gate's `rewrite_command`, so its `updatedInput` is exactly the gate's (or the command unchanged when the
-gate would deny). Known gap kept: the gate's `xargs` option scan does not know that `-d` takes a value, so in `xargs -d x cp
---parents a` the `x` is read as the command and only `xargs` is corrected.
+gate would deny). `xargs` value options (`-d`, `-a`, `-E`, `--delimiter`, `--arg-file`, `--max-args`, `--eof`, `-0n 1`-style clusters, ...) are known to take the next word, and `gxargs` is read as `xargs` by every scan (adversary PR 2 round 8: before, `xargs -d , grep -r y .` hid the inner command, and after the `gxargs` rewrite the re-check could not see past it). So the inner `sed`/`open`/`chmod` of `xargs -d , X` is corrected too (`gxargs -d , gsed p`) and an inner `grep -r` is denied. An `xargs` with an option this gate does not know (it may take a value, so the inner command is not located for certain) is never rewritten: it is denied with "too complex to rewrite". Mapping `gxargs` back to `xargs` for the re-check would only re-trip rule 3, so it is not done: the re-check reads past `gxargs` itself. A shell function or alias named like the tool (`chmod() { ...; }`) is bypassed by the `g` rewrite (the definition is untouched); `ls -G` is not rewritten (BSD colour, GNU "no group"): the denial shows the `gls` line and says so.
 
 **A recursive `grep`/`ggrep` is never rewritten, but the denial carries the exact `rg` command when one can be proven (same
 date).** `rg` skips hidden, gitignored and binary files and uses Rust's regex dialect, so no rewrite is safe; the denial now says
-so (`--hidden --no-ignore` when the search needs them). When every flag has a proven rg meaning, it adds `Corrected command:
-rg ...` for the first grep stage (and a note on the dialect: `\|` and `\(` are literal in rg, no backreferences): `-r`/`-R`/`--recursive`/`-E`
+so (`--hidden --no-ignore` when the search needs them). When every flag has a proven rg meaning, it adds `Corrected grep stage:
+rg ...` for the first grep stage only (the rest of the pipeline or list is yours to keep; the note also names the dialect: `\|` and `\(` are literal in rg, no backreferences; `-c` omits files with no match; `-g` matches the path where `--include` matched the basename): `-r`/`-R`/`--recursive`/`-E`
 dropped; `-n -i -l -c -w -v -H -o -F` kept; `-L` becomes `--files-without-match` and `-h` becomes `--no-filename` (rg's own `-L`
 follows symlinks and `-h` is help); `--include=G` becomes `-g 'G'`, `--exclude=G` and `--exclude-dir=D` become `-g '!G'` /
 `-g '!D'`; `fgrep` adds `-F`; plain redirections (`2>&1`, `> file`) pass through. It needs a pattern and at least one path, the
