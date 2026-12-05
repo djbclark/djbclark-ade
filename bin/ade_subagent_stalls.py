@@ -87,14 +87,24 @@ RESUMED_KEEP_S = 14 * 86400.0                       # how long the once-per-agen
 MAX_COMMAND_SHOWN = 160
 # A last shell command that may have had an outward effect before it died: the resume notice tells the parent to check first.
 SIDE_EFFECT_RE = re.compile(
-    r"\bgit\s+(?:\S+\s+)*?push\b"
-    r"|\bgh\s+(?:pr|issue|release|repo|label|secret|workflow|run)\s+(?:create|merge|comment|edit|close|reopen|delete|review|ready|rerun|cancel|set)\b"
-    r"|\bgh\s+api\b.*(?:-X\s*|--method[\s=]+)(?:POST|PATCH|PUT|DELETE)\b"
-    r"|\bgh\s+api\b.*\s-[fF]\s"
-    r"|\bpaseo\s+(?:send|run|agent\s+(?:archive|stop|update))\b"
-    r"|\bsudo\b"
-    r"|\bcurl\b.*(?:-X\s*|--request[\s=]+)(?:POST|PATCH|PUT|DELETE)\b",
+    r"(?P<git_push>\bgit\s+(?:\S+\s+)*?push\b)"
+    r"|(?P<gh_write>\bgh\s+(?:pr|issue|release|repo|label|secret|workflow|run)\s+(?:create|merge|comment|edit|close|reopen|delete|review|ready|rerun|cancel|set)\b)"
+    r"|(?P<gh_api_write>\bgh\s+api\b.*(?:-X\s*|--method[\s=]+)(?:POST|PATCH|PUT|DELETE)\b|\bgh\s+api\b.*\s-[fF]\s)"
+    r"|(?P<paseo_write>\bpaseo\s+(?:send|run|agent\s+(?:archive|stop|update))\b)"
+    r"|(?P<sudo>\bsudo\b)"
+    r"|(?P<curl_write>\bcurl\b.*(?:-X\s*|--request[\s=]+)(?:POST|PATCH|PUT|DELETE)\b)",
     re.IGNORECASE)
+# The words a notice may use for a side effect. The command itself is model-written transcript text (it can carry what an untrusted
+# PR or page put in the sub-agent's context), so it never enters a message to the parent or the operator: only one of these fixed
+# labels does (Cursor security review on PR 1307). The full command stays in `--json` (`last_command`) for a person who looks.
+SIDE_EFFECT_LABEL = {"git_push": "git push", "gh_write": "a gh write", "gh_api_write": "a gh api write",
+                     "paseo_write": "a paseo send, run or agent change", "sudo": "sudo", "curl_write": "a curl write"}
+
+
+def side_effect_label(command: str | None) -> str | None:
+    """The fixed label of the first side-effect pattern `command` matches, or None."""
+    m = SIDE_EFFECT_RE.search(command or "")
+    return SIDE_EFFECT_LABEL.get(m.lastgroup or "") if m else None
 
 
 class StallError(Exception):
@@ -549,8 +559,10 @@ def _death_note(cls: str, exit_code: int | None, command: str | None, side_effec
     parts = []
     if cls == CLASS_INFRA and exit_code is not None:
         parts.append(f"its last tool call was killed (exit code {exit_code})")
-    if side_effect and command:
-        parts.append(f"its last command may have had an outward effect: `{command}`")
+    label = side_effect_label(command) if side_effect else None
+    if label:
+        parts.append(f"its last command looked like {label}, so it may already have had an outward effect "
+                     "(the command itself is in ade-subagent-stalls --json)")
     return ("; ".join(parts) + ". ") if parts else ""
 
 
