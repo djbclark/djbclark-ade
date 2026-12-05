@@ -6,6 +6,10 @@
   ade-worker-run archive-window --lead ID [--window-middle WORK] [--repo NAME] [--placement worker|other] [--idle-handled] [--dry-run]
   ade-worker-run rename-main --lead ID [--window-middle WORK] [--repo NAME]      (alias: rename-lead)
   (launch and archive-window take --on-behalf-of-lead: needed when $PASEO_AGENT_ID is set and is not --lead)
+  (launch and archive-window also take --lead herdr, `none` or a Herdr pane id (w3H:p2D) from a session in a Herdr pane, which has no
+   $PASEO_AGENT_ID: the lead becomes the Paseo agent bound to that pane (`bin/xmsg herdr-bind`, reused or created; bin/ade_herdr_lead.py);
+   inside a Paseo agent (`$PASEO_AGENT_ID` set) `herdr`, `none` and its own pane id all mean that agent itself (its own id, no binding,
+   also with --on-behalf-of-lead); only a different pane id is bound. rename-main stays a full id.)
 
 Window titles are `LEAD <repo>`, `WORKERS <repo>`, and `OTHER <repo>`
 (docs/workspace-layout.md). Registry boxes use LEAD, WORKER, and OTHER.
@@ -83,6 +87,7 @@ import ade_claims
 import ade_mcp_on_demand as mcpod
 import ade_lead_succession as succ  # bin/ is sys.path[0] for a script run by path or through a symlink
 import ade_ws_names as wsn
+import ade_herdr_lead as hl  # `--lead herdr` / `none` / a pane id: the Herdr pane's bound Paseo agent (a Herdr session has no $PASEO_AGENT_ID)
 import ade_no_report as nrd  # launch receipt for the NO-REPORT watcher (issue #1287)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1437,7 +1442,8 @@ def launch(opts, rest: list[str]) -> int:
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
     if main_place and opts.window_middle is not None:
-        raise Refused("--window-middle sets a box's work metadata; --placement lead launches into the lead's own window")
+        raise Refused("--window-middle sets a box's work metadata; --placement lead launches into the lead's own window, which has "
+                      "none: drop --window-middle (or use --placement worker or other to name a box)")
     cwd = os.path.realpath(check_path_text("--cwd", opts.cwd or os.getcwd()))
     repo = opts.repo or wsn.repo_of(cwd)
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
@@ -1573,7 +1579,7 @@ def launch(opts, rest: list[str]) -> int:
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
             drop_stub()  # rc != 0: no agent was created, so no worker holds this path
-            raise Refused(f"paseo run failed (rc {rc}): {out.strip()[:300]}")
+            raise Refused(f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}")
         try:
             result = json.loads(out)
             agent_id = result["agentId"]
@@ -1879,9 +1885,19 @@ def main(argv: list[str]) -> int:
                     p.error(f"unknown --mcp name {n!r}; known: {', '.join(sorted(known)) or 'none'}")
         run = lambda o: launch(o, rest)  # noqa: E731
     try:
+        if argv[:1] != ["rename-main"] and argv[:1] != ["rename-lead"] and hl.is_herdr_lead(opts.lead):  # rename-main needs the lead's own window: it stays UUID-only
+            try:
+                opts.lead = hl.resolve_lead(opts.lead, on_behalf=bool(getattr(opts, "on_behalf_of_lead", False)))
+            except ValueError as e:
+                raise Refused(str(e)) from None
         return run(opts)
     except Refused as e:
-        sys.stderr.write(f"ade-worker-run: {e}\n")
+        # Every refusal is one `error:` line (never an empty one): a bare `ade-worker-run: <reason>` read like the info notes
+        # printed next to it, so a caller took the exit 1 for a silent failure (2026-12-05, `--placement lead` with --window-middle).
+        reason = esc(str(e).strip()) or f"refused with no reason recorded ({type(e).__name__}); this is a bug in ade-worker-run"
+        # esc() on the whole reason: any text a refusal quotes (paseo stderr, a window name) may hold newlines or ESC/BEL bytes, and a
+        # raw one splits the line or leaks an OSC sequence into the caller's terminal (PR 1330 review, adversary L1 and Bugbot).
+        sys.stderr.write(f"ade-worker-run: error: {reason}\n")
         return 1
 
 

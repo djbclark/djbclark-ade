@@ -12,7 +12,7 @@ Denied: a command that runs a `gh` write and sends a LIVE APPROVE marker.
   * a `gh` write is a simple command (after `;`, `&&`, `|`, `(`, a newline, a shell keyword such as `if`/`then`/`do`/`while`,
     behind wrappers by basename such as `env`, `command`, `sudo`, `timeout`, `xargs`, `watch`, `parallel`, `find -exec`,
     `time`, a full-path `bg`, assignments, `cd`/`pushd DIR` (undone at `)`)) whose first two positional words, flags between them
-    allowed (`gh pr -R o/r edit`), are `pr|issue create|new|edit|comment|review|close|reopen`, or `gh api` with a body
+    allowed (`gh pr -R o/r edit`), are `pr|issue create|new|edit|comment|review|close|reopen` or `pr merge|revert`, or `gh api` with a body
     flag (`-f`/`-F`/`--field`/`--raw-field`/`--input`, attached forms too) at ANY endpoint, graphql included. Code-bearing
     strings (`bash -c`/`-lc`/`-ec "..."`, `eval "..."`, `$( ... )` inside a double-quoted word, three levels deep) are read
     again; a script heredoc that names `gh pr edit` or `gh api -f` counts, and one fed to a shell (`bash <<'EOF'`) is run
@@ -94,7 +94,8 @@ PLAIN_FEEDERS = {"cat", "echo", "printf"}
 ENV_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 U_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen"}
+# `pr revert --body` is a new PR's body; `pr merge --body` is the merge commit's (issue #1310).
+TEXT_VERBS = {"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "coproc", "time", "case", "in"}
 SHELL_C = re.compile(r"^-[A-Za-z]*c$")
@@ -108,7 +109,7 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-X", "--metho
 API_BODY_FLAG = re.compile(r"-[fF]|--field|--raw-field|--input")
 # the loose forms (a script's argv list, an unparseable command): `gh` then a group and a verb, quotes and commas between
 GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*(?:pr|issue)['",\s]+(?:-\S+\s+)*"""
-                           r"""(?:create|new|edit|comment|review|close|reopen)(?![\w-])""")
+                           r"""(?:create|new|edit|comment|review|close|reopen|merge|revert)(?![\w-])""")
 GH_API_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*api(?![\w-])""")
 API_FLAG_LOOSE = re.compile(r"""(?<![\w-])(?:-[fF]|--field|--raw-field|--input)""")
 

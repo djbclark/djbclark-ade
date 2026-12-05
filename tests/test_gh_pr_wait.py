@@ -1161,6 +1161,41 @@ def test_fallback_to_polling(tmp_path, case):
         assert op_names.index("listen_exited") < op_names.index("sub_delete")
 
 
+@pytest.mark.parametrize("mode,json_output", [("event-stream", True), ("poll-fallback", True), ("poll-fallback", False)])
+def test_timeout_reports_running_checks_but_not_a_failure(tmp_path, mode, json_output):
+    host = "github.com" if mode == "event-stream" else "ghe.example.com"
+    url = f"https://{host}/djbclark/demo/pull/42"
+    head = "a" * 40
+    cfg = {
+        "created_sub_id": "sub_active_timeout",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(url=url, head=head, checks=[
+                {"__typename": "CheckRun", "name": "untrusted-check-name", "status": "IN_PROGRESS"},
+            ])
+        ],
+    }
+    env, log_path = make_env(tmp_path, cfg)
+    args = [
+        url, "--timeout", "1s", "--no-deadline", "--quiet", "--no-cancel-superseded", "--no-auto-rerun"
+    ]
+    if json_output:
+        args.append("--json")
+    run = run_wait(args, env)
+    assert run.returncode == 8, run
+    if json_output:
+        res = json.loads(run.stdout)
+        assert (res["mode"], res["head"], res["reason"]) == (mode, head, "timeout")
+        assert res["ok"] is False
+        assert res["checks_summary"]["failed"] == 0
+        assert res["last_observed_check_state"] == "checks_in_progress"
+    else:
+        assert run.stdout.startswith("gh-pr-wait: timeout ")
+        assert "last_observed_check_state=checks_in_progress" in run.stdout
+    assert "untrusted-check-name" not in run.stdout + run.stderr
+    assert len([e for e in read_log(log_path) if e["op"] == "pr_view"]) == 1
+
+
 def test_polling_clamp_and_timeout_guards(tmp_path):
     url = "https://ghe.example.com/djbclark/demo/pull/42"
     env, _ = make_env(tmp_path / "clamp", {"pr_views": [pr_state(url=url, checks=[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}])]})

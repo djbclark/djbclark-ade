@@ -1554,7 +1554,8 @@ class Service:
     def handoff(self, checkpoint: Path, *, quiesced: bool, requested_mode=None, requested_thinking=None,
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
-                requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False):
+                requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False,
+                window_exception=None):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1597,6 +1598,9 @@ class Service:
         explicit_goal = None if requested_goal is None else goal_ident(requested_goal)
         explicit_reason = None if requested_reason is None else reason_ident(requested_reason)
         explicit_worktrees = self._normalize_worktree_inputs(worktrees)
+        window_exc = None
+        if window_exception is not None:
+            import ade_window_exception as wx
         with self.transaction('handoff-' + predecessor) as (path, existing):
             # A `creation-refused` record proves nothing was created (Paseo's own refusal, no agent id): a new handoff
             # replaces it, keeping the earlier reason as `refused_before`. Every other record is never replayed.
@@ -1779,7 +1783,20 @@ class Service:
                             req_wts.add(str(raw_p))
                     if req_wts != prior_wts:
                         raise SessionError('existing transaction has different intended worktrees; no create replayed')
+                if window_exception is not None and (
+                        not isinstance(existing.get('window_exception'), dict)
+                        or existing['window_exception'].get('id') != window_exception):
+                    raise SessionError('existing transaction was not launched with this window exception; '
+                                       'no create replayed')
                 return existing  # duplicate/ambiguous creation is never replayed
+            if window_exception is not None:
+                # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
+                # Checked only here, once a NEW launch is certain: a replay of a handoff that already used the
+                # exception (its approval is consumed) returns the existing record above instead of being refused.
+                try:
+                    window_exc = wx.resolve_for_handoff(window_exception, predecessor)
+                except wx.WindowExceptionError as exc:
+                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             if not quiesced:
                 raise SessionError('finish other writes/jobs and attest --quiesced first')
             self._check_public_checkpoint(checkpoint, allow_public=allow_public_checkpoint)
@@ -2007,6 +2024,10 @@ class Service:
             if isinstance(identity.get('labels'), dict):
                 identity['labels'].pop('ade.coord.role', None)
             token = str(uuid.uuid4())
+            if window_exc is not None and launch_source['Provider'] != 'claude':
+                raise SessionError(
+                    f'window exception {window_exc["id"]} sets a Claude Code environment variable; the successor '
+                    f'provider is {launch_source["Provider"]!r}: nothing created (omit --window-exception or keep Claude)')
             chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
             preserved, sha = self.checkpoint(checkpoint, token=token, max_bytes=chk_cap)
             record = {'schema_version': 1, 'kind': 'handoff', 'token': token, 'identity': identity,
@@ -2043,6 +2064,9 @@ class Service:
                               route=route, attempts=retry_history, excluded_pools=excluded)
             elif isinstance(plan, dict) and plan.get('mechanism') == 'first-real-turn':
                 record['requires_first_turn'] = True
+            if window_exc is not None:
+                record['window_exception'] = {'id': window_exc['id'], 'window': window_exc['window'],
+                                              'env': 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'}
             if refused_before is not None:
                 record['refused_before'] = refused_before
             if abandoned_attempts:
@@ -2073,6 +2097,15 @@ class Service:
             inst_digest = self._instruction_digest(cwd)
             if inst_digest is not None:
                 record['instruction_digest'] = inst_digest
+            if window_exc is not None:
+                # Take the single use under the ledger lock BEFORE the handoff record is saved and before the launch:
+                # a refused reserve leaves no record (a clean refusal, nothing created, never a stuck
+                # `creation-unknown`), and a launch that later times out or returns a bad receipt leaves the exception
+                # reserved (spent); `reconcile` consumes it when it recovers the successor. It is never released.
+                try:
+                    window_exc = wx.reserve(window_exception, predecessor, token)
+                except (wx.WindowExceptionError, OSError) as exc:
+                    raise SessionError(f'window exception refused, nothing created: {exc}') from None
             self.save(path, record)  # survives crash before/after unknown native effect
             tool = shlex.quote(str(Path(__file__).with_name('ade-self-session').resolve()))
             common = f"{tool} --state-dir {shlex.quote(str(self.state))} --paseo-home {shlex.quote(str(self.home))}"
@@ -2152,6 +2185,11 @@ class Service:
                            'a substantive next-action summary. Do not run finish yet or write project files. '
                            f'{verifier} must run verify-turn after you become idle; only then may it '
                            'ask you to finish. A failed verification retains the predecessor.')
+            if window_exc is not None:
+                prompt += (f' This session was launched with the operator-approved context-window exception '
+                           f'{window_exc["id"]}: CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]} '
+                           f'(default 300000); it ends with this session, so a further handoff starts at the default '
+                           f'unless you request and get another (bin/ade-window-exception).')
             try:
                 thinking_args = ('--thinking', thinking) if thinking else ()
                 goal_args = (f'--goal={carried_goal}',) if (carried_goal is not None and pass_goal_flag) else ()
@@ -2159,11 +2197,16 @@ class Service:
                     tuple(a for k, v in PI_GOAL_PACING_ENV for a in ('--env', f'{k}={v}'))
                     if launch_source['Provider'] == 'pi' else ()
                 )
+                window_args = (
+                    ('--env', f'CLAUDE_CODE_AUTO_COMPACT_WINDOW={window_exc["window"]}',
+                     '--label', 'ade.window_exception=' + window_exc['id'])
+                    if window_exc is not None else ()
+                )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
                 result = self.native('agent', 'run', *where, '--cwd', cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
                                      *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
-                                     *thinking_args, *goal_args, *pi_env_args, '--no-wait', '--label',
+                                     *thinking_args, *goal_args, *pi_env_args, *window_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
                                      '--', prompt, detached=True)
@@ -2171,6 +2214,12 @@ class Service:
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
                 record['status'] = 'awaiting-ack'
+                if window_exc is not None:
+                    try:
+                        wx.consume(window_exc['id'], record['successor'], token)
+                    except (wx.WindowExceptionError, OSError) as exc:  # the successor exists: report, never undo the handoff
+                        record['window_exception']['ledger_error'] = str(exc)[:200]
+                        self.progress(f'warning: window exception {window_exc["id"]} launched but not marked used: {exc}')
                 if carried_goal is not None:
                     self.inspect_goal_carry(record)
                     if record.get('goal_harness') != 'native' or record.get('goal_state') != 'verified_active':
@@ -2522,6 +2571,33 @@ class Service:
             }
         return False, None, None
 
+    def _settle_window_exception(self, record):
+        """Mark the record's reserved window exception consumed by its recovered successor (issue #1301 part 2).
+
+        The handoff reserves the exception before the launch and consumes it on a parsed receipt; a launch whose receipt
+        was lost (timeout, malformed) or whose consume failed leaves it `reserved` while the successor runs with the
+        larger window. Returns True when the record changed (`ledger_error` set or cleared). Never raises: the
+        successor exists, so a ledger problem is reported and retried by the next reconcile, never undone."""
+        wexc = record.get('window_exception')
+        successor = record.get('successor')
+        if not isinstance(wexc, dict) or not isinstance(successor, str) or not successor:
+            return False
+        import ade_window_exception as wx
+        try:
+            st = wx.load().get(wexc.get('id'))
+            if st is not None and st['status'] == 'consumed' and st.get('successor') == successor:
+                pass  # already settled (the earlier consume landed): only clear a stale ledger_error
+            else:
+                wx.consume(wexc['id'], successor, record.get('token'))  # refuses a missing/foreign token itself
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise: any ledger problem leaves the record as it was
+            msg = str(exc)[:200]
+            if wexc.get('ledger_error') == msg:
+                return False
+            wexc['ledger_error'] = msg
+            self.progress(f'warning: window exception {wexc.get("id")} not marked used: {exc}')
+            return True
+        return wexc.pop('ledger_error', None) is not None
+
     def reconcile(self, path):
         with self.transaction(self.load_record(path)) as (target, record):
             if not record or record.get('home') != str(self.home):
@@ -2530,6 +2606,9 @@ class Service:
                 raise SessionError('only predecessor or cross-agent requester reconciles an ambiguous creation')
             if record['status'] == 'awaiting-ack' and record.get('ack') is None and isinstance(record.get('successor'), str) and record['successor']:
                 dead, cause, info = self._inspect_successor_dead(record['successor'], token=record.get('token'), strict=True)
+                if not dead and isinstance(record.get('window_exception'), dict) and 'ledger_error' in record['window_exception']:
+                    if self._settle_window_exception(record):  # retry a consume that failed after a good launch
+                        self.save(target, record)
                 if dead:
                     record['status'] = 'successor-archived'
                     record['abandoned_successor'] = {
@@ -2566,6 +2645,7 @@ class Service:
                 record['status'] = 'first-turn-failed'
                 record['first_turn_failure'] = {'state': 'failed', 'cause': 'runtime-error-before-ack'}
             self.resolve_native_error(record)
+            self._settle_window_exception(record)  # the recovered successor really holds the exception's window
             self.save(target, record)
             return record
 
@@ -3344,7 +3424,9 @@ class Service:
         `record['predecessor']` (or already matches `successor`), unless `source == 'link'` with an
         explicit operator `--repo`. Never fails `finish` or `link` once the handoff record is
         written; outcomes are saved under `record['repo_lead']` (`recorded`,
-        `skipped-not-repo-lead`, `skipped-no-repo`, `error`) and retried on re-run."""
+        `skipped-not-repo-lead`, `skipped-no-repo`, `error`) and retried on re-run. `finish` alone may also replace
+        a lead proven dead (`stale_repo_lead_to_replace`): `recorded` with `source: finish-stale-takeover` and
+        `replaced: <dead lead>`."""
         info = {'status': 'skipped-no-repo'}
         try:
             lead_of = _load_sibling('ade_lead_of')
@@ -3382,13 +3464,36 @@ class Service:
                 prev = record.get('repo_lead')
                 if updated:
                     info = {'status': 'recorded', 'repo': repo_name, 'lead': successor}
+                    if (isinstance(prev, dict) and prev.get('replaced') and prev.get('repo') == repo_name
+                            and prev.get('lead') == successor):  # an idempotent re-run keeps the takeover on record
+                        info.update(source=prev.get('source'), replaced=prev['replaced'])
                     if not (isinstance(prev, dict) and prev.get('status') == 'recorded'
                             and prev.get('repo') == repo_name and prev.get('lead') == successor):
                         self.progress(f'repo lead record updated: {repo_name} -> {successor[:7]} ({successor})')
                 else:
-                    current_lead = rec_or_existing['lead']
-                    info = {'status': 'skipped-not-repo-lead', 'repo': repo_name, 'lead': current_lead}
-                    if not (isinstance(prev, dict) and prev.get('status') == 'skipped-not-repo-lead'
+                    dead = (self.stale_repo_lead_to_replace(repo_name, record, rec_or_existing)
+                            if source == 'finish' else None)
+                    if dead:
+                        updated, rec_or_existing = lead_of.advance_repo_lead(
+                            repo_name,
+                            successor,
+                            source='finish-stale-takeover',
+                            predecessor=record.get('predecessor'),
+                            cwd=record.get('cwd'),
+                            takeover_of=dead,
+                            state_dir=self.state,
+                            home=self.home,
+                            env=self.env,
+                        )
+                    if updated:
+                        info = {'status': 'recorded', 'repo': repo_name, 'lead': successor,
+                                'source': 'finish-stale-takeover', 'replaced': dead}
+                        self.progress(f'repo lead record for {repo_name} named dead lead {dead}; '
+                                      f'now {successor[:7]} ({successor})')
+                    else:
+                        current_lead = rec_or_existing['lead']
+                        info = {'status': 'skipped-not-repo-lead', 'repo': repo_name, 'lead': current_lead}
+                    if not updated and not (isinstance(prev, dict) and prev.get('status') == 'skipped-not-repo-lead'
                             and prev.get('repo') == repo_name and prev.get('lead') == current_lead):
                         self.progress(
                             f'repo lead record unchanged: {repo_name} is owned by '
@@ -3398,6 +3503,69 @@ class Service:
             info = {'status': 'error', 'reason': bounded(f'{type(exc).__name__}: {exc}', MESSAGE_LIMIT)}
         record['repo_lead'] = info
         self.save(target, record)
+
+    def stale_repo_lead_to_replace(self, repo_name, record, existing):
+        """The dead lead id `finish` may replace in `repo-leads/<repo>.json`, else None (fail closed; never raises).
+
+        `advance_repo_lead` refuses to overwrite a record naming a lead that is neither predecessor nor successor,
+        so a lead that died without a recorded successor kept the record forever (2026-12-05: two days). All of
+        these must hold, each read from Paseo now (structured fields only; window names are human labels, never
+        evidence):
+          1. the record's lead and every agent reachable from it through any readable handoff record of this home
+             (any status or age: an unfinished or stale record still hides a live agent) are `Archived: true`
+             (`ade_lead_of.assess_repo_lead` state `stale`; Paseo unreadable, an agent Paseo does not know, an
+             unreadable record, a missing flag and a cycle all mean no);
+          2. this record came from a self-handoff (`identity.labels['ade.chain']`, always set by `handoff`: it only
+             excludes records without an identity block) whose successor is live, neither successor nor predecessor
+             (its own `ade.retired` stamp ignored) is a worker row (`ade.lead`, `slice`, parent agent, watcher role,
+             box other than LEAD, internal), the successor's `ade.repo` label or cwd names this repo, and the
+             predecessor's names it or nothing;
+          3. no other live agent of the repo exists in `agent ls -g` besides successor and predecessor: neither a
+             lead-looking one (`discover_live_candidates`, a heuristic over labels) nor ANY live non-worker top-level
+             agent whose `ade.repo` label or cwd names the repo (`live_rivals_in_repo`: a fresh lead that never handed off
+             carries no lead label, adversary M1 2026-12-05). A background-workspace row counts when it is listed; one
+             `-g` does not list stays the residual risk. With a rival the operator decides with `link`."""
+        try:
+            lead_of = _load_sibling('ade_lead_of')
+            successor, predecessor = record.get('successor'), record.get('predecessor')
+            identity = record.get('identity') if isinstance(record.get('identity'), dict) else {}
+            labels = identity.get('labels') if isinstance(identity.get('labels'), dict) else {}
+            if not (isinstance(successor, str) and isinstance(predecessor, str) and labels.get('ade.chain')):
+                return None
+            verdict = lead_of.assess_repo_lead(existing, inspect=self.inspect, state_dir=self.state, home=self.home)
+            if verdict.get('state') != 'stale':
+                return None
+            succ_row, pred_row = self.inspect(successor), self.inspect(predecessor)
+
+            def without_retired(row):  # `finish` itself stamps `ade.retired` on the predecessor before a re-run
+                out = dict(row)
+                for key in ('Labels', 'labels'):
+                    if isinstance(out.get(key), dict):
+                        out[key] = {k: v for k, v in out[key].items() if k != 'ade.retired'}
+                return out
+
+            if (succ_row.get('Archived') is not False or lead_of._is_worker_row(succ_row)
+                    or lead_of._is_worker_row(without_retired(pred_row))):
+                return None
+            if lead_of.infer_repo_from_agent(succ_row) != repo_name:
+                return None
+            if lead_of.infer_repo_from_agent(pred_row) not in (None, repo_name):
+                return None
+            rows = self.native('agent', 'ls', '-g', '--background')  # live rows only (`-a` adds every archived agent: 7 MB, 6 s on 2026-12-05); `--background` since a plain `-g` hides background agents
+            if not isinstance(rows, list):
+                return None
+            skip = {successor, predecessor}
+            if lead_of.live_rivals_in_repo(repo_name, rows, exclude=skip):
+                return None  # an unlabelled live lead of this repo must keep the record
+            others = lead_of.discover_live_candidates(
+                repo_name, list_agents=lambda: rows, list_workspaces=lambda: self.native('workspace', 'ls'),
+                env=self.env, exclude=skip,
+            )
+            if others:
+                return None
+            return existing['lead']
+        except Exception:  # noqa: BLE001 - any doubt keeps the guard: the record is left alone
+            return None
 
     def link(self, predecessor, successor, *, operator_attested=False, repo=None, reason=''):
         """Record an operator-attested completed succession link for a hand-replaced lead (Carried #105).

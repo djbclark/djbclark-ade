@@ -188,6 +188,84 @@ unanimous to keep 300,000. Raise it only per model or launch, on evidence (for
 example Fable at about 400k after 20+ compactions in one session), never
 globally. See `~/ops/site-private-djbclark/memory/feedback_self_compact.md`.
 
+**Per-model windows (2026-12-05, issue #1301; the "400k limit" some sessions showed).** The 300,000
+above is the top-level `autoCompactWindow`, and Claude Code ranks a per-model value above it: a
+window saved for the current model in `modelSettings[<model>].autoCompactWindow` beats the top-level
+key in the same file ([model-config docs](https://code.claude.com/docs/en/model-config)).
+The value `"auto"` there means "the window Anthropic tuned for this model". For a model with a native
+1M window, `auto` is **400K**, so the session compacts near 367K and its context readout shows a
+400k limit ([Compaction near 400K on a 1M model](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)).
+Claude Code itself wrote those `"auto"` entries into `~/.claude/settings.json` (its one-time
+"Autocompact now defaults to 400k tokens" prompt, or `/autocompact auto`), not our template, so on
+2026-12-05 about a dozen entries (`claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5*`, haiku,
+mythos, older opus) silently overrode the 300k. Precedence, highest first (same docs): the
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` env var, the `--autocompact` flag for one launch (it beats every
+settings scope), settings scopes by their usual order (managed first), and within one file the
+per-model `modelSettings` entry (`/autocompact N`) over the top-level `autoCompactWindow`; with none
+set, the model default (`auto`).
+
+The fix is in `bin/ade-settings-apply` (`docs/claude-settings-apply.md`, rule R2c): the template
+gives every `modelSettings` entry `"autoCompactWindow": 300000`, and the apply rewrites a live
+per-model value that is exactly `"auto"` to the template's window for that model, else the
+template's top-level 300000, also for models the template does not list. A live number (a window
+chosen with `/autocompact 500k`) is a deliberate choice and is never touched. `ade update` re-applies
+this, so an `auto` that Claude Code writes again (a fresh model id, the 400k prompt) is corrected at
+the next update, not at once; answer that prompt with **Keep** or close it.
+`context_size_nudge.py` and `context-watch` still read `"auto"` as unset (section 6 item 2), so they
+scored such a session against 267k while Claude Code compacted near 367k; with no `"auto"` left in
+live settings the two agree.
+
+### 2a. Per-session window exception (built 2026-12-05, issue #1301 part 2)
+
+Operator decision 2026-12-05: build the launch-time exception. The default stays 300000 everywhere; one
+session can run larger only through a request, a fresh operator approval, and a handoff. No approval, no
+exception (fail closed). Nothing in the live `~/.claude` changes and no setting persists.
+
+1. **Request** (the agent that wants the room): `bin/ade-window-exception request --window 600000 --reason "<why>"`
+   (`--agent` defaults to `PASEO_AGENT_ID`; window `300001..1000000`; reason one line, 200 characters; a request
+   is valid 24 h by default, `--ttl-hours`). It prints an id `wx-<12 hex>`.
+2. **Approve** (the operator, one click on Allow): `bin/ade-window-exception approve ID` shows agent, window, expiry
+   and the reason in a `sudo-ask --no-window -k` Allow dialog (same design as `ade-merge-ready approve-post`: scrubbed
+   env, never skipped by a flag, env var or open approval window, never a pasted GO line) and records the approval only
+   when it succeeds. The real gate here is the mouse click on Allow: sudo-ask ends with `sudo -k /usr/bin/printf`,
+   which is NOPASSWD on this machine, so no Touch ID is asked (2026-12-05, PR 1325 review F2). sudo-ask and the
+   ledger directory are found through the password database, never `$HOME` (an agent can repoint it), and a missing
+   sudo-ask REFUSES: there is no `sudo -k /usr/bin/true` fallback, which is NOPASSWD here, shows no text and would
+   record an approval nobody gave (F1). The reason is limited so the dialog is never cut at sudo-ask's 700
+   characters (an apostrophe costs 4 there, F3). The agent runs the command itself (`~/CLAUDE.md` item 10); the
+   operator clicks.
+3. **Launch**: `bin/ade-self-session handoff --window-exception ID ...` checks, before anything is created, that
+   the exception is approved, unexpired, unused and bound to the handing-off agent, and that the successor is
+   Claude. Then `paseo agent run --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=<window> --label ade.window_exception=ID`.
+   The env var beats every settings scope, `--autocompact`, `/autocompact` and `modelSettings`
+   ([model-config](https://code.claude.com/docs/en/model-config)); `--autocompact` is not used because Paseo
+   cannot pass a Claude CLI flag. The handoff record carries `window_exception`, the successor prompt says so, and
+   the ledger line `consumed` (single use) names the successor. Single use is taken BEFORE the launch: under the
+   ledger lock the handoff appends `reserved` (bound to the handoff token), and `reserved` is not usable. A launch
+   that times out, returns a bad receipt or fails to write `consumed` leaves the exception spent (it is never released
+   to `approved`): the agent files a new request and the operator approves it again (F4). A later handoff of that successor starts at 300000
+   again unless it gets its own exception.
+4. **Ledger**: `~/.local/state/djbclark-ade/window-exceptions/ledger.jsonl` (`ADE_WINDOW_EXCEPTION_STATE`
+   overrides), append-only, mode 0600, flock-guarded: `requested` (agent, window, reason, expiry, digest),
+   `approved` (digest must match; `approved_by`), `reserved` (digest, handoff token), `consumed` (successor; only after a `reserved` line carrying the same handoff token). The first valid `requested` line for an id wins;
+   an approval with another digest, torn or absurdly nested lines and unreadable files grant nothing. It is a record, not a lock
+   against a same-user agent that edits the file; the dialog is what the operator actually approves.
+5. **Readers**: the hook already reads the session's own `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (it is a child of the
+   session). 2026-12-05 fix: it now parses what Claude Code parses (`600000`, `500k`, `1M`, below 100000 counts as
+   100000, junk and `0` ignored) where it used to take only a plain whole number, so a numeric exception sets the
+   wall, boundary and hard tiers exactly (600000 gives wall 567k, 1M gives 967k). `bin/context-watch` cannot see
+   another agent's env, so for a Paseo agent that is the `consumed` successor of an exception it scores against the
+   ledger's window (`compaction_wall(..., launched_window)`) and the line gains `window exception wx-...` (JSON
+   `window_exception`). Anything unknown stays on the default.
+
+Limits, stated: (a) the ledger window is the LAUNCH value; Paseo may drop `--env` on a resume or daemon restart
+(inferred, memory note `reference_paseo_claude_context_window_controls`, untested), after which Claude compacts at the default
+again while `context-watch` still shows the exception; only the session's own hook is exact then. (b) `--env` on
+`paseo agent run` for a Claude agent is not yet proven live end to end; the tests prove the argv, the ledger and the
+readers, not Claude Code's behaviour. (c) The exception cannot exceed the model's own window (a 200k model stays
+200k: the hook caps it). (d) Option 1 of the earlier proposal, the operator typing `/autocompact N`, stays his own
+manual path.
+
 ## 3. Archived: native OpenCode compaction (not a live TUI)
 
 > **Archive (2026-11-09).** OpenCode is not a current TUI under the Pi-only
@@ -379,7 +457,8 @@ Titles and cwd go through `context-watch`'s `clean_text` (copied from the remove
    minus `AUTO_COMPACT_BUFFER` (33,000). Window = min(configured, model window). Configured: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
    of the `context-watch` process (assumed to beat settings), else `modelSettings[<model>].autoCompactWindow`,
    else `autoCompactWindow` of `~/.claude/settings.json` (300,000 today, so 267,000); `"auto"` counts as
-   unset. Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
+   unset (Claude Code itself uses 400K for `auto` on a native 1M model, so a live `"auto"` makes this
+   readout understate the real ceiling; `ade-settings-apply` rewrites it, section 2). Model window: 1M for a `[1m]` id, 200k for Haiku (Claude Code caps the window at the model's),
    unknown for any other id; the model comes from the provider string (`claude/<model>`), else the
    transcript's newest assistant record. With neither: 1M when settings `model` carries `[1m]`, else
    the hook's 300k fallback (267k; this readout guessed 200k before 2026-11-21 and so disagreed with the

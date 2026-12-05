@@ -588,7 +588,18 @@ def model_window(model):
     return DEFAULT_MODEL_WINDOW if "haiku" in name else None
 
 
-def compaction_wall(settings=None, model=None):
+def env_window(raw):
+    """The window `CLAUDE_CODE_AUTO_COMPACT_WINDOW` really gives (code.claude.com/docs/en/model-config): a token
+    count, or from Claude Code v2.1.304 `200k` / `1M`; a number below 100000 counts as the 100k minimum; anything
+    unparseable is ignored by Claude Code (None here too). Plain int() read only whole numbers and dropped `500k`."""
+    m = re.fullmatch(r"\s*(\d{1,12})\s*([kKmM]?)\s*", raw) if isinstance(raw, str) else None
+    if not m:
+        return None
+    value = int(m.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[m.group(2).lower()]
+    return _window(max(value, 100_000)) if value > 0 else None
+
+
+def compaction_wall(settings=None, model=None, launched_window=None):
     """Tokens at which Claude Code auto-compacts this session: its window minus AUTO_COMPACT_BUFFER.
 
     Window = min(the configured window, the model's window). Configured: CLAUDE_CODE_AUTO_COMPACT_WINDOW of this
@@ -597,14 +608,15 @@ def compaction_wall(settings=None, model=None):
     when the id names one; else 1M when settings `model` carries `[1m]`; else the AUTO_COMPACT_WINDOW fallback
     (300k, today's 267k wall). Not knowable here, so not read: project-level settings, `--autocompact`, the
     `modelSettings` key format beyond an exact model id, the window of any model but Haiku/`[1m]` ids.
+    `launched_window` (2026-12-05, issue #1301): the window an approved per-session exception launched ANOTHER
+    session with (bin/context-watch passes it from the exception ledger, which can name only the launch value);
+    it replaces this process's env, which says nothing about another session (the hook itself passes None).
     `settings` None reads SETTINGS_PATH."""
     if settings is None:
         settings = read_settings()
-    configured = None
-    try:
-        configured = _window(int(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "")))
-    except ValueError:
-        pass
+    configured = _window(launched_window)
+    if configured is None:
+        configured = env_window(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""))
     per_model = settings.get("modelSettings")
     per_model = per_model.get(model) if isinstance(per_model, dict) and model else None
     if configured is None and isinstance(per_model, dict):
