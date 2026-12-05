@@ -181,7 +181,7 @@ stays None, and an unreadable row leaves an `(unmeasured)` None window so the me
 gate alone. A Fable cap row is no account of its own, so `cap_only` is gone. An unreadable Paseo report of another account
 adds that same marker to a measured pool (before, it was dropped and the pool could open on the other account).
 **Claude, two subscriptions (2026-12-05):** aiuse gives the $200 Max 20x and the $20 Pro the same `pool_id`/family, and a
-default `claude` launch runs as cswap's active account, so the tightest-wins fold above let an idle or exhausted Pro
+default `claude` launch runs as the live login, so the tightest-wins fold above let an idle or exhausted Pro
 account set the Max account's headroom (and the reverse). `route_agent.active_claude_account()` reads the LIVE login's
 email (`oauthAccount.emailAddress` of `~/.claude.json`), cross-checked against cswap's `sequence.json` record (stale after
 an in-session `/login`: a disagreement is unknown; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a fixture override, empty =

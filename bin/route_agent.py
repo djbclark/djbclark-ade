@@ -1341,12 +1341,12 @@ def _email(value: Any) -> str | None:
 
 
 def _live_claude_login() -> str | None:
-    """The email of the LIVE Claude login (`oauthAccount.emailAddress` of `$CLAUDE_CONFIG_DIR/.claude.json`, else
-    `~/.claude.json`; `ROUTE_AGENT_CLAUDE_JSON` overrides the path), the identity a default launch runs as. cswap reads the
-    same field (`_get_current_identity_triple`). Only that one field is read; anything unreadable is None."""
-    path = os.environ.get("ROUTE_AGENT_CLAUDE_JSON")
-    if not path:
-        path = str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json")
+    """The email of the LIVE default Claude login (`oauthAccount.emailAddress` of `~/.claude.json`;
+    `ROUTE_AGENT_CLAUDE_JSON` overrides the path), the identity a Paseo-launched worker runs as. cswap reads the same
+    field (`_get_current_identity_triple`). `$CLAUDE_CONFIG_DIR` is ignored on purpose: the daemon launches workers on the
+    default login, whatever per-terminal `cswap run N` profile the planner itself runs in. Only that one field is read;
+    anything unreadable is None."""
+    path = os.environ.get("ROUTE_AGENT_CLAUDE_JSON") or str(Path.home() / ".claude.json")
     try:
         return _email(json.loads(Path(path).read_text())["oauthAccount"]["emailAddress"])
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -1392,7 +1392,7 @@ def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any],
     """Split `aiuse --available` rows into (rows that feed the `claude` pool, other Claude accounts' readings).
 
     Two Claude subscriptions share one aiuse `pool_id`/family and differ only by `account`; a default `claude` launch runs
-    as cswap's ACTIVE account, so only that account's rows may fund the pool. Another account's row is kept aside as
+    as the LIVE login (`active_claude_account`), so only that account's rows may fund the pool. Another account's row is kept aside as
     information (`other_accounts` on the pool entry), never as headroom: the Pro account's 5-hour window must not read as the
     Max account's quota, nor the reverse. `active` None (unknown) or no row naming an account changes nothing: the
     existing fail-closed fold stays. A row without an `account` is kept (it cannot be shown to be another account)."""

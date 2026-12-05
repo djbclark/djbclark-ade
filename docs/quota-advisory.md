@@ -26,8 +26,8 @@ line names the binding window, the account and the lines used.
 
 Two Claude accounts share one aiuse `pool_id`/family and differ only by
 `account`. A default `claude` launch runs as the **live login**
-(`oauthAccount.emailAddress` in `$CLAUDE_CONFIG_DIR/.claude.json` or
-`~/.claude.json`, the field cswap itself reads), cross-checked against cswap's
+(`oauthAccount.emailAddress` in `~/.claude.json`, the field cswap itself reads;
+`$CLAUDE_CONFIG_DIR` is ignored because the daemon launches workers on the default login), cross-checked against cswap's
 record (`~/.claude-swap-backup/sequence.json`, `activeAccountNumber` and the
 slot's `email` only): the record can be stale after an in-session `/login`, so
 a disagreement means unknown. `route_agent` lets only the live account's rows

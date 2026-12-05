@@ -115,13 +115,18 @@ def test_stale_cswap_record_never_picks_an_account(host):
     assert entry["remaining"] == 0.0 and "other_accounts" not in entry      # old fold: tightest, closed
 
 
-def test_claude_config_dir_selects_the_live_login_file(tmp_path, monkeypatch):
+def test_claude_config_dir_is_ignored_workers_run_on_the_default_login(tmp_path, monkeypatch):
     monkeypatch.delenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", raising=False)
     monkeypatch.delenv("ROUTE_AGENT_CLAUDE_JSON", raising=False)
     monkeypatch.setenv("CSWAP_SEQUENCE_JSON", str(tmp_path / "none.json"))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    write_login(tmp_path / ".claude.json", PRO)
-    assert r.active_claude_account() == PRO
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    write_login(tmp_path / "home" / ".claude.json", MAX)
+    profile = tmp_path / "profile"                      # a `cswap run 3` terminal's config dir: the planner's, not the worker's
+    profile.mkdir()
+    write_login(profile / ".claude.json", PRO)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    assert r.active_claude_account() == MAX
 
 
 def test_set_override_beats_files_and_empty_means_unknown(host, monkeypatch):
