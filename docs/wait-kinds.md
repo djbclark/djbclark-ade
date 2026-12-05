@@ -1,7 +1,7 @@
 # Wait kinds: one vocabulary for "this agent is waiting" (design, 2026-12-05)
 
-**Status: a proposal for an operator ruling.** Paper only: no tool reads or writes a `WAITING:` line yet, and the footer contract
-([dispatch-footer.md](dispatch-footer.md)) is unchanged until the ruling. Source: issue #1297, finding 2 and Step C. The idea comes
+**Status: ruled by the operator on 2026-12-05 (section VIII).** Still paper: no tool reads or writes a `WAITING:` line yet, and
+the footer contract ([dispatch-footer.md](dispatch-footer.md)) changes only at migration step 3 (section VII). Source: issue #1297, finding 2 and Step C. The idea comes
 from AutoCraft's design notes (storytold/autocraft `docs/pipeline.md`, sections on item states and waits). It is described here in
 our own words; no code or text was copied from it.
 
@@ -49,8 +49,9 @@ not as a death. A missing line means exactly what it means today.
 | `backoff` | a timer the worker set on purpose (rate limit, retry) | the time passes | the clock | the declared `until` + 5 min; `until` is required |
 | `infra` | something shared that is down (GitHub, the Paseo daemon, the network, a runner) | a probe succeeds | the probe named in `<what>`, else none | 30 min |
 
-***2.*** The bounds are first guesses. `bin/ade-selfeval` (#1297 Step B) is the place to measure real wait lengths per kind and
-propose better numbers. A bound changes in this table, not in each tool.
+***2.*** The bounds in the table are **seeds**, not fixed values (ruling VIII.2): they are monitored and tuned from data, as
+section VI-A describes. A seed, floor or ceiling changes in this table, not in each tool, and every reader reads the tuned value
+from the one shared state file.
 
 ***3.*** Why a closed set: a reader can act on a known kind (pick the re-check, the bound and the receiver of the notice), and
 cannot act on free text. A new kind is a change to this document first, then to the readers.
@@ -80,11 +81,12 @@ Readers echo only the kind and `until`, plus `<what>` cut to 80 characters and r
 ***1.*** `bin/ade_subagent_stalls.py`
 
 ***a.*** A stub with a valid `WAITING:` line is judged against that kind's Delayed bound, not the blanket `tool_grace_min`. A
-`tool` wait with `until` 50 minutes away no longer counts as a stall at minute 36. A `tool` wait whose transcript shows no pending
-call is a mismatch: it falls back to today's rule.
+`tool` wait with `until` 50 minutes away no longer counts as a stall at minute 36. A declared `until` counts for at most the
+**until cap** past the line's write time (seed 120 minutes, tuned as in section VI-A; ruling VIII.4). A `tool` wait whose
+transcript shows no pending call is a mismatch: it falls back to today's rule.
 
 ***b.*** A stub past its bound is reported as **late** (`wait-delayed`, new state value), not as a stall. A late wait gets one ping
-to the lead and no resume notice: the worker may still be fine, and a resume could duplicate its work (the reason for the
+to the lead (for an `operator` wait, to the operator as well: ruling VIII.5) and no resume notice: the worker may still be fine, and a resume could duplicate its work (the reason for the
 2026-12-05 class gate, [subagent-stalls.md](subagent-stalls.md)).
 
 ***c.*** A stub with no line, or an invalid one, is judged exactly as today.
@@ -120,6 +122,26 @@ count.
 ***4.*** `quota`, `load-admit`, `backoff`: **not useful.** Their re-checks are already polls or a clock, so there is no event to
 miss.
 
+## VI-A. Tuning the bounds (rulings VIII.2 and VIII.4)
+
+***1.*** Every reader that ends a wait appends one line to `~/.local/state/djbclark-ade/waits/ended.jsonl`: the kind, the
+duration from the line's write time, `ended_by` (`event`, `recheck`, `report-change`), and whether a Delayed notice had already
+fired. Structure only: no `<what>` text.
+
+***2.*** A tuner (a subcommand of the stall tool, run on the same schedule) recomputes each kind's bound as the 90th percentile of
+that kind's last 50 ended waits, times 1.25, clamped between a floor and a ceiling: half and three times the seed, until the
+table gives its own. It changes nothing until a kind has 10 ended waits, and moves a bound by at most a factor of 2 per run, so
+one odd week cannot swing it. The until cap is tuned the same way from `tool` waits that ended by themselves (seed 120 minutes,
+floor 60, ceiling 240).
+
+***3.*** The tuned values live in one state file, `~/.local/state/djbclark-ade/waits/bounds.json`, which every reader reads, and
+every change appends an audit line (kind, old, new, sample count) to `bounds-audit.jsonl`. Deleting the state file returns every
+reader to the seeds.
+
+***4.*** Monitoring: `bin/ade-selfeval` reports, per kind, the **false-alarm rate** (Delayed notices for waits that then ended by
+themselves) and the **miss rate** (stalls found with no Delayed notice first). A false-alarm rate above 30% or any miss raises a
+`wait-bound-drift` finding, so a tuner that drifts the wrong way is seen, not silently trusted.
+
 ## VII. Migration
 
 ***1.*** Step 1 (this document): the ruling. Nothing changes in behaviour.
@@ -129,25 +151,27 @@ judged exactly as before. Workers do not write the line yet, so nothing changes 
 
 ***3.*** Step 3: writers. The footer rule from V.5, and `gh-pr-wait --report`.
 
-***4.*** Step 4: measure. After two weeks of `ade-selfeval` data, revise the bounds in section III.
+***4.*** Step 4: tune. Readers log ended waits from step 2 on; the tuner of section VI-A starts once a kind has enough data,
+and `ade-selfeval` monitors it. There is no single revision date: the bounds keep moving with the data.
 
 ***5.*** Absence always means today's behaviour, so each step can ship alone and be reverted alone.
 
-## VIII. Questions for the ruling
+## VIII. Operator rulings (2026-12-05, `/steps` on #1297)
 
-***1.*** Adopt the ten kinds as listed, or trim them (for example, fold `backoff` into `tool`)?
+***1.*** **Kinds:** adopt all ten as listed. `tool` and `backoff` stay separate: a `tool` wait has a pending call to cross-check
+in the transcript, a `backoff` wait has none.
 
-***2.*** Accept the proposed bounds as first guesses, with `ade-selfeval` to revise them?
+***2.*** **Bounds:** accept the table as first guesses, and monitor and tune them dynamically from data (section VI-A), not by a
+one-off revision.
 
-***3.*** Line 2 of the report, or a separate `{report}.wait` file? A file would be easier to parse and atomic to replace, but it
-is one more path in every brief.
+***3.*** **Place:** line 2 of the report, right under `STATUS: working`; no separate `.wait` file.
 
-***4.*** May the stall tool replace the blanket 35-minute grace with a declared `tool ... until`? This trusts the worker's own
-deadline, which is in line with the Trust section, but a worker that hangs after writing a long `until` is then found late. A
-proposed cap: `until` counts for at most 120 minutes past the line's write time.
+***4.*** **Trust `until`:** yes. The stall tool replaces the blanket 35-minute grace with a declared `tool ... until`, capped at
+120 minutes past the line's write time, and the cap is monitored and tuned like the bounds (section VI-A).
 
-***5.*** Who gets the Delayed notice: the lead always (proposed), or the operator too for `operator` waits? The proposal is the
-lead only, as in standing order 13.
+***5.*** **Delayed notice:** always to the lead; for an `operator` wait, also to the operator directly (`hermes-ping`), so a
+question a lead forgot to relay does not sit for days. This is a deliberate, narrow exception to standing order 13's "through
+the lead".
 
 ## IX. Not in scope
 
