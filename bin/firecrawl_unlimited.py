@@ -89,10 +89,9 @@ def canonical_route(path: str) -> str:
     /ade/... or /search (fragment, ';' parameters, repeated or backslash separators, dot segments, repeated
     percent-encoding) collapses to the same route, so a trick can only land a request in strict mode, never
     around it."""
-    p = path
+    p = path.split("#", 1)[0].split("?", 1)[0]  # the raw target's own delimiters, once
     for _ in range(5):
-        p = p.split("#", 1)[0].split("?", 1)[0]
-        q = urllib.parse.unquote(p)
+        q = urllib.parse.unquote(p).replace("\x00", "")  # a decoded '#' or '?' is data, not a delimiter
         if q == p:
             break
         p = q
@@ -194,6 +193,13 @@ class Corpus:
         """(provenance, results). Raises Ineligible for a corpus that may not be used and sqlite3.Error for a
         backend failure on an eligible one."""
         before = self._vet()
+        try:
+            with open(self.path, "rb") as fh:  # SQLite header bytes 18-19 are 2 for WAL: refuse before any open
+                head = fh.read(20)
+        except OSError:
+            raise Ineligible("corpus-unreadable") from None
+        if len(head) >= 20 and 2 in (head[18], head[19]):
+            raise Ineligible("corpus-not-rollback-journal")
         uri = "file:" + urllib.parse.quote(os.path.abspath(self.path)) + "?mode=ro"
         try:
             con = sqlite3.connect(uri, uri=True, timeout=2.0)

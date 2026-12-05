@@ -358,6 +358,16 @@ class RequestTargetTricks(StrictBase):
             self.assertEqual(hdrs.get("X-Firecrawl-Backend"), "local-unlimited", path)
         self.assert_no_upstream()
 
+    def test_decoded_delimiters_do_not_hide_the_route(self):
+        make_corpus(self.corpus_path)
+        for path in ("/x%3F/../v2/search", "/%23/../v2/search", "/x%3Fy%23z/../v2/search", "/v2/search%00"):
+            st, hdrs, _ = self.req("POST", path, {"query": "agent", "providers": "unlimited"})
+            self.assertEqual((st, hdrs.get("X-Firecrawl-Backend")), (200, "local-unlimited"), path)
+        for path in ("/%3F/../ade/v1/search/unlimited", "/%23/../ade/v1/search/unlimited"):
+            st, hdrs, _ = self.req("POST", path, {"query": "agent"})
+            self.assertEqual((st, hdrs.get("X-Firecrawl-Backend")), (200, "local-unlimited"), path)
+        self.assert_no_upstream()
+
     def test_body_selector_with_odd_search_paths_stays_local(self):
         make_corpus(self.corpus_path)
         for path in ("/v2/search#x", "/v2/search;a=b", "//v2/search", "/v2/./search", "/v2/%73earch", "/v2/search/"):
