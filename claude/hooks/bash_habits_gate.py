@@ -1682,6 +1682,20 @@ def _gate_sed_count(cmd: str) -> int:
     return found
 
 
+def _array_spans(mask: str) -> list[tuple[int, int]]:
+    """(open, close) index spans of every `name=( ... )` / `name+=( ... )` in the masked command, one linear pass: words inside are data."""
+    spans, stack = [], []
+    for i, ch in enumerate(mask):
+        if ch == "(":
+            stack.append(i if mask[i - 1:i] == "=" else -1)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            if start >= 0:
+                spans.append((start, i))
+    spans.extend((start, len(mask)) for start in stack if start >= 0)      # unclosed: data to the end
+    return spans
+
+
 def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     """(corrected command, safe to apply without asking) for a command that tripped rule 1.
 
@@ -1697,6 +1711,7 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     if mask is None:
         return None, False
     gsed = shutil.which("gsed") or "gsed"
+    arrays = _array_spans(mask)
     edits: list[tuple[int, int, str]] = []
     safe, base = True, 0
     for m in list(SED_STAGE_SPLIT.finditer(mask)) + [None]:
@@ -1711,6 +1726,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 break
         if found is not None:
             lo, hi = base + found.start(), base + found.end()
+            if any(a < lo < b for a, b in arrays) or re.search(r"(?:^|\s)PATH=", stage[:found.start()]):
+                return None, False                       # array data, or a PATH= assignment under which gsed may not be found
             after = hi
             while after < len(mask) and mask[after].isspace():          # also newlines: `x=(\nsed a\n)`, `sed\n() {`
                 after += 1
@@ -1740,6 +1757,8 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 if SED_EMPTY_WORD.fullmatch(text):
                     edits.append((hi + w.end(), hi + n.end(), ""))      # BSD's `-i ''`: GNU wants `-i`
                     safe = False
+                elif not text.startswith("-") and sum(1 for x in words_after[k + 1:] if not x.group().startswith("-")) >= 3:
+                    return None, False                   # BSD `-i SUFFIX SCRIPT FILE` vs GNU `-i SCRIPT FILE...`: ambiguous
                 elif not SED_LITERAL_WORD.fullmatch(text):
                     return None, False                   # anything that may be empty at run time (`$x$y`, `"${x:-}"`, `"$a"''`)
         base = m.end() if m else end

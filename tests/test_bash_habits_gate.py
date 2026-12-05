@@ -189,7 +189,11 @@ def test_codex_and_cursor_deny_sed_with_the_corrected_command(mode, gsed_path):
     "sed -i \"$suffix\" -n p f",               # an expanded suffix may be empty at run time
     "sed -i\"$s\" p f",
     "sed -i $x$y p f",
-    "sed -i$x p f",                             # adversary round 5: an expansion glued to the option
+    "sed -i$x p f",
+    "x=(one\nsed two\n); printf '%s\\n' \"${x[@]}\"",   # coderabbit: array data after the first element
+    "PATH=/usr/bin:/bin sed -n 1p f",                        # coderabbit: gsed may not exist on the command's own PATH
+    "sed -i d 's/a/b/' f",                                   # coderabbit: BSD suffix `d`, GNU script `d`
+    "sed -i .bak 's/a/b/' f",                             # adversary round 5: an expansion glued to the option
     "sed -ni${x} p f",                          # adversary round 4: empty at run time, GNU reads the next word as the script
     "sed -i `true` p f",
     "sed -i \"${x:-}\" p f",
