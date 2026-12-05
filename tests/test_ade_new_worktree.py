@@ -153,7 +153,7 @@ def test_empty_paseo_agent_id_owner_is_the_claude_session_id(tmp_path, env):
     r = run_tool(env, co, ident=caller_env(paseo="", session=CALLER))
     argv = json.loads(env["out"].read_text())
     assert r.returncode == 0, r.stderr
-    assert argv[argv.index("--owner-agent") + 1] == CALLER and "--ownerless" not in argv
+    assert argv[argv.index("--owner-session") + 1] == CALLER and "--owner-agent" not in argv and "--ownerless" not in argv
 
 
 def test_paseo_agent_id_wins_over_the_session_id_as_owner(tmp_path, env):
@@ -162,6 +162,19 @@ def test_paseo_agent_id_wins_over_the_session_id_as_owner(tmp_path, env):
     assert run_tool(env, co, ident=caller_env(paseo=CALLER, session=other)).returncode == 0
     argv = json.loads(env["out"].read_text())
     assert argv[argv.index("--owner-agent") + 1] == CALLER
+
+
+def test_non_uuid_identities_are_session_owners(tmp_path, env):
+    """ADE_CLAIM_ID and a harness-label PASEO_AGENT_ID are no Paseo agent: owner.session, which is_mine accepts."""
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    r = run_tool(env, co, ident={**caller_env(paseo=CALLER), "ADE_CLAIM_ID": "some-claim-id"})
+    assert r.returncode == 0, r.stderr
+    argv = json.loads(env["out"].read_text())
+    assert argv[argv.index("--owner-session") + 1] == "some-claim-id" and "--owner-agent" not in argv
+    r = run_tool(env, co, name="other", ident=caller_env(paseo="codex"))
+    assert r.returncode == 0, r.stderr
+    argv = json.loads(env["out"].read_text())
+    assert argv[argv.index("--owner-session") + 1] == "codex" and "--owner-agent" not in argv
 
 
 def test_no_resolvable_identity_refuses_before_creating_anything(tmp_path, env):
@@ -283,7 +296,9 @@ def test_real_claims_tool_end_to_end(tmp_path, env, monkeypatch):
     sys.path.insert(0, str(ROOT / "bin"))
     import ade_claims
     claim = next(c for c in json.loads(lst.stdout) if c["id"] == j["claim_id"])
-    assert claim["owner"]["agent"] == CALLER and ade_claims.is_mine(claim, CALLER)
+    # a bare session id is owner.session, never a Paseo-shaped owner.agent the ade-claim plugin could rebind as "gone"
+    assert claim["owner"]["session"] == CALLER and not claim["owner"]["agent"]
+    assert ade_claims._bind_owner_shape(claim) is None and ade_claims.is_mine(claim, CALLER)
 
 
 def test_renamed_remote_default_is_not_stale(tmp_path, env):

@@ -21,7 +21,7 @@ tool resolves the base instead of guessing it:
   4. claim it with `ade_claims.py new --path WT`, owned by the caller as the git guard will see it: the identity
      `ade_claims.caller_ident()` resolves (`ADE_CLAIM_ID`, else the Claude session id, else `PASEO_AGENT_ID`; an
      Agent-tool sub-agent or REPL call has an empty `PASEO_AGENT_ID` and gets its session id). `--owner-agent ID`
-     names another owner; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
+     names another owner; a bare session id or `ADE_CLAIM_ID` becomes `--owner-session`, a Paseo id `--owner-agent`; `--ownerless` (a lead that binds the worker later with `ade_claims.py bind-owner`) records
      none and prints the exact bind-owner line. No resolvable identity and neither flag: refusal, exit 2, before anything is created
      (a claim with no owner makes the creator's first `git-commit-own` refuse, 2026-12-05);
   5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"}.
@@ -166,9 +166,11 @@ def caller_owner_flags() -> list[str]:
     if not ident:
         return []
     paseo = getattr(ident, "paseo_agent", None)  # a Paseo id rides along with a Claude session id
-    if paseo or ade_claims.is_paseo_agent_id(str(ident)):
-        return ["--owner-agent", paseo or str(ident)]
-    return ["--owner-session", str(ident)]  # e.g. an ADE_CLAIM_ID: not a UUID, so a session-style owner key
+    if ade_claims.is_paseo_agent_id(paseo):
+        return ["--owner-agent", paseo]
+    # A bare Claude session id or ADE_CLAIM_ID is no Paseo agent: as owner.agent it would read as a gone agent and the
+    # ade-claim plugin would rebind it to the next agent opened in the worktree; as owner.session it is the guard's own key.
+    return ["--owner-session", str(ident)]
 
 
 def claim(path: Path, claims_bin: str, owner_flags: list[str], branch: str) -> str:
