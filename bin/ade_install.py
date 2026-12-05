@@ -475,14 +475,57 @@ def observe_hermes_checklist(
     return out
 
 
+KNOWN_PLATFORMS = ("mac", "linux")
+
+
+def host_platform_name() -> str:
+    """This machine's catalog platform name: ``mac``, ``linux``, else the lowercase system name."""
+    sysname = platform.system().lower()
+    return {"darwin": "mac"}.get(sysname, sysname)
+
+
+def platform_supported(row: dict[str, Any]) -> bool:
+    """False when the row declares ``platforms`` and this machine's platform is not listed.
+
+    A row with no (or an empty) ``platforms`` list is not restricted.
+    """
+    platforms = row.get("platforms")
+    if not isinstance(platforms, list) or not platforms:
+        return True
+    host = host_platform_name()
+    if host not in KNOWN_PLATFORMS:
+        return True  # unrecognised OS: do not silently skip every component
+    return host in platforms
+
+
+def not_expected_reason(row: dict[str, Any]) -> str:
+    """Why ``expected_on_host`` is false, for skip lines (platform first, then class/chosen)."""
+    if not platform_supported(row):
+        return f"platforms={list(row['platforms'])} excludes this machine ({host_platform_name()})"
+    return f"class={row['class']} chosen={row.get('chosen')}"
+
+
 def expected_installed(row: dict[str, Any]) -> bool:
-    """Whether doctor expects this component to be present on the machine."""
+    """Whether catalog policy selects this component (class and ``chosen``; host-independent).
+
+    Host-independent on purpose: ``update_plan`` is pure catalog policy and makes no claim
+    about host compatibility. Doctor, plan and apply use ``expected_on_host``.
+    """
     cls = row["class"]
     if cls == "hard":
         return True
     if cls in ("offered", "optional"):
         return bool(row.get("chosen"))
     return False  # suggested / never
+
+
+def expected_on_host(row: dict[str, Any]) -> bool:
+    """Whether this machine should have the component: selected by policy and listed in ``platforms``.
+
+    A component whose ``platforms`` excludes this OS is not probed, planned or applied here, so
+    a missing binary there is not a doctor gap.
+    """
+    return platform_supported(row) and expected_installed(row)
 
 
 def _probe_executable_missing(argv0: str) -> bool:
@@ -737,8 +780,8 @@ def observe_component(
         return Observation("component", cid, "unchosen", "suggested only; not chosen")
     if cls in CHOICE_CLASSES and not row.get("chosen"):
         return Observation("component", cid, "unchosen", f"{cls} component not chosen")
-    if not expected_installed(row):
-        return Observation("component", cid, "unchosen", "not expected on this machine")
+    if not expected_on_host(row):
+        return Observation("component", cid, "unchosen", f"not expected on this machine ({not_expected_reason(row)})")
 
     probe_argv = row.get("probe_argv")
     if isinstance(probe_argv, list) and probe_argv:
@@ -2142,11 +2185,11 @@ def doctor(
                 f"Hermes choice recorded as {hermes_record.get('choice')}; no probe",
             ))
             continue
-        if component_ids is not None and not expected_installed(row):
+        if component_ids is not None and not expected_on_host(row):
             status = "never" if row["class"] == "never" else "unchosen"
             obs.append(Observation(
                 "component", str(row["id"]), status,
-                "not selected for installation; no probe",
+                f"not selected for installation ({not_expected_reason(row)}); no probe",
             ))
             continue
         o = observe_component(
@@ -2158,7 +2201,7 @@ def doctor(
         obs.append(o)
         # Unchosen paseo_plugin rows still report missing/disabled for visibility,
         # but only expected components fail the doctor exit code. Never install/enable.
-        if expected_installed(row) and o.status in ("missing", "disabled", "error"):
+        if expected_on_host(row) and o.status in ("missing", "disabled", "error"):
             hard_missing += 1
         if (
             str(row["id"]) == "hermes"
@@ -2307,11 +2350,11 @@ def plan(catalog: Catalog) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for row in catalog.components:
         cid = row["id"]
-        if not expected_installed(row):
+        if not expected_on_host(row):
             steps.append({
                 "id": cid,
                 "action": "skip",
-                "reason": f"class={row['class']} chosen={row.get('chosen')}",
+                "reason": not_expected_reason(row),
             })
             continue
         if row.get("needs_system"):
@@ -2475,6 +2518,11 @@ def apply_updates(
         hold = ade_forks.installer_hold(cid)
         if hold:
             entry.update(action="blocked", reason=hold)
+            report["components"].append(entry)
+            continue
+        if not platform_supported(rows_by_id[cid]):
+            # observe_component reports "unchosen" for these, which would let the update run.
+            entry.update(action="skip-not-installed", reason=not_expected_reason(rows_by_id[cid]))
             report["components"].append(entry)
             continue
         pre = observe_component(
@@ -3441,13 +3489,13 @@ def build_apply_steps(
             # installs or enables a Paseo plugin (operator `paseo plugin install`).
             steps.append(ApplyStep(
                 cid,
-                "skip" if not expected_installed(row) else "blocked",
+                "skip" if not expected_on_host(row) else "blocked",
                 None,
                 "observe-only paseo_plugin; ade-install never installs or enables",
             ))
             continue
-        if not expected_installed(row):
-            steps.append(ApplyStep(cid, "skip", None, f"class={row['class']} chosen={row.get('chosen')}"))
+        if not expected_on_host(row):
+            steps.append(ApplyStep(cid, "skip", None, not_expected_reason(row)))
             continue
         hold = ade_forks.installer_hold(cid)
         if hold:

@@ -85,6 +85,7 @@ router/gate readers retain their explicit existing domain scope.
   checks). Expiry stays `error`; zero, negative, above 3600, non-finite, boolean and
   non-number values are refused by the catalog loader.
 - `presence` is a PATH basename fallback when `probe_argv` is absent.
+- `platforms` (array of `mac` / `linux`): when present and non-empty, a component is expected, probed and planned only on a listed OS (`ade_install.expected_on_host`); elsewhere doctor reports it `unchosen` ("not expected on this machine") and plan/apply skip it. `update-plan` stays pure catalog policy and ignores `platforms`. Absent or empty means every OS (2026-12-05, PR #1300; before, the field was only recorded).
 - `paseo_plugin` is an observe-only Paseo plugin id. Doctor runs
   `paseo plugin ls --json` and reports `ok` / `disabled` / `missing` (never
   installs or enables). `install_argv` is refused on these rows; apply skips
