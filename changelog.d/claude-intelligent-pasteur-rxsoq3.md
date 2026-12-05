@@ -5,7 +5,7 @@
   audit (#1307)
 - `docs/wait-kinds.md` recorded the operator's rulings (all ten kinds, `WAITING:` as line 2 of a report, a capped and tuned
   `until`, the lead plus the operator notified of a Delayed operator wait) and designed a tuner that adjusts each kind's
-  bounds from measured wait times (#PR)
+  bounds from measured wait times (#1326)
 
 ### Added
 - `bin/ade-gh-guard` wrote a `started` line before every outward GitHub write and a `done`/`failed` line after it
