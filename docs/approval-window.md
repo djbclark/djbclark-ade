@@ -46,7 +46,7 @@ row to permanent. Non-eligible decisions (`pending`, `DIR/*` globs, overriding a
 fallback never consult `approval-gate` (or fail closed out of it) and prompt via `sudo-ask --no-window -k` (failing
 closed if an older `sudo-ask` rejects `--no-window`, so `--gate sudo-ask` can never silently bypass them).
 
-***b.*** *`ade-merge-ready approve-post` (`ade-merge-ready-approve-post`, `policy = "always-prompt"`)*: PR merge sign-off is
+***b.*** *`ade-merge-ready approve-post` (`ade-merge-ready-approve-post`, `policy = "always-prompt"`)*: sign-off for an outside or App-pushed PR (an agent's own PR needs no marker and never reaches it: AGENTS.md "Master is PR-only") is
 pinned strictly to `always-prompt` (`config/approval-gates.toml`) — `bin/ade-merge-ready` never consults `approval-gate`
 and never accepts an open approval window; it always prompts afresh via `sudo-ask --no-window -k` (failing closed if an
 older `sudo-ask` rejects `--no-window`) or `/usr/bin/sudo -k`.

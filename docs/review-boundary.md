@@ -48,7 +48,7 @@ owner PR still counts when the last editor is the owner or a login in `BODY_TRUS
 COLLABORATOR PRs** still need a live APPROVE in an issue comment the owner posted (not through a GitHub App) that
 nobody but the owner has edited (GraphQL `editor`, `lastEditedAt` and `userContentEdits`; unknown history, or one
 longer than 100 edits, fails closed). A body APPROVE on those PRs never counts; editing their body approves nothing
-(2026-11-07, Argon review F-HIGH-1). Agents must not write a live APPROVE marker (code-review.md rule 14: `claude/hooks/adversary_marker_gate.py` denies the `gh` write). A BLOCK in the body or in any
+(2026-11-07, Argon review F-HIGH-1). Agents must not write a live APPROVE marker (code-review.md rule 14: `claude/hooks/adversary_marker_gate.py` denies the `gh` write, a backstop) and never need one for their own PRs (AGENTS.md "Master is PR-only"). A BLOCK in the body or in any
 comment fails the check, and a dispatch judges every open PR at the same head, with both lookups paginated to the end
 (F-CRIT-2; pagination from the Codex review of PR 300).
 
@@ -242,7 +242,7 @@ its `.review-launch/`, runs `review-launch --mode review --head HEAD` with a per
 `~/.local/state/review-launch/<owner>__<name>-pr<N>-<head>.json` and removes the worktree. Exit 0 APPROVE, 1 BLOCK, 2 refused,
 3 failed, 77 tripwire, 124 timeout. It never posts. On an **owner-authored** PR the gate already succeeds without pasting
 (owner-trust, 2026-11-10); keep the printed marker for the local record — do not paste it into the PR body just to
-satisfy the gate. On an **outside** PR, the operator (never an agent: `claude/hooks/adversary_marker_gate.py`) pastes the marker line (without its fence) into an owner issue comment (not the body; never through
+satisfy the gate. On an **outside** or App-pushed PR (never an agent's own), the operator (never an agent: `claude/hooks/adversary_marker_gate.py`) pastes the marker line (without its fence) into an owner issue comment (not the body; never through
 herdr, which mangles `<!-- … -->`), then:
 
 ```sh
@@ -267,7 +267,7 @@ approve-paste / approve-post / retrigger-marker / merge-now / stack-rebase never
 APPROVE; open-PR listing uses `--limit 500` (fail closed if that cap is hit).
 
 **After #484 on master (owner-trust + push rejudge):** owner-authored tips need
-no marker paste and no herdr HTML-comment paste. Use `approve-post` only for
+no marker paste and no herdr HTML-comment paste, and no operator step: the authoring lead merges when ready (AGENTS.md "Master is PR-only"). Use `approve-post` only for
 **outside** tips (owner issue comment). Prefer `merge-now` over raw
 `gh pr merge` so a red/missing `adversary-marker` cannot slip through.
 `merge-now` squash-merges at the tip head and falls back to GitHub
@@ -318,7 +318,7 @@ marker through herdr (body or comment). Prefer `approve-post` (GitHub API).
 Default `--via auto`: always a **comment** (an operator comment approves an outside PR and an owner PR whose head
 the operator did not push; a body APPROVE counts for neither). `--via body` only forces it. Pushes by Cursor Cloud
 Agents (`cursor[bot]`), Codex or any App onto an operator-authored PR make it an outside PR for the gate until the
-operator comments a marker.
+operator comments a marker (the exception; an agent's own PR needs none, and the lead never asks for one).
 
 `approve-post` posts only when `gh api user` is the operator's login (`djbclark`, not the repository owner) and both
 `--i-reviewed` and `--yes` are set (otherwise dry-run). `--expect-head N=40hex`

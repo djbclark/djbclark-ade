@@ -20,7 +20,10 @@ adversary-marker checks. A live APPROVE is taken only from the
 attribution-aware `decide`: owner body editor / owner comment history). Raw
 markers in the body or comments are never enough on their own — that would
 count an outside author's or bot's same-head APPROVE. Classify / stacks /
-approve-paste / retrigger-marker never invent an APPROVE. `approve-paste`
+approve-paste / retrigger-marker never invent an APPROVE. **A marker is only for outside or App-pushed
+PRs:** an agent's own PR (owner-authored, owner-pushed) passes the check with none, so its lead runs
+`merge-now --prs N --yes` itself when ready and never asks the operator for a marker (AGENTS.md "Master is PR-only").
+`approve-paste`
 prints templates only (and warns: never paste them through herdr — herdr
 mangles `<!-- … -->`). `approve-post` posts those templates via the GitHub
 API (not herdr) **only** when the authenticated `gh` user is the operator's
@@ -587,7 +590,8 @@ def print_approve_paste(rows: list[dict[str, Any]]) -> None:
     """Emit every paste-ready marker (no truncation); operator posts after review."""
     print(
         "# Paste-ready APPROVE templates "
-        "(operator only; after a real review of that head):"
+        "(operator only, for outside or App-pushed PRs; an agent's own PR needs none: "
+        "merge-now when ready; after a real review of that head):"
     )
     print(
         "# WARNING: do not paste through herdr — it rewrites "
@@ -602,7 +606,8 @@ def print_approve_paste(rows: list[dict[str, Any]]) -> None:
     print(
         "# Owner tips (after #484 on master): no APPROVE paste when the operator "
         "pushed the head — Tests / push rejudge flips adversary-marker; use "
-        "merge-now. Outside tips, and owner tips whose head a Cloud Agent or App "
+        "merge-now (an agent's own PR needs no marker and no operator step). Outside tips, "
+        "and owner tips whose head a Cloud Agent or App "
         "pushed, still need an owner comment (+ approve-post or dispatch)."
     )
     for r in rows:
@@ -1780,7 +1785,7 @@ def merge_now_prs(
 def print_stacks(stacks: list[dict[str, Any]]) -> None:
     print(
         "# Bottom-up APPROVE order from open PR base→head refs "
-        "(operator only; after a real review of each head)."
+        "(operator only, outside or App-pushed PRs; after a real review of each head)."
     )
     print("# Never posts or invents a verdict; templates are for paste after review.")
     print()

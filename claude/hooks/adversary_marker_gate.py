@@ -43,7 +43,7 @@ without naming `gh pr`/`gh api`); a body or body-file path held in a variable se
 a body file made by a command the hook does not read (`cp live.md b.md && gh ... --body-file b.md`); a `cd` in a shell function; a `cd` target set in another tool call or built by a command substitution (`cd $D`, `cd $(pwd)/sub`; `D=sub; cd $D` in one command is expanded); `gh pr create --fill*`
 (the body comes from commit messages); a `gh alias`; `git -C DIR`; a heredoc script in another language (`python3 - <<EOF`: its text is scanned, its file operands are not); more than three levels of `bash -c`; obfuscated markers
 (`$'\\x3c'`, a shell-built `verdict` key beside a decoy BLOCK); a text over 70,000 characters is scanned only up to there (GitHub rejects a body over 65,536). `bin/ade-merge-ready
-approve-post` is the operator's path: this hook does not see it (it is not a `gh` command), and only the operator, or an agent
+approve-post` is the operator's path, for outside or App-pushed PRs only (an agent's own PR needs no marker: AGENTS.md "Master is PR-only"): this hook does not see it (it is not a `gh` command), and only the operator, or an agent
 the operator tells to, runs it. An agent that wants the verdict recorded puts the marker in its report inside a fenced block.
 
 Failure modes (stated): fails OPEN, with a one-line stderr diagnostic that a hook on exit 0 does not show, for bad stdin,
@@ -877,8 +877,10 @@ def reason_for(found: str) -> str:
     return ("Adversary marker gate: this `gh` write carries %s. An agent never writes a live APPROVE marker to a PR body "
             "or comment (AGENTS.md \"Code review\" item 1, docs/code-review.md rules 1 and 14): the merge gate counts it "
             "as the owner's, and `gh` here is the owner. Put the marker in your report inside a fenced block (a BLOCK "
-            "marker and a fenced example pass this gate) and state the verdict in the PR body as prose; only the "
-            "operator applies a live marker (an owner comment, `bin/ade-merge-ready approve-post`; docs/review-boundary.md). "
+            "marker and a fenced example pass this gate) and state the verdict in the PR body as prose. Your own PR needs no "
+            "marker and no operator step: when it is ready, merge it yourself with `bin/ade-merge-ready merge-now --prs N --yes` "
+            "(AGENTS.md \"Master is PR-only\") and never ask the operator for a marker; a live marker is only the operator's, for outside "
+            "or App-pushed PRs (docs/review-boundary.md). This gate is a backstop against careless text. "
             "To lift the gate, the operator sets ADVERSARY_MARKER_GATE_OFF=1 in the Claude environment." % found)
 
 
