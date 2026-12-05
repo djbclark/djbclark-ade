@@ -35,6 +35,11 @@ case "$1" in
     ;;
   api)
     [ -n "$FAKE_API_FAIL" ] && {{ echo "gh: api boom" >&2; exit 1; }}
+    if [ "$2" = graphql ]; then
+      [ -n "$FAKE_EDITOR_FAIL" ] && {{ echo "gh: graphql boom" >&2; exit 1; }}
+      printf '%s\n' "$FAKE_EDITOR_JSON"
+      exit 0
+    fi
     cat {comments}
     ;;
 esac
@@ -56,9 +61,10 @@ def send(tmp_path, e, text="Please mark #1273 ready.\n", *extra):
                  "--file", str(msg), *extra)
 
 
-def add_comment(path, cid, body, login="djbclark", type="User"):
+def add_comment(path, cid, body, login="djbclark", type="User", updated_at="2026-12-05T00:00:00Z"):
     with path.open("a") as f:
-        f.write(json.dumps({"id": cid, "login": login, "type": type, "created_at": "2026-12-05T00:00:00Z", "body": body}) + "\n")
+        f.write(json.dumps({"id": cid, "node_id": f"IC_{cid}", "login": login, "type": type,
+                            "created_at": "2026-12-05T00:00:00Z", "updated_at": updated_at, "body": body}) + "\n")
 
 
 def sent(tmp_path, e):
@@ -317,3 +323,73 @@ def test_wait_ack_damaged_record_is_usage_error(env):
     mid = sent(tmp_path, e)
     (tmp_path / "state" / f"{mid}.json").write_text("{}")
     assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 2
+
+
+def editor_json(edited_at, login):
+    editor = None if login is None else {"login": login}
+    return json.dumps({"data": {"node": {"lastEditedAt": edited_at, "editor": editor}}})
+
+
+def test_wait_ack_edited_comment_needs_a_trusted_last_editor(env):
+    # PR 1314 review (codex security): GitHub keeps the author on a comment a write-access user edited
+    tmp_path, log, _, comments, e = env
+    mid = sent(tmp_path, e)
+    add_comment(comments, 501, f"ack {SENDER} {mid}", updated_at="2026-12-05T01:00:00Z")
+    wait = lambda extra: relay({**e, **extra}, "wait-ack", "--msg-id", mid, "--timeout", "0")
+    r = wait({"FAKE_EDITOR_JSON": editor_json("2026-12-05T01:00:00Z", "mallory")})
+    assert r.returncode == 4 and json.loads(r.stdout)["ignored_acks"][0]["why"] == "edited by mallory"
+    assert wait({"FAKE_EDITOR_FAIL": "1"}).returncode == 4                       # unreadable history fails closed
+    assert wait({"FAKE_EDITOR_JSON": '{"data":{"node":null}}'}).returncode == 4  # unknown node fails closed
+    assert wait({"FAKE_EDITOR_JSON": editor_json("2026-12-05T01:00:00Z", None)}).returncode == 4   # edited, editor gone
+    assert wait({"FAKE_EDITOR_JSON": editor_json("2026-12-05T01:00:00Z", "djbclark")}).returncode == 0   # own edit
+    assert wait({"FAKE_EDITOR_JSON": editor_json(None, None)}).returncode == 0   # updated_at moved, never edited
+    assert "api graphql" in log.read_text()
+
+
+def test_wait_ack_unedited_comment_makes_no_graphql_call_and_a_missing_updated_at_fails_closed(env):
+    tmp_path, log, _, comments, e = env
+    mid = sent(tmp_path, e)
+    add_comment(comments, 501, f"ack {SENDER} {mid}", updated_at=None)
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 4     # no timestamps to compare, no editor reply
+    comments.write_text("")
+    log.write_text("")
+    add_comment(comments, 502, f"ack {SENDER} {mid}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
+    assert "graphql" not in log.read_text()
+
+
+def test_wait_ack_markup_inside_a_fence_does_not_hide_a_real_ack(env):
+    # PR 1314 review (bugbot): `strip_code` removed HTML blocks before it tracked fences
+    tmp_path, _, _, comments, e = env
+    mid = sent(tmp_path, e)
+    ack = f"ack {SENDER} {mid}"
+    add_comment(comments, 501, f"```\n<!--\n```\n{ack}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
+    comments.write_text("")
+    add_comment(comments, 502, f"```\n<pre>\n```\n{ack}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
+    comments.write_text("")
+    add_comment(comments, 503, f"<!--\n```\n-->\n{ack}")        # a comment hides the fence marker, the ack stays visible
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
+    comments.write_text("")
+    add_comment(comments, 504, f"```\n<!--\n{ack}\n```")       # still inside the fence: code
+    add_comment(comments, 505, f"hello\n<!-- never closed\n{ack}")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 4
+
+
+def test_wait_ack_fence_indentation_follows_commonmark(env):
+    # PR 1314 review (bugbot): only a fence indented 3 spaces or fewer (past its list item) opens or closes
+    tmp_path, _, _, comments, e = env
+    mid = sent(tmp_path, e)
+    ack = f"ack {SENDER} {mid}"
+    wait = lambda: relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode
+    add_comment(comments, 501, f"```\n    ```\n{ack}\n```")      # a 4-space fence line is content: the ack is still code
+    add_comment(comments, 502, f"   ```\n{ack}\n   ```")         # 3 spaces still a fence
+    add_comment(comments, 503, f"- ```\n      ```\n  {ack}\n  ```")   # past the list item's 3-space window: content
+    assert wait() == 4
+    comments.write_text("")
+    add_comment(comments, 504, f"    ```\n{ack}")                 # an indented code line opens nothing
+    assert wait() == 0
+    comments.write_text("")
+    add_comment(comments, 505, f"- ```\n  x\n  ```\n{ack}")
+    assert wait() == 0
