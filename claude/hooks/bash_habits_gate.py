@@ -408,8 +408,10 @@ def _backtick_bodies(text: str) -> list[str]:
 
 
 def words(stage: str) -> list[str]:
-    """A stage's words; `$(`, backticks and `(`/`{` start a command, so they split too."""
-    return [w for w in re.split(r"\s+|\$\(|`|\(|\{", stage) if w]
+    """A stage's words; `$(`, backticks and `(` start a command, so they split too, and so does a `{` that starts a word (a
+    brace group). A `{` glued to a word (`--replace={}`, `-i{}`, `A={}`, `${x}`) is part of that word: splitting it there
+    left `}` as the "command" of `xargs --replace={} open {}` and hid the `open` (adversary PR 2 round 10)."""
+    return [w for w in re.split(r"\s+|\$\(|`|\(|(?<![^\s(`;&|)])\{", stage) if w]
 
 
 def _skip_xargs_opts(w: list[str]) -> list[str]:
@@ -1666,7 +1668,7 @@ SED_EMPTY_WORD = re.compile(r"(?:\$?(?:''|\"\"))+")       # the empty-string for
 # without `$`, backtick, quote or backslash, or one quoted string with text that is not just an expansion
 SED_LITERAL_WORD = re.compile(r"[^\s$`'\"\\]+|'[^']+'|\"[^\"$`\\]+\"")
 SED_REWRITE_MAX = 100_000                                  # a longer command is denied, not rewritten (keeps the scan bounded)
-SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`({]")
+SED_STAGE_SPLIT = re.compile(r"\$\(|<\(|>\(|&&|\|\||\|&|[;&|\n`(]|(?<![^\s(`;&|)])\{")      # a `{` glued to a word (`--replace={}`) is no stage start
 
 
 def _mask_literals(cmd: str) -> str | None:
@@ -1843,9 +1845,16 @@ class Fix(NamedTuple):
     also: tuple
 
 
+def _test_hook(name: str) -> str | None:
+    """The value of the test hook `name`, only while pytest runs (it sets PYTEST_CURRENT_TEST in the environment that tests copy
+    into the hook's): a stray variable in a real session changes nothing, so the hook cannot point the gate at another g-tool
+    directory or `open-clean` outside a test."""
+    return os.environ.get(name) if "PYTEST_CURRENT_TEST" in os.environ else None
+
+
 def _which(name: str) -> str | None:
     """Path of the executable `name`: found on PATH, or (tests) in the one directory BASH_HABITS_GATE_G_TOOLS_DIR names."""
-    directory = os.environ.get(G_DIR_ENV)
+    directory = _test_hook(G_DIR_ENV)
     if directory is None:
         return shutil.which(name)
     path = os.path.join(directory, name)
@@ -1890,7 +1899,7 @@ def _open_clean_word() -> tuple[str, bool]:
     """(word to run instead of `open`, whether it is the real executable): bin/open-clean found from this file's realpath
     (the hook is symlinked into ~/.claude/hooks), else the home-checkout path for the agent to run."""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-    path = os.environ.get(OPEN_CLEAN_ENV) or os.path.join(root, "bin", "open-clean")
+    path = _test_hook(OPEN_CLEAN_ENV) or os.path.join(root, "bin", "open-clean")
     if os.path.isfile(path) and os.access(path, os.X_OK) and re.fullmatch(r"[\w./@+-]+", path):
         return path, True
     return OPEN_CLEAN_HOME, False

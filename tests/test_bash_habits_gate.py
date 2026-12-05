@@ -2347,7 +2347,6 @@ def test_rtk_hook_with_the_gate_switched_off_changes_nothing(gtools_path, monkey
     "echo $((date -d x)); date -d y",
     "echo $((open x)); open y",
     "timeout chmod chmod --reference=a b",                        # the first `chmod` is timeout's duration, not the command
-    "ls | xargs -I{} head -n -1 {}",
     "timeout open open x",                                        # the first `open` is timeout's duration
     "chmod --reference=a \"b",                                    # an unterminated quote: no position scan is possible
 ])
@@ -2688,3 +2687,63 @@ def test_the_hook_main_passes_one_deadline_through(monkeypatch, gtools_path):
     r = run_hook("chmod --reference=a b", dict(gtools_path["with"], BASH_HABITS_GATE_BUDGET="30"))
     out = hook_result(r)
     assert isinstance(out, dict) and out["updatedInput"]["command"] == "gchmod --reference=a b"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Adversary round 10 (H10): a `{` glued to an xargs option must not split the word and hide the inner command
+# ---------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("command, inner", [
+    ("xargs --replace={} open {} < l", OPEN_CLEAN),
+    ("xargs -0 --replace={} /usr/bin/open {}", OPEN_CLEAN),
+    ("xargs -i{} open {} < l", OPEN_CLEAN),
+    ("xargs --replace={} sed p {} < l", "gsed"),
+    ("gxargs --replace={} open {}", OPEN_CLEAN),
+    ("xargs -I{} open {}", OPEN_CLEAN),                      # worked before: stays working
+    ("xargs --replace=x open x", OPEN_CLEAN),
+])
+def test_a_glued_brace_in_an_xargs_option_does_not_hide_the_inner_command(command, inner, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict), out
+    fixed = out["updatedInput"]["command"]
+    assert inner in fixed and fixed.split()[0] in ("xargs", "gxargs") and " open " not in fixed and "/usr/bin/open" not in fixed, fixed
+    assert "{}" in fixed or "=x" in fixed
+
+
+def test_a_glued_brace_in_an_xargs_option_does_not_hide_a_recursive_grep(gtools_path):
+    out = rewritten("xargs --replace={} grep -r y {} < l", gtools_path["with"])
+    assert isinstance(out, str) and "rg -n -l" in out, out
+
+
+@pytest.mark.parametrize("command", [
+    "env A={} open x",                      # a glued brace in a VAR=value word of a wrapper
+    "A={} open x",
+    "time env A={} open x",
+    "timeout 5 env A={} open x",
+])
+def test_a_glued_brace_in_an_assignment_word_does_not_hide_the_command(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, dict) and OPEN_CLEAN in out["updatedInput"]["command"], out
+
+
+def test_words_splits_a_brace_only_where_a_word_starts():
+    gate = _load_gate()
+    assert gate.words("xargs --replace={} open {}") == ["xargs", "--replace={}", "open", "}"]
+    assert gate.words("xargs -i{} open") == ["xargs", "-i{}", "open"]
+    assert gate.words("{ sed p; }") == ["sed", "p;", "}"]
+    assert gate.words("( { sed p; } )") == ["sed", "p;", "}", ")"]
+    assert gate.words("echo $({sed p)") == ["echo", "sed", "p)"]
+
+
+def test_test_hooks_are_honoured_only_under_pytest(gtools_path):
+    env = {k: v for k, v in gtools_path["with"].items() if k != "PYTEST_CURRENT_TEST"}
+    out = rewritten("open -a Foo", env)                                       # the real bin/open-clean, not the fixture path
+    assert OPEN_CLEAN not in str(out), out
+    out = rewritten("PATH=/x; chmod --reference=a b", env)
+    assert gtools_path["dir"] + "/gchmod" not in str(out), out
+    out = rewritten("PATH=/x; chmod --reference=a b", gtools_path["with"])    # under pytest the hook is read
+    assert gtools_path["dir"] + "/gchmod" in out
+
+
+def test_a_glued_brace_option_is_no_longer_ambiguous_and_the_inner_tool_is_rewritten(gtools_path):
+    out = rewritten("ls | xargs -I{} head -n -1 {}", gtools_path["with"])          # was "too complex": the stage split at the brace
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "ls | xargs -I{} ghead -n -1 {}", out
