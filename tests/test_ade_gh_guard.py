@@ -617,9 +617,12 @@ def test_a_ctrl_c_taken_around_the_mask_unblocks_the_signals_and_records_that_gh
     monkeypatch.setattr(guard, "audit_line", audit_then_interrupt)
     monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked after the interrupt"))
     log = world["tmp"] / "audit.jsonl"
-    with pytest.raises(KeyboardInterrupt):
-        guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
-    assert real_mask(signal.SIG_BLOCK, []) == before
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert [r["state"] for r in rows] == ["started", "failed"] and rows[1]["ran"] is False
 
@@ -675,3 +678,16 @@ def test_a_switch_before_the_verb_does_not_hide_a_write_from_the_audit(world, ar
     assert run(world, *args).returncode == 0
     rows = audit_rows(world)
     assert [r["state"] for r in rows] == ["started", "done"] and rows[0]["verb"] == verb and rows[0]["target"] == "5"
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "", "comment", "5", "--body", APPROVE],
+    ["", "pr", "comment", "5", "--body", APPROVE],
+    ["pr", "-", "comment", "5", "--body", APPROVE],
+])
+def test_an_empty_word_before_the_verb_does_not_hide_a_write(world, args):
+    """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` when it looks for the group and verb, so
+    `gh pr "" comment ...` comments; the shim must judge it (and audit it) rather than pass it as a read."""
+    r = run(world, *args)
+    assert r.returncode == 4 and calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]

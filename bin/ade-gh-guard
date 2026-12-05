@@ -126,20 +126,24 @@ def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tu
     return pos, flags
 
 
-PRE_VERB_SWITCHES = frozenset({"-h", "--help", "--version"})
+PRE_VERB_SWITCHES = frozenset({"-h", "--help"})
 
 
-def _pre_verb_positionals(words: list[str], count: int) -> list[tuple[int, str]]:
+def _pre_verb_positionals(words: list[str], count: int, root: bool = False) -> list[tuple[int, str]]:
     """The first `count` positionals of `words` with their indexes, by gh's (cobra's) rule before a verb: every `--flag` without `=`
-    and every two-letter `-x` without `=` takes the next word, except help and version; `--` ends the flags (gh then runs no verb)."""
+    and every two-letter `-x` without `=` takes the next word, except help (and `--version` at the root); an empty word and a bare `-`
+    are skipped, never the group or verb; `--` ends the flags (gh then runs no verb)."""
+    switches = PRE_VERB_SWITCHES | ({"--version"} if root else frozenset())
     out: list[tuple[int, str]] = []
     i = 0
     while i < len(words) and len(out) < count:
         w = words[i]
         if w == "--":
             return out
-        if w.startswith("-") and w != "-":
-            if w not in PRE_VERB_SWITCHES and "=" not in w and (w.startswith("--") or len(w) == 2):
+        if w in ("", "-"):
+            pass
+        elif w.startswith("-"):
+            if w not in switches and "=" not in w and (w.startswith("--") or len(w) == 2):
                 i += 1
         else:
             out.append((i, w))
@@ -167,7 +171,7 @@ def outward_write(argv: list[str]) -> dict | None:
     # The subcommand is gh's first positional; an `api` word deeper in another command is a value. Before the verb, gh's parser
     # (cobra) takes every `--flag` without `=` and every two-letter `-x` as taking the next word (help excepted), whatever the flag:
     # `gh pr --squash 5 merge` merges #5 (adversary review, issue #1323).
-    lead = _pre_verb_positionals(argv, 1)
+    lead = _pre_verb_positionals(argv, 1, root=True)
     if not lead or lead[0][1] not in ("pr", "issue", "api"):
         return None
     idx, sub = lead[0]

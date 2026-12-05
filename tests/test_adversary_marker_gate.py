@@ -886,3 +886,10 @@ def test_a_verb_switch_before_a_glued_fenced_body_is_not_its_value(live, verb_sw
     fenced = "```\n%s\n```" % APPROVE
     assert run("gh pr %s -b%s" % (verb_switch, q(fenced)), cwd=live) is None
     assert run("gh pr %s -b%s" % (verb_switch, q(APPROVE)), cwd=live)
+
+
+@pytest.mark.parametrize("argv", [["gh", "pr", "", "comment", "5"], ["gh", "", "pr", "comment", "5"], ["gh", "pr", "-", "comment"]])
+def test_an_empty_word_before_the_verb_is_not_the_verb(argv):
+    """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` before the verb."""
+    g = gate.gh_invocation(argv)
+    assert g[:2] == ("pr", "comment") and gate.is_write(*g[:3])

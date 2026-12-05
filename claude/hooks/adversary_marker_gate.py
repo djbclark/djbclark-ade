@@ -107,8 +107,9 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-X", "--metho
                   "--title", "--base", "-B", "--head", "--assignee", "-a", "--label", "-l", "--milestone", "-m",
                   "--project", "-p", "--reviewer", "--comment", "-c", "--reason", "-r"}
 # Before the verb, gh's parser (cobra) takes every `--flag` without `=` and every two-letter `-x` as taking the next word, since
-# the leaf command's flags are not known yet; only help is a switch there (issue #1323 item 7: `gh pr --subject x merge 5`).
-PRE_VERB_SWITCHES = {"-h", "--help", "--version"}
+# the leaf command's flags are not known yet; only help (and `--version` at the root) is a switch there, and an empty word or a bare
+# `-` is skipped, not taken as the group or verb (issue #1323 item 7: `gh pr --subject x merge 5`; `gh pr "" comment`).
+PRE_VERB_SWITCHES = {"-h", "--help"}
 # Short flags that are switches for one verb although another verb gives them a value (`pr merge -m` is --merge, `pr review -r`
 # is --request-changes): the same table as the gh shim's VERB_SWITCHES, for the verbs whose bodies this gate reads.
 VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
@@ -331,14 +332,16 @@ def gh_invocation(words):
     args = words[i + 1:]
     pos, skip = [], False
     for a in args:
+        pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")   # before the verb: cobra's rule (an endpoint is not a verb)
         if skip:
             skip = False
         elif a.startswith("-"):
-            if not pos or (len(pos) == 1 and pos[0] != "api"):     # before the verb: cobra's rule (an endpoint is not a verb)
-                skip = a not in PRE_VERB_SWITCHES and "=" not in a and (a.startswith("--") or len(a) == 2)
+            if pre_verb:
+                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
             else:
                 skip = a in GH_VALUE_FLAGS
-        else:
+        elif a or not pre_verb:
             pos.append(a)
     return (pos[0] if pos else "", pos[1] if len(pos) > 1 else "", args, i)
 
