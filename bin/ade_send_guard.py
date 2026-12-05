@@ -65,6 +65,7 @@ class Decision:
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
     server_id: str | None = None  # resolved remote route, never an address inferred from the caller text
+    check_registered: bool = False  # local evidence cannot rule out a registered successor
 
     def as_dict(self) -> dict:
         out = {"action": self.action, "target": self.target, "reason": self.reason}
@@ -270,9 +271,9 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
     try:
         record = _record(inspect, target)
     except Exception:  # noqa: BLE001 - Paseo unreadable: fail open, the send reports its own error
-        return Decision(PASS, target, "paseo could not inspect the target: not guarded")
+        return Decision(PASS, target, "paseo could not inspect the target: not guarded", check_registered=True)
     if record is None or not isinstance(record.get("Id"), str):
-        return Decision(PASS, target, "unknown to paseo: not guarded")
+        return Decision(PASS, target, "unknown to paseo: not guarded", check_registered=True)
     ident = record["Id"]
     try:
         current = _follow(ident, inspect, state_dir, home)
@@ -290,19 +291,19 @@ def decide(target: str, inspect, allow_archived: bool | str | None = False, stat
             return Decision(PASS, target, f"{ident} was replaced by {current}, but {ALLOW_REPLACED_ENV} names it and it is live: "
                             "sent as asked", replaced_by=current)
         return Decision(REDIRECT, current, f"{ident} was replaced through a self-handoff (completed, or acknowledged and not yet "
-                        f"archived); send to {current}")
+                        f"archived); send to {current}", check_registered=successor is None)
     if record.get("Archived") is True and not (allow_archived is True or allow_archived == ident):
         proof = owner_proof(ident, sender, inspect, ls_label, state_dir, home)
         if proof:  # operator ruling 2026-11-21: a lead may un-archive its own archived worker without asking
             return Decision(PASS, target, f"{ident} is archived and is the sender's own worker ({proof}): resumed (logged)",
-                            resumed="owner", proof=proof)
+                            resumed="owner", proof=proof, check_registered=True)
         suffix = _candidate_suffix(find_candidates, record)
         return Decision(REFUSE, target, f"{ident} is archived and no completed handoff replaced it: a send would un-archive "
                         f"and run it. Your own archived worker (launched by you or a lead you replaced: its `ade.lead=<you>` label, or "
                         f"your session as its Paseo parent) is let through without asking anyone, and this one is not provably yours. "
                         f"Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}")
-    return Decision(PASS, target)
+                        f"instruction ({ALLOW_ENV}=<its full id>, for that one send){suffix}", check_registered=True)
+    return Decision(PASS, target, check_registered=record.get("Archived") is True)
 
 
 def _transport_env(env):
@@ -665,7 +666,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         )
     d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
-    if d.reason.startswith(("unknown to paseo:", "paseo could not inspect the target:", f"{target} is archived")) or d.resumed:
+    if d.check_registered:
         registered = _registered_legacy_route(target, paseo, env, kw.get("state_dir"), kw.get("home"))
         if registered is not None:
             return registered
