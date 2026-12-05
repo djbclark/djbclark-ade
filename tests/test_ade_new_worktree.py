@@ -58,6 +58,9 @@ def env(tmp_path, monkeypatch):
     stub.write_text(STUB)
     monkeypatch.setenv("STUB_OUT", str(out))
     monkeypatch.delenv("STUB_FAIL", raising=False)
+    for k in IDENT_VARS:  # in-process main() runs read the guard identity from os.environ: fix it, whatever runs the suite
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PASEO_AGENT_ID", CALLER)
     return {"out": out, "stub": stub, "root": tmp_path / "wts"}
 
 
@@ -245,7 +248,7 @@ def test_linked_worktree_as_repo_names_the_main_checkout(tmp_path, env):
 def test_bad_arguments_refused(tmp_path, env, extra, msg):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--root", str(env["root"]),
-                        "--claims-bin", str(env["stub"]), *extra], capture_output=True, text=True, env=GIT_ENV)
+                        "--claims-bin", str(env["stub"]), *extra], capture_output=True, text=True, env=caller_env())
     assert r.returncode == 2 and msg in r.stderr
     assert not env["root"].exists() or not list(env["root"].iterdir())
 
@@ -330,7 +333,7 @@ def test_relative_root_is_made_absolute_and_not_inside_checkout(tmp_path, env):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = subprocess.run([sys.executable, str(TOOL), "--repo", str(co), "--name", "rel", "--root", "relroot",
                         "--claims-bin", str(env["stub"])], cwd=tmp_path, capture_output=True, text=True,
-                       env={**GIT_ENV, "STUB_OUT": str(env["out"])})
+                       env={**caller_env(), "STUB_OUT": str(env["out"])})
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
     assert j["path"] == str(tmp_path.resolve() / "relroot" / "proj-rel-wt")
@@ -411,7 +414,7 @@ def test_git_location_vars_are_scrubbed(tmp_path, env):
         [sys.executable, str(TOOL), "--repo", str(co), "--name", "scrub", "--root", str(env["root"]),
          "--claims-bin", str(env["stub"])],
         capture_output=True, text=True,
-        env={**GIT_ENV, "STUB_OUT": str(env["out"]), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+        env={**caller_env(), "STUB_OUT": str(env["out"]), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
              "GIT_COMMON_DIR": str(other / ".git"), "GIT_INDEX_FILE": str(other / ".git" / "index")})
     assert r.returncode == 0, r.stderr
     j = json.loads(r.stdout)
