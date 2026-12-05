@@ -988,6 +988,36 @@ probe_argv = ["{bin}/firecrawl-router", "--help"]
 presence = "firecrawl-router"
 platforms = ["mac", "linux"]
 
+[[install.component]]
+id = "rex"
+class = "offered"
+chosen = true
+summary = "Rex terminal multiplexer client: Rex.app, the rex CLI and the rex skill"
+source = "https://www.superlogical.com/rex"
+install = "Mac: brew install --cask rex-app (Rex.app, plus the rex CLI that the cask links from the app's Rex Server helper into the Homebrew bin). The rex skill is skills/rex, linked into every TUI by skill-everywhere."
+needs_system = true
+system_argv_darwin = ["brew", "install", "--cask", "rex-app"]
+update = "brew upgrade --cask rex-app (the app also self-updates)"
+probe = "rex whoami --json"
+probe_argv = ["rex", "whoami", "--json"]
+presence = "rex"
+platforms = ["mac"]
+notes = "Added 2026-12-05. The cask's brew uninstall quits Rex and unloads its launchd servers, so never reinstall it from inside a Rex pane; the cask's binary link at /opt/homebrew/bin/rex can be absent while the app is installed (seen 2026-12-05), which fails presence while the server answers. skills/rex is the stub that rex skill setup writes: it runs rex __internal skill, so the guide always matches the installed CLI. A real ~/.claude/skills/rex directory from rex skill setup blocks skill-everywhere (foreign real dir, exit 1): replace it with the link. Homebrew's own rex formula is Rexify (a different tool); never brew install rex."
+
+[[install.component]]
+id = "rex-server"
+class = "offered"
+chosen = true
+summary = "Rex server: local on a Mac (inside the cask), remote Linux hosts through rex server install"
+source = "https://www.superlogical.com/rex"
+install = "Mac: the Rex Server helper inside Rex.app (component rex), started on demand. Linux host: rex server install --label HOST ssh://HOST (no sudo; Linux only). It changes another machine, so it asks per host and needs --yes without a terminal: pass --yes only after the operator names that host."
+update = "Mac: with the app (brew upgrade --cask rex-app). Linux host: rerun rex server install for that host."
+probe = "rex whoami --json"
+probe_argv = ["rex", "whoami", "--json"]
+presence = "rex"
+platforms = ["mac", "linux"]
+notes = "Added 2026-12-05. No install_argv on purpose: a remote install needs a named host and the operator's yes for it. Doctor checks the server this machine's rex client reaches; rex hosts check --json lists the others."
+
 # --- offered (chosen recorded for this operator; new users are asked) ---
 
 [[install.component]]
