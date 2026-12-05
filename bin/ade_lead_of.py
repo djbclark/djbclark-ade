@@ -18,6 +18,13 @@ Exit codes for `bin/ade-lead-of`:
   1  no lead found or multiple ambiguous candidates
   2  invalid usage or repo/UUID validation failure
   3  unverified fallback guess (single candidate or Paseo unavailable to confirm a recorded lead)
+  4  `check` only: a recorded repo lead is stale (archived, or gone from Paseo, with no live successor)
+
+Stale records (2026-12-05): `ade-self-session finish` never overwrites another chain's live lead, but a recorded
+lead that is archived with no live successor is dead. `assess_repo_lead` classes a record (`live`, `stale`,
+`missing`, `unknown`, `error`); `advance_repo_lead(..., takeover_of=DEAD)` lets `finish` replace exactly that
+dead lead (compare-and-swap under the per-repo lock); `ade-lead-of check [--notify]` reports stale records
+read-only (and, with `--notify`, pings once per stale record) so a watcher sees the drift without any finish.
 """
 from __future__ import annotations
 
@@ -49,6 +56,7 @@ EXIT_OK = 0
 EXIT_NOT_FOUND = 1
 EXIT_USAGE = 2
 EXIT_UNVERIFIED = 3
+EXIT_STALE = 4
 
 
 
@@ -202,6 +210,7 @@ def _write_repo_lead_unlocked(
     source: str = "manual",
     predecessor: str | None = None,
     cwd: str | None = None,
+    replaced_lead: str | None = None,
     repo_leads_dir: Path | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
@@ -219,6 +228,8 @@ def _write_repo_lead_unlocked(
         "predecessor": predecessor,
         "cwd": str(cwd) if cwd else None,
     }
+    if replaced_lead:
+        record["replaced_lead"] = replaced_lead
     path = repo_record_path(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env)
     _write_atomic(path, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return record
@@ -264,6 +275,7 @@ def advance_repo_lead(
     source: str = "finish",
     cwd: str | None = None,
     force: bool = False,
+    takeover_of: str | None = None,
     repo_leads_dir: Path | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
@@ -275,12 +287,20 @@ def advance_repo_lead(
     writes only if no valid record exists for this `PASEO_HOME`, or if the existing record's
     `lead` is `predecessor` (normal chain advance) or already `lead` (idempotent re-run).
     Otherwise returns `(False, existing_record)` without overwriting another chain's repo lead.
+
+    `takeover_of` is a compare-and-swap for a lead the caller has already proven dead
+    (`assess_repo_lead` state `stale`): when the record on disk, re-read under the lock, still names
+    exactly that lead, it is replaced and the dead id is kept as `replaced_lead`. A record that changed
+    in the meantime is left alone. The caller owns the liveness proof; this function only makes the swap atomic.
     """
     clean = validate_repo(repo)
     if not isinstance(lead, str) or not UUID_RE.fullmatch(lead):
         raise ValueError(f"lead must be a full lowercase UUID (got {lead!r})")
     if predecessor is not None and (not isinstance(predecessor, str) or not UUID_RE.fullmatch(predecessor)):
         raise ValueError(f"predecessor must be a full lowercase UUID (got {predecessor!r})")
+    if takeover_of is not None and (not isinstance(takeover_of, str) or not UUID_RE.fullmatch(takeover_of)):
+        raise ValueError(f"takeover_of must be a full lowercase UUID (got {takeover_of!r})")
+    replaced: str | None = None
     with _repo_lead_lock(clean, repo_leads_dir=repo_leads_dir, state_dir=state_dir, env=env):
         if not force:
             existing = read_repo_lead(
@@ -295,13 +315,23 @@ def advance_repo_lead(
                 if predecessor is not None:
                     allowed.add(predecessor)
                 if existing.get("lead") not in allowed:
-                    return False, existing
+                    if takeover_of is None or existing.get("lead") != takeover_of:
+                        return False, existing
+                    replaced = takeover_of
+                elif (takeover_of is None and existing.get("lead") == lead
+                        and existing.get("source") == "finish-stale-takeover"
+                        and isinstance(existing.get("replaced_lead"), str) and UUID_RE.fullmatch(existing["replaced_lead"])
+                        and source == "finish"):
+                    # an idempotent re-run of the finish that took over keeps the takeover audit on the durable record
+                    source = "finish-stale-takeover"
+                    replaced = existing["replaced_lead"]
         written = _write_repo_lead_unlocked(
             clean,
             lead,
             source=source,
             predecessor=predecessor,
             cwd=cwd,
+            replaced_lead=replaced,
             repo_leads_dir=repo_leads_dir,
             state_dir=state_dir,
             home=home,
@@ -529,6 +559,38 @@ def discover_live_candidates(
     return [item[2] for item in scored if item[0] == best_tier]
 
 
+def live_rivals_in_repo(
+    repo: str,
+    rows: Any,
+    *,
+    exclude: set[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Ids of every live, non-worker, top-level agent in `rows` whose `ade.repo` label or cwd names `repo`.
+
+    Unlike `discover_live_candidates`, no lead label, registered window or `ade.chain` is needed: a fresh lead that has
+    never handed off carries none of them, yet it is exactly the live lead a takeover must not displace (adversary M1,
+    2026-12-05). A `background` row still counts (this guard fails closed; `_is_worker_row` would drop it). Not a
+    candidate finder: nothing here proposes a successor, it only says "someone else lives here"."""
+    clean = validate_repo(repo)
+    excluded = set(exclude)
+    if not isinstance(rows, list):
+        return []
+    out: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        aid = row.get("id") or row.get("Id")
+        if not isinstance(aid, str) or not UUID_RE.fullmatch(aid) or aid in excluded or aid in out:
+            continue
+        if _is_archived_row(row):
+            continue
+        if _is_worker_row({k: v for k, v in row.items() if k != "background"}):
+            continue
+        if infer_repo_from_agent(row) == clean:
+            out.append(aid)
+    return out
+
+
 def _follow_live_acknowledged(
     current: str,
     inspect: Callable[[str], dict[str, Any]],
@@ -685,6 +747,219 @@ def resolve_repo_lead(
         "stale_record": stale_record,
         "candidates": [],
     }
+
+
+def assess_repo_lead(
+    rec: Mapping[str, Any],
+    *,
+    inspect: Callable[[str], dict[str, Any]],
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    """Classify a recorded repo lead without writing anything.
+
+    `state` is one of: `live` (the end of the recorded lead's succession is `Archived: false`);
+    `stale` (that end is `Archived: true` and no acknowledged successor of it is live: the lead is dead);
+    `missing` (Paseo does not know the agent: reported by `check`, never auto-replaced);
+    `unknown` (Paseo unreadable or an unexpected answer: fail closed); `error` (cyclic succession).
+    Only `stale` licenses a takeover."""
+    recorded = rec["lead"]
+    out: dict[str, Any] = {"recorded": recorded, "resolved": None, "state": "unknown", "reason": ""}
+    try:
+        resolved = succ.effective_lead(recorded, state_dir, home)
+        resolved = _follow_live_acknowledged(resolved, inspect, state_dir, home)
+    except succ.SuccessionError as exc:
+        return {**out, "state": "error", "reason": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - unreadable succession state: cannot prove death
+        return {**out, "reason": f"succession unreadable ({type(exc).__name__})"}
+    out["resolved"] = resolved
+    try:
+        info = inspect(resolved)
+    except LookupError:
+        return {**out, "state": "missing", "reason": "agent not found (or ambiguous) in Paseo"}
+    except Exception as exc:  # noqa: BLE001 - Paseo unavailable: fail closed
+        return {**out, "reason": f"paseo unavailable ({type(exc).__name__})"}
+    archived = info.get("Archived") if isinstance(info, dict) else None
+    if archived is False:
+        return {**out, "state": "live"}
+    if archived is not True:
+        return {**out, "reason": "paseo returned no Archived flag"}
+    # The succession readers ignore a handoff record that is unfinished, stale (over an hour) or `archive-unknown`, so a
+    # live agent can sit behind a hop they do not count. Death needs more than "the resolved end is archived": every
+    # agent reachable through ANY readable handoff record of this home (any status, any age) must be confirmed archived.
+    if recorded != resolved:  # the succession end is archived, but the recorded lead itself may have been unarchived since
+        try:
+            rec_info = inspect(recorded)
+        except Exception as exc:  # noqa: BLE001 - LookupError included: a recorded lead we cannot see is not proof of death
+            return {**out, "reason": f"recorded lead {recorded} unverifiable ({type(exc).__name__})"}
+        rec_flag = rec_info.get("Archived") if isinstance(rec_info, dict) else None
+        if rec_flag is False:
+            return {**out, "state": "live", "reason": f"recorded lead {recorded} is live (unarchived) though its succession ends at {resolved}"}
+        if rec_flag is not True:
+            return {**out, "reason": f"recorded lead {recorded} not confirmed archived"}
+    seen = {recorded, resolved}
+    queue = [recorded, resolved]
+    tails: list[str] = []  # visited agents with no handoff record of their own: the nodes `link --predecessor` can still name
+    while queue:
+        node = queue.pop()
+        path = Path(state_dir if state_dir is not None else succ.default_state_dir()) / f"handoff-{node}.json"
+        raw = succ._read_record(path)
+        if raw is None:
+            if os.path.lexists(path):
+                return {**out, "reason": f"handoff record of {node} exists but is unreadable"}
+            tails.append(node)
+            continue
+        nxt = raw.get("successor")
+        if raw.get("kind") != "handoff" or raw.get("predecessor") != node or not isinstance(nxt, str) \
+                or not UUID_RE.fullmatch(nxt) or nxt == node:
+            continue
+        if home is not None:
+            try:
+                if Path(str(raw.get("home"))).resolve() != Path(home).resolve():
+                    continue
+            except (OSError, RuntimeError, ValueError):  # which home the hop belongs to is unknown: cannot rule out a live successor
+                return {**out, "reason": f"handoff record of {node} has an unresolvable home"}
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        if len(seen) > 64:
+            return {**out, "reason": "handoff chain too long to verify"}
+        try:
+            nxt_info = inspect(nxt)
+        except Exception as exc:  # noqa: BLE001 - LookupError included: a hop we cannot see is not proof
+            return {**out, "reason": f"successor {nxt} unverifiable ({type(exc).__name__})"}
+        flag = nxt_info.get("Archived") if isinstance(nxt_info, dict) else None
+        if flag is False:
+            return {**out, "state": "live", "resolved": nxt, "reason": f"successor {nxt} is live (unfinished or stale handoff record)"}
+        if flag is not True:
+            return {**out, "reason": f"successor {nxt} not confirmed archived"}
+        queue.append(nxt)
+    dead_end = resolved if resolved in tails else (tails[0] if tails else None)
+    return {**out, "state": "stale", "dead_end": dead_end,
+            "reason": "recorded lead and every handoff successor is archived"}
+
+
+def check_repo_leads(
+    *,
+    inspect: Callable[[str], dict[str, Any]],
+    list_agents: Callable[[], list[dict[str, Any]]],
+    list_workspaces: Callable[[], list[dict[str, Any]]] | None = None,
+    repos: list[str] | None = None,
+    state_dir: Path | None = None,
+    repo_leads_dir: Path | None = None,
+    home: Path | None = None,
+    ws_state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only staleness check of every recorded repo lead (or of `repos`): one row per record.
+
+    Each row has `repo`, `recorded`, `state` (`assess_repo_lead`), `resolved`, `reason`, `candidates`
+    (live lead-looking agents of the repo, heuristic) and, for `stale` and `missing`, a `remedy` command line."""
+    records = list_repo_leads(repo_leads_dir=repo_leads_dir, state_dir=state_dir, home=home, env=env)
+    if repos is not None:
+        wanted = set(repos)
+        records = [r for r in records if r["repo"] in wanted]
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        row = assess_repo_lead(rec, inspect=inspect, state_dir=state_dir, home=home)
+        row["repo"] = rec["repo"]
+        row["candidates"] = []
+        if row["state"] in ("stale", "missing"):
+            row["candidates"] = discover_live_candidates(
+                rec["repo"], list_agents=list_agents, list_workspaces=list_workspaces,
+                ws_state_dir=ws_state_dir, env=env, exclude={rec["lead"]},
+            )
+            row["remedy"] = _stale_remedy(rec["repo"], row.get("dead_end") or row.get("resolved") or rec["lead"], row["candidates"], row["state"])
+        rows.append(row)
+    return rows
+
+
+def _stale_remedy(repo: str, dead: str, candidates: list[dict[str, Any]], state: str = "stale") -> str:
+    """The operator-attested `link` command; the one live candidate is named only for a proven-dead lead (never `missing`)."""
+    successor = candidates[0]["id"] if (state == "stale" and len(candidates) == 1) else "NEW_LEAD_UUID"
+    return (f"ade-self-session link --predecessor {dead} --successor {successor} "
+            f"--operator-attested --repo {repo}")
+
+
+def _format_check_row(row: Mapping[str, Any]) -> str:
+    head = f"{row['repo']}: {row['state']} (recorded lead {row['recorded']}"
+    if row.get("resolved") and row["resolved"] != row["recorded"]:
+        head += f", succession ends at {row['resolved']}"
+    head += ")"
+    if row.get("reason"):
+        head += f" {row['reason']}"
+    if row.get("remedy"):
+        cands = row.get("candidates") or []
+        hint = f"; {len(cands)} unverified live candidate(s)" if cands else "; no live candidate found"
+        head += f"{hint}. Remedy (operator-attested; verify the successor first): {row['remedy']}"
+    return head
+
+
+NOTIFY_MAX_PINGS = 3  # per run: the sweep gives a step 180 s, so a mass of stale records drains over several runs
+NOTIFY_PING_TIMEOUT = 20
+
+
+def _notify_stale(rows: list[Mapping[str, Any]], *, ledger: Path, hermes_ping: Path | None, dry_run: bool,
+                  full_run: bool = False) -> list[str]:
+    """Ping once per (repo, recorded lead) that is a real stale record: `stale` (the lead and everything behind it proven
+    archived) AND at least one live lead-looking candidate of the repo, so a live lead exists that the record fails to
+    name. Never `missing` (Paseo cannot resolve the lead: it may be a role held on another host) and never a repo with no
+    live lead (an idle repo whose last lead archived itself is the normal lifecycle). Such rows stay in `check` output.
+
+    The ledger entry of a repo is dropped only on a positive `live` row (so a recurrence pings as new) or, on a run over every
+    record (`full_run`), when the record is gone: an outage (`unknown`, `error`) or a run limited to some repos never clears
+    other repos' entries. The ledger is rewritten after each delivered ping, so a step killed by the sweep's timeout cannot
+    repeat pings already delivered."""
+    events: list[str] = []
+    raw = _read_regular_json(ledger)
+    data: dict[str, Any] = {k: v for k, v in (raw or {}).items() if isinstance(k, str) and isinstance(v, dict)}
+    by_repo = {r["repo"]: r for r in rows}
+    changed = False
+    for repo in list(data):
+        row = by_repo.get(repo)
+        if (row is not None and row["state"] == "live") or (row is None and full_run):
+            data.pop(repo)
+            changed = True
+
+    def save() -> bool:
+        try:
+            _write_atomic(ledger, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        except OSError as exc:
+            events.append(f"notice ledger not written: {exc}")
+            return False
+        return True
+
+    due = [(k, v) for k, v in sorted(by_repo.items())
+           if v["state"] == "stale" and v.get("candidates") and data.get(k, {}).get("lead") != v["recorded"]]
+    if not dry_run and (changed or due) and not save():
+        return events  # an unwritable ledger would re-ping the same records every run: ping nothing, fail the run
+    pings = 0
+    for repo, row in due:
+        text = f"{repo}: repo-lead record names {row['recorded']} ({row['state']}). {row.get('remedy', '')}"
+        if dry_run:
+            events.append(f"dry-run: would hermes-ping: {text}")
+            continue
+        if hermes_ping is None:
+            events.append("no hermes-ping path configured: not pinged")
+            continue
+        if pings >= NOTIFY_MAX_PINGS:
+            events.append(f"ping cap ({NOTIFY_MAX_PINGS} per run): {repo} waits for the next run")
+            continue
+        pings += 1
+        try:
+            proc = subprocess.run([str(hermes_ping), text], capture_output=True, text=True, timeout=NOTIFY_PING_TIMEOUT,
+                                  stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            events.append(f"hermes-ping failed for {repo}: {exc}")
+            continue
+        if proc.returncode == 0:
+            data[repo] = {"lead": row["recorded"], "notified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            events.append(f"pinged: {repo}")
+            if not save():
+                break  # the delivered ping cannot be recorded: stop here rather than ping more records
+        else:
+            events.append(f"hermes-ping rc={proc.returncode} for {repo}")
+    return events
 
 
 def _resolve_agent_workspace_id(
@@ -935,7 +1210,7 @@ def _insert_default_get(argv: list[str]) -> list[str]:
             continue
         if tok.startswith("-"):
             return argv
-        if tok not in ("get", "set", "list"):
+        if tok not in ("get", "set", "list", "check"):
             return [*argv[:idx], "get", *argv[idx:]]
         return argv
     return argv
@@ -966,6 +1241,14 @@ def main(argv: list[str] | None = None) -> int:
     ls_p = sub.add_parser("list", help="list all recorded repo leads")
     ls_p.add_argument("--json", action="store_true")
 
+    ck = sub.add_parser("check", help="read-only: flag recorded repo leads that are archived with no live successor")
+    ck.add_argument("repo", nargs="*", help="limit to these repos (default: every recorded repo lead)")
+    ck.add_argument("--json", action="store_true")
+    ck.add_argument("--notify", action="store_true",
+                    help="hermes-ping each real stale record once (archived lead AND a live lead the record does not name; never missing or idle repos); exit 0 unless a ping or the ledger failed (for ade-agent-sweep)")
+    ck.add_argument("--dry-run", action="store_true", help="with --notify: print the pings, send and record nothing")
+    ck.add_argument("--hermes-ping", type=Path, default=Path.home() / ".local" / "bin" / "hermes-ping")
+
     args = p.parse_args(raw)
     sdir = args.state_dir or succ.default_state_dir()
     phome = args.paseo_home or succ.default_home()
@@ -979,6 +1262,37 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for r in rows:
                 print(f"{r['repo']}\t{r['lead'][:7]} ({r['lead']})\t{r.get('source', '')}\t{r.get('updated_at', '')}")
+        return EXIT_OK
+
+    if args.cmd == "check":
+        try:
+            for name in args.repo:
+                validate_repo(name)
+        except ValueError as exc:
+            print(f"ade-lead-of: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        rows = check_repo_leads(
+            inspect=paseo_inspect_fn(args.paseo, env=cli_env),
+            list_agents=paseo_list_agents_fn(args.paseo, env=cli_env),
+            list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
+            repos=list(args.repo) or None,
+            state_dir=sdir, repo_leads_dir=rdir, home=phome, env=cli_env,
+        )
+        if args.json:
+            print(json.dumps(rows, indent=2, sort_keys=True))
+        else:
+            for row in rows:
+                print(_format_check_row(row))
+        if args.notify:
+            events = _notify_stale(rows, ledger=Path(sdir) / "repo-lead-stale-notices.json",
+                                   hermes_ping=args.hermes_ping, dry_run=args.dry_run, full_run=not args.repo)
+            for event in events:
+                print(f"ade-lead-of: {event}", file=sys.stderr)
+            return EXIT_NOT_FOUND if any(e.startswith(("hermes-ping", "no hermes-ping", "notice ledger")) for e in events) else EXIT_OK
+        if any(r["state"] in ("stale", "missing") for r in rows):
+            return EXIT_STALE
+        if any(r["state"] in ("unknown", "error") for r in rows):
+            return EXIT_UNVERIFIED
         return EXIT_OK
 
     if args.cmd == "set":

@@ -4799,6 +4799,8 @@ def test_finish_non_lead_chain_does_not_clobber_existing_repo_lead(tmp_path):
     # Independent Chain B (PRED -> SUCC) running in ~/src/paseo.
     env = {'PASEO_AGENT_ID': PRED, 'PASEO_AGENT_CWD': str(repo_dir), 'PASEO_WORKSPACE_ID': WS, 'PASEO_HOME': str(home)}
     native = Native(repo_dir)
+    # Chain A's lead is live in Paseo: the record is refused because it names a LIVE lead, not because Paseo is unreadable.
+    native.rows[chain_a_lead] = {**native.rows[PRED], 'Id': chain_a_lead, 'Archived': False}
     service = ss.Service(
         state, home, env=env, runner=native,
         planner=lambda p, c, **k: {'status': 'ready', 'provider': 'claude', 'mode_id': 'bypassPermissions', 'provider_options': {}},
