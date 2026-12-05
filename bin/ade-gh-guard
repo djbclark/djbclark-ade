@@ -62,7 +62,7 @@ def reads_stdin(argv: list[str]) -> bool:
 def refuse(found: str) -> int:
     import adversary_marker_gate as gate  # noqa: PLC0415
     print(gate.reason_for(found).split(" To lift the gate")[0] + " (the gh shim: this process saw the real arguments and stdin; "
-          "this shim is a backstop: your own PR needs no marker, merge it when ready; only the operator's own shell, which does not go through the shim, writes a live marker for an outside PR).", file=sys.stderr)
+          "this shim is a backstop: your own owner-pushed PR needs no marker, merge it when ready; only the operator's own shell, which does not go through the shim, writes a live marker for an outside PR).", file=sys.stderr)
     return EXIT_REFUSED
 
 
