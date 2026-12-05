@@ -31,8 +31,9 @@ stderr); it **fails closed only** for a write that takes a body that the gate co
 directory the shim cannot read (removed, or a parent it may not search) is judged with `/` when the write names no relative file, and
 refused when it names one, since that file cannot be judged; the write is recognized by the gate's own parser as well as the loose
 pattern, so a flag value between group and verb (`gh pr -R o/r merge`) cannot slip past (Cursor Bugbot, PR 1322). Before the verb
-that parser follows gh's own (cobra's) rule: every `--flag` without `=` and every two-letter `-x` takes the next word, except help, so
-`gh pr --subject x merge 5 ...` is judged as the merge it is (issue #1323). A verb's own switches (`pr merge -m`/`-r`, `pr review`
+that parser, and the audit's, follow gh's own (cobra's) rule: every `--flag` and every two-letter `-x` without `=` takes the next word,
+except help and `--version`, so `gh pr --subject x merge 5 ...` is judged, and `gh pr --squash 5 merge` audited, as the merge it is
+(issue #1323). A verb's own switches (`pr merge -m`/`-r`, `pr review`
 `-a`/`-r`) take no value, so a glued fenced example after one (`-m -b"```..."`) is read as an example, not refused.
 
 E. **Write audit (2026-12-05, issue #1297 finding 7).** For an outward write the helper no longer execs: it writes one JSONL line `started`,
@@ -60,8 +61,9 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
   held from before the `started` line until the waiter's handlers are in place, so none is lost, kills the waiter early or leaves a
   `started` line with no `gh` run, and a ^C landing in the child before `exec`, or in the unaudited fallback, gets the default action,
 not a Python traceback; the terminal's ^C reaches `gh` twice, which is harmless). A ^C that Python takes in the few steps around the
-mask, before the fork, closes the `started` line with `failed`, `"ran": false` and `signal` 2, unblocks the signals and kills the helper
-with SIGINT (issue #1323). Once `gh` is
+mask, before the fork (including one raised from inside the masking call, which CPython checks right after blocking), closes a
+`started` line that may exist with `failed`, `"ran": false` and `signal` 2, restores the caller's mask, read before anything is
+blocked, and kills the helper with SIGINT (issue #1323). Once `gh` is
   reaped nothing more is forwarded, and when `gh` died of a signal the waiter kills itself with that signal (a `SIGKILL` included), so the
   caller sees the same death as before (a shell loop of writes still stops on ^C: adversary reviews of PR 1307). Nothing after the fork can
   end in exit 126 ("cannot run"): `gh` ran. **Known difference**: a `SIGKILL` of the waiter alone (a caller's `subprocess` timeout, for example `bin/ade-merge-ready`'s

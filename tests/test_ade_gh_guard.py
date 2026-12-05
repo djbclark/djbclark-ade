@@ -639,3 +639,39 @@ def test_the_unaudited_fallback_gives_sigint_its_default_action_before_unmasking
     finally:
         signal.signal(signal.SIGINT, old)
     assert seen and seen[0] is signal.SIG_DFL
+
+
+def test_a_ctrl_c_raised_from_inside_the_block_call_still_restores_the_callers_mask(guard, monkeypatch, world):
+    """Adversary review of the #1323 fix: CPython runs pending handlers right after `pthread_sigmask` blocks, so a ^C that came
+    just before it raises from inside that call with the signals already blocked; the caller's mask must still come back."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+
+    def block_then_interrupt(how, sigs):
+        old = real_mask(how, sigs)
+        if how == signal.SIG_BLOCK and set(sigs) == set(guard.FORWARDED):
+            raise KeyboardInterrupt
+        return old
+    monkeypatch.setattr(signal, "pthread_sigmask", block_then_interrupt)
+    log = world["tmp"] / "audit.jsonl"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("args,verb", [
+    (["pr", "--squash", "5", "merge"], "merge"),
+    (["pr", "-d", "5", "merge"], "merge"),
+    (["issue", "--edit-last", "5", "comment"], "comment"),
+])
+def test_a_switch_before_the_verb_does_not_hide_a_write_from_the_audit(world, args, verb):
+    """Adversary review of the #1323 fix: cobra takes any flag before the verb as taking the next word, so `gh pr --squash 5 merge`
+    merges #5; the audit must record it like any other write."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"] and rows[0]["verb"] == verb and rows[0]["target"] == "5"

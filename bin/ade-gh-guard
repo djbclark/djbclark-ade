@@ -126,6 +126,27 @@ def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tu
     return pos, flags
 
 
+PRE_VERB_SWITCHES = frozenset({"-h", "--help", "--version"})
+
+
+def _pre_verb_positionals(words: list[str], count: int) -> list[tuple[int, str]]:
+    """The first `count` positionals of `words` with their indexes, by gh's (cobra's) rule before a verb: every `--flag` without `=`
+    and every two-letter `-x` without `=` takes the next word, except help and version; `--` ends the flags (gh then runs no verb)."""
+    out: list[tuple[int, str]] = []
+    i = 0
+    while i < len(words) and len(out) < count:
+        w = words[i]
+        if w == "--":
+            return out
+        if w.startswith("-") and w != "-":
+            if w not in PRE_VERB_SWITCHES and "=" not in w and (w.startswith("--") or len(w) == 2):
+                i += 1
+        else:
+            out.append((i, w))
+        i += 1
+    return out
+
+
 def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
     """Could this `gh api graphql` call be a mutation? Judged on the `query` field only (never logged), on the safe side: the word
     `mutation` anywhere counts, even in a comment or a string (a document may define a fragment or a query before it, `operationName`
@@ -143,12 +164,13 @@ def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
 
 def outward_write(argv: list[str]) -> dict | None:
     """The audit record's fields when `argv` (gh's arguments) is an outward write, else None. Structure only, never a body."""
-    # The subcommand is gh's first positional (gh takes no flags before it); an `api` word deeper in another command is a value.
-    lead, _ = _split(argv, ITEM_VALUE_FLAGS)
-    if not lead or lead[0] not in ("pr", "issue", "api"):
+    # The subcommand is gh's first positional; an `api` word deeper in another command is a value. Before the verb, gh's parser
+    # (cobra) takes every `--flag` without `=` and every two-letter `-x` as taking the next word (help excepted), whatever the flag:
+    # `gh pr --squash 5 merge` merges #5 (adversary review, issue #1323).
+    lead = _pre_verb_positionals(argv, 1)
+    if not lead or lead[0][1] not in ("pr", "issue", "api"):
         return None
-    idx = argv.index(lead[0])
-    sub = argv[idx]
+    idx, sub = lead[0]
     _, pre_flags = _split(argv[:idx], ITEM_VALUE_FLAGS)
     if sub == "api":
         pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
@@ -161,11 +183,15 @@ def outward_write(argv: list[str]) -> dict | None:
             return None                                # a GraphQL query is a read, though gh POSTs it
         endpoint = pos[0] if pos else ""
         return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": None}
-    pos, _ = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
-    if not pos or pos[0] not in WRITE_VERBS[sub]:
+    verb_at = _pre_verb_positionals(argv[idx + 1:], 1)
+    if not verb_at or verb_at[0][1] not in WRITE_VERBS[sub]:
         return None
-    # A short flag can be a switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split again with the verb's set.
-    pos, flags = _split(argv[idx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, pos[0]), frozenset()))
+    vidx, verb = verb_at[0]
+    rest = argv[idx + 1:]
+    # The leaf command then parses every word but the verb with its own flags (`gh pr --squash 5 merge` merges #5), and a short flag
+    # can be a switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split with the verb's set.
+    pos, flags = _split(rest[:vidx] + rest[vidx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, verb), frozenset()))
+    pos = [verb, *pos]
     repo = next((v for f, v in reversed(pre_flags + flags) if f in ("-R", "--repo")), None)
     target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
     return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}
@@ -213,7 +239,11 @@ def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
     try:  # everything before the fork is the audit's own work: any failure here runs gh unaudited, never stops it
         # The forwarded signals are held from before the `started` line until the waiter's handlers are in place, so a ^C can
         # neither leave a `started` line with no gh run nor kill the waiter before it records the end (issue #1316).
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+        # The caller's mask is read before anything is blocked: CPython runs pending signal handlers right after the block
+        # call itself, so a ^C that arrived just before it raises from inside that call with the signals already blocked, and
+        # the handler below must still have the mask to restore (adversary review, #1323 item 4).
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
         try:
             cwd = os.getcwd()
         except OSError:

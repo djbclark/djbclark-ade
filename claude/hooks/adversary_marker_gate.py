@@ -335,7 +335,7 @@ def gh_invocation(words):
             skip = False
         elif a.startswith("-"):
             if not pos or (len(pos) == 1 and pos[0] != "api"):     # before the verb: cobra's rule (an endpoint is not a verb)
-                skip = a not in PRE_VERB_SWITCHES and (a.startswith("--") and "=" not in a or len(a) == 2)
+                skip = a not in PRE_VERB_SWITCHES and "=" not in a and (a.startswith("--") or len(a) == 2)
             else:
                 skip = a in GH_VALUE_FLAGS
         else:
