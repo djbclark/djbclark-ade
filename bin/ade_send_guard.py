@@ -53,6 +53,7 @@ DEFAULT_LOG = Path(".local/state/djbclark-ade/send-guard-overrides.jsonl")
 EXIT_REFUSED = 4  # the ADE report class for "blocked"
 EXIT_REDIRECT = 3  # send to the decision's target, not to the one asked for
 MAX_PARENT_HOPS = 8  # a worker's worker's worker ...: further up is no proof
+REGISTERED_SEND_HINT = "use ade-send FULL-UUID --prompt TEXT (or ~/src/djbclark-ade/bin/ade-send)"
 
 
 @dataclass(frozen=True)
@@ -453,7 +454,7 @@ def _registered_legacy_route(target, paseo, env, state_dir, home):
             if route.server_id and route.server_id != fleet.local_server:
                 # Legacy callers still execute the local CLI. Never give them
                 # a remote UUID as though it were a local destination.
-                return Decision(REFUSE, target, "recipient is on a registered remote host; use ade-send",
+                return Decision(REFUSE, target, f"recipient is on a registered remote host; {REGISTERED_SEND_HINT}",
                                 server_id=route.server_id)
             if route.action == REDIRECT:
                 return Decision(REDIRECT, route.target, "verified successor on this daemon")
@@ -476,7 +477,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             if owner is not None:
                 with paseo_client.PaseoClient(env=env, timeout=5).websocket() as ws:
                     if ws.server_info.get("serverId") != owner["server"]:
-                        return Decision(REFUSE, target, "broker owner is on another registered host; use ade-send",
+                        return Decision(REFUSE, target, f"broker owner is on another registered host; {REGISTERED_SEND_HINT}",
                                         server_id=owner["server"])
         else:
             enrolled = coord.message_owner(target)
