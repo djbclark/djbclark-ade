@@ -33,6 +33,36 @@ PreToolUse hook that returns `updatedInput` for the same call and Claude Code ke
 rules' denials still win over both). Agents should still write `gsed` themselves: the rewrite is a safety net, and a client
 without hook rewriting (or a command run outside the hook) still hits BSD `sed`.
 
+**Bare BSD tools and bare `open` are rewritten the same way (2026-12-05, Claude Code, PR 2 of the habits-gate work).** The same
+mechanism now covers two more refusals whose replacement has the same semantics. Rule 3, a GNU-only option on a bare BSD tool
+(`chmod --reference`, `ls --time-style`, `head -n -5`, `date -d`, `cp -t`, `xargs -d`, `find -printf`, `grep -P`, ...): the
+command word of each stage that trips (and the `xargs` word when `xargs`' own option trips) becomes its `g` twin (`gchmod`,
+`gls`, `ghead`, `gdate`, `gcp`, `gxargs`, `gfind`, `ggrep`), because the agent wrote GNU syntax; a stage that does not trip,
+an argument, a quoted word and an explicit `/bin/chmod` are never touched. Rule 6, bare `open` or `/usr/bin/open` (decided
+exactly as before: not after `env -i`): the word becomes the absolute path of `bin/open-clean`, found from the hook's own
+realpath (`<repo>/bin/open-clean`); it takes `open`'s arguments. `plan_fixes` runs the three planners in turn (sed, GNU,
+open) and gives one corrected command; `plan_sed_fix` is unchanged and the other two (`_plan_words`) reuse
+`_mask_literals`, `_array_spans` and the cross-check: the position scan and `_gate_modern_counts` (the gate's own scan) must
+count the same words, and the corrected command must hold none. The corrected command is checked by every other rule: one
+that still trips rule 2, 4, 7, 8, 9, the background rule or the zsh checks is denied for that rule, with "Also use the GNU tool gchmod, not the BSD one" appended. As for `sed`: no `permissionDecision`; Codex, Cursor, a worktree-isolated sub-agent, a `sudo`
+stage or a `PATH=` prefix (the absolute g-tool path is named), a g-tool that is not installed (`brew install coreutils`,
+`findutils` for `gxargs`/`gfind`, `grep` for `ggrep`), an `open-clean` that is not an executable file (the denial names
+`~/src/djbclark-ade/bin/open-clean`), array data, `open() { ...; }`, an ambiguous scan (`$((chmod ...))`) and a command over
+100,000 characters all deny with the exact corrected command, or with "too complex to rewrite" when none could be built.
+`rtk_hook.py` calls the gate's `rewrite_command`, so its `updatedInput` is exactly the gate's (or the command unchanged when the
+gate would deny). Known gap kept: the gate's `xargs` option scan does not know that `-d` takes a value, so in `xargs -d x cp
+--parents a` the `x` is read as the command and only `xargs` is corrected.
+
+**A recursive `grep`/`ggrep` is never rewritten, but the denial carries the exact `rg` command when one can be proven (same
+date).** `rg` skips hidden, gitignored and binary files and uses Rust's regex dialect, so no rewrite is safe; the denial now says
+so (`--hidden --no-ignore` when the search needs them). When every flag has a proven rg meaning, it adds `Corrected command:
+rg ...` for the first grep stage (and a note on the dialect: `\|` and `\(` are literal in rg, no backreferences): `-r`/`-R`/`--recursive`/`-E`
+dropped; `-n -i -l -c -w -v -H -o -F` kept; `-L` becomes `--files-without-match` and `-h` becomes `--no-filename` (rg's own `-L`
+follows symlinks and `-h` is help); `--include=G` becomes `-g 'G'`, `--exclude=G` and `--exclude-dir=D` become `-g '!G'` /
+`-g '!D'`; `fgrep` adds `-F`; plain redirections (`2>&1`, `> file`) pass through. It needs a pattern and at least one path, the
+stage must start with the grep word (no `sudo`, `xargs`, `VAR=x` before it), and any other flag (`-A`, `-e`, `-f`, `-P`, `-s`, `-q`,
+`-I`, `--color`, a separate-word `--include G`, an unquoted expansion in a glob) keeps the generic text.
+
 **GitHub watchers (2026-11-14).** `gh run watch` and `gh pr checks --watch` are denied (found through `timeout`, `bg`,
 `rtk` (also `rtk proxy`), `sudo -u X`, `env -i`/`env -u X`/`env -C DIR`, `nice -n N`/`nice --adjustment N`, quoted and unquoted assignments after `env`/`sudo` and their options, in any order (`env -i "PATH=$PATH" gh ...`, `env -i A=1 "B=$X" gh ...`; a quoted `"VAR=$?"` is not recognised), combined options ending in a value option (`env -iu X`, `sudo -Hu me`), `command -p`, `exec -a NAME`, a redirection glued to the command word (`gh>log run watch 9`), env prefixes (a wrapper option value that is itself named `gh` is handled: the first four `gh` words are each tried as the command; a real `gh` after four decoys named `gh` is not checked), `-R`, `&&`/`;`/subshells, `do`/`then`, backslash-newline, `$(...)` and backtick
 substitutions (also inside double quotes) and the body of `bash -c '...'`; quoted text and heredoc bodies
