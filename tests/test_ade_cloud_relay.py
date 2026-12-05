@@ -100,6 +100,7 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     "see /Users/someone/private",
     "see ~/src/private-repo",
     "ping @codex review please",
+    "ping -@codex or .@codex",
     "password = hunter2hunter2",
     "   \n",
 ])
@@ -124,6 +125,15 @@ def test_send_refuses_foreign_or_malformed_repos(env, repo):
     msg = tmp_path / "m.md"
     msg.write_text("hi\n")
     r = relay(e, "send", "--pr", "1", "--repo", repo, "--from", SENDER, "--file", str(msg))
+    assert r.returncode == 2 and not log.exists()
+
+
+def test_env_owner_override_never_admits_gated_upstream_owners(env):
+    tmp_path, log, _, _, e = env
+    msg = tmp_path / "m.md"
+    msg.write_text("hi\n")
+    e2 = {**e, "ADE_CLOUD_RELAY_OWNERS": "cfengine,NorthernTechHQ"}
+    r = relay(e2, "send", "--pr", "1", "--repo", "cfengine/core", "--from", SENDER, "--file", str(msg))
     assert r.returncode == 2 and not log.exists()
 
 

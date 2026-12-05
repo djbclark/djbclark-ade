@@ -37,7 +37,8 @@ result is data, provenance is always "cloud/GitHub-comment", and an ack is deliv
 operator approval or a verdict.
 
 exit codes: 0 sent / ack found; 2 usage, preflight or refusal (nothing posted; unknown msg id); 3 `gh` failed
-(its stderr is shown); 4 wait-ack timed out with no ack (not delivery proof: re-send or climb the ladder).
+(its stderr is shown), or the comment WAS posted but its record could not be saved (JSON `ok: false` with
+`msg_id` and `url`: do not re-send, read the thread); 4 wait-ack timed out with no ack (not delivery proof: re-send or climb the ladder).
 """
 import argparse
 import json
@@ -69,7 +70,8 @@ DEFAULT_ACK_FROM = ("djbclark",)  # who may write the ack: the cloud agent posts
 COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 HTML_BLOCKS = re.compile(r"<!--.*?-->|<pre\b.*?</pre>", re.DOTALL | re.IGNORECASE)
-MENTION = re.compile(r"(?<![\w`@/.-])@[A-Za-z0-9][A-Za-z0-9-]*")
+MENTION = re.compile(r"(?<![\w`])@+[A-Za-z0-9][A-Za-z0-9-]*")  # GitHub mentions after any non-word character
+GATED_OWNERS = ("cfengine", "northerntechhq")  # claude/hooks/upstream_review_gate.py: never admitted, even by env
 # Best effort against accidents, not a guarantee; the gh shim stays the backstop for markers.
 SECRET = re.compile(
     r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
@@ -91,7 +93,8 @@ def state_dir() -> Path:
 
 def allowed_owners():
     env = os.environ.get("ADE_CLOUD_RELAY_OWNERS")
-    return tuple(x.strip().lower() for x in env.split(",") if x.strip()) if env else DEFAULT_OWNERS
+    owners = tuple(x.strip().lower() for x in env.split(",") if x.strip()) if env else DEFAULT_OWNERS
+    return tuple(o for o in owners if o not in GATED_OWNERS)
 
 
 def out(obj) -> None:
@@ -245,11 +248,15 @@ def find_ack(comments, want: str, after_id, ack_from=DEFAULT_ACK_FROM):
             continue
         if body.lstrip().startswith(f"<!-- {HEADER}"):
             continue  # our own relay comments never ack themselves
+        if want not in body:
+            continue  # cheap test first: outsider comments never reach the regexes in strip_code
+        is_allowed = (c.get("login") or "").lower() in allowed and c.get("type") == "User"
+        if not is_allowed:
+            ignored.append({"id": cid, "login": c.get("login"), "type": c.get("type")})
+            continue
         if not any(line.strip() == want for line in strip_code(body)):  # strip_code dropped 4+ space lines
             continue
-        if (c.get("login") or "").lower() in allowed and c.get("type") == "User":
-            return c, ignored
-        ignored.append({"id": cid, "login": c.get("login"), "type": c.get("type")})
+        return c, ignored
     return None, ignored
 
 
