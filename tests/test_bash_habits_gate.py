@@ -2228,9 +2228,9 @@ def test_open_without_an_executable_open_clean_denies_with_the_home_path(gtools_
     ("grep -rnw -- foo src", "rg -nw -- foo src"),
     ("grep --recursive --include='*.py' foo src", "rg -g '*.py' foo src"),
     ("grep -rn --include=*.py foo src", "rg -n -g '*.py' foo src"),
-    ("grep -rn --exclude-dir=node_modules foo .", "rg -n -g '!node_modules' foo ."),
+    ("grep -rn --exclude-dir=node_modules foo .", "rg -n -g '!node_modules/' foo ."),         # directory-only: a FILE of that name is still searched
     ("grep -r --exclude='*.log' foo .", "rg -g '!*.log' foo ."),
-    ("grep -r --exclude-dir=\"a b\" foo .", "rg -g '!a b' foo ."),
+    ("grep -r --exclude-dir=\"a b\" foo .", "rg -g '!a b/' foo ."),
     ("ggrep -rL foo src", "rg --files-without-match foo src"),        # grep -L is files-without-match; rg -L means --follow
     ("grep -rh foo src", "rg --no-filename foo src"),                  # grep -h is no-filename; rg -h is help
     ("grep -rnH foo src", "rg -nH foo src"),
@@ -2394,7 +2394,9 @@ def test_open_clean_path_that_needs_quoting_is_not_written_into_the_command(gtoo
     (tmp_path / "my repo" / "bin" / "open-clean").write_text("#!/bin/sh\n")
     (tmp_path / "my repo" / "bin" / "open-clean").chmod(0o755)
     out = hook_result(run_hook("open -a Foo", without_oc_override(gtools_path["with"]), hook=copy))
-    assert isinstance(out, str) and "Re-run this corrected command: ~/src/djbclark-ade/bin/open-clean -a Foo" in out
+    quoted = "'" + str(tmp_path / "my repo" / "bin" / "open-clean") + "'"          # the executable that was found, quoted as one word
+    assert isinstance(out, str) and f"Re-run this corrected command: {quoted} -a Foo" in out and "needs quoting" in out
+    assert "Re-run this corrected command: ~/src/djbclark-ade" not in out
 
 
 def test_rg_hint_failure_never_changes_the_verdict(monkeypatch):
@@ -2683,10 +2685,24 @@ def test_a_second_scan_after_the_deadline_passed_is_denied(monkeypatch, gtools_p
     assert gate.rewrite_command("chmod --reference=a b") is None                # budget spent: no rewrite
 
 
-def test_the_hook_main_passes_one_deadline_through(monkeypatch, gtools_path):
-    r = run_hook("chmod --reference=a b", dict(gtools_path["with"], BASH_HABITS_GATE_BUDGET="30"))
-    out = hook_result(r)
-    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gchmod --reference=a b"
+def test_the_hook_main_passes_one_deadline_through(monkeypatch, gtools_path, capsys):
+    """In-process `main`: both scans of one run get the same non-None deadline, and the plan is made once."""
+    import io
+    gate = _load_gate()
+    for key in (G_DIR_ENV, OC_ENV):
+        monkeypatch.setenv(key, gtools_path["with"][key])
+    seen, plans = [], []
+    real_check, real_plan = gate.check_within_budget, gate.plan_fixes
+    monkeypatch.setattr(gate, "check_within_budget", lambda cmd, deadline=None: (seen.append(deadline), real_check(cmd, deadline))[1])
+    monkeypatch.setattr(gate, "plan_fixes", lambda cmd: (plans.append(cmd), real_plan(cmd))[1])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "chmod --reference=a b"}})))
+    monkeypatch.setattr(sys, "argv", ["bash_habits_gate.py", "--claude"])
+    with pytest.raises(SystemExit):
+        gate.main()
+    out = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert out["updatedInput"]["command"] == "gchmod --reference=a b"
+    assert len(seen) == 2 and seen[0] is not None and seen[0] == seen[1], seen
+    assert plans == ["chmod --reference=a b"], plans                      # planned once, not again for the note
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2747,3 +2763,121 @@ def test_test_hooks_are_honoured_only_under_pytest(gtools_path):
 def test_a_glued_brace_option_is_no_longer_ambiguous_and_the_inner_tool_is_rewritten(gtools_path):
     out = rewritten("ls | xargs -I{} head -n -1 {}", gtools_path["with"])          # was "too complex": the stage split at the brace
     assert isinstance(out, dict) and out["updatedInput"]["command"] == "ls | xargs -I{} ghead -n -1 {}", out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# PR 1299 review threads (round 12)
+# ---------------------------------------------------------------------------------------------------------------------
+@pytest.fixture
+def spaced_gtools(tmp_path):
+    d = tmp_path / "Local Tools" / "bin"
+    d.mkdir(parents=True)
+    for tool in G_TOOLS:
+        (d / f"g{tool}").write_text("#!/bin/sh\nexit 0\n")
+        (d / f"g{tool}").chmod(0o755)
+    return {"env": dict(os.environ, **{G_DIR_ENV: str(d), OC_ENV: OPEN_CLEAN}), "dir": str(d)}
+
+
+@pytest.mark.parametrize("command, tool, tail", [
+    ("PATH=/x; date -d yesterday", "gdate", "-d yesterday"),
+    ("export PATH=/x; sed -n 1p f", "gsed", "-n 1p f"),
+    ("sudo date -d yesterday", "gdate", "-d yesterday"),
+])
+def test_an_absolute_g_tool_path_with_a_space_is_quoted_as_one_word(command, tool, tail, spaced_gtools):
+    out = rewritten(command, spaced_gtools["env"])
+    assert isinstance(out, str) and f"'{spaced_gtools['dir']}/{tool}' {tail}" in out, out
+
+
+@pytest.mark.parametrize("command", [
+    "export 'PATH=/usr/bin:/bin'; date -d yesterday",
+    'export "PATH=/usr/bin:/bin"; date -d yesterday',
+    "typeset -x 'PATH=/x'; date -d yesterday",
+    "env 'PATH=/x' true; date -d yesterday",
+    "export 'PATH=/usr/bin:/bin'; sed -n 1p f",
+])
+def test_a_quoted_path_assignment_operand_denies_the_rewrite(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "NOTHING in this command ran" in out and gtools_path["dir"] + "/g" in out, out
+
+
+def test_quoted_prose_that_mentions_path_is_not_a_path_change(gtools_path):
+    for command in ("echo 'PATH=x'; date -d x", "echo \"export 'PATH=x'\"; date -d x", "printf '%s' 'PATH=/x' > f; date -d x"):
+        out = rewritten(command, gtools_path["with"])
+        assert isinstance(out, dict) and out["updatedInput"]["command"].endswith("gdate -d x"), (command, out)
+
+
+@pytest.mark.parametrize("command", [
+    "ls --time-style=long-iso 2>&1 -lG .",
+    "ls --time-style=long-iso >&2 -lG .",
+    "ls --time-style=long-iso &>/dev/null -lG .",
+])
+def test_ls_g_after_a_file_descriptor_redirection_is_still_seen(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "BSD `ls -G`" in out, out
+
+
+def test_ls_scan_still_stops_at_a_real_pipe_after_a_redirection(gtools_path):
+    out = rewritten("ls --time-style=long-iso -l 2>&1 | grep -G x", gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gls --time-style=long-iso -l 2>&1 | grep -G x"
+
+
+@pytest.mark.parametrize("command", [
+    "xargs -J % -d , printf '%s\\n' %",
+    "xargs -t -J % -d , echo %",
+    "xargs -R 2 -d , echo",
+    "xargs -S 100 -d , echo",
+])
+def test_xargs_options_gnu_lacks_are_never_auto_rewritten_to_gxargs(command, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    assert isinstance(out, str) and "too complex to rewrite" in out and "Re-run this corrected command" not in out, out
+
+
+def test_xargs_options_gnu_has_are_still_rewritten(gtools_path):
+    out = rewritten("xargs -E END -d , echo", gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "gxargs -E END -d , echo"
+
+
+def test_oversized_command_is_rejected_before_any_rewrite_scan(monkeypatch):
+    gate = _load_gate()
+    big = "sed -n 1p f; " + "x" * gate.SED_REWRITE_MAX
+
+    def boom(*a, **k):
+        raise AssertionError("scanned an oversized command")
+
+    for name in ("_mask_literals", "_gate_modern_counts", "_gate_sed_count"):
+        monkeypatch.setattr(gate, name, boom)
+    assert gate.plan_fixes(big).command is None
+    reason, _, rewritten_cmd = gate._resolve_fixes(big, gate.SED_REASON, None, True)
+    assert rewritten_cmd is None and "too complex to rewrite" in reason
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("gtimeout 5 gxargs --max-arg=1 open .", None),
+    ("timeout 5 xargs --max-arg=1 open .", None),
+    ("gtimeout 5 gxargs --max-args=1 open .", f"gtimeout 5 gxargs --max-args=1 {OPEN_CLEAN} ."),
+])
+def test_the_unknown_xargs_option_check_reads_through_timeout_wrappers(command, expected, gtools_path):
+    out = rewritten(command, gtools_path["with"])
+    if expected is None:
+        assert isinstance(out, str) and "too complex to rewrite" in out, out
+    else:
+        assert isinstance(out, dict) and out["updatedInput"]["command"] == expected, out
+
+
+def test_xargs_behind_a_timeout_wrapper_has_its_gnu_options_seen(gtools_path):
+    out = rewritten("timeout 5 xargs -d , echo", gtools_path["with"])
+    assert isinstance(out, dict) and out["updatedInput"]["command"] == "timeout 5 gxargs -d , echo", out
+
+
+@pytest.mark.parametrize("command, corrected", [
+    ("ggrep -r --exclude-dir=cache needle src", "rg -g '!cache/' needle src"),         # a FILE named cache is still searched
+    ("ggrep -r --exclude=cache needle src", "rg -g '!cache' needle src"),               # --exclude is for files
+    ("ggrep -r --exclude-dir=a/b needle src", None),                                    # grep and rg read a slash differently
+    ("ggrep -r --exclude-dir='*.d' needle src", "rg -g '!*.d/' needle src"),
+])
+def test_rg_hint_exclude_dir_is_directory_only(command, corrected):
+    reason = run(command)["permissionDecisionReason"]
+    if corrected is None:
+        assert "Corrected grep stage" not in reason
+    else:
+        assert "Corrected grep stage: " + corrected + " " in reason

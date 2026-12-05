@@ -73,6 +73,7 @@ Escape hatch for the operator: BASH_HABITS_GATE_OFF=1.
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -129,6 +130,20 @@ XARGS_KNOWN_LONG = frozenset({
 def _xargs_takes_value(a: str) -> bool:
     """True when the xargs option word `a` takes the NEXT word as its value."""
     return a in XARGS_ARG or a in XARGS_LONG_ARG or bool(XARGS_NOARG_CLUSTER.fullmatch(a))
+
+
+def _xargs_bsd_only(xa: list[str]) -> bool:
+    """True when an option word before the command of an `xargs` (the words after `xargs`) is one only BSD xargs has (`-J`,
+    `-R`, `-S`, alone or last in a cluster of no-value flags such as `-tJ`): GNU findutils has none of them."""
+    i = 0
+    while i < len(xa):
+        a = xa[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            return False
+        if re.match(r"-[0oprtxv]*[JRS]", a):
+            return True
+        i += 2 if _xargs_takes_value(a) else 1
+    return False
 
 
 def _xargs_resolved(xa: list[str]) -> bool:
@@ -516,6 +531,11 @@ def xargs_args(stage: str, names: tuple = ("xargs",)) -> list[str]:
             w = w[1:]
             while w and w[0].startswith("-"):
                 w = w[1:]
+        elif w[0] in ("timeout", "gtimeout"):            # as command_word reads past them: options, then the duration
+            w = w[1:]
+            while w and w[0].startswith("-"):
+                w = w[1:]
+            w = w[1:]
         else:
             return w[1:] if w[0] in names else []
     return []
@@ -1755,7 +1775,7 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     mask = _mask_literals(cmd)
     if mask is None:
         return None, False
-    gsed = _which("gsed") or "gsed"
+    gsed = shlex.quote(_which("gsed") or "gsed")                # one shell word, even for a path with a space
     arrays = _array_spans(mask)
     edits: list[tuple[int, int, str]] = []
     safe, base = True, 0
@@ -1781,7 +1801,7 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
                 before -= 1
             if mask[after:after + 1] == "(" or mask[max(before - 2, 0):before] == "=(":
                 return None, False                       # `sed() { ...; }` and `x=(sed a)`: a name or data, not a command
-            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]) or PATH_CHANGE.search(mask[:lo]):
+            if re.search(r"(?:^|\s)sudo(?=\s)", " " + stage[:found.start()]) or _path_changed(cmd, mask, lo):
                 edits.append((lo, hi, gsed))             # root's PATH, or a PATH changed earlier: the absolute path, for the agent to re-run
                 safe = False
             else:
@@ -1818,6 +1838,9 @@ def plan_sed_fix(cmd: str) -> tuple[str | None, bool]:
     return fixed, safe
 
 
+# a quoted assignment operand: `export 'PATH=/x'` (the mask hides it from PATH_CHANGE, which reads the masked text)
+PATH_EXPORT_WORD = re.compile(r"\b(?:export|typeset|declare|readonly|env)\b")
+PATH_QUOTED_OPERAND = re.compile(r"""\s+(?:-\S+\s+)*["']\s*(?:PATH|path)\s*\+?=""")
 G_BREW = {"xargs": "findutils", "find": "findutils", "grep": "grep"}      # every other g-tool in the table is coreutils
 G_DIR_ENV = "BASH_HABITS_GATE_G_TOOLS_DIR"      # test hook: the one directory the g-tools are looked up in (explicit paths: PATH stays whole)
 OPEN_CLEAN_ENV = "BASH_HABITS_GATE_OPEN_CLEAN"  # test hook: replaces the open-clean path derived from this file's realpath
@@ -1850,6 +1873,14 @@ def _test_hook(name: str) -> str | None:
     into the hook's): a stray variable in a real session changes nothing, so the hook cannot point the gate at another g-tool
     directory or `open-clean` outside a test."""
     return os.environ.get(name) if "PYTEST_CURRENT_TEST" in os.environ else None
+
+
+def _path_changed(cmd: str, mask: str, lo: int) -> bool:
+    """True when PATH may be changed anywhere before offset `lo`: in the masked text, or as a quoted operand of `export` & co."""
+    if PATH_CHANGE.search(mask[:lo]):
+        return True
+    # the keyword is found in the masked text (so `echo "export 'PATH=x'"` is prose), its quoted operand in the raw text
+    return any(PATH_QUOTED_OPERAND.match(cmd, m.end()) for m in PATH_EXPORT_WORD.finditer(mask[:lo]))
 
 
 def _which(name: str) -> str | None:
@@ -1895,14 +1926,17 @@ def _stage_word(stage: str, targets: tuple, accept):
     return None
 
 
-def _open_clean_word() -> tuple[str, bool]:
-    """(word to run instead of `open`, whether it is the real executable): bin/open-clean found from this file's realpath
-    (the hook is symlinked into ~/.claude/hooks), else the home-checkout path for the agent to run."""
+def _open_clean_word() -> tuple[str, bool, str]:
+    """(word to run instead of `open`, whether it is written into the command, note for the denial when it is not): bin/open-clean
+    found from this file's realpath (the hook is symlinked into ~/.claude/hooks); a path that needs quoting is shown quoted and
+    left for the agent to run; the home-checkout path only when no executable was found."""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
     path = _test_hook(OPEN_CLEAN_ENV) or os.path.join(root, "bin", "open-clean")
-    if os.path.isfile(path) and os.access(path, os.X_OK) and re.fullmatch(r"[\w./@+-]+", path):
-        return path, True
-    return OPEN_CLEAN_HOME, False
+    if os.path.isfile(path) and os.access(path, os.X_OK):
+        if re.fullmatch(r"[\w./@+-]+", path):
+            return path, True, ""
+        return shlex.quote(path), False, f" (`bin/open-clean` is at a path that needs quoting, so the gate does not write it into the command: run {shlex.quote(path)}.)"
+    return OPEN_CLEAN_HOME, False, f" (`bin/open-clean` is not an executable file next to this hook: run `{OPEN_CLEAN_HOME}`.)"
 
 
 LS_LITERAL = re.compile(r"[\w./,:=+@%^~-]+")
@@ -1913,7 +1947,7 @@ def _ls_may_have_bsd_g(raw: str, masked: str) -> bool:
     (colour; GNU's `-G` means "no group"): an option-looking word with a `G`, or any word that is not plainly literal (a quote,
     `$`, backslash, glob or backtick could spell one). Only the words up to the next `;`, `&&`, `||` or pipe count; after `--`
     and in redirections nothing does."""
-    stop = re.search(r"&&|\|\||\|&|[;&|\n]", masked)
+    stop = re.search(r"&&|\|\||\|&|[;|\n]|(?<![<>])&(?!>)", masked)         # `2>&1`, `>&2` and `&>f` are redirections, not stage ends
     for word in (raw[:stop.start()] if stop else raw).split():
         if word == "--":
             return False
@@ -1952,6 +1986,8 @@ def _plan_words(cmd: str, kind: str):
                 found.append((_stage_word(stage, (tool,), lambda pre, word: command_word(pre + " " + word)[0] == word), tool))
             xa = xargs_args(stage)
             if xa and gnu_only("xargs", xa):
+                if _xargs_bsd_only(xa):
+                    return None                              # `-J`, `-R`, `-S` exist only in BSD xargs: gxargs would fail on them
                 # no accept test: an `xargs` option that trips means the stage's first `xargs` word is the one `xargs_args` read
                 found.append((_stage_word(stage, ("xargs",), lambda pre, word: True), "xargs"))
         for w, tool in found:
@@ -1971,15 +2007,15 @@ def _plan_words(cmd: str, kind: str):
             prefix = stage[:w.start()]
             root = bool(SUDO_PREFIX.search(" " + prefix))
             if kind == "open":
-                text, real = _open_clean_word()
+                text, real, why = _open_clean_word()
                 if not real:
-                    missing.append(f" (`bin/open-clean` is not an executable file next to this hook: run `{OPEN_CLEAN_HOME}`.)")
+                    missing.append(why)
                 names["`open-clean`"] = notes[f"bare `open` to `{text}` (`open` hands your environment to the app it starts)"] = 1
             else:
                 g = "g" + tool
                 found_g = _which(g)
-                absolute = root or bool(PATH_CHANGE.search(mask[:lo]))   # root's PATH has no Homebrew; an earlier PATH change may not either
-                text = (found_g or g) if absolute else g
+                absolute = root or _path_changed(cmd, mask, lo)   # root's PATH has no Homebrew; an earlier PATH change may not either
+                text = shlex.quote(found_g or g) if absolute else g
                 if not found_g:
                     missing.append(f" (`{g}` is not on PATH: `brew install {G_BREW.get(tool, 'coreutils')}`.)")
                 if absolute:
@@ -2007,6 +2043,8 @@ def plan_fixes(cmd: str) -> Fix:
     rule 3 (GNU-only option on a bare BSD tool -> that tool's `g` twin) and rule 6 (bare `open` -> bin/open-clean). Each
     planner works on the output of the one before and cross-checks its own positions against the gate's scan. Rule 4
     (recursive grep) is never rewritten: `rg` skips hidden, ignored and binary files and reads another regex dialect."""
+    if len(cmd) > SED_REWRITE_MAX:
+        return Fix(None, False, (), (), (), ())          # bounded work: an oversized command is denied, never scanned for a rewrite
     fixed, safe, missing, notes, names, also = cmd, True, [], [], [], []
     mask = _mask_literals(cmd)
     for a, b in (_mask_stages(mask) if mask is not None else ()):
@@ -2122,8 +2160,10 @@ def _rg_equivalent(cmd: str) -> str | None:
                     continue
                 if eq and name in ("include", "exclude", "exclude-dir"):
                     glob = _rg_glob(r[len(prefix):], name != "include")
-                    if glob is None:
-                        return None
+                    if glob is None or (name == "exclude-dir" and "/" in glob[1:-1]):
+                        return None                          # grep matches a slash pattern against the name only; rg reads it as a path
+                    if name == "exclude-dir":
+                        glob = glob[:-1] + "/'"              # `!D/` skips directories only: grep still searches a FILE named D
                     flags += ["-g", glob]
                     continue
                 return None
@@ -2378,15 +2418,16 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
     return (None, None) if kind == "skip" else (reason, warn)
 
 
-def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool,
-                   deadline: float | None = None) -> tuple[str | None, str | None, str | None]:
+def _resolve_fixes(cmd: str, reason: str, warn: str | None, rewrite: bool, deadline: float | None = None,
+                   plan: Fix | None = None) -> tuple[str | None, str | None, str | None]:
     """(deny reason, warning, rewritten command) once rule 1, 3 or 6 fired first. A rewrite needs a client that accepts one
     (`rewrite`), every tool the corrected command names installed, a safe corrected command (`plan_fixes`) and no OTHER rule
     tripping on that command: the corrected command is checked afresh, so a denial the fixed stage had hidden still wins.
     Every other case denies, with the corrected command line in the message when one could be built."""
-    plan = plan_fixes(cmd)
+    plan = plan or plan_fixes(cmd)
     if plan.command is None:
-        hint = ("replace each command-position `sed` yourself" if reason == SED_REASON and not any(_gate_modern_counts(cmd))
+        hint = ("replace each command-position `sed` yourself" if reason == SED_REASON and len(cmd) <= SED_REWRITE_MAX
+                and not any(_gate_modern_counts(cmd))
                 else "apply the fix to each command yourself, as the message above says")
         return reason + f" (This command is too complex to rewrite with certainty: {hint}.)", warn, None
     other, other_warn = check_within_budget(plan.command, deadline)
@@ -2434,12 +2475,12 @@ def main() -> None:
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
         isolated = "/.claude/worktrees/" in str(data.get("cwd") or "") + "/"
+        plan = plan_fixes(cmd)
         reason, warn, rewritten = _resolve_fixes(cmd, reason, warn, rewrite=(mode == "--claude" and data.get("tool_name") == "Bash"
-                                                                                and not isolated), deadline=deadline)
+                                                                                and not isolated), deadline=deadline, plan=plan)
     if rewritten is not None:
         tool_input = dict(data.get("tool_input") or {})
         tool_input["command"] = rewritten
-        plan = plan_fixes(cmd)
         note = (warn + " " if warn else "") + (
             "The habits gate rewrote " + ", ".join(plan.notes) + "; the command now running is: "
             + (rewritten if len(rewritten) <= 600 else rewritten[:600] + " ...")
