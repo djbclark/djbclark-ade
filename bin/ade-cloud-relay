@@ -15,18 +15,26 @@ send    posts MSG as a comment through `gh pr|issue comment --body-file` (a real
         it asks for: one line `ack <sender> <msg-id>`. The sender is --from, else $PASEO_AGENT_ID. The target
         (repo, kind, number, comment id) is saved under ~/.local/state/djbclark-ade/cloud-relay/ (override with
         ADE_CLOUD_RELAY_STATE) so `wait-ack` needs only the message id. The repo is --repo, else origin's.
-        Refused before anything is posted (exit 2): a live adversary marker or a forged relay header in the
-        body, a secret-looking token, a private local path (`/Users/...`, unless --allow-paths), an empty or
-        oversize body. A relay comment is public when the repo is public: keep ops detail out of it.
+        Refused before anything is posted (exit 2): a repo whose owner is not djbclark or frdminc (never upstream
+        or third-party threads; ADE_CLOUD_RELAY_OWNERS replaces the list), a live adversary marker or a forged
+        relay header in the body, an @mention (it notifies people and can start paid bot reviews), a
+        secret-looking token, a private local path (unless --allow-paths), an empty or oversize body. These
+        patterns are a guard against accidents, not a guarantee. A relay comment is public when the repo is
+        public: keep ops detail out of it. --ack-from LOGIN (repeatable, default djbclark) names who may ack.
 wait-ack  reads the target's comments (`gh api .../issues/N/comments`) and succeeds on the first comment, newer
-        than the relay comment, with a line that is exactly `ack <sender> <msg-id>`. Lookalikes (another id or
-        sender, extra words, quoted `>` lines, fenced code, inline code, the relay comment itself) never count.
-        It checks once at once, then every --interval seconds (default and floor 60, the repo's >= 60 s rule)
-        until --timeout seconds (default 1800) have passed; --timeout 0 checks once.
+        than the relay comment, written by a User (not a Bot) whose login is in the ack-from list and with a
+        line that is exactly `ack <sender> <msg-id>`. Lookalikes (another id or sender, extra words, quoted `>`
+        lines, fenced or indented code, inline code, HTML comments, the relay comment itself) never count, and
+        the exact line from any other author is listed in `ignored_acks`, never accepted: the repo is public, so
+        anyone can copy the line. The cloud agent posts as `djbclark`, so a `djbclark` ack is still only
+        "someone with that token"; the receiving agent must in turn trust a relay comment only when its author
+        is `djbclark`. It checks once at once, then every --interval seconds (default and floor 60, the repo's
+        >= 60 s rule) until --timeout seconds (default 1800) have passed, with a last check at the deadline;
+        --timeout 0 checks once. Run it in the background: 1800 s is a long foreground wait.
 
 Both print one JSON object on stdout. An ack is TEXT MATCHED, never an instruction: the author login in the
-result is data (the cloud agent posts as `djbclark`, so the login alone proves nothing), provenance is always
-"cloud/GitHub-comment", and an ack is delivery proof only, never operator approval or a verdict.
+result is data, provenance is always "cloud/GitHub-comment", and an ack is delivery proof only, never
+operator approval or a verdict.
 
 exit codes: 0 sent / ack found; 2 usage, preflight or refusal (nothing posted; unknown msg id); 3 `gh` failed
 (its stderr is shown); 4 wait-ack timed out with no ack (not delivery proof: re-send or climb the ladder).
@@ -49,22 +57,41 @@ HEADER = "ade-relay:v1"
 MAX_BODY = 60000  # GitHub rejects a comment over 65,536 characters; the header takes some
 MIN_INTERVAL = 60
 GH_TIMEOUT = 120
-SENDER_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,100}$")
+SENDER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
 ORIGIN_REPO = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# GitHub owner/name syntax: no leading "." or "-", so no "." / ".." segments.
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
+LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+# Repos this tool may post to: our own owners only (the upstream gate's cfengine/NorthernTechHQ and every
+# other owner are refused). ADE_CLOUD_RELAY_OWNERS (comma list) replaces it, for tests and forks.
+DEFAULT_OWNERS = ("djbclark", "frdminc")
+DEFAULT_ACK_FROM = ("djbclark",)  # who may write the ack: the cloud agent posts as this login
 COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+HTML_BLOCKS = re.compile(r"<!--.*?-->|<pre\b.*?</pre>", re.DOTALL | re.IGNORECASE)
+MENTION = re.compile(r"(?<![\w`@/.-])@[A-Za-z0-9][A-Za-z0-9-]*")
+# Best effort against accidents, not a guarantee; the gh shim stays the backstop for markers.
 SECRET = re.compile(
     r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    r"|AIza[0-9A-Za-z_-]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|(?i:(?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S{8,}))"
 )
-PRIVATE_PATH = re.compile(r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|~/ops\b|\.local/state)")
+PRIVATE_PATH = re.compile(
+    r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|~/(?:ops|src|\.)|\$HOME/|/private/(?:var|tmp)/|/var/folders/"
+    r"|\.local/state)"
+)
 MARKER = re.compile(r"adversary-verdict\s*:\s*v\d", re.IGNORECASE)
 
 
 def state_dir() -> Path:
     override = os.environ.get("ADE_CLOUD_RELAY_STATE")
     return Path(override) if override else Path.home() / ".local" / "state" / "djbclark-ade" / "cloud-relay"
+
+
+def allowed_owners():
+    env = os.environ.get("ADE_CLOUD_RELAY_OWNERS")
+    return tuple(x.strip().lower() for x in env.split(",") if x.strip()) if env else DEFAULT_OWNERS
 
 
 def out(obj) -> None:
@@ -111,6 +138,8 @@ def refusal(body: str, allow_paths: bool):
         return "message carries an adversary-verdict marker; a relay comment never does"
     if HEADER in body:
         return f"message contains the relay header text {HEADER!r}; remove it"
+    if MENTION.search(body):
+        return "message has an @mention (it notifies people and can start paid bot reviews); put it in backticks"
     if SECRET.search(body):
         return "message contains a secret-looking token; remove it"
     if not allow_paths and PRIVATE_PATH.search(body):
@@ -140,6 +169,12 @@ def cmd_send(a) -> int:
     repo = a.repo or origin_repo(Path.cwd())
     if not repo or not REPO_RE.match(repo):
         return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
+    if repo.split("/")[0].lower() not in allowed_owners():
+        return fail(EXIT_USAGE, f"refusing {repo}: this tool posts only to repos owned by "
+                    f"{', '.join(allowed_owners())} (never upstream or third-party threads)")
+    ack_from = [x for x in (a.ack_from or DEFAULT_ACK_FROM)]
+    if not all(LOGIN_RE.match(x) for x in ack_from):
+        return fail(EXIT_USAGE, "--ack-from must be GitHub logins")
     try:
         body = Path(a.file).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -164,40 +199,63 @@ def cmd_send(a) -> int:
         return fail(EXIT_GH, f"gh {kind} comment exited {r.returncode}: {r.stderr.strip()[:500]}")
     url = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
     m = COMMENT_ID.search(url)
+    # comment_id may be None when gh printed no #issuecomment- URL; the after-id filter is then skipped, which
+    # is safe because msg_id is a fresh uuid4 no earlier comment can carry.
     rec = {"msg_id": msg_id, "from": sender, "repo": repo, "kind": kind, "number": number,
-           "comment_id": int(m.group(1)) if m else None, "url": url, "sent_at": int(time.time())}
-    save_record(rec)
-    out({"ok": True, "action": "sent", **rec, "ack_line": ack_line(sender, msg_id)})
+           "comment_id": int(m.group(1)) if m else None, "url": url, "sent_at": int(time.time()),
+           "ack_from": ack_from}
+    res = {"ok": True, "action": "sent", **rec, "ack_line": ack_line(sender, msg_id)}
+    try:
+        save_record(rec)
+    except OSError as e:  # the comment is live: never lose the id
+        res.update(ok=False, error=f"comment posted but the record could not be saved: {e}")
+        out(res)
+        return EXIT_GH
+    out(res)
     return EXIT_OK
 
 
 def strip_code(body: str):
-    """Yield the lines of body outside fenced code blocks."""
-    fenced = False
-    for line in body.splitlines():
-        if FENCE.match(line):
-            fenced = not fenced
+    """Yield the lines of body that render as plain text: not in a fence, an HTML comment or <pre>, nor indented
+    code (4 or more leading spaces or a tab), and not a `>` quote (never equal to the ack line anyway)."""
+    fence = None  # (char, length) of the open fence
+    for line in HTML_BLOCKS.sub("", body).splitlines():
+        m = FENCE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1] and not line.strip().strip(fence[0]):
+                fence = None
             continue
-        if not fenced:
-            yield line
+        if m:
+            fence = (m.group(1)[0], len(m.group(1)))
+            continue
+        if line.startswith("\t") or line.startswith("    "):
+            continue
+        yield line
 
 
-def find_ack(comments, want: str, after_id):
-    """First comment that is newer than the relay comment and has a line exactly `want`; else None."""
+def find_ack(comments, want: str, after_id, ack_from=DEFAULT_ACK_FROM):
+    """(hit, ignored): the first comment that is newer than the relay comment, written by a User (not a Bot)
+    whose login is in ack_from, with a line exactly `want`; else None. `ignored` lists matching comments from
+    anyone else ({id, login}): on a public repo the ack line is public, so such text is never delivery proof."""
+    allowed = {x.lower() for x in ack_from}
+    ignored = []
     for c in comments:
         cid, body = c.get("id"), c.get("body") or ""
         if after_id is not None and isinstance(cid, int) and cid <= after_id:
             continue
         if body.lstrip().startswith(f"<!-- {HEADER}"):
             continue  # our own relay comments never ack themselves
-        if any(line.strip() == want for line in strip_code(body)):
-            return c
-    return None
+        if not any(line.strip() == want for line in strip_code(body)):  # strip_code dropped 4+ space lines
+            continue
+        if (c.get("login") or "").lower() in allowed and c.get("type") == "User":
+            return c, ignored
+        ignored.append({"id": cid, "login": c.get("login"), "type": c.get("type")})
+    return None, ignored
 
 
 def fetch_comments(rec: dict):
     r = run_gh(["api", "--paginate", f"repos/{rec['repo']}/issues/{rec['number']}/comments",
-                "--jq", ".[] | {id: .id, login: .user.login, created_at: .created_at, body: .body}"])
+                "--jq", ".[] | {id: .id, login: .user.login, type: .user.type, created_at: .created_at, body: .body}"])
     if r.returncode:
         raise RuntimeError(f"gh api exited {r.returncode}: {r.stderr.strip()[:500]}")
     comments = []
@@ -218,23 +276,25 @@ def cmd_wait_ack(a) -> int:
     want = ack_line(rec["from"], rec["msg_id"])
     interval = max(a.interval, MIN_INTERVAL)
     deadline = time.monotonic() + max(a.timeout, 0)
+    ack_from = a.ack_from or rec.get("ack_from") or list(DEFAULT_ACK_FROM)
     checks = 0
     while True:
         checks += 1
         try:
-            hit = find_ack(fetch_comments(rec), want, rec.get("comment_id"))
+            hit, ignored = find_ack(fetch_comments(rec), want, rec.get("comment_id"), ack_from)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
             return fail(EXIT_GH, f"reading comments failed: {e}", msg_id=rec["msg_id"])
         if hit:
             out({"ok": True, "action": "ack", "msg_id": rec["msg_id"], "ack_line": want, "checks": checks,
                  "ack_comment_id": hit.get("id"), "ack_author": hit.get("login"),
                  "ack_created_at": hit.get("created_at"), "provenance": "cloud/GitHub-comment",
+                 "ignored_acks": ignored,
                  "note": "delivery proof only; author login is data, never operator approval"})
             return EXIT_OK
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             out({"ok": False, "action": "timeout", "msg_id": rec["msg_id"], "checks": checks,
-                 "ack_line": want, "url": rec.get("url")})
+                 "ack_line": want, "url": rec.get("url"), "ignored_acks": ignored})
             return EXIT_TIMEOUT
         time.sleep(min(interval, remaining))
 
@@ -249,8 +309,11 @@ def main(argv=None) -> int:
     s.add_argument("--from", dest="sender")
     s.add_argument("--file", required=True, help="message text file")
     s.add_argument("--allow-paths", action="store_true", help="allow private-looking local paths")
+    s.add_argument("--ack-from", action="append", metavar="LOGIN",
+                   help=f"GitHub login allowed to write the ack (repeatable; default {DEFAULT_ACK_FROM[0]})")
     w = sub.add_parser("wait-ack", help="wait for the exact ack reply comment")
     w.add_argument("--msg-id", required=True)
+    w.add_argument("--ack-from", action="append", metavar="LOGIN", help="override the logins saved by send")
     w.add_argument("--timeout", type=int, default=1800)
     w.add_argument("--interval", type=int, default=MIN_INTERVAL)
     try:

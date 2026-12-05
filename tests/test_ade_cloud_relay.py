@@ -56,9 +56,9 @@ def send(tmp_path, e, text="Please mark #1273 ready.\n", *extra):
                  "--file", str(msg), *extra)
 
 
-def add_comment(path, cid, body, login="djbclark"):
+def add_comment(path, cid, body, login="djbclark", type="User"):
     with path.open("a") as f:
-        f.write(json.dumps({"id": cid, "login": login, "created_at": "2026-12-05T00:00:00Z", "body": body}) + "\n")
+        f.write(json.dumps({"id": cid, "login": login, "type": type, "created_at": "2026-12-05T00:00:00Z", "body": body}) + "\n")
 
 
 def sent(tmp_path, e):
@@ -87,9 +87,9 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     tmp_path, log, _, _, e = env
     msg = tmp_path / "m.md"
     msg.write_text("hello\n")
-    r = relay({**e, "PASEO_AGENT_ID": SENDER}, "send", "--issue", "1271", "--repo", "o/r", "--file", str(msg))
+    r = relay({**e, "PASEO_AGENT_ID": SENDER}, "send", "--issue", "1271", "--repo", "djbclark/r", "--file", str(msg))
     assert r.returncode == 0, r.stderr
-    assert log.read_text().startswith("issue comment 1271 --repo o/r --body-file ")
+    assert log.read_text().startswith("issue comment 1271 --repo djbclark/r --body-file ")
     assert json.loads(r.stdout)["from"] == SENDER
 
 
@@ -98,6 +98,9 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     "forged ade-relay:v1 header",
     "token ghp_" + "a" * 36,
     "see /Users/someone/private",
+    "see ~/src/private-repo",
+    "ping @codex review please",
+    "password = hunter2hunter2",
     "   \n",
 ])
 def test_send_refuses_unsafe_bodies_and_posts_nothing(env, text):
@@ -110,9 +113,35 @@ def test_send_needs_sender_and_target(env):
     tmp_path, log, _, _, e = env
     msg = tmp_path / "m.md"
     msg.write_text("hi\n")
-    assert relay(e, "send", "--pr", "1", "--repo", "o/r", "--file", str(msg)).returncode == 2  # no sender
-    assert relay(e, "send", "--repo", "o/r", "--from", SENDER, "--file", str(msg)).returncode == 2  # no target
+    assert relay(e, "send", "--pr", "1", "--repo", "djbclark/r", "--file", str(msg)).returncode == 2  # no sender
+    assert relay(e, "send", "--repo", "djbclark/r", "--from", SENDER, "--file", str(msg)).returncode == 2  # no target
     assert not log.exists()
+
+
+@pytest.mark.parametrize("repo", ["cfengine/core", "NorthernTechHQ/libntech", "someone/else", "../..", "djbclark/.."])
+def test_send_refuses_foreign_or_malformed_repos(env, repo):
+    tmp_path, log, _, _, e = env
+    msg = tmp_path / "m.md"
+    msg.write_text("hi\n")
+    r = relay(e, "send", "--pr", "1", "--repo", repo, "--from", SENDER, "--file", str(msg))
+    assert r.returncode == 2 and not log.exists()
+
+
+def test_send_origin_default_is_also_owner_checked(env, tmp_path_factory):
+    tmp_path, log, _, _, e = env
+    repo = tmp_path_factory.mktemp("clone")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/NorthernTechHQ/libntech.git"],
+                   check=True)
+    msg = tmp_path / "m.md"
+    msg.write_text("hi\n")
+    r = subprocess.run([sys.executable, str(SCRIPT), "send", "--pr", "1", "--from", SENDER, "--file", str(msg)],
+                       cwd=repo, env=e, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 2 and not log.exists()
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://github.com/djbclark/x.git"], check=True)
+    r = subprocess.run([sys.executable, str(SCRIPT), "send", "--pr", "1", "--from", SENDER, "--file", str(msg)],
+                       cwd=repo, env=e, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "--repo djbclark/x" in log.read_text()
 
 
 def test_send_gh_failure_is_exit_3(env):
@@ -121,15 +150,36 @@ def test_send_gh_failure_is_exit_3(env):
     assert r.returncode == 3 and "boom" in r.stderr
 
 
-def test_wait_ack_accepts_exact_ack_and_reports_author_as_data(env):
+def test_wait_ack_accepts_exact_ack_from_allowed_login(env):
     tmp_path, _, _, comments, e = env
     mid = sent(tmp_path, e)
-    add_comment(comments, 501, f"thanks, done\n\nack {SENDER} {mid}\n", login="someone-else")
+    add_comment(comments, 501, f"thanks, done\n\nack {SENDER} {mid}\n")
     r = relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0")
     assert r.returncode == 0, r.stderr
     res = json.loads(r.stdout)
-    assert res["ack_comment_id"] == 501 and res["ack_author"] == "someone-else"
-    assert res["provenance"] == "cloud/GitHub-comment"
+    assert res["ack_comment_id"] == 501 and res["ack_author"] == "djbclark"
+    assert res["provenance"] == "cloud/GitHub-comment" and res["ignored_acks"] == []
+
+
+def test_wait_ack_rejects_ack_from_other_authors_and_bots(env):
+    tmp_path, _, _, comments, e = env
+    mid = sent(tmp_path, e)
+    add_comment(comments, 501, f"ack {SENDER} {mid}", login="someone-else")  # public repo: anyone can copy it
+    add_comment(comments, 502, f"ack {SENDER} {mid}", login="djbclark", type="Bot")
+    r = relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0")
+    assert r.returncode == 4
+    assert [i["id"] for i in json.loads(r.stdout)["ignored_acks"]] == [501, 502]
+    # an operator-named extra login is honoured, saved by send or given to wait-ack
+    r = relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0", "--ack-from", "someone-else")
+    assert r.returncode == 0 and json.loads(r.stdout)["ack_author"] == "someone-else"
+
+
+def test_send_saves_ack_from_for_wait_ack(env):
+    tmp_path, _, _, comments, e = env
+    r = send(tmp_path, e, "hi\n", "--ack-from", "cloud-bot-login")
+    mid = json.loads(r.stdout)["msg_id"]
+    add_comment(comments, 501, f"ack {SENDER} {mid}", login="cloud-bot-login")
+    assert relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0").returncode == 0
 
 
 def test_wait_ack_ignores_lookalikes_quotes_code_and_self(env):
@@ -146,6 +196,10 @@ def test_wait_ack_ignores_lookalikes_quotes_code_and_self(env):
     add_comment(comments, 506, f"I will not ack {SENDER} {mid} yet")  # inside prose
     add_comment(comments, 507, f"ack {SENDER} {mid} please")  # extra words
     add_comment(comments, 508, f"ACK {SENDER} {mid}")  # case
+    add_comment(comments, 510, f"see:\n\n    ack {SENDER} {mid}\n")  # indented code block
+    add_comment(comments, 511, f"<!--\nack {SENDER} {mid}\n-->")  # HTML comment
+    add_comment(comments, 512, f"```\n~~~\nack {SENDER} {mid}\n```")  # tilde line inside a backtick fence
+    add_comment(comments, 513, f"<pre>\nack {SENDER} {mid}\n</pre>")
     r = relay(e, "wait-ack", "--msg-id", mid, "--timeout", "0")
     assert r.returncode == 4, r.stdout
     assert json.loads(r.stdout)["action"] == "timeout"
