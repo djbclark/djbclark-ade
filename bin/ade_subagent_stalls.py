@@ -359,6 +359,7 @@ class LastMessage:
     tool_timeout_min: float | None = None
     exit_code: int | None = None        # a `user` tool result that starts "Exit code N"
     command: str | None = None          # the Bash command of the last tool call (pending, or the one whose result is last)
+    side_label: str | None = None       # the fixed side-effect label of that command, judged on its whole text
 
 
 def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
@@ -382,12 +383,15 @@ def _first_line(command: str) -> str:
     return (command.strip().splitlines()[0] if command.strip() else "")[:MAX_COMMAND_SHOWN]
 
 
-def _bash_command(calls: list[dict]) -> str | None:
-    """The command to judge among the Bash calls in `calls`: the first that matches a side-effect pattern (so a finished `git push`
-    beside a later call is not missed), else the last; first line only, cut to MAX_COMMAND_SHOWN characters."""
-    cmds = [_first_line(c["input"]["command"]) for c in calls
+def _bash_command(calls: list[dict]) -> tuple[str | None, str | None]:
+    """(command shown, side-effect label) for the Bash calls in `calls`: the first whose whole text matches a side-effect pattern (so a
+    finished `git push` beside a later call, or on a later line, is not missed), else the last. The command is shown as its first line
+    cut to MAX_COMMAND_SHOWN characters (in --json only); the label is one of SIDE_EFFECT_LABEL's fixed words."""
+    cmds = [c["input"]["command"] for c in calls
             if c.get("name") == "Bash" and isinstance(c.get("input"), dict) and isinstance(c["input"].get("command"), str)]
-    return next((c for c in cmds if SIDE_EFFECT_RE.search(c)), cmds[-1] if cmds else None)
+    hit = next((c for c in cmds if SIDE_EFFECT_RE.search(c)), None)
+    chosen = hit if hit is not None else (cmds[-1] if cmds else None)
+    return (_first_line(chosen) if chosen is not None else None), side_effect_label(hit)
 
 
 def _reverse_lines(path: Path):
@@ -469,7 +473,8 @@ def last_message(path: Path) -> LastMessage | None:
                 timeouts = [b["input"]["timeout"] for b in calls
                             if isinstance(b.get("input"), dict) and isinstance(b["input"].get("timeout"), (int, float))
                             and not isinstance(b["input"].get("timeout"), bool) and not b["input"].get("run_in_background")]
-                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None, command=_bash_command(calls))
+                shown, label = _bash_command(calls)
+                return LastMessage("tool_pending", max(timeouts) / 60000.0 if timeouts else None, command=shown, side_label=label)
             if rec.get("isApiErrorMessage") or msg.get("model") == "<synthetic>":
                 return LastMessage("api_error")
             if stop in FINAL_STOP_REASONS:
@@ -479,7 +484,7 @@ def last_message(path: Path) -> LastMessage | None:
         pass
     if user is not None:
         user.exit_code = next((c for c in codes if c in INFRA_EXIT_CODES), codes[0] if codes else None)
-        user.command = _bash_command(calls_found)
+        user.command, user.side_label = _bash_command(calls_found)
     return user
 
 
@@ -553,6 +558,7 @@ class Stall:
     last_command: str | None = None
     side_effect: bool = False
     transcript_mtime: float = 0.0
+    side_label: str | None = None
 
     def as_dict(self) -> dict:
         return {"report": self.report, "session_id": self.session_id, "agent_id": self.agent_id, "transcript": self.transcript,
@@ -576,12 +582,11 @@ CHECK_FIRST = ("Before it repeats any command that pushes, posts or sends, have 
                "the command may have run before it died.")
 
 
-def _death_note(cls: str, exit_code: int | None, command: str | None, side_effect: bool) -> str:
+def _death_note(cls: str, exit_code: int | None, label: str | None) -> str:
     """What the detector read about the death, for the resume notice: the kill, and a side-effecting last command."""
     parts = []
     if cls == CLASS_INFRA and exit_code is not None:
         parts.append(f"its last tool call was killed (exit code {exit_code})")
-    label = side_effect_label(command) if side_effect else None
     if label:
         parts.append(f"its last command looked like {label}, so it may already have had an outward effect "
                      "(the command itself is in ade-subagent-stalls --json)")
@@ -636,11 +641,22 @@ def classify(last: LastMessage | None, resumed: dict | None, transcript_mtime: f
     return CLASS_PROGRESS
 
 
+def valid_resumed(raw: Any, now: float) -> dict:
+    """The entries of a `resumed` record that are well formed and not expired: a malformed or expired entry is dropped, never a crash
+    (adversary review of PR 1307), and the scan and notify judge expiry the same way."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for agent, e in raw.items():
+        if (isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and not isinstance(e.get("at"), bool)
+                and isinstance(e.get("transcript_mtime", 0.0), (int, float)) and now - e["at"] <= RESUMED_KEEP_S):
+            out[agent] = e
+    return out
+
+
 def read_resumed(cfg: Config) -> dict:
     """The once-per-agent resume record, read without the lock (the scan only classifies; notify re-reads it under the lock)."""
-    data = _load_state(cfg.state_dir / "seen.json", [])
-    resumed = data.get("resumed")
-    return resumed if isinstance(resumed, dict) else {}
+    return valid_resumed(_load_state(cfg.state_dir / "seen.json", []).get("resumed"), cfg.now)
 
 
 def scan(cfg: Config) -> ScanResult:
@@ -667,16 +683,18 @@ def scan(cfg: Config) -> ScanResult:
             resumed = read_resumed(cfg)
         cls = classify(a.last, resumed.get(t.agent_id), t.mtime)
         command = a.last.command if a.last else None
-        side_effect = bool(command and SIDE_EFFECT_RE.search(command))
+        label = a.last.side_label if a.last else None
+        side_effect = label is not None
         exit_code = a.last.exit_code if a.last else None
-        note = _death_note(cls, exit_code, command, side_effect)
+        note = _death_note(cls, exit_code, label)
         res.stalled.append(Stall(
             report=stub.path, session_id=t.session, agent_id=t.agent_id, transcript=str(t.path), idle_min=a.idle_min,
             parent_session=t.session, parent_paseo_agent_id=paseo_id, parent_live=live,
             last_record=a.last.kind if a.last else "unknown", link=a.how,
             suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note,
                                               stall_hold(cls, a.how, t.agent_id, resumed)),
-            cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime))
+            cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime,
+            side_label=label))
     return res
 
 
@@ -769,11 +787,14 @@ def audit(cfg: Config, s: Stall, action: str, detail: str = "") -> None:
     """One JSONL line per decision in `<state>/stall-audit.jsonl` (mode 0600): ids, class and action only, never transcript text."""
     line = json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cfg.now)), "agent_id": s.agent_id, "report": s.report,
                        "class": s.cls, "parent": s.parent_paseo_agent_id, "action": action, "detail": detail[:200]}, sort_keys=True)
-    fd = os.open(cfg.state_dir / "stall-audit.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, (line + "\n").encode())
-    finally:
-        os.close(fd)
+    try:  # the audit is a record, never a reason to lose the run's state (seen.json is written after it: adversary, PR 1307)
+        fd = os.open(cfg.state_dir / "stall-audit.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"ade-subagent-stalls: audit line not written ({exc})", file=sys.stderr)
 
 
 SENDER_OVERRIDE_ENV = ("PASEO_AGENT_ID", "ADE_ALLOW_ARCHIVED_SEND", "ADE_ALLOW_REPLACED_SEND")
@@ -919,10 +940,7 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
         data = _load_state(state_file, events)
         seen = data["stalls"]
         before = json.dumps(data, sort_keys=True)
-        resumed = data.get("resumed") if isinstance(data.get("resumed"), dict) else {}
-        for agent in [a for a, e in resumed.items()
-                      if not isinstance(e, dict) or not isinstance(e.get("at"), (int, float)) or cfg.now - e["at"] > RESUMED_KEEP_S]:
-            del resumed[agent]
+        resumed = valid_resumed(data.get("resumed"), cfg.now)
         if resumed:
             data["resumed"] = resumed
         else:
@@ -1012,7 +1030,7 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
         next_cursor: str | None = None
         for parent in ordered_parents:
             group = by_parent[parent]
-            items = [(s.agent_id, s.report, _death_note(s.cls, s.exit_code, s.last_command, s.side_effect)) for s, _ in group]
+            items = [(s.agent_id, s.report, _death_note(s.cls, s.exit_code, s.side_label)) for s, _ in group]
             if cfg.dry_run:
                 events.append(f"dry-run: would paseo send {parent} if idle ({len(items)} sub-agent(s))")
             elif sends >= cfg.max_pings:

@@ -240,7 +240,7 @@ J1. **Which jobs.** Jobs whose answer is a label from a small set, asked often, 
 | Prompt-injection screen of an untrusted GitHub artifact (AGENTS.md, Trust; `ade.kind=external-review`) | `clean` / `injection` | calling an injection clean |
 | Peer-trust triage (`docs/peer-trust.md`) of a message that may come from an external-security-sensitive sender | `trusted` / `evidence-only` | treating evidence as an instruction |
 | Review-bot finding triage (`bin/review-bot-findings`) | `real` / `not-a-bug` / `already-fixed` | dismissing a real finding |
-| Queue dedup (`docs/queue.md`, order 5 of `AGENTS.md` "check it before proposing new work") | `duplicate-of <n>` / `new` | merging two different items |
+| Queue dedup (`docs/queue.md`; its row in AGENTS.md "Read before acting" says "check it before proposing new work") | `duplicate-of <n>` / `new` | merging two different items |
 
 Anything that writes code, merges or decides scope is not a classification job and stays on the slice routing above.
 

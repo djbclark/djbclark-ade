@@ -1071,3 +1071,33 @@ def test_the_suggested_action_honours_the_one_notice_rule(w):
     assert "paseo" in res.stalled[0].suggested_action
     again = ss.scan(w.cfg())
     assert "paseo send" not in again.stalled[0].suggested_action and "already got" in again.stalled[0].suggested_action
+
+
+def test_an_unwritable_audit_never_loses_the_runs_state(w):
+    """Adversary review of PR 1307: an audit error skipped writing seen.json, so the ping repeated every run."""
+    stalled_world(w)
+    state = w.home / ".local/state/djbclark-ade/subagent-stalls"
+    (state / "stall-audit.jsonl").mkdir(parents=True)
+    run_notify(w)
+    run_notify(w, now=NOW + 60)
+    assert len(w.calls(w.hermes)) == 1 and len(w.sends()) == 1
+    assert AGENT in json.loads((state / "seen.json").read_text())["resumed"]
+
+
+@pytest.mark.parametrize("entry", [{"at": NOW, "transcript_mtime": None}, {"at": "x"}, "junk", {"at": True}])
+def test_a_malformed_resume_record_is_dropped_not_a_crash(w, entry):
+    stalled_world(w)
+    state = w.home / ".local/state/djbclark-ade/subagent-stalls"
+    state.mkdir(parents=True)
+    (state / "seen.json").write_text(json.dumps({"version": 1, "stalls": {}, "resumed": {AGENT: entry}}))
+    res, _ = run_notify(w)
+    assert res.stalled[0].cls == ss.CLASS_PROGRESS and len(w.sends()) == 1
+
+
+def test_a_side_effect_on_a_later_line_of_the_command_is_labelled(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, last_command="cd /tmp/x\ngit push origin HEAD")
+    w.paseo_agent()
+    res, _ = run_notify(w)
+    assert res.stalled[0].side_effect and res.stalled[0].last_command == "cd /tmp/x"
+    assert "git push" in w.sends()[0][5] and "/tmp/x" not in w.sends()[0][5]

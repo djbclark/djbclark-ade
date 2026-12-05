@@ -23,7 +23,11 @@ FENCED = "example:\n```\n%s\n```\n" % APPROVE
 
 FAKE = """#!/usr/bin/env python3
 import hashlib, json, os, sys
-rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": os.getcwd()}
+try:
+    cwd = os.getcwd()
+except OSError:
+    cwd = None
+rec = {"argv": sys.argv[1:], "env": sorted(k for k in os.environ if k.startswith("ADE_")), "cwd": cwd}
 if os.environ.get("FAKE_READ_STDIN"):
     raw = sys.stdin.buffer.read()
     rec["stdin"] = raw.decode("utf-8", "replace") if len(raw) < 100000 else ""
@@ -31,6 +35,13 @@ if os.environ.get("FAKE_READ_STDIN"):
     rec["stdin_sha256"] = hashlib.sha256(raw).hexdigest()
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(rec) + "\\n")
+if os.environ.get("FAKE_SLEEP"):
+    import time
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
+if os.environ.get("FAKE_SIGNAL"):
+    import signal
+    signal.signal(int(os.environ["FAKE_SIGNAL"]), signal.SIG_DFL)
+    os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
 
@@ -448,3 +459,55 @@ def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args,
     logged = json.dumps([[r.get(k) for k in ("sub", "verb", "endpoint", "target", "repo")] for r in rows])
     for word in ("confidential", "Accept", "title=", "42", "see/also"):
         assert word not in logged
+
+
+@pytest.mark.parametrize("sig", [2, 15])
+def test_a_write_whose_gh_dies_of_a_signal_ends_the_caller_the_same_way(world, sig):
+    """Adversary review of PR 1307: a shell loop stops on ^C only when its child died of SIGINT, not when it exited 130."""
+    r = run(world, "pr", "close", "1", env_extra={"FAKE_SIGNAL": str(sig)})
+    assert r.returncode == -sig
+    rows = audit_rows(world)
+    assert [row["state"] for row in rows] == ["started", "failed"] and rows[1]["signal"] == sig
+
+
+def test_ctrl_c_stops_a_shell_loop_of_writes(world):
+    """^C reaches the whole foreground group; bash leaves the loop only when its child died of SIGINT (adversary, PR 1307)."""
+    import signal
+    import time
+    script = world["tmp"] / "loop.sh"
+    script.write_text(f'for n in 1 2 3; do "{SHIM}" pr close "$n"; done\necho loop-finished\n')
+    proc = subprocess.Popen(["bash", str(script)], cwd=world["work"], env={**world["env"], "FAKE_SLEEP": "5"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    deadline = time.time() + 20
+    while not world["log"].exists() and time.time() < deadline:
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert "loop-finished" not in out
+    assert len(calls(world)) == 1
+
+
+def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
+    """Adversary review of PR 1307: os.getcwd() failing must run gh, not return 126."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    code = (f"import os, subprocess, sys; os.chdir({str(gone)!r}); os.rmdir({str(gone)!r}); "
+            f"sys.exit(subprocess.run([{str(SHIM)!r}, 'pr', 'merge', '5', '--squash']).returncode)")
+    r = subprocess.run([sys.executable, "-c", code], env=world["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"] for c in calls(world)] == [["pr", "merge", "5", "--squash"]]
+
+
+@pytest.mark.parametrize("args,audited", [
+    (["pr", "new", "--title", "t", "--body", "b"], True),
+    (["issue", "new", "--title", "t", "--body", "b"], True),
+    (["pr", "revert", "12"], True),
+    (["api", "graphql", "-f", "query=query { viewer { login } }"], False),
+    (["api", "graphql", "-f", "query=mutation { addStar(input: {}) { clientMutationId } }"], True),
+    (["api", "graphql", "-F", "query=@q.graphql"], True),
+    (["label", "create", "x", "--description", "api", "-X", "POST", "SOMETEXT"], False),
+    (["api", "-X=GET", "repos/o/r"], False),
+])
+def test_the_write_classifier_on_aliases_graphql_and_stray_words(world, args, audited):
+    assert run(world, *args).returncode == 0
+    assert bool(audit_rows(world)) is audited

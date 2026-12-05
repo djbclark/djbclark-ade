@@ -118,7 +118,7 @@ our own words.
 - **Check before resuming.** Every notice tells the parent to check `git status` and the report stub before the sub-agent repeats any
   command that pushes, posts or sends. When the last Bash command matches a side-effect pattern (`git push`, a `gh` write, `gh api` with a
   write method or fields, `paseo send`/`run`/`agent archive`, `sudo`, `curl` with a write method), the notice also names which pattern
-  it matched, as a fixed label ("git push", "a gh write", ...), never the command's own text: that text is model-written and can carry
+  it matched (judged on the command's whole text, every line), as a fixed label ("git push", "a gh write", ...), never the command's own text: that text is model-written and can carry
   what an untrusted PR or page put in the sub-agent's context, and the parent treats this notice as a peer request (Cursor security
   review, PR 1307). `--json` shows the command as `last_command` and `last_command_side_effect`, for a person who looks.
 - **Audit.** Each decision is one JSONL line in `~/.local/state/djbclark-ade/subagent-stalls/stall-audit.jsonl` (mode 0600): time,

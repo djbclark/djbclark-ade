@@ -12,8 +12,9 @@ our own words; no code or text was copied from it.
 own:
 
 ***a.*** `bin/ade_subagent_stalls.py` reads transcript silence. It cannot tell "waiting for a 25-minute test run" from "dead", so
-every pending tool call gets one blanket grace (`tool_grace_min`, 35 minutes). A real death during a tool call is found late, and a
-tool call that runs longer than 35 minutes is reported as a stall.
+every pending tool call gets one grace for all tools: `tool_grace_min` (35 minutes), or the call's own `timeout` plus 5 minutes when
+that is longer. A real death during a tool call is found late, and a call with no timeout of its own that runs longer than 35 minutes
+(a `wait-file`, a background-job wait) is reported as a stall.
 
 ***b.*** `bin/gh-pr-wait` knows it is waiting for CI or a review, but only while it runs. Nothing outside it knows.
 

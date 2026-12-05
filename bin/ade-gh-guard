@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -70,8 +71,10 @@ def reads_stdin(argv: list[str]) -> bool:
 
 
 WRITE_VERBS = {
-    "pr": frozenset({"create", "edit", "comment", "review", "close", "reopen", "merge", "ready", "lock", "unlock", "update-branch"}),
-    "issue": frozenset({"create", "edit", "comment", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin", "develop"}),
+    "pr": frozenset({"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert", "ready", "lock", "unlock",
+                     "update-branch"}),
+    "issue": frozenset({"create", "new", "edit", "comment", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin",
+                        "develop"}),
 }
 # Flags that take a value, so the next word is that value and never a positional (Codex on PR 1307: `gh api -f 'body=a/b' ENDPOINT`
 # must not log the field as the endpoint). An unknown flag is taken as a switch: at worst a target or endpoint is then missed or a
@@ -118,20 +121,37 @@ def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tu
     return pos, flags
 
 
+def _graphql_mutation(flags: list[tuple[str, str]]) -> bool:
+    """Is this `gh api graphql` call a mutation? Judged on the `query` field only (never logged); a query read from a file or stdin
+    (`query=@...`, `--input`) cannot be judged here and counts as a write, so it is audited."""
+    for f, v in flags:
+        if f == "--input":
+            return True
+        if f in ("-f", "-F", "--field", "--raw-field") and v.startswith("query="):
+            q = v[len("query="):]
+            if q.startswith("@") or re.match(r"\s*mutation\b", q):
+                return True
+    return False
+
+
 def outward_write(argv: list[str]) -> dict | None:
     """The audit record's fields when `argv` (gh's arguments) is an outward write, else None. Structure only, never a body."""
-    idx = next((i for i, a in enumerate(argv) if a in ("pr", "issue", "api")), None)
-    if idx is None:
+    # The subcommand is gh's first positional (gh takes no flags before it); an `api` word deeper in another command is a value.
+    lead, _ = _split(argv, ITEM_VALUE_FLAGS)
+    if not lead or lead[0] not in ("pr", "issue", "api"):
         return None
+    idx = argv.index(lead[0])
     sub = argv[idx]
     _, pre_flags = _split(argv[:idx], ITEM_VALUE_FLAGS)
     if sub == "api":
         pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
-        method = next((v for f, v in reversed(flags) if f in ("-X", "--method")), None)
+        method = next((v.lstrip("=") for f, v in reversed(flags) if f in ("-X", "--method")), None)
         has_fields = any(f in API_FIELD_FLAGS for f, _ in flags)
         method = (method or ("POST" if has_fields else "GET")).upper()
         if method in ("GET", "HEAD"):
             return None
+        if pos and pos[0] == "graphql" and not _graphql_mutation(flags):
+            return None                                # a GraphQL query is a read, though gh POSTs it
         endpoint = pos[0] if pos else ""
         return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": None}
     pos, _ = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
@@ -174,13 +194,22 @@ def _now() -> str:
 
 
 def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
-    """Run the real gh as a child between a `started` and a `done`/`failed` line; return its exit status (128+N for signal N)."""
-    rec = {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": os.getcwd(), "state": "started", **fields}
-    if not audit_line(path, rec):
+    """Run the real gh as a child between a `started` and a `done`/`failed` line, and end the way gh ended: its exit status, or
+    death by the same signal (a shell loop stops on ^C only when its child died of SIGINT: adversary review of PR 1307)."""
+    try:  # everything before the fork is the audit's own work: any failure here runs gh unaudited, never stops it
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = None                                 # a removed working directory (a worktree deleted under a shell)
+        rec = {"time": _now(), "id": secrets.token_hex(6), "pid": os.getpid(), "cwd": cwd, "state": "started", **fields}
+        if not audit_line(path, rec):
+            raise OSError("started line not written")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+    except Exception as exc:  # noqa: BLE001
+        print(f"ade-gh-guard: running gh unaudited ({type(exc).__name__}: {exc})", file=sys.stderr)
         os.execv(real, [real, *args])
-    sys.stdout.flush()
-    sys.stderr.flush()
-    pid = os.fork()
     if pid == 0:                                   # the child: exactly what the exec path runs
         try:
             os.execv(real, [real, *args])
@@ -188,14 +217,26 @@ def run_audited(real: str, args: list[str], path: Path, fields: dict) -> int:
             print(f"ade-gh-guard: cannot run {real}: {exc}", file=sys.stderr)
         os._exit(126)
     # The terminal sends ^C and ^\ to the whole foreground group: gh gets them; this waiter must not die before it records the end.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGQUIT)}
     for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda signum, _frame: os.kill(pid, signum))
-    _, status = os.waitpid(pid, 0)
+        old[sig] = signal.signal(sig, lambda signum, _frame: os.kill(pid, signum))
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    for sig, handler in old.items():                   # the child is reaped: never forward a late signal to a reused pid
+        signal.signal(sig, handler)
     code = os.waitstatus_to_exitcode(status)
     rc = code if code >= 0 else 128 - code
-    audit_line(path, {**rec, "time": _now(), "state": "done" if rc == 0 else "failed", "exit": rc})
+    audit_line(path, {**rec, "time": _now(), "state": "done" if rc == 0 else "failed", "exit": rc,
+                      **({"signal": -code} if code < 0 else {})})
+    if code < 0:                                       # die of gh's signal, so the caller sees what it would have seen
+        sys.stdout.flush()
+        sys.stderr.flush()
+        signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
     return rc
 
 

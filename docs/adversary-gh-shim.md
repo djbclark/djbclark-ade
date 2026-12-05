@@ -34,20 +34,26 @@ runs the real `gh` as a child, and writes one `done` or `failed` line with the e
 `refused` line. A `started` with no partner means the write was cut off while in flight (crash, kill, power loss), so the record shows a write
 that may or may not have reached GitHub, which an exec'd `gh` never left behind.
 
-- **Writes**: `pr` `create`, `edit`, `comment`, `review`, `close`, `reopen`, `merge`, `ready`, `lock`, `unlock`, `update-branch`; `issue` `create`,
-  `edit`, `comment`, `close`, `reopen`, `delete`, `transfer`, `lock`, `unlock`, `pin`, `unpin`, `develop`; `api` with `-X`/`--method` other than
-  `GET`/`HEAD`, or with a field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) and no method, as `gh` itself then sends `POST`. Reads are
-  exec'd as before and leave no line.
+- **Writes**: `pr` `create`/`new`, `edit`, `comment`, `review`, `close`, `reopen`, `merge`, `revert`, `ready`, `lock`, `unlock`, `update-branch`;
+  `issue` `create`/`new`, `edit`, `comment`, `close`, `reopen`, `delete`, `transfer`, `lock`, `unlock`, `pin`, `unpin`, `develop`; `api` with
+  `-X`/`--method` other than `GET`/`HEAD`, or with a field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) and no method, as `gh` itself then
+  sends `POST`, except `api graphql` whose `query` is not a mutation (a GraphQL read; a query from a file or `--input` cannot be judged and is
+  audited). The subcommand must be gh's first positional. Reads are exec'd as before and leave no line. **Scope**: only `pr`, `issue` and `api`
+  reach the helper (the shim's rule), so `release`, `repo`, `label`, `secret`, `workflow` and `gist` writes are not audited.
+  The file is not rotated yet.
 - **Fields**: time (UTC), a pairing `id`, the helper's pid, cwd, `state`, `sub`, `verb` (or the HTTP method), `repo` (`-R`/`--repo`), the target
   number or the `api` endpoint without its query string (positionals are found after the values of the flags that take one, so a
   field value is never logged as the endpoint), and on the end line `exit`. **Never** a title, body, field value or file content.
 - **File**: `~/.local/state/djbclark-ade/gh-audit/writes.jsonl` (directory 0700, file 0600), append-only; `ADE_GH_AUDIT_FILE` names another file,
   `ADE_GH_AUDIT=0` turns the audit off (plain exec, as before).
-- **Fail open**: an audit that cannot be written prints one stderr line and runs `gh` unaudited; the audit's own bug never turns a refusal into a run
-  or a run into a refusal.
+- **Fail open**: an audit that cannot be written, or any failure before the fork (a removed working directory, a failed `fork`), prints one
+  stderr line and runs `gh` unaudited by plain exec; the audit's own bug never turns a refusal into a run or a run into a refusal.
 - **Signals**: the waiter ignores `SIGINT`/`SIGQUIT` (the terminal sends them to the foreground group, so `gh` gets them and the waiter lives to write
-  the end line) and passes `SIGTERM`/`SIGHUP` on to `gh`. A `SIGKILL` of the waiter leaves `gh` running and the `started` line unpaired: the
-  correct reading, since the outcome is then unknown.
+  the end line) and passes `SIGTERM`/`SIGHUP` on to `gh`; once `gh` is reaped it restores its handlers and, when `gh` died of a signal, kills
+  itself with that signal, so the caller sees the same death as before (a shell loop of writes still stops on ^C: adversary review of
+  PR 1307). **Known difference**: a `SIGKILL` of the waiter alone (a caller's `subprocess` timeout, for example `bin/ade-merge-ready`'s
+  180 s merge) no longer stops `gh`, which may still complete the write; the `started` line stays unpaired, the correct reading since the
+  outcome is then unknown. A caller that must stop the write kills the process group.
 - **Readers**: none yet; `bin/ade-selfeval` (issue #1297 Step B) is the planned one (unpaired `started` lines, repeated `failed` writes).
 
 ## B. Install
