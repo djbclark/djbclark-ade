@@ -1,0 +1,75 @@
+# NO-REPORT detector (2026-12-04, issue #1287)
+
+`bin/ade-worker-run` writes a **launch receipt**; `bin/ade-no-report-watch` (module `bin/ade_no_report.py`) joins receipts to live
+workers and tells the lead when a worker's first turn ended with its report stub untouched. Zero model tokens. It never retries,
+archives or edits a worker, and never touches the stub.
+
+## Why
+
+On 2026-12-04 a Codex worker (gpt-6-luna, low effort, 35f8c57d-8a9d-46ee-8e03-b2f1f3a21bd9) ended its first turn after 7 seconds with a
+text-only "BLOCKED" answer and zero tool calls. A turn that calls no tool cannot write the report, the done marker or a completion
+notice, so the lead's `wait-file` on `donePath` had nothing to observe until its timeout. A footer reminder cannot cover this.
+Evidence: `~/.local/state/agent-reports/f6ace2b4-c233-48f4-bf6d-c666685191f9/budget-blocked-report.md` sections III and IV.
+
+## The receipt
+
+After a successful launch `ade-worker-run` writes `~/.local/state/djbclark-ade/no-report/receipts/<agent id>.json`
+(`$ADE_NO_REPORT_DIR` overrides the directory; mode 700, files written atomically): worker id, lead, cwd, workspace, slice, report and
+done-marker paths, and the identity (device, inode, size) of the stub the launch reserved. A brief-labelled report that did not exist
+at launch gets a receipt with `stub: null` ("untouched" then means "still absent"); a labelled report that already holds more than the
+stub gets none (nobody's stub to judge, one stderr note). No receipt for `--no-footer`, a failed launch, or a worker stopped for a
+claim failure. A receipt that cannot be written is a stderr warning, never a failed launch. The launch JSON is unchanged.
+
+## What the watcher decides
+
+`ade-no-report-watch [scan]` is one pass over every receipt (an advisory lock allows one pass at a time). For a `pending` receipt:
+
+1. Older than `--max-age-h` (48): `expired`.
+2. Report state: the stub replaced or rewritten (any change), or the done marker present: `reported`, nothing sent.
+3. Read the worker through the loopback daemon (read only): archived: `archived` (the lead's own act). Settled means status `idle`, no
+   pending permission or question card, and the first turn left an entry after the launch brief (assistant text, a tool call, an
+   error). Anything else (`running`, `initializing`, `closed`, `error`, a card, no turn yet) is `busy` and resets the grace clock.
+   Unreadable daemon: left as it was, judged next run.
+4. Settled: the receipt records `idle_since` and the daemon's `updatedAt`; a changed `updatedAt` restarts the clock. After
+   `--grace-s` (90) it looks again: stub, marker and a fresh daemon read must all still agree.
+5. Then, in order: **create the done marker exclusively** (`O_EXCL`, no symlink) with first line
+   `NO-REPORT: worker <id> ended its first turn with its report stub untouched ...`, so a waiter on `donePath` wakes and reads the
+   outcome; a marker that already exists means the worker won (`reported`). The stub is checked once more: a report that appeared
+   meanwhile empties our marker (only while it still holds exactly our text) and no notice goes out (`raced`).
+6. **One notice to the lead**, a machine-generated one-paragraph `paseo send --no-wait` through the ADE send guard shim, sent only
+   when the lead is `idle` and not archived (a busy lead is never interrupted, an archived one never woken, a handed-off or refused
+   one is left to the marker). Not sent now: state `marked`, retried each run. The receipt records `sending` before the send and a
+   run that finds `sending` never repeats it (`notified`, `notice: "unconfirmed"`): at most one notice per launch.
+
+State is in the receipt, so a restart or a watcher that attaches after the turn ended replays the same decision (the grace clock
+survives; a turn that ended an hour ago is judged on the next pass).
+
+## Decisions worth knowing
+
+- **Waiters see the outcome through the done marker** (`DECIDED`, reversible): waiters already watch `{done}`, and the footer already
+  names `NO-REPORT: ...` as a closing class (rule 22). The marker is never created over a worker's own, and the stub stays
+  `STATUS: working`. A worker the lead re-tasks later should `rm` the NO-REPORT marker first (`skills/fan-out` re-task rule: rename
+  `.done` to `.done.rN`), since `touch` keeps its text.
+- Receipts expire after 48 h; a receipt for an agent the daemon does not know stays pending until then.
+- `ade-no-report-watch list [--json]` shows every receipt and its state; `--dry-run` judges and prints, writes nothing.
+
+## Install (operator; merging changes nothing live)
+
+The job is inventoried with `chosen = false` in `config/ade.toml`. To run it:
+
+```sh
+bin/ade-sched --backend launchd --set "__STATE__=$HOME/.local/state/djbclark-ade/no-report" \
+  render config/launchd/com.djbclark.ade-no-report-watch.plist
+bin/ade-sched --backend launchd reconcile --yes --name ade-no-report-watch
+```
+
+Check with `launchctl print "gui/$(id -u)/com.djbclark.ade-no-report-watch"` and `bin/ade-no-report-watch list`. Roll back with
+`bin/ade-sched --backend launchd uninstall com.djbclark.ade-no-report-watch`. Receipts accumulate harmlessly while it is off and are
+judged when it starts (anything older than 48 h expires).
+
+## Limits
+
+- Detection is by settled state, not by event subscription: the notice arrives about `grace + one interval` (about 2.5 minutes) after
+  the turn ends.
+- Only workers launched through `ade-worker-run` with a footer have a receipt; a plain `paseo run` has none.
+- A worker that ended its turn on a question or a progress-only report is `reported` (its stub changed) and is the lead's to read.

@@ -83,6 +83,7 @@ import ade_claims
 import ade_mcp_on_demand as mcpod
 import ade_lead_succession as succ  # bin/ is sys.path[0] for a script run by path or through a symlink
 import ade_ws_names as wsn
+import ade_no_report as nrd  # launch receipt for the NO-REPORT watcher (issue #1287)
 
 ROOT = Path(__file__).resolve().parents[1]
 FOOTER = ROOT / "docs/dispatch-footer.md"
@@ -1626,6 +1627,8 @@ def launch(opts, rest: list[str]) -> int:
                         f"worker {'stopped (interrupted, not archived)' if stopped else 'NOT stopped: stop or archive it now'}\n"
                     )
                     claim_out.update({"claimId": cid, "claimError": str(exc), "claimStopped": stopped})
+        if report_info and not claim_out.get("claimStopped"):  # a worker stopped for a foreign claim is no missing report
+            write_launch_receipt(report_info, reserved, agent_id, lead, name, eff_cwd, wks)
     finally:
         if lock is not None:
             lock.close()
@@ -1650,6 +1653,25 @@ def launch(opts, rest: list[str]) -> int:
         out.update({"cwd": eff_cwd, "requestedCwd": cwd})
     print(json.dumps(out))
     return 0
+
+
+def write_launch_receipt(report_info: dict[str, str], reserved: tuple[int, int] | None, agent_id: str, lead: str, slice_name: str,
+                         cwd: str, wks: str) -> Path | None:
+    """Record the launch for `bin/ade-no-report-watch` (docs/no-report-detector.md): worker, lead, cwd, report and marker paths and the
+    identity of the stub this launch reserved (or of a brief-labelled report that already held exactly the stub). A report that holds
+    anything else is nobody's stub to judge: no receipt. A failure is a warning, never a failed launch: the worker already exists."""
+    try:
+        stub = {"dev": reserved[0], "ino": reserved[1], "size": len(STUB_TEXT)} if reserved else nrd.stub_identity(report_info["report"])
+        if stub is None and os.path.lexists(report_info["report"]):
+            sys.stderr.write(f"ade-worker-run: note: {report_info['report']} already holds more than the stub; no NO-REPORT receipt\n")
+            return None
+        path = nrd.write_receipt(agent_id=agent_id, lead=lead, cwd=cwd, report=report_info["report"], done=report_info["done"],
+                                 slice_name=slice_name, workspace_id=wks, stub=stub)
+        sys.stderr.write(f"ade-worker-run: NO-REPORT receipt {path}\n")
+        return path
+    except (nrd.NoReportError, OSError) as exc:
+        sys.stderr.write(f"ade-worker-run: warning: no NO-REPORT receipt for {agent_id}: {exc}\n")
+        return None
 
 
 def resolve_window_id(win: dict | None, result: dict, err: str, agent_id: str) -> str:
