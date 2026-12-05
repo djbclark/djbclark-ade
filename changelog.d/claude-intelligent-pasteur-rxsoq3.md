@@ -9,3 +9,13 @@
   (structure only, no body text) to `~/.local/state/djbclark-ade/gh-audit/writes.jsonl` (#1307)
 - `docs/wait-kinds.md`, a design for a closed set of wait kinds and an optional `WAITING:` report line, for an operator ruling (#1307)
 - An escalation-ladder design section in `docs/dynamic-model-effort.md` and a cause re-check note on queue Carried 67 (#1307)
+
+### Security
+- The adversary marker gate and the `gh` shim judged the bodies of `gh pr revert` and `gh pr merge` (`--body`, `-b`,
+  `--body-file`, `-F`), so a live APPROVE marker there was refused like any other write (#1322)
+
+### Fixed
+- `bin/ade-gh-guard` audited any `gh api graphql` query containing `mutation` (a `#` inside a string no longer hid one),
+  held signals from before the `started` line, gave a ^C in the child the default action instead of a traceback, read
+  `issue develop -c`/`-l` as switches, and still judged a write from a removed working directory when it named no
+  relative file, and refused such a write even with a flag value before its verb (`gh pr -R o/r merge`) (#1322)

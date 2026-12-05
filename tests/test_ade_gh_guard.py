@@ -320,6 +320,27 @@ def test_a_write_the_gate_cannot_read_is_refused_and_a_read_is_not(guard, monkey
     assert execs and execs[0][1:] == ["pr", "view", "5"]
 
 
+@pytest.mark.parametrize("args", [
+    ["pr", "-R", "o/r", "merge", "5", "--body-file", "rel.md"],
+    ["pr", "--repo", "o/r", "revert", "5", "--body-file", "rel.md"],
+    ["pr", "-R", "o/r", "comment", "5", "--body-file", "rel.md"],
+])
+def test_a_write_with_a_flag_before_its_verb_is_refused_when_the_cwd_is_unreadable(guard, monkeypatch, world, args):
+    """Cursor Bugbot on PR 1322: getcwd can fail while relative files stay readable (EACCES on a parent); a write the loose
+    regex misses because a flag value sits between group and verb must still be refused, not run unjudged."""
+    (world["work"] / "rel.md").write_text(APPROVE)
+    monkeypatch.chdir(world["work"])
+
+    def no_cwd():
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(os, "getcwd", no_cwd)
+    execs = []
+    monkeypatch.setattr(os, "execv", lambda path, argv: execs.append(argv))
+    env = {"PATH": str(world["bin"]), "ADE_REAL_GH": str(world["bin"] / "gh"), "ADE_GH_AUDIT": "0"}
+    assert guard.run(args, env=env) == guard.EXIT_REFUSED
+    assert execs == []
+
+
 def test_a_write_refused_because_the_gate_cannot_read_it_is_recorded(guard, monkeypatch, world):
     """Adversary re-review of PR 1307 (N5): every refused write gets its `refused` line, this path too."""
     import adversary_marker_gate as gate
@@ -461,6 +482,8 @@ def test_the_audit_can_be_turned_off(world):
     (["pr", "review", "-a", "12"], None, "12"),
     (["pr", "review", "-r", "12", "-b", "fix 42"], None, "12"),
     (["pr", "merge", "-s", "-d", "34"], None, "34"),
+    (["issue", "develop", "-c", "56"], None, "56"),                  # -c/-l are switches for `issue develop` (issue #1316)
+    (["issue", "develop", "-l", "56"], None, "56"),
     (["pr", "create", "-a", "someone", "-t", "42"], None, None),
 ])
 def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args, endpoint, target):
@@ -533,6 +556,23 @@ def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
     assert [c["argv"] for c in calls(world)] == [["pr", "merge", "5", "--squash"]]
 
 
+@pytest.mark.parametrize("args,code", [
+    (["pr", "merge", "5", "--squash", "--body", APPROVE], 4),
+    (["pr", "revert", "5", "--body", APPROVE], 4),
+    (["pr", "comment", "5", "--body-file", "rel.md"], 4),      # a relative file cannot be read with no working directory
+    (["pr", "merge", "5", "--squash"], 0),
+])
+def test_a_removed_working_directory_still_judges_a_body(world, tmp_path, args, code):
+    """Issue #1310: `pr merge`/`pr revert` bodies are judged; with no cwd the marker is still found, and a plain merge still runs."""
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    py = (f"import os, subprocess, sys; os.chdir({str(gone)!r}); os.rmdir({str(gone)!r}); "
+          f"sys.exit(subprocess.run([{str(SHIM)!r}, *sys.argv[1:]]).returncode)")
+    r = subprocess.run([sys.executable, "-c", py, *args], env=world["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == code, r.stderr
+    assert bool(calls(world)) is (code == 0)
+
+
 @pytest.mark.parametrize("args,audited", [
     (["pr", "new", "--title", "t", "--body", "b"], True),
     (["issue", "new", "--title", "t", "--body", "b"], True),
@@ -543,7 +583,8 @@ def test_a_removed_working_directory_never_stops_a_write(world, tmp_path):
     (["api", "graphql", "-f", "query=# a note\nmutation { addStar(input: {}) { clientMutationId } }"], True),
     (["api", "graphql", "-f", "query=fragment F on Issue { id } mutation M { x }"], True),
     (["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"], True),
-    (["api", "graphql", "-f", "query=# no mutation here\nquery { viewer { login } }"], False),
+    (["api", "graphql", "-f", "query=query { viewer { login } }  # read only"], False),
+    (["api", "graphql", "-f", 'query=query A { a(s: "#") } mutation M { b }', "-f", "operationName=M"], True),   # issue #1316
     (["label", "create", "x", "--description", "api", "-X", "POST", "SOMETEXT"], False),
     (["api", "-X=GET", "repos/o/r"], False),
 ])
