@@ -39,7 +39,8 @@ that may or may not have reached GitHub, which an exec'd `gh` never left behind.
   `GET`/`HEAD`, or with a field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) and no method, as `gh` itself then sends `POST`. Reads are
   exec'd as before and leave no line.
 - **Fields**: time (UTC), a pairing `id`, the helper's pid, cwd, `state`, `sub`, `verb` (or the HTTP method), `repo` (`-R`/`--repo`), the target
-  number or the `api` endpoint without its query string, and on the end line `exit`. **Never** a title, body, field value or file content.
+  number or the `api` endpoint without its query string (positionals are found after the values of the flags that take one, so a
+  field value is never logged as the endpoint), and on the end line `exit`. **Never** a title, body, field value or file content.
 - **File**: `~/.local/state/djbclark-ade/gh-audit/writes.jsonl` (directory 0700, file 0600), append-only; `ADE_GH_AUDIT_FILE` names another file,
   `ADE_GH_AUDIT=0` turns the audit off (plain exec, as before).
 - **Fail open**: an audit that cannot be written prints one stderr line and runs `gh` unaudited; the audit's own bug never turns a refusal into a run

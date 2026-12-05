@@ -422,3 +422,25 @@ def test_an_audit_that_cannot_be_written_never_stops_the_write(world):
 def test_the_audit_can_be_turned_off(world):
     assert run(world, "pr", "comment", "1", "--body", "x", env_extra={"ADE_GH_AUDIT": "0"}).returncode == 0
     assert audit_rows(world) == [] and len(calls(world)) == 1
+
+
+@pytest.mark.parametrize("args,endpoint,target", [
+    (["api", "-f", "body=confidential/design notes", "repos/o/r/issues/1/comments"], "repos/o/r/issues/1/comments", None),
+    (["api", "--method", "PATCH", "-H", "Accept: x/y", "repos/o/r/pulls/2"], "repos/o/r/pulls/2", None),
+    (["api", "-XPOST", "--raw-field=title=a/b", "repos/o/r/issues"], "repos/o/r/issues", None),
+    (["pr", "comment", "--body", "42 and 7", "7"], None, "7"),
+    (["pr", "comment", "7", "--body", "42"], None, "7"),
+    (["issue", "close", "-c", "see/also", "#9"], None, "9"),
+])
+def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args, endpoint, target):
+    """Codex on PR 1307: a value given to a flag before the positional must not be logged as the endpoint or the target."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"]
+    if endpoint is not None:
+        assert rows[0]["endpoint"] == endpoint
+    else:
+        assert rows[0]["target"] == target
+    logged = json.dumps([[r.get(k) for k in ("sub", "verb", "endpoint", "target", "repo")] for r in rows])
+    for word in ("confidential", "Accept", "title=", "42", "see/also"):
+        assert word not in logged

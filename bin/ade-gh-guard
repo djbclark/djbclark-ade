@@ -73,8 +73,45 @@ WRITE_VERBS = {
     "pr": frozenset({"create", "edit", "comment", "review", "close", "reopen", "merge", "ready", "lock", "unlock", "update-branch"}),
     "issue": frozenset({"create", "edit", "comment", "close", "reopen", "delete", "transfer", "lock", "unlock", "pin", "unpin", "develop"}),
 }
-VALUE_FLAGS = frozenset({"-R", "--repo"})
-API_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+# Flags that take a value, so the next word is that value and never a positional (Codex on PR 1307: `gh api -f 'body=a/b' ENDPOINT`
+# must not log the field as the endpoint). An unknown flag is taken as a switch: at worst a target or endpoint is then missed or a
+# word mistaken for one, and the target is only ever recorded when it is all digits.
+API_VALUE_FLAGS = frozenset({"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq",
+                             "-t", "--template", "-p", "--preview", "--hostname", "--cache"})
+API_FIELD_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+ITEM_VALUE_FLAGS = frozenset({"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head",
+                              "-l", "--label", "-a", "--assignee", "-m", "--milestone", "-p", "--project", "-r", "--reviewer",
+                              "-T", "--template", "-c", "--comment", "-A", "--author-email", "--subject", "--match-head-commit",
+                              "--reason", "--duplicate-of", "--add-label", "--remove-label", "--add-assignee", "--remove-assignee",
+                              "--add-project", "--remove-project", "--add-reviewer", "--remove-reviewer",
+                              "--event", "--name", "--branch-repo", "--base-branch", "--type", "--add-type"})
+
+
+def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tuple[str, str]]]:
+    """(positionals, [(flag, value)]) of `words`: `--flag=value`, `--flag value`, `-fVALUE` (one-letter flag with the value attached)
+    and `-f value` for the flags in `value_flags`; anything else that starts with `-` is a switch; everything after `--` is positional."""
+    pos: list[str] = []
+    flags: list[tuple[str, str]] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            pos.extend(words[i + 1:])
+            break
+        if w.startswith("--") and "=" in w:
+            name, value = w.split("=", 1)
+            flags.append((name, value))
+        elif w in value_flags:
+            flags.append((w, words[i + 1] if i + 1 < len(words) else ""))
+            i += 1
+        elif len(w) > 2 and w[0] == "-" and w[1] != "-" and w[:2] in value_flags:
+            flags.append((w[:2], w[2:]))
+        elif w.startswith("-") and w != "-":
+            flags.append((w, ""))
+        else:
+            pos.append(w)
+        i += 1
+    return pos, flags
 
 
 def outward_write(argv: list[str]) -> dict | None:
@@ -82,41 +119,23 @@ def outward_write(argv: list[str]) -> dict | None:
     idx = next((i for i, a in enumerate(argv) if a in ("pr", "issue", "api")), None)
     if idx is None:
         return None
-    sub, rest = argv[idx], argv[idx + 1:]
-    repo = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a in VALUE_FLAGS), None)
-    repo = repo or next((a.split("=", 1)[1] for a in rest if a.startswith("--repo=")), None)
+    sub = argv[idx]
+    _, pre_flags = _split(argv[:idx], ITEM_VALUE_FLAGS)
     if sub == "api":
-        method = None
-        for i, a in enumerate(rest):
-            if a in ("-X", "--method") and i + 1 < len(rest):
-                method = rest[i + 1]
-            elif a.startswith("--method="):
-                method = a.split("=", 1)[1]
-            elif a.startswith("-X") and len(a) > 2:
-                method = a[2:]
-        has_fields = any(a in API_FIELD_FLAGS or any(a.startswith(f + "=") for f in API_FIELD_FLAGS if f.startswith("--"))
-                         or (len(a) > 2 and a[:2] in ("-f", "-F") and not a.startswith("--")) for a in rest)
+        pos, flags = _split(argv[idx + 1:], API_VALUE_FLAGS)
+        method = next((v for f, v in reversed(flags) if f in ("-X", "--method")), None)
+        has_fields = any(f in API_FIELD_FLAGS for f, _ in flags)
         method = (method or ("POST" if has_fields else "GET")).upper()
         if method in ("GET", "HEAD"):
             return None
-        endpoint = next((a for a in rest if not a.startswith("-") and (a.startswith("/") or "/" in a or a == "graphql")), "")
-        return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": repo}
-    verb, skip = None, False
-    for a in rest:
-        if skip:
-            skip = False
-            continue
-        if a in VALUE_FLAGS:
-            skip = True
-            continue
-        if not a.startswith("-"):
-            verb = a
-            break
-    if verb not in WRITE_VERBS[sub]:
+        endpoint = pos[0] if pos else ""
+        return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": None}
+    pos, flags = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
+    if not pos or pos[0] not in WRITE_VERBS[sub]:
         return None
-    after = rest[rest.index(verb) + 1:]
-    target = next((a.lstrip("#") for a in after if a.lstrip("#").isdigit()), None)
-    return {"sub": sub, "verb": verb, "target": target, "repo": repo}
+    repo = next((v for f, v in reversed(pre_flags + flags) if f in ("-R", "--repo")), None)
+    target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
+    return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}
 
 
 def audit_file(env) -> Path | None:

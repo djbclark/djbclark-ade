@@ -941,6 +941,21 @@ def test_a_second_stall_after_the_resume_notice_is_a_work_failure_and_gets_no_se
     assert ss.CLASS_WORK in w.calls(w.hermes)[-1][0]        # the operator is told instead
 
 
+def test_a_second_stall_no_scan_saw_cleared_still_gets_its_own_ping(w):
+    """Codex on PR 1307: resumed and stopped again between two scans, the first stall's entry (and its ping cooldown) is kept."""
+    report = stalled_world(w)
+    run_notify(w)
+    assert len(w.calls(w.hermes)) == 1 and len(w.sends()) == 1
+    w.transcript(report, idle_min=30)                       # it ran after the notice and stopped again; no scan saw it healthy
+    os.utime(w.projects / "-Users-x-proj" / SESSION / "subagents" / f"agent-{AGENT}.jsonl", (NOW + 600, NOW + 600))
+    res, _ = run_notify(w, now=NOW + 600 + 30 * MIN)        # well inside the first ping's repeat window
+    assert res.stalled[0].cls == ss.CLASS_WORK
+    assert len(w.calls(w.hermes)) == 2 and ss.CLASS_WORK in w.calls(w.hermes)[-1][0]
+    assert len(w.sends()) == 1                              # and still no second resume notice
+    run_notify(w, now=NOW + 600 + 40 * MIN)
+    assert len(w.calls(w.hermes)) == 2                      # the new episode has its own cooldown
+
+
 def test_the_once_per_agent_record_survives_the_stall_clearing(w):
     report = stalled_world(w)
     run_notify(w)

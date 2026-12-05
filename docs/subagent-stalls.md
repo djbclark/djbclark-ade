@@ -111,7 +111,8 @@ our own words.
 
 - **Once per agent id.** A sent notice is recorded under `resumed` in `seen.json` (agent id, time, the transcript's mtime then) and is kept
   14 days, even after the stall clears, so a die-resume-die loop cannot repeat the notice. The hermes ping still repeats per `--repeat-h`
-  and `--max-notices`; only the parent send is once.
+  and `--max-notices`; only the parent send is once. A change of class on the same stall entry (an agent that was resumed and stopped
+  again before any scan saw it healthy) is a new episode: its ping goes out at once with a fresh `--repeat-h`/`--max-notices` budget.
 - **Held notices.** Also no notice: a stub linked only by a bare path mention (`path-mention`), and every stall under `--no-resume-send`
   (the off switch; pings continue).
 - **Check before resuming.** Every notice tells the parent to check `git status` and the report stub before the sub-agent repeats any

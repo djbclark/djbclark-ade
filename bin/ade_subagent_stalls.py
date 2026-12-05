@@ -916,6 +916,13 @@ def notify(cfg: Config, stalls: list[Stall]) -> list[str]:
                 continue
             if entry.get("baseline"):
                 continue
+            if entry.get("class") != s.cls:
+                # A new class is a new episode (a resumed agent that stopped again before any scan saw it healthy keeps its
+                # first stall's key): the operator hears of it at once, with its own ping budget (Codex on PR 1307).
+                if entry.get("class") is not None:
+                    for k in ("hermes_ping", "hermes_ping_count"):
+                        entry.pop(k, None)
+                entry["class"] = s.cls
             if _due(entry, "hermes_ping", cfg):
                 if cfg.dry_run:
                     events.append(f"dry-run: would hermes-ping: {ping_text(cfg, s)}")
