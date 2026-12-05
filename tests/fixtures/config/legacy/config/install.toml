@@ -995,6 +995,20 @@ platforms = ["mac"]
 notes = "Non-worker pin sweep (2026-11-20, updated 2026-11-23, operator request): first runs bin/ade-archive-retired --apply (safely re-archiving idle/closed RETIRED tabs and completed-handoff predecessors that Paseo un-archived on a late message), then re-applies the `ade.interactive=1` agent label (bin/ade-pin-interactive, skipping archived, RETIRED, and completed-handoff agents) and the native sidebar pin (bin/ade-pin-workspaces pin, the UI's workspace.pin.set.request RPC through the stdlib daemon client, skipping worker boxes and RETIRED windows) so a new lead or operator-started agent is pinned within 15 minutes. Zero-token; all three steps idempotent."
 
 [[install.jobs]]
+name = "ade-no-report-watch"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-no-report-watch"
+plist = "config/launchd/com.djbclark.ade-no-report-watch.plist"
+schedule = "StartInterval 60"
+command = "bin/ade-no-report-watch"
+set = ["__STATE__={home}/.local/state/djbclark-ade/no-report"]
+platforms = ["mac"]
+notes = "NO-REPORT watcher (2026-12-04, issue #1287): reads the launch receipts bin/ade-worker-run writes and, when a worker's first turn ended with its reserved report stub untouched and no done marker, writes the done marker with a `NO-REPORT:` first line and sends the lead one notice (docs/no-report-detector.md). Zero-token; never retries, archives or edits a worker or its stub. Not chosen: the operator installs it."
+
+[[install.jobs]]
 name = "ade-tool-updates"
 kind = "ade-sched"
 owner = "djbclark-ade"
