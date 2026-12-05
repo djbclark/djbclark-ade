@@ -30,7 +30,11 @@ def test_is_herdr_lead(v, ok):
 
 def test_pane_for_uses_the_environment_for_tokens_and_the_id_itself_otherwise():
     assert hl.pane_for("herdr", {"HERDR_PANE_ID": "w3H:p2D"}) == "w3H:p2D"
-    assert hl.pane_for("w1:p4", {}) == "w1:p4"
+    assert hl.pane_for("w3H:p2D", {"HERDR_PANE_ID": "w3H:p2D"}) == "w3H:p2D"
+    assert hl.pane_for("w1:p4", {}, on_behalf=True) == "w1:p4"
+    for env in ({}, {"HERDR_PANE_ID": "w3H:p2D"}):  # another pane's lead needs --on-behalf-of-lead
+        with pytest.raises(ValueError, match="not this session's Herdr pane"):
+            hl.pane_for("w1:p4", env)
     with pytest.raises(ValueError, match="HERDR_PANE_ID is not set"):
         hl.pane_for("none", {})
 
@@ -54,7 +58,9 @@ def test_resolve_lead_prefers_the_callers_own_paseo_id_over_a_binding():
 def test_resolve_lead_binds_the_pane(tmp_path, monkeypatch):
     env = {**_binder(tmp_path, f'{{"agentId": "{BOUND}"}}'), "HERDR_PANE_ID": "w3H:p2D"}
     assert hl.resolve_lead("none", env) == BOUND
-    assert hl.resolve_lead("w1:p4", env) == BOUND  # an explicit pane id is bound as given, not the ambient one
+    assert hl.resolve_lead("w1:p4", env, on_behalf=True) == BOUND  # an explicit other pane is bound as given
+    with pytest.raises(ValueError, match="not this session's Herdr pane"):
+        hl.resolve_lead("w1:p4", env)
 
 
 @pytest.mark.parametrize("body,rc,msg", [('{"agentId": "x"}', 0, "no agent id"), ("not json", 0, "non-JSON"),
@@ -77,13 +83,13 @@ ARGS = ("plan", "--kinds", "code", "--slice", "s0", "--cwd", "/Users/x/src/repo"
 
 def test_plan_in_a_herdr_pane_emits_the_herdr_lead_without_warnings():
     slices, err = _slices(*ARGS, env=HERDR_ENV)
-    assert " --lead herdr " in slices[0]["dispatch"] and "not an agent id" not in err and "no lead id" not in err
+    assert " --lead w3H:p2D " in slices[0]["dispatch"] and "not an agent id" not in err and "no lead id" not in err
 
 
 @pytest.mark.parametrize("flag", ["none", "herdr"])
 def test_plan_lead_none_or_herdr_in_a_herdr_pane_is_the_herdr_lead(flag):
     slices, err = _slices(*ARGS, "--lead", flag, env=HERDR_ENV)
-    assert " --lead herdr " in slices[0]["dispatch"] and "not an agent id" not in err
+    assert " --lead w3H:p2D " in slices[0]["dispatch"] and "not an agent id" not in err
 
 
 def test_plan_explicit_pane_id_is_kept_and_not_warned():

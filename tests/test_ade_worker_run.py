@@ -3867,6 +3867,17 @@ def test_herdr_lead_spellings_launch_as_the_bound_paseo_agent(env, monkeypatch, 
     assert run[-1] == f"BRIEF TEXT\n\n{ftail(env, 'alpha')}".replace(LEAD, BOUND)
 
 
+def test_a_pane_id_other_than_the_sessions_own_needs_on_behalf_of_lead(env, monkeypatch):
+    _herdr_session(monkeypatch)
+    log = _fake_xmsg(env, monkeypatch)
+    args = ("--lead", "w9:p1", "--slice", "alpha", "--window-middle", "Wave 7", "--cwd", "/repo")
+    r = env.run(*args, "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 1 and "not this session's Herdr pane" in r.stderr and not log.exists() and not env.calls()
+    r = env.run(*args, "--on-behalf-of-lead", "--", "--provider", "claude/sonnet", "--no-wait", "B")
+    assert r.returncode == 0, r.stderr
+    assert log.read_text().split() == ["herdr-bind", "--pane", "w9:p1", "--json"]
+
+
 def test_herdr_lead_without_a_pane_is_refused_before_any_paseo_call(env, monkeypatch):
     monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)

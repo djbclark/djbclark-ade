@@ -1029,8 +1029,8 @@ bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|
 ### H.1 Delegating from a Herdr pane (2026-12-05)
 
 A Herdr-hosted session has no `$PASEO_AGENT_ID`, so it cannot be a Paseo lead until its pane has a Paseo binding. To hand work
-to a new Paseo tab: `route_agent.py plan ... --cwd ~/src/REPO` (no `--lead`; in a Herdr pane it emits `--lead herdr`, as does
-`--lead none`), then run the `Choice.dispatch` line as printed. `ade-worker-run --lead herdr|none|<pane id>` binds the pane to
+to a new Paseo tab: `route_agent.py plan ... --cwd ~/src/REPO` (no `--lead`; in a Herdr pane it emits `--lead <your pane id>`, as does
+`--lead none` or `herdr`), then run the `Choice.dispatch` line as printed. `ade-worker-run --lead herdr|none|<pane id>` (another pane's id needs `--on-behalf-of-lead`) binds the pane to
 its Paseo agent through `bin/xmsg herdr-bind --pane <pane> --json` (`bin/ade_herdr_lead.py`; reuses a live `herdr-pi` /
 `herdr-generic` binding, creates one when the pane runs a detected agent, never for a plain shell) and launches with that
 agent id as `ade.lead`, so worker reports and acks reach the pane through the binding. Fails closed (exit 1, nothing launched)

@@ -1885,7 +1885,7 @@ def main(argv: list[str]) -> int:
     try:
         if argv[:1] != ["rename-main"] and argv[:1] != ["rename-lead"] and hl.is_herdr_lead(opts.lead):  # rename-main needs the lead's own window: it stays UUID-only
             try:
-                opts.lead = hl.resolve_lead(opts.lead)
+                opts.lead = hl.resolve_lead(opts.lead, on_behalf=bool(getattr(opts, "on_behalf_of_lead", False)))
             except ValueError as e:
                 raise Refused(str(e)) from None
         return run(opts)

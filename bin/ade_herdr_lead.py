@@ -32,11 +32,15 @@ def is_herdr_lead(value: str | None) -> bool:
     return v.lower() in LEAD_TOKENS or bool(PANE_RE.fullmatch(v))
 
 
-def pane_for(value: str, env: Mapping[str, str] | None = None) -> str:
+def pane_for(value: str, env: Mapping[str, str] | None = None, on_behalf: bool = False) -> str:
     """The pane id behind a Herdr lead spelling; raises ValueError when there is none to use."""
     env = os.environ if env is None else env
     v = value.strip()
     if PANE_RE.fullmatch(v):
+        own = (env.get(HERDR_PANE_ENV) or "").strip()
+        if own != v and not on_behalf:
+            raise ValueError(f"--lead {v} is not this session's Herdr pane ({own or 'unset'}): a wrong pane would label and archive "
+                             "workers for another lead. Pass --on-behalf-of-lead if that is intended")
         return v
     pane = (env.get(HERDR_PANE_ENV) or "").strip()
     if not pane or not PANE_RE.fullmatch(pane):
@@ -50,7 +54,7 @@ def xmsg_bin(env: Mapping[str, str] | None = None) -> str:
     return env.get(XMSG_ENV) or str(Path(__file__).resolve().parent / "xmsg")
 
 
-def resolve_lead(value: str, env: Mapping[str, str] | None = None) -> str:
+def resolve_lead(value: str, env: Mapping[str, str] | None = None, on_behalf: bool = False) -> str:
     """A full agent id passes through. A Herdr spelling becomes the Paseo agent bound to that pane: the caller's own
     `$PASEO_AGENT_ID` when set (Paseo mode wins), else `xmsg herdr-bind --pane <pane> --json` (reuses a live binding, creates
     one when the pane runs a detected agent). Raises ValueError with the reason on any failure; never guesses."""
@@ -61,7 +65,7 @@ def resolve_lead(value: str, env: Mapping[str, str] | None = None) -> str:
     caller = (env.get("PASEO_AGENT_ID") or "").strip()
     if v.lower() in LEAD_TOKENS and UUID_RE.fullmatch(caller):
         return caller
-    pane = pane_for(v, env)
+    pane = pane_for(v, env, on_behalf)
     try:
         proc = subprocess.run([xmsg_bin(env), "herdr-bind", "--pane", pane, "--json"], capture_output=True, text=True,
                               timeout=BIND_TIMEOUT_S, check=False, env=dict(env))

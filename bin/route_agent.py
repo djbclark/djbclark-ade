@@ -2784,13 +2784,14 @@ def herdr_lead_spelling(value: str | None) -> bool:
 
 def default_lead(explicit: str | None, env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
     """The lead id a plan's dispatch line names: `--lead`, else $PASEO_AGENT_ID, else (a session in a Herdr pane has no
-    $PASEO_AGENT_ID) `herdr`. `--lead none` or `herdr` means the caller's own Paseo id when set, else the Herdr pane."""
+    $PASEO_AGENT_ID) the pane id (w3H:p2D). `--lead none` or `herdr` means the caller's own Paseo id when set, else the Herdr pane."""
     env = os.environ if env is None else env
     own = (env.get("PASEO_AGENT_ID") or "").strip() or None
-    in_herdr = bool((env.get("HERDR_PANE_ID") or "").strip())
+    pane = (env.get("HERDR_PANE_ID") or "").strip()
+    herdr = pane if HERDR_PANE_SHAPE.fullmatch(pane) else None  # the pane id itself: the line names this pane, not "whoever runs it"
     if explicit and explicit.strip().lower() in (HERDR_LEAD, "none"):
-        return own or (HERDR_LEAD if in_herdr else None)
-    return explicit or own or (HERDR_LEAD if in_herdr else None)
+        return own or herdr
+    return explicit or own or herdr
 SLICE_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
