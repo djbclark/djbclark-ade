@@ -24,7 +24,7 @@ Exit codes for `bin/ade-lead-of`:
   1  no lead found or multiple ambiguous candidates; `ensure`: could not open one (Paseo, router or launch failure)
   2  invalid usage or repo/UUID validation failure
   3  unverified fallback guess (single candidate or Paseo unavailable to confirm a recorded lead)
-  4  `ensure` only: nothing to open, a live lead (or live candidate) of the repo exists
+  4  `ensure` only: nothing to open, a live lead (or live candidate) of the repo exists, or the coordination authority holds the lead
 """
 from __future__ import annotations
 
@@ -451,15 +451,68 @@ def probe_state(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> tupl
     return lead_state(info), info if isinstance(info, dict) else None
 
 
+def _coord():
+    """The trusted sibling `ade_coord` (same loader as `ade_send_guard._coord`): valid after temporary -I paths restore."""
+    import importlib.util
+    path = Path(__file__).resolve().with_name("ade_coord.py")
+    name = "ade_coord"
+    found = sys.modules.get(name)
+    if found is not None and Path(found.__file__).resolve() == path:
+        return found
+    key = name if found is None else "_ade_coord_" + str(path)
+    if key in sys.modules:
+        return sys.modules[key]
+    spec = importlib.util.spec_from_file_location(key, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(key, None)
+        raise
+    return module
+
+
+def enrolled_hold(lead_id: str, state: str) -> str | None:
+    """Why a dead-looking `lead_id` must NOT be replaced by `ensure`, or None when nothing holds it back (not enrolled, or it is
+    the role owner itself and Paseo here knows it is dead). The coordination authority outranks this host's Paseo: an agent that is
+    an alias of an enrolled role whose owner is another agent, or the owner itself on another host (`gone` here), is held by that
+    owner, and a second local lead would sit beside it unreconciled (adversary review of PR 1331, 2026-12-05). Raises when the
+    authority cannot be read: the caller fails closed."""
+    owner = _coord().message_owner(lead_id)
+    if owner is None:
+        return None
+    if owner != lead_id:
+        return f"the enrolled role it belongs to is owned by {owner[:7]} ({owner})"
+    if state == "gone":
+        return f"it is the enrolled role owner and is not on this Paseo (another host: {lead_id[:7]} ({lead_id}))"
+    return None
+
+
+def _hold_for_hint(lead_id: str | None, state: str) -> str | None:
+    """`enrolled_hold` for a printed hint: an unreadable authority also holds the hint back (never advertise `ensure` on a guess)."""
+    if not lead_id:
+        return None
+    try:
+        return enrolled_hold(lead_id, state)
+    except Exception:  # noqa: BLE001
+        return "the coordination authority cannot be read here"
+
+
 def ensure_command(repo: str) -> str:
     """The exact command that opens and records a fresh lead of `repo` (printed by every refusal about a dead lead)."""
     return f"{ENSURE_BIN} ensure {validate_repo(repo)}"
 
 
 def dead_lead_text(repo: str, lead_id: str | None, state: str) -> str:
-    """One sentence naming the dead recorded lead's state and the exact command that opens a fresh one."""
+    """One sentence naming the dead recorded lead's state and the exact command that opens a fresh one; when the coordination
+    authority holds the lead (another owner, or another host), no `ensure` is advertised."""
     who = f"{lead_id[:7]} ({lead_id})" if lead_id else "none recorded"
     what = {"gone": "gone (unknown to Paseo)", "archived": "archived", "closed": "closed", "error": "in error"}.get(state, state)
+    hold = _hold_for_hint(lead_id, state)
+    if hold:
+        return (f"The {repo} lead ({who}) reads {what} on this Paseo, but {hold}: `ensure` does not apply (it would open a second "
+                f"lead beside the owner). Message or resume the owner on its host.")
     return (f"The {repo} lead ({who}) is {what}. A fresh {repo} lead opens by default (operator ruling 2026-12-05): run "
             f"`{ensure_command(repo)}`; it re-checks the lead live, refuses when one is live, opens one by the routed launch and "
             f"records it, and never un-archives or messages the dead one.")
@@ -1099,7 +1152,8 @@ def ensure_repo_lead(
     Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
     second waits, re-reads the record the first wrote and gets `status: live`. Dead means closed, archived or gone in Paseo
     (never judged from the record alone), and no live candidate lead of the repo exists. Returns `status: opened` (with `lead`),
-    `dry-run`, `live` (a live lead exists: use it) or `candidate` (unrecorded live lead(s): record one with `set`); raises
+    `dry-run`, `live` (a live lead exists: use it) or `candidate` (unrecorded live lead(s): record one with `set`) or `enrolled` (the coordination authority holds the lead: another
+    owner, or the owner on another host); raises
     EnsureError when Paseo, the router or the launch cannot answer. Never sends a message and never un-archives anything."""
     clean = validate_repo(repo)
     plan = plan if plan is not None else plan_lead_launch  # looked up at call time, so a test can replace the module's launchers
@@ -1108,6 +1162,19 @@ def ensure_repo_lead(
     sdir = state_dir if state_dir is not None else succ.default_state_dir(e)
     phome = home if home is not None else succ.default_home(e)
     rdir = repo_leads_dir if repo_leads_dir is not None else default_repo_leads_dir(sdir, e)
+
+    def held_refusal(dead: str, st: str, src: Any) -> dict[str, Any] | None:
+        """A refusal result when the coordination authority holds `dead` (see `enrolled_hold`); EnsureError when it cannot be read."""
+        try:
+            why = enrolled_hold(dead, st)
+        except Exception as exc:  # noqa: BLE001 - fail closed: a configured authority that cannot answer is never "not enrolled"
+            raise EnsureError(f"cannot read the coordination authority for {dead} ({type(exc).__name__}); refusing to open a lead "
+                              "on a guess") from None
+        if why is None:
+            return None
+        return {"status": "enrolled", "repo": clean, "lead": dead, "state": st, "source": src,
+                "message": f"{clean}'s recorded lead {dead[:7]} ({dead}) reads {st} on this Paseo, but {why}; nothing opened "
+                           "(a second lead would sit beside the owner). Message or resume the owner on its host."}
 
     def decide() -> tuple[dict[str, Any] | None, str | None, str, str]:
         """`(refusal, dead_id, state, cwd)`: a refusal result, or what to replace and where to open the new lead."""
@@ -1129,6 +1196,9 @@ def ensure_repo_lead(
             st, _ = probe_state(inspect, res["lead"])
             if st in ("closed", "error"):
                 dead_id, state = res["lead"], st
+                held = held_refusal(dead_id, st, src)
+                if held is not None:
+                    return held, None, "enrolled", ""
             elif st == "live":
                 return {"status": "live", "repo": clean, "lead": res["lead"], "state": "live", "source": src,
                         "message": f"{clean} already has a live lead {res['lead'][:7]} ({res['lead']}); nothing opened"}, None, st, ""
@@ -1147,6 +1217,9 @@ def ensure_repo_lead(
                 if st in ("live", "unknown"):
                     raise EnsureError(f"cannot confirm that {stale} is dead (state {st}); refusing to open a lead")
                 dead_id, state = stale, st
+                held = held_refusal(dead_id, st, src)
+                if held is not None:
+                    return held, None, "enrolled", ""
         where = _lead_cwd(clean, cwd, rec, e)
         return None, dead_id, state, where
 
@@ -1191,7 +1264,7 @@ def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Ma
     raise EnsureError(f"no checkout of {repo} found (tried {', '.join(cands)}); pass --cwd DIR")
 
 
-def _format_human(res: dict[str, Any]) -> str:
+def _format_human(res: dict[str, Any], stale_state: str = "unknown") -> str:
     repo = res["repo"]
     if res.get("lead"):
         desig = format_designation(
@@ -1217,7 +1290,9 @@ def _format_human(res: dict[str, Any]) -> str:
     stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
     text = f"{repo}: no live lead found{stale}{extra}"
     if res.get("source") == "none":
-        text += f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo)}`"
+        hold = _hold_for_hint(res.get("stale_record"), stale_state)
+        text += (f"\n  No live {repo} lead here, but {hold}: `ensure` does not apply." if hold else
+                 f"\n  No live {repo} lead: open and record a fresh one with `{ensure_command(repo)}`")
     return text
 
 
@@ -1291,14 +1366,18 @@ def main(argv: list[str] | None = None) -> int:
             for r in rows:
                 r["state"] = probe_state(check_inspect, r["lead"])[0]
                 if r["state"] in DEAD_STATES:
-                    r["ensure_command"] = ensure_command(r["repo"])
+                    hold = _hold_for_hint(r["lead"], r["state"])
+                    if hold:
+                        r["held"] = hold
+                    else:
+                        r["ensure_command"] = ensure_command(r["repo"])
         if args.json:
             print(json.dumps(rows, indent=2, sort_keys=True))
         else:
             for r in rows:
                 line = f"{r['repo']}\t{r['lead'][:7]} ({r['lead']})\t{r.get('source', '')}\t{r.get('updated_at', '')}"
                 if args.check:
-                    line += f"\t{r['state']}" + (f"\t{r['ensure_command']}" if r.get("ensure_command") else "")
+                    line += f"\t{r['state']}" + (f"\t{r['ensure_command']}" if r.get("ensure_command") else f"\theld: {r['held']}" if r.get("held") else "")
                 print(line)
         return EXIT_OK
 
@@ -1324,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2, sort_keys=True))
         else:
             print(out["message"])
-        return EXIT_LIVE if out["status"] in ("live", "candidate") else EXIT_OK
+        return EXIT_LIVE if out["status"] in ("live", "candidate", "enrolled") else EXIT_OK
 
     if args.cmd == "set":
         try:
@@ -1368,9 +1447,10 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ade-lead-of: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    get_inspect = paseo_inspect_fn(args.paseo, env=cli_env)
     res = resolve_repo_lead(
         args.repo,
-        inspect=paseo_inspect_fn(args.paseo, env=cli_env),
+        inspect=get_inspect,
         list_agents=paseo_list_agents_fn(args.paseo, env=cli_env),
         list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
         state_dir=sdir,
@@ -1381,7 +1461,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
-        print(_format_human(res))
+        stale = res.get("stale_record")
+        print(_format_human(res, probe_state(get_inspect, stale)[0] if stale and res.get("source") == "none" else "unknown"))
     if res.get("verified") and res.get("lead"):
         return EXIT_OK
     if res.get("lead"):

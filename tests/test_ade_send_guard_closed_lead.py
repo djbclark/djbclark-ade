@@ -83,7 +83,7 @@ def test_owner_unknown_to_this_paseo_is_not_an_authority_failure(monkeypatch, tm
 def test_archived_enrolled_owner_still_refused_without_override(monkeypatch, tmp_path):
     wire(monkeypatch, {OWNER: {"Archived": True, "Status": "closed"}})
     d = run(OWNER, {}, tmp_path)
-    assert d.action == guard.REFUSE and f"{guard.ALLOW_ENV}={OWNER}" in d.reason
+    assert d.action == guard.REFUSE and f"{guard.ALLOW_ENV}=<its full id>" in d.reason and OWNER in d.reason
 
 
 def test_archived_enrolled_owner_override_names_the_owner_only(monkeypatch, tmp_path):
@@ -138,3 +138,47 @@ def test_hook_judge_passes_the_prefix_override_through_the_enrolled_path(monkeyp
     wire(monkeypatch, {OWNER: {"Archived": True, "Status": "closed"}})
     assert gate.judge(OWNER, None) is not None  # archived enrolled owner, no override: denied
     assert gate.judge(OWNER, OWNER) is None  # the same send with the prefix override: allowed
+
+
+def test_alias_target_with_the_owners_id_as_override_is_refused(monkeypatch, tmp_path):
+    """The override names the OWNER but the send is addressed to an archived alias: never resumes the alias."""
+    wire(monkeypatch, {ALIAS: {"Archived": True}, OWNER: {"Archived": True}})
+    d = run(ALIAS, {guard.ALLOW_ENV: OWNER}, tmp_path)
+    assert d.action == guard.REFUSE and d.target == ALIAS
+
+
+def test_the_refusal_hands_out_a_placeholder_never_the_real_id(monkeypatch, tmp_path):
+    wire(monkeypatch, {OWNER: {"Archived": True}})
+    d = run(OWNER, {}, tmp_path)
+    assert d.action == guard.REFUSE
+    assert f"{guard.ALLOW_ENV}={OWNER}" not in d.reason and f"{guard.ALLOW_ENV}=<its full id>" in d.reason
+    assert "operator's explicit instruction" in d.reason
+
+
+def test_a_replaced_archived_owner_is_never_resumed_by_the_override(monkeypatch, tmp_path):
+    """A completed handoff replaced the (archived) role owner: the override does not resurrect it beside its successor."""
+    wire(monkeypatch, {OWNER: {"Archived": True}, OTHER: {"Archived": False}})
+    monkeypatch.setattr(guard, "_follow", lambda ident, *a, **k: OTHER)
+    d = run(OWNER, {guard.ALLOW_ENV: OWNER}, tmp_path)
+    assert d.action == guard.REFUSE and "successor" in d.reason
+
+
+def test_an_unreadable_succession_ledger_refuses_the_override(monkeypatch, tmp_path):
+    wire(monkeypatch, {OWNER: {"Archived": True}})
+
+    def cyclic(*a, **k):
+        raise guard.succ.SuccessionError("cyclic")
+    monkeypatch.setattr(guard, "_follow", cyclic)
+    assert run(OWNER, {guard.ALLOW_ENV: OWNER}, tmp_path).action == guard.REFUSE
+
+
+def test_cli_not_found_match_is_the_agent_not_found_text(monkeypatch):
+    import subprocess as sp
+
+    def fake(rc, out, err):
+        monkeypatch.setattr(guard.subprocess, "run", lambda *a, **k: sp.CompletedProcess(a, rc, out, err))
+        return guard.paseo_inspect("/x/paseo", env={"ADE_PASEO_TRANSPORT": "cli"})
+    with pytest.raises(LookupError):
+        fake(1, '{"error": {"code": "AGENT_NOT_FOUND", "message": "Agent not found: x"}}', "")("x")
+    with pytest.raises(OSError):  # some other daemon-side failure that merely says "not found" is not the agent's absence
+        fake(1, "", "route /v1/foo not found")("x")

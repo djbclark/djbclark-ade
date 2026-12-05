@@ -77,6 +77,13 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   `The <repo> lead (<7> (<full id>)) is <archived|closed|gone|in error>. A fresh <repo> lead opens by default ... run
   `~/src/djbclark-ade/bin/ade-lead-of ensure <repo>``.
 - A `closed` or `error` lead no longer counts as a live candidate in `discover_live_candidates`.
+- **The coordination authority outranks this host's Paseo (adversary review of PR 1331, 2026-12-05).** Before `ensure` treats a
+  `gone`, `archived` or `closed` recorded lead as dead it asks `ade_coord.message_owner(<id>)`. An id that belongs to an enrolled
+  role held by another owner, or that is the owner itself but unknown to this Paseo (another host: `lead_paseo` and
+  `lead_djbclark-ade` belong to vps-hub agents), is **held**: `ensure` opens nothing and exits `4` (`status: enrolled`, the
+  owner named). A coordination read that fails stops `ensure` with exit `1` (fail closed). The same check keeps `ade-lead-of
+  list --check` (`held:` instead of the command, `held` in `--json`), `get` and the send-guard hints from advertising `ensure`
+  for such a lead. An enrolled role owner that this Paseo knows is archived or closed still gets a fresh lead.
 
 ### Own archived workers (operator ruling, 2026-11-21)
 
@@ -164,7 +171,10 @@ inspect with not-found). Now: (1) an owner Paseo does not know here (`LookupErro
 target) as the authoritative owner, state unchecked; the send itself reports a wrong host. (2) A `closed` but not archived owner
 reads `Archived: false` and passes or redirects as always: a send resumes it, no override needed. (3) An **archived** enrolled owner
 is refused unless the command carries `ADE_ALLOW_ARCHIVED_SEND=<the owner's full id>` and the send is addressed to that owner
-itself (an alias is replaced, so the override still never beats a redirect: send to the owner instead, the refusal says so).
+itself (an alias is replaced, so the override still never beats a redirect: send to the owner instead, the refusal says so),
+and never when a completed or acknowledged handoff replaced that owner or its succession ledger cannot be read (the same rule as
+`decide()`: a handed-off agent is never resumed). The refusal prints `ADE_ALLOW_ARCHIVED_SEND=<its full id>` as a placeholder with the
+operator-instruction wording of `decide()`, never the real id.
 (4) A role the broker cannot read, a generation mismatch, a retired or non-active role, a missing owner id or any inspect error
 other than not-found still refuses with `enrolled authority unavailable; no local fallback`, now followed by the coordination
 error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.

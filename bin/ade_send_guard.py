@@ -297,7 +297,7 @@ def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
                               check=False)
         if proc.returncode != 0:
             text = (proc.stderr + proc.stdout).lower()
-            if "not found" in text or "no agent" in text or "ambiguous" in text:
+            if "agent_not_found" in text or "agent not found" in text or "no agent" in text or "ambiguous" in text:
                 raise LookupError(ident)
             raise OSError(f"paseo agent inspect exited {proc.returncode}")
         return json.loads(proc.stdout)
@@ -407,6 +407,8 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
     """When a refusal leaves the sender at a dead end, name why and what to run: the target's state (archived, closed, gone) and,
     when it is a repo's lead, the exact `ade-lead-of ensure REPO` command that opens a fresh lead (operator ruling 2026-12-05).
     Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
+    if target.startswith("-"):  # an option, never an agent: nothing to inspect (decide() skips it too)
+        return ""
     try:
         try:
             record = paseo_inspect(paseo, env=env)(target)
@@ -421,6 +423,9 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
             repo = lead_of.infer_repo_from_agent(record)
         if repo is None:
+            hold = lead_of._hold_for_hint(ident, state)
+            if hold:
+                return f" The target {ident} is {state} on this Paseo, but {hold}: `ensure` does not apply; message the owner on its host."
             return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
                     f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
         return " " + lead_of.dead_lead_text(repo, ident, state)
@@ -449,11 +454,18 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                 return Decision(REDIRECT if enrolled != target else PASS, enrolled,
                                 "authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
             if record.get("Archived") is not False:
-                if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too
-                    return Decision(PASS, target, f"{enrolled} is the enrolled role owner and is archived: resumed on {ALLOW_ENV}")
+                if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too ...
+                    try:  # ... but never beats a local succession (decide(): a handed-off agent is never resumed)
+                        replaced = _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), kw.get("state_dir"), kw.get("home")) != enrolled
+                    except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
+                        replaced = True
+                    if not replaced:
+                        return Decision(PASS, target, f"{enrolled} is the enrolled role owner and is archived: resumed on {ALLOW_ENV}")
+                    return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived and a completed or acknowledged handoff "
+                                    "replaced it (or its succession ledger cannot be read): it is never resumed; send to its successor")
                 return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
-                                f"run it. To resume it on purpose, send to {enrolled} itself with {ALLOW_ENV}={enrolled} written in "
-                                "the same command before `paseo`")
+                                "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
+                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)")
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
     except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.

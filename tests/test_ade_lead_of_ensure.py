@@ -498,3 +498,136 @@ def test_discover_skips_closed_leads(world):
     assert lead_of.discover_live_candidates("r", list_agents=lambda: rows, ws_state_dir=world["ws"], env=world["env"]) == []
     rows[0]["status"] = "idle"
     assert [c["id"] for c in lead_of.discover_live_candidates("r", list_agents=lambda: rows, ws_state_dir=world["ws"], env=world["env"])] == [B]
+
+
+# --- the coordination authority outranks this host's Paseo (adversary review of PR 1331) ----------------------------------------
+
+OWNER_REMOTE = "2490d8f2-647f-4f4a-8e95-6179eeabe25b"
+
+
+def _coord_fake(monkeypatch, owner_of=None, error=None):
+    """Patch `ade_lead_of._coord` with a stand-in `message_owner(id)`: `owner_of` maps id -> role owner, `error` is raised instead."""
+    class Coord:
+        @staticmethod
+        def message_owner(ident):
+            if error is not None:
+                raise error
+            return (owner_of or {}).get(ident)
+    monkeypatch.setattr(lead_of, "_coord", lambda: Coord)
+
+
+def test_ensure_refuses_when_the_recorded_lead_is_owned_by_another_owner(world, monkeypatch):
+    px = Paseo({A: {"Archived": True, "Status": "closed"}})
+    record(world)
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    out = px.ensure(world)
+    assert out["status"] == "enrolled" and OWNER_REMOTE in out["message"] and "nothing opened" in out["message"]
+    assert px.launches == [] and px.plans == [] and recorded(world) == A
+
+
+def test_ensure_refuses_when_the_enrolled_owner_is_on_another_host(world, monkeypatch):
+    """The live example: the paseo repo's record names a vps-hub lead that this Paseo does not know ("gone")."""
+    px = Paseo({})
+    record(world, lead=OWNER_REMOTE)
+    _coord_fake(monkeypatch, {OWNER_REMOTE: OWNER_REMOTE})
+    out = px.ensure(world)
+    assert out["status"] == "enrolled" and "another host" in out["message"] and px.launches == []
+
+
+def test_ensure_still_opens_when_the_enrolled_owner_itself_is_dead_here(world, monkeypatch):
+    px = Paseo({A: {"Archived": True, "Status": "closed"}})
+    record(world)
+    _coord_fake(monkeypatch, {A: A})  # the role owner is this very agent and this Paseo knows it is archived
+    assert px.ensure(world)["status"] == "opened"
+
+
+def test_ensure_fails_closed_when_the_coordination_authority_cannot_be_read(world, monkeypatch):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    _coord_fake(monkeypatch, error=RuntimeError("enrollment unreadable"))
+    with pytest.raises(lead_of.EnsureError, match="coordination authority"):
+        px.ensure(world)
+    assert px.launches == [] and px.plans == []
+
+
+def test_the_enrolled_refusal_exits_4_on_the_cli(world, monkeypatch, capsys):
+    px = Paseo({})
+    record(world, lead=OWNER_REMOTE)
+    _coord_fake(monkeypatch, {OWNER_REMOTE: OWNER_REMOTE})
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: px.inspect)
+    monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: px.list_agents)
+    monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *a, **k: (lambda: []))
+    monkeypatch.setattr(lead_of, "plan_lead_launch", px.plan)
+    monkeypatch.setattr(lead_of, "launch_top_level_lead", px.launch)
+    rc = lead_of.main(["--state-dir", str(world["state"]), "--repo-leads-dir", str(world["rdir"]), "--paseo-home", str(world["home"]),
+                       "ensure", "secretspec-all", "--cwd", str(world["checkout"])])
+    assert rc == lead_of.EXIT_LIVE and px.launches == []
+
+
+def test_no_ensure_command_is_advertised_for_a_held_lead(world, monkeypatch):
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    held = lead_of.dead_lead_text("secretspec-all", A, "gone")
+    assert "ensure" in held and "does not apply" in held and "ade-lead-of ensure secretspec-all" not in held
+    _coord_fake(monkeypatch, {})
+    assert "ade-lead-of ensure secretspec-all" in lead_of.dead_lead_text("secretspec-all", A, "gone")
+    _coord_fake(monkeypatch, error=RuntimeError("x"))  # an unreadable authority never advertises either
+    assert "ade-lead-of ensure secretspec-all" not in lead_of.dead_lead_text("secretspec-all", A, "gone")
+
+
+def test_list_check_withholds_the_ensure_command_for_a_held_lead(world, monkeypatch, capsys):
+    px = Paseo({})
+    record(world, lead=OWNER_REMOTE)
+    _coord_fake(monkeypatch, {OWNER_REMOTE: OWNER_REMOTE})
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: px.inspect)
+    rc = lead_of.main(["--state-dir", str(world["state"]), "--repo-leads-dir", str(world["rdir"]), "--paseo-home", str(world["home"]),
+                       "list", "--check", "--json"])
+    rows = json.loads(capsys.readouterr().out)
+    assert rc == 0 and rows[0]["state"] == "gone" and "ensure_command" not in rows[0] and "role owner" in rows[0]["held"]
+
+
+def test_the_send_guard_hint_withholds_ensure_for_a_held_lead(world, monkeypatch):
+    px = Paseo({A: {"Archived": False, "Status": "closed", "Labels": {"ade.repo": "secretspec-all"}}})
+    record(world)
+    _enrolled_failure(monkeypatch)  # the guard's own authority read fails; the hint's own read says another owner holds A
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    monkeypatch.setattr(guard, "paseo_inspect", lambda *a, **k: px.inspect)
+    d = guard.guard(A, env=dict(world["env"]), state_dir=world["state"], home=world["home"])
+    assert d.action == guard.REFUSE and "ade-lead-of ensure secretspec-all" not in d.reason and "does not apply" in d.reason
+
+
+def test_dead_lead_note_never_inspects_an_option(monkeypatch):
+    seen = []
+    monkeypatch.setattr(guard, "paseo_inspect", lambda *a, **k: (lambda ident: seen.append(ident) or {}))
+    assert guard._dead_lead_note("--help", "paseo", {}, {}) == "" and seen == []
+
+
+def test_a_stale_record_of_unknown_state_refuses(world):
+    """The record names A, Paseo answers with a row that says neither live nor dead: nothing opens."""
+    px = Paseo({A: {"Status": "idle"}})  # no Archived field: `lead_state` reads `unknown`
+    record(world)
+    with pytest.raises(lead_of.EnsureError, match="cannot"):
+        px.ensure(world)
+    assert px.launches == []
+
+
+def test_plan_refuses_stale_evidence_even_with_a_usable_slice():
+    payload = json.dumps({"stale": True, "slices": [{"kind": "judgment", "dispatch": GOOD_DISPATCH, "dispatch_warnings": []}]})
+    with pytest.raises(lead_of.EnsureError, match="stale"):
+        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(payload))
+
+
+def test_ensure_refuses_a_closed_unarchived_lead_held_by_another_owner(world, monkeypatch):
+    px = Paseo({A: {"Archived": False, "Status": "closed"}})
+    record(world)
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    out = px.ensure(world)
+    assert out["status"] == "enrolled" and out["state"] == "closed" and px.launches == []
+
+
+def test_the_send_guard_hint_for_an_unrecorded_target_withholds_ensure_too(world, monkeypatch):
+    px = Paseo({A: {"Archived": False, "Status": "closed"}})  # no repo record, no repo label
+    _enrolled_failure(monkeypatch)
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    monkeypatch.setattr(guard, "paseo_inspect", lambda *a, **k: px.inspect)
+    d = guard.guard(A, env=dict(world["env"]), state_dir=world["state"], home=world["home"])
+    assert "does not apply" in d.reason and "ensure REPO" not in d.reason
