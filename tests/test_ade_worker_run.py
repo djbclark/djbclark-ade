@@ -2162,7 +2162,7 @@ def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     main, wt = make_repo(tmp_path)
     for rel in ("bin", "docs"):
         (wt / rel).mkdir(exist_ok=True)
-    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py"):
+    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py", "ade_no_report.py"):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
     (wt / "bin/ade-worker-run").chmod(0o755)
     (wt / "docs/dispatch-footer.md").write_text("footer\n")
@@ -3765,3 +3765,68 @@ def test_worker_run_rebind_claim_refuses_foreign_session_or_missing_before_launc
     assert bad_cli.returncode == 2 and "refusing delegate" in bad_cli.stderr
 
 
+
+
+# ---- the NO-REPORT launch receipt (issue #1287, docs/no-report-detector.md) ----
+
+def _receipts(env, monkeypatch):
+    d = env.tmp / "no-report"
+    monkeypatch.setenv("ADE_NO_REPORT_DIR", str(d))
+    return d / "receipts"
+
+
+def test_a_launch_writes_a_receipt_naming_the_worker_lead_paths_and_stub(env, monkeypatch):
+    rdir = _receipts(env, monkeypatch)
+    r = launch(env)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    rec = json.loads((rdir / f"{AGENT}.json").read_text())
+    assert (rec["agent_id"], rec["lead"], rec["slice"], rec["workspace_id"]) == (AGENT, LEAD, "alpha", out["workspaceId"])
+    assert rec["report"] == out["reportPath"] and rec["done"] == out["donePath"] and rec["state"] == "pending"
+    st = os.stat(out["reportPath"])
+    assert rec["stub"] == {"dev": st.st_dev, "ino": st.st_ino, "size": len("STATUS: working\n")}
+    assert os.path.isabs(rec["cwd"]) and f"NO-REPORT receipt {rdir / (AGENT + '.json')}" in r.stderr
+    assert "receiptPath" not in out                      # the launch's JSON contract is unchanged
+
+
+def test_no_footer_failed_and_foreign_report_launches_write_no_receipt(env, monkeypatch):
+    rdir = _receipts(env, monkeypatch)
+    r = env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", "/repo", "--no-footer", "--", "--no-wait", "BRIEF")
+    assert r.returncode == 0, r.stderr
+    assert not rdir.exists() or not list(rdir.iterdir())
+    env.data.update({"run_rc": 1})
+    r = env.run("--lead", LEAD, "--slice", "b", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
+    assert r.returncode == 1 and (not rdir.exists() or not list(rdir.iterdir()))
+    env.data.update({"run_rc": 0})
+    own = env.tmp / "own-report.md"
+    own.write_text("REAL EARLIER REPORT\n")
+    r = env.run("--lead", LEAD, "--slice", "c", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", f"BRIEF\nReport: {own}")
+    assert r.returncode == 0, r.stderr
+    assert "no NO-REPORT receipt" in r.stderr and (not rdir.exists() or not list(rdir.iterdir()))
+
+
+def test_a_brief_labelled_report_that_does_not_exist_yet_gets_a_receipt_without_a_stub(env, monkeypatch):
+    rdir = _receipts(env, monkeypatch)
+    own = env.tmp / "fresh-report.md"
+    r = env.run("--lead", LEAD, "--slice", "d", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", f"BRIEF\nReport: {own}")
+    assert r.returncode == 0, r.stderr
+    rec = json.loads((rdir / f"{AGENT}.json").read_text())
+    assert rec["report"] == str(own) and rec["stub"] is None
+
+
+def test_an_unwritable_receipt_directory_never_fails_the_launch(env, monkeypatch):
+    blocker = env.tmp / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("ADE_NO_REPORT_DIR", str(blocker / "sub"))
+    r = launch(env)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["agentId"] == AGENT and "warning: no NO-REPORT receipt" in r.stderr
+
+
+def test_an_interactive_lead_placement_child_gets_no_receipt(env, monkeypatch):
+    """adversary r2 L1: a human-interactive child may open with a text-only question; that is not a missing report."""
+    rdir = _receipts(env, monkeypatch)
+    env.data["agents"] = [{"id": LEAD, "status": "running"}]
+    env.state(LEAD, "wks_ambient")
+    r = env.run("--lead", LEAD, "--slice", "i", "--interactive", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
+    assert not rdir.exists() or not list(rdir.iterdir()), r.stderr
