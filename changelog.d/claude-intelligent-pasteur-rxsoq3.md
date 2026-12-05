@@ -6,6 +6,11 @@
 - `docs/wait-kinds.md` recorded the operator's rulings (all ten kinds, `WAITING:` as line 2 of a report, a capped and tuned
   `until`, the lead plus the operator notified of a Delayed operator wait) and designed a tuner that adjusts each kind's
   bounds from measured wait times (#1326)
+- `docs/wait-kinds.md` settled the review follow-ups of #1327 before implementation: a `crossed` log line, a `cancelled` end
+  for archived workers, ends read from the re-check source, deadline kinds held at or above their seed, late-wait notices sent
+  through the no-report watcher's sender, `until` required for `quota`, no weekly Delayed count, a `bound_source` log field,
+  and operator rulings VIII.6 (the until cap covers `backoff`) and VIII.7 (tuner numbers accepted, with damped steps after a
+  reversal) (#1338)
 
 ### Added
 - `bin/ade-gh-guard` wrote a `started` line before every outward GitHub write and a `done`/`failed` line after it
