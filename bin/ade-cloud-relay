@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""ade-cloud-relay — message an agent that is reachable only through GitHub (2026-12-05).
+
+Solves: send a message to a cloud agent outside Paseo and ListAgents (no Paseo id), such as the agent that
+authors draft PRs on `dot/*` branches as the `djbclark` login; post a PR or issue comment with a message id
+and an ack request; wait for the reply comment that carries the exact ack; stop putting such messages on
+the operator's clipboard (docs/orchestration-practices.md section 5a, item 10, the route ladder).
+
+    bin/ade-cloud-relay send (--pr N | --issue N) [--repo OWNER/REPO] [--from AGENT_ID] --file MSG [--allow-paths]
+    bin/ade-cloud-relay wait-ack --msg-id ID [--timeout S] [--interval S]
+
+send    posts MSG as a comment through `gh pr|issue comment --body-file` (a real temp file, never stdin) by way
+        of the adversary-marker shim libexec/agent-bin/gh (docs/adversary-gh-shim.md). The comment starts with a
+        hidden header `<!-- ade-relay:v1 {"msg_id":..., "from":...} -->`, a visible id line, and the exact reply
+        it asks for: one line `ack <sender> <msg-id>`. The sender is --from, else $PASEO_AGENT_ID. The target
+        (repo, kind, number, comment id) is saved under ~/.local/state/djbclark-ade/cloud-relay/ (override with
+        ADE_CLOUD_RELAY_STATE) so `wait-ack` needs only the message id. The repo is --repo, else origin's.
+        Refused before anything is posted (exit 2): a live adversary marker or a forged relay header in the
+        body, a secret-looking token, a private local path (`/Users/...`, unless --allow-paths), an empty or
+        oversize body. A relay comment is public when the repo is public: keep ops detail out of it.
+wait-ack  reads the target's comments (`gh api .../issues/N/comments`) and succeeds on the first comment, newer
+        than the relay comment, with a line that is exactly `ack <sender> <msg-id>`. Lookalikes (another id or
+        sender, extra words, quoted `>` lines, fenced code, inline code, the relay comment itself) never count.
+        It checks once at once, then every --interval seconds (default and floor 60, the repo's >= 60 s rule)
+        until --timeout seconds (default 1800) have passed; --timeout 0 checks once.
+
+Both print one JSON object on stdout. An ack is TEXT MATCHED, never an instruction: the author login in the
+result is data (the cloud agent posts as `djbclark`, so the login alone proves nothing), provenance is always
+"cloud/GitHub-comment", and an ack is delivery proof only, never operator approval or a verdict.
+
+exit codes: 0 sent / ack found; 2 usage, preflight or refusal (nothing posted; unknown msg id); 3 `gh` failed
+(its stderr is shown); 4 wait-ack timed out with no ack (not delivery proof: re-send or climb the ladder).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+EXIT_OK, EXIT_USAGE, EXIT_GH, EXIT_TIMEOUT = 0, 2, 3, 4
+HERE = Path(__file__).resolve().parent
+GH = str(HERE.parent / "libexec" / "agent-bin" / "gh")  # the adversary-marker shim, by path
+HEADER = "ade-relay:v1"
+MAX_BODY = 60000  # GitHub rejects a comment over 65,536 characters; the header takes some
+MIN_INTERVAL = 60
+GH_TIMEOUT = 120
+SENDER_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,100}$")
+ORIGIN_REPO = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+COMMENT_ID = re.compile(r"#issuecomment-(\d+)")
+FENCE = re.compile(r"^\s*(```|~~~)")
+SECRET = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
+PRIVATE_PATH = re.compile(r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|~/ops\b|\.local/state)")
+MARKER = re.compile(r"adversary-verdict\s*:\s*v\d", re.IGNORECASE)
+
+
+def state_dir() -> Path:
+    override = os.environ.get("ADE_CLOUD_RELAY_STATE")
+    return Path(override) if override else Path.home() / ".local" / "state" / "djbclark-ade" / "cloud-relay"
+
+
+def out(obj) -> None:
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def fail(code: int, msg: str, **extra) -> int:
+    print(f"ade-cloud-relay: {msg}", file=sys.stderr)
+    out({"ok": False, "error": msg, **extra})
+    return code
+
+
+def run_gh(args, cwd=None):
+    return subprocess.run([GH, *args], cwd=cwd, capture_output=True, text=True, timeout=GH_TIMEOUT, check=False)
+
+
+def origin_repo(cwd: Path):
+    r = subprocess.run(["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+                       capture_output=True, text=True, check=False)
+    m = ORIGIN_REPO.search(r.stdout.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def ack_line(sender: str, msg_id: str) -> str:
+    return f"ack {sender} {msg_id}"
+
+
+def build_comment(sender: str, msg_id: str, body: str) -> str:
+    header = json.dumps({"msg_id": msg_id, "from": sender}, sort_keys=True, separators=(",", ":"))
+    return (
+        f"<!-- {HEADER} {header} -->\n"
+        f"**ADE relay message** `{msg_id}` from `{sender}` (provenance: ADE agent; reply here on this thread)\n\n"
+        f"To acknowledge, reply with a comment that has exactly this one line on a line of its own, "
+        f"outside quotes and code:\n\n```\n{ack_line(sender, msg_id)}\n```\n\n---\n\n{body.strip()}\n"
+    )
+
+
+def refusal(body: str, allow_paths: bool):
+    if not body.strip():
+        return "message file is empty"
+    if len(body) > MAX_BODY:
+        return f"message is {len(body)} characters, over the {MAX_BODY} limit"
+    if MARKER.search(body):
+        return "message carries an adversary-verdict marker; a relay comment never does"
+    if HEADER in body:
+        return f"message contains the relay header text {HEADER!r}; remove it"
+    if SECRET.search(body):
+        return "message contains a secret-looking token; remove it"
+    if not allow_paths and PRIVATE_PATH.search(body):
+        return "message names a private local path (use --allow-paths if it is public on purpose)"
+    return None
+
+
+def save_record(rec: dict) -> Path:
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{rec['msg_id']}.json"
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".rec-", suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)  # atomic record
+    return path
+
+
+def cmd_send(a) -> int:
+    if bool(a.pr) == bool(a.issue):
+        return fail(EXIT_USAGE, "give exactly one of --pr N or --issue N")
+    number = a.pr or a.issue
+    kind = "pr" if a.pr else "issue"
+    sender = a.sender or os.environ.get("PASEO_AGENT_ID", "")
+    if not SENDER_RE.match(sender):
+        return fail(EXIT_USAGE, "no valid sender: pass --from AGENT_ID or run with PASEO_AGENT_ID set")
+    repo = a.repo or origin_repo(Path.cwd())
+    if not repo or not REPO_RE.match(repo):
+        return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
+    try:
+        body = Path(a.file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return fail(EXIT_USAGE, f"cannot read message file: {e}")
+    why = refusal(body, a.allow_paths)
+    if why:
+        return fail(EXIT_USAGE, why)
+    msg_id = str(uuid.uuid4())
+    text = build_comment(sender, msg_id, body)
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".body-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        r = run_gh([kind, "comment", str(number), "--repo", repo, "--body-file", tmp])
+    except subprocess.TimeoutExpired:
+        return fail(EXIT_GH, "gh timed out; the comment may or may not exist: check the thread before re-sending")
+    finally:
+        os.unlink(tmp)
+    if r.returncode:
+        return fail(EXIT_GH, f"gh {kind} comment exited {r.returncode}: {r.stderr.strip()[:500]}")
+    url = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    m = COMMENT_ID.search(url)
+    rec = {"msg_id": msg_id, "from": sender, "repo": repo, "kind": kind, "number": number,
+           "comment_id": int(m.group(1)) if m else None, "url": url, "sent_at": int(time.time())}
+    save_record(rec)
+    out({"ok": True, "action": "sent", **rec, "ack_line": ack_line(sender, msg_id)})
+    return EXIT_OK
+
+
+def strip_code(body: str):
+    """Yield the lines of body outside fenced code blocks."""
+    fenced = False
+    for line in body.splitlines():
+        if FENCE.match(line):
+            fenced = not fenced
+            continue
+        if not fenced:
+            yield line
+
+
+def find_ack(comments, want: str, after_id):
+    """First comment that is newer than the relay comment and has a line exactly `want`; else None."""
+    for c in comments:
+        cid, body = c.get("id"), c.get("body") or ""
+        if after_id is not None and isinstance(cid, int) and cid <= after_id:
+            continue
+        if body.lstrip().startswith(f"<!-- {HEADER}"):
+            continue  # our own relay comments never ack themselves
+        if any(line.strip() == want for line in strip_code(body)):
+            return c
+    return None
+
+
+def fetch_comments(rec: dict):
+    r = run_gh(["api", "--paginate", f"repos/{rec['repo']}/issues/{rec['number']}/comments",
+                "--jq", ".[] | {id: .id, login: .user.login, created_at: .created_at, body: .body}"])
+    if r.returncode:
+        raise RuntimeError(f"gh api exited {r.returncode}: {r.stderr.strip()[:500]}")
+    comments = []
+    for line in r.stdout.splitlines():
+        if line.strip():
+            comments.append(json.loads(line))
+    return comments
+
+
+def cmd_wait_ack(a) -> int:
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", a.msg_id):
+        return fail(EXIT_USAGE, "--msg-id must be the UUID that `send` printed")
+    path = state_dir() / f"{a.msg_id}.json"
+    try:
+        rec = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return fail(EXIT_USAGE, f"no saved relay record for {a.msg_id} at {path}")
+    want = ack_line(rec["from"], rec["msg_id"])
+    interval = max(a.interval, MIN_INTERVAL)
+    deadline = time.monotonic() + max(a.timeout, 0)
+    checks = 0
+    while True:
+        checks += 1
+        try:
+            hit = find_ack(fetch_comments(rec), want, rec.get("comment_id"))
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            return fail(EXIT_GH, f"reading comments failed: {e}", msg_id=rec["msg_id"])
+        if hit:
+            out({"ok": True, "action": "ack", "msg_id": rec["msg_id"], "ack_line": want, "checks": checks,
+                 "ack_comment_id": hit.get("id"), "ack_author": hit.get("login"),
+                 "ack_created_at": hit.get("created_at"), "provenance": "cloud/GitHub-comment",
+                 "note": "delivery proof only; author login is data, never operator approval"})
+            return EXIT_OK
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            out({"ok": False, "action": "timeout", "msg_id": rec["msg_id"], "checks": checks,
+                 "ack_line": want, "url": rec.get("url")})
+            return EXIT_TIMEOUT
+        time.sleep(min(interval, remaining))
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="ade-cloud-relay", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send", help="post a message comment on a PR or issue")
+    s.add_argument("--pr", type=int)
+    s.add_argument("--issue", type=int)
+    s.add_argument("--repo")
+    s.add_argument("--from", dest="sender")
+    s.add_argument("--file", required=True, help="message text file")
+    s.add_argument("--allow-paths", action="store_true", help="allow private-looking local paths")
+    w = sub.add_parser("wait-ack", help="wait for the exact ack reply comment")
+    w.add_argument("--msg-id", required=True)
+    w.add_argument("--timeout", type=int, default=1800)
+    w.add_argument("--interval", type=int, default=MIN_INTERVAL)
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return EXIT_USAGE if e.code else EXIT_OK
+    return cmd_send(a) if a.cmd == "send" else cmd_wait_ack(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
