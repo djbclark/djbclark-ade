@@ -257,10 +257,15 @@ def selector_state(headers: dict, path: str, body: bytes | None) -> tuple[bool, 
         problem = "bad-selector-value"
     route = canonical_route(path)
     if body and default_provider(path) != "firecrawl-cloud":
+        # A content-route body we cannot read as plain JSON could still carry the selector once the upstream
+        # decodes it (gzip, or nesting deeper than Python allows): refuse it locally rather than forward it.
+        enc = [v.strip().lower() for k, v in headers.items() if k.lower() == "content-encoding"]
+        if any(e not in ("", "identity") for e in enc):
+            return True, "encoded-body"
         try:
             doc = json.loads(body)
         except (ValueError, RecursionError):
-            doc = None
+            return True, "unparseable-body"
         if isinstance(doc, dict) and "providers" in doc:
             selected = True
             if doc["providers"] != SELECTOR_VALUE or (values and values[0] != SELECTOR_VALUE):
@@ -268,6 +273,13 @@ def selector_state(headers: dict, path: str, body: bytes | None) -> tuple[bool, 
     if route == UNLIMITED_ROUTE:
         selected = True
     return selected, problem
+
+
+PROBLEM_TEXT = {
+    "bad-selector-value": "the selector value must be exactly: unlimited",
+    "encoded-body": "a Content-Encoding body cannot be checked for the selector; send plain JSON",
+    "unparseable-body": "the body is not JSON this router can check for the selector",
+}
 
 
 class Unlimited:
@@ -292,7 +304,7 @@ class Unlimited:
             return self._refuse(origin, "unknown-ade-route", "unknown ADE route", 404)
         _, problem = selector_state(headers, path, body)
         if problem:
-            return self._refuse(origin, problem, "the selector value must be exactly: unlimited", 400)
+            return self._refuse(origin, problem, PROBLEM_TEXT.get(problem, PROBLEM_TEXT["bad-selector-value"]), 400)
         if route not in (UNLIMITED_ROUTE,) + SEARCH_ROUTES or method != "POST":
             return self._refuse(origin, "unsupported-route",
                                 "only authenticated POST /v1/search or /v2/search can be served locally", 400)

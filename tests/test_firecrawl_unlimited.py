@@ -392,10 +392,30 @@ class RequestTargetTricks(StrictBase):
         make_corpus(self.corpus_path)
         sel = [("X-Firecrawl-Providers", "unlimited")]
         st, _, doc = self.req("POST", "/v2/search", raw=b"[" * 20000, headers=sel)
-        self.assertEqual((st, doc["reason"]), (400, "bad-body"))
-        st, _, doc = self.req("POST", "/v2/search", raw=b"[" * 200000, headers=sel)
+        self.assertEqual((st, doc["reason"]), (400, "unparseable-body"))
+        st, _, doc = self.req("POST", "/v2/search", raw=json.dumps({"query": "a" * 70000}).encode(), headers=sel)
         self.assertEqual((st, doc["reason"]), (413, "bad-body"))
         self.assert_no_upstream()
+
+    def test_unreadable_content_bodies_are_refused_not_forwarded(self):
+        import gzip
+        make_corpus(self.corpus_path)
+        gz = gzip.compress(b'{"query":"agent","providers":"unlimited"}')
+        st, _, doc = self.req("POST", "/v2/search", raw=gz, headers=[("Content-Encoding", "gzip")])
+        self.assertEqual((st, doc["reason"]), (400, "encoded-body"))
+        deep = b'{"providers":"unlimited","x":' + b"[" * 1200 + b"]" * 1200 + b"}"
+        st, _, doc = self.req("POST", "/v2/search", raw=deep)  # Python may parse it (then the extra field) or not
+        self.assertEqual(st, 400)
+        self.assertIn(doc["reason"], ("unparseable-body", "unsupported-field"))
+        for path in ("/v2/scrape", "/v2/map"):
+            st, _, doc = self.req("POST", path, raw=b"{not json")
+            self.assertEqual((st, doc["reason"]), (400, "unparseable-body"), path)
+        self.assert_no_upstream()
+        # identity encoding and non-content routes are unchanged
+        st, hdrs, _ = self.req("POST", "/v2/search", {"query": "plain"}, [("Content-Encoding", "identity")])
+        self.assertEqual(hdrs["X-Firecrawl-Backend"], "primary")
+        self.req("POST", "/v2/agent", raw=b"{not json")
+        self.assertEqual(len(self.p.seen), 2)
 
     def test_canonical_route(self):
         self.assertEqual(fu.canonical_route("/V2//./x/../Search/?a=b#c"), "/v2/search")

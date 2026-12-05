@@ -27,7 +27,9 @@ the site role and are not part of this release.
   there, or `POST /ade/v1/search/unlimited` (what the MCP tool calls). The router decides "strict or not" on a canonical
   route (fragment, `;` parameters, repeated or backslash separators, dot segments and repeated percent-encoding removed),
   so a spelling trick such as `//ade/...`, `/%61de/...` or `/v2/search#x` lands in strict mode, never around it.
-  A `providers` body key on any other content route (developer search, scrape, crawl, map, extract) is a selector too, so it
+  On those content routes a body that cannot be read as plain JSON (a `Content-Encoding` other than identity, or JSON this
+router cannot parse) is a local 400 (`encoded-body`, `unparseable-body`), because an upstream might decode what the router
+cannot. A `providers` body key on any other content route (developer search, scrape, crawl, map, extract) is a selector too, so it
   gets a 400 rather than reaching a limited provider.
 - The value must be exactly `unlimited`. A repeated header, a different value, a header/body disagreement: HTTP 400
   (`bad-selector-value`). The selector on any other route (scrape, crawl, map, developer search, agent): 400
