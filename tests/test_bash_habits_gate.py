@@ -2077,6 +2077,8 @@ def test_gnu_after_a_path_assignment_is_denied_with_the_corrected_command(gtools
     "x=(\nchmod --reference=a b\n); echo done",
     "open() { :; }; open x",                                    # a function named open would call itself
     "x=(open a b); open c",
+    "x=(one\nopen two\n); echo \"${x[@]}\"",                  # a later element: only the array span knows it is data
+    "x=(one\nchmod --reference=a b\n); echo done",
 ])
 def test_array_data_and_function_names_are_denied_not_rewritten(command, gtools_path):
     out = rewritten(command, gtools_path["with"])
@@ -2253,6 +2255,11 @@ def test_recursive_grep_deny_carries_a_corrected_rg_command(command, corrected):
     "echo $(grep -rn foo src)",               # a trailing `)` glued to a word
     "grep -rn --exclude-dir=$d foo src",      # an unquoted expansion in a glob
     "grep -rn --include='a'\"b\" foo src",    # a value that is not one plain word or one quoted string
+    "grep -rn foo src &>out",                 # `&>` splits the stage: the redirection is not part of it
+    "grep -rn foo src >",
+    "grep -r \"-n\" foo src",                 # a quoted operand that is an option for grep and for rg alike
+    "grep -rn foo src>out",
+    "grep -rn --inc\"lude\"='*.py' foo src",
 ])
 def test_recursive_grep_deny_keeps_the_generic_text_when_a_flag_is_not_proven(command):
     out = run(command)
@@ -2315,7 +2322,8 @@ def test_rtk_hook_with_the_gate_switched_off_changes_nothing(gtools_path, monkey
     mod = _load_rtk(monkeypatch, gtools_path["with"])
     monkeypatch.setenv("BASH_HABITS_GATE_OFF", "1")
     event = {"tool_name": "Bash", "tool_input": {"command": "chmod --reference=a b; open x"}}
-    assert mod._with_gate_fixes(event, json.dumps(event)) == json.dumps(event)
+    raw = json.dumps(event)                    # taken first: a rewrite changes `event` in place
+    assert mod._with_gate_fixes(event, raw) == raw
 
 
 @pytest.mark.parametrize("command", [
@@ -2324,6 +2332,8 @@ def test_rtk_hook_with_the_gate_switched_off_changes_nothing(gtools_path, monkey
     "echo $((open x)); open y",
     "timeout chmod chmod --reference=a b",                        # the first `chmod` is timeout's duration, not the command
     "ls | xargs -I{} head -n -1 {}",
+    "timeout open open x",                                        # the first `open` is timeout's duration
+    "chmod --reference=a \"b",                                    # an unterminated quote: no position scan is possible
 ])
 def test_gnu_and_open_ambiguous_forms_are_denied_not_rewritten(command, gtools_path):
     out = rewritten(command, gtools_path["with"])
@@ -2358,3 +2368,26 @@ def test_plan_is_none_when_the_position_scan_and_the_gate_scan_disagree(monkeypa
     monkeypatch.setenv("PATH", gtools_path["with"]["PATH"])
     monkeypatch.setattr(gate, "_gate_modern_counts", lambda cmd: (2, 0) if "gchmod" not in cmd else (0, 0))
     assert gate.plan_fixes("chmod --reference=a b").command is None
+
+
+def test_open_clean_path_that_needs_quoting_is_not_written_into_the_command(gtools_path, tmp_path):
+    fake = tmp_path / "my repo" / "claude" / "hooks"
+    fake.mkdir(parents=True)
+    copy = fake / "bash_habits_gate.py"
+    copy.write_text(HOOK.read_text())
+    (tmp_path / "my repo" / "bin").mkdir()
+    (tmp_path / "my repo" / "bin" / "open-clean").write_text("#!/bin/sh\n")
+    (tmp_path / "my repo" / "bin" / "open-clean").chmod(0o755)
+    out = hook_result(run_hook("open -a Foo", gtools_path["with"], hook=copy))
+    assert isinstance(out, str) and "Re-run this corrected command: ~/src/djbclark-ade/bin/open-clean -a Foo" in out
+
+
+def test_rg_hint_failure_never_changes_the_verdict(monkeypatch):
+    gate = _load_gate()
+
+    def boom(cmd):
+        raise ValueError("bug in the hint")
+
+    monkeypatch.setattr(gate, "_rg_equivalent", boom)
+    assert gate.tree_grep_reason("grep -rn foo src") == gate.TREE_GREP_REASON
+    assert gate.check("grep -rn foo src")[0] == gate.TREE_GREP_REASON

@@ -35,7 +35,7 @@ def _with_gate_fixes(event: dict, raw: str) -> str:
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
         fixed = gate.rewrite_command(command)
-        if not fixed or fixed == command:
+        if not fixed:
             return raw
         event["tool_input"] = dict(event["tool_input"], command=fixed)
         return json.dumps(event)

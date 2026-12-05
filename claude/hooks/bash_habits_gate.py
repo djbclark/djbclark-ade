@@ -1792,9 +1792,8 @@ class Fix(NamedTuple):
     """What `plan_fixes` found for a command that tripped rule 1, 3 or 6.
 
     command: the corrected command, or None when the command is too ambiguous to correct with certainty.
-    safe:    False when the correction is for the agent to re-run, never applied silently (sudo, PATH=, BSD `sed -i ''`,
-             a missing GNU tool or open-clean).
-    missing: parenthesised notes for the deny message, one per tool that is not installed.
+    safe:    False when the correction is for the agent to re-run, never applied silently (sudo, PATH=, BSD `sed -i ''`).
+    missing: parenthesised notes for the deny message, one per tool that is not installed; a rewrite needs none.
     notes:   what a rewrite changed, for the `additionalContext` note; names: what to write next time.
     also:    how to phrase each fix when another rule's denial wins ("Also <also>.")."""
     command: str | None
@@ -1876,7 +1875,8 @@ def _plan_words(cmd: str, kind: str):
                 found.append((_stage_word(stage, (tool,), lambda pre, word: command_word(pre + " " + word)[0] == word), tool))
             xa = xargs_args(stage)
             if xa and gnu_only("xargs", xa):
-                found.append((_stage_word(stage, ("xargs",), lambda pre, word: xargs_args(pre + " xargs ZZ") == ["ZZ"]), "xargs"))
+                # no accept test: an `xargs` option that trips means the stage's first `xargs` word is the one `xargs_args` read
+                found.append((_stage_word(stage, ("xargs",), lambda pre, word: True), "xargs"))
         for w, tool in found:
             if w is None:
                 return None
@@ -1897,7 +1897,6 @@ def _plan_words(cmd: str, kind: str):
                 text, real = _open_clean_word()
                 if not real:
                     missing.append(f" (`bin/open-clean` is not an executable file next to this hook: run `{OPEN_CLEAN_HOME}`.)")
-                    safe = False
                 names["`open-clean`"] = notes[f"bare `open` to `{text}` (`open` hands your environment to the app it starts)"] = 1
             else:
                 g = "g" + tool
@@ -1906,7 +1905,6 @@ def _plan_words(cmd: str, kind: str):
                 text = (found_g or g) if absolute else g
                 if not found_g:
                     missing.append(f" (`{g}` is not on PATH: `brew install {G_BREW.get(tool, 'coreutils')}`.)")
-                    safe = False
                 if absolute:
                     safe = False
                 names[f"`{g}`"] = notes[f"`{tool}` to `{g}` (that option is GNU-only; this Mac's `{tool}` is BSD)"] = 1
@@ -1937,7 +1935,6 @@ def plan_fixes(cmd: str) -> Fix:
         fixed, safe = out, safe and sed_safe
         if not shutil.which("gsed"):
             missing.append(" (`gsed` is not on PATH: `brew install gnu-sed`.)")
-            safe = False
         notes.append("bare `sed` to `gsed` (this Mac's `sed` is BSD sed)")
         names.append("`gsed`")
         also.append("write `gsed`, not bare `sed`")
@@ -2023,14 +2020,14 @@ def _rg_equivalent(cmd: str) -> str | None:
             if "<" in m or ">" in m:
                 return None
             if dashdash or not m.startswith("-") or m == "-":
+                if not dashdash and re.match(r"""["']-""", r):
+                    return None                              # a quoted operand that starts with `-` is an option to both tools
                 ops.append(r)
             elif m == "--":
                 dashdash = True
             elif m.startswith("--"):
                 name, eq, _value = r[2:].partition("=")
                 prefix = "--" + name + eq
-                if not (m.startswith(prefix) and r.startswith(prefix)):
-                    return None
                 if not eq and name in ("recursive", "extended-regexp"):
                     continue
                 if eq and name in ("include", "exclude", "exclude-dir"):
@@ -2041,8 +2038,6 @@ def _rg_equivalent(cmd: str) -> str | None:
                     continue
                 return None
             else:
-                if m != r:
-                    return None
                 kept = "".join(c for c in r[1:] if c in RG_KEEP)
                 for c in r[1:]:
                     if c in "rRE" or c in RG_KEEP:
