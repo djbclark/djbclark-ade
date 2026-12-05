@@ -475,6 +475,9 @@ def observe_hermes_checklist(
     return out
 
 
+KNOWN_PLATFORMS = ("mac", "linux")
+
+
 def host_platform_name() -> str:
     """This machine's catalog platform name: ``mac``, ``linux``, else the lowercase system name."""
     sysname = platform.system().lower()
@@ -489,7 +492,10 @@ def platform_supported(row: dict[str, Any]) -> bool:
     platforms = row.get("platforms")
     if not isinstance(platforms, list) or not platforms:
         return True
-    return host_platform_name() in platforms
+    host = host_platform_name()
+    if host not in KNOWN_PLATFORMS:
+        return True  # unrecognised OS: do not silently skip every component
+    return host in platforms
 
 
 def not_expected_reason(row: dict[str, Any]) -> str:
@@ -2183,7 +2189,7 @@ def doctor(
             status = "never" if row["class"] == "never" else "unchosen"
             obs.append(Observation(
                 "component", str(row["id"]), status,
-                "not selected for installation; no probe",
+                f"not selected for installation ({not_expected_reason(row)}); no probe",
             ))
             continue
         o = observe_component(
@@ -2512,6 +2518,11 @@ def apply_updates(
         hold = ade_forks.installer_hold(cid)
         if hold:
             entry.update(action="blocked", reason=hold)
+            report["components"].append(entry)
+            continue
+        if not platform_supported(rows_by_id[cid]):
+            # observe_component reports "unchosen" for these, which would let the update run.
+            entry.update(action="skip-not-installed", reason=not_expected_reason(rows_by_id[cid]))
             report["components"].append(entry)
             continue
         pre = observe_component(

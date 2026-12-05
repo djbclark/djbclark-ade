@@ -2299,3 +2299,35 @@ def test_mac_only_rows_do_not_fail_doctor_on_linux(monkeypatch):
     assert ai.expected_installed(by_id["rex"])
     plan = {s["id"]: s for s in ai.plan(ai.load_catalog(root=REPO))}
     assert plan["rex"]["action"] == "skip" and "excludes this machine" in plan["rex"]["reason"]
+
+
+def test_update_yes_skips_platform_excluded_row(tmp_path, monkeypatch):
+    """A row whose platforms excludes this OS must never get its update_argv run (adversary, #1300)."""
+    monkeypatch.setattr(ai.platform, "system", lambda: "Linux")
+    root = _fixture_root(tmp_path)
+    catalog = ai.load_catalog(root=root)
+    row = {c["id"]: c for c in catalog.components}["tool-a"]
+    row["platforms"] = ["mac"]
+    row["probe_argv"] = ["definitely-not-a-binary-xyz", "--version"]
+    run, calls = _update_run_spy()
+    report, rc = ai.apply_updates(catalog, dry_run=False, run=run, state_path=tmp_path / "updates.json")
+    assert rc == 0
+    assert calls == []
+    entry = {e["id"]: e for e in report["components"]}["tool-a"]
+    assert entry["action"] == "skip-not-installed"
+    assert "excludes this machine" in entry["reason"]
+
+
+def test_unrecognised_host_does_not_skip_every_component(monkeypatch):
+    monkeypatch.setattr(ai.platform, "system", lambda: "FreeBSD")
+    assert ai.expected_on_host({"id": "x", "class": "hard", "platforms": ["mac", "linux"]}) is True
+
+
+@pytest.mark.parametrize("bad", [["Mac"], ["macos"], ["darwin"], ["Linux"], ["mac", "windows"]])
+def test_catalog_rejects_unknown_platform_names(tmp_path, bad):
+    root = _fixture_root(tmp_path)
+    path = root / "config" / "install.toml"
+    text = path.read_text().replace('platforms = ["mac", "linux"]', f"platforms = {json.dumps(bad)}", 1)
+    path.write_text(text)
+    with pytest.raises(Exception, match="platforms must be drawn from"):
+        ai.load_catalog(root=root)

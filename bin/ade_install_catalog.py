@@ -196,6 +196,13 @@ def validate_catalog_semantics(
             val = row.get(field)
             if val is not None and not isinstance(val, str):
                 raise CatalogValidationError(f"{path}: component[{i}].{field} must be a string")
+        platforms = row.get("platforms")
+        if platforms is not None and not (
+            isinstance(platforms, list) and all(p in ("mac", "linux") for p in platforms)
+        ):
+            raise CatalogValidationError(
+                f"{path}: component[{i}] id={row.get('id')!r}: platforms must be drawn from ['linux', 'mac']"
+            )
         _validate_argv_field(row, field="install_argv", path=path, index=i)
         _validate_argv_field(row, field="update_argv", path=path, index=i)
         _validate_argv_field(row, field="probe_argv", path=path, index=i)
