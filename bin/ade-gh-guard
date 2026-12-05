@@ -86,6 +86,10 @@ ITEM_VALUE_FLAGS = frozenset({"-R", "--repo", "-b", "--body", "-F", "--body-file
                               "--add-project", "--remove-project", "--add-reviewer", "--remove-reviewer",
                               "--event", "--name", "--branch-repo", "--base-branch", "--type", "--add-type"})
 
+# Short flags that are switches for one verb although another verb gives them a value: `pr review` -a/-c/-r are --approve,
+# --comment and --request-changes; `pr merge` -m/-r/-s/-d are --merge, --rebase, --squash and --delete-branch.
+VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
+
 
 def _split(words: list[str], value_flags: frozenset) -> tuple[list[str], list[tuple[str, str]]]:
     """(positionals, [(flag, value)]) of `words`: `--flag=value`, `--flag value`, `-fVALUE` (one-letter flag with the value attached)
@@ -130,9 +134,11 @@ def outward_write(argv: list[str]) -> dict | None:
             return None
         endpoint = pos[0] if pos else ""
         return {"sub": "api", "verb": method, "endpoint": endpoint.split("?", 1)[0][:200], "repo": None}
-    pos, flags = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
+    pos, _ = _split(argv[idx + 1:], ITEM_VALUE_FLAGS)
     if not pos or pos[0] not in WRITE_VERBS[sub]:
         return None
+    # A short flag can be a switch for one verb and take a value for another (Cursor Bugbot on PR 1307): split again with the verb's set.
+    pos, flags = _split(argv[idx + 1:], ITEM_VALUE_FLAGS - VERB_SWITCHES.get((sub, pos[0]), frozenset()))
     repo = next((v for f, v in reversed(pre_flags + flags) if f in ("-R", "--repo")), None)
     target = next((t for t in (a.lstrip("#") for a in pos[1:2]) if t.isdigit()), None)
     return {"sub": sub, "verb": pos[0], "target": target, "repo": repo}

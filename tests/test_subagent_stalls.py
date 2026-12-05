@@ -1044,3 +1044,30 @@ def test_json_carries_the_class(w):
     stalled_world(w)
     rows = json.loads(cli(w, "--json").stdout)
     assert rows[0]["class"] == ss.CLASS_PROGRESS and rows[0]["last_command"] == "ls" and rows[0]["last_command_side_effect"] is False
+
+
+def test_parallel_calls_pair_the_kill_and_the_side_effect_with_their_own_calls(tmp_path):
+    """Cursor Bugbot on PR 1307: parallel calls are one record each; the kill and the side effect are read from the whole batch."""
+    def tu(i, cmd):
+        return {"type": "assistant", "message": {"stop_reason": "tool_use",
+                                                 "content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd}}]}}
+
+    def tr(i, text):
+        return {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i, "content": text}]}}
+
+    path = tmp_path / "agent-x.jsonl"
+    recs = [{"type": "user", "message": {"role": "user", "content": "go"}},
+            tu("a", "git push -u origin feat/x"), tu("b", "pytest -q"), tr("a", "pushed"), tr("b", "Exit code 137\nKilled")]
+    path.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    last = ss.last_message(path)
+    assert last.kind == "user" and last.exit_code == 137
+    assert last.command == "git push -u origin feat/x"
+
+
+def test_the_suggested_action_honours_the_one_notice_rule(w):
+    """Cursor Bugbot on PR 1307: after the notice, the printed action no longer offers another resume send."""
+    stalled_world(w)
+    res, _ = run_notify(w)
+    assert "paseo" in res.stalled[0].suggested_action
+    again = ss.scan(w.cfg())
+    assert "paseo send" not in again.stalled[0].suggested_action and "already got" in again.stalled[0].suggested_action

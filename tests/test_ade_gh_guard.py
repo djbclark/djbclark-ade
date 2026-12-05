@@ -431,6 +431,10 @@ def test_the_audit_can_be_turned_off(world):
     (["pr", "comment", "--body", "42 and 7", "7"], None, "7"),
     (["pr", "comment", "7", "--body", "42"], None, "7"),
     (["issue", "close", "-c", "see/also", "#9"], None, "9"),
+    (["pr", "review", "-a", "12"], None, "12"),
+    (["pr", "review", "-r", "12", "-b", "fix 42"], None, "12"),
+    (["pr", "merge", "-s", "-d", "34"], None, "34"),
+    (["pr", "create", "-a", "someone", "-t", "42"], None, None),
 ])
 def test_flag_values_are_never_taken_for_the_endpoint_or_the_target(world, args, endpoint, target):
     """Codex on PR 1307: a value given to a flag before the positional must not be logged as the endpoint or the target."""

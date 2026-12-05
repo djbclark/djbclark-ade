@@ -85,6 +85,7 @@ INFRA_EXIT_CODES = frozenset({137, 144})            # SIGKILL, and the code of t
 EXIT_CODE_RE = re.compile(r"\s*Exit code (\d{1,3})\b")
 RESUMED_KEEP_S = 14 * 86400.0                       # how long the once-per-agent resume record is kept
 MAX_COMMAND_SHOWN = 160
+MAX_CALL_LOOKBACK = 40       # records read back from the final tool results to find the calls that produced them
 # A last shell command that may have had an outward effect before it died: the resume notice tells the parent to check first.
 SIDE_EFFECT_RE = re.compile(
     r"(?P<git_push>\bgit\s+(?:\S+\s+)*?push\b)"
@@ -360,31 +361,33 @@ class LastMessage:
     command: str | None = None          # the Bash command of the last tool call (pending, or the one whose result is last)
 
 
-def _tool_result_exit_code(content: Any) -> int | None:
-    """The exit code a tool result reports ("Exit code 137 ..."), or None. Reads only the first text of each tool_result block."""
+def _tool_results(content: Any) -> list[tuple[str | None, int | None]]:
+    """(tool_use_id, exit code) of each tool_result block; the code is read from the first text of the block ("Exit code 137 ...")."""
+    out: list[tuple[str | None, int | None]] = []
     if not isinstance(content, list):
-        return None
+        return out
     for block in content:
         if not isinstance(block, dict) or block.get("type") != "tool_result":
             continue
         inner = block.get("content")
         text = inner if isinstance(inner, str) else next(
             (b.get("text") for b in inner if isinstance(b, dict) and isinstance(b.get("text"), str)), None) if isinstance(inner, list) else None
-        if isinstance(text, str):
-            m = EXIT_CODE_RE.match(text[:200])
-            if m:
-                return int(m.group(1))
-    return None
+        m = EXIT_CODE_RE.match(text[:200]) if isinstance(text, str) else None
+        tid = block.get("tool_use_id")
+        out.append((tid if isinstance(tid, str) else None, int(m.group(1)) if m else None))
+    return out
+
+
+def _first_line(command: str) -> str:
+    return (command.strip().splitlines()[0] if command.strip() else "")[:MAX_COMMAND_SHOWN]
 
 
 def _bash_command(calls: list[dict]) -> str | None:
-    """The command of the last Bash call among `calls`, first line only and cut to MAX_COMMAND_SHOWN characters."""
-    for call in reversed(calls):
-        inp = call.get("input")
-        if call.get("name") == "Bash" and isinstance(inp, dict) and isinstance(inp.get("command"), str):
-            first = inp["command"].strip().splitlines()[0] if inp["command"].strip() else ""
-            return first[:MAX_COMMAND_SHOWN]
-    return None
+    """The command to judge among the Bash calls in `calls`: the first that matches a side-effect pattern (so a finished `git push`
+    beside a later call is not missed), else the last; first line only, cut to MAX_COMMAND_SHOWN characters."""
+    cmds = [_first_line(c["input"]["command"]) for c in calls
+            if c.get("name") == "Bash" and isinstance(c.get("input"), dict) and isinstance(c["input"].get("command"), str)]
+    return next((c for c in cmds if SIDE_EFFECT_RE.search(c)), cmds[-1] if cmds else None)
 
 
 def _reverse_lines(path: Path):
@@ -420,6 +423,10 @@ def last_message(path: Path) -> LastMessage | None:
     None when the file cannot be read or holds no message record within the tail cap. A final tool result is `user`, with the exit
     code it reports and the Bash command of the call before it (the classifier and the resume notice read them)."""
     user: LastMessage | None = None
+    ids: set[str] = set()                   # tool_use ids of the trailing tool results
+    codes: list[int] = []
+    calls_found: list[dict] = []
+    looked_back = 0
     try:
         for line in _reverse_lines(path):
             try:
@@ -430,15 +437,27 @@ def last_message(path: Path) -> LastMessage | None:
                 continue
             msg = rec.get("message") or {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            results = _tool_results(msg.get("content")) if rec["type"] == "user" else []
             if user is not None:
-                # the record before a final tool result: the call that produced it, for its command (read only for the classifier)
+                # Before the final tool results: more results of the same batch (parallel calls are one record each), then the
+                # assistant records holding the calls that produced them, for their commands (read only by the classifier).
+                if results and not calls_found:
+                    ids.update(t for t, _ in results if t)
+                    codes.extend(c for _, c in results if c is not None)
+                    continue
+                looked_back += 1
                 calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"] if rec["type"] == "assistant" else []
-                user.command = _bash_command(calls)
-                return user
+                calls_found += [c for c in calls if not ids or c.get("id") in ids]
+                if rec["type"] != "assistant" or looked_back >= MAX_CALL_LOOKBACK or (
+                        not ids or ids <= {c.get("id") for c in calls_found}):
+                    break
+                continue
             if rec["type"] == "user":
-                user = LastMessage("user", exit_code=_tool_result_exit_code(msg.get("content")))
-                if not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                user = LastMessage("user")
+                if not results:
                     return user                 # a plain prompt (a resume message, a hook text): no tool call to look back for
+                ids.update(t for t, _ in results if t)
+                codes.extend(c for _, c in results if c is not None)
                 continue
             stop = msg.get("stop_reason")
             calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -457,7 +476,10 @@ def last_message(path: Path) -> LastMessage | None:
                 return LastMessage("final")
             return LastMessage("assistant")
     except OSError:
-        return user
+        pass
+    if user is not None:
+        user.exit_code = next((c for c in codes if c in INFRA_EXIT_CODES), codes[0] if codes else None)
+        user.command = _bash_command(calls_found)
     return user
 
 
@@ -586,11 +608,17 @@ def resume_text_many(items: list[tuple[str, str, str]]) -> str:
 
 
 def suggested_action(agent_id: str, report: str, session: str, paseo_id: str | None, live: bool, cls: str = CLASS_PROGRESS,
-                     note: str = "") -> str:
+                     note: str = "", hold: str | None = None) -> str:
     if cls == CLASS_API:
         return f"do not resume {agent_id} until the quota or authentication problem that ended it is fixed (session {session})"
     if cls == CLASS_WORK:
         return f"{agent_id} stopped again after a resume notice: inspect its transcript before resuming it (session {session})"
+    if hold == "already-sent":
+        return (f"{agent_id} already got its one resume notice: check whether its parent resumed it before resuming it again "
+                f"(session {session})")
+    if hold == "weak-link":
+        return (f"confirm that {agent_id} owns {report} (it is linked only by a mention of the path) before resuming it "
+                f"(session {session})")
     if paseo_id and live:
         return shlex.join(["paseo", "send", "--json", "--no-wait", "--", paseo_id, resume_text(agent_id, report, note)])
     return f"SendMessage to {agent_id} from session {session} to resume"
@@ -646,7 +674,8 @@ def scan(cfg: Config) -> ScanResult:
             report=stub.path, session_id=t.session, agent_id=t.agent_id, transcript=str(t.path), idle_min=a.idle_min,
             parent_session=t.session, parent_paseo_agent_id=paseo_id, parent_live=live,
             last_record=a.last.kind if a.last else "unknown", link=a.how,
-            suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note),
+            suggested_action=suggested_action(t.agent_id, stub.path, t.session, paseo_id, live, cls, note,
+                                              stall_hold(cls, a.how, t.agent_id, resumed)),
             cls=cls, exit_code=exit_code, last_command=command, side_effect=side_effect, transcript_mtime=t.mtime))
     return res
 
@@ -718,17 +747,22 @@ CLASS_PING_NOTE = {
 }
 
 
+def stall_hold(cls: str, link: str, agent_id: str, resumed: dict) -> str | None:
+    """The holds that apply to the stall itself, whatever the run's flags: shared by the notice and the suggested action."""
+    if cls not in RESUMABLE_CLASSES:
+        return cls
+    if link == "path-mention":
+        return "weak-link"                  # linked only by a bare mention of the path: not sure enough to tell anyone to resume it
+    if agent_id in resumed:
+        return "already-sent"
+    return None
+
+
 def resume_hold(cfg: Config, s: Stall, resumed: dict) -> str | None:
     """Why this stall gets no resume notice (a reason word), or None when it may get one. The notice is sent at most once per agent id."""
     if not cfg.resume_send:
         return "resume-send-off"
-    if s.cls not in RESUMABLE_CLASSES:
-        return s.cls
-    if s.link == "path-mention":
-        return "weak-link"                  # linked only by a bare mention of the path: not sure enough to tell anyone to resume it
-    if s.agent_id in resumed:
-        return "already-sent"
-    return None
+    return stall_hold(s.cls, s.link, s.agent_id, resumed)
 
 
 def audit(cfg: Config, s: Stall, action: str, detail: str = "") -> None:
