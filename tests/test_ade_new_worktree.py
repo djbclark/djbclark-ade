@@ -267,7 +267,7 @@ def test_relative_root_is_made_absolute_and_not_inside_checkout(tmp_path, env):
     assert j["path"] == str(tmp_path.resolve() / "relroot" / "proj-rel-wt")
     assert git("status", "--porcelain", cwd=co) == ""
     inside = run_tool(env, co, "--root", str(co / "sub"), name="in")
-    assert inside.returncode == 2 and "lies inside the repository checkout" in inside.stderr
+    assert inside.returncode == 2 and "lies inside a checkout of the repository" in inside.stderr
 
 
 def _load_tool():
@@ -286,7 +286,7 @@ def test_worktree_add_timeout_exits_4_naming_path(tmp_path, env, monkeypatch, ca
     real = mod.git
 
     def slow(repo, *args, **kw):
-        if args and args[0] == "worktree":
+        if args[:2] == ("worktree", "add"):
             raise subprocess.TimeoutExpired(["git"], 1)
         return real(repo, *args, **kw)
     monkeypatch.setattr(mod, "git", slow)
@@ -310,3 +310,55 @@ def test_claim_timeout_exits_5_keeping_worktree(tmp_path, env, monkeypatch, caps
     err = capsys.readouterr().err
     assert rc == 5 and "claim timed out" in err
     assert (env["root"] / "proj-c-wt" / ".git").exists()
+
+
+def test_ls_remote_failure_after_fetch_refuses_exit_3(tmp_path, env, monkeypatch, capsys):
+    """A failing remote-HEAD lookup must not fall back to the local (possibly stale) origin/HEAD."""
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    real = mod.git
+
+    def flaky(repo, *args, **kw):
+        if args and args[0] == "ls-remote":
+            return subprocess.CompletedProcess(args, 128, "", "fatal: unable to access remote")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", flaky)
+    rc = mod.main(["--repo", str(co), "--name", "l", "--root", str(env["root"]), "--claims-bin", str(env["stub"])])
+    err = capsys.readouterr().err
+    assert rc == 3 and "ls-remote" in err and "unable to access" in err
+    assert not (env["root"] / "proj-l-wt").exists()
+    assert not env["out"].exists()
+
+
+def test_git_location_vars_are_scrubbed(tmp_path, env):
+    """GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR exported by a hook must not redirect the child git calls."""
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    other = tmp_path / "other"
+    other.mkdir()
+    git("init", "-q", "-b", "elsewhere", cwd=other)
+    git("commit", "-q", "--allow-empty", "-m", "other", cwd=other)
+    env["root"].mkdir()
+    r = subprocess.run(
+        [sys.executable, str(TOOL), "--repo", str(co), "--name", "scrub", "--root", str(env["root"]),
+         "--claims-bin", str(env["stub"])],
+        capture_output=True, text=True,
+        env={**GIT_ENV, "STUB_OUT": str(env["out"]), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+             "GIT_COMMON_DIR": str(other / ".git"), "GIT_INDEX_FILE": str(other / ".git" / "index")})
+    assert r.returncode == 0, r.stderr
+    j = json.loads(r.stdout)
+    assert j["base"] == "origin/main" and j["repo"] == str(co)
+    assert git("rev-parse", "HEAD", cwd=j["path"]) == git("rev-parse", "origin/main", cwd=co)
+    # the unrelated repo gained no worktree and no branch
+    assert git("worktree", "list", cwd=other).count("\n") == 0
+    assert "scrub" not in git("branch", "--list", cwd=other)
+
+
+def test_root_inside_a_linked_worktree_is_refused(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    first = run_tool(env, co, name="one")
+    assert first.returncode == 0, first.stderr
+    linked = Path(json.loads(first.stdout)["path"])
+    for repo_arg in (co, linked):
+        r = run_tool(env, repo_arg, "--root", str(linked / "nested"), name="two")
+        assert r.returncode == 2 and "lies inside a checkout of the repository" in r.stderr
+    assert not (linked / "nested").exists()

@@ -22,12 +22,14 @@ tool resolves the base instead of guessing it:
      worker later with `ade_claims.py bind-owner`; `--owner-agent ID` names the owner now);
   5. print one JSON line: {"path", "branch", "base", "base_sha", "claim_id", "repo"}.
 
---branch defaults to SLUG. --root is made absolute and may not lie inside the repository checkout.
+--branch defaults to SLUG. --root is made absolute and may not lie inside the checkout or any linked worktree of the repo. GIT_DIR,
+GIT_WORK_TREE, GIT_COMMON_DIR and the other repository-location variables are dropped from the
+environment of every child git and of the claim call.
 --claims-bin replaces bin/ade_claims.py (tests). Network git runs with GIT_TERMINAL_PROMPT=0.
 A worktree whose claim (or add) then fails or times out is kept and named in the error, never deleted.
 
 exit codes: 0 done; 2 usage/preflight refusal or no resolvable base (nothing created); 3 fetch or
-ls-remote failed or timed out; 4 `git worktree add` failed or timed out (a partial worktree may
+ls-remote failed or timed out (a failed lookup never falls back to a possibly stale local origin/HEAD); 4 `git worktree add` failed or timed out (a partial worktree may
 remain); 5 worktree created but the claim failed or timed out.
 """
 from __future__ import annotations
@@ -52,10 +54,24 @@ class Refusal(Exception):
         self.rc = rc
 
 
+# Variables that make git act on a repository other than the one `-C` names (hooks and agent sessions
+# export them); config variables (GIT_CONFIG_*) stay, they are the caller's own settings.
+GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX", "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS",
+)
+
+
+def clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def git(repo: Path, *args: str, timeout: int | None = 30) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(["git", "-C", str(repo), *args], check=False, capture_output=True, text=True,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=clean_env())
 
 
 def ref_sha(repo: Path, ref: str) -> str | None:
@@ -83,6 +99,17 @@ def repo_main(spec: str) -> tuple[Path, str]:
     return main, main.name
 
 
+def worktree_paths(main: Path) -> list[Path]:
+    """The main checkout plus every linked worktree (resolved), so a root nested in any of them is caught."""
+    paths = [main.resolve()]
+    r = git(main, "worktree", "list", "--porcelain")
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            if line.startswith("worktree "):
+                paths.append(Path(line[len("worktree "):]).resolve())
+    return paths
+
+
 def resolve_base(repo: Path) -> tuple[str, str]:
     """(base ref name like origin/master, its commit sha); raises Refusal. Call right after a fetch."""
     local = None  # what refs/remotes/origin/HEAD says, when it points at an existing branch
@@ -96,7 +123,11 @@ def resolve_base(repo: Path) -> tuple[str, str]:
     # remote renames its default branch (the old origin/<name> then lingers until a prune).
     remote = None
     ls = git(repo, "ls-remote", "--symref", "origin", "HEAD", timeout=NET_TIMEOUT)
-    if ls.returncode == 0 and ls.stdout:
+    if ls.returncode != 0:
+        # The fetch just worked, so a failing lookup must not fall back to the local origin/HEAD,
+        # the very value that goes stale. (rc 0 with no symref line is a remote with no usable HEAD.)
+        raise Refusal(f"git ls-remote --symref origin HEAD failed: {ls.stderr.strip()[:300]}", 3)
+    if ls.stdout:
         m = re.match(r"^ref: refs/heads/(\S+)\s+HEAD$", ls.stdout.splitlines()[0])
         if m and valid_branch(repo, m.group(1)) and (sha := ref_sha(repo, f"{prefix}{m.group(1)}")):
             remote = (f"origin/{m.group(1)}", sha)
@@ -124,7 +155,7 @@ def claim(path: Path, claims_bin: str, owner_agent: str | None, branch: str) -> 
     cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", f"ade-new-worktree {branch}"]
     cmd += ["--owner-agent", owner_agent] if owner_agent else ["--ownerless"]
     try:
-        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:
         raise Refusal(f"worktree {path} was created but the claim timed out after 60s; check "
                       f"`ade_claims.py list` before claiming it by hand: ade_claims.py new --path {path} ...", 5) from e
@@ -147,8 +178,10 @@ def run(a: argparse.Namespace) -> dict:
         raise Refusal(f"not a valid branch name: {branch!r}")
     root = (Path(a.root).expanduser() if a.root else Path.home() / "src").resolve()
     wt = root / f"{name}-{a.name}-wt"
-    if root == main.resolve() or main.resolve() in root.parents:
-        raise Refusal(f"--root {root} lies inside the repository checkout {main}; use a directory outside it")
+    for tree in worktree_paths(main):
+        if root == tree or tree in root.parents:
+            raise Refusal(f"--root {root} lies inside a checkout of the repository ({tree}); "
+                          "use a directory outside every worktree")
     if wt.exists():
         raise Refusal(f"{wt} already exists; pick another --name or reuse it")
     if git(main, "remote", "get-url", "origin").returncode != 0:
