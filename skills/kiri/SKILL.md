@@ -1,7 +1,8 @@
 ---
 name: kiri
 description: >-
-  Run local Docker containers, Compose stacks, buildx or Forge image builds,
+  Run local Docker containers (Docker Engine API; any OCI image, but the podman
+  CLI does not drive Kiri), Compose stacks, buildx or Forge image builds,
   Rosetta amd64 builds, Kubernetes via single-node k3s (kiri k8s: kubectl,
   Helm, manifests; the machine's only Kubernetes), persistent Ubuntu/systemd
   Linux machines (kiri machine), image CVE scans (kiri scan), and USB
@@ -20,6 +21,7 @@ Canonical source: `skills/kiri/SKILL.md` (linked globally by `bin/skill-everywhe
 ## A. How Kiri is wired on `bigmac`
 
 - **Active default `docker` engine:** `docker` (`~/.kiri/bin/docker`, `context: kiri`, socket `~/.kiri/run/docker.sock`) connects directly to Kiri (`0.3.0+`, `/Applications/Kiri.app`).
+- **What Kiri runs: Docker containers through the Docker Engine API, not podman.** The `docker` CLI, `docker compose`, `buildx` and `docker login` all work unchanged, and so do `kiri run|ps|logs|exec|compose|build`, Kiri's own aliases that always target Kiri. Kiri runs any OCI image, amd64 too (via Rosetta), whoever built it. The **podman CLI does not drive Kiri**: Kiri serves no libpod API, and on `bigmac` bare `podman` goes to the remote `hyades-podman` connection (see `hyades-podman`). To run a podman- or buildah-built image locally, push it to a registry and `docker pull` it, or `podman save` it and `docker load` it into Kiri.
 - **Auto-start & idle sleep:** A single tiny Linux VM wakes on demand (~150 ms), launches containers in ~2.5 ms via `clone3`, and sleeps after ~60 s idle (~15 MB daemon RSS, ~15 MiB VM footprint).
 - **Host updates:** Managed automatically by `~/ops/site-public-djbclark/roles/site_agents/templates/host-updates.d/50-kiri.sh.j2` (`kiri update --check`); do not pin versions or overwrite Kiri's app bundle manually.
 
@@ -69,10 +71,11 @@ If `kiri doctor --json` shows the engine stopped, wake it cleanly with `kiri sta
 
 Kiri's built-in single-node k3s is the only Kubernetes on `bigmac` (operator, 2026-12-04: no separate k3s, kind, minikube or k3d install). Which tasks belong here and which go to CI or Tart: [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) section D.
 
-1. **Lifecycle:** `kiri k8s status [--json]` (2026-12-04: `not created`, k3s `v1.37.1-k3s1`); `kiri k8s start --use` creates or starts the cluster (about 20 s per the upstream README) and makes `kiri` the current kubectl context; `kiri k8s stop` when the task ends, so the control plane does not keep the shared Kiri VM awake; `kiri k8s delete` only for a cluster you created and no peer uses.
-2. **Client:** `kubectl` and `helm` are not installed (only `docker` and `kiri` are in `~/.kiri/bin`); install the Homebrew formulae `kubernetes-cli` / `helm` when needed. Always pass `--context kiri` in scripts and briefs, because `start --use` rewrites the current context and a peer may have switched it.
-3. **Ports (Caddy owns `80`/`443`):** Kiri publishes LoadBalancer services on the Mac's `localhost`. Stock k3s also deploys Traefik as a LoadBalancer on `80`/`443`, which would collide with `com.djbclark.caddy`. Not yet checked live: after the first start, run `kubectl --context kiri -n kube-system get svc` and, if Traefik claims `80`/`443`, recreate with `kiri k8s set --k3s-arg --disable=traefik` (a standard k3s server flag) or expose services on ports registered in `~/ops/site-public-djbclark/registry/ports.yml`.
-4. **Needs operator approval (outward exposure, standing order 1(c)):** `kiri k8s set --lan on` (publishes the cluster to the LAN) and any `--tls-san` naming a non-loopback host. Treat them like `kiri share`.
-5. **Settings that recreate the cluster** (`kiri k8s set --version TAG`, `--port N`, `--k3s-arg ARG`, `--clear-k3s-args`): check `kiri k8s status --json` and ask peers (`paseo ls -g --json`) before changing a cluster someone else may be using.
-6. **Load:** the cluster shares the Kiri VM's 2 vCPU / 8 GiB with every `docker` workload. Large Helm installs and load tests go through `load-watch ci decide` + `bgrun`, or to CI (kind).
-7. **Local images:** not verified whether k3s inside Kiri sees images built with `docker build` on the `kiri` context. Check with a throwaway `imagePullPolicy: Never` pod before relying on it; otherwise push to a registry.
+1. **One shared cluster, peer check first:** `bigmac` has one Kiri cluster and `kiri k8s status --json` names no owner. Before `kiri k8s stop`, `delete` or any `kiri k8s set …`, read `kiri k8s status --json`, list live agents (`paseo ls -g --json`) and ask any agent that may be using it (`paseo send`, standing order 10). `delete` destroys every peer's workloads and volumes: run it only on the operator's or the using peers' explicit yes.
+2. **Lifecycle:** `kiri k8s status [--json]` (2026-12-04: `not created`, k3s `v1.37.1-k3s1`); `kiri k8s start --use` creates or starts the cluster (about 20 s per the upstream README) and makes `kiri` the current kubectl context; after the item-1 check, `kiri k8s stop` when the work ends, so the control plane does not keep the shared Kiri VM awake.
+3. **Client:** `kubectl` and `helm` are not installed (only `docker` and `kiri` are in `~/.kiri/bin`); install the Homebrew formulae `kubernetes-cli` / `helm` when needed. Always pass `--context kiri` in scripts and briefs, because `start --use` rewrites the current context and a peer may have switched it.
+4. **Ports (Caddy owns `80`/`443`):** the API server listens on `localhost:6443` by default (moved by `kiri k8s set --port N`). Claim that port in `~/ops/site-public-djbclark/registry/ports.yml` before the first start (`~/CLAUDE.md` item 34; not claimed as of 2026-12-04). Kiri's default k3s arguments include `--disable traefik` (Kiri 0.3.0 binary), so no ingress takes `80`/`443` by default. The risk is your own workloads: k3s ServiceLB publishes every LoadBalancer service, and any `hostPort`, on the Mac's `localhost`. Never give one port `80` or `443`. Use ports registered in `ports.yml`.
+5. **Needs operator approval (outward exposure, standing order 1(c)):** `kiri k8s set --lan on` (publishes the cluster to the LAN), any `--tls-san` naming a non-loopback host, and any `--k3s-arg` that widens binding or advertising (`--bind-address`, `--advertise-address`, `--node-external-ip`, `--node-ip`). Treat them like `kiri share`.
+6. **Settings that recreate the cluster** (`kiri k8s set --version TAG`, `--port N`, `--k3s-arg ARG`, `--clear-k3s-args`): item 1's peer check first, every time.
+7. **Load:** the cluster shares the Kiri VM's 2 vCPU / 8 GiB with every `docker` workload. Large Helm installs and load tests go through `load-watch ci decide` + `bgrun`, or to CI (kind).
+8. **Local images:** not verified whether k3s inside Kiri sees images built with `docker build` on the `kiri` context. Check with a throwaway `imagePullPolicy: Never` pod before relying on it; otherwise push to a registry.
