@@ -588,6 +588,30 @@ def model_window(model):
     return DEFAULT_MODEL_WINDOW if "haiku" in name else None
 
 
+def auto_window_entries(settings):
+    """Where the live settings still carry `autoCompactWindow: "auto"` (operator ruling 2026-12-05: 300k for almost
+    all agents). Claude Code's own prompt can put it back; "auto" lets a session run to ~367k while `compaction_wall`
+    scores it at 267k, so the compaction the hook promised never fires. Returns "top-level" and/or model ids."""
+    found = []
+    if not isinstance(settings, dict):
+        return found
+    if settings.get("autoCompactWindow") == "auto":
+        found.append("top-level")
+    per_model = settings.get("modelSettings")
+    if isinstance(per_model, dict):
+        found += sorted(m for m, ent in per_model.items()
+                        if isinstance(ent, dict) and ent.get("autoCompactWindow") == "auto")
+    return found
+
+
+def _auto_window_message(entries):
+    shown = ", ".join(entries[:4]) + (f" (+{len(entries) - 4} more)" if len(entries) > 4 else "")
+    return ('Context-window setting drifted: the live ~/.claude/settings.json has autoCompactWindow "auto" '
+            f"({shown}). Claude Code then compacts near 367k, past the 300k window this hook scores, so a "
+            "handoff or compaction you rely on may never fire. Ask the lead to run `bin/ade-settings-apply --apply` "
+            "(rule R2c turns it into 300000); an exception to 300k needs the operator-approved window exception.")
+
+
 def compaction_wall(settings=None, model=None):
     """Tokens at which Claude Code auto-compacts this session: its window minus AUTO_COMPACT_BUFFER.
 
@@ -1306,8 +1330,11 @@ def _check_state(data, event, session_id, transcript_path):
 
     # This session's real wall (settings read once, the model from the transcript tail): every
     # handoff/compact tier below derives from it. Anything unreadable: today's 267k fallback.
+    auto_entries = []
     try:
-        wall = compaction_wall(read_settings(), _last_assistant_model(transcript_path))
+        live_settings = read_settings()
+        auto_entries = auto_window_entries(live_settings)
+        wall = compaction_wall(live_settings, _last_assistant_model(transcript_path))
     except Exception:
         wall = AUTO_COMPACT_WALL
     session_state["wall"] = wall
@@ -1405,6 +1432,11 @@ def _check_state(data, event, session_id, transcript_path):
             messages.append((_post_compact_handoff_message(total, handoff_due,
                                                           successor=get_successor(), wall=wall, mode=mode),
                              "post_compact_handoff_due"))
+
+    # Once per session id: the live settings drifted back to "auto" (see auto_window_entries).
+    if auto_entries and not session_state.get("auto_window_flagged"):
+        session_state["auto_window_flagged"] = True
+        messages.append((_auto_window_message(auto_entries), "auto_window"))
 
     if messages:
         message = "\n".join(text for text, _ in messages)
