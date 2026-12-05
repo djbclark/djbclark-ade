@@ -483,11 +483,11 @@ branch = "fix/shared-ordering-9830-followup"
 expected_head = "77366a9e661524166b21f1bf3d09d63f8a1b5fc0"
 intent = "sync PR #9830 shared sidebar ordering updates and fix unpersisted-peer & detached-source races"
 targets = ["desktop-build-8", "android-build-8"]
-status = "queued"
+status = "landed:9"
 upstream = "https://github.com/getpaseo/paseo/pull/9830"
 trial_required = false
 order = 80
-notes = "operator-approved 2026-12-01 for Paseo Fork Build 8 on v0.18.2 (7762ce06398a365a31befd507da9319d0175b6b6) via LEAD paseo 25dbd7ae-e136-4247-aa06-18c861bf3f18; fork PR https://github.com/frdminc/paseo/pull/9 (by b24605db-bda0-4252-8933-c86265881ff5, branch fix/shared-ordering-9830-followup @ 77366a9e661524166b21f1bf3d09d63f8a1b5fc0, Round-10 adversary clean, CI run https://github.com/frdminc/paseo/actions/runs/46583195518)"
+notes = "operator-approved 2026-12-01 for Paseo Fork Build 8 on v0.18.2 (7762ce06398a365a31befd507da9319d0175b6b6) via LEAD paseo 25dbd7ae-e136-4247-aa06-18c861bf3f18; fork PR https://github.com/frdminc/paseo/pull/9 (by b24605db-bda0-4252-8933-c86265881ff5, branch fix/shared-ordering-9830-followup @ 77366a9e661524166b21f1bf3d09d63f8a1b5fc0, Round-10 adversary clean, CI run https://github.com/frdminc/paseo/actions/runs/46583195518) | 2026-12-05: cherry-picked as 873330ab6 (same subject as head 77366a9e) into fork 9 dc9b900d8 (local/main-desktop-v0182-fork9-20261202); fork PRs #9/#10 closed unmerged"
 
 [[pick]]
 id = "paseo-bump-wrangler-sharp-0-35"

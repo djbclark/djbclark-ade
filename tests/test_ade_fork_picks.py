@@ -139,7 +139,7 @@ def test_shipped_registry_is_valid():
     assert b8_ordering["branch"] == "fix/shared-ordering-9830-followup"
     assert b8_ordering["expected_head"] == "77366a9e661524166b21f1bf3d09d63f8a1b5fc0"
     assert b8_ordering["targets"] == ["desktop-build-8", "android-build-8"]
-    assert b8_ordering["status"] == "queued"
+    assert b8_ordering["status"] == "landed:9"
     assert b8_ordering["trial_required"] is False
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
