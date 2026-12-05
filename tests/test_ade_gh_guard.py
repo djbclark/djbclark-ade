@@ -591,3 +591,51 @@ def test_a_removed_working_directory_still_judges_a_body(world, tmp_path, args, 
 def test_the_write_classifier_on_aliases_graphql_and_stray_words(world, args, audited):
     assert run(world, *args).returncode == 0
     assert bool(audit_rows(world)) is audited
+
+
+def test_a_write_with_a_value_flag_before_its_verb_is_judged(world):
+    """Issue #1323 item 7: `gh pr --subject x merge ...` is a merge to gh; the shim must judge it, not pass it as a read."""
+    r = run(world, "pr", "--subject", "x", "merge", "5", "--body", APPROVE)
+    assert r.returncode == 4 and calls(world) == []
+
+
+def test_a_ctrl_c_taken_around_the_mask_unblocks_the_signals_and_records_that_gh_never_ran(guard, monkeypatch, world):
+    """Issue #1323 item 4: a KeyboardInterrupt raised right after SIG_BLOCK used to escape with the signals still blocked, so the
+    helper exited 130 instead of dying of SIGINT; it must leave the mask as it found it and close the `started` line."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+    fired = []
+
+    def audit_then_interrupt(path, rec):
+        ok = guard_audit(path, rec)
+        if not fired:
+            fired.append(True)
+            raise KeyboardInterrupt
+        return ok
+    guard_audit = guard.audit_line
+    monkeypatch.setattr(guard, "audit_line", audit_then_interrupt)
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked after the interrupt"))
+    log = world["tmp"] / "audit.jsonl"
+    with pytest.raises(KeyboardInterrupt):
+        guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+    assert real_mask(signal.SIG_BLOCK, []) == before
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["started", "failed"] and rows[1]["ran"] is False
+
+
+def test_the_unaudited_fallback_gives_sigint_its_default_action_before_unmasking(guard, monkeypatch, world):
+    """Issue #1323 item 5: when the `started` line cannot be written, the fallback exec lifts the mask; a ^C held by it must kill
+    the helper as it would kill gh, not raise a KeyboardInterrupt traceback."""
+    import signal
+    seen = []
+    monkeypatch.setattr(guard, "audit_line", lambda path, rec: False)
+    monkeypatch.setattr(os, "execv", lambda path, argv: seen.append(signal.getsignal(signal.SIGINT)))
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], world["tmp"] / "a.jsonl", {"sub": "pr"})
+    except Exception:  # noqa: BLE001 - execv is a stub, so run_audited carries on past it; only the exec matters here
+        pass
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert seen and seen[0] is signal.SIG_DFL
