@@ -215,7 +215,7 @@ Claiming a worktree for a worker (2026-11-21, queue 87): from inside its worktre
 `--owner-agent` also becomes `--owner-record`; `--branch` and `--base-sha` come from the worktree's `HEAD`; `--id` is
 generated (the printed claim file's name without `.json`; pass that to `release --id`), so a re-claim after `release` needs nothing new from you (a released claim keeps its id, and an explicit
 `--id` that exists exits 3 telling you to omit it). Running it again for the same worker and path supersedes that worker's own active claim (the older is released). Exit 2 means the path is not a git worktree: pass `--branch` and `--base-sha`.
-A lead that makes the claim before the worker exists runs `new --path <worktree> --ownerless` (when the worktree came from `bin/ade-new-worktree` this is already done: its `claim_id` is in the JSON, so skip `new`), launches the worker, then
+A lead that makes the claim before the worker exists runs `new --path <worktree> --ownerless` (when the worktree came from `bin/ade-new-worktree --ownerless` this is already done: its `claim_id` is in the JSON, so skip `new`; without `--ownerless` that tool claims it for you, the caller, and `ade-worker-run --rebind-claim` hands it to the worker), launches the worker, then
 `bind-owner --id <claim id> --owner-agent <worker id>`: the guard accepts a caller whose `PASEO_AGENT_ID` is the claim's
 `owner.agent` (no `ADE_CLAIM_ID` export needed, and it survives a resume). If the worker has `ADE_CLAIM_ID` set, it must name its current claim.
 

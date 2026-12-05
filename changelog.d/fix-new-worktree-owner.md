@@ -1,0 +1,2 @@
+### Fixed
+- `bin/ade-new-worktree` now claims the new worktree for the caller as the git guard resolves it (`ade_claims.caller_ident`: `ADE_CLAIM_ID`, the Claude session id, `PASEO_AGENT_ID`) instead of recording no owner, so an Agent-tool sub-agent or REPL call (empty `PASEO_AGENT_ID`) no longer gets its first `git-commit-own` refused as `ref-claimed-branch`; with no resolvable identity it refuses before creating anything and prints the `--owner-agent` / `bind-owner` fix, and `--ownerless` (a lead that binds a worker later) prints the exact `bind-owner --id` line (#PR).
