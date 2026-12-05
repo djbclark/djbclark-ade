@@ -2589,7 +2589,7 @@ class Service:
                 pass  # already settled (the earlier consume landed): only clear a stale ledger_error
             else:
                 wx.consume(wexc['id'], successor, record.get('token'))  # refuses a missing/foreign token itself
-        except Exception as exc:  # fail closed, never raise: a ledger problem of any kind leaves the record as it was
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise: any ledger problem leaves the record as it was
             msg = str(exc)[:200]
             if wexc.get('ledger_error') == msg:
                 return False
