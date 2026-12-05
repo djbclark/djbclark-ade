@@ -50,6 +50,7 @@ MAX_QUERY_CHARS = 512
 MAX_TOKENS = 32
 DEADLINE_S = 5.0
 SNIPPET_CHARS = 400
+MAX_BODY_BYTES = 65536
 ALLOWED_FIELDS = frozenset({"query", "limit", "providers"})
 SEARCH_ROUTES = ("/v1/search", "/v2/search")
 
@@ -82,9 +83,35 @@ UNLIMITED_PROVIDERS = frozenset(p for p, (cls, _) in PROVIDER_POLICY.items() if 
 BACKEND_PROVIDER = {"primary": "searxng-web", "fallback": "firecrawl-cloud"}
 
 
+def canonical_route(path: str) -> str:
+    """One canonical, lower-case route for a request target, used ONLY to decide whether strict mode applies
+    (forwarding keeps the raw target). It over-matches on purpose: any spelling an upstream could read as
+    /ade/... or /search (fragment, ';' parameters, repeated or backslash separators, dot segments, repeated
+    percent-encoding) collapses to the same route, so a trick can only land a request in strict mode, never
+    around it."""
+    p = path
+    for _ in range(5):
+        p = p.split("#", 1)[0].split("?", 1)[0]
+        q = urllib.parse.unquote(p)
+        if q == p:
+            break
+        p = q
+    segs: list[str] = []
+    for seg in p.replace("\\", "/").split("/"):
+        seg = seg.split(";", 1)[0].strip()
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if segs:
+                segs.pop()
+            continue
+        segs.append(seg)
+    return "/" + "/".join(segs).lower()
+
+
 def default_provider(path: str) -> str:
     """The provider the DEFAULT route would use for `path`; strict refusals are booked against it."""
-    route = path.split("?", 1)[0].rstrip("/").lower()
+    route = canonical_route(path)
     if route.endswith("/search/developer"):
         return "github-search"
     if route.endswith("/search"):
@@ -134,44 +161,44 @@ def no_route(code: str, message: str, status: int = 503) -> tuple[int, dict, byt
                           "error": f"no unlimited route: {message}"})
 
 
+class Ineligible(Exception):
+    """The corpus cannot be used for strict mode; `reason` is a fixed code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class Corpus:
-    """A read-only FTS5 corpus. `check()` says whether it is eligible; `search()` never writes."""
+    """A read-only FTS5 corpus. One lookup checks eligibility and searches on ONE connection and never writes."""
 
     def __init__(self, path: str, uid: int | None = None) -> None:
         self.path = path
         self.uid = os.getuid() if uid is None else uid
 
-    def check(self) -> tuple[bool, str, str]:
-        """(eligible, reason code, provenance)."""
+    def _vet(self) -> os.stat_result:
         if not self.path:
-            return False, "no-corpus-configured", ""
+            raise Ineligible("no-corpus-configured")
         try:
-            st = os.stat(self.path)
+            st = os.lstat(self.path)  # a symlink is refused, never followed
+            parent = os.lstat(os.path.dirname(os.path.abspath(self.path)))
         except OSError:
-            return False, "corpus-unreadable", ""
+            raise Ineligible("corpus-unreadable") from None
         if not stat.S_ISREG(st.st_mode) or st.st_uid != self.uid or st.st_mode & 0o022:
-            return False, "corpus-untrusted-file", ""
-        try:
-            con = self._open()
-            try:
-                meta = dict(con.execute("SELECT key, value FROM corpus_meta").fetchall())
-            finally:
-                con.close()
-        except sqlite3.Error:
-            return False, "corpus-unreadable", ""
-        prov = str(meta.get("provenance") or "").strip()
-        if not prov or str(meta.get("reuse_authorized") or "").strip().lower() != "yes":
-            return False, "corpus-not-authorized", ""
-        return True, "", prov
+            raise Ineligible("corpus-untrusted-file")
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != self.uid or parent.st_mode & 0o022:
+            raise Ineligible("corpus-untrusted-file")
+        return st
 
-    def _open(self) -> sqlite3.Connection:
+    def search(self, match: str, limit: int) -> tuple[str, list[dict]]:
+        """(provenance, results). Raises Ineligible for a corpus that may not be used and sqlite3.Error for a
+        backend failure on an eligible one."""
+        before = self._vet()
         uri = "file:" + urllib.parse.quote(os.path.abspath(self.path)) + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=2.0)
-        con.execute("PRAGMA query_only = ON")
-        return con
-
-    def search(self, match: str, limit: int) -> list[dict]:
-        con = self._open()
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        except sqlite3.Error:
+            raise Ineligible("corpus-unreadable") from None
         try:
             end = time.monotonic() + DEADLINE_S
 
@@ -179,13 +206,27 @@ class Corpus:
                 return 1 if time.monotonic() > end else 0
 
             con.set_progress_handler(_stop, 10000)
+            after = os.lstat(self.path)
+            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+                raise Ineligible("corpus-untrusted-file")
+            try:
+                con.execute("PRAGMA query_only = ON")
+                mode = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                meta = dict(con.execute("SELECT key, value FROM corpus_meta").fetchall())
+            except sqlite3.Error:
+                raise Ineligible("corpus-unreadable") from None
+            if mode != "delete":  # a WAL file can make even a read-only open touch -shm: never written means never
+                raise Ineligible("corpus-not-rollback-journal")
+            prov = str(meta.get("provenance") or "").strip()
+            if not prov or str(meta.get("reuse_authorized") or "").strip().lower() != "yes":
+                raise Ineligible("corpus-not-authorized")
             rows = con.execute(
                 "SELECT url, title, snippet(corpus, 2, '', '', ' … ', 48) FROM corpus "
                 "WHERE corpus MATCH ? ORDER BY rank LIMIT ?", (match, limit)).fetchall()
         finally:
             con.close()
-        return [{"url": u, "title": t, "description": (d or "")[:SNIPPET_CHARS], "source": LOCAL_PROVIDER}
-                for u, t, d in rows]
+        return prov, [{"url": u, "title": t, "description": (d or "")[:SNIPPET_CHARS], "source": LOCAL_PROVIDER}
+                      for u, t, d in rows]
 
 
 _TOKEN_RE = re.compile(r"\S+")
@@ -200,17 +241,19 @@ def fts_match(query: str) -> str:
 def selector_state(headers: dict, path: str, body: bytes | None) -> tuple[bool, str]:
     """(selected, problem). `problem` is non-empty for a selector that is present but not exactly
     "unlimited"; the caller must refuse it. Header names are matched case-insensitively and the
-    handler joins repeated headers with ", ", which can never equal the exact value."""
+    handler joins repeated headers with ", ", which can never equal the exact value. A `providers`
+    body key counts as the selector on every content route (search, developer search, scrape, crawl,
+    map, extract), so it can never ride through to a limited provider."""
     values = [v for k, v in headers.items() if k.lower() == SELECTOR_HEADER.lower()]
     selected = bool(values)
     problem = ""
     if selected and (len(values) != 1 or values[0] != SELECTOR_VALUE):
         problem = "bad-selector-value"
-    route = path.split("?", 1)[0].rstrip("/").lower()
-    if route.endswith("/search") and body:
+    route = canonical_route(path)
+    if body and default_provider(path) != "firecrawl-cloud":
         try:
             doc = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             doc = None
         if isinstance(doc, dict) and "providers" in doc:
             selected = True
@@ -233,23 +276,25 @@ class Unlimited:
 
     def handle(self, method: str, path: str, headers: dict, body: bytes | None) -> tuple[int, dict, bytes]:
         """Serve a selector-bearing request or an /ade/ route. Never returns without answering locally."""
-        route = path.split("?", 1)[0].rstrip("/")
-        if route.lower() == COUNTERS_ROUTE:
+        route = canonical_route(path)
+        if route == COUNTERS_ROUTE:
             if method != "GET":
                 return no_route("method-not-allowed", "counters are read with GET", 405)
             return _json(200, {"success": True, **self.counters.snapshot()})
         origin = default_provider(path)
-        if (route.lower() + "/").startswith("/ade/") and route.lower() != UNLIMITED_ROUTE:
+        if (route + "/").startswith("/ade/") and route != UNLIMITED_ROUTE:
             return self._refuse(origin, "unknown-ade-route", "unknown ADE route", 404)
         _, problem = selector_state(headers, path, body)
         if problem:
             return self._refuse(origin, problem, "the selector value must be exactly: unlimited", 400)
-        if route.lower() not in (UNLIMITED_ROUTE,) + SEARCH_ROUTES or method != "POST":
+        if route not in (UNLIMITED_ROUTE,) + SEARCH_ROUTES or method != "POST":
             return self._refuse(origin, "unsupported-route",
                                 "only authenticated POST /v1/search or /v2/search can be served locally", 400)
+        if len(body or b"") > MAX_BODY_BYTES:
+            return self._refuse(LOCAL_PROVIDER, "bad-body", "the body is too large", 413)
         try:
             doc = json.loads(body or b"")
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._refuse(LOCAL_PROVIDER, "bad-body", "the body must be a JSON object", 400)
         if not isinstance(doc, dict):
             return self._refuse(LOCAL_PROVIDER, "bad-body", "the body must be a JSON object", 400)
@@ -266,20 +311,19 @@ class Unlimited:
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIMIT:
             return self._refuse(LOCAL_PROVIDER, "bad-limit", f"limit must be an integer 1-{MAX_LIMIT}", 400)
         assert LOCAL_PROVIDER in UNLIMITED_PROVIDERS  # strict mode serves only an unlimited provider
-        eligible, reason, provenance = self.corpus.check()
-        if not eligible:
-            return self._refuse(LOCAL_PROVIDER, reason, reason.replace("-", " "), 503)
-        self.counters.attempt(LOCAL_PROVIDER)
         try:
-            results = self.corpus.search(fts_match(query), limit)
+            provenance, results = self.corpus.search(fts_match(query), limit)
+        except Ineligible as exc:
+            return self._refuse(LOCAL_PROVIDER, exc.reason, exc.reason.replace("-", " "), 503)
         except sqlite3.Error as exc:
+            self.counters.attempt(LOCAL_PROVIDER)
             return _json(500, {"success": False, "code": "local_error",
                                "error": f"local corpus error: {type(exc).__name__}"})
-        doc = {"success": True, "data": {"web": results}, "providers": SELECTOR_VALUE,
-               "provenance": provenance}
+        self.counters.attempt(LOCAL_PROVIDER)
+        out = {"success": True, "data": {"web": results}, "providers": SELECTOR_VALUE, "provenance": provenance}
         if not results:
-            doc["warning"] = "coverage notice: the authorized local corpus has no match; no upstream provider was used"
-        return _json(200, doc)
+            out["warning"] = "coverage notice: the authorized local corpus has no match; no upstream provider was used"
+        return _json(200, out)
 
 
 def build_unlimited(env) -> Unlimited:

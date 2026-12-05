@@ -832,11 +832,13 @@ class Router:
     def _selector_requested(self, path: str, headers: dict, body: bytes | None) -> bool:
         if _UNLIMITED_MOD is not None:
             return _UNLIMITED_MOD.selector_state(headers, path, body)[0] or \
-                (path.split("?", 1)[0].rstrip("/").lower() + "/").startswith("/ade/")
-        # Module missing: still fail closed on anything that could carry the selector.
-        route = path.split("?", 1)[0].rstrip("/").lower()
-        return ((route + "/").startswith("/ade/") or any(k.lower() == "x-firecrawl-providers" for k in headers)
-                or (route.endswith("/search") and b'"providers"' in (body or b"")))
+                (_UNLIMITED_MOD.canonical_route(path) + "/").startswith("/ade/")
+        # Module missing: still fail closed on anything that could carry the selector (over-matching is fine).
+        raw = path.lower()
+        for _ in range(4):
+            raw = urllib.parse.unquote(raw).replace("\\", "/")
+        return ("/ade" in raw or any(k.lower() == "x-firecrawl-providers" for k in headers)
+                or ("search" in raw and (b"providers" in (body or b"").lower() or b"\\u" in (body or b"").lower())))
 
     def _handle_unlimited(self, method: str, path: str, headers: dict, body: bytes | None) -> tuple[Reply, str]:
         """Strict mode: answered locally, before any backend, cache or sibling lane can be reached."""
@@ -847,7 +849,7 @@ class Router:
         else:
             status, hdrs, data = self.unlimited.handle(method, path, headers, body)
             reply = Reply(status, hdrs, data)
-            if status == 200 and path.split("?", 1)[0].rstrip("/").lower() != _UNLIMITED_MOD.COUNTERS_ROUTE:
+            if status == 200 and _UNLIMITED_MOD.canonical_route(path) != _UNLIMITED_MOD.COUNTERS_ROUTE:
                 reply = self._apply_sanitize("/v2/search", reply)
         self._log(method, path, "local-unlimited", reply, t0, "strict")
         return reply, "local-unlimited"

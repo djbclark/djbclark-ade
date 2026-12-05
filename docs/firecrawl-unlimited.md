@@ -24,11 +24,15 @@ the site role and are not part of this release.
 ## The selector
 
 - Header `X-Firecrawl-Providers: unlimited` on `POST /v1/search` or `/v2/search`, or body field `"providers": "unlimited"`
-  there, or `POST /ade/v1/search/unlimited` (what the MCP tool calls).
+  there, or `POST /ade/v1/search/unlimited` (what the MCP tool calls). The router decides "strict or not" on a canonical
+  route (fragment, `;` parameters, repeated or backslash separators, dot segments and repeated percent-encoding removed),
+  so a spelling trick such as `//ade/...`, `/%61de/...` or `/v2/search#x` lands in strict mode, never around it.
+  A `providers` body key on any other content route (developer search, scrape, crawl, map, extract) is a selector too, so it
+  gets a 400 rather than reaching a limited provider.
 - The value must be exactly `unlimited`. A repeated header, a different value, a header/body disagreement: HTTP 400
   (`bad-selector-value`). The selector on any other route (scrape, crawl, map, developer search, agent): 400
   (`unsupported-route`). Fields other than `query`, `limit`, `providers`: 400 (`unsupported-field`).
-- `limit` is 1-20 (default 5); `query` is 1-512 characters.
+- `limit` is 1-20 (default 5); `query` is 1-512 characters; the body is at most 64 KiB (413).
 - Responses carry `X-Firecrawl-Provider-Policy: unlimited` and `X-Firecrawl-Backend: local-unlimited`.
 
 ## Fail-closed behaviour
@@ -56,8 +60,11 @@ INSERT INTO corpus_meta VALUES ('provenance', '<where the data came from and its
 INSERT INTO corpus_meta VALUES ('reuse_authorized', 'yes');
 ```
 
-The file must be a regular file owned by the router's user and not group- or other-writable. It is opened read-only
-(`mode=ro`, `query_only`); a lookup never refreshes or writes it. Building and refreshing a corpus is separate work;
+The file must be a regular file (a symlink is refused) owned by the router's user and not group- or other-writable, in a
+directory with the same ownership and permissions, in rollback-journal mode (`journal_mode=DELETE`; a WAL file can make
+even a read-only open touch `-shm`, so it is refused as `corpus-not-rollback-journal`). One lookup checks eligibility and
+searches on a single read-only connection (`mode=ro`, `query_only`, a 5 s deadline) and compares the file's identity before
+and after opening; it never refreshes or writes the corpus. Building and refreshing a corpus is separate work;
 choosing one needs the operator's call on provenance and rights (design report, "Provider access and storage").
 
 ## Counters

@@ -21,7 +21,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROTOCOL_VERSION = "2025-11-25"
+PROTOCOL_VERSION = "2025-11-25"  # newest we speak; a client asking for an older one we know gets that one back
+SUPPORTED_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 SERVER_INFO = {"name": "firecrawl-unlimited", "version": "0.1.0"}
 ROUTE = "/ade/v1/search/unlimited"
 
@@ -101,7 +102,9 @@ def handle(msg: dict, env=os.environ) -> dict | None:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
 
     if method == "initialize":
-        return ok({"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO})
+        asked = (msg.get("params") or {}).get("protocolVersion")
+        version = asked if asked in SUPPORTED_VERSIONS else PROTOCOL_VERSION
+        return ok({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO})
     if method == "ping":
         return ok({})
     if method == "tools/list":

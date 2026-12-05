@@ -344,6 +344,97 @@ class StrictFailsClosed(StrictBase):
             self.assertEqual(st, 400)
 
 
+class RequestTargetTricks(StrictBase):
+    """Adversary M1/L2 (2026-12-04): odd spellings of /ade and body selectors must never reach an upstream."""
+
+    def test_ade_path_spellings_stay_local(self):
+        make_corpus(self.corpus_path)
+        for path in ("//ade/v1/search/unlimited", "/ade;x/v1/search/unlimited", "/./ade/v1/search/unlimited",
+                     "/%61de/v1/search/unlimited", "/v2/../ade/v1/search/unlimited", "/ade", "/ADE/v1/other",
+                     "/%2561de/v1/search/unlimited", "/ade/v1/search/unlimited#x",
+                     "/ade/v1/search/unlimited/", "/x/%2e%2e/ade/v1/other"):
+            st, hdrs, _ = self.req("POST", path, {"query": "agent"})
+            self.assertIn(st, (200, 404), path)
+            self.assertEqual(hdrs.get("X-Firecrawl-Backend"), "local-unlimited", path)
+        self.assert_no_upstream()
+
+    def test_body_selector_with_odd_search_paths_stays_local(self):
+        make_corpus(self.corpus_path)
+        for path in ("/v2/search#x", "/v2/search;a=b", "//v2/search", "/v2/./search", "/v2/%73earch", "/v2/search/"):
+            st, hdrs, _ = self.req("POST", path, {"query": "agent", "providers": "unlimited"})
+            self.assertEqual((st, hdrs.get("X-Firecrawl-Backend")), (200, "local-unlimited"), path)
+        self.assert_no_upstream()
+
+    def test_body_selector_on_other_content_routes_is_refused(self):
+        make_corpus(self.corpus_path)
+        for path in ("/v2/search/developer", "/v2/scrape", "/v2/map", "/v1/crawl", "/v2/extract"):
+            st, _, doc = self.req("POST", path, {"url": "https://example.com", "providers": "unlimited"})
+            self.assertEqual((st, doc["reason"]), (400, "unsupported-route"), path)
+        self.assert_no_upstream()
+
+    def test_escaped_key_spelling_is_still_the_selector(self):
+        make_corpus(self.corpus_path)
+        st, hdrs, _ = self.req("POST", "/v2/search", raw=b'{"query":"agent","provid\\u0065rs":"unlimited"}')
+        self.assertEqual((st, hdrs.get("X-Firecrawl-Backend")), (200, "local-unlimited"))
+        self.assert_no_upstream()
+
+    def test_deeply_nested_body_is_a_local_4xx(self):
+        make_corpus(self.corpus_path)
+        sel = [("X-Firecrawl-Providers", "unlimited")]
+        st, _, doc = self.req("POST", "/v2/search", raw=b"[" * 20000, headers=sel)
+        self.assertEqual((st, doc["reason"]), (400, "bad-body"))
+        st, _, doc = self.req("POST", "/v2/search", raw=b"[" * 200000, headers=sel)
+        self.assertEqual((st, doc["reason"]), (413, "bad-body"))
+        self.assert_no_upstream()
+
+    def test_canonical_route(self):
+        self.assertEqual(fu.canonical_route("/V2//./x/../Search/?a=b#c"), "/v2/search")
+        self.assertEqual(fu.canonical_route("/%61de;p/v1"), "/ade/v1")
+
+    def test_default_paths_still_forward(self):
+        for path in ("/v2/search", "/v2/crawl/0b8e1f2a-1111-4222-8333-944445555666", "/v2/scrape?x=1"):
+            self.req("POST", path, {"query": "plain"})
+        self.assertEqual(len(self.p.seen), 3)
+
+
+class CorpusHardening(StrictBase):
+    def test_symlinked_corpus_is_refused(self):
+        real = os.path.join(self.tmp.name, "real.db")
+        make_corpus(real)
+        os.symlink(real, self.corpus_path)
+        st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, {"query": "agent"})
+        self.assertEqual((st, doc["reason"]), (503, "corpus-untrusted-file"))
+        self.assert_no_upstream()
+
+    def test_group_writable_parent_directory_is_refused(self):
+        make_corpus(self.corpus_path)
+        os.chmod(self.tmp.name, 0o770)
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, {"query": "agent"})
+        self.assertEqual((st, doc["reason"]), (503, "corpus-untrusted-file"))
+
+    def test_wal_mode_corpus_is_refused_and_untouched(self):
+        make_corpus(self.corpus_path)
+        con = sqlite3.connect(self.corpus_path)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.close()
+        os.chmod(self.corpus_path, 0o600)
+        st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, {"query": "agent"})
+        self.assertEqual((st, doc["reason"]), (503, "corpus-not-rollback-journal"))
+
+    def test_runaway_meta_view_hits_the_deadline(self):
+        con = sqlite3.connect(self.corpus_path)
+        con.execute("CREATE VIRTUAL TABLE corpus USING fts5(url UNINDEXED, title, body)")
+        con.execute("CREATE VIEW corpus_meta AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
+                    "SELECT 'provenance' AS key, count(*) AS value FROM c")
+        con.commit()
+        con.close()
+        os.chmod(self.corpus_path, 0o600)
+        with unittest.mock.patch.object(fu, "DEADLINE_S", 0.2):
+            st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, {"query": "agent"})
+        self.assertEqual((st, doc["reason"]), (503, "corpus-unreadable"))
+
+
 class CountersAndDefault(StrictBase):
     def test_counters_book_attempts_and_refusals_without_query_text(self):
         make_corpus(self.corpus_path)
@@ -396,6 +487,10 @@ class McpTool(StrictBase):
     def test_initialize_and_list(self):
         init = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, {})
         self.assertIn("tools", init["result"]["capabilities"])
+        self.assertEqual(init["result"]["protocolVersion"], mcp.PROTOCOL_VERSION)
+        old = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18"}}, {})
+        self.assertEqual(old["result"]["protocolVersion"], "2025-06-18")
         tools = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, {})["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["unlimited_search"])
         schema = tools[0]["inputSchema"]
