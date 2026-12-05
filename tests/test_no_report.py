@@ -501,6 +501,7 @@ def test_sender_never_interrupts_a_busy_lead_and_sends_through_the_guard(tmp_pat
     calls = []
     monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: None)
     monkeypatch.setattr(st, "parent_idle", lambda cfg, pid, warnings, run_state=None: idle["v"])
+    monkeypatch.setattr(nr, "_has_open_card", lambda *a, **k: False)
 
     class Proc:
         returncode = 5
@@ -531,6 +532,7 @@ def test_sender_checks_the_successor_of_a_handed_off_lead_and_maps_outcomes(tmp_
     checked, results = [], []
     monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: successor)
     monkeypatch.setattr(st, "parent_idle", lambda cfg, pid, warnings, run_state=None: checked.append(pid) or True)
+    monkeypatch.setattr(nr, "_has_open_card", lambda *a, **k: False)
 
     class Proc:
         def __init__(self, rc):
@@ -567,3 +569,56 @@ def test_a_corrupt_terminal_receipt_never_stops_the_prune_or_the_pass(w):
     bad.update(agent_id="00000000-1111-4222-8333-444444444444", state=nr.REPORTED, created_at="not-a-number")
     (w.state / "receipts" / (bad["agent_id"] + ".json")).write_text(json.dumps(bad))
     assert w.scan()[WORKER] == "grace-started"
+
+
+def test_sender_never_sends_to_a_lead_with_an_open_card_or_unreadable_cards(tmp_path, monkeypatch):
+    """cursor review: a sourceless send answers an open permission/question card with the notice text."""
+    import ade_subagent_stalls as st
+    ran = []
+    monkeypatch.setattr(st, "handed_off_to", lambda cfg, parent, warnings, run_state=None: None)
+    monkeypatch.setattr(st, "parent_idle", lambda *a, **k: True)
+    monkeypatch.setattr(st, "_run_env", lambda *a, **k: ran.append(1))
+
+    class Daemon:
+        def __init__(self, info):
+            self.info = info
+
+        def inspect_agent(self, agent_id, cli_shape=True):
+            if isinstance(self.info, Exception):
+                raise self.info
+            return self.info
+    send = None
+    for info, want in (({"PendingPermissions": [{"id": "p"}]}, "later"), ({"PendingPermissions": None}, "later"),
+                       (RuntimeError("down"), "later"), ({"PendingPermissions": []}, "unknown")):
+        monkeypatch.setattr(st, "_daemon_client", lambda cfg, info=info: Daemon(info))
+        send = nr.make_sender(tmp_path, paseo=Path("/bin/true"), paseo_guard=Path("/bin/true"), daemon_url=None, warnings=[])
+        assert send(LEAD, "x") == want
+    assert len(ran) == 1                                          # only the card-free lead was messaged (None proc: unknown)
+
+
+def test_a_late_report_removes_our_untouched_marker_and_keeps_a_touched_one_empty(tmp_path):
+    for touched in (False, True):
+        w = World(tmp_path / str(touched))
+        w.sender.outcome = "later"
+        w.scan()
+        w.scan(100)
+        assert w.done.read_text().startswith("NO-REPORT:")
+        w.report.write_text("STATUS: done\nreal\nDONE\n")
+        if touched:
+            os.utime(w.done, ns=(1, 1))
+        w.sender.outcome = "sent"
+        n = len(w.sender.sent)
+        assert w.scan(60) == {WORKER: nr.REPORTED} and len(w.sender.sent) == n and w.rec()["notice"] == "skipped-late-report"
+        if touched:
+            assert w.done.exists() and w.done.read_text() == ""
+        else:
+            assert not w.done.exists()                            # the worker's later `touch` makes an ordinary one
+
+
+def test_the_texts_do_not_invent_a_stub_when_none_existed(tmp_path):
+    w = World(tmp_path, stub=False)
+    rec = w.rec()
+    assert "STATUS: working" not in nr.notice_text(rec, T0) and "does not exist" in nr.notice_text(rec, T0)
+    assert "No report file" in nr.marker_text(rec, T0)
+    w2 = World(tmp_path / "b")
+    assert "still reads `STATUS: working`" in nr.notice_text(w2.rec(), T0) and "stub" in nr.marker_text(w2.rec(), T0)
