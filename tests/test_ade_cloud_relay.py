@@ -242,7 +242,7 @@ SECRETS = [
     "npm_" + "a1B2c3D4" * 4,
     "123456789:" + "AbCdEfGhIj" * 4,
     "aws_secret_access_key = " + "wJalrXUtnFEMI/K7MDENG" * 2,
-    '{"api_key": "abcd1234efgh5678"}',
+    '{"api_key": "' + "abcd1234" + "efgh5678" + '"}',
     "https://user:hunter2pass@example.com/x",
     "pypi-" + "AgEIcHlwaS5vcmc" * 2,
 ]
