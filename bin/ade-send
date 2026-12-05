@@ -54,7 +54,7 @@ def main(argv=None):
                     parser.error("prompt must not be empty")
                 prompt = (
                     f"{prompt.rstrip()}\n\nPlease reply with exactly: ack {sender} {message_id}\n"
-                    f"Use: ade-send {sender} --ack {message_id}"
+                    f"To reply from the ADE checkout: bin/ade-send {sender} --ack {message_id}"
                 )
             result = send_registered(fleet, route, prompt, sender=sender, message_id=message_id)
             print(json.dumps(result))

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 
 import ade_lead_of as lead_of
 import ade_lead_succession as succession
+import ade_send_guard as send_guard
 from ade_paseo_client import AgentNotFoundError, WsClient
 from ade_paseo_fleet import AmbiguousAgentError, Fleet
 from ade_send_guard import guard_registered, send_registered
@@ -99,6 +100,34 @@ def test_transfer_label_does_not_redirect_a_live_or_unconfirmed_source(fleet):
     assert (guard_registered(OLD, view).target, guard_registered(OLD, view).server_id) == (OLD, LOCAL)
     del local[OLD]
     assert guard_registered(OLD, view).action == "refuse"
+
+
+def test_legacy_guard_requires_a_registered_route_for_remote_agents(fleet, monkeypatch):
+    view, _, remote, peer = fleet
+    remote[NEW] = agent(NEW)
+    monkeypatch.setattr("ade_paseo_fleet.Fleet", lambda _client: view)
+    monkeypatch.setattr(send_guard, "paseo_inspect", lambda *_args, **_kw: view.root.fetch_agent)
+    decision = send_guard.guard(NEW, env={})
+    assert decision.action == "refuse" and decision.server_id == REMOTE
+    assert "use ade-send" in decision.reason
+    peer.send_agent_message.assert_not_called()
+
+
+def test_legacy_guard_does_not_send_to_a_local_duplicate_of_a_remote_broker_owner(fleet, monkeypatch):
+    view, local, remote, _ = fleet
+    local[NEW] = agent(NEW)
+    remote[NEW] = agent(NEW)
+    client = Mock()
+    transport = Mock()
+    transport.__enter__ = Mock(return_value=view.root)
+    transport.__exit__ = Mock(return_value=None)
+    client.websocket.return_value = transport
+    monkeypatch.setattr("ade_paseo_client.PaseoClient", lambda **_kw: client)
+    with patch.object(succession._coord(), "message_owner_address",
+                      return_value={"agent": NEW, "server": REMOTE}):
+        decision = send_guard.guard(NEW, env={})
+    assert decision.action == "refuse" and decision.server_id == REMOTE
+    assert "broker owner" in decision.reason
 
 
 def test_ack_requires_matching_agent_server_and_agent_message_provenance(fleet):
