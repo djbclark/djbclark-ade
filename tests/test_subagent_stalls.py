@@ -85,14 +85,14 @@ class World:
 
     def transcript(self, report: str | None, idle_min: float, tail: str = "tool_result", agent: str = AGENT, session: str = SESSION,
                    description: str = "Adversary review", prompt: str | None = None, tool_timeout_ms: int | None = None,
-                   project: str = "-Users-x-proj") -> Path:
+                   project: str = "-Users-x-proj", last_command: str = "ls", result: str = "ok") -> Path:
         d = self.projects / project / session / "subagents"
         d.mkdir(parents=True, exist_ok=True)
         text = prompt if prompt is not None else (
             f"Review the diff.\n\n## Delivery contract\n\n1. Write the full deliverable to `{report}`. Create it early.\n")
         recs = [{"type": "user", "isSidechain": True, "message": {"role": "user", "content": text}}]
-        recs += [{"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}},
-                 {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}}]
+        recs += [{"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": last_command}}]}},
+                 {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": result}]}}]
         if tail == "final":
             recs.append({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "written: x"}]}})
             recs += [{"type": "attachment", "attachment": {"type": "hook_success"}}, {"type": "api-request"}]
@@ -364,7 +364,7 @@ def test_notify_dedupes_then_pings_again_after_six_hours(w):
     assert len(w.sends()) == 1
     run_notify(w, now=NOW + 6.01 * 3600)
     assert len(w.calls(w.hermes)) == 2
-    assert len(w.sends()) == 2
+    assert len(w.sends()) == 1      # the ping repeats; the resume notice goes out once per agent id (issue 1297, finding 4)
 
 
 def test_notify_without_a_paseo_parent_only_pings(w):
@@ -597,7 +597,7 @@ def test_a_stall_is_announced_at_most_max_notices_times(w):
     stalled_world(w)
     for when in (0, 7 * 3600, 14 * 3600, 21 * 3600):
         run_notify(w, now=NOW + when)
-    assert len(w.calls(w.hermes)) == 2 and len(w.sends()) == 2
+    assert len(w.calls(w.hermes)) == 2 and len(w.sends()) == 1      # the resume notice: once per agent id (issue 1297)
     run_notify(w, now=NOW + 28 * 3600, max_notices=3)
     assert len(w.calls(w.hermes)) == 3
 
@@ -887,3 +887,133 @@ def test_brief_sourced_link_ranks_below_prompt_label_and_brief_mention_below_own
     )
     s2 = [x for x in ss.scan(w.cfg()).stalled if x.report == report2]
     assert [x.agent_id for x in s2] == ["awriter2"]
+
+
+# ------------------------------------------------------------------ classes and the gated resume notice (issue 1297, finding 4)
+
+AUDIT = ".local/state/djbclark-ade/subagent-stalls/stall-audit.jsonl"
+
+
+def audit_lines(w) -> list[dict]:
+    p = w.home / AUDIT
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_a_killed_tool_call_is_infra_kill_and_the_notice_says_so(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, result=[{"type": "text", "text": "Exit code 137\nKilled"}])
+    w.paseo_agent()
+    res, _ = run_notify(w)
+    assert res.stalled[0].cls == ss.CLASS_INFRA and res.stalled[0].exit_code == 137
+    assert "exit code 137" in w.calls(w.hermes)[0][0]
+    assert len(w.sends()) == 1 and "exit code 137" in w.sends()[0][5]
+
+
+def test_an_ordinary_failed_command_is_not_an_infra_kill(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, result="Exit code 1\nno such file")
+    assert ss.scan(w.cfg()).stalled[0].cls == ss.CLASS_PROGRESS
+
+
+def test_an_api_error_ending_gets_a_ping_but_never_a_resume_notice(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, tail="api_error")
+    w.paseo_agent()
+    res, _ = run_notify(w)
+    s = res.stalled[0]
+    assert s.cls == ss.CLASS_API and "do not resume" in s.suggested_action
+    assert w.sends() == [] and len(w.calls(w.hermes)) == 1
+    assert ss.CLASS_API in w.calls(w.hermes)[0][0]
+    assert [(a["action"], a["detail"]) for a in audit_lines(w) if a["action"] == "resume-held"] == [("resume-held", ss.CLASS_API)]
+
+
+def test_a_second_stall_after_the_resume_notice_is_a_work_failure_and_gets_no_second_notice(w):
+    report = stalled_world(w)
+    run_notify(w)
+    assert len(w.sends()) == 1
+    w.transcript(report, idle_min=0.5)                      # the parent resumed it: the transcript grew
+    run_notify(w, now=NOW + 60)
+    w.transcript(report, idle_min=30)                       # ...and it stopped again
+    os.utime(w.projects / "-Users-x-proj" / SESSION / "subagents" / f"agent-{AGENT}.jsonl", (NOW + 600, NOW + 600))
+    res, _ = run_notify(w, now=NOW + 600 + 30 * MIN)
+    assert res.stalled[0].cls == ss.CLASS_WORK
+    assert len(w.sends()) == 1                              # still the one notice
+    assert ss.CLASS_WORK in w.calls(w.hermes)[-1][0]        # the operator is told instead
+
+
+def test_the_once_per_agent_record_survives_the_stall_clearing(w):
+    report = stalled_world(w)
+    run_notify(w)
+    w.transcript(report, idle_min=0.5)
+    run_notify(w, now=NOW + 60)
+    seen = json.loads((w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json").read_text())
+    assert seen["stalls"] == {} and AGENT in seen["resumed"]
+
+
+def test_the_resume_record_expires(w):
+    report = stalled_world(w)
+    run_notify(w)
+    w.transcript(report, idle_min=0.5)                        # resumed: the stall clears, so only the record is left in the state
+    run_notify(w, now=NOW + 60)
+    path = w.home / ".local/state/djbclark-ade/subagent-stalls/seen.json"
+    assert AGENT in json.loads(path.read_text())["resumed"]
+    run_notify(w, now=NOW + ss.RESUMED_KEEP_S + 3600)         # the stub is past --max-age-h by then: the prune alone must be written
+    assert AGENT not in json.loads(path.read_text()).get("resumed", {})
+
+
+def test_a_side_effecting_last_command_puts_a_check_first_note_in_the_notice(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, last_command="git push -u origin feat/x")
+    w.paseo_agent()
+    res, _ = run_notify(w)
+    assert res.stalled[0].side_effect and res.stalled[0].last_command == "git push -u origin feat/x"
+    text = w.sends()[0][5]
+    assert "git push -u origin feat/x" in text and "git status" in text
+
+
+def test_a_read_only_last_command_is_not_marked_side_effecting(w):
+    for cmd in ("git status", "gh pr view 3", "gh api repos/o/r/pulls", "paseo ls -a"):
+        assert not ss.SIDE_EFFECT_RE.search(cmd), cmd
+    for cmd in ("git -C /x push origin b", "gh pr merge 3 --squash", "gh api -X POST repos/o/r/issues", "gh api repos/o/r/issues -f title=x",
+                "paseo send --json -- id hi", "sudo -n true"):
+        assert ss.SIDE_EFFECT_RE.search(cmd), cmd
+
+
+def test_no_resume_send_sends_nothing_but_still_pings(w):
+    stalled_world(w)
+    run_notify(w, resume_send=False)
+    assert w.sends() == [] and len(w.calls(w.hermes)) == 1
+
+
+def test_cli_no_resume_send_flag(w):
+    stalled_world(w)
+    r = cli(w, "--notify", "--no-resume-send")
+    assert r.returncode == 1, r.stderr
+    assert w.sends() == []
+
+
+def test_audit_file_is_private_and_holds_ids_not_text(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, last_command="echo SECRETISH-TEXT", result="SECRETISH-RESULT")
+    w.paseo_agent()
+    run_notify(w)
+    p = w.home / AUDIT
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    body = p.read_text()
+    assert "SECRETISH" not in body
+    assert {a["action"] for a in audit_lines(w)} == {"pinged", "resume-sent"}
+
+
+def test_a_held_reason_is_logged_once_not_every_run(w):
+    report = w.stub()
+    w.transcript(report, idle_min=30, tail="api_error")
+    w.paseo_agent()
+    for i in range(3):
+        run_notify(w, now=NOW + i * 60)
+    assert sum(1 for a in audit_lines(w) if a["action"] == "resume-held") == 1
+
+
+def test_json_carries_the_class(w):
+    stalled_world(w)
+    rows = json.loads(cli(w, "--json").stdout)
+    assert rows[0]["class"] == ss.CLASS_PROGRESS and rows[0]["last_command"] == "ls" and rows[0]["last_command_side_effect"] is False
