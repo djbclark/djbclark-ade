@@ -206,3 +206,57 @@ def test_notify_pings_only_a_stale_record_with_a_live_lead(tmp_path):
     dry = lead_of._notify_stale([*stale_rows("idle-repo", candidates=False), *stale_rows("fresh")], ledger=tmp_path / "l2.json",
                                 hermes_ping=ping, dry_run=True)
     assert [e for e in dry if e.startswith("dry-run")] == [e for e in dry if "fresh" in e] and len(dry) == 1
+
+
+def test_unarchived_recorded_lead_behind_an_archived_succession_end_is_not_stale(tmp_path):
+    """PR 1315 codex thread: DEAD handed off to HEIR (archived); DEAD itself was unarchived since: it is live, never stale."""
+    state, home, rec = rec_for(tmp_path, DEAD)
+    write_link(state, home, DEAD, HEIR)
+    agents = {DEAD: {"Archived": True}, HEIR: {"Archived": True}}
+
+    def assess():
+        return lead_of.assess_repo_lead(rec, inspect=inspect_of(agents), state_dir=state, home=home)
+
+    verdict = assess()
+    assert verdict["state"] == "stale" and verdict["resolved"] == HEIR
+    agents[DEAD] = {"Archived": False}
+    assert assess()["state"] == "live"
+    agents[DEAD] = {"Name": "no flag"}
+    assert assess()["state"] == "unknown"
+    del agents[DEAD]  # Paseo cannot show the recorded lead: no proof of death
+    assert assess()["state"] == "unknown"
+
+
+def test_unresolvable_home_of_a_handoff_hop_is_unverifiable_not_skipped(tmp_path):
+    """PR 1315 bugbot thread: a readable hop whose `home` cannot be resolved hides a possibly live successor."""
+    state, home, rec = rec_for(tmp_path, DEAD)
+    write_link(state, home, DEAD, HEIR, status="archive-unknown", home="bad\x00home")
+    agents = {DEAD: {"Archived": True}, HEIR: {"Archived": False}}
+    verdict = lead_of.assess_repo_lead(rec, inspect=inspect_of(agents), state_dir=state, home=home)
+    assert verdict["state"] == "unknown" and "unresolvable home" in verdict["reason"]
+    # a hop that names another, resolvable home is still ignored
+    write_link(state, home, DEAD, HEIR, status="archive-unknown", home=str(tmp_path / "other-home"))
+    assert lead_of.assess_repo_lead(rec, inspect=inspect_of(agents), state_dir=state, home=home)["state"] == "stale"
+
+
+def test_stale_remedy_names_a_predecessor_link_can_still_use(tmp_path):
+    """PR 1315 bugbot thread: the succession end may already own an unfinished handoff record, which `link` refuses."""
+    state, home, rec = rec_for(tmp_path, DEAD)
+    write_link(state, home, DEAD, HEIR, status="archive-unknown")  # ignored by the succession readers: resolved stays DEAD
+    agents = {DEAD: {"Archived": True}, HEIR: {"Archived": True}}
+    rows = lead_of.check_repo_leads(inspect=inspect_of(agents), list_agents=lambda: [], state_dir=state, home=home)
+    assert len(rows) == 1 and rows[0]["state"] == "stale" and rows[0]["resolved"] == DEAD
+    assert f"--predecessor {HEIR} " in rows[0]["remedy"] and f"--predecessor {DEAD} " not in rows[0]["remedy"]
+    # a succession end with no record of its own is still the predecessor named
+    (state / f"handoff-{DEAD}.json").unlink()
+    rows = lead_of.check_repo_leads(inspect=inspect_of(agents), list_agents=lambda: [], state_dir=state, home=home)
+    assert f"--predecessor {DEAD} " in rows[0]["remedy"]
+
+
+def test_idempotent_finish_rerun_keeps_the_takeover_on_the_repo_lead_record(tmp_path):
+    """PR 1315 bugbot thread: the re-run used to rewrite repo-leads/<repo>.json as plain `finish` without `replaced_lead`."""
+    service, native, rec_path, finished, state, home = finish_chain(tmp_path)
+    assert stored(state, home)["source"] == "finish-stale-takeover"
+    service.finish(rec_path, stable=0, timeout=0, poll=0.5)
+    rec = stored(state, home)
+    assert rec["lead"] == SUCC and rec["source"] == "finish-stale-takeover" and rec["replaced_lead"] == DEAD

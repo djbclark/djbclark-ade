@@ -318,6 +318,13 @@ def advance_repo_lead(
                     if takeover_of is None or existing.get("lead") != takeover_of:
                         return False, existing
                     replaced = takeover_of
+                elif (takeover_of is None and existing.get("lead") == lead
+                        and existing.get("source") == "finish-stale-takeover"
+                        and isinstance(existing.get("replaced_lead"), str) and UUID_RE.fullmatch(existing["replaced_lead"])
+                        and source == "finish"):
+                    # an idempotent re-run of the finish that took over keeps the takeover audit on the durable record
+                    source = "finish-stale-takeover"
+                    replaced = existing["replaced_lead"]
         written = _write_repo_lead_unlocked(
             clean,
             lead,
@@ -780,8 +787,19 @@ def assess_repo_lead(
     # The succession readers ignore a handoff record that is unfinished, stale (over an hour) or `archive-unknown`, so a
     # live agent can sit behind a hop they do not count. Death needs more than "the resolved end is archived": every
     # agent reachable through ANY readable handoff record of this home (any status, any age) must be confirmed archived.
+    if recorded != resolved:  # the succession end is archived, but the recorded lead itself may have been unarchived since
+        try:
+            rec_info = inspect(recorded)
+        except Exception as exc:  # noqa: BLE001 - LookupError included: a recorded lead we cannot see is not proof of death
+            return {**out, "reason": f"recorded lead {recorded} unverifiable ({type(exc).__name__})"}
+        rec_flag = rec_info.get("Archived") if isinstance(rec_info, dict) else None
+        if rec_flag is False:
+            return {**out, "state": "live", "reason": f"recorded lead {recorded} is live (unarchived) though its succession ends at {resolved}"}
+        if rec_flag is not True:
+            return {**out, "reason": f"recorded lead {recorded} not confirmed archived"}
     seen = {recorded, resolved}
     queue = [recorded, resolved]
+    tails: list[str] = []  # visited agents with no handoff record of their own: the nodes `link --predecessor` can still name
     while queue:
         node = queue.pop()
         path = Path(state_dir if state_dir is not None else succ.default_state_dir()) / f"handoff-{node}.json"
@@ -789,6 +807,7 @@ def assess_repo_lead(
         if raw is None:
             if os.path.lexists(path):
                 return {**out, "reason": f"handoff record of {node} exists but is unreadable"}
+            tails.append(node)
             continue
         nxt = raw.get("successor")
         if raw.get("kind") != "handoff" or raw.get("predecessor") != node or not isinstance(nxt, str) \
@@ -798,8 +817,8 @@ def assess_repo_lead(
             try:
                 if Path(str(raw.get("home"))).resolve() != Path(home).resolve():
                     continue
-            except (OSError, RuntimeError, ValueError):
-                continue
+            except (OSError, RuntimeError, ValueError):  # which home the hop belongs to is unknown: cannot rule out a live successor
+                return {**out, "reason": f"handoff record of {node} has an unresolvable home"}
         if nxt in seen:
             continue
         seen.add(nxt)
@@ -815,7 +834,9 @@ def assess_repo_lead(
         if flag is not True:
             return {**out, "reason": f"successor {nxt} not confirmed archived"}
         queue.append(nxt)
-    return {**out, "state": "stale", "reason": "recorded lead and every handoff successor is archived"}
+    dead_end = resolved if resolved in tails else (tails[0] if tails else None)
+    return {**out, "state": "stale", "dead_end": dead_end,
+            "reason": "recorded lead and every handoff successor is archived"}
 
 
 def check_repo_leads(
@@ -848,7 +869,7 @@ def check_repo_leads(
                 rec["repo"], list_agents=list_agents, list_workspaces=list_workspaces,
                 ws_state_dir=ws_state_dir, env=env, exclude={rec["lead"]},
             )
-            row["remedy"] = _stale_remedy(rec["repo"], row.get("resolved") or rec["lead"], row["candidates"], row["state"])
+            row["remedy"] = _stale_remedy(rec["repo"], row.get("dead_end") or row.get("resolved") or rec["lead"], row["candidates"], row["state"])
         rows.append(row)
     return rows
 
