@@ -463,3 +463,18 @@ def test_the_committed_template_gives_every_model_entry_300k_and_no_auto():
     t = json.loads((BIN.parent / "agents" / "claude" / "settings.json.tmpl").read_text().replace(sa.HOME_TAG, "/h"))
     assert t["autoCompactWindow"] == 300000 and t["modelSettings"]
     assert all(e.get("autoCompactWindow") == 300000 for e in t["modelSettings"].values())
+
+
+def test_top_level_auto_becomes_the_ade_window_and_a_number_stays():
+    """Bot findings on PR 1332: the advisory for a top-level "auto" needs a working automatic remedy."""
+    rw = []
+    m, added, skipped = _merge({"autoCompactWindow": "auto"}, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["autoCompactWindow"] == 300000 and rw == ["/autoCompactWindow"]
+    assert not any("/autoCompactWindow (value differs)" in x for x in skipped)
+    assert any(x.startswith("/autoCompactWindow") and "replaced" in x for x in added)
+    assert sa.refuse_if_dropped({"autoCompactWindow": "auto"}, m, rw) == []
+    rw = []
+    m, _, skipped = _merge({"autoCompactWindow": 500000}, _ms_tmpl(), HOME, ROOTS, rewritten=rw)
+    assert m["autoCompactWindow"] == 500000 and rw == [] and "/autoCompactWindow (value differs)" in skipped
+    m, _, _ = _merge({"autoCompactWindow": "auto"}, {"modelSettings": {}}, HOME, ROOTS, rewritten=[])
+    assert m["autoCompactWindow"] == "auto"  # the template has no window: nothing to replace it with

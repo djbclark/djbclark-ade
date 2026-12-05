@@ -27,7 +27,7 @@ when the template and the live file exist. Operator ruling 2026-11-15; lead ruli
    (300000), including models the template does not list. Reason: Claude Code ranks a per-model value above the top-level
    key and `"auto"` means the model's own default (400K on a native 1M model), so the `"auto"` entries Claude Code writes
    itself (its one-time 400k prompt, `/autocompact auto`) overrode the 300k. The template carries `"autoCompactWindow": 300000`
-   on every `modelSettings` entry, so a missing key is added by the add-absent rule too. A live number, such as `/autocompact
+   on every `modelSettings` entry, so a missing key is added by the add-absent rule too. A live top-level `autoCompactWindow` of exactly `"auto"` is rewritten to the template's top-level window the same way (PR 1332, bot findings). A live number, such as `/autocompact
    500k` saved, is a deliberate choice and is only listed ("value differs"). It is the one existing live value the apply
    replaces: `merge(..., rewritten=[...])` returns the paths, `--apply` exempts exactly those from the "key path would disappear"
    refusal, and `--json` reports them under `rewritten`. Key paths only are printed, never values; `ade update` re-applies it.
