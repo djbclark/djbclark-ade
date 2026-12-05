@@ -377,7 +377,8 @@ def _refusal(router: Any, kind: str, choice: Any, cfg: dict[str, Any]) -> str | 
 def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float | None,
            state: dict[str, Any], now: datetime | None = None, exclude: set[str] | frozenset[str] = frozenset(),
            min_headroom: float = 15.0, repo: str | None = None, cfg: dict[str, Any] | None = None,
-           scope_repo: str | None = None) -> dict[str, Any]:
+           scope_repo: str | None = None, reservations: list[dict[str, Any]] | None = None,
+           reservation_error: str | None = None, holder: str | None = None) -> dict[str, Any]:
     """Plan one wave with hysteresis. Pure: returns the new state and events, writes nothing.
 
     The tracked pool of a kind is the one its FIRST slice in the wave gets; a kind's later slices (spread
@@ -412,7 +413,8 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
     refusals: list[str | None] = []
     planned = router.plan(kinds, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo,
                           kind_exclude=kind_exclude, reject=lambda k, c: _refusal(router, k, c, cfg),
-                          refusals=refusals, scope_repo=scope_repo)
+                          refusals=refusals, scope_repo=scope_repo, reservations=reservations,
+                          reservation_error=reservation_error, holder=holder)
     rows: list[tuple[str, Any, str | None]] = []
     seen: set[str] = set()
     switched_from: dict[str, str] = {}                          # state keys whose switch event carries `from`

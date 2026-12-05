@@ -118,6 +118,16 @@ def test_release_is_idempotent_unused_drops_and_unknown_is_none(path):
     assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
 
 
+def test_unused_release_drops_only_a_held_row_never_one_already_released(path):
+    """Adversary LOW-D: `release --unused` on a settling row (its consumer ran and spent) must not hide the spend."""
+    row = take(path)
+    led.release(row["id"], now=T0 + 10, path=path)
+    assert led.release(row["id"], unused=True, now=T0 + 20, path=path) is None
+    kept = led.read_rows(path)
+    assert [x["state"] for x in kept] == ["settling"] and kept[0]["released_at"] == T0 + 10
+    assert [x["id"] for x in led.view(now=T0 + 21, path=path).rows] == [row["id"]]      # the estimate still counts
+
+
 def test_renew_extends_never_shortens_and_attach_adds_consumers(path):
     row = take(path, ttl=600)
     assert led.renew(row["id"], 60, now=T0 + 10, path=path)["until"] == T0 + 600
@@ -279,7 +289,7 @@ def test_cli_plan_skips_a_pool_another_lead_reserved_and_names_none_when_alone(c
 
 
 def test_cli_a_released_estimate_holds_headroom_until_a_fresher_reading(cli, path):
-    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 600.0})      # codex's reading was captured 10 minutes ago
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 600.0, "age_own": True})   # codex's own reading, 10 minutes old
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "30", "--json")
     assert rc == 0
     assert cli("release", json.loads(out)["id"])[0] == 0                      # released now, after that reading was captured
@@ -287,7 +297,7 @@ def test_cli_a_released_estimate_holds_headroom_until_a_fresher_reading(cli, pat
     assert rc == 75 and "headroom" in err                                     # 80 - 30 = 50 left: under the 60% frontier estimate floor
     rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
     assert json.loads(out)["slices"][0]["service"] != "codex"
-    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 0.0})  # a reading of codex captured after the release
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 0.0, "age_own": True})   # a reading of codex captured after the release
     rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
     assert rc == 0, err
 
@@ -295,7 +305,8 @@ def test_cli_a_released_estimate_holds_headroom_until_a_fresher_reading(cli, pat
 def test_cli_another_pools_fresh_reading_does_not_reconcile_a_stale_codex_row(cli):
     """Adversary MED-1: the payload can be fresh while one pool's own row is old; each release is judged by its OWN pool's reading."""
     cli.state["age"] = 0.0
-    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 900.0}, claude={"remaining": 90.0, "age_s": 0.0})
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "age_s": 900.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 0.0, "age_own": True})
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "30", "--json")
     assert rc == 0 and cli("release", json.loads(out)["id"])[0] == 0
     assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 75
@@ -369,6 +380,18 @@ def test_rows_with_a_hostile_estimate_or_timestamp_fail_closed(path):
         led.read_rows(path)
 
 
+@pytest.mark.parametrize("field", ["until", "created", "estimate_pct"])
+def test_an_integer_too_big_for_a_float_is_a_ledger_error_not_an_overflow_traceback(path, field):
+    """Adversary LOW-A / bugbot: math.isfinite(10**400) raises OverflowError; the ledger must still fail closed cleanly."""
+    good = take(path)
+    path.write_text(json.dumps({"schema": 1, "r": [{**good, field: 10 ** 400}]}))
+    with pytest.raises(led.LedgerError, match="schema"):
+        led.read_rows(path)
+    assert led.view(now=T0, path=path).error is not None
+    with pytest.raises(led.LedgerError):
+        led.release(good["id"], path=path, now=T0)
+
+
 def test_undecodable_and_deeply_nested_files_are_ledger_errors_not_tracebacks(path):
     path.parent.mkdir(parents=True)
     path.write_bytes(b"\xff\xfe\x00bad")
@@ -404,3 +427,102 @@ def test_release_renew_attach_with_the_wrong_holder_change_nothing(path):
     assert led.attach(row["id"], ["x"], holder="B", path=path, now=T0 + 1) is None
     assert led.read_rows(path)[0] == row
     assert led.release(row["id"], holder="A", path=path, now=T0 + 1)["state"] == "settling"
+
+
+# -- bot-review and adversary follow-ups on PR 1334 (2026-12-05) ---------------------------------------------------
+
+def test_cli_reserve_checks_the_requested_estimate_against_the_pool_headroom(cli):
+    """Codex P2: `pool_usable` fits the planner's own estimate; a larger --estimate must fit the remaining headroom too."""
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 80.0, "windows": {"weekly": 75.0}, "age_s": 5.0, "age_own": True})
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A", "--estimate", "90")
+    assert rc == 75 and "requested estimate of 90%" in err and "80.0% left" in err
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A", "--estimate", "78")
+    assert rc == 75 and "75.0% left on weekly" in err                               # a measured window binds too
+    assert cli("ls", "--json")[1].strip() == "[]"                                    # a refusal records nothing
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A", "--estimate", "70")[0] == 0
+
+
+def test_estimate_shortfall_is_none_without_a_reading_or_when_it_fits():
+    assert r.estimate_shortfall({}, 99) is None and r.estimate_shortfall({"remaining": None, "windows": {"w": None}}, 99) is None
+    assert r.estimate_shortfall({"remaining": 50.0}, 50.0) is None and "49.0% left" in r.estimate_shortfall({"remaining": 49.0}, 50.0)
+
+
+def test_cli_adjust_does_not_offer_a_pool_another_lead_reserved(cli):
+    """Bugbot: `adjust` planned with no ledger, so it could hand out the very frontier slot another lead held."""
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER")[0] == 0
+    rc, out, _ = cli("adjust", "--kinds", "frontier", "--dry-run", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] == "claude"
+    rc, out, _ = cli("adjust", "--kinds", "frontier", "--dry-run", "--holder", "OTHER", "--json")
+    assert json.loads(out)["slices"][0]["service"] == "codex"                        # its own reservation is not subtracted
+
+
+def test_cli_adjust_fails_closed_on_an_unreadable_ledger_for_frontier_only(cli, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad")
+    rc, out, err = cli("adjust", "--kinds", "frontier,code", "--dry-run", "--json")
+    slices = json.loads(out)["slices"]
+    assert slices[0]["service"] is None and "failing closed" in json.dumps(slices[0]) and slices[1]["service"] is not None
+
+
+def test_cli_a_huge_integer_in_the_ledger_is_a_clean_failure_everywhere(cli, path):
+    """Bugbot "Huge integers skip fail closed": no OverflowError traceback from plan, ls, reserve or release."""
+    good = take(path)
+    path.write_text(json.dumps({"schema": 1, "r": [{**good, "until": 10 ** 400}]}))
+    before = path.read_text()
+    assert cli("ls")[0] == 1 and cli("release", good["id"])[0] == 1
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "A")
+    assert rc == 1 and "failing closed" in err
+    rc, out, _ = cli("plan", "--kinds", "frontier,code", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] is None
+    assert path.read_text() == before
+
+
+def test_cli_release_unused_on_a_released_row_changes_nothing(cli):
+    rid = json.loads(cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")[1])["id"]
+    assert cli("release", rid)[0] == 0
+    rc, _, err = cli("release", rid, "--unused")
+    assert rc == 66 and "only a held one" in err
+    assert [x["state"] for x in json.loads(cli("ls", "--json")[1])] == ["settling"]
+
+
+def test_a_payload_age_copied_into_a_row_is_not_that_pools_own_reading_age(tmp_path, monkeypatch):
+    """Bugbot "Payload age reconciles stale pools": a fresh payload (age 5 s) with a zai row of its own age (600 s) and a claude
+    row with none. `load_snapshot` marks the claude age as copied, and `reading_epoch` then proves nothing for claude."""
+    payload = tmp_path / "aiuse.json"
+    payload.write_text(json.dumps({"fresh": True, "age_seconds": 5, "available": [
+        {"provider": "zai", "pool_family": None, "usable_now": True, "headroom_percent": 80.0, "age_seconds": 600},
+        {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 70.0}]}))
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(payload))
+    monkeypatch.setenv("ROUTE_AGENT_PASEO", "off")
+    monkeypatch.setenv("AIUSE_SNAPSHOT", str(tmp_path / "none.json"))
+    quota, _ = r.load_snapshot()
+    assert quota["zai"]["age_s"] == 600 and quota["zai"]["age_own"] is True
+    assert quota["claude"]["age_s"] == 5 and quota["claude"]["age_own"] is False
+    at = r.reading_epoch(quota, now=T0)
+    assert at({"pool": "zai"}) == T0 - 600 and at({"pool": "claude"}) is None
+
+
+def test_reading_epoch_trusts_only_an_age_marked_as_the_pools_own():
+    at = r.reading_epoch({"codex": {"age_s": 10.0, "age_own": True}, "claude": {"age_s": 10.0},
+                          "zai": {"age_s": 10.0, "age_own": False}}, now=T0)
+    assert at({"pool": "codex"}) == T0 - 10 and at({"pool": "claude"}) is None and at({"pool": "zai"}) is None
+    assert at({"pool": "nope"}) is None
+
+
+def test_cli_the_reading_clock_is_taken_before_the_snapshot_load(cli, path, monkeypatch):
+    """Bugbot "Reading clock lags the snapshot": the age is measured inside `load_snapshot`; taking the clock after it placed the
+    capture too late, so a release made DURING the load looked reconciled. Fake clock: the load takes 100 s."""
+    clock = {"t": T0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    row = led.reserve(pool="codex", holder="OTHER", peers=set(), cap=1, estimate_pct=30.0, now=T0, path=path)
+    led.release(row["id"], now=T0 + 50, path=path)                          # released while the snapshot is loading
+
+    def slow_load(bypass_memo=False):
+        quota = dict(IDLE, codex={"remaining": 80.0, "age_s": 0.0, "age_own": True})      # measured at the load's start
+        clock["t"] += 100.0
+        return quota, 0.0
+    monkeypatch.setattr(r, "load_snapshot", slow_load)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert r.main(["ls", "--json"]) == 0
+    assert [x["state"] for x in json.loads(out.getvalue())] == ["settling"]      # not reconciled: the reading predates the release

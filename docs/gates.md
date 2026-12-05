@@ -97,7 +97,7 @@ review rule was blocked on this). The ledger is the shared state: `~/.local/stat
 `<ledger>.lock` with a temp-file write, fsync and `os.replace` (the pattern of `bin/load-watch`'s `agent-reservations.json`).
 D2. **Commands** (`bin/route_agent.py`; all take `--json`): `reserve --kinds frontier --pool POOL --holder ID --repo R --slice S
 --ttl SECONDS [--estimate PCT (finite, 0-100)] [--consumer ID]...` prints the reservation id (exit 0), 75 when refused (cap or headroom), 1 when
-the ledger is unreadable, 2 usage; `release ID [--unused]` (66: no such active reservation); `renew ID --ttl S`; `attach ID
+the ledger is unreadable, 2 usage; `release ID [--unused]` (`--unused`, the launch never happened, drops a `held` row only; a row already released has spent and is kept; 66: no such active reservation, or `--unused` on a released one); `renew ID --ttl S`; `attach ID
 --consumer ID` (`release`, `renew` and `attach` take an optional `--holder ID` that refuses a row another lead holds); `ls [--pool P] [--check-holders]` (1 on an unreadable ledger). `POOL` is a service name (`codex`, `claude`,
 `antigravity-neon`); services sharing one quota pool (`shares_pool`: Neon and Carbon) share one slot. `--holder` defaults to
 `$PASEO_AGENT_ID`; `--estimate` defaults to the slice's estimate floor for that pool and repo (`[dispatch.estimate_floor]`,
@@ -105,12 +105,12 @@ repo overrides).
 D3. **What `reserve` checks, atomically under the lock.** (a) The held reservations on the pool (and its shared-quota peers) are
 fewer than `frontier_per_wave(pool)`, the standing per-wave number read as a machine-wide concurrent cap (`frontier2_per_wave = 1`:
 one Astra slice at a time). (b) After every active reservation's estimate is subtracted from the pool's remaining and windows, the
-pool still passes `pool_usable` (readiness, the Fable floor, the estimate fit). Exactly `cap` of N racing callers win.
+pool still passes `pool_usable` (readiness, the Fable floor, the estimate fit), and (c) the requested estimate itself (a larger `--estimate` too) fits the pool's remaining and every measured window after that subtraction (`estimate_shortfall`; refused, exit 75). Exactly `cap` of N racing callers win.
 D4. **What `plan` does with it.** `plan` reads the ledger (an unlocked read: writers replace the file atomically) and, for
 reservations held by anyone but `--holder` (default `$PASEO_AGENT_ID`; unset counts every row), (a) counts each `held` one against
 its pool's per-wave frontier cap, so a pool whose slot another lead holds is not offered, and (b) subtracts its estimate from
 the pool's headroom. The holder's own rows are skipped so a re-plan for the slice it already reserved does not block itself;
-`reserve` still counts every row, so a holder cannot over-reserve. **Fail closed:** a ledger that exists but is not valid
+`reserve` still counts every row, so a holder cannot over-reserve. `adjust` reads the same ledger (`adjust --holder`, default `$PASEO_AGENT_ID`) and fails closed the same way. **Fail closed:** a ledger that exists but is not valid
 (JSON, schema, duplicate ids) is never read as empty and never overwritten: every `frontier` slice of the plan comes back
 unrouted with the reason, and `reserve` exits 1; non-frontier kinds plan as before with a warning. A missing file is empty.
 D5. **Held through completion (not just launch).** A reservation stays `held` until `release` (the consumer finished) or its
@@ -118,7 +118,7 @@ D5. **Held through completion (not just launch).** A reservation stays `held` un
 a holder that died; `ls --check-holders` adds `holder_live` from `paseo ls` for a human to judge, and does not reap.
 D6. **Refreshed reconciliation.** `release` turns a row `settling`: the slot is free again (the cap counts only `held`), but the
 estimate keeps being subtracted from headroom until a quota reading OF THAT POOL, CAPTURED AFTER the release, exists (the pool's own
-`age_s` gives its capture time: a fresh payload carrying an old row of the pool proves nothing, and a missing age never reconciles)
+`age_s` gives its capture time, only when `load_snapshot` marked it `age_own`: an age copied from the payload or the snapshot file proves nothing, and a missing age never reconciles; the clock is taken before the snapshot load, since the age is measured inside it)
 or 30 minutes pass (`SETTLE_MAX_S`). Only readers apply reconciliation; a write prunes by expiry alone, so one caller's fresher view
 never deletes the row for the rest. While any release is unreconciled, `plan`
 re-reads the quota past `route_agent`'s 30 s memo instead of trusting the reserved estimate; once a newer reading arrives the
@@ -132,4 +132,4 @@ Claude pool is not tracked separately from the pool's remaining. `inflight_cap` 
 cap is the per-wave frontier number, evaluated inside the lock from the same subtracted quota `plan` uses. Only the `frontier` kind is
 reserved. **The protocol is advisory:** nothing at launch (`bin/ade-worker-run`) demands a reservation id, so a lead that skips `reserve`
 bypasses the cap; a coordinator enforces it by checking `ls --pool POOL --json` before each launch. Unreadable or hostile ledger
-contents (bad JSON or UTF-8, nesting, NaN or out-of-range numbers) are `LedgerError`s: exit 1, never a traceback and never empty.
+contents (bad JSON or UTF-8, nesting, NaN, out-of-range or too-large numbers) are `LedgerError`s: exit 1, never a traceback and never empty.

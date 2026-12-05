@@ -70,7 +70,12 @@ def ledger_path() -> Path:
 
 
 def _num(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(x)
+    except OverflowError:                   # a JSON integer too large for a float (hundreds of digits): not a number we can hold
+        return False
 
 
 def _epoch(x: Any) -> bool:
@@ -242,14 +247,16 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
             path: Path | None = None) -> dict[str, Any] | None:
     """The consumer finished: `held` becomes `settling` (the slot frees, the estimate keeps counting until a reading captured
     after now arrives). Releasing a settling row again changes nothing. `unused=True` (the launch never happened, nothing was
-    spent) drops the row outright. None: no such active reservation."""
+    spent) drops a `held` row outright; a row already released (`settling`: its consumer ran and spent) is left as it is and the
+    result is None, so a mistaken `--unused` cannot hide spend from the estimate. None: no such active reservation."""
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         if unused:
-            return None
+            return None if row["state"] == "held" else row      # a settling row already spent: kept (the caller reports None)
         if row["state"] == "held":
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)
         return row
-    return _mutate(rid, fn, now=now, holder=holder, path=path)
+    got = _mutate(rid, fn, now=now, holder=holder, path=path)
+    return None if unused and got is not None and got["state"] != "held" else got
 
 
 def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,
