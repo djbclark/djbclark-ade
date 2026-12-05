@@ -1025,6 +1025,19 @@ def test_every_lead_placement_refusal_says_why_on_stderr(main_env, monkeypatch, 
     assert expected in error_line(r), r.stderr
 
 
+def test_a_refusal_quoting_multiline_control_byte_paseo_stderr_is_one_escaped_line(main_env, monkeypatch):
+    """PR 1330 review (adversary L1, Bugbot): paseo's stderr is quoted into the refusal, so a newline, ESC or BEL in it must not split
+    the `error:` line or reach the caller's terminal raw."""
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+    main_env.data.update(run_rc=1, run_no_stdout=True, run_err="line one\nline two\x1b]0;pwned\x07 tail\n")
+    r = interactive(main_env, "--placement", "lead")
+    assert r.returncode == 1
+    last = r.stderr.rstrip("\n").splitlines()[-1]
+    assert last.startswith("ade-worker-run: error: paseo run failed (rc 1): line one"), r.stderr
+    assert "line two" in last and "\\n" in last and "\\x1b" in last and "\\x07" in last, last
+    assert "\x1b" not in last and "\x07" not in last and "\r" not in last
+
+
 def test_a_refusal_with_no_message_still_prints_a_reason(env, monkeypatch, capsys):
     """The backstop: an empty `Refused()` (a paseo or catalog error whose text is blank) still prints a reason and exits 1."""
     import importlib.machinery, importlib.util
