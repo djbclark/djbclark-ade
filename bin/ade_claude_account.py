@@ -6,7 +6,7 @@ item `Claude Code-credentials-<first 8 hex of sha256(NFC(dir string))>`
 A Paseo profile provider (`extends = "claude"` plus `env.CLAUDE_CONFIG_DIR`, https://paseo.sh/docs/custom-providers.md)
 therefore runs a worker as that account while `~/.claude` and the plain `claude` provider stay on the default login.
 
-This module is READ-ONLY: it reads `config/claude-accounts.toml`, a profile's `.claude.json` (only
+This module is read-only except `prepare`, which writes only inside the profile dir (never `~/.claude`): it reads `config/claude-accounts.toml`, a profile's `.claude.json` (only
 `oauthAccount.emailAddress`) and `~/.paseo/config.json` (only `agents.providers.<id>` env keys), and asks the Keychain
 whether an item exists (attribute lookup without `-w`: it never decrypts, so it never prompts and never sees a token).
 It never writes `~/.paseo/config.json`, never signs in, never prints a credential. `provider_entry` / the `provider`
@@ -75,8 +75,9 @@ def default_claude_dir(home: Path | None = None) -> Path:
 def _is_default_login_dir(config_dir: str, home: Path | None) -> bool:
     """True for HOME itself, ~/.claude and anything under it, however spelled (trailing slash, `.`, `..`, symlinks)."""
     base = home if home is not None else Path.home()
-    for cand in (os.path.normpath(config_dir), os.path.realpath(config_dir)):
-        for root in (os.path.normpath(str(base)), os.path.realpath(str(base))):
+    # APFS is case-insensitive by default, so `~/.Claude` IS `~/.claude`: compare case-folded.
+    for cand in (os.path.normpath(config_dir).casefold(), os.path.realpath(config_dir).casefold()):
+        for root in (os.path.normpath(str(base)).casefold(), os.path.realpath(str(base)).casefold()):
             default = os.path.join(root, ".claude")
             if cand == root or cand == default or cand.startswith(default + os.sep):
                 return True
@@ -164,6 +165,11 @@ def prepare(acct: Account, home: Path | None = None) -> list[str]:
         if not path.exists():
             path.mkdir(mode=0o700)
             done.append(f"created {path} (0700)")
+        elif path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077:
+            path.chmod(0o700)
+            done.append(f"tightened {path} to 0700")
+        elif not dir_private(path):
+            done.append(f"REFUSED {path}: not a private real directory of yours (symlink or other owner); fix it by hand")
     default = default_claude_dir(home)
     for name in REQUIRED_LINKS + OPTIONAL_LINKS:
         target, link = default / name, d / name

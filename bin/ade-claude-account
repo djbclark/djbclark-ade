@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""ade-claude-account: readiness of the extra Claude accounts djbclark-ade routing launches without cswap (read-only).
+"""ade-claude-account: readiness of the extra Claude accounts djbclark-ade routing launches without cswap (read-only, except `prepare`: profile dir only).
 
 usage:
   ade-claude-account status [ID] [--json] [--config FILE]   one row per account in config/claude-accounts.toml; exit 0 when

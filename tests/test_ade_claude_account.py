@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shlex
 import subprocess
 import sys
@@ -254,7 +253,7 @@ def test_world_readable_or_symlinked_profile_dir_is_not_ready(tmp_path):
     assert A.status_row(acct, paseo_config=cfg, run=run, home=home)["checks"]["dir_private"] is False
 
 
-@pytest.mark.parametrize("raw", ["~", "~/", "~/.claude", "~/.claude/", "~/.claude/.", "~/.claude/sub", "~/x/../.claude", "/h/.claude//"])
+@pytest.mark.parametrize("raw", ["~/.Claude", "~/.CLAUDE/sub", "~", "~/", "~/.claude", "~/.claude/", "~/.claude/.", "~/.claude/sub", "~/x/../.claude", "/h/.claude//"])
 def test_default_login_dir_is_refused_in_every_spelling(tmp_path, raw):
     """LOW 3."""
     with pytest.raises(A.AccountConfigError, match="default login"):
@@ -294,3 +293,17 @@ def test_cli_status_never_reads_the_real_home(tmp_path):
     rows = json.loads(r.stdout)
     assert r.returncode == 1 and rows[0]["checks"]["paseo_provider_defined"] is False
     assert rows[0]["config_dir"].startswith(str(tmp_path))
+
+
+def test_prepare_tightens_an_existing_loose_profile_dir(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text("S")
+    (home / ".claude" / "CLAUDE.md").write_text("C")
+    acct = A.Account("pro", "p@x.org", str(home / ".claude-accounts" / "pro"), "claude-pro", "L")
+    Path(acct.config_dir).mkdir(parents=True)
+    Path(acct.config_dir).chmod(0o755)
+    Path(acct.config_dir).parent.chmod(0o755)
+    out = A.prepare(acct, home)
+    assert A.dir_private(Path(acct.config_dir)) and A.dir_private(Path(acct.config_dir).parent)
+    assert sum(line.startswith("tightened") for line in out) == 2
