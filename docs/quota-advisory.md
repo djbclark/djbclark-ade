@@ -25,14 +25,19 @@ over every window, the Pro account's weekly window included), and the printed
 line names the binding window, the account and the lines used.
 
 Two Claude accounts share one aiuse `pool_id`/family and differ only by
-`account`. A default `claude` launch runs as cswap's **active** account
-(`~/.claude-swap-backup/sequence.json`, fields `activeAccountNumber` and the
-slot's `email` only; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` overrides, empty means
-unknown). `route_agent` lets only the active account's rows fund the `claude`
-pool; any other account is listed under `other_accounts` and printed as "not
-launchable by default" (`cswap run N` per terminal can use it, the router does
-not plan that). Unknown active account keeps the old fail-closed fold (the
-tightest reading wins). Missing,
+`account`. A default `claude` launch runs as the **live login**
+(`oauthAccount.emailAddress` in `$CLAUDE_CONFIG_DIR/.claude.json` or
+`~/.claude.json`, the field cswap itself reads), cross-checked against cswap's
+record (`~/.claude-swap-backup/sequence.json`, `activeAccountNumber` and the
+slot's `email` only): the record can be stale after an in-session `/login`, so
+a disagreement means unknown. `route_agent` lets only the live account's rows
+fund the `claude` pool; any other account is listed under `other_accounts` and
+printed as "not launchable by default" (`cswap run N` per terminal can use it,
+the router does not plan that). An unknown account keeps the old fail-closed
+fold (the tightest reading wins). `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a
+fixture override (empty means unknown); never export it in a long-lived shell.
+The `--available` path only: the snapshot-file fallback and `excluded[]` still
+fold both accounts (closed, never open). Missing,
 invalid, future-dated or stale per-pool readings are unknown, never ok. The
 maximum age is configured independently of routing. Unknown config prints an
 unavailable reminder and does not fail the batch. No daemon, prompt hook,

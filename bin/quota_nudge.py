@@ -138,7 +138,7 @@ def report(quota, *, profiles=None, config=CONFIG):
             level = _level(left, critical, conserve)
             # `remaining` is already the tightest window (aiuse's headroom is the least over every window, the weekly
             # one included, which is the real depletion risk on a small plan); name the window that binds
-            measured = [(pct, label) for label, pct in sorted((info.get("windows") or {}).items())
+            measured = [(pct, label) for label, pct in sorted((info["windows"] if isinstance(info.get("windows"), dict) else {}).items())
                         if _num(pct) and 0 <= pct <= 100]
             if level != "ok" and measured:
                 window = min(measured)[1]
@@ -147,7 +147,7 @@ def report(quota, *, profiles=None, config=CONFIG):
         result.append({"pool": pool, "level": level,
                        "remaining_percent": left if known else None,
                        "profile": profiles.get(pool),
-                       "account": info.get("account"), "window": window,
+                       "account": info.get("account") if isinstance(info.get("account"), str) else None, "window": window,
                        "critical_left": critical, "conserve_left": conserve,
                        "basis": "floor_percent" if derived else "global"})
     return result
@@ -157,7 +157,7 @@ def print_reminder(quota):
     """Always advisory: even unavailable config/state cannot block a batch."""
     try:
         rows = report(quota)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print("[quota advisory] unavailable; check quota sources/config")
         return
     print("[quota advisory] batch reminder (print-only)")

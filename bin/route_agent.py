@@ -1336,24 +1336,56 @@ def _aiuse_identity(row: dict[str, Any], family: Any) -> tuple[str | None, Any]:
 CSWAP_SEQUENCE = Path.home() / ".claude-swap-backup" / "sequence.json"
 
 
-def active_claude_account() -> str | None:
-    """The email of the Claude account a default `claude` launch uses now (lower-cased), or None when unknown.
+def _email(value: Any) -> str | None:
+    return value.strip().lower() or None if isinstance(value, str) else None
 
-    `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` wins when SET (an empty value means "unknown": tests and hosts without cswap).
-    Otherwise cswap's own record `~/.claude-swap-backup/sequence.json` (`CSWAP_SEQUENCE_JSON` overrides the path) names the
-    active slot (`activeAccountNumber`) and its email; only those two non-secret fields are read. Anything unreadable or
-    malformed is None, which keeps the fail-closed fold of `_providers_from_available` (2026-12-05, two Claude accounts)."""
-    env = os.environ.get("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT")
-    if env is not None:
-        return env.strip().lower() or None
+
+def _live_claude_login() -> str | None:
+    """The email of the LIVE Claude login (`oauthAccount.emailAddress` of `$CLAUDE_CONFIG_DIR/.claude.json`, else
+    `~/.claude.json`; `ROUTE_AGENT_CLAUDE_JSON` overrides the path), the identity a default launch runs as. cswap reads the
+    same field (`_get_current_identity_triple`). Only that one field is read; anything unreadable is None."""
+    path = os.environ.get("ROUTE_AGENT_CLAUDE_JSON")
+    if not path:
+        path = str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json")
+    try:
+        return _email(json.loads(Path(path).read_text())["oauthAccount"]["emailAddress"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _cswap_active_email() -> str | None:
+    """cswap's record of its active slot's email (`sequence.json`: `activeAccountNumber` and that slot's `email`
+    only; `CSWAP_SEQUENCE_JSON` overrides the path), or None. It is a record of the last SWITCH, not the live login."""
     path = Path(os.environ.get("CSWAP_SEQUENCE_JSON") or CSWAP_SEQUENCE)
     try:
         raw = json.loads(path.read_text())
-        slot = raw["activeAccountNumber"]
-        email = raw["accounts"][str(slot)]["email"]
-    except (OSError, ValueError, KeyError, TypeError):
+        return _email(raw["accounts"][str(raw["activeAccountNumber"])]["email"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
-    return email.strip().lower() or None if isinstance(email, str) else None
+
+
+def active_claude_account() -> str | None:
+    """The email (lower-cased) of the Claude account a default `claude` launch uses now, or None when unknown.
+
+    The LIVE login (`_live_claude_login`) is the truth: an in-session `/login` re-points it without a cswap switch, so
+    cswap's `sequence.json` record can be stale. The record is only a cross-check: when it names another account than the
+    live login the answer is None (unknown, the old fail-closed fold), never either account. No readable live login is
+    None as well. `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT`, when SET, overrides both (fixtures and tests; an empty value means
+    unknown; never export it in a long-lived shell, it would outlive the next switch or `/login`). 2026-12-05, two Claude
+    accounts."""
+    env = os.environ.get("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT")
+    if env is not None:
+        return _email(env)
+    live = _live_claude_login()
+    if live is None:
+        return None
+    seen = _cswap_active_email()
+    return live if seen in (None, live) else None
+
+
+def _price(value: Any) -> float | None:
+    """A plan price in USD: a finite, non-negative number (not a percentage, so never clamped to 100)."""
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
 def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -1361,7 +1393,7 @@ def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any],
 
     Two Claude subscriptions share one aiuse `pool_id`/family and differ only by `account`; a default `claude` launch runs
     as cswap's ACTIVE account, so only that account's rows may fund the pool. Another account's row is kept aside as
-    information (`accounts` on the pool entry), never as headroom: the Pro account's 5-hour window must not read as the
+    information (`other_accounts` on the pool entry), never as headroom: the Pro account's 5-hour window must not read as the
     Max account's quota, nor the reverse. `active` None (unknown) or no row naming an account changes nothing: the
     existing fail-closed fold stays. A row without an `account` is kept (it cannot be shown to be another account)."""
     if active is None:
@@ -1372,10 +1404,12 @@ def _active_claude_rows(rows: list[Any], active: str | None) -> tuple[list[Any],
         acct = row.get("account") if isinstance(row, dict) and row.get("provider") == "claude" else None
         if isinstance(acct, str) and acct.strip() and acct.strip().lower() != active:
             if row.get("pool_family") in (None, "default"):
-                others.append({"account": acct.strip(), "remaining": _pct(row.get("headroom_percent")),
+                usable = row.get("usable_now") is not False and row.get("state") != "blocked"
+                others.append({"account": acct.strip(),
+                               "remaining": _pct(row.get("headroom_percent")) if usable else 0.0,
                                "binding_window": row.get("binding_window"), "usable_now": row.get("usable_now"),
                                "floor_percent": _pct(row.get("floor_percent")),
-                               "monthly_price": _pct(row.get("monthly_price")),
+                               "monthly_price": _price(row.get("monthly_price")),
                                "launchable": False})
             continue
         kept.append(row)
@@ -1486,9 +1520,10 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
             "requires_operator_approval": row.get("requires_operator_approval"),
             # the account's own price-scaled floor (aiuse json-contract 'Headroom floors'): `quota_nudge` derives its
             # per-account wrap-up lines from it (2026-12-05)
-            "account": row.get("account"), "floor_percent": _pct(row.get("floor_percent")),
+            "account": row.get("account") if isinstance(row.get("account"), str) else None,
+            "floor_percent": _pct(row.get("floor_percent")),
             "headroom_above_floor_percent": _pct(row.get("headroom_above_floor_percent")),
-            "monthly_price": _pct(row.get("monthly_price")),
+            "monthly_price": _price(row.get("monthly_price")),
         }
         if row.get("binding_window"):
             entry["windows"][row["binding_window"]] = None if top is None else round(top, 1)

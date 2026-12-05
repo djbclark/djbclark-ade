@@ -1,6 +1,6 @@
 """Two Claude subscriptions behind one aiuse pool_id: account keying and per-account wrap-up lines (2026-12-05).
 
-aiuse reports a $200 Max 20x (djbclark@gmail.com) and a $20 Pro (djbclark@mit.edu) under the same `pool_id`
+aiuse reports a $200 Max 20x (max@example.com here) and a $20 Pro (pro@example.com here) under the same `pool_id`
 `anthropic:subscription` and family `default`; only `account` tells them apart, and a default `claude` launch runs as
 cswap's ACTIVE account. Rows below are trimmed copies of a real `aiuse --available --json` (2026-12-05)."""
 import json
@@ -14,8 +14,8 @@ sys.path.insert(0, str(ROOT / "bin"))
 import quota_nudge as nudge  # noqa: E402
 import route_agent as r  # noqa: E402
 
-MAX = "djbclark@gmail.com"
-PRO = "djbclark@mit.edu"
+MAX = "max@example.com"
+PRO = "pro@example.com"
 
 
 def max_row(headroom=85.0, usable=True):
@@ -71,18 +71,100 @@ def test_unknown_active_account_keeps_the_fail_closed_fold(monkeypatch):
     assert "other_accounts" not in entry
 
 
-def test_active_account_is_read_from_cswap_sequence_json(tmp_path, monkeypatch):
+def write_login(path, email):
+    path.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": "u"}, "other": 1}))
+
+
+def write_seq(path, slot, accounts):
+    path.write_text(json.dumps({"activeAccountNumber": slot, "accounts": {str(n): {"email": e} for n, e in accounts.items()}}))
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    """A host with a live login file and a cswap record, no override."""
     monkeypatch.delenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", raising=False)
-    seq = tmp_path / "sequence.json"
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    login, seq = tmp_path / "claude.json", tmp_path / "sequence.json"
+    monkeypatch.setenv("ROUTE_AGENT_CLAUDE_JSON", str(login))
     monkeypatch.setenv("CSWAP_SEQUENCE_JSON", str(seq))
-    assert r.active_claude_account() is None                       # unreadable
-    seq.write_text(json.dumps({"activeAccountNumber": 3, "accounts": {
-        "2": {"email": MAX, "uuid": "x"}, "3": {"email": "DJBClark@MIT.edu"}}}))
-    assert r.active_claude_account() == PRO
-    seq.write_text(json.dumps({"activeAccountNumber": 9, "accounts": {"2": {"email": MAX}}}))
-    assert r.active_claude_account() is None                       # unknown slot
+    return login, seq
+
+
+def test_active_account_is_the_live_login_confirmed_by_cswap(host):
+    login, seq = host
+    assert r.active_claude_account() is None                      # nothing readable
+    write_login(login, "PRO@Example.com")
+    assert r.active_claude_account() == PRO                       # live login alone (no cswap record)
+    write_seq(seq, 3, {2: MAX, 3: PRO})
+    assert r.active_claude_account() == PRO                       # record agrees
     seq.write_text("[1]")
-    assert r.active_claude_account() is None                       # malformed
+    assert r.active_claude_account() == PRO                       # malformed record is no veto
+    for bad in ('{"oauthAccount": 5}', '{"oauthAccount": {"emailAddress": 7}}', "[]", "not json", "[" * 5000):
+        login.write_text(bad)
+        assert r.active_claude_account() is None
+
+
+def test_stale_cswap_record_never_picks_an_account(host):
+    """The operator `/login`s as Max while cswap last switched to Pro: the record is stale, the pool must not read Pro's
+    headroom for a launch that runs as Max (adversary finding 1)."""
+    login, seq = host
+    write_seq(seq, 3, {2: MAX, 3: PRO})
+    write_login(login, MAX)
+    assert r.active_claude_account() is None
+    entry = r._providers_from_available([max_row(0.0, usable=False), pro_row(60.0)], 30.0)["claude"]
+    assert entry["remaining"] == 0.0 and "other_accounts" not in entry      # old fold: tightest, closed
+
+
+def test_claude_config_dir_selects_the_live_login_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", raising=False)
+    monkeypatch.delenv("ROUTE_AGENT_CLAUDE_JSON", raising=False)
+    monkeypatch.setenv("CSWAP_SEQUENCE_JSON", str(tmp_path / "none.json"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    write_login(tmp_path / ".claude.json", PRO)
+    assert r.active_claude_account() == PRO
+
+
+def test_set_override_beats_files_and_empty_means_unknown(host, monkeypatch):
+    login, _ = host
+    write_login(login, PRO)
+    monkeypatch.setenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", MAX)
+    assert r.active_claude_account() == MAX
+    monkeypatch.setenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", "")
+    assert r.active_claude_account() is None
+
+
+def test_other_accounts_cap_error_and_sublimit_rows_do_not_leak_into_the_active_pool(monkeypatch):
+    other_cap = {**pro_row(0.0), "pool_family": "fable", "account": PRO}
+    other_err = {"provider": "claude", "account": PRO, "error": "boom", "pool_family": "default"}
+    other_sub = {**pro_row(40.0), "model_sublimits": [{"pool_family": "fable", "usable_now": False}]}
+    entry = claude([max_row(85.0), other_cap, other_err, other_sub], MAX, monkeypatch)
+    assert entry["remaining"] == 85.0 and not entry["sublimits"] and "(unmeasured)" not in entry["windows"]
+
+
+def test_other_account_reading_that_is_unusable_prints_zero_not_stale_headroom(monkeypatch):
+    entry = claude([max_row(85.0), {**pro_row(70.0), "usable_now": False}], MAX, monkeypatch)
+    assert entry["other_accounts"][0]["remaining"] == 0.0
+
+
+def test_price_and_non_string_account_are_carried_as_data(monkeypatch):
+    entry = claude([max_row(85.0)], MAX, monkeypatch)
+    assert entry["monthly_price"] == 200.0                                    # a price, not a clamped percentage
+    weird = r._providers_from_available([{**max_row(85.0), "account": 12345}], 30.0)["claude"]
+    assert weird["account"] is None
+
+
+def test_canned_payload_end_to_end_with_active_account(tmp_path, monkeypatch):
+    payload = tmp_path / "avail.json"
+    payload.write_text(json.dumps({"schema_version": "1.3", "age_seconds": 20.0, "fresh": True,
+                                   "available": [pro_row(100.0), max_row(85.0)], "excluded": [], "unavailable": []}))
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(payload))
+    monkeypatch.setenv("ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT", MAX)
+    r._reset_aiuse_cache()
+    try:
+        quota, _age = r.load_snapshot(bypass_memo=True)
+    finally:
+        r._reset_aiuse_cache()
+    assert quota["claude"]["remaining"] == 85.0 and quota["claude"]["account"] == MAX
 
 
 def advisory(quota):
@@ -125,6 +207,12 @@ def test_explicit_pool_override_beats_the_floor_and_old_config_has_no_derivation
     cfg.write_text("[thresholds]\ncritical_left=10\nconserve_left=30\nmax_age_seconds=60\n")   # no multiples
     row = nudge.report(quota, config=cfg, profiles={})[0]
     assert (row["basis"], row["critical_left"], row["conserve_left"]) == ("global", 10, 30)
+
+
+def test_reminder_survives_a_non_string_account_and_list_windows(capsys, monkeypatch):
+    monkeypatch.setattr(nudge, "load_profiles", lambda *a, **k: {})
+    nudge.print_reminder({"claude": {"age_s": 1, "remaining": 50.0, "account": 12345, "windows": ["x"]}})
+    assert "claude: ok (50% left)" in capsys.readouterr().out
 
 
 def test_reminder_prints_account_lines_and_the_other_account(capsys, monkeypatch):

@@ -182,8 +182,10 @@ gate alone. A Fable cap row is no account of its own, so `cap_only` is gone. An 
 adds that same marker to a measured pool (before, it was dropped and the pool could open on the other account).
 **Claude, two subscriptions (2026-12-05):** aiuse gives the $200 Max 20x and the $20 Pro the same `pool_id`/family, and a
 default `claude` launch runs as cswap's active account, so the tightest-wins fold above let an idle or exhausted Pro
-account set the Max account's headroom (and the reverse). `route_agent.active_claude_account()` reads the active email
-(`~/.claude-swap-backup/sequence.json`; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` overrides, empty = unknown) and
+account set the Max account's headroom (and the reverse). `route_agent.active_claude_account()` reads the LIVE login's
+email (`oauthAccount.emailAddress` of `~/.claude.json`), cross-checked against cswap's `sequence.json` record (stale after
+an in-session `/login`: a disagreement is unknown; `ROUTE_AGENT_CLAUDE_ACTIVE_ACCOUNT` is a fixture override, empty =
+unknown) and
 `_active_claude_rows` lets only that account's rows build the `claude` pool; the others ride along as `other_accounts`
 (information, never headroom). An active account absent from `--available` leaves the pool unreadable, not the other
 account's. Unknown active account keeps the fold above. The pool entry also carries `account`, `floor_percent`,
