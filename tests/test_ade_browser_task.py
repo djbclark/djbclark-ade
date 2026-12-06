@@ -368,7 +368,24 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
         with pytest.raises(abt.BrowserTaskError, match="secret material"):
             abt.refuse_secret_argv(["relay", "issue-access", prefix + "A" * 54])
 
-    # peer-link exit 1 (durable mail stored, publish/wake failed): stored-unnotified, retains message_id, no paste prompt.
+    # peer-link exit 0 captures exact delivery receipt message_id (<label>-<12 hex>).
+    sent_receipt = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        runner=lambda argv, **kw: subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout="delivered to coding's mailbox: claude-0123456789ab.md (id claude-0123456789ab)\n",
+            stderr="",
+        ),
+    )
+    assert sent_receipt.status == "sent"
+    assert sent_receipt.message_id == "claude-0123456789ab"
+
+    # peer-link exit 1 (durable mail stored, publish/wake failed): stored-unnotified, retains exact message_id, no paste prompt.
     stored = abt.relay_task(
         rendered,
         dry_run=False,
@@ -377,12 +394,49 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
         peer_link_comm=str(comm),
         publish=True,
         runner=lambda argv, **kw: subprocess.CompletedProcess(
-            argv, 1, stdout="wrote 20261206T160000Z-abc12345\n", stderr="git push failed"
+            argv,
+            1,
+            stdout="delivered to coding's mailbox: claude-abcdef012345.md (id claude-abcdef012345)\n",
+            stderr="git push failed",
         ),
     )
     assert stored.status == "stored-unnotified"
-    assert stored.message_id == "20261206T160000Z-abc12345"
+    assert stored.message_id == "claude-abcdef012345"
     assert stored.prompt is None
+
+    # peer-link exit 2 AFTER delivery receipt (e.g. --publish lock OSError): stored-unnotified, no manual paste.
+    stored_e2 = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        publish=True,
+        runner=lambda argv, **kw: subprocess.CompletedProcess(
+            argv,
+            2,
+            stdout="delivered to coding's mailbox: claude-fedcba987654.md (id claude-fedcba987654)\n",
+            stderr="peer_mail: Permission denied",
+        ),
+    )
+    assert stored_e2.status == "stored-unnotified"
+    assert stored_e2.message_id == "claude-fedcba987654"
+    assert stored_e2.prompt is None
+
+    # peer-link exit 2 WITHOUT receipt and ambiguous OSError (not confirmed pre-delivery): unknown, no manual paste.
+    ambig_e2 = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        publish=True,
+        runner=lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 2, stdout="", stderr="peer_mail: Permission denied"
+        ),
+    )
+    assert ambig_e2.status == "unknown"
+    assert ambig_e2.prompt is None
 
     # peer-link timeout: unknown delivery state, no paste prompt.
     def timeout_runner(argv: list[str], **kw):
@@ -399,33 +453,36 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
     assert timed.status == "unknown"
     assert timed.prompt is None
 
-    # peer-link exit 2 (confirmed pre-delivery refusal): unsent with prompt.
+    # peer-link exit 2 with confirmed pre-delivery refusal: unsent with prompt.
     refused = abt.relay_task(
         rendered,
         dry_run=False,
         via="peer-link",
         peer_link="/fake/peer-link",
         peer_link_comm=str(comm),
-        runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="bad comm"),
+        runner=lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 2, stdout="", stderr="peer_mail: message is over 1048576 bytes; not sent"
+        ),
     )
     assert refused.status == "unsent"
     assert refused.prompt
 
-    # Credential-bearing rendered body is refused BEFORE any transport write or subprocess call.
-    secret_rendered = abt.Rendered(
-        task_id="issue-access",
-        path=rendered.path,
-        text="Please configure seed " + "SN" + "A" * 54 + "\n",
-        url=rendered.url,
-        vars_used=rendered.vars_used,
-    )
-    with pytest.raises(abt.BrowserTaskError, match="secret material"):
-        abt.relay_task(
-            secret_rendered,
-            dry_run=False,
-            via="peer-link",
-            peer_link="/fake/peer-link",
-            peer_link_comm=str(comm),
-            publish=True,
-            runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+    # Credential-bearing rendered bodies (NATS seed AND bare Google OAuth ya29. token) refused before any transport write.
+    for leak in ("SN" + "A" * 54, "ya29." + "A" * 32):
+        secret_rendered = abt.Rendered(
+            task_id="issue-access",
+            path=rendered.path,
+            text=f"Please configure {leak}\n",
+            url=rendered.url,
+            vars_used=rendered.vars_used,
         )
+        with pytest.raises(abt.BrowserTaskError, match="secret material"):
+            abt.relay_task(
+                secret_rendered,
+                dry_run=False,
+                via="peer-link",
+                peer_link="/fake/peer-link",
+                peer_link_comm=str(comm),
+                publish=True,
+                runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+            )

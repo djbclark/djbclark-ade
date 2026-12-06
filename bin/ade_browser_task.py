@@ -59,12 +59,51 @@ SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"glpat-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"npm_[A-Za-z0-9]{20,}"),
+    re.compile(r"pypi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"ya29\.[A-Za-z0-9_-]{20,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),
     re.compile(r"(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"),
     re.compile(r"(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,})"),
 )
-PEER_LINK_MSG_ID_RE = re.compile(r"\b(\d{8}T\d{6}Z-[A-Za-z0-9._-]{4,64})\b")
+_SKIP_SHARED_SECRET_LABELS = frozenset({"email address", "phone number", "UUID", "long numeric id", "literal home path"})
+# Exact peer-link delivery receipt emitted at peer_mail.py:1739:
+# "delivered to <to>'s mailbox: <file> (id <label>-<12 hex>)"
+PEER_LINK_RECEIPT_RE = re.compile(
+    r"^delivered to [^\s']+'s mailbox: \S+ \(id ([A-Za-z0-9._-]+-[0-9a-f]{12})\)\s*$",
+    re.MULTILINE,
+)
+# Confirmed pre-delivery refusal markers from peer-link (before deliver() runs).
+_PEER_LINK_PRE_DELIVERY_RE = re.compile(
+    r"(?:^usage:\s|peer_mail: message is over \d+ bytes; not sent|no comm dir|refusing to|unknown role)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _load_shared_secret_patterns() -> tuple[re.Pattern[str], ...]:
+    """Load shared credential patterns from bin/ade-template-check when available (floor always applies)."""
+    try:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        path = str(BIN / "ade-template-check")
+        spec = spec_from_loader("ade_template_check_browser", SourceFileLoader("ade_template_check_browser", path))
+        if spec is None or spec.loader is None:
+            return ()
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return tuple(rx for label, rx in mod.PATTERNS if label not in _SKIP_SHARED_SECRET_LABELS)
+    except Exception:  # noqa: BLE001 — floor patterns always stay active
+        return ()
+
+
+_SHARED_SECRET_PATTERNS = _load_shared_secret_patterns()
 
 SECRET_FLAGS: frozenset[str] = frozenset(
     {
@@ -417,7 +456,7 @@ def _default_runner(
 
 def refuse_secret_body(body: str) -> None:
     """Refuse rendered prompt text carrying secret material before any transport write."""
-    for pat in SECRET_BODY_PATTERNS:
+    for pat in (*SECRET_BODY_PATTERNS, *_SHARED_SECRET_PATTERNS):
         if pat.search(body):
             raise BrowserTaskError(
                 "refusing to relay prompt containing secret material (never persist credentials in transport)"
@@ -426,7 +465,7 @@ def refuse_secret_body(body: str) -> None:
 
 def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
     for stream in (stdout, stderr):
-        m = PEER_LINK_MSG_ID_RE.search(stream or "")
+        m = PEER_LINK_RECEIPT_RE.search(stream or "")
         if m:
             return m.group(1)
     return None
@@ -516,13 +555,14 @@ def _relay_via_peer_link(
             message_id=msg_id,
         )
     err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
-    if proc.returncode == 1:
-        # peer-link writes the durable Maildir entry before publish/wake; exit 1 means stored but unnotified/unpublished.
+    if msg_id is not None or proc.returncode == 1:
+        # Either the delivery receipt was emitted (including exit 2 after storage on --publish lock error)
+        # or peer-link exited 1 after writing the durable Maildir entry.
         return RelayResult(
             status="stored-unnotified",
             task_id=rendered.task_id,
             detail=(
-                f"peer-link exited 1 after storing mailbox entry ({err}); "
+                f"peer-link exited {proc.returncode} after storing mailbox entry ({err}); "
                 "publish or wake did not complete (sync/inspect mailbox; do not duplicate via manual paste)"
             ),
             prompt=None,
@@ -530,7 +570,7 @@ def _relay_via_peer_link(
             peer_link=pl_bin,
             message_id=msg_id,
         )
-    if proc.returncode == 2:
+    if proc.returncode == 2 and _PEER_LINK_PRE_DELIVERY_RE.search(proc.stderr or ""):
         return RelayResult(
             status="unsent",
             task_id=rendered.task_id,
