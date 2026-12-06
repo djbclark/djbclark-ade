@@ -69,7 +69,8 @@ def test_shared_nats_cas_ledger_retries_conflict_and_enforces_remote_claim_hands
     assert backend.cas_calls == 2
     assert row["origin_server_id"] == "srv_bigmac"
     assert row["target_server_id"] == "srv_vps"
-    assert mirror.exists()
+    assert afr.nats_mirror_path(mirror).exists()
+    assert not mirror.exists()
 
     # Lead claims launch atomically
     claimed = afr.claim_launch(
@@ -278,5 +279,47 @@ def test_coord_nats_ledger_backend_uses_ade_coord_fleet_state_and_handles_confli
     assert [c[0] for c in calls] == ["fleet state get", "fleet state cas", "fleet state cas"]
     rows, _ = afr.read_state(mirror, nats_backend=backend)
     assert len(rows) == 1 and rows[0]["id"] == row["id"]
+
+
+def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_path: Path) -> None:
+    """NATS mode never clobbers an existing local ledger and fails closed if local rows exist."""
+    local_ledger = tmp_path / "frontier.json"
+    afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=10.0,
+        now=1_700_000_000.0,
+        path=local_ledger,
+    )
+    backend = _MockNatsBackend()
+    with pytest.raises(afr.LedgerError, match="drain local reservations"):
+        afr.read_state(local_ledger, nats_backend=backend)
+    with pytest.raises(afr.LedgerError, match="drain local reservations"):
+        afr.reserve(
+            pool="claude",
+            holder="11111111-1111-4111-8111-111111111111",
+            peers=set(),
+            cap=1,
+            estimate_pct=10.0,
+            now=1_700_000_005.0,
+            path=local_ledger,
+            nats_backend=backend,
+        )
+    # Existing local row is untouched!
+    local_rows, _ = afr.read_state(local_ledger)
+    assert len(local_rows) == 1
+
+
+def test_resolve_nats_backend_respects_env_and_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADE_FLEET_FRONTIER_NATS", "1")
+    monkeypatch.delenv(afr.LEDGER_ENV, raising=False)
+    assert isinstance(afr._resolve_nats_backend(None, None), afr.CoordNatsLedgerBackend)
+    # Explicit path or isolated test ledger stays local unless backend is explicitly passed.
+    assert afr._resolve_nats_backend(tmp_path / "frontier.json", None) is None
+    monkeypatch.setenv(afr.LEDGER_ENV, str(tmp_path / "frontier.json"))
+    assert afr._resolve_nats_backend(None, None) is None
+
 
 

@@ -5798,8 +5798,11 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                     return err
                 claim = row.get("launch_claim")
                 cid_srv, bare_cid = _ledger.parse_consumer(cid)
-                if target_srv and cid_srv and cid_srv != target_srv:
-                    return f"consumer {cid!r} server {cid_srv!r} does not match reservation target_server_id {target_srv!r}"
+                if target_srv and cid_srv != target_srv:
+                    return (
+                        f"consumer {cid!r} must be host-qualified as {target_srv}:<agent_id> "
+                        f"for cross-host reservation targeting {target_srv!r}"
+                    )
                 hit = next((x for x in (rows_all or []) if x.get("id") == bare_cid), None)
                 if hit is None:
                     return f"consumer {cid!r} was not found in Paseo; cannot verify recovery for {row['id']}"

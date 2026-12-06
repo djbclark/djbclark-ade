@@ -381,21 +381,56 @@ def _build_payload(rows: list[dict[str, Any]], watermarks: dict[str, float] | No
     return payload
 
 
+def nats_mirror_path(path: Path | None = None) -> Path:
+    """Separate read-only mirror file beside the canonical ledger so NATS mode never overwrites local-only rows."""
+    canon = _canonical_ledger_path(path)
+    return canon.with_name(f"{canon.name}.nats-mirror.json")
+
+
+def _assert_no_unmigrated_local_rows(canon: Path) -> None:
+    """Fail closed if a local production ledger still holds rows/watermarks when NATS mode is enabled."""
+    try:
+        fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LedgerError(f"cannot inspect local frontier ledger {canon} before NATS access: {exc.__class__.__name__}") from exc
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        data = json.loads(text)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise LedgerError(
+            f"local frontier ledger {canon} is unreadable ({exc}); inspect/drain it before enabling ADE_FLEET_FRONTIER_NATS=1"
+        ) from exc
+    local_rows, local_wm = _parse_ledger_payload(data, str(canon))
+    if local_rows or local_wm:
+        raise LedgerError(
+            f"refusing NATS frontier mode while local ledger {canon} still has {len(local_rows)} row(s) "
+            f"and {len(local_wm)} watermark(s); drain local reservations before enabling ADE_FLEET_FRONTIER_NATS=1"
+        )
+
+
+def _write_nats_mirror(canon: Path, rows: list[dict[str, Any]], wm: dict[str, float]) -> None:
+    mirror = nats_mirror_path(canon)
+    with contextlib.suppress(LedgerError):
+        with _locked(mirror):
+            _write_state(mirror, rows, wm)
+
+
 def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[list[dict[str, Any]], dict[str, float]]:
     """`(rows, reconciled_watermarks)` from the ledger (or shared NATS CAS backend). Fail-closed on error."""
     backend = _resolve_nats_backend(path, nats_backend)
+    canon = _canonical_ledger_path(path)
     if backend is not None:
+        _assert_no_unmigrated_local_rows(canon)
         _seq, rec = backend.get()
         if rec is None:
             return [], {}
         rows, wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
-        # Best-effort atomic local mirror (0600) under flock so we never race a local-mode writer.
-        with contextlib.suppress(LedgerError):
-            canon = _canonical_ledger_path(path)
-            with _locked(canon):
-                _write_state(canon, rows, wm)
+        # Best-effort atomic mirror (0600) in a separate sibling file so local-mode ledgers are never clobbered.
+        _write_nats_mirror(canon, rows, wm)
         return rows, wm
-    canon = _canonical_ledger_path(path)
     try:
         fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -465,6 +500,7 @@ def _run_atomic_tx(
                 _write_state(canon, new_rows, new_wm)
             return result
 
+    _assert_no_unmigrated_local_rows(canon)
     seq, rec = backend.get()
     for _attempt in range(NATS_CAS_MAX_RETRIES):
         if rec is None:
@@ -485,9 +521,7 @@ def _run_atomic_tx(
             else:
                 seq, rec = backend.get()
             continue
-        with contextlib.suppress(LedgerError):
-            with _locked(canon):
-                _write_state(canon, new_rows, new_wm)
+        _write_nats_mirror(canon, new_rows, new_wm)
         return result
     raise LedgerError(f"shared NATS frontier ledger CAS failed after {NATS_CAS_MAX_RETRIES} concurrent retries")
 
