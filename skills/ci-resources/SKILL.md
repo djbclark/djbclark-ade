@@ -4,13 +4,13 @@ description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
   WarpBuild fallback, Forgejo CI, and confirming whether a run actually
   executed instead of failing silently. For local VMs and containers (Kiri,
-  Apple container, Tart, Orchard, or remote Hyades podman), route to
+  Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
 ---
 
 # Pick and verify a CI runner
 
-Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, and **remote `hyades-podman`**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
+Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, **Try Omarchy**, and **remote `hyades-podman`**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
 
 ## Pick first (CI-first rule)
 
@@ -24,6 +24,7 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
 | macOS VMs (`state1-vm`) or full kernel/systemd Linux VMs | [`../tart/SKILL.md`](../tart/SKILL.md) (`tart` + loopback TLS Orchard) | Apple Silicon has no nested virt for CI macOS VMs |
+| GUI Arch/Omarchy Linux desktop, or opportunistic local `linux/aarch64` + `systemd` + `pacman` checks (when already up) | [`../try-omarchy/SKILL.md`](../try-omarchy/SKILL.md) (`Try Omarchy.app`, probe with `bin/ade-try-omarchy-status`) | VirGL GPU acceleration; probe read-only and never auto-launch unasked; trusted code only |
 
 ## Confirm a run really executed
 

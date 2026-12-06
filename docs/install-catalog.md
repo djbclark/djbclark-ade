@@ -65,7 +65,9 @@ router/gate readers retain their explicit existing domain scope.
   Tokens: `{bin}`, `{root}`, `{home}`, `{prefix}` (default `~/.local/bin` or
   `ADE_INSTALL_PREFIX`).
 - `needs_system = true` marks package-manager / root paths; pair with
-  `system_argv` (Linux) and optional `system_argv_darwin` (Homebrew).
+  `system_argv` (Debian/Ubuntu `apt-get`), optional `system_argv_arch`
+  (Arch/Omarchy `pacman`, detected via `/etc/os-release` `ID`/`ID_LIKE`, added
+  2026-12-06), and optional `system_argv_darwin` (Homebrew).
   `--system --dry-run` / `--print-system-argv` preview the platform pick;
   live system exec needs `--yes --system --apply-system` (default refuse).
 - `probe_warn_exit` (optional, array of exit codes 1-255, needs `probe_argv` and
@@ -546,10 +548,10 @@ Pass `--ade` only with a durable checkout (`~/src/djbclark-ade`); never with a l
 | --- | --- |
 | `just`, `uv` | `ade-user-install` release fetch → `{prefix}` |
 | `skill-everywhere`, `firecrawl-router` | `ade-user-install link` into `{prefix}` |
-| `node` | Mac `brew install node`; Linux `system_argv` `apt-get install -y nodejs npm`; `node --version` probe |
-| `npm` | separate hard row (`npm --version`); same Mac brew / Linux apt argv as node |
+| `node` | Mac `brew install node`; Debian/Ubuntu `system_argv` `apt-get install -y nodejs npm`; Arch/Omarchy `system_argv_arch` `pacman -S --noconfirm --needed nodejs npm`; `node --version` probe |
+| `npm` | separate hard row (`npm --version`); same Mac brew / Debian apt / Arch pacman argv as node |
 | `graft` | `npm install -g @nanonets/graft` (user npm prefix) |
-| `git`, `gh` | `needs_system` + Linux `system_argv` (`apt-get`) + `system_argv_darwin` (`brew`); preview or `--apply-system` |
+| `git`, `gh` | `needs_system` + Debian/Ubuntu `system_argv` (`apt-get`) + Arch/Omarchy `system_argv_arch` (`pacman`, `github-cli` for `gh`) + `system_argv_darwin` (`brew`); preview or `--apply-system` |
 | `sudo-secretspec` | Mac: `system_argv_darwin` brew tap (`--system` / `--apply-system`). Linux: no `system_argv`; `install_argv` → `ade-user-install sudo-secretspec` (latest → versioned asset → sha256 → extract; libexec install opt-in) |
 | `aiuse` | `uv tool install git+https://github.com/djbclark/aiuse` |
 | `cswap` | `uv tool install claude-swap` (presence `cswap`) |
@@ -646,7 +648,7 @@ changes no credential or verification-outcome state. See
 `keys.NAME.components` (arrays of non-empty strings, `--target repo` only), adds a new identity with
 `--create-key` (`NAME` matches `[A-Za-z_][A-Za-z0-9_]*`; a unified/local `[keys.NAME]` table or an appended
 legacy `[[key]]` row), and edits **existing** install rows by identity:
-`install.component.ID.{chosen,install_argv,update_argv,probe_argv,system_argv,system_argv_darwin,platforms}` and
+`install.component.ID.{chosen,install_argv,update_argv,probe_argv,system_argv,system_argv_darwin,system_argv_arch,platforms}` and
 `install.jobs.NAME.{chosen,set,platforms}` (quote ids containing dots: `install.component."a.b".chosen`).
 Row edits are `--target repo` only: local component/job arrays replace whole, so a local row edit would shadow the
 entire array. Every edit reparses to exactly one changed field and passes the catalog schema and semantics
