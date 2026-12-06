@@ -1,0 +1,21 @@
+
+Run 1, loopback-udx
+PASS identical JetStream and peer deliveries committed one ledger decision
+PASS independent sink committed before dropped reply; retry recovered the original receipt
+PASS JetStream alone committed while peer was down; replicated replay deduped after peer restart
+PASS peer alone committed with broker and previous authority leader killed
+PASS peer replay cannot authorize after owner epoch is revoked
+
+Run 2, loopback-udx
+PASS identical JetStream and peer deliveries committed one ledger decision
+PASS independent sink committed before dropped reply; retry recovered the original receipt
+PASS JetStream alone committed while peer was down; replicated replay deduped after peer restart
+PASS peer alone committed with broker and previous authority leader killed
+PASS peer replay cannot authorize after owner epoch is revoked
+
+Run 3, loopback-udx
+PASS identical JetStream and peer deliveries committed one ledger decision
+PASS independent sink committed before dropped reply; retry recovered the original receipt
+PASS JetStream alone committed while peer was down; replicated replay deduped after peer restart
+PASS peer alone committed with broker and previous authority leader killed
+PASS peer replay cannot authorize after owner epoch is revoked

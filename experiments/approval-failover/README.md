@@ -61,3 +61,43 @@ Record exact artifact and configuration revisions and separately report
 accepted, durably queued, and applied. Require an independent review of
 operator authentication, signer boundaries, and sink fencing before enabling
 any real approvals.
+
+## Local test with actual transports
+
+See [results](real-results.txt) and [three-host canary](CANARY.md). With real
+NATS JetStream and pinned Holepunch peers, five scenarios passed three
+consecutive times. Both transports targeted one three-member approval ledger.
+The separate SQLite sink survived loss of its reply after committing, and a
+retry returned the original receipt. Killing NATS and the old ledger leader
+together still allowed peer delivery with the surviving majority. The
+fixture does not send real approvals or touch the installed fleet.
+
+The peer used real encrypted Hyperswarm/HyperDHT/UDX sockets and actual
+Corestore/Hypercore replication, with a static loopback interface list and
+two private bootstrap nodes. The unmodified interface watcher failed in
+this sandbox with operation not permitted (see [stock-control.txt](stock-control.txt)).
+This is not evidence of stock cross-host discovery, NAT traversal, or live
+agent authorization. The transport envelope is fixed synthetic data. The
+approval ledger and idempotent sink are test fixtures, not deployment choices.
+
+### Reproduce
+
+Use Linux AMD64, Python 3.12 (tested 3.12.16), and Node 24 (tested 24.22.3).
+Place the official etcd executable described above and the official
+[NATS Server v2.15.3](https://github.com/nats-io/nats-server/releases/tag/v2.15.3)
+executable beside the scripts. The NATS Linux AMD64 archive SHA-256 is
+32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797.
+Use an isolated venv with nats-py 2.12.0, no system install.
+
+Use the existing ADE peer fixture at exact commit
+[64aef9de1e8ecb95379595ed5024977379d8e617](https://github.com/djbclark/djbclark-ade/tree/64aef9de1e8ecb95379595ed5024977379d8e617/experiments/holepunch-inbox).
+Install its pinned dependencies with `npm ci --ignore-scripts` in that
+fixture directory. Its package-lock.json SHA-256 is
+96efd1548e37d0674416654a0d0621a5430630de22e06ad83649d6eb37a3195f.
+
+    python3 real_routes.py /path/to/peer-checkout/experiments/holepunch-inbox
+
+The runner creates private temporary stores, binds explicit loopback
+listeners, and stops/reaps only its own processes. No broker or production
+credentials are accepted. Do not expose these unauthenticated test listeners
+on a network or run Python with assertions disabled.
