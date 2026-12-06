@@ -46,11 +46,15 @@ def _sanitize(text: str, limit: int = 160) -> str:
     return cleaned
 
 
+def _unbracket_host(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        return host[1:-1]
+    return host
+
+
 def is_loopback_host(host: str) -> bool:
     """True for localhost or a loopback IPv4/IPv6 literal."""
-    stripped = host.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        stripped = stripped[1:-1]
+    stripped = _unbracket_host(host.strip())
     if not stripped:
         return False
     if stripped.lower() == "localhost":
@@ -147,14 +151,29 @@ def _read_regular_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _extract_ssh_forward_port(settings_obj: dict[str, Any]) -> int | None:
-    """Best-effort read of a TCP SSH port forward (guest 22) from Try Omarchy settings.json."""
+    """Read a TCP SSH port forward (guest 22) from Try Omarchy settings.json.
+
+    Supports Try Omarchy's persisted `portForwardingPreferences` v1 payload
+    (`{"schemaVersion": 1, "mappings": [{"hostPort": ..., "guestPort": 22, "protocol": "tcp"}]}`)
+    as well as legacy/synthetic direct-array keys (`portForwards`, `port_forwards`, `forwards`).
+    """
     body = settings_obj.get("settings")
     if not isinstance(body, dict):
         body = settings_obj
+
+    mapping_lists: list[list[Any]] = []
+    pf_prefs = body.get("portForwardingPreferences")
+    if isinstance(pf_prefs, dict) and pf_prefs.get("schemaVersion") == 1:
+        mappings = pf_prefs.get("mappings")
+        if isinstance(mappings, list):
+            mapping_lists.append(mappings)
+
     for key in ("portForwards", "port_forwards", "forwards"):
         items = body.get(key)
-        if not isinstance(items, list):
-            continue
+        if isinstance(items, list):
+            mapping_lists.append(items)
+
+    for items in mapping_lists:
         for entry in items:
             if not isinstance(entry, dict):
                 continue
@@ -168,6 +187,24 @@ def _extract_ssh_forward_port(settings_obj: dict[str, Any]) -> int | None:
                 continue
             if guest == 22 and isinstance(host, int) and not isinstance(host, bool) and 1 <= host <= 65535:
                 return host
+    return None
+
+
+def _extract_network_mode(settings_obj: dict[str, Any]) -> str | None:
+    """Read network mode from `networkPreferences` (v1) or direct `networkMode`/`network`."""
+    body = settings_obj.get("settings")
+    if not isinstance(body, dict):
+        body = settings_obj
+    net_prefs = body.get("networkPreferences")
+    if isinstance(net_prefs, dict) and net_prefs.get("version") == 1:
+        prefs = net_prefs.get("preferences")
+        if isinstance(prefs, dict):
+            mode = prefs.get("mode")
+            if isinstance(mode, str) and mode.strip():
+                return _sanitize(mode, 32)
+    net = body.get("networkMode", body.get("network"))
+    if isinstance(net, str) and net.strip():
+        return _sanitize(net, 32)
     return None
 
 
@@ -193,39 +230,72 @@ def inspect_settings(support_dir: Path = DEFAULT_SUPPORT_DIR) -> dict[str, Any]:
         notes.append(f"storage-location.json: {loc_err}")
     elif isinstance(loc_data, dict):
         inner = loc_data.get("settings") if isinstance(loc_data.get("settings"), dict) else loc_data
-        for key in ("storageRoot", "storage_root", "path", "folder"):
-            val = inner.get(key)
+        prefs = inner.get("storageLocationPreferences")
+        if isinstance(prefs, dict) and prefs.get("schemaVersion") == 1:
+            val = prefs.get("containerPath")
             if isinstance(val, str) and val.strip():
                 candidate = Path(val).expanduser()
                 if candidate.is_absolute():
                     storage_dir = candidate
-                break
+        if storage_dir is None:
+            for key in ("containerPath", "storageRoot", "storage_root", "path", "folder"):
+                val = inner.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidate = Path(val).expanduser()
+                    if candidate.is_absolute():
+                        storage_dir = candidate
+                    break
 
     if storage_dir is None:
-        default_vm_dir = support_dir / "vm"
-        storage_dir = default_vm_dir if _is_non_symlink_dir(default_vm_dir) else support_dir
+        for sub in ("VM", "vm"):
+            candidate = support_dir / sub
+            if _is_non_symlink_dir(candidate):
+                storage_dir = candidate
+                break
+        if storage_dir is None:
+            storage_dir = support_dir
 
     if storage_dir.is_symlink():
         notes.append("storage_dir: refused symlink")
         info["note"] = "; ".join(notes)
         return info
 
+    # Try Omarchy stores settings.json in <storage>/v1/settings.json (v1.5+),
+    # <storage>/VM/v1/settings.json, <storage>/VM/settings.json, or <storage>/settings.json.
+    settings_path = storage_dir / "settings.json"
+    if not settings_path.exists() and not settings_path.is_symlink():
+        for rel_parts in (("v1",), ("VM", "v1"), ("VM",)):
+            cur = storage_dir
+            ok = True
+            for part in rel_parts:
+                cur = cur / part
+                if not _is_non_symlink_dir(cur):
+                    ok = False
+                    break
+            if ok:
+                cand = cur / "settings.json"
+                if cand.exists() or cand.is_symlink():
+                    storage_dir = cur
+                    settings_path = cand
+                    break
+
     info["storage_dir"] = _sanitize(str(storage_dir), 256)
-    settings_data, settings_err = _read_regular_json(storage_dir / "settings.json")
+    settings_data, settings_err = _read_regular_json(settings_path)
     if settings_err:
         notes.append(f"settings.json: {settings_err}")
     elif isinstance(settings_data, dict):
         info["ssh_forward_port"] = _extract_ssh_forward_port(settings_data)
-        body = settings_data.get("settings") if isinstance(settings_data.get("settings"), dict) else settings_data
-        net = body.get("networkMode", body.get("network"))
-        if isinstance(net, str) and net.strip():
-            info["network_mode"] = _sanitize(net, 32)
+        info["network_mode"] = _extract_network_mode(settings_data)
     info["note"] = "; ".join(notes) if notes else None
     return info
 
 
 def parse_ps_output(stdout: str, app_name: str = "Try Omarchy.app") -> dict[str, Any]:
-    """Classify Try Omarchy launcher vs running QEMU VM processes from `ps -axo pid=,comm=` (macOS)."""
+    """Classify Try Omarchy launcher vs running QEMU VM processes from `ps -axo pid=,comm=` (macOS).
+
+    Try Omarchy bundles its patched QEMU runtime at `Contents/Resources/runtime/bin/Try Omarchy`
+    (also matches `qemu-system*` under the app bundle) and its launcher at `Contents/MacOS/omarchy-vm-helper`.
+    """
     vm_pids: list[int] = []
     helper_pids: list[int] = []
     app_marker = f"/{app_name}/Contents/"
@@ -245,7 +315,7 @@ def parse_ps_output(stdout: str, app_name: str = "Try Omarchy.app") -> dict[str,
         if not tail:
             continue
         exe_name = Path(tail).name
-        if "qemu-system" in exe_name:
+        if tail == "Resources/runtime/bin/Try Omarchy" or "qemu-system" in exe_name:
             vm_pids.append(pid)
         elif exe_name == "omarchy-vm-helper":
             helper_pids.append(pid)
@@ -348,8 +418,9 @@ def resolve_ssh_target_config(
 
 def probe_tcp(host: str, port: int, timeout: float = DEFAULT_TIMEOUT_S) -> tuple[bool, str]:
     """Attempt a bounded TCP connect to verify the forwarded SSH port is listening."""
+    connect_host = _unbracket_host(host)
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((connect_host, port), timeout=timeout):
             return True, "ok"
     except OSError as exc:
         return False, _sanitize(exc.strerror or type(exc).__name__)
@@ -365,7 +436,7 @@ def probe_ssh(
     ssh_bin: str | None = None,
 ) -> dict[str, Any]:
     """Run hardened read-only SSH readiness check (`BatchMode=yes`, `StrictHostKeyChecking=yes`, no forwarding/mux)."""
-    safe_host = validate_host(host)
+    safe_host = _unbracket_host(validate_host(host))
     safe_port = validate_port(port)
     exe = ssh_bin or shutil.which("ssh")
     if not exe:
@@ -438,7 +509,7 @@ def probe_status(
     *,
     app_path: Path = DEFAULT_APP_PATH,
     support_dir: Path = DEFAULT_SUPPORT_DIR,
-    host: str = DEFAULT_HOST,
+    host: str | None = None,
     port: int | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
     allow_non_loopback: bool = False,
@@ -452,23 +523,33 @@ def probe_status(
 ) -> dict[str, Any]:
     """Return a structured read-only readiness snapshot for Try Omarchy."""
     timeout = validate_timeout(timeout)
-    host = validate_host(host)
-    if not allow_non_loopback and not is_loopback_host(host):
-        raise ValueError(f"refusing non-loopback host {host!r} without --allow-non-loopback")
 
+    resolved_target_host: str | None = None
     resolved_target_port: int | None = None
     if ssh_target is not None:
         ssh_target = validate_ssh_target(ssh_target)
         r_host, r_port, r_err = resolve_ssh_target_config(
             ssh_target, timeout=timeout, runner=runner, ssh_bin=ssh_bin
         )
-        if not allow_non_loopback:
-            if r_err or not r_host or not is_loopback_host(r_host):
-                raise ValueError(
-                    f"refusing ssh target {ssh_target!r} resolving to non-loopback host "
-                    f"{r_host!r} ({r_err or 'loopback required without --allow-non-loopback'})"
-                )
+        if r_err or not r_host:
+            raise ValueError(f"cannot resolve ssh target {ssh_target!r} ({r_err or 'no hostname'})")
+        resolved_target_host = validate_host(r_host)
+        if not allow_non_loopback and not is_loopback_host(resolved_target_host):
+            raise ValueError(
+                f"refusing ssh target {ssh_target!r} resolving to non-loopback host "
+                f"{resolved_target_host!r} without --allow-non-loopback"
+            )
         resolved_target_port = r_port
+
+    if host is not None:
+        effective_host = validate_host(host)
+    elif resolved_target_host is not None:
+        effective_host = resolved_target_host
+    else:
+        effective_host = DEFAULT_HOST
+
+    if not allow_non_loopback and not is_loopback_host(effective_host):
+        raise ValueError(f"refusing non-loopback host {effective_host!r} without --allow-non-loopback")
 
     plat = (platform_name or sys.platform).lower()
     installed = plat == "darwin" and app_path.is_dir()
@@ -495,13 +576,13 @@ def probe_status(
     tcp_ok = False
     tcp_detail = "vm not running"
     if procs["vm_running"]:
-        tcp_ok, tcp_detail = tcp_probe(host, effective_port, timeout)
+        tcp_ok, tcp_detail = tcp_probe(effective_host, effective_port, timeout)
 
     ssh_result: dict[str, Any] = {"checked": False, "ok": None, "status": "skipped", "detail": ""}
     if ssh_check:
         if procs["vm_running"] and tcp_ok:
             ssh_result = probe_ssh(
-                host=host,
+                host=effective_host,
                 port=effective_port,
                 target=ssh_target,
                 timeout=timeout,
@@ -519,7 +600,7 @@ def probe_status(
     ready = bool(procs["vm_running"] and tcp_ok and (ssh_result["ok"] is True if ssh_check else True))
     proc_note = procs.get("note")
     if ready:
-        reason = f"Try Omarchy VM running and reachable on {host}:{effective_port}"
+        reason = f"Try Omarchy VM running and reachable on {effective_host}:{effective_port}"
     elif proc_note:
         reason = f"process check failed ({proc_note})"
     elif not procs["vm_running"]:
@@ -530,11 +611,11 @@ def probe_status(
         else:
             reason = "Try Omarchy VM not running"
     elif not tcp_ok:
-        reason = f"VM running, SSH port {host}:{effective_port} not reachable ({tcp_detail})"
+        reason = f"VM running, SSH port {effective_host}:{effective_port} not reachable ({tcp_detail})"
     elif ssh_check and not ssh_result["ok"]:
         reason = f"SSH check failed ({ssh_result['status']}: {ssh_result['detail']})"
     else:
-        reason = f"Try Omarchy VM not ready on {host}:{effective_port}"
+        reason = f"Try Omarchy VM not ready on {effective_host}:{effective_port}"
 
     return {
         "ready": ready,
@@ -546,7 +627,7 @@ def probe_status(
         "launcher_running": procs["launcher_running"],
         "vm_pids": procs["vm_pids"],
         "process_note": proc_note,
-        "host": host,
+        "host": effective_host,
         "port": effective_port,
         "tcp_reachable": tcp_ok,
         "tcp_detail": tcp_detail,
@@ -564,8 +645,12 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p.add_argument("--host", default=DEFAULT_HOST, help=f"Loopback host to probe (default: {DEFAULT_HOST}).")
-    p.add_argument("--port", type=int, default=None, help=f"SSH forward port (default: settings.json or {DEFAULT_PORT}).")
+    p.add_argument(
+        "--host",
+        default=None,
+        help=f"Host to probe (default: resolved --ssh-target hostname or {DEFAULT_HOST}).",
+    )
+    p.add_argument("--port", type=int, default=None, help=f"SSH forward port (default: --ssh-target/settings.json or {DEFAULT_PORT}).")
     p.add_argument(
         "--timeout",
         type=float,
@@ -585,7 +670,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--ssh-target",
         default=None,
-        help="SSH host alias or user@host for --ssh-check (e.g. `omarchy`; loopback-checked via `ssh -G`).",
+        help="SSH host alias or user@host for --ssh-check (e.g. `omarchy`; host/port resolved via `ssh -G`).",
     )
     return p
 

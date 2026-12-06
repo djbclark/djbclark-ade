@@ -59,13 +59,13 @@ Canonical source: `skills/try-omarchy/SKILL.md` (linked globally by `bin/skill-e
 When running opportunistic tests inside a running Try Omarchy VM:
 
 1. **Treat it as the operator's live desktop VM, not a throwaway container.** Never edit `~/.config`, Hyprland/Omarchy dotfiles, or install/remove system `pacman` packages unless the operator explicitly asked.
-2. **Prefer read-only / dry-run and isolated temp dirs:** run checks under `/tmp/ade-test-*` (and clean up afterward), e.g., `ade-install plan`, `ade-install doctor`, `ade-sched --dry-run`, or `tendcf` dry-run checks (`cf-agent -n` — tracked in `frdminc/tendcf#166`).
+2. **Prefer read-only / dry-run and isolated temp dirs:** run checks under `/tmp/ade-test-*` (and clean up afterward), e.g., `ade-install plan`, `ade-install doctor`, `ade-sched list` / `ade-sched --dry-run install <plist>`, or `tendcf` dry-run checks (`cf-agent -n` — tracked in `frdminc/tendcf#166`).
 3. **Avoid the shared Mac folder for heavy builds or memory-mapped DBs:** clone or stage test trees inside the guest's virtual disk (`/tmp`), not on the shared folder.
 4. **Heavy builds still follow CI-first and `bgrun`:** record `load-watch ci decide <dir> local "<why>"` before heavy local VM test runs.
 
 ## E. Host coexistence on `bigmac`
 
 1. **No `bridge100` collision in default NAT mode:** Try Omarchy's default QEMU user-mode NAT (`10.0.2.2`) does **not** create a `vmnet` bridge, so it avoids the Apple `container` ↔ Tart `bridge100` collision ([`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) section C.2).
-2. **Bridged mode caveat:** Only one bridged VM can run at a time, and enabling Bridged mode disables `127.0.0.1` port forwards (probe or SSH must then target the VM's LAN IP via `--host <ip> --allow-non-loopback`).
+2. **Bridged mode caveat:** Only one bridged VM can run at a time, and enabling Bridged mode disables `127.0.0.1` port forwards (probe or SSH must then target the VM's LAN IP and guest SSH port, e.g. `--host <ip> --port 22 --allow-non-loopback`; keep `2222` for the NAT forward).
 3. **Settings files:** Stored under `~/Library/Application Support/Try Omarchy/storage-location.json` and `<vm-folder>/settings.json` (`0600`). Agents may inspect them read-only via `bin/ade-try-omarchy-status`; never mutate them by hand while the app or VM is running.
 4. **Nested virtualization:** Opt-in (`OMARCHY_QEMU_GPU_NESTED_VIRT=1`, exposes `/dev/kvm` on macOS 26+ / M3+); off by default.
