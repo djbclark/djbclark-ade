@@ -1374,11 +1374,14 @@ def run_check(binary: str, mode: str, key: str, version: str, model: str | None 
     if run.exit == EXIT_TRIP:
         status, code = "failed", EXIT_TRIP
         judged["failures"].insert(0, run.reason)
+    elif judged["failures"]:
+        # A violation seen in the stream outranks a timeout (CodeRabbit, PR 1351): the timeout stays in the record.
+        status, code = "failed", EXIT_TRIP
+        if run.exit == EXIT_TIMEOUT:
+            judged["inconclusive"].insert(0, run.reason)
     elif run.exit == EXIT_TIMEOUT:
         status, code = "inconclusive", EXIT_TIMEOUT
         judged["inconclusive"].insert(0, run.reason)
-    elif judged["failures"]:
-        status, code = "failed", EXIT_TRIP
     elif run.exit != EXIT_OK or judged["inconclusive"]:
         status, code = "inconclusive", EXIT_NO_OUTPUT
         if run.exit != EXIT_OK:
