@@ -14,8 +14,9 @@ owner first.
 
 The first project is Paseo (`frdminc/paseo`). Its draft is
 [skills/rollout/examples/paseo.rollout.toml](../skills/rollout/examples/paseo.rollout.toml), derived from the
-fork 10 cutover kit (2026-12-05: FLEET.md rev 38 with its two-phase readiness helper for the Linux hosts, the Mac
-RUNBOOK.md rev 36). It is **to be proposed to frdminc/paseo** as
+fork 10 cutover kit (2026-12-05/06: FLEET.md rev 38 with its two-phase readiness helper for the Linux hosts, and
+the Mac RUNBOOK.md rev 41/42 kit with `mac_wait_ready.py`, outcome-only `mac_offline.py` and the `mac-offline42.sh`
+physical-console retry wrapper). It is **to be proposed to frdminc/paseo** as
 `.ade/rollout.toml`; it is not live until it lands there. djbclark-ade does not edit the Paseo repository.
 
 Prior art checked (2026-12-05): Ansible's one-host-at-a-time pattern (`serial: 1` with a zero failure budget,
@@ -134,7 +135,7 @@ quiet override. Typed or pasted confirmation words do not count either. When nei
 | `order` | yes | Unique integer. Remote hosts first, then local, then the operator's Mac last; otherwise an error unless an `[order]` table with both `exception` (the reason) and `ruling` (who ruled, when, where) downgrades it to a warning. |
 | `data_root`, `rollback_copy` | unless skipped | The real data root and the verified rollback copy or previous deploy ref. |
 | `readiness` | unless skipped | Inline table: the service's own ready signal that post-install and post-rollback verification wait for (below). |
-| `offline_window` | no | `true` when a step must run with every network path down. Then `offline_recovery` (how to get back online when a gate holds while offline) is required. |
+| `offline_window` | no | `true` when a step must run while isolated from the network (verified by outcome probes — IPv4/IPv6 IP-literal and update-host HTTPS, DNS, and OS proxy stack when configured — with routes/VPNs as diagnostics only, bounded retry in a physical console, and a final full re-probe immediately before manual Quit). Then `offline_recovery` (how to get back online when a gate holds while offline) is required. |
 | `service`, `kill_mode` | no | The service unit a restart affects and what the restart terminates (`kill_mode` is required with `service`). |
 | `skip` | no | A reason; a skipped host is left out of the order and needs no checks. |
 | `access`, `service_account`, `install_paths`, `run_base`, `quiet_override` | no | Context for the operator and runbook. |
@@ -166,11 +167,16 @@ contract above. A `log` wait cannot see a restart and is refused for such a host
 
 The Paseo Linux hosts use FLEET rev 38's `fork10_wait_ready.py` (every 5 s, warn above 120 s, give up at 300 s):
 `--capture` as the service user just before `systemctl start nixos-upgrade.service`, then the wait with
-`--before FILE` after `Result=success`, with separate files for rollout and rollback. The Macs have no unit; their
-equivalent requires a live supervisor and records its PID and start time before the first step that stops it
-(`mac-stop` for rollout, and before `mac-rollback` quits the fork for rollback), and the wait refuses unless both are
-new and the process did not restart during the wait. The rev 36 kit has no helper for that yet (the example names
-`$KIT/mac_wait_ready.py` and says so), so the draft stays unlanded until one is written, hash-pinned and reviewed.
+`--before FILE` after `Result=success`, with separate files for rollout and rollback. The Macs have no systemd
+unit; rev 41/42's `mac_wait_ready.py` implements the same two-phase contract: `--capture` records the live
+supervisor PID, start time, child worker, observed worker restarts from retained `daemon.log`, and the
+`daemon.log` device/inode/offset cursor before entering the offline window / stopping the old supervisor, and
+`--before FILE` polls every 5 s (warn > 120 s, timeout 300 s) for a new supervisor PID and start time, a single
+stable child worker, 0 restarts, `"Worker ready"` in `daemon.log` (following retained rotations up to 32 MiB),
+and published `listen` and `serverId` in `paseo.pid`. For rollback, `rollback_capture` passes
+`--capture --allow-stopped` into its own file so rollback still records `supervisor: null` if the new daemon has
+already exited, and restoring the stopped snapshot replaces `daemon.log` so rollback launch re-arms the log
+cursor while preserving the pre-rollback supervisor identity check.
 
 The validator tokenizes the command (shell-style, re-splitting `sh -c` and `python3 -c` arguments) and refuses
 any word whose basename is a port probe, HTTP client or sleep (`sleep`, `nc`, `ncat`, `netcat`, `socat`, `ss`,
