@@ -136,9 +136,10 @@ criteria are what a later build PR must prove; this slice only names them.
    `status`, `list`, `models`, `run`, `stop`, `archive`, `delete --yes`,
    `usage`, `followup`), `autoCreatePR` always false, `CURSOR_API_KEY` read
    from the environment when already set and fetched via `sudo-secretspec`
-   re-exec when absent (`tests/test_cursor_cloud.py` pins). Note: Google Jules
-   entered read-only turndown on 2026-11-11 (permanent sunset 2026-12-31),
-   replaced by Google Antigravity Remote Agents (`--agent=remote`).
+   re-exec when absent (unless `CURSOR_CLOUD_NO_REEXEC` is set, in which case
+   it exits with "not set"; `tests/test_cursor_cloud.py` pins). Note: per
+   Google's 2026-10-29 turndown notice, Google Jules became read-only after
+   2026-11-11 and winds down permanently on 2026-12-31.
 2. Paper checklist for Claude Code cloud session API and Codex cloud:
    create / send / archive or equivalent; whether the Mac can reach them;
    what identity they present.
