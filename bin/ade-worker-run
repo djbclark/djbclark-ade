@@ -126,7 +126,7 @@ CLI_TIMEOUT = 60
 MAX_BRIEF_BYTES = 64 * 1024  # raw --brief-file cap: safely below Linux 128 KiB per-arg MAX_ARG_STRLEN and macOS ARG_MAX after footer/cwd lines
 MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before reserving a report stub or execing paseo
 # Flags the helper owns; a caller passing one would break the placement or the labels.
-OWNED_FLAGS = ("--workspace", "--new-workspace", "--cwd", "--dir", "-C", "--host", "--home", "-o", "--format", "-q", "--quiet")
+OWNED_FLAGS = ("--workspace", "--new-workspace", "--worktree", "--cwd", "--dir", "-C", "--host", "--home", "-o", "--format", "-q", "--quiet")
 DETACH_FLAGS = ("--no-wait", "-d", "--background", "--detach")
 OWNED_LABEL_KEYS = ("ade.lead", "slice", "ade.placement", "ade.box", "ade.repo")
 DEFAULT_WORK = {"WORKER": "workers", "OTHER": "other"}  # the work metadata of a box opened without --window-middle
@@ -912,8 +912,12 @@ def rename_main(opts) -> int:
 
 def brief_index(rest: list[str]) -> int | None:
     """Index of the brief in the `paseo run` arguments, or None when the last argument cannot be told to be one: the brief is the last
-    argument, after every flag (it follows a boolean flag, a `--flag=value`, or the value of a value flag)."""
-    if not rest or rest[-1].startswith("-"):
+    argument, after every flag (it follows `--`, a boolean flag, a `--flag=value`, or the value of a value flag)."""
+    if not rest:
+        return None
+    if len(rest) >= 2 and rest[-2] == "--":
+        return len(rest) - 1
+    if rest[-1].startswith("-"):
         return None
     prev = rest[-2] if len(rest) > 1 else ""
     after_flag = (prev in BOOL_FLAGS and not (len(rest) > 2 and rest[-3] in VALUE_FLAGS)) or (prev.startswith("-") and "=" in prev) or \
@@ -1374,24 +1378,101 @@ def _frontier_modules():
     return led, ra
 
 
-def _parse_launch_frontier_info(args: list[str]) -> tuple[bool, str, str]:
-    """Extract `(is_frontier_kind, provider_spec, model_spec)` from the `paseo run` flag prefix of `args`."""
-    is_frontier_kind = False
-    provider_spec = ""
-    model_spec = ""
+def parse_canonical_rest(args: list[str], *, require_brief: bool = True) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parse and validate the ENTIRE `paseo run` passthrough argv against Paseo's CLI grammar (HIGH-2).
+
+    Commander continues scanning options after positional operands until a literal `--`. We therefore scan the entire
+    argument list and enforce one canonical sequence: all recognized flags first, then a single final positional brief
+    (optionally preceded by literal `--`). Any option after a positional brief, multiple positionals, unknown flags,
+    bundled short options, owned flags, empty `--model`, malformed `--provider`, or conflicting `--provider` / `--model`
+    values are refused before placement or launch — even with `--no-footer`.
+    """
+    options: list[tuple[str, str]] = []
+    positionals: list[str] = []
     i = 0
     while i < len(args):
         tok = args[i]
-        if tok == "--" or not tok.startswith("-"):
+        if tok == "--":
+            rest_pos = args[i + 1:]
+            positionals.extend(rest_pos)
+            if len(positionals) > 1:
+                raise Refused("pass one final positional brief after all flags (or after `--`), not multiple positional arguments")
             break
-        flag, sep, value = tok.partition("=")
-        end = i + 1
-        if flag in VALUE_FLAGS and not sep:
-            if end < len(args):
-                value = args[end]
-                end += 1
+        if tok.startswith("-") and tok != "-":
+            if positionals:
+                raise Refused(
+                    f"option {tok!r} appears after a positional brief; put every paseo run flag before the single "
+                    "final positional brief (or place `--` before the brief)"
+                )
+            flag, sep, val = tok.partition("=")
+            if flag == "--prompt-file":
+                raise Refused("paseo run has no --prompt-file: pass --brief-file PATH before `--` (to ade-worker-run) "
+                              "or read the brief file and pass its text as one final positional argument")
+            if re.fullmatch(r"-[A-Za-z][^\s]+", flag):
+                raise Refused(f"{flag}: pass short options separately (-d, -m x), never bundled")
+            if flag in OWNED_FLAGS:
+                raise Refused(f"{flag} is set by ade-worker-run; do not pass it")
+            if flag in VALUE_FLAGS:
+                if sep:
+                    value = val
+                    i += 1
+                else:
+                    if i + 1 >= len(args):
+                        raise Refused(f"{flag} needs a value (pass the brief last, after every flag)")
+                    value = args[i + 1]
+                    i += 2
+                if flag == "--label":
+                    key = value.split("=", 1)[0]
+                    if key != key.strip() or any(c.isspace() for c in key):
+                        raise Refused(f"--label key {key!r} must not contain whitespace")
+                    if key in OWNED_LABEL_KEYS:
+                        raise Refused(f"--label {key}=... is set by ade-worker-run; do not pass it")
+                options.append((flag, value))
+            elif flag in BOOL_FLAGS or flag in DETACH_FLAGS:
+                if sep:
+                    raise Refused(f"boolean flag {flag} takes no value")
+                options.append((flag, ""))
+                i += 1
             else:
-                value = ""
+                raise Refused(f"unrecognized paseo run option {flag!r}; pass only supported paseo run flags before the brief")
+        else:
+            positionals.append(tok)
+            if len(positionals) > 1:
+                raise Refused("multiple positional arguments after `--`; put every paseo run flag before one final positional brief")
+            i += 1
+    if not any(f in DETACH_FLAGS for f, _ in options):
+        raise Refused("pass --no-wait: a foreground paseo run would hold this lead's launch lock until the worker ends")
+    if require_brief and len(positionals) != 1:
+        raise Refused("cannot tell which argument is the brief (the last one must be the brief, after every flag): "
+                      "put it last, or use `--` before a brief starting with '-'")
+    # Match Paseo's resolveProviderAndModel validation (provider-model.ts).
+    prov_models: list[str] = []
+    explicit_models: list[str] = []
+    for flag, value in options:
+        if flag in ("--model", "-m"):
+            if not value.strip():
+                raise Refused(f"{flag} cannot be empty")
+            explicit_models.append(value.strip())
+        elif flag == "--provider":
+            if "/" in value:
+                head, tail = value.split("/", 1)
+                if not head.strip() or not tail.strip():
+                    raise Refused(f"invalid --provider {value!r}: use <provider> or <provider>/<model>")
+                prov_models.append(tail.strip())
+    if prov_models and explicit_models and prov_models[-1] != explicit_models[-1]:
+        raise Refused(
+            f"conflicting model options: --provider specifies {prov_models[-1]!r}, "
+            f"but --model specifies {explicit_models[-1]!r}"
+        )
+    return options, positionals
+
+
+def _frontier_info_from_options(options: list[tuple[str, str]]) -> tuple[bool, str, str]:
+    """Extract `(is_frontier_kind, provider_spec, model_spec)` from canonical parsed options."""
+    is_frontier_kind = False
+    provider_spec = ""
+    model_spec = ""
+    for flag, value in options:
         if flag == "--label" and "=" in value:
             k, _, v = value.partition("=")
             if k.strip() == "ade.kind" and v.strip().lower() == "frontier":
@@ -1400,94 +1481,155 @@ def _parse_launch_frontier_info(args: list[str]) -> tuple[bool, str, str]:
             provider_spec = value.strip()
         elif flag in ("--model", "-m") and value:
             model_spec = value.strip()
-        i = end
     return is_frontier_kind, provider_spec, model_spec
 
 
-def validate_frontier_reservation(
-    rest: list[str], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
-) -> str | None:
-    """Enforce `--reservation <ID>` for frontier launches (`--label ade.kind=frontier` or a frontier model).
+def _reserve_hint(pool: str | None, *, lead: str, repo: str | None, slice_name: str, default_ttl: float) -> str:
+    """Build a shell-quoted reserve command via `shlex.join` when `pool` is resolved, or a non-executable hint otherwise (LOW-7)."""
+    if pool:
+        argv = [
+            str(ROOT / "bin/route_agent.py"), "reserve",
+            "--kinds", "frontier",
+            "--pool", pool,
+            "--holder", lead,
+            "--repo", repo or "<repo>",
+            "--slice", slice_name,
+            "--ttl", str(int(default_ttl)),
+        ]
+        return f"reserve a slot first: {shlex.join(argv)}"
+    return (
+        "pass a concrete frontier --provider <provider>/<model>, reserve a slot via `route_agent.py reserve` "
+        "(--kinds frontier --pool <service> --holder <lead> --repo <repo> --slice <slice> --ttl <seconds>), "
+        "and pass --reservation <ID> before '--'"
+    )
 
-    Returns the validated reservation id when this launch is bound to one (so post-launch auto-attach runs),
-    or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on missing,
-    unknown, expired, non-held, wrong-pool, or unreadable-ledger reservations.
+
+class FrontierPlan(NamedTuple):
+    reservation_id: str
+    allowed_holders: set[str]
+    peers: set[str] | None
+    hint: str
+
+
+def plan_frontier_reservation(
+    options: list[tuple[str, str]], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
+) -> FrontierPlan | None:
+    """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2, LOW-7).
+
+    Returns a `FrontierPlan` (to be atomically claimed right before `paseo run`) when this launch requires or binds a
+    reservation, or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on
+    indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like claude-pro/fable),
+    missing/unknown/expired/non-held/wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
     """
-    is_frontier_kind, provider_spec, model_spec = _parse_launch_frontier_info(rest)
+    is_frontier_kind, provider_spec, model_spec = _frontier_info_from_options(options)
     rid = (reservation_id or "").strip() or None
     if not is_frontier_kind and not rid and not provider_spec and not model_spec:
         return None
     try:
         led, ra = _frontier_modules()
     except Exception as exc:  # noqa: BLE001 - fail closed if reservation enforcement modules cannot load
-        if is_frontier_kind or rid:
-            raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
-        raise Refused(f"cannot verify whether launch is frontier (module load failed): {exc}") from exc
-    target_pool = ra.frontier_service_for(provider_spec, model_spec, kind="frontier" if is_frontier_kind else None)
-    if not is_frontier_kind and target_pool is None and rid is None:
-        return None
-    pool_hint = target_pool or "<pool>"
-    reserve_cmd = (
-        f"{ROOT / 'bin/route_agent.py'} reserve --kinds frontier --pool {pool_hint} "
-        f"--holder {lead} --repo {repo or '<repo>'} --slice {slice_name} --ttl {int(led.DEFAULT_TTL_S)}"
+        raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
+    verdict, target_pool, cls_err = ra.classify_frontier_consumer(
+        provider_spec, model_spec, kind="frontier" if is_frontier_kind else None,
     )
-    if is_frontier_kind and target_pool is None:
-        raise Refused(
-            f"frontier launch (--label ade.kind=frontier) with provider {provider_spec or '(none)'!r} "
-            f"cannot be mapped to a frontier pool; pass a frontier --provider and --reservation <ID> "
-            f"after reserving: {reserve_cmd}"
-        )
-    if rid is None:
-        raise Refused(
-            f"frontier launch on pool {target_pool!r} requires --reservation <ID>; "
-            f"reserve a slot first: {reserve_cmd}"
-        )
-    try:
-        rows = led.read_rows()
-    except led.LedgerError as exc:
-        raise Refused(f"frontier reservation ledger unreadable, failing closed: {exc}") from exc
-    row = next((r for r in rows if r["id"] == rid), None)
-    if row is None:
-        raise Refused(f"frontier reservation {rid!r} was not found in the ledger; reserve a slot first: {reserve_cmd}")
-    if row["state"] != "held":
-        raise Refused(
-            f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'; reserve a new slot: {reserve_cmd}"
-        )
-    now = time.time()
-    if not led.is_held(row, now):
-        raise Refused(f"frontier reservation {rid!r} has expired; reserve a new slot: {reserve_cmd}")
+    if verdict == "indeterminate":
+        hint = _reserve_hint(None, lead=lead, repo=repo, slice_name=slice_name, default_ttl=led.DEFAULT_TTL_S)
+        raise Refused(f"cannot verify frontier launch ({cls_err}); {hint}")
+    if verdict == "non_frontier" and rid is None:
+        return None
     check_pool = target_pool
     if check_pool is None and (provider_spec or model_spec):
         base_prov, mod = ra._split_provider_model(provider_spec, model_spec)
         mapped = ra.dispatch_service_name(base_prov, mod) if base_prov else ""
         if mapped in ra.BY_NAME:
             check_pool = mapped
-    if check_pool is not None:
-        peers = ra.reservation_peers(check_pool)
-        if row["pool"] not in peers:
-            raise Refused(
-                f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {check_pool!r} "
-                f"(peers: {', '.join(sorted(peers))}); reserve a slot for {check_pool}: {reserve_cmd}"
-            )
-    return rid
+    hint = _reserve_hint(check_pool, lead=lead, repo=repo, slice_name=slice_name, default_ttl=led.DEFAULT_TTL_S)
+    if rid is None:
+        raise Refused(f"frontier launch on pool {target_pool!r} requires --reservation <ID>; {hint}")
+    allowed_holders = lineage(lead)
+    peers = ra.reservation_peers(check_pool) if check_pool is not None else None
+    try:
+        rows = led.read_rows()
+    except led.LedgerError as exc:
+        raise Refused(f"frontier reservation ledger unreadable, failing closed: {exc}") from exc
+    row = next((r for r in rows if r["id"] == rid), None)
+    if row is None:
+        raise Refused(f"frontier reservation {rid!r} was not found in the ledger; {hint}")
+    if row["state"] != "held":
+        raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'; {hint}")
+    now = time.time()
+    if not led.is_held(row, now):
+        raise Refused(f"frontier reservation {rid!r} has expired; {hint}")
+    if row["holder"] not in allowed_holders:
+        raise Refused(
+            f"frontier reservation {rid!r} is held by {row['holder']!r}, not lead {lead!r} (or its lineage); {hint}"
+        )
+    if peers is not None and row["pool"] not in peers:
+        raise Refused(
+            f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {check_pool!r} "
+            f"(peers: {', '.join(sorted(peers))}); {hint}"
+        )
+    if row.get("launch_claim") or row["consumers"]:
+        raise Refused(
+            f"frontier reservation {rid!r} is already claimed/assigned "
+            f"(consumers={row['consumers']}); {hint}"
+        )
+    return FrontierPlan(rid, allowed_holders, peers, hint)
 
 
-def attach_frontier_reservation(reservation_id: str, agent_id: str) -> dict[str, object]:
-    """Attach a newly spawned consumer `agent_id` to its validated frontier reservation; never hides a launched worker."""
+def claim_frontier_slot(plan: FrontierPlan) -> str:
+    """Atomically claim `plan.reservation_id` under the ledger lock right before spawning `paseo run` (HIGH-1)."""
+    led, _ = _frontier_modules()
+    token = str(uuid.uuid4())
+    try:
+        led.claim_launch(
+            plan.reservation_id,
+            claim_token=token,
+            holder=None,
+            allowed_holders=plan.allowed_holders,
+            peers=plan.peers,
+        )
+    except led.Refused as exc:
+        raise Refused(f"{exc.reason}; {plan.hint}") from exc
+    except led.LedgerError as exc:
+        raise Refused(f"frontier reservation ledger unusable while claiming slot, failing closed: {exc}") from exc
+    return token
+
+
+def release_frontier_claim(plan: FrontierPlan, claim_token: str | None) -> None:
+    """Release a pending launch claim ONLY on definite pre-spawn launch failure (never on uncertain outcome)."""
+    if not claim_token:
+        return
     try:
         led, _ = _frontier_modules()
-        attached = led.attach(reservation_id, [agent_id])
+        led.unclaim_launch(plan.reservation_id, claim_token=claim_token)
+    except Exception as exc:  # noqa: BLE001 - best-effort cleanup after definite launch failure
+        sys.stderr.write(
+            f"ade-worker-run: warning: could not release pending launch claim on {plan.reservation_id}: {exc}\n"
+        )
+
+
+def attach_frontier_reservation(reservation_id: str, agent_id: str, *, claim_token: str) -> dict[str, object]:
+    """Attach a newly spawned consumer `agent_id` to its claimed active `held` reservation (MEDIUM-5).
+
+    Requires `state == "held"` AND matching `claim_token`; never hides a launched worker on failure."""
+    try:
+        led, _ = _frontier_modules()
+        attached = led.attach(reservation_id, [agent_id], claim_token=claim_token)
         if attached is None:
-            msg = f"reservation {reservation_id} was no longer active when attaching consumer {agent_id}"
+            msg = (
+                f"reservation {reservation_id} lost its held claim before attaching consumer {agent_id} "
+                "(released, expired, deleted, or claim mismatch — consumer is NOT covered by a held reservation)"
+            )
             sys.stderr.write(f"ade-worker-run: warning: {msg}\n")
-            return {"reservationId": reservation_id, "reservationAttachError": msg}
+            return {"reservationId": reservation_id, "reservationAttached": False, "reservationAttachError": msg}
         return {"reservationId": reservation_id, "reservationAttached": True}
     except Exception as exc:  # noqa: BLE001 - worker already launched; warn loudly and keep agentId in JSON
         sys.stderr.write(
             f"ade-worker-run: warning: failed to attach consumer {agent_id} to frontier reservation "
             f"{reservation_id}: {exc}\n"
         )
-        return {"reservationId": reservation_id, "reservationAttachError": str(exc)}
+        return {"reservationId": reservation_id, "reservationAttached": False, "reservationAttachError": str(exc)}
 
 
 def launch(opts, rest: list[str]) -> int:
@@ -1532,6 +1674,7 @@ def launch(opts, rest: list[str]) -> int:
         rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
     except mcpod.McpError as e:
         raise Refused(str(e)) from e
+    canonical_options, _ = parse_canonical_rest(rest, require_brief=True)
     bi = brief_index(rest)  # before the footer line: the footer names paths of its own
     brief = rest[bi] if bi is not None else ""  # no identifiable brief names no worktree (a moved launch is then refused)
     report_info: dict[str, str] | None = None
@@ -1573,8 +1716,8 @@ def launch(opts, rest: list[str]) -> int:
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
-    frontier_reservation_id = validate_frontier_reservation(
-        rest, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
+    frontier_plan = plan_frontier_reservation(
+        canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
     )
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
@@ -1691,14 +1834,24 @@ def launch(opts, rest: list[str]) -> int:
             if len(a.encode("utf-8")) > MAX_FINAL_ARG_BYTES:
                 raise Refused(f"final launch argument exceeds {MAX_FINAL_ARG_BYTES} bytes (OS argv limit); shorten the brief")
         before = {row_wks(r) for r in list_windows()} if win is None else set()
+        frontier_claim_token: str | None = None
+        if frontier_plan is not None:
+            frontier_claim_token = claim_frontier_slot(frontier_plan)
         if report_info:  # as late as possible: a launch refused above leaves nothing behind
-            if report_generated:
-                reserved = reserve_report(report_info)
+            try:
+                if report_generated:
+                    reserved = reserve_report(report_info)
+            except BaseException:
+                if frontier_plan is not None:
+                    release_frontier_claim(frontier_plan, frontier_claim_token)
+                raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
         try:
             rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
+            if frontier_plan is not None:
+                release_frontier_claim(frontier_plan, frontier_claim_token)
             raise
         if err:
             sys.stderr.write(err)
@@ -1706,17 +1859,21 @@ def launch(opts, rest: list[str]) -> int:
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
             drop_stub()  # rc != 0: no agent was created, so no worker holds this path
+            if frontier_plan is not None:
+                release_frontier_claim(frontier_plan, frontier_claim_token)
             raise Refused(f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}")
         try:
             result = json.loads(out)
             agent_id = result["agentId"]
-        except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist and hold the stub's path, so the stub stays
+        except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist, so stub and pending launch claim stay
             raise Refused("paseo run printed no agentId; check `paseo ls -g --json` for the new agent") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
             raise Refused("paseo run printed an unusable agentId (expected a UUID)")
         reservation_out: dict[str, object] = {}
-        if frontier_reservation_id:
-            reservation_out = attach_frontier_reservation(frontier_reservation_id, agent_id)
+        if frontier_plan is not None and frontier_claim_token is not None:
+            reservation_out = attach_frontier_reservation(
+                frontier_plan.reservation_id, agent_id, claim_token=frontier_claim_token,
+            )
         try:
             wks = resolve_window_id(win, result, err, agent_id)
             if win is not None and not main_place:  # a launch into an existing window (inherited, legacy, adopted) makes it this lead's own

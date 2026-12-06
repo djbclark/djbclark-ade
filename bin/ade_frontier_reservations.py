@@ -39,12 +39,13 @@ import os
 import random
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SCHEMA = 1
 LEDGER_ENV = "ADE_FRONTIER_RESERVATIONS"          # tests and rehearsals; unset = the real path below
+DEFAULT_LEDGER_PATH = Path.home() / ".local/state/djbclark-ade/frontier-reservations.json"
 DEFAULT_TTL_S = 3 * 3600.0                        # one cross-family review fits; `renew` extends a longer one
 MAX_TTL_S = 24 * 3600.0
 SETTLE_MAX_S = 30 * 60.0                          # aiuse refreshes every 15 min; past two cycles unreconciled -> fail admission closed
@@ -70,7 +71,18 @@ def ledger_path() -> Path:
     env = os.environ.get(LEDGER_ENV)
     if env:
         return Path(env)
-    return Path.home() / ".local/state/djbclark-ade/frontier-reservations.json"
+    return DEFAULT_LEDGER_PATH
+
+
+def is_isolated_ledger() -> bool:
+    """True only when ADE_FRONTIER_RESERVATIONS is explicitly set to a path distinct from the production ledger."""
+    env = (os.environ.get(LEDGER_ENV) or "").strip()
+    if not env:
+        return False
+    try:
+        return Path(env).expanduser().resolve() != DEFAULT_LEDGER_PATH.expanduser().resolve()
+    except OSError:
+        return False
 
 
 def _num(x: Any) -> bool:
@@ -86,6 +98,10 @@ def _epoch(x: Any) -> bool:
     return _num(x) and 0 <= x < MAX_EPOCH
 
 
+def _valid_launch_claim(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and bool(val))
+
+
 def _valid_row(x: Any) -> bool:
     return (isinstance(x, dict)
             and all(isinstance(x.get(k), str) and x[k] for k in ("id", "pool", "holder", "kind"))
@@ -94,16 +110,30 @@ def _valid_row(x: Any) -> bool:
             and _num(x.get("estimate_pct")) and 0 <= x["estimate_pct"] <= 100
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
+            and _valid_launch_claim(x.get("launch_claim"))
             and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
 
 
-def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
-    """Every row (expired ones included: the caller prunes). Missing file: []. Anything unparsable: LedgerError."""
+def _valid_watermarks(x: Any) -> dict[str, float] | None:
+    if x is None:
+        return {}
+    if not isinstance(x, dict):
+        return None
+    out: dict[str, float] = {}
+    for k, v in x.items():
+        if not isinstance(k, str) or not k or not _epoch(v):
+            return None
+        out[k] = float(v)
+    return out
+
+
+def read_state(path: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """`(rows, reconciled_watermarks)` from the ledger. Missing file: `([], {})`. Unparsable/invalid: LedgerError."""
     path = path or ledger_path()
     try:
         text = path.read_text()
     except FileNotFoundError:
-        return []
+        return [], {}
     except (OSError, UnicodeDecodeError) as exc:
         raise LedgerError(f"cannot read {path}: {exc.__class__.__name__}") from exc
     try:
@@ -118,7 +148,15 @@ def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
     ids = [x["id"] for x in data["r"]]
     if len(set(ids)) != len(ids):
         raise LedgerError(f"{path} repeats a reservation id")
-    return data["r"]
+    watermarks = _valid_watermarks(data.get("reconciled_at"))
+    if watermarks is None:
+        raise LedgerError(f"{path} has an invalid reconciled_at watermark table")
+    return data["r"], watermarks
+
+
+def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
+    """Every row (expired ones included: the caller prunes). Missing file: []. Anything unparsable: LedgerError."""
+    return read_state(path)[0]
 
 
 def _validate_consumers(consumers: list[str] | None) -> list[str]:
@@ -128,13 +166,19 @@ def _validate_consumers(consumers: list[str] | None) -> list[str]:
     return sorted(set(out))
 
 
-def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, float] | None = None) -> None:
     if not all(_valid_row(x) for x in rows):
         raise ValueError("refusing to write invalid reservation row")
+    payload: dict[str, Any] = {"schema": SCHEMA, "r": rows}
+    if watermarks:
+        clean_wm = _valid_watermarks(watermarks)
+        if clean_wm is None:
+            raise ValueError("refusing to write invalid reconciled_at watermarks")
+        payload["reconciled_at"] = clean_wm
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     try:
         with open(tmp, "w") as fh:
-            fh.write(json.dumps({"schema": SCHEMA, "r": rows}, indent=1, sort_keys=True))
+            fh.write(json.dumps(payload, indent=1, sort_keys=True))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -142,6 +186,10 @@ def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise LedgerError(f"cannot write {path}: {exc.__class__.__name__}") from exc
+
+
+def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    _write_state(path, rows)
 
 
 @contextlib.contextmanager
@@ -205,6 +253,35 @@ def _keep_on_write(row: dict[str, Any], now: float, reading_at: Reading = None) 
     return False
 
 
+def _prune_for_write(
+    rows: list[dict[str, Any]], watermarks: dict[str, float], now: float, reading_at: Reading = None,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Filter rows for a write and advance per-pool reconciliation watermarks for every pruned settling row."""
+    keep: list[dict[str, Any]] = []
+    wm = dict(watermarks)
+    for x in rows:
+        if _keep_on_write(x, now, reading_at):
+            keep.append(x)
+        elif x["state"] == "settling":
+            p = x["pool"]
+            wm[p] = max(wm.get(p, 0.0), float(x["released_at"]))
+    return keep, wm
+
+
+def stale_watermarks_for(
+    watermarks: dict[str, float], reading_at: Reading, pools: set[str] | frozenset[str] | None = None,
+) -> dict[str, float]:
+    """Pools whose pruned-release reconciliation watermark is NOT covered by `reading_at` (None or older)."""
+    stale: dict[str, float] = {}
+    for p, ts in watermarks.items():
+        if pools is not None and p not in pools:
+            continue
+        at = reading_at({"pool": p}) if callable(reading_at) else reading_at
+        if at is None or at < ts:
+            stale[p] = ts
+    return stale
+
+
 def active(rows: list[dict[str, Any]], now: float, reading_at: Reading = None) -> list[dict[str, Any]]:
     """The rows that still matter: held and unexpired, or settling and unreconciled."""
     return [x for x in rows if is_held(x, now) or is_settling(x, now, reading_at)]
@@ -222,13 +299,13 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             now: float | None = None, reading_at: Reading = None,
             path: Path | None = None) -> dict[str, Any]:
     """Atomically take one frontier slot on `pool`. Under the lock: re-read, prune (dropping expired holds and only settling rows
-    that are BOTH reconciled AND past `settle_until`), fail closed if any unreconciled settling row on `pool`/peers has timed out
-    past `SETTLE_MAX_S`, query `unreserved(keep)` (live Paseo consumers bypassing reserve), refuse when `cap` (or more) held
-    reservations + unreserved consumers already sit on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`; `cap` may
-    be a callable of the counted rows + unreserved consumers, evaluated inside the lock), refuse when `admit(rows)` returns a
-    reason (the headroom check; `rows` are the held rows, the UNRECONCILED settling rows, and the unreserved consumers), else
-    record the row and return it. LedgerError: unreadable, unlockable or unwritable ledger, nothing recorded. At most `cap` of N
-    racing callers win (fewer if headroom checks refuse callers before the cap is reached): the check and the write share the lock."""
+    that are BOTH reconciled AND past `settle_until`, advancing `reconciled_at` watermarks for pruned releases), fail closed if
+    any pruned-release watermark on `pool`/peers is not covered by `reading_at` or if any unreconciled settling row on `pool`/peers
+    has timed out past `SETTLE_MAX_S`, query `unreserved(keep)` (live Paseo consumers bypassing reserve), refuse when `cap` (or
+    more) held reservations + unreserved consumers already sit on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`;
+    `cap` may be a callable of the counted rows + unreserved consumers, evaluated inside the lock), refuse when `admit(rows)`
+    returns a reason, re-check the settlement deadline against a fresh post-census clock right before committing, else record
+    the row and return it. LedgerError: unreadable, unlockable or unwritable ledger, nothing recorded."""
     path = path or ledger_path()
     if not holder or not pool:
         raise ValueError("pool and holder are required")
@@ -242,7 +319,15 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
     names = set(peers) | {pool}
     with _locked(path):
         t = time.time() if now is None else now
-        keep = [x for x in read_rows(path) if _keep_on_write(x, t, reading_at)]
+        raw_rows, raw_wm = read_state(path)
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
+        stale_wm = stale_watermarks_for(wm, reading_at, names)
+        if stale_wm:
+            ps = ", ".join(sorted(stale_wm))
+            raise Refused(
+                f"quota reading for {ps} predates or cannot verify pruned release reconciliation watermark; "
+                "refresh quota via `aiuse --available --live` and retry"
+            )
         counted = [x for x in keep if x["state"] == "held" or not reconciled(x, reading_at)]
         stale = [x for x in counted if is_settling_timed_out(x, t, reading_at) and x["pool"] in names]
         if stale:
@@ -272,11 +357,83 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             why = admit(effective)
             if why:
                 raise Refused(why)
+        # Re-check settlement deadlines against a fresh post-census/post-admit clock before committing.
+        t_commit = time.time() if now is None else now
+        stale_post = [x for x in counted if is_settling_timed_out(x, t_commit, reading_at) and x["pool"] in names]
+        if stale_post:
+            ids = ", ".join(x["id"] for x in stale_post)
+            raise Refused(
+                f"unreconciled settling reservation(s) timed out past {int(SETTLE_MAX_S)}s on {pool}: {ids}; "
+                "refresh quota via `aiuse --available --live` so a post-release reading reconciles them"
+            )
         row = {"id": new_id(t), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
                "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t,
                "until": t + ttl, "state": "held"}
-        _write_rows(path, keep + [row])
+        _write_state(path, keep + [row], wm)
         return row
+
+
+def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
+                 allowed_holders: set[str] | frozenset[str] | None = None,
+                 peers: set[str] | frozenset[str] | None = None,
+                 now: float | None = None, path: Path | None = None) -> dict[str, Any]:
+    """Atomically bind a single owner-authorized launch to active `held` reservation `rid` under the ledger lock.
+
+    Refuses (`Refused`) when `rid` is missing, non-held, expired, held by an unauthorized lead, on a different pool,
+    or already claimed/assigned to a launch or consumer. Persists `launch_claim=claim_token` so concurrent or sequential
+    launches cannot reuse one reservation slot."""
+    if not isinstance(claim_token, str) or not claim_token:
+        raise ValueError("claim_token must be a non-empty string")
+    path = path or ledger_path()
+    owners = set(allowed_holders) if allowed_holders is not None else ({holder} if holder else None)
+    with _locked(path):
+        t = time.time() if now is None else now
+        raw_rows, raw_wm = read_state(path)
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t)
+        idx = next((i for i, x in enumerate(keep) if x["id"] == rid), None)
+        if idx is None:
+            raw_hit = next((x for x in raw_rows if x["id"] == rid), None)
+            if raw_hit is not None and raw_hit["state"] == "held" and raw_hit["until"] <= t:
+                raise Refused(f"frontier reservation {rid!r} has expired")
+            raise Refused(f"frontier reservation {rid!r} was not found in the ledger")
+        row = dict(keep[idx])
+        if row["state"] != "held":
+            raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
+        if not is_held(row, t):
+            raise Refused(f"frontier reservation {rid!r} has expired")
+        if owners is not None and row["holder"] not in owners:
+            raise Refused(f"frontier reservation {rid!r} is held by {row['holder']!r}, not {holder or sorted(owners)!r}")
+        if peers is not None and row["pool"] not in peers:
+            raise Refused(f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {sorted(peers)}")
+        if row.get("launch_claim") or row["consumers"]:
+            raise Refused(
+                f"frontier reservation {rid!r} is already claimed/assigned "
+                f"(launch_claim={row.get('launch_claim')!r}, consumers={row['consumers']}); reserve a separate slot"
+            )
+        row["launch_claim"] = claim_token
+        keep[idx] = row
+        _write_state(path, keep, wm)
+        return row
+
+
+def unclaim_launch(rid: str, *, claim_token: str, now: float | None = None, path: Path | None = None) -> bool:
+    """Release a pending `launch_claim` ONLY after a definite pre-spawn launch failure (never on uncertain outcome)."""
+    path = path or ledger_path()
+    with _locked(path):
+        t = time.time() if now is None else now
+        raw_rows, raw_wm = read_state(path)
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t)
+        changed = False
+        for i, x in enumerate(keep):
+            if x["id"] == rid and x["state"] == "held" and x.get("launch_claim") == claim_token and not x["consumers"]:
+                updated = dict(x)
+                updated.pop("launch_claim", None)
+                keep[i] = updated
+                changed = True
+                break
+        if changed:
+            _write_state(path, keep, wm)
+        return changed
 
 
 def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | None], *, now: float | None,
@@ -287,7 +444,8 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
     path = path or ledger_path()
     with _locked(path):
         t = time.time() if now is None else now
-        keep = [x for x in read_rows(path) if _keep_on_write(x, t, reading_at)]
+        raw_rows, raw_wm = read_state(path)
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
         out: list[dict[str, Any]] = []
         hit: dict[str, Any] | None = None
         for x in keep:
@@ -299,7 +457,7 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
                     hit = x
             else:
                 out.append(x)
-        _write_rows(path, out)
+        _write_state(path, out, wm)
         return hit
 
 
@@ -313,6 +471,7 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
         if unused:
             return None if row["state"] == "held" else row      # a settling row already spent: kept (the caller reports None)
         if row["state"] == "held":
+            row.pop("launch_claim", None)
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)
         return row
     got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
@@ -332,28 +491,44 @@ def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None 
     return got if got is not None and got["state"] == "held" else None
 
 
-def attach(rid: str, consumers: list[str], *, holder: str | None = None, now: float | None = None,
-           reading_at: Reading = None, path: Path | None = None) -> dict[str, Any] | None:
-    """Record the consumer agent id(s) once they exist (the launch comes after the reservation). None: not active."""
+def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_token: str | None = None,
+           now: float | None = None, reading_at: Reading = None,
+           path: Path | None = None) -> dict[str, Any] | None:
+    """Record the consumer agent id(s) on an active `held` reservation once they exist.
+
+    Requires `state == "held"` (a released `settling` row is refused so post-release attachment cannot report covered).
+    When `claim_token` is supplied (from `claim_launch`), also requires `row["launch_claim"] == claim_token`.
+    Returns None when not an active held reservation (or holder/claim_token mismatch)."""
     clean_consumers = _validate_consumers(consumers)
+    attached_ok = {"ok": False}
+
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
+        if row["state"] != "held" or not is_held(row, t):
+            return row
+        if claim_token is not None and row.get("launch_claim") != claim_token:
+            return row
         row["consumers"] = sorted(set(row["consumers"]) | set(clean_consumers))
+        attached_ok["ok"] = True
         return row
-    return _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
+
+    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
+    return got if attached_ok["ok"] else None
 
 
 @dataclass
 class View:
-    """What a reader (plan, ls) sees: the active rows, or the error that makes frontier planning fail closed."""
+    """What a reader (plan, ls) sees: the active rows, any stale pruned-release watermarks, or the error."""
     rows: list[dict[str, Any]]
     error: str | None = None
+    stale_watermarks: dict[str, float] = field(default_factory=dict)
 
 
 def view(*, now: float | None = None, reading_at: Reading = None, path: Path | None = None) -> View:
     """An unlocked read (writers replace the file atomically, so a reader sees one whole version). Never raises."""
     t = time.time() if now is None else now
     try:
-        return View(active(read_rows(path), t, reading_at))
+        rows, wm = read_state(path)
+        return View(active(rows, t, reading_at), None, stale_watermarks_for(wm, reading_at))
     except LedgerError as exc:
         return View([], str(exc))
 

@@ -2455,12 +2455,20 @@ def _agent_age_floor_s(created: Any) -> float:
     return float(int(m.group(1)) * _AGENT_AGE_UNIT_S[m.group(2)]) if m else 0.0
 
 
-def paseo_agent_rows(*, include_archived: bool = True, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
+def paseo_agent_rows(
+    *, include_archived: bool = True, bypass_memo: bool = False, allow_canned: bool = True,
+) -> tuple[list[Any] | None, str]:
     """`paseo ls [-a] -g --json` rows (`include_archived=True` includes archived agents: a slice that already finished spent
-    quota too), memoised for PASEO_MEMO_TTL. ROUTE_AGENT_PASEO_LS_JSON=<path> reads canned output instead (tests; wins over
-    ROUTE_AGENT_PASEO=off)."""
+    quota too), memoised for PASEO_MEMO_TTL. ROUTE_AGENT_PASEO_LS_JSON=<path> reads canned output instead when `allow_canned`
+    is True (tests; wins over ROUTE_AGENT_PASEO=off). Frontier census sets `allow_canned` only when ADE_FRONTIER_RESERVATIONS
+    is explicitly isolated away from the production ledger."""
     canned = os.environ.get("ROUTE_AGENT_PASEO_LS_JSON")
     if canned:
+        if not allow_canned:
+            return None, (
+                "ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the live Paseo census against the production frontier ledger "
+                "(unset ROUTE_AGENT_PASEO_LS_JSON, or set ADE_FRONTIER_RESERVATIONS to an isolated test path)"
+            )
         try:
             data = json.loads(Path(canned).read_bytes())
         except (OSError, ValueError) as exc:
@@ -2478,19 +2486,54 @@ def paseo_agent_rows(*, include_archived: bool = True, bypass_memo: bool = False
 
 
 def _read_live_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
-    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Falls back to 0-arg call when tests patch
-    `paseo_agent_rows` with a simple callable."""
+    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Refuses ROUTE_AGENT_PASEO_LS_JSON against the
+    production frontier ledger (MEDIUM-4). Falls back to 0-arg call when tests patch `paseo_agent_rows` with a simple callable."""
+    allow_canned = _ledger.is_isolated_ledger()
+    if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not allow_canned:
+        return None, (
+            "ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the live Paseo census against the production frontier ledger "
+            "(unset ROUTE_AGENT_PASEO_LS_JSON, or set ADE_FRONTIER_RESERVATIONS to an isolated test path)"
+        )
     try:
-        return paseo_agent_rows(include_archived=False, bypass_memo=bypass_memo)
+        return paseo_agent_rows(include_archived=False, bypass_memo=bypass_memo, allow_canned=allow_canned)
     except TypeError:
         return paseo_agent_rows()
 
 
+def _validate_archived_and_status(row: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate `archived`, `archivedAt`, and `status` types BEFORE excluding a census row.
+
+    Returns `(is_live, error)`. Any invalid type or malformed `archivedAt` timestamp returns `(False, error)` so callers
+    fail closed instead of silently excluding a malformed entry."""
+    raw_arch = row.get("archived")
+    if raw_arch is not None and not isinstance(raw_arch, bool):
+        return False, f"paseo ls row has non-boolean archived field ({type(raw_arch).__name__})"
+    raw_arch_at = row.get("archivedAt")
+    archived_by_ts = False
+    if raw_arch_at is not None:
+        if not isinstance(raw_arch_at, str) or not raw_arch_at.strip():
+            return False, "paseo ls row has malformed archivedAt field"
+        try:
+            ts = datetime.fromisoformat(raw_arch_at.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False, f"paseo ls row has unparseable archivedAt timestamp ({raw_arch_at!r})"
+        if ts.tzinfo is None:
+            return False, f"paseo ls row has timezone-naive archivedAt timestamp ({raw_arch_at!r})"
+        archived_by_ts = True
+    raw_status = row.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        return False, "paseo ls row has missing or non-string status field"
+    if raw_arch is True or archived_by_ts:
+        return False, None
+    if raw_status.strip().lower() in ("closed", "error"):
+        return False, None
+    return True, None
+
+
 def _is_live_agent(row: dict[str, Any]) -> bool:
-    """True when a Paseo agent row is live: not archived (`archived` or `archivedAt` falsy) and status not closed/error."""
-    if row.get("archived") or row.get("archivedAt"):
-        return False
-    return str(row.get("status") or "").strip().lower() not in ("closed", "error")
+    """True when a Paseo agent row is live (valid non-archived and status not closed/error)."""
+    live, err = _validate_archived_and_status(row)
+    return live and err is None
 
 
 _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -3018,6 +3061,112 @@ def subtract_reservations(quota: dict[str, Any], rows: list[dict[str, Any]]) -> 
     return out
 
 
+_CLAUDE_ACCOUNT_PROFILES_CACHE: set[str] | None = None
+
+
+def _claude_account_profiles() -> set[str]:
+    """Named Claude subscription profile ids declared in `config/claude-accounts.toml` (e.g. `claude-pro`)."""
+    global _CLAUDE_ACCOUNT_PROFILES_CACHE
+    if _CLAUDE_ACCOUNT_PROFILES_CACHE is not None:
+        return _CLAUDE_ACCOUNT_PROFILES_CACHE
+    out: set[str] = set()
+    cfg = Path(__file__).resolve().parents[1] / "config" / "claude-accounts.toml"
+    try:
+        if cfg.is_file():
+            data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            for ent in data.get("account") or ():
+                if isinstance(ent, dict) and isinstance(ent.get("paseo_provider"), str) and ent["paseo_provider"].strip():
+                    out.add(ent["paseo_provider"].strip().lower())
+    except (OSError, ValueError):
+        pass
+    _CLAUDE_ACCOUNT_PROFILES_CACHE = out
+    return out
+
+
+def _paseo_config_providers() -> dict[str, dict[str, Any]]:
+    """Optional `agents.providers` map from `$PASEO_HOME/config.json` (extends/defaultModel metadata). Skips the host
+    default `~/.paseo/config.json` when `ROUTE_AGENT_PASEO_LS_JSON` is set without `PASEO_HOME` (test isolation)."""
+    import stat
+
+    if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not os.environ.get("PASEO_HOME"):
+        return {}
+    cfg_path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                return {}
+            data = json.loads(fh.read(2 * 1024 * 1024 + 1))
+    except (OSError, ValueError):
+        return {}
+    providers = ((data.get("agents") or {}).get("providers") or {}) if isinstance(data, dict) else {}
+    return {str(k).strip().lower(): v for k, v in providers.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def _resolve_provider_ancestry(
+    raw_head: str, *, provider_meta: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str, bool, str]:
+    """Resolve `(stem, root_provider, is_named_profile, default_model)` for a provider id.
+
+    * `-mcp-*` task profiles strip `-mcp-...` and share their stem's quota pool (not treated as separate named profiles
+      unless their stem itself extends a base provider).
+    * `config/claude-accounts.toml` profiles (`claude-pro`) and `$PASEO_HOME/config.json` `extends` profiles resolve to
+      their root base provider with `is_named_profile=True` when the stem has no service row in `BY_NAME`.
+    """
+    head = raw_head.strip().lower()
+    stem = head.split("-mcp-", 1)[0] if "-mcp-" in head else head
+    stem = ALIASES.get(stem, stem)
+    meta = dict(_paseo_config_providers())
+    if provider_meta:
+        for k, v in provider_meta.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                meta[k.strip().lower()] = v
+    claude_profiles = _claude_account_profiles()
+
+    def _entry_default_model(name: str) -> str:
+        ent = meta.get(name) or {}
+        for key in ("defaultModel", "default_model", "model"):
+            val = ent.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    default_model = _entry_default_model(head) or _entry_default_model(stem)
+    cur = stem
+    seen = {cur}
+    for _ in range(8):
+        ent = meta.get(cur) or {}
+        parent = ent.get("extends") if isinstance(ent.get("extends"), str) else ""
+        parent = parent.strip().lower()
+        if not parent and cur in claude_profiles:
+            parent = "claude"
+        if not parent:
+            break
+        parent = ALIASES.get(parent, parent)
+        if parent in seen:
+            break
+        seen.add(parent)
+        if not default_model:
+            default_model = _entry_default_model(parent)
+        cur = parent
+    root = cur
+    is_named_profile = (root != stem) and (stem not in BY_NAME)
+    return stem, root, is_named_profile, default_model
+
+
+def _frontier_model_providers() -> set[str]:
+    """Base providers whose `[dispatch].frontier_models` models count as frontier even without `ade.kind=frontier`."""
+    return {
+        s.acp_agent.lower()
+        for s in SERVICES
+        if not s.retired and "frontier" in s.good_at and is_frontier_model(s.models.get("frontier", ""))
+    }
+
+
 def _split_provider_model(provider_spec: Any, model_spec: Any = None) -> tuple[str, str]:
     """Extract `(base_provider, model)` from Paseo `provider` (`codex/gpt-6.2-astra`, `claude-mcp-foo/fable`) + optional `model`."""
     raw_prov = str(provider_spec or "").strip()
@@ -3027,46 +3176,100 @@ def _split_provider_model(provider_spec: Any, model_spec: Any = None) -> tuple[s
         model = raw_model or prov_model.strip()
     else:
         head, model = raw_prov, raw_model
-    base = head.strip().lower()
-    if "-mcp-" in base:
-        base = base.split("-mcp-", 1)[0]
-    base = ALIASES.get(base, base)
-    return base, model
+    _, root, _, _ = _resolve_provider_ancestry(head)
+    return root, model
 
 
-def frontier_service_for(provider_spec: Any, model_spec: Any = None, *, kind: str | None = None) -> str | None:
-    """Resolve the frontier pool (service name) a Paseo agent or launch consumes, or None if not a frontier consumer.
+def classify_frontier_consumer(
+    provider_spec: Any,
+    model_spec: Any = None,
+    *,
+    kind: str | None = None,
+    provider_meta: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Classify a Paseo agent or launch as `("frontier", pool, None)`, `("non_frontier", None, None)`, or
+    `("indeterminate", None, error)`.
 
-    * A `[dispatch].frontier_models` model (`is_frontier_model`: `gpt-*-astra`, `fable`, ...) on a frontier-capable service
-      ALWAYS counts as a frontier consumer, even when `ade.kind` is omitted or set to another kind.
-    * A `[dispatch].frontier_slice_models` model (`gemini-*-neon`, `gemini-*-carbon`, `grok-*`) or any other model counts as
-      a frontier consumer ONLY when `kind == "frontier"` (so ordinary Neon/Carbon `code`/`judgment`/`research` workers and
-      interactive leads are not misclassified as rogue frontier slices).
+    * Unset/default model on a `frontier_models`-capable provider or profile (`codex`, `claude`, `claude-pro`, or any
+      profile extending them) returns `"indeterminate"` (fail closed: effective model could be frontier).
+    * Named non-`-mcp-*` profiles extending a frontier-capable provider without a dedicated `BY_NAME` service row (e.g.
+      `claude-pro/fable`) return `"indeterminate"` for frontier models / `ade.kind=frontier` (fail closed).
+    * Any recognized `frontier_models` model (`gpt-*-astra`, `fable`, ...) or `ade.kind=frontier` that cannot map to a
+      known non-retired routing service returns `"indeterminate"` (fail closed).
+    * Ordinary non-frontier explicit models (e.g. `codex/gpt-6.2-sol`, `claude-pro/claude-sonnet-5-5`,
+      `antigravity/gemini-4-neon` with `ade.kind != "frontier"`) return `"non_frontier"`.
     """
-    base_prov, model = _split_provider_model(provider_spec, model_spec)
+    if provider_spec is not None and not isinstance(provider_spec, str):
+        return "indeterminate", None, f"provider must be a string, got {type(provider_spec).__name__}"
+    if model_spec is not None and not isinstance(model_spec, str):
+        return "indeterminate", None, f"model must be a string, got {type(model_spec).__name__}"
+    raw_prov = (provider_spec or "").strip()
+    raw_model = (model_spec or "").strip()
+    if "/" in raw_prov:
+        head, prov_model = raw_prov.split("/", 1)
+        head, prov_model = head.strip(), prov_model.strip()
+        if not head or not prov_model:
+            return "indeterminate", None, f"malformed provider {raw_prov!r} (expected <provider> or <provider>/<model>)"
+        if raw_model and raw_model != prov_model:
+            return "indeterminate", None, f"conflicting model values: provider specifies {prov_model!r}, model specifies {raw_model!r}"
+        model = prov_model
+    else:
+        head, model = raw_prov, raw_model
+
+    stem, root_prov, is_named_profile, default_model = _resolve_provider_ancestry(head, provider_meta=provider_meta)
+    effective_model = model or default_model
     is_frontier_kind = (kind or "").strip().lower() == "frontier"
-    is_fmodel = is_frontier_model(model)
+    is_fmodel = is_frontier_model(effective_model)
+
+    if not effective_model and root_prov in _frontier_model_providers():
+        return (
+            "indeterminate",
+            None,
+            f"provider {head!r} has no explicit model (effective model on {root_prov!r} could be frontier; "
+            f"pass {head}/<model> or --model <model>)",
+        )
     if not is_fmodel and not is_frontier_kind:
-        return None
-    if not base_prov:
-        return None
+        return "non_frontier", None, None
+    if is_named_profile:
+        return (
+            "indeterminate",
+            None,
+            f"frontier selection on named provider profile {head!r} (extends {root_prov!r}) has no mapped routing pool; failing closed",
+        )
+    if not root_prov:
+        return "indeterminate", None, "frontier selection has no provider"
+
     svc_name: str | None = None
-    if base_prov == "cursor" and (_slice_token_matches("grok-*", model) or is_frontier_kind) and "cursor-grok" in BY_NAME:
+    if root_prov == "cursor" and (_slice_token_matches("grok-*", effective_model) or is_frontier_kind) and "cursor-grok" in BY_NAME:
         svc_name = "cursor-grok"
-    elif base_prov == "antigravity" and not model and is_frontier_kind and "antigravity-neon" in BY_NAME:
+    elif root_prov == "antigravity" and not effective_model and is_frontier_kind and "antigravity-neon" in BY_NAME:
         svc_name = "antigravity-neon"
     else:
-        mapped = dispatch_service_name(base_prov, model)
+        mapped = dispatch_service_name(root_prov, effective_model)
         if mapped in BY_NAME:
             svc_name = mapped
     if svc_name is None:
-        return None
+        return (
+            "indeterminate",
+            None,
+            f"frontier selection {raw_prov or '(none)'!r} (model={effective_model or '(unset)'!r}, kind={kind or '(none)'!r}) "
+            "does not map to a known routing pool",
+        )
     svc = BY_NAME[svc_name]
     if svc.retired:
-        return None
+        return "indeterminate", None, f"frontier selection maps to retired service {svc_name!r}"
     if not is_frontier_kind and "frontier" not in svc.good_at:
-        return None
-    return svc_name
+        return "non_frontier", None, None
+    return "frontier", svc_name, None
+
+
+def frontier_service_for(
+    provider_spec: Any, model_spec: Any = None, *, kind: str | None = None,
+    provider_meta: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    """Resolve the frontier pool (service name) a Paseo agent or launch consumes, or None if not a resolved frontier consumer."""
+    verdict, pool, _ = classify_frontier_consumer(provider_spec, model_spec, kind=kind, provider_meta=provider_meta)
+    return pool if verdict == "frontier" else None
 
 
 def default_frontier_estimate(pool: str, quota: dict[str, Any] | None = None, repo: str | None = None) -> float:
@@ -3088,48 +3291,82 @@ def unreserved_frontier_consumers(
     pool: str | None = None,
     why: str = "paseo ls unavailable",
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Live Paseo frontier consumers whose agent id is NOT in any active `held` reservation's `consumers` list.
+    """Live Paseo frontier consumers not covered by a 1-slot budget on an active `held` reservation.
 
-    Fails closed: returns `(None, error)` when `paseo_rows` is None or contains malformed entries (never treats an unreadable
-    census as 0 unreserved consumers). Each returned row carries `pool` and `estimate_pct` so it plugs straight into
-    `subtract_reservations`, cap accounting, and `ls` output (`state="unreserved"`).
+    * Validates native field types (`archived`, `archivedAt`, `status`, `id`, `provider`, `model`, `labels`) BEFORE
+      excluding any row; any malformed or indeterminate live frontier row fails closed (`(None, error)`).
+    * Enforces single-consumer cardinality per held reservation: each active `held` row covers AT MOST ONE live frontier
+      agent on its pool/peers (assigned in deterministic sorted `id` order); any additional live frontier agents listed on
+      the same row are counted as unreserved.
     """
     if paseo_rows is None:
         return None, why or "paseo ls unavailable"
     if not isinstance(paseo_rows, list):
         return None, "paseo ls did not return a JSON array"
-    covered_by_pool: dict[str, set[str]] = {}
+
+    # Each active held reservation has a coverage budget of at most 1 live frontier consumer on its pool/peers.
+    held_slots: list[tuple[set[str], set[str]]] = []
     for r in active_rows:
         if not isinstance(r, dict) or r.get("state") != "held":
             continue
         rpool = r.get("pool")
         if not isinstance(rpool, str) or not rpool:
             continue
-        rpeers = reservation_peers(rpool, quota)
-        for cid in r.get("consumers") or ():
-            if isinstance(cid, str) and cid:
-                for p in rpeers:
-                    covered_by_pool.setdefault(p, set()).add(cid)
-    pool_filter = reservation_peers(pool, quota) if pool else None
-    out: list[dict[str, Any]] = []
+        cids = {cid for cid in (r.get("consumers") or ()) if isinstance(cid, str) and cid}
+        if cids:
+            held_slots.append((reservation_peers(rpool, quota), cids))
+
+    live_frontier: list[tuple[str, str, dict[str, Any], dict[str, Any], str]] = []
     for item in paseo_rows:
         if not isinstance(item, dict):
             return None, "paseo ls returned a non-object agent entry"
-        if not _is_live_agent(item):
+        is_live, row_err = _validate_archived_and_status(item)
+        if row_err is not None:
+            return None, row_err
+        if not is_live:
             continue
         aid = item.get("id")
         if not isinstance(aid, str) or not aid.strip():
             return None, "paseo ls returned a live agent entry without an id"
-        labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
-        kind = labels.get("ade.kind") if isinstance(labels.get("ade.kind"), str) else None
-        svc_name = frontier_service_for(item.get("provider"), item.get("model"), kind=kind)
-        if svc_name is None:
+        raw_prov = item.get("provider")
+        if not isinstance(raw_prov, str) or not raw_prov.strip():
+            return None, f"paseo ls live agent {aid!r} has missing or non-string provider"
+        raw_model = item.get("model")
+        if raw_model is not None and not isinstance(raw_model, str):
+            return None, f"paseo ls live agent {aid!r} has non-string model"
+        raw_labels = item.get("labels")
+        if raw_labels is None:
+            labels: dict[str, Any] = {}
+        elif isinstance(raw_labels, dict) and all(isinstance(k, str) for k in raw_labels):
+            labels = raw_labels
+        else:
+            return None, f"paseo ls live agent {aid!r} has malformed labels"
+        raw_kind = labels.get("ade.kind")
+        if raw_kind is not None and not isinstance(raw_kind, str):
+            return None, f"paseo ls live agent {aid!r} has non-string ade.kind label"
+        verdict, svc_name, cls_err = classify_frontier_consumer(raw_prov, raw_model, kind=raw_kind)
+        if verdict == "indeterminate":
+            return None, f"paseo ls live agent {aid!r}: {cls_err}"
+        if verdict != "frontier" or svc_name is None:
             continue
-        if aid in covered_by_pool.get(svc_name, ()):
+        _, model = _split_provider_model(raw_prov, raw_model)
+        live_frontier.append((aid, svc_name, item, labels, model))
+
+    live_frontier.sort(key=lambda t: t[0])
+    used_slots: set[int] = set()
+    pool_filter = reservation_peers(pool, quota) if pool else None
+    out: list[dict[str, Any]] = []
+    for aid, svc_name, item, labels, model in live_frontier:
+        matched_slot = next(
+            (idx for idx, (peers, cids) in enumerate(held_slots)
+             if idx not in used_slots and svc_name in peers and aid in cids),
+            None,
+        )
+        if matched_slot is not None:
+            used_slots.add(matched_slot)
             continue
         if pool_filter is not None and svc_name not in pool_filter:
             continue
-        _, model = _split_provider_model(item.get("provider"), item.get("model"))
         out.append({
             "id": aid,
             "kind": "frontier",
@@ -3157,12 +3394,20 @@ def _timed_out_settling_reason(pools: list[str], ids: list[str]) -> str:
     )
 
 
+def _stale_watermark_reason(pools: list[str]) -> str:
+    return (
+        f"quota reading for {', '.join(pools)} predates or cannot verify pruned release reconciliation watermark; "
+        "refresh quota via `aiuse --available --live` and retry"
+    )
+
+
 # The placed launcher (rd-01, 2026-11-14): a bare `paseo run` has no workspace, and `paseo run --cwd` is ignored by Paseo
 # (getpaseo/paseo#9699), so a worker launched from a plan line landed in the caller's own workspace. `ade-worker-run` is not
 # on PATH; the checkout path is the one the fan-out skill and the load-watch lines use.
 WORKER_RUN = "~/src/djbclark-ade/bin/ade-worker-run"
 LEAD_PLACEHOLDER = "<lead>"        # emitted quoted ('<lead>'): an unquoted <...> is a shell redirection, not an inert token
 SLICE_PLACEHOLDER = "<slice>"
+RESERVATION_PLACEHOLDER = "<reservation>"
 # The shapes `ade-worker-run` accepts (LEAD_RE, SLICE_RE there); a value outside them is refused at launch, so say so at plan time.
 LEAD_SHAPE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HERDR_LEAD = "herdr"                # --lead herdr: ade-worker-run binds this Herdr pane to its Paseo agent (bin/ade_herdr_lead.py)
@@ -3197,6 +3442,7 @@ class Placement:
     window_middle: str | None = None    # the `(<work>)` text of the WORKER box a launch opens (default `workers`); never opens a second box
     repo: str | None = None             # window repo name when the cwd's own is not the one wanted
     caller: str | None = None           # $PASEO_AGENT_ID when plan ran: ade-worker-run refuses any other --lead
+    reservation: str | None = None      # frontier reservation id for ade-worker-run --reservation (placed before `--`)
 
 
 @dataclass
@@ -3258,12 +3504,19 @@ class Choice:
         if not pl.cwd:
             out.append("no --cwd: a lead's first launch opens its WORKER box in ade-worker-run's current directory; "
                        "pass --cwd <the window's directory, ~/src/<repo>> (a later launch uses the existing window's own)")
+        if self.kind == "frontier" and not pl.reservation:
+            out.append(
+                f"no --reservation: {RESERVATION_PLACEHOLDER} stays before `--`; reserve a slot with "
+                f"`route_agent.py reserve --kinds frontier --pool {self.service.name} ...` and replace "
+                f"`--reservation '{RESERVATION_PLACEHOLDER}'` before `--` (keeping the `--provider` / `--model` after `--`)"
+            )
         return out
 
     @property
     def dispatch(self) -> str:
         """Launch line: with a placement (`plan`, `adjust`) an `ade-worker-run` invocation whose arguments after `--` are the
-        native `paseo run` flags; callers append only the positional brief (and any extra labels). Without one (`route`) the
+        native `paseo run` flags; callers append only the positional brief (and any extra labels). For `frontier`, emits
+        `--reservation '<reservation>'` (or the bound `--reservation ID`) before `--`. Without placement (`route`), the
         bare `paseo run` flags, a template. Cursor Cloud uses cursor-cloud launch. `dispatch_warnings` names what is missing."""
         run = self._run_args(quote_template=self.placement is not None)
         if run is None:
@@ -3277,6 +3530,10 @@ class Choice:
         for flag, value in (("--window-middle", pl.window_middle), ("--repo", pl.repo), ("--cwd", pl.cwd)):
             if value:
                 head += [flag, shlex.quote(value)]
+        if self.kind == "frontier":
+            head += ["--reservation", shlex.quote(pl.reservation or RESERVATION_PLACEHOLDER)]
+        elif pl.reservation:
+            head += ["--reservation", shlex.quote(pl.reservation)]
         return " ".join(head) + f" -- {run}"
 
     def _cursor_cloud_dispatch(self) -> str:
@@ -4179,6 +4436,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          holder: str | None = None,
          unreserved_consumers: list[dict[str, Any]] | None = None,
          census_error: str | None = None,
+         stale_watermarks: dict[str, float] | None = None,
          now: float | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
@@ -4214,7 +4472,11 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     out: list[tuple[str, Choice | None]] = []
     t = time.time() if now is None else now
     timed_out_by_pool: dict[str, list[str]] = {}
+    stale_wm_pools: set[str] = set()
     subtract_rows: list[dict[str, Any]] = []
+    if stale_watermarks:
+        for wp in stale_watermarks:
+            stale_wm_pools |= reservation_peers(wp, quota)
     if reservations:
         counted = [x for x in reservations if holder is None or x["holder"] != holder or x["state"] != "held"]
         for x in counted:
@@ -4248,7 +4510,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                        if canary_pool(s) in canaries}
         if kind == "frontier":
             gate = frontier_gate()
-            skip = skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)} | set(timed_out_by_pool)
+            skip = (skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
+                    | set(timed_out_by_pool) | stale_wm_pools)
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
                        repo=repo, avoid=held, scope_repo=scope_repo, role=role)
@@ -4261,11 +4524,16 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                 choice, reason = retry, retry_reason
         if reason:
             choice = None                  # refused: no wave slot, the caller reports the reason
-        if kind == "frontier" and choice is None and reason is None and timed_out_by_pool:
-            blocked_pools = sorted(p for p in timed_out_by_pool if p not in full)
-            if blocked_pools:
-                blocked_ids = sorted({rid for p in blocked_pools for rid in timed_out_by_pool[p]})
-                reason = _timed_out_settling_reason(blocked_pools, blocked_ids)
+        if kind == "frontier" and choice is None and reason is None:
+            if timed_out_by_pool:
+                blocked_pools = sorted(p for p in timed_out_by_pool if p not in full)
+                if blocked_pools:
+                    blocked_ids = sorted({rid for p in blocked_pools for rid in timed_out_by_pool[p]})
+                    reason = _timed_out_settling_reason(blocked_pools, blocked_ids)
+            if reason is None and stale_wm_pools:
+                wm_blocked = sorted(p for p in stale_wm_pools if p not in full)
+                if wm_blocked:
+                    reason = _stale_watermark_reason(wm_blocked)
         if refusals is not None:
             refusals.append(reason)
         if choice is not None:
@@ -4943,6 +5211,7 @@ def add_placement_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--window-middle", help="optional compatibility work label stored in WORKER box registry metadata (`WORKERS <repo>`), for ade-worker-run --window-middle: "
                     "box a launch opens or picks among several the lead owns, never opens another (default: workers)")
     sp.add_argument("--worker-repo", help="window repo name for ade-worker-run --repo, when the cwd's own is not the one wanted")
+    sp.add_argument("--reservation", help="active frontier reservation id to bind into ade-worker-run --reservation (placed before `--`)")
 
 
 def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parser: argparse.ArgumentParser,
@@ -4951,12 +5220,14 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
     if args.slices and len(args.slices) != len(kinds):
         parser.error("--slice must be given once per kind, in --kinds order")
     lead = default_lead(args.lead)
+    reservation = getattr(args, "reservation", None)
     for i, row in enumerate(rows):
         choice = row[1]
         if choice is not None:
             choice.placement = Placement(lead=lead, slice=args.slices[i] if args.slices else None, cwd=args.cwd,
                                          window_middle=args.window_middle, repo=args.worker_repo,
-                                         caller=os.environ.get("PASEO_AGENT_ID") or None)
+                                         caller=os.environ.get("PASEO_AGENT_ID") or None,
+                                         reservation=reservation)
 
 
 def warn_dispatch(rows: list[tuple[Any, ...]]) -> None:
@@ -5005,7 +5276,8 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
     )
     held_rows = dict(
         reservations=ledger.rows, reservation_error=ledger.error, holder=holder,
-        unreserved_consumers=unreserved, census_error=census_err, plan_now=plan_now,
+        unreserved_consumers=unreserved, census_error=census_err,
+        stale_watermarks=ledger.stale_watermarks, plan_now=plan_now,
     )
     if ledger.error and "frontier" not in kinds:
         print(f"WARNING: frontier reservation ledger unreadable ({ledger.error}); this plan ignores reservations", file=sys.stderr)
@@ -5142,11 +5414,14 @@ def _ledger_for_plan(
 ) -> tuple[dict[str, Any], float | None, Any, list[dict[str, Any]] | None, str | None, float]:
     """`(quota, age, ledger view, unreserved_consumers, census_error, now)` for a planner (`plan`, `adjust`): the active
     frontier rows, settled against each pool's own reading, plus live unreserved Paseo frontier consumers when `need_census`.
-    `loaded_at` is the clock taken before `quota` was loaded. When a consumer finished since the last reading, the quota is
-    re-read fresh (past the 30 s memo) instead of trusting the estimate."""
+    `loaded_at` is the clock taken before `quota` was loaded. When a consumer finished since the last reading (or a pruned
+    release watermark is newer than the reading), the quota is re-read fresh (past the 30 s memo). `now` is sampled AFTER
+    the census completes so settlement deadlines crossed during census are caught at admission time."""
     now = time.time()
     ledger = _ledger.view(now=now, reading_at=reading_epoch(quota, loaded_at))
-    if ledger.error is None and _ledger.unsettled(ledger.rows, now, reading_epoch(quota, loaded_at)):
+    if ledger.error is None and (
+        _ledger.unsettled(ledger.rows, now, reading_epoch(quota, loaded_at)) or bool(ledger.stale_watermarks)
+    ):
         loaded_at = time.time()
         quota, age = load_snapshot(bypass_memo=True)
         now = time.time()
@@ -5156,6 +5431,7 @@ def _ledger_for_plan(
     if need_census and ledger.error is None:
         live_rows, why = _read_live_paseo_rows()
         unreserved, census_error = unreserved_frontier_consumers(live_rows, ledger.rows, quota=quota, why=why)
+        now = time.time()
     return quota, age, ledger, unreserved, census_error, now
 
 
@@ -5209,7 +5485,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         if cmd == "attach":
             row = _ledger.attach(args.id, args.consumer, holder=args.holder)
             if row is None:
-                print(f"route_agent attach: no active reservation {args.id}", file=sys.stderr)
+                print(f"route_agent attach: no active held reservation {args.id}", file=sys.stderr)
                 return 66
             _ledger_print(row, args.json)
             return 0
@@ -5456,7 +5732,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = plan(kinds, quota=quota, min_headroom=args.min_headroom, exclude=skip,
                     repo=override_repo_of(args), scope_repo=scope_repo_of(args), role=args.role,
                     reservations=ledger.rows, reservation_error=ledger.error, holder=holder, refusals=refusals,
-                    unreserved_consumers=unreserved, census_error=census_err, now=plan_now)
+                    unreserved_consumers=unreserved, census_error=census_err,
+                    stale_watermarks=ledger.stale_watermarks, now=plan_now)
         if ledger.error and "frontier" not in kinds:
             print(f"WARNING: frontier reservation ledger unreadable ({ledger.error}); this plan ignores reservations", file=sys.stderr)
         if args.brief and len(args.brief) != len(kinds):

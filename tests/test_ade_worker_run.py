@@ -4047,6 +4047,16 @@ def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str
         extra_run = '    Path(os.environ["ADE_FRONTIER_RESERVATIONS"]).write_text("{corrupt")\n'
     elif mutate_ledger_during_run == "drop":
         extra_run = '    Path(os.environ["ADE_FRONTIER_RESERVATIONS"]).unlink(missing_ok=True)\n'
+    elif mutate_ledger_during_run == "release":
+        extra_run = (
+            '    import time as _rt\n'
+            '    _lp = Path(os.environ["ADE_FRONTIER_RESERVATIONS"])\n'
+            '    _ld = json.loads(_lp.read_text())\n'
+            '    for _r in _ld["r"]:\n'
+            '        _r.pop("launch_claim", None)\n'
+            '        _r.update(state="settling", released_at=_rt.time(), settle_until=_rt.time() + 1800.0)\n'
+            '    _lp.write_text(json.dumps(_ld))\n'
+        )
     stub = tmp_path / "paseo-stub.py"
     stub.write_text(STUB.replace('    if not d.get("run_no_stdout"):', extra_run + '    if not d.get("run_no_stdout"):'))
     stub.chmod(0o755)
@@ -4072,11 +4082,11 @@ def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str
 
 
 def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str = "codex", state: str = "held",
-                      until_offset: float = 3600.0):
+                      until_offset: float = 3600.0, holder: str = LEAD):
     import time as _t
     now = _t.time()
     row = {
-        "id": rid, "kind": "frontier", "pool": pool, "holder": LEAD, "repo": "repo", "slice": "rev1",
+        "id": rid, "kind": "frontier", "pool": pool, "holder": holder, "repo": "repo", "slice": "rev1",
         "consumers": [], "estimate_pct": 20.0, "created": now - 10.0, "until": now + until_offset, "state": state,
     }
     if state == "settling":
@@ -4166,7 +4176,7 @@ def test_frontier_launch_accepts_shares_pool_peer_reservation_and_attaches(tmp_p
     assert json.loads(ledger_path.read_text())["r"][0]["consumers"] == [AGENT]
 
 
-@pytest.mark.parametrize("mode", ["corrupt", "drop"])
+@pytest.mark.parametrize("mode", ["corrupt", "drop", "release"])
 def test_frontier_launch_warns_loudly_when_post_launch_attach_fails_without_hiding_agent_id(tmp_path, monkeypatch, mode):
     ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch, mutate_ledger_during_run=mode)
     _write_ledger_row(ledger_path, rid="fr-warn-1", pool="codex", state="held")
@@ -4174,7 +4184,8 @@ def test_frontier_launch_warns_loudly_when_post_launch_attach_fails_without_hidi
               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout)
-    assert out["agentId"] == AGENT and out["reservationId"] == "fr-warn-1" and "reservationAttachError" in out
+    assert out["agentId"] == AGENT and out["reservationId"] == "fr-warn-1"
+    assert out["reservationAttached"] is False and "reservationAttachError" in out
     assert "warning:" in res.stderr and AGENT in res.stderr and "fr-warn-1" in res.stderr
 
 
@@ -4182,6 +4193,7 @@ def test_frontier_launch_warns_loudly_when_post_launch_attach_fails_without_hidi
     ["--provider", "antigravity/gemini-4-neon", "--label", "ade.kind=code"],
     ["--provider", "codex/gpt-6.2-sol", "--label", "ade.kind=judgment"],
     ["--provider", "claude/claude-opus-5-5", "--label", "ade.kind=judgment"],
+    ["--provider", "claude-pro/claude-sonnet-5-5", "--label", "ade.kind=code"],
 ])
 def test_non_frontier_launches_do_not_require_reservation(tmp_path, monkeypatch, paseo_flags):
     _, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
@@ -4189,3 +4201,100 @@ def test_non_frontier_launches_do_not_require_reservation(tmp_path, monkeypatch,
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout)
     assert out["agentId"] == AGENT and "reservationId" not in out
+
+
+def test_frontier_launch_refuses_foreign_holder_and_blocks_sequential_reuse_of_same_slot(tmp_path, monkeypatch):
+    """HIGH-1: foreign holder cannot use another lead's reservation, and a single held slot cannot launch twice."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-foreign", pool="codex", state="held", holder=OTHER_LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-foreign", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and OTHER_LEAD in res.stderr and calls() == []
+
+    _write_ledger_row(ledger_path, rid="fr-one", pool="codex", state="held", holder=LEAD)
+    res1 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-one", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 1")
+    assert res1.returncode == 0, res1.stderr
+    calls_after_first = len(calls())
+    # Second launch attempting to reuse the same reservation ID must fail closed before paseo run
+    res2 = run("--lead", LEAD, "--slice", "rev2", "--cwd", "/repo", "--reservation", "fr-one", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
+    assert res2.returncode == 1 and "already claimed/assigned" in res2.stderr
+    assert len(calls()) == calls_after_first
+
+
+def test_frontier_launch_unclaims_on_definite_failure_but_persists_claim_on_uncertain_outcome(tmp_path, monkeypatch):
+    """HIGH-1: nonzero paseo exit releases launch_claim for retry; exit 0 with missing agentId preserves claim."""
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    data_path = tmp_path / "data.json"
+    _write_ledger_row(ledger_path, rid="fr-retry", pool="codex", state="held", holder=LEAD)
+
+    # Definite failure (rc=1): claim is released so retry succeeds
+    d = json.loads(data_path.read_text())
+    d["run_rc"] = 1
+    data_path.write_text(json.dumps(d))
+    res_fail = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-retry", "--",
+                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
+    assert res_fail.returncode == 1
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+    # Uncertain outcome (rc=0, no stdout/agentId): pending launch_claim persists, blocking reuse
+    d["run_rc"] = 0
+    d["run_no_stdout"] = True
+    data_path.write_text(json.dumps(d))
+    res_uncertain = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-retry", "--",
+                        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
+    assert res_uncertain.returncode == 1 and "no agentId" in res_uncertain.stderr
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    res_reuse = run("--lead", LEAD, "--slice", "rev2", "--cwd", "/repo", "--reservation", "fr-retry", "--",
+                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
+    assert res_reuse.returncode == 1 and "already claimed/assigned" in res_reuse.stderr
+
+
+@pytest.mark.parametrize("extra_flags,rest_args,expect", [
+    (["--no-footer"], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier"], "after a positional brief"),
+    ([], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra"], "after a positional brief"),
+    (["--no-footer"], ["--no-wait", "--provider", "codex/gpt-6.2-sol", "--model", "gpt-6.2-astra", "BRIEF"], "conflicting model options"),
+    (["--no-footer"], ["--no-wait", "--provider", "codex/", "BRIEF"], "invalid --provider"),
+    (["--no-footer"], ["--no-wait", "--unknown-flag", "x", "BRIEF"], "unrecognized paseo run option"),
+    (["--no-footer"], ["--no-wait", "--worktree", "wt1", "BRIEF"], "set by ade-worker-run"),
+])
+def test_canonical_passthrough_refuses_post_positional_and_ambiguous_flags(tmp_path, monkeypatch, extra_flags, rest_args, expect):
+    """HIGH-2: options after a positional brief, conflicting models, and unknown flags are refused even under --no-footer."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", *extra_flags, "--", *rest_args)
+    assert res.returncode == 1 and expect in res.stderr and calls() == []
+
+
+@pytest.mark.parametrize("paseo_flags", [
+    ["--provider", "codex"],
+    ["--provider", "claude"],
+    ["--provider", "claude-pro"],
+    ["--provider", "claude-pro/claude-fable-5-2"],
+    ["--provider", "claude-pro/fable", "--label", "ade.kind=frontier"],
+    ["--provider", "unknown-prov/gpt-6.2-astra"],
+    ["--provider", "unknown-prov/foo", "--label", "ade.kind=frontier"],
+])
+def test_frontier_launch_refuses_unset_models_and_unmapped_named_profiles(tmp_path, monkeypatch, paseo_flags):
+    """MEDIUM-2 + LOW-7: unset model on codex/claude and unmapped named profiles fail closed with a non-executable hint."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--", *paseo_flags, "--no-wait", "Review PR")
+    assert res.returncode == 1 and "cannot verify frontier launch" in res.stderr and calls() == []
+    assert "--pool <pool>" not in res.stderr  # LOW-7: no shell-redirectable placeholder command
+
+
+def test_remediation_reserve_command_uses_shlex_quoting(tmp_path, monkeypatch):
+    """LOW-7: printed reserve remediation command is built via shlex.join (quotes placeholders/paths safely)."""
+    _, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    # Run from a directory with no repo (tmp_path with a space in its name) so shlex.join quotes it cleanly
+    spaced = tmp_path / "dir with space"
+    spaced.mkdir()
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", str(spaced), "--repo", "my-repo", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "reserve a slot first:" in res.stderr
+    # Extract the printed command and confirm it parses cleanly with shlex.split
+    import shlex as _sh
+    cmd_str = res.stderr.split("reserve a slot first: ", 1)[1].strip()
+    argv = _sh.split(cmd_str)
+    assert argv[1:7] == ["reserve", "--kinds", "frontier", "--pool", "codex", "--holder"]
+    assert argv[7] == LEAD and "--repo" in argv and "my-repo" in argv

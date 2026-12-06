@@ -110,10 +110,10 @@ retired: `plan` leaves them queued.
 D1. Pass all `plan --kinds` values as one comma-separated argument, for example `--kinds code,judgment`. `route` takes one `--kind`; neither command takes `--task`.
 
 **Plan a wave with the router, re-plan at every slice boundary:** `bin/route_agent.py plan --kinds code,code,bulk
-[--repo NAME] [--lead ID --slice A --slice B … --cwd DIR [--window-middle WORK]]` (`--window-middle` is optional since 2026-11-14: only the `(<work>)` text of the lead's WORKER box when the launch opens it) prints, for every pool, an `ade-worker-run --lead … --slice … --cwd … -- --provider …`
+[--repo NAME] [--lead ID --slice A --slice B … --cwd DIR [--window-middle WORK] [--reservation ID]]` (`--window-middle` is optional since 2026-11-14: only the `(<work>)` text of the lead's WORKER box when the launch opens it) prints, for every pool, an `ade-worker-run --lead … --slice … --cwd … [--reservation …] -- --provider …`
 line (rd-01, 2026-11-14: a bare `paseo run` has no workspace and Paseo ignores `--cwd`, getpaseo/paseo#9699), or `cursor-cloud launch …` for
-the Cursor Cloud row. `--lead` defaults to `$PASEO_AGENT_ID`, `--slice` is once per kind, `--cwd` is the WORKER box's directory (the repo checkout); an input left out keeps `<lead>` / `<slice>`
-in the line (quoted, so a shell passes it on and `ade-worker-run` refuses it) and is named in each slice's `dispatch_warnings` (JSON) and on stderr; fix a missing lead or slice before launching (a missing `--cwd` is advisory: only a lead's first launch takes the current directory). `route --kind K` prints the bare `paseo run` template
+the Cursor Cloud row. `--lead` defaults to `$PASEO_AGENT_ID`, `--slice` is once per kind, `--cwd` is the WORKER box's directory (the repo checkout); an input left out keeps `<lead>` / `<slice>` (and `<reservation>` before `--` for `frontier` slices until bound)
+in the line (quoted, so a shell passes it on and `ade-worker-run` refuses it) and is named in each slice's `dispatch_warnings` (JSON) and on stderr; fix a missing lead, slice, or frontier reservation before launching (a missing `--cwd` is advisory: only a lead's first launch takes the current directory). `route --kind K` prints the bare `paseo run` template
 (PR Radar's adapter reads it). It spreads
 the wave over pools by `max_parallel`, and keeps a slice queued rather than buy a much weaker pool into code or judgment
 (`quality_max_rank_gap`). `route` and `plan` pass over a pool with no model profile for the kind (no `models[kind]`: its line would carry a `--provider` placeholder that `dispatch_warnings` blocks) and name it under `skipped`; the placeholder and its warning are emitted only when no pool that can take the kind has a profile, and a profiled pool with no headroom queues the slice instead. `route --kind K [--json]` picks one; `show` prints each pool's headroom, pace, expected waste
@@ -153,9 +153,8 @@ if an unreconciled `settling` row aged past 30 minutes without a post-release po
 arrives. Before EVERY frontier launch (cross-family review included):
 `route_agent.py plan --kinds frontier --holder "$PASEO_AGENT_ID" --repo REPO` (choose from it), then
 `route_agent.py reserve --kinds frontier --pool POOL --holder "$PASEO_AGENT_ID" --repo REPO --slice NAME --ttl 10800`
-(exit 0 prints the reservation id; **75 = refused — cap, headroom, timed-out unreconciled settling row, or unreadable Paseo census: hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
-launch through `bin/ade-worker-run --reservation ID ...` (required for `--label ade.kind=frontier` and `frontier_models` launches;
-automatically attaches the spawned agent id to the reservation after launch), and archive/close the finished frontier worker when
+(exit 0 prints the reservation id; **75 = refused — cap, headroom, timed-out unreconciled settling row, stale reconciliation watermark, or unreadable Paseo census: hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
+take the planned `Choice.dispatch` and replace `--reservation '<reservation>'` with `--reservation ID` **before** `--` (keeping the planned `--provider`/`--thinking`/`--mode`/`--label ade.kind=frontier` after `--`; or pass `--reservation ID` to `plan`/`adjust`). `bin/ade-worker-run` atomically claims the slot for one owner-authorized launch under the ledger lock (rejecting foreign holders, concurrent/sequential reuse, non-canonical post-positional flags, and unresolved frontier-capable providers/profiles) and automatically attaches the spawned agent id to the held reservation after `paseo run` returns (emitting `reservationAttached: false` + `reservationAttachError` if the held claim was lost while preserving `agentId`). Archive/close the finished frontier worker when
 running `route_agent.py release ID` (`release ID --unused` if the launch never happened; `renew ID --ttl SECONDS` **before** `until`
 when a run will outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). `route_agent.py ls --pool POOL --json`
 surfaces both active reservations and any unreserved live Paseo frontier consumers (`state: "unreserved"`). Non-frontier kinds still rely on

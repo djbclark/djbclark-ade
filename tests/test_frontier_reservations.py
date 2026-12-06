@@ -888,3 +888,216 @@ def test_malformed_paseo_census_payload_fails_closed(cli, tmp_path, monkeypatch)
         assert rc == 75 and "census unreadable, failing closed" in err, name
         rc, _, err = cli("ls", "--json")
         assert rc == 1 and "census unreadable, failing closed" in err, name
+
+
+# -- Round-1 adversary regression tests (PR #1350: HIGH-1, MEDIUM-1..5, LOW-6) --------------------------------------
+
+def test_single_held_row_credits_at_most_one_live_frontier_consumer_and_counts_excess_as_unreserved(cli, monkeypatch):
+    """HIGH-1: manual attach / reserve --consumer adding multiple live IDs to 1 held row credits only 1; excess is unreserved."""
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
+    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
+            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+        cli.state["quota"] = dict(IDLE, claude={"remaining": 90.0, "sublimits": {"fable": 80.0}, "age_s": 5.0, "age_own": True})
+        rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "A",
+                         "--consumer", "fable-1", "--consumer", "fable-2", "--estimate", "8", "--json")
+        assert rc == 0
+        cli.set_agents([
+            {"id": "fable-1", "provider": "claude/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
+            {"id": "fable-2", "provider": "claude/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
+        ])
+        # 1 held slot + 1 excess unreserved live agent = 2 >= cap 2 -> next reserve refused!
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "B", "--estimate", "8")
+        assert rc == 75 and "fable-2" in err and "unreserved" in err
+        ls_rows = json.loads(cli("ls", "--pool", "claude", "--json")[1])
+        assert [(x["state"], x["id"]) for x in ls_rows] == [("held", json.loads(out)["id"]), ("unreserved", "fable-2")]
+
+
+def test_claim_launch_is_atomic_across_processes_and_enforces_owner_and_single_use(path, tmp_path):
+    """HIGH-1: atomic claim_launch under flock allows exactly 1 winner, enforces holder & pool, unclaim frees on definite fail."""
+    row = take(path, pool="codex", holder="LEAD-A", now=T0)
+    with pytest.raises(led.Refused, match="held by 'LEAD-A'"):
+        led.claim_launch(row["id"], claim_token="tok-bad", allowed_holders={"LEAD-B"}, peers={"codex"}, now=T0 + 1, path=path)
+    with pytest.raises(led.Refused, match="is for pool 'codex'"):
+        led.claim_launch(row["id"], claim_token="tok-bad", allowed_holders={"LEAD-A"}, peers={"claude"}, now=T0 + 1, path=path)
+
+    script = tmp_path / "claim_racer.py"
+    script.write_text(textwrap.dedent(f"""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, {str(ROOT / "bin")!r})
+        import ade_frontier_reservations as led
+        go = Path(sys.argv[2])
+        while not go.exists():
+            pass
+        try:
+            led.claim_launch(sys.argv[3], claim_token=sys.argv[1], allowed_holders={{"LEAD-A"}},
+                             peers={{"codex"}}, now={T0 + 5!r}, path=Path(sys.argv[4]))
+        except led.Refused:
+            sys.exit(3)
+        except Exception as exc:
+            print(exc, file=sys.stderr); sys.exit(1)
+        """))
+    go = tmp_path / "go-claim"
+    procs = [subprocess.Popen([sys.executable, "-I", str(script), f"tok-{i}", str(go), row["id"], str(path)],
+                              stderr=subprocess.PIPE, text=True) for i in range(4)]
+    time.sleep(0.8)
+    go.touch()
+    codes = [p.wait(timeout=60) for p in procs]
+    assert sorted(codes) == [0, 3, 3, 3], [p.stderr.read() for p in procs]
+    claimed = led.read_rows(path)[0]
+    tok = claimed["launch_claim"]
+    assert isinstance(tok, str) and tok.startswith("tok-")
+    # unclaim_launch releases on definite pre-spawn failure so another launch can claim
+    assert led.unclaim_launch(row["id"], claim_token="wrong-tok", now=T0 + 6, path=path) is False
+    assert led.unclaim_launch(row["id"], claim_token=tok, now=T0 + 6, path=path) is True
+    assert "launch_claim" not in led.read_rows(path)[0]
+    led.claim_launch(row["id"], claim_token="tok-final", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 7, path=path)
+    assert led.attach(row["id"], ["agent-1"], claim_token="wrong-tok", now=T0 + 8, path=path) is None
+    got = led.attach(row["id"], ["agent-1"], claim_token="tok-final", now=T0 + 8, path=path)
+    assert got is not None and got["consumers"] == ["agent-1"]
+    with pytest.raises(led.Refused, match="already claimed/assigned"):
+        led.claim_launch(row["id"], claim_token="tok-second", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 9, path=path)
+
+
+@pytest.mark.parametrize("bad_row", [
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archived": "no"},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "not-a-timestamp"},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "2026-12-06T00:00:00"},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": ""},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": 123},
+    {"id": "a1", "provider": None, "status": "running"},
+    {"id": "a1", "provider": 42, "status": "running"},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "model": 99, "status": "running"},
+    {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": ["ade.kind=frontier"]},
+    {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": {"ade.kind": 1}},
+])
+def test_malformed_census_field_types_fail_closed_before_exclusion(cli, bad_row):
+    """MEDIUM-1: invalid archived/archivedAt/status/provider/model/labels fail closed instead of being excluded."""
+    cli.set_agents([bad_row])
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "census unreadable, failing closed" in err, bad_row
+    rc, out, _ = cli("plan", "--kinds", "frontier,code", "--json")
+    slices = json.loads(out)["slices"]
+    assert slices[0]["service"] is None and "census unreadable, failing closed" in slices[0]["why"]
+    assert slices[1]["service"] is not None
+    rc, _, err = cli("ls", "--json")
+    assert rc == 1 and "census unreadable, failing closed" in err
+
+
+@pytest.mark.parametrize("agent_row", [
+    {"id": "u1", "provider": "codex", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u2", "provider": "claude", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u3", "provider": "claude-pro/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u4", "provider": "claude-pro", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u5", "provider": "unknown-prov/gpt-6.2-astra", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u6", "provider": "unknown-prov/foo", "status": "running", "archivedAt": None, "labels": {"ade.kind": "frontier"}},
+])
+def test_unset_models_and_named_provider_profiles_fail_closed_in_census(cli, agent_row):
+    """MEDIUM-2: unset models on frontier-capable providers and unmapped frontier profiles fail closed in census."""
+    cli.set_agents([agent_row])
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "census unreadable, failing closed" in err, agent_row
+    rc, _, err = cli("ls", "--json")
+    assert rc == 1 and "census unreadable, failing closed" in err, agent_row
+
+
+def test_explicit_non_frontier_model_on_named_profile_is_allowed_in_census(cli):
+    """MEDIUM-2 positive control: claude-pro running an explicit non-frontier model is non-frontier."""
+    cli.set_agents([
+        {"id": "pro-sonnet", "provider": "claude-pro/claude-sonnet-5-5", "status": "running",
+         "archivedAt": None, "labels": {"ade.kind": "code"}},
+    ])
+    assert json.loads(cli("ls", "--json")[1]) == []
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 0
+
+
+def test_pruned_release_watermark_blocks_inflight_caller_with_older_or_unverified_reading(cli, path, monkeypatch):
+    """MEDIUM-3: pruning a reconciled+timed-out settling row records a per-pool watermark that blocks older readers."""
+    clock = {"t": T0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    led.release(row["id"], now=T0 + 100, path=path)
+    past = T0 + 100 + led.SETTLE_MAX_S + 10
+    clock["t"] = past
+
+    # Caller B has a fresh post-release reading -> prunes codex row while reserving claude, recording codex watermark = T0 + 100
+    led.reserve(pool="claude", holder="B", peers=set(), cap=1, estimate_pct=8.0, now=past,
+                reading_at=lambda r: T0 + 200, path=path)
+    rows_after, wm = led.read_state(path)
+    assert [x["pool"] for x in rows_after] == ["claude"] and wm == {"codex": T0 + 100}
+
+    # In-flight Caller A still holds a PRE-release codex reading (age_s=2500 -> captured before T0+100)
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 2500.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 5.0, "age_own": True})
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "watermark" in err and "aiuse --available --live" in err
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--exclude", "claude", "--exclude-pool", "antigravity-neon",
+                     "--exclude-pool", "cursor-grok", "--json")
+    sl = json.loads(out)["slices"][0]
+    assert sl["service"] is None and "watermark" in sl["why"] and "aiuse --available --live" in sl["why"]
+
+    # Once Caller A refreshes codex quota (age_s=5 -> captured after T0+100), reserve and plan succeed!
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 5.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 5.0, "age_own": True})
+    assert cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")[0] == 0
+
+
+def test_reserve_rechecks_settlement_deadline_against_post_census_clock(path, monkeypatch):
+    """MEDIUM-3: a settling row crossing settle_until DURING the census callback still fails admission closed."""
+    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    rel = led.release(row["id"], now=T0 + 100, path=path)
+    clock = {"t": rel["settle_until"] - 1.0}  # 1 s before timeout at lock acquisition
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+
+    def slow_census(keep):
+        clock["t"] = rel["settle_until"] + 2.0  # crosses settlement deadline during census!
+        return []
+
+    with pytest.raises(led.Refused, match=rf"timed out.*{row['id']}"):
+        led.reserve(pool="codex", holder="B", peers=set(), cap=1, estimate_pct=20.0,
+                    unreserved=slow_census, reading_at=None, path=path)
+    assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
+
+
+def test_canned_paseo_ls_json_fails_closed_against_production_ledger(cli, tmp_path, monkeypatch):
+    """MEDIUM-4: ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the live census when using the production ledger."""
+    empty = tmp_path / "empty-ls.json"
+    empty.write_text("[]")
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", str(empty))
+    for ledger_val in (None, str(led.DEFAULT_LEDGER_PATH)):
+        if ledger_val is None:
+            monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+        else:
+            monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", ledger_val)
+        rows, why = r._read_live_paseo_rows()
+        assert rows is None and "production frontier ledger" in why
+
+
+def test_attach_refuses_settling_row(cli, path):
+    """MEDIUM-5: attach requires active held state and refuses a released settling row (CLI exit 66)."""
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")
+    assert rc == 0
+    rid = json.loads(out)["id"]
+    assert cli("release", rid)[0] == 0
+    rc, _, err = cli("attach", rid, "--consumer", "late-agent")
+    assert rc == 66 and "held" in err
+    assert led.read_rows(path)[0]["consumers"] == []
+
+
+def test_frontier_plan_dispatch_includes_reservation_placeholder_before_separator(cli, monkeypatch):
+    """LOW-6: placed frontier Choice.dispatch includes `--reservation '<reservation>'` before `--`, cleared by --reservation ID."""
+    lead = "8cd86203-d33b-49db-abde-9baba52bcf61"
+    monkeypatch.setenv("PASEO_AGENT_ID", lead)
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--lead", lead, "--slice", "rev1", "--cwd", "/repo", "--json")
+    assert rc == 0
+    sl = json.loads(out)["slices"][0]
+    assert "--reservation '<reservation>' -- --provider " in sl["dispatch"]
+    assert any("no --reservation" in w for w in sl["dispatch_warnings"])
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--lead", lead, "--slice", "rev1", "--cwd", "/repo",
+                     "--reservation", "fr-bound-9", "--json")
+    assert rc == 0
+    sl2 = json.loads(out)["slices"][0]
+    assert "--reservation fr-bound-9 -- --provider " in sl2["dispatch"]
+    assert sl2["dispatch_warnings"] == []
