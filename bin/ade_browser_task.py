@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,9 +29,11 @@ if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
 TASK_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 FRONTMATTER_BOUNDARY = "---"
+RELAY_VIAS = ("auto", "peer-link", "coding-bot")
 
 # Never ship or run a template that widens access (S7 §4).
 WIDEN_TASK_IDS: frozenset[str] = frozenset(
@@ -46,8 +49,61 @@ WIDEN_TASK_IDS: frozenset[str] = frozenset(
 SECRET_ARGV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"),
     re.compile(r"-----BEGIN"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
     re.compile(r"(?i)^--?(?:private[-_]?key|pem|client[-_]?secret|token|password)(=|$)"),
 )
+
+SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"glpat-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"npm_[A-Za-z0-9]{20,}"),
+    re.compile(r"pypi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"ya29\.[A-Za-z0-9_-]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"),
+    re.compile(r"(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,})"),
+)
+_SKIP_SHARED_SECRET_LABELS = frozenset({"email address", "phone number", "UUID", "long numeric id", "literal home path"})
+# Exact peer-link delivery receipt emitted at peer_mail.py:1739:
+# "delivered to <to>'s mailbox: <file> (id <label>-<12 hex>)"
+PEER_LINK_RECEIPT_RE = re.compile(
+    r"^delivered to [^\s']+'s mailbox: \S+ \(id ([A-Za-z0-9._-]+-[0-9a-f]{12})\)\s*$",
+    re.MULTILINE,
+)
+# Confirmed pre-delivery refusal markers from peer-link (before deliver() runs).
+_PEER_LINK_PRE_DELIVERY_RE = re.compile(
+    r"(?:^usage:\s|peer_mail: message is over \d+ bytes; not sent|no comm dir|refusing to|unknown role)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _load_shared_secret_patterns() -> tuple[re.Pattern[str], ...]:
+    """Load shared credential patterns from bin/ade-template-check when available (floor always applies)."""
+    try:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        path = str(BIN / "ade-template-check")
+        spec = spec_from_loader("ade_template_check_browser", SourceFileLoader("ade_template_check_browser", path))
+        if spec is None or spec.loader is None:
+            return ()
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return tuple(rx for label, rx in mod.PATTERNS if label not in _SKIP_SHARED_SECRET_LABELS)
+    except Exception:  # noqa: BLE001 — floor patterns always stay active
+        return ()
+
+
+_SHARED_SECRET_PATTERNS = _load_shared_secret_patterns()
 
 SECRET_FLAGS: frozenset[str] = frozenset(
     {
@@ -102,11 +158,14 @@ class Rendered:
 
 @dataclass(frozen=True)
 class RelayResult:
-    status: str  # sent | unsent | dry-run
+    status: str  # sent | unsent | dry-run | stored-unnotified | unknown
     task_id: str
     detail: str
     coding_bot: str | None = None
     prompt: str | None = None
+    transport: str | None = None
+    peer_link: str | None = None
+    message_id: str | None = None
 
 
 def repo_root_from_here() -> Path:
@@ -370,6 +429,18 @@ def find_coding_bot(path_env: str | None = None) -> str | None:
     return found
 
 
+def find_peer_link(path_env: str | None = None) -> str | None:
+    """Return absolute path to ``peer-link`` if present on PATH."""
+    env = os.environ if path_env is None else {"PATH": path_env}
+    return shutil.which("peer-link", path=env.get("PATH"))
+
+
+def validate_role(value: str, *, kind: str) -> str:
+    if not isinstance(value, str) or not ROLE_RE.fullmatch(value):
+        raise BrowserTaskError(f"{kind} role must match {ROLE_RE.pattern}: {value!r}")
+    return value
+
+
 def _default_runner(
     argv: list[str], *, input_text: str | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -383,21 +454,201 @@ def _default_runner(
     )
 
 
+def refuse_secret_body(body: str) -> None:
+    """Refuse rendered prompt text carrying secret material before any transport write."""
+    for pat in (*SECRET_BODY_PATTERNS, *_SHARED_SECRET_PATTERNS):
+        if pat.search(body):
+            raise BrowserTaskError(
+                "refusing to relay prompt containing secret material (never persist credentials in transport)"
+            )
+
+
+def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
+    for stream in (stdout, stderr):
+        m = PEER_LINK_RECEIPT_RE.search(stream or "")
+        if m:
+            return m.group(1)
+    return None
+
+
+def _relay_via_peer_link(
+    rendered: Rendered,
+    *,
+    dry_run: bool,
+    pl_bin: str,
+    comm: str,
+    sender_role: str,
+    target_role: str,
+    publish: bool,
+    runner: Runner | None,
+) -> RelayResult:
+    refuse_secret_body(rendered.text)
+    if dry_run:
+        return RelayResult(
+            status="dry-run",
+            task_id=rendered.task_id,
+            detail=(
+                f"would relay via peer-link ({sender_role} -> {target_role}, comm={comm}); no send"
+            ),
+            prompt=rendered.text,
+            transport="peer-link",
+            peer_link=pl_bin,
+        )
+    run = runner or _default_runner
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ade-browser-task-"))
+    try:
+        os.chmod(tmp_dir, 0o700)
+        body_path = tmp_dir / "prompt.md"
+        fd = os.open(str(body_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.chmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(rendered.text)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        argv = [
+            pl_bin,
+            "--comm",
+            comm,
+            "--from",
+            sender_role,
+            "send",
+            "--to",
+            target_role,
+            "--subject",
+            f"browser-task: {rendered.task_id}",
+            "--file",
+            str(body_path),
+        ]
+        if publish:
+            argv.append("--publish")
+        try:
+            proc = run(argv)
+        except subprocess.TimeoutExpired:
+            return RelayResult(
+                status="unknown",
+                task_id=rendered.task_id,
+                detail=(
+                    "peer-link send timed out; mailbox delivery state is unknown "
+                    "(inspect mailbox before retrying; do not duplicate via manual paste)"
+                ),
+                prompt=None,
+                transport="peer-link",
+                peer_link=pl_bin,
+            )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    msg_id = _extract_peer_link_msg_id(proc.stdout or "", proc.stderr or "")
+    if proc.returncode == 0:
+        return RelayResult(
+            status="sent",
+            task_id=rendered.task_id,
+            detail=(
+                f"peer-link send exited 0 ({sender_role} -> {target_role}); a send proves "
+                "neither completion nor the setting (verify the artifact; bot reply is outside data)"
+            ),
+            prompt=None,
+            transport="peer-link",
+            peer_link=pl_bin,
+            message_id=msg_id,
+        )
+    err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
+    if msg_id is not None or proc.returncode == 1:
+        # Either the delivery receipt was emitted (including exit 2 after storage on --publish lock error)
+        # or peer-link exited 1 after writing the durable Maildir entry.
+        return RelayResult(
+            status="stored-unnotified",
+            task_id=rendered.task_id,
+            detail=(
+                f"peer-link exited {proc.returncode} after storing mailbox entry ({err}); "
+                "publish or wake did not complete (sync/inspect mailbox; do not duplicate via manual paste)"
+            ),
+            prompt=None,
+            transport="peer-link",
+            peer_link=pl_bin,
+            message_id=msg_id,
+        )
+    if proc.returncode == 2 and _PEER_LINK_PRE_DELIVERY_RE.search(proc.stderr or ""):
+        return RelayResult(
+            status="unsent",
+            task_id=rendered.task_id,
+            detail=f"peer-link refused request before delivery ({err}); prompt unsent",
+            prompt=rendered.text,
+            transport="peer-link",
+            peer_link=pl_bin,
+        )
+    return RelayResult(
+        status="unknown",
+        task_id=rendered.task_id,
+        detail=(
+            f"peer-link exited {proc.returncode} ({err}); mailbox delivery state is unknown "
+            "(inspect mailbox before retrying; do not duplicate via manual paste)"
+        ),
+        prompt=None,
+        transport="peer-link",
+        peer_link=pl_bin,
+        message_id=msg_id,
+    )
+
+
 def relay_task(
     rendered: Rendered,
     *,
     dry_run: bool = False,
     coding_bot: str | None = None,
     runner: Runner | None = None,
+    via: str = "auto",
+    peer_link: str | None = None,
+    peer_link_comm: str | None = None,
+    peer_link_from: str = "claude",
+    peer_link_to: str = "coding",
+    publish: bool = False,
 ) -> RelayResult:
-    """Relay a rendered prompt.
+    """Relay a rendered prompt via ``peer-link`` (when configured) or ``coding-bot ask``.
 
-    - ``dry_run``: print-only; status ``dry-run`` (just recipe default).
-    - coding-bot present: ``coding-bot ask`` with the prompt on stdin; status
-      ``sent`` only means the ask subprocess exited 0 — never that the setting
-      changed (S7 §3).
-    - otherwise: status ``unsent`` with the prompt for operator paste.
+    - ``via="peer-link"`` requires ``peer-link`` on PATH (or passed explicitly) AND an explicit
+      comm dir (``peer_link_comm`` or ``$PEER_LINK_COMM``); fails closed to ``unsent`` otherwise.
+    - ``via="auto"`` prefers ``peer-link`` when both binary and comm dir are configured, else
+      falls back to ``coding-bot ask``, else ``unsent`` with the prompt for operator paste.
+    - ``dry_run``: print-only; status ``dry-run`` (never invokes a subprocess).
     """
+    if via not in RELAY_VIAS:
+        raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {via!r}")
+    refuse_secret_body(rendered.text)
+    sender_role = validate_role(peer_link_from, kind="peer-link-from")
+    target_role = validate_role(peer_link_to, kind="peer-link-to")
+
+    if via in ("auto", "peer-link"):
+        pl_bin = peer_link if peer_link is not None else find_peer_link()
+        comm = peer_link_comm if peer_link_comm is not None else os.environ.get("PEER_LINK_COMM")
+        comm = comm.strip() if isinstance(comm, str) else ""
+        if pl_bin and comm:
+            return _relay_via_peer_link(
+                rendered,
+                dry_run=dry_run,
+                pl_bin=pl_bin,
+                comm=comm,
+                sender_role=sender_role,
+                target_role=target_role,
+                publish=publish,
+                runner=runner,
+            )
+        if via == "peer-link":
+            missing = "peer-link binary on PATH" if not pl_bin else "--peer-link-comm / PEER_LINK_COMM"
+            return RelayResult(
+                status="unsent",
+                task_id=rendered.task_id,
+                detail=(
+                    f"peer-link not configured (missing {missing}); prompt below for operator paste; "
+                    "never claim sent"
+                ),
+                prompt=rendered.text,
+                transport="peer-link",
+                peer_link=pl_bin,
+            )
+
     if dry_run:
         return RelayResult(
             status="dry-run",
@@ -405,6 +656,7 @@ def relay_task(
             detail="would relay via coding-bot ask when available; no send",
             coding_bot=coding_bot or find_coding_bot(),
             prompt=rendered.text,
+            transport="coding-bot",
         )
     bot = coding_bot if coding_bot is not None else find_coding_bot()
     if not bot:
@@ -412,7 +664,7 @@ def relay_task(
             status="unsent",
             task_id=rendered.task_id,
             detail=(
-                "coding-bot not on PATH; prompt below for operator paste "
+                "coding-bot not on PATH and peer-link comm not configured; prompt below for operator paste "
                 "(skills/tell-coding-bot); never claim sent"
             ),
             coding_bot=None,
@@ -429,6 +681,7 @@ def relay_task(
             detail=f"coding-bot ask failed ({err}); prompt unsent",
             coding_bot=bot,
             prompt=rendered.text,
+            transport="coding-bot",
         )
     return RelayResult(
         status="sent",
@@ -439,6 +692,7 @@ def relay_task(
         ),
         coding_bot=bot,
         prompt=None,
+        transport="coding-bot",
     )
 
 
@@ -468,7 +722,12 @@ def relay_payload(result: RelayResult) -> dict[str, Any]:
         "task_id": result.task_id,
         "detail": result.detail,
         "coding_bot": result.coding_bot,
+        "transport": result.transport,
     }
+    if result.peer_link is not None:
+        out["peer_link"] = result.peer_link
+    if result.message_id is not None:
+        out["message_id"] = result.message_id
     if result.prompt is not None:
         out["prompt"] = result.prompt
     return out
