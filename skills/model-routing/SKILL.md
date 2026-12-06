@@ -146,8 +146,9 @@ D5. **Quota fit uses `[dispatch.estimate_floor]` (and repo overrides for tendcf 
 `pool_fits` refuse a slice that does not fit the **current** remaining reading. A plan alone does not know what a sibling lead
 launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, updated 2026-12-06
 for Issue #1348; `docs/gates.md` section D):
-`plan` and `adjust` subtract other holders' live reservations, all unreconciled `settling` rows, and any unreserved live Paseo
-frontier consumers from pool headroom and from the per-wave cap (failing closed if the ledger or Paseo census is unreadable, or
+`plan` and `adjust` subtract other holders' `held` reservations (plus any pending-launch-claim rows), all unreconciled
+`settling` rows, and any unreserved live Paseo frontier consumers from pool headroom, and count only `held` reservations
+and unreserved live Paseo frontier consumers against the per-wave cap (failing closed if the ledger or Paseo census is unreadable, or
 if an unreconciled `settling` row aged past 30 minutes without a post-release pool reading — refresh via `aiuse --available --live`);
 `reserve` takes the slot atomically under the same checks; `release` frees the slot into `settling` until a post-release reading
 arrives. Before EVERY frontier launch (cross-family review included):

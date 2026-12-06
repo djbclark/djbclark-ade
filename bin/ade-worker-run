@@ -148,7 +148,16 @@ def child_env() -> dict[str, str]:
 def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str, str]:
     """One paseo call, argv list, stdout and stderr read back from files (never a pipe)."""
     paseo_bin = (os.environ.get("ADE_WORKER_RUN_PASEO") or os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
-    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+    try:
+        out_ctx = tempfile.TemporaryFile("w+")
+        try:
+            err_ctx = tempfile.TemporaryFile("w+")
+        except OSError:
+            out_ctx.close()
+            raise
+    except OSError as exc:
+        raise PreExecRefused(f"could not allocate output files before starting {paseo_bin}: {exc}") from exc
+    with out_ctx as out, err_ctx as err:
         try:
             rc = subprocess.run([paseo_bin, *args], env=child_env(), stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=err, timeout=timeout, check=False).returncode
@@ -1511,15 +1520,28 @@ class FrontierPlan(NamedTuple):
     hint: str
 
 
+def _check_frontier_ledger_isolation(led) -> None:
+    """Refuse an isolated non-default ADE_FRONTIER_RESERVATIONS ledger unless ADE_WORKER_RUN_PASEO is explicitly set (MEDIUM-4).
+
+    Prevents a test ledger (which may have been admitted against canned census data) from authorizing a real live Paseo launch.
+    """
+    if led.is_isolated_ledger() and not (os.environ.get("ADE_WORKER_RUN_PASEO") or "").strip():
+        raise Refused(
+            "refusing frontier launch with isolated ADE_FRONTIER_RESERVATIONS against the live Paseo daemon "
+            "(unset ADE_FRONTIER_RESERVATIONS, or set ADE_WORKER_RUN_PASEO to an isolated test launcher)"
+        )
+
+
 def plan_frontier_reservation(
     options: list[tuple[str, str]], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
 ) -> FrontierPlan | None:
-    """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2, LOW-7).
+    """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2, MEDIUM-4, LOW-7).
 
     Returns a `FrontierPlan` (to be atomically claimed right before `paseo run`) when this launch requires or binds a
     reservation, or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on
     indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like claude-pro/fable),
-    missing/unknown/expired/non-held/wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
+    an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/wrong-holder/wrong-pool/
+    already-claimed reservations, or an unreadable ledger.
     """
     is_frontier_kind, provider_spec, model_spec = _frontier_info_from_options(options)
     rid = (reservation_id or "").strip() or None
@@ -1537,6 +1559,7 @@ def plan_frontier_reservation(
         raise Refused(f"cannot verify frontier launch ({cls_err}); {hint}")
     if verdict == "non_frontier" and rid is None:
         return None
+    _check_frontier_ledger_isolation(led)
     check_pool = target_pool
     if check_pool is None and (provider_spec or model_spec):
         base_prov, mod = ra._split_provider_model(provider_spec, model_spec)
@@ -1578,8 +1601,9 @@ def plan_frontier_reservation(
 
 
 def claim_frontier_slot(plan: FrontierPlan) -> str:
-    """Atomically claim `plan.reservation_id` under the ledger lock right before spawning `paseo run` (HIGH-1)."""
+    """Atomically claim `plan.reservation_id` under the ledger lock right before spawning `paseo run` (HIGH-1, MEDIUM-4)."""
     led, _ = _frontier_modules()
+    _check_frontier_ledger_isolation(led)
     token = str(uuid.uuid4())
     try:
         led.claim_launch(
@@ -1858,9 +1882,8 @@ def launch(opts, rest: list[str]) -> int:
         if rc != 0:
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
-            drop_stub()  # rc != 0: no agent was created, so no worker holds this path
-            if frontier_plan is not None:
-                release_frontier_claim(frontier_plan, frontier_claim_token)
+            # Do NOT drop_stub() or unclaim_launch() on a nonzero paseo run exit: a CLI failure, timeout,
+            # or interrupt after daemon handoff does not prove no worker was created (HIGH-2).
             raise Refused(f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}")
         try:
             result = json.loads(out)

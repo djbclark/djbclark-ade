@@ -414,12 +414,13 @@ def adjust(router: Any, kinds: list[str], *, quota: dict[str, Any], age: float |
         if _names_never(never, s, "") or any(_names_never(never, s, m.split()[0])
                                              for m in s.models.values() if m.split())}
     refusals: list[str | None] = []
+    effective_plan_now = time.time() if plan_now is None else plan_now
     planned = router.plan(kinds, quota=quota, min_headroom=min_headroom, exclude=skip, repo=repo,
                           kind_exclude=kind_exclude, reject=lambda k, c: _refusal(router, k, c, cfg),
                           refusals=refusals, scope_repo=scope_repo, reservations=reservations,
                           reservation_error=reservation_error, holder=holder,
                           unreserved_consumers=unreserved_consumers, census_error=census_error,
-                          stale_watermarks=stale_watermarks, now=plan_now)
+                          stale_watermarks=stale_watermarks, now=effective_plan_now)
     rows: list[tuple[str, Any, str | None]] = []
     seen: set[str] = set()
     switched_from: dict[str, str] = {}                          # state keys whose switch event carries `from`

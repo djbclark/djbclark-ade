@@ -961,15 +961,18 @@ def test_claim_launch_is_atomic_across_processes_and_enforces_owner_and_single_u
 
 
 @pytest.mark.parametrize("bad_row", [
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archived": "no"},
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "not-a-timestamp"},
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "2026-12-06T00:00:00"},
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": ""},
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": 123},
-    {"id": "a1", "provider": None, "status": "running"},
-    {"id": "a1", "provider": 42, "status": "running"},
-    {"id": "a1", "provider": "codex/gpt-6.2-sol", "model": 99, "status": "running"},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archived": "no", "labels": {}},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "not-a-timestamp", "labels": {}},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": "2026-12-06T00:00:00", "labels": {}},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": "", "labels": {}},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "status": 123, "labels": {}},
+    {"id": "a1", "provider": None, "status": "running", "labels": {}},
+    {"id": "a1", "provider": 42, "status": "running", "labels": {}},
+    {"id": "a1", "provider": "codex/gpt-6.2-sol", "model": 99, "status": "running", "labels": {}},
+    {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running"},
+    {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": None},
     {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": ["ade.kind=frontier"]},
+    {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": {"ade.kind": None}},
     {"id": "a1", "provider": "antigravity/gemini-4-neon", "status": "running", "labels": {"ade.kind": 1}},
 ])
 def test_malformed_census_field_types_fail_closed_before_exclusion(cli, bad_row):
@@ -1101,3 +1104,225 @@ def test_frontier_plan_dispatch_includes_reservation_placeholder_before_separato
     sl2 = json.loads(out)["slices"][0]
     assert "--reservation fr-bound-9 -- --provider " in sl2["dispatch"]
     assert sl2["dispatch_warnings"] == []
+
+
+# -- Round-2 adversary & review-bot regression tests ---------------------------------------------------------------
+
+def test_pending_launch_claim_blocks_release_and_survives_ttl_expiry(cli, path, monkeypatch):
+    """Round-2 HIGH-1: pending launch_claim refuses release / release --unused and stays charged past TTL expiry."""
+    clock = {"t": T0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=60.0, now=T0, path=path)
+    led.claim_launch(row["id"], claim_token="tok-1", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 5, path=path)
+
+    # Both release and release --unused must refuse while launch_claim is pending (CLI exit 75)
+    for unused in (False, True):
+        with pytest.raises(led.Refused, match="pending launch claim"):
+            led.release(row["id"], unused=unused, now=T0 + 10, path=path)
+    rc, _, err = cli("release", row["id"])
+    assert rc == 75 and "pending launch claim" in err
+    rc, _, err = cli("release", row["id"], "--unused")
+    assert rc == 75 and "pending launch claim" in err
+    assert led.read_rows(path)[0].get("launch_claim") == "tok-1"
+
+    # Past TTL expiry: row stays held/active and blocks competing reserve AND plan (never silently pruned)
+    past = T0 + 120.0
+    clock["t"] = past
+    assert led.is_held(led.read_rows(path)[0], past) is True
+    assert [x["id"] for x in led.view(now=past, path=path).rows] == [row["id"]]
+    with pytest.raises(led.Refused, match="cap"):
+        led.reserve(pool="codex", holder="LEAD-B", peers=set(), cap=1, estimate_pct=20.0, now=past, path=path)
+    assert [x["id"] for x in led.read_rows(path)] == [row["id"]]
+    # Even same-holder plan sees the pending launch claim as occupied
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--holder", "LEAD-A", "--exclude", "claude",
+                     "--exclude-pool", "antigravity-neon", "--exclude-pool", "cursor-grok", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] is None
+    # Unexpired attach clears launch_claim atomically, after which release works cleanly
+    clock["t"] = T0 + 20.0
+    got = led.attach(row["id"], ["agent-real-1"], claim_token="tok-1", now=T0 + 20.0, path=path)
+    assert got is not None and "launch_claim" not in got and got["consumers"] == ["agent-real-1"]
+    rel = led.release(row["id"], now=T0 + 30.0, path=path)
+    assert rel is not None and rel["state"] == "settling"
+
+
+def test_attach_refuses_tokenless_when_claimed_and_enforces_strict_binding(cli, path):
+    """Round-2 MEDIUM-5: tokenless attach fails on pending launch_claim; token attach rejects competing consumers and clears claim."""
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=600.0, now=T0, path=path)
+    led.claim_launch(row["id"], claim_token="tok-1", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 1, path=path)
+
+    # Tokenless attach (API + CLI) must fail while launch_claim is pending
+    assert led.attach(row["id"], ["rogue-agent"], now=T0 + 2, path=path) is None
+    rc, _, _ = cli("attach", row["id"], "--consumer", "rogue-agent")
+    assert rc == 66
+    saved = led.read_rows(path)[0]
+    assert saved["consumers"] == [] and saved["launch_claim"] == "tok-1"
+
+    # Expired TTL also refuses token-authenticated attach (keeping launch_claim charged instead of reporting covered)
+    assert led.attach(row["id"], ["agent-1"], claim_token="tok-1", now=T0 + 700.0, path=path) is None
+    assert led.read_rows(path)[0]["launch_claim"] == "tok-1"
+
+    # Competing consumer already on row refuses token-authenticated attach
+    raw, wm = led.read_state(path)
+    raw[0]["consumers"] = ["other-agent"]
+    led._write_state(path, raw, wm)
+    assert led.attach(row["id"], ["agent-1"], claim_token="tok-1", now=T0 + 5, path=path) is None
+    assert led.read_rows(path)[0]["launch_claim"] == "tok-1"
+
+    # Clean claimed row: token-authenticated attach binds consumer and atomically clears launch_claim
+    raw[0]["consumers"] = []
+    led._write_state(path, raw, wm)
+    got = led.attach(row["id"], ["agent-1"], claim_token="tok-1", now=T0 + 6, path=path)
+    assert got is not None and got["consumers"] == ["agent-1"] and "launch_claim" not in got
+    assert "launch_claim" not in led.read_rows(path)[0]
+
+
+def test_provider_ancestry_checks_full_profile_before_mcp_strip_and_uses_native_is_default():
+    """Round-2 MEDIUM-2: registered full profile wins over -mcp-* stripping; only native models[].isDefault resolves defaults."""
+    meta = {
+        "codex-mcp-claude": {"extends": "claude"},
+        "claude-mcp-chrome-devtools": {"extends": "claude", "label": "Claude (chrome)"},
+        "claude-mcp-alt": {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": "/tmp/alt"}},
+        "codex": {"defaultModel": "gpt-6.2-sol", "default_model": "gpt-6.2-sol", "model": "gpt-6.2-sol"},
+        "codex-native-sol": {
+            "extends": "codex",
+            "models": [{"id": "gpt-6.2-sol", "label": "Sol", "isDefault": True}],
+        },
+        "codex-native-override": {
+            "extends": "codex",
+            "models": [{"id": "gpt-6.2-sol", "label": "Sol", "isDefault": True}],
+            "additionalModels": [{"id": "gpt-6.2-astra", "label": "Astra", "isDefault": True}],
+        },
+        "codex-ambig": {
+            "extends": "codex",
+            "models": [
+                {"id": "gpt-6.2-sol", "label": "Sol", "isDefault": True},
+                {"id": "gpt-6.2-astra", "label": "Astra", "isDefault": True},
+            ],
+        },
+    }
+    # Full profile checked BEFORE -mcp-* strip: codex-mcp-claude extends claude, NOT codex!
+    stem, root, is_named, dmod = r._resolve_provider_ancestry("codex-mcp-claude", provider_meta=meta)
+    assert (stem, root, is_named, dmod) == ("codex-mcp-claude", "claude", True, "")
+    assert r.classify_frontier_consumer("codex-mcp-claude", provider_meta=meta)[0] == "indeterminate"
+    assert r.classify_frontier_consumer("codex-mcp-claude/gpt-6.2-astra", provider_meta=meta)[0] == "indeterminate"
+    assert r.classify_frontier_consumer("codex-mcp-claude/fable", provider_meta=meta)[0] == "indeterminate"
+
+    # Benign registered -mcp-* matching prefix without account-switching env shares claude pool
+    assert r.classify_frontier_consumer("claude-mcp-chrome-devtools/claude-fable-5-2", provider_meta=meta) == ("frontier", "claude", None)
+    # Account-switching env on -mcp-* fails closed on frontier
+    assert r.classify_frontier_consumer("claude-mcp-alt/claude-fable-5-2", provider_meta=meta)[0] == "indeterminate"
+
+    # Unverified scalar defaultModel/default_model/model keys are IGNORED -> codex unset model fails closed!
+    assert r.classify_frontier_consumer("codex", provider_meta=meta)[0] == "indeterminate"
+    # Native Paseo models[].isDefault works: non-frontier default -> non_frontier; additionalModels override -> frontier/indeterminate
+    assert r.classify_frontier_consumer("codex-native-sol", provider_meta=meta) == ("non_frontier", None, None)
+    assert r.classify_frontier_consumer("codex-native-override", provider_meta=meta)[0] == "indeterminate"
+    assert r.classify_frontier_consumer("codex-ambig", provider_meta=meta)[0] == "indeterminate"
+    # Native models[].isDefault directly on base codex resolves frontier default to codex pool
+    base_meta = {"codex": {"models": [{"id": "gpt-6.2-astra", "label": "Astra", "isDefault": True}]}}
+    assert r.classify_frontier_consumer("codex", provider_meta=base_meta) == ("frontier", "codex", None)
+
+
+def test_adjust_recomputes_clock_after_lock_wait_and_on_lock_busy(cli, path, tmp_path, monkeypatch):
+    """Round-2 MEDIUM-3: adjust samples a fresh clock AFTER acquiring or failing its 30s lock (both branches)."""
+    import route_adjust as ra
+
+    monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(tmp_path / "adj"))
+    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=20.0, now=T0, path=path)
+    rel = led.release(row["id"], now=T0 + 100, path=path)
+    # Before lock wait: 5s before settlement deadline
+    clock = {"t": rel["settle_until"] - 5.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(ra.time, "time", lambda: clock["t"])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 5000.0, "age_own": True})
+
+    # Branch 1: lock acquired after waiting 15s (crosses settle_until during wait) -> codex must be unrouted!
+    @contextlib.contextmanager
+    def slow_lock(_directory):
+        clock["t"] = rel["settle_until"] + 10.0
+        yield
+
+    monkeypatch.setattr(ra, "locked", slow_lock)
+    rc, out, _ = cli("adjust", "--kinds", "frontier", "--exclude", "claude", "--exclude-pool", "antigravity-neon",
+                     "--exclude-pool", "cursor-grok", "--json")
+    assert rc == r.ADJUST_EXIT_REFUSED
+    sl = json.loads(out)["slices"][0]
+    assert sl["service"] is None and "timed out" in sl["why"] and row["id"] in sl["why"]
+
+    # Branch 2: lock busy fallback after 30s timeout (crosses settle_until during wait) -> codex must STILL be unrouted!
+    clock["t"] = rel["settle_until"] - 5.0
+
+    @contextlib.contextmanager
+    def busy_lock(_directory):
+        clock["t"] = rel["settle_until"] + 25.0
+        raise ra.LockBusy("lock busy for 30s")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ra, "locked", busy_lock)
+    rc, out, err = cli("adjust", "--kinds", "frontier", "--exclude", "claude", "--exclude-pool", "antigravity-neon",
+                       "--exclude-pool", "cursor-grok", "--json")
+    assert rc == r.ADJUST_EXIT_REFUSED and "lock busy" in err
+    sl2 = json.loads(out)["slices"][0]
+    assert sl2["service"] is None and "timed out" in sl2["why"] and row["id"] in sl2["why"]
+
+
+def test_paseo_agent_rows_live_census_includes_background_flag(monkeypatch):
+    """CodeRabbit #4816582916: live census passes --background (without -a) so background agents are counted."""
+    monkeypatch.delenv("ROUTE_AGENT_PASEO_LS_JSON", raising=False)
+    r._reset_paseo_cache()
+    seen: list[list[str]] = []
+
+    def fake_paseo_json(cmd):
+        seen.append(list(cmd))
+        return [], "ok"
+
+    monkeypatch.setattr(r, "_paseo_json", fake_paseo_json)
+    rows, why = r.paseo_agent_rows(include_archived=False, bypass_memo=True)
+    assert rows == [] and why == "ok"
+    assert seen == [["ls", "--background", "-g"]]
+    rows2, _ = r.paseo_agent_rows(include_archived=True, bypass_memo=True)
+    assert rows2 == [] and seen[-1] == ["ls", "-a", "-g"]
+
+
+def test_cursor_auto_with_frontier_kind_maps_to_cursor_auto_not_cursor_grok():
+    """CodeRabbit #4816582919: ade.kind=frontier marks cursor/auto as frontier without mischarging cursor-grok."""
+    assert r.classify_frontier_consumer("cursor/auto", kind="frontier") == ("frontier", "cursor-auto", None)
+    assert r.classify_frontier_consumer("cursor/grok-4", kind="frontier") == ("frontier", "cursor-grok", None)
+    assert r.classify_frontier_consumer("cursor/grok-4", kind="code") == ("non_frontier", None, None)
+
+
+def test_unreserved_consumer_uses_ade_repo_floor_override(cli, monkeypatch):
+    """Bugbot #4816568760: unreserved consumers with ade.repo use repo floor override (tendcf=20%, global=60%)."""
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.set_agents([
+        {"id": "astra-tendcf", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None,
+         "labels": {"ade.repo": "tendcf"}},
+        {"id": "astra-global", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None,
+         "labels": {}},
+    ])
+    rows = json.loads(cli("ls", "--pool", "codex", "--json")[1])
+    by_id = {x["id"]: x["estimate_pct"] for x in rows}
+    assert by_id == {"astra-tendcf": 20.0, "astra-global": 60.0}
+
+
+def test_claude_frontier_per_wave_uses_subtracted_headroom(cli, monkeypatch):
+    """CodeRabbit #4816582943: Claude cap-2 check evaluates against subtracted quota headroom, not raw snapshot."""
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1,
+                "frontier1_window_min_left": 30.0, "frontier1_min_left": 15.0}
+    now_iso = r.ade_gates.iso(r.datetime.now(r.UTC))
+    raw_state = {"checked_at": now_iso, "source": "aiuse", "remaining": 35.0, "fable_left": 50.0,
+                 "windows": {"weekly": 35.0}, "unknown": None, "paseo_unknown": None}
+    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
+            mock.patch.object(r, "claude_quota_state", return_value=raw_state):
+        # Raw Claude = 35% (>= 30% -> cap 2), 1 unreserved Fable subtracts 8% -> 27% (< 30% -> cap drops to 1!)
+        cli.state["quota"] = dict(IDLE, claude={"remaining": 35.0, "windows": {"weekly": 35.0},
+                                                "sublimits": {"fable": 50.0}, "age_s": 5.0, "age_own": True})
+        cli.set_agents([
+            {"id": "unres-fable", "provider": "claude/claude-fable-5-2", "status": "running",
+             "archivedAt": None, "labels": {}},
+        ])
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "8")
+        assert rc == 75 and "cap:" in err and "cap 1" in err

@@ -49,7 +49,7 @@ DEFAULT_LEDGER_PATH = Path.home() / ".local/state/djbclark-ade/frontier-reservat
 DEFAULT_TTL_S = 3 * 3600.0                        # one cross-family review fits; `renew` extends a longer one
 MAX_TTL_S = 24 * 3600.0
 SETTLE_MAX_S = 30 * 60.0                          # aiuse refreshes every 15 min; past two cycles unreconciled -> fail admission closed
-LOCK_WAIT_S = 10.0
+LOCK_WAIT_S = 20.0                                # > default ROUTE_AGENT_PASEO_TIMEOUT (15 s) so a slow census inside _locked does not time out concurrent ledger ops
 STATES = ("held", "settling")
 MAX_EPOCH = 1e11                                  # year 5138: anything past it is corrupt, not a timestamp
 Reading = float | Callable[[dict[str, Any]], float | None] | None
@@ -215,8 +215,13 @@ def _locked(path: Path) -> Iterator[None]:
         fh.close()                                  # closing drops the flock
 
 
+def has_pending_launch_claim(row: dict[str, Any]) -> bool:
+    """True when a held row has an unresolved launch in progress (must stay charged across TTL expiry and release)."""
+    return row.get("state") == "held" and bool(row.get("launch_claim"))
+
+
 def is_held(row: dict[str, Any], now: float) -> bool:
-    return row["state"] == "held" and row["until"] > now
+    return row["state"] == "held" and (row["until"] > now or bool(row.get("launch_claim")))
 
 
 def reconciled(row: dict[str, Any], reading_at: Reading) -> bool:
@@ -245,9 +250,10 @@ def timed_out_settling(rows: list[dict[str, Any]], now: float, reading_at: Readi
 
 
 def _keep_on_write(row: dict[str, Any], now: float, reading_at: Reading = None) -> bool:
-    """Pruning invariant for writes: drop expired `held` rows; drop a `settling` row ONLY when BOTH reconciled AND past `settle_until`."""
+    """Pruning invariant for writes: keep `held` rows while unexpired OR while a `launch_claim` is pending; drop a `settling`
+    row ONLY when BOTH reconciled AND past `settle_until`."""
     if row["state"] == "held":
-        return row["until"] > now
+        return row["until"] > now or bool(row.get("launch_claim"))
     if row["state"] == "settling":
         return row["settle_until"] > now or not reconciled(row, reading_at)
     return False
@@ -399,17 +405,17 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
         row = dict(keep[idx])
         if row["state"] != "held":
             raise Refused(f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
-        if not is_held(row, t):
-            raise Refused(f"frontier reservation {rid!r} has expired")
-        if owners is not None and row["holder"] not in owners:
-            raise Refused(f"frontier reservation {rid!r} is held by {row['holder']!r}, not {holder or sorted(owners)!r}")
-        if peers is not None and row["pool"] not in peers:
-            raise Refused(f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {sorted(peers)}")
         if row.get("launch_claim") or row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} is already claimed/assigned "
                 f"(launch_claim={row.get('launch_claim')!r}, consumers={row['consumers']}); reserve a separate slot"
             )
+        if row["until"] <= t:
+            raise Refused(f"frontier reservation {rid!r} has expired")
+        if owners is not None and row["holder"] not in owners:
+            raise Refused(f"frontier reservation {rid!r} is held by {row['holder']!r}, not {holder or sorted(owners)!r}")
+        if peers is not None and row["pool"] not in peers:
+            raise Refused(f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {sorted(peers)}")
         row["launch_claim"] = claim_token
         keep[idx] = row
         _write_state(path, keep, wm)
@@ -466,12 +472,17 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
     """The consumer finished: `held` becomes `settling` (the slot frees, the estimate keeps counting until a reading captured
     after now arrives). Releasing a settling row again changes nothing. `unused=True` (the launch never happened, nothing was
     spent) drops a `held` row outright; a row already released (`settling`: its consumer ran and spent) is left as it is and the
-    result is None, so a mistaken `--unused` cannot hide spend from the estimate. None: no such active reservation."""
+    result is None, so a mistaken `--unused` cannot hide spend from the estimate. Refuses (`Refused`) while a `launch_claim` is
+    pending so an in-progress or unresolved launch cannot lose coverage. None: no such active reservation."""
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
+        if row["state"] == "held" and row.get("launch_claim"):
+            raise Refused(
+                f"frontier reservation {rid!r} has a pending launch claim; "
+                "cannot release while launch is in progress or unresolved"
+            )
         if unused:
             return None if row["state"] == "held" else row      # a settling row already spent: kept (the caller reports None)
         if row["state"] == "held":
-            row.pop("launch_claim", None)
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)
         return row
     got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
@@ -496,17 +507,30 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
            path: Path | None = None) -> dict[str, Any] | None:
     """Record the consumer agent id(s) on an active `held` reservation once they exist.
 
-    Requires `state == "held"` (a released `settling` row is refused so post-release attachment cannot report covered).
-    When `claim_token` is supplied (from `claim_launch`), also requires `row["launch_claim"] == claim_token`.
-    Returns None when not an active held reservation (or holder/claim_token mismatch)."""
+    Requires `state == "held"` and an unexpired TTL (`until > now`; a released `settling` or expired row is refused so
+    post-release/post-expiry attachment cannot report covered).
+    * Tokenless attach (`claim_token is None`) is refused whenever `row.get("launch_claim")` is set, preventing manual
+      attach from racing or competing with a pending automatic launch claim.
+    * Token-authenticated attach (`claim_token is not None`, from `claim_launch`) requires `row["launch_claim"] == claim_token`,
+      requires no competing consumers already bound to the row, binds the authenticated consumer(s), and clears `launch_claim`
+      atomically under the ledger lock.
+    Returns None when refused or not found."""
     clean_consumers = _validate_consumers(consumers)
     attached_ok = {"ok": False}
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
-        if row["state"] != "held" or not is_held(row, t):
+        if row["state"] != "held" or row["until"] <= t:
             return row
-        if claim_token is not None and row.get("launch_claim") != claim_token:
-            return row
+        pending = row.get("launch_claim")
+        if claim_token is None:
+            if pending:
+                return row
+        else:
+            if pending != claim_token:
+                return row
+            if any(c not in clean_consumers for c in row["consumers"]):
+                return row
+            row.pop("launch_claim", None)
         row["consumers"] = sorted(set(row["consumers"]) | set(clean_consumers))
         attached_ok["ok"] = True
         return row

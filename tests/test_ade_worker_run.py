@@ -3184,11 +3184,38 @@ def test_the_values_line_tells_the_worker_to_read_the_reserved_report_first(env)
     assert "/tmp/x/b-report.md" in last and "Read it, then overwrite" not in last  # a labelled path is the brief's own: nothing was created
 
 
-def test_a_launch_that_fails_with_a_nonzero_exit_removes_its_reserved_stub(env):
+def test_a_launch_that_fails_with_a_nonzero_exit_keeps_its_reserved_stub(env):
+    """Round-2 HIGH-2: nonzero paseo run exit does not prove no worker was created, so the stub stays reserved."""
     env.data.update({"run_rc": 1})
     r = env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
     assert r.returncode == 1, r.stderr
-    assert not (env.tmp / "reports" / LEAD / "a-report.md").exists()
+    assert (env.tmp / "reports" / LEAD / "a-report.md").read_text() == "STATUS: working\n"
+
+
+def test_a_pre_exec_launch_failure_removes_its_reserved_stub(env, monkeypatch):
+    """Round-2 HIGH-2: definite pre-exec failure (missing paseo binary / PreExecRefused) removes the stub."""
+    # Pre-create the window and pass --placement lead? Easier: override ADE_WORKER_RUN_PASEO to a wrapper that works
+    # for workspace ls but fails pre-exec? Even simpler: unit-test PreExecRefused via missing binary on first call
+    # is covered when list_windows runs first; verify via launch() with monkeypatched paseo raising PreExecRefused.
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_preexec_t", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ade_worker_run_preexec_t", loader))
+    monkeypatch.syspath_prepend(str(ROOT / "bin"))
+    loader.exec_module(mod)
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+    monkeypatch.setenv("ADE_WORKER_RUN_REPORTS", str(env.tmp / "reports"))
+    monkeypatch.setenv("ADE_WORKER_RUN_WINDOWS", str(env.tmp / "windows.json"))
+    real_paseo = mod.paseo
+
+    def fail_on_run(argv, timeout=None):
+        if argv and argv[0] == "run":
+            raise mod.PreExecRefused("paseo binary missing before exec")
+        return real_paseo(argv, timeout=timeout)
+
+    monkeypatch.setattr(mod, "paseo", fail_on_run)
+    rc = mod.main(["--lead", LEAD, "--slice", "preexec", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", "BRIEF"])
+    assert rc == 1
+    assert not (env.tmp / "reports" / LEAD / "preexec-report.md").exists()
 
 
 @pytest.mark.parametrize("failure", [{"run_out": {"status": "running"}}, {"run_out": {"agentId": "not-a-uuid"}}])
@@ -4223,32 +4250,70 @@ def test_frontier_launch_refuses_foreign_holder_and_blocks_sequential_reuse_of_s
     assert len(calls()) == calls_after_first
 
 
-def test_frontier_launch_unclaims_on_definite_failure_but_persists_claim_on_uncertain_outcome(tmp_path, monkeypatch):
-    """HIGH-1: nonzero paseo exit releases launch_claim for retry; exit 0 with missing agentId preserves claim."""
+def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on_nonzero_or_uncertain_exit(tmp_path, monkeypatch):
+    """Round-2 HIGH-2: only definite pre-exec failures unclaim; nonzero paseo exit and exit 0 w/o agentId keep claim and stub."""
+    import importlib.machinery, importlib.util
+
     ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
     data_path = tmp_path / "data.json"
-    _write_ledger_row(ledger_path, rid="fr-retry", pool="codex", state="held", holder=LEAD)
+    _write_ledger_row(ledger_path, rid="fr-preexec", pool="codex", state="held", holder=LEAD)
 
-    # Definite failure (rc=1): claim is released so retry succeeds
+    # 1. Definite pre-exec failure (PreExecRefused before subprocess.run) unclaims and drops stub so retry succeeds
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_frontier_preexec_t", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ade_worker_run_frontier_preexec_t", loader))
+    monkeypatch.syspath_prepend(str(ROOT / "bin"))
+    loader.exec_module(mod)
+    real_paseo = mod.paseo
+
+    def fail_preexec_on_run(argv, timeout=None):
+        if argv and argv[0] == "run":
+            raise mod.PreExecRefused("execve ENOENT")
+        return real_paseo(argv, timeout=timeout)
+
+    monkeypatch.setattr(mod, "paseo", fail_preexec_on_run)
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev-pre", "--cwd", "/repo", "--reservation", "fr-preexec", "--",
+        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review",
+    ])
+    assert rc == 1
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+    assert not (tmp_path / "reports" / LEAD / "rev-pre-report.md").exists()
+
+    # 2. Nonzero paseo run exit (rc=1): MUST keep launch_claim AND report stub (daemon may have created the worker!)
+    _write_ledger_row(ledger_path, rid="fr-rc1", pool="codex", state="held", holder=LEAD)
     d = json.loads(data_path.read_text())
     d["run_rc"] = 1
     data_path.write_text(json.dumps(d))
-    res_fail = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-retry", "--",
-                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
-    assert res_fail.returncode == 1
-    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+    res_rc1 = run("--lead", LEAD, "--slice", "rev-rc1", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
+                  "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
+    assert res_rc1.returncode == 1
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
+    # Blind retry on the same reservation must be refused
+    res_retry = run("--lead", LEAD, "--slice", "rev-rc1-b", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
+                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
+    assert res_retry.returncode == 1 and "already claimed/assigned" in res_retry.stderr
 
-    # Uncertain outcome (rc=0, no stdout/agentId): pending launch_claim persists, blocking reuse
+    # 3. Uncertain outcome (rc=0, no stdout/agentId): pending launch_claim and stub also persist, blocking reuse
+    _write_ledger_row(ledger_path, rid="fr-rc0", pool="codex", state="held", holder=LEAD)
     d["run_rc"] = 0
     d["run_no_stdout"] = True
     data_path.write_text(json.dumps(d))
-    res_uncertain = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-retry", "--",
+    res_uncertain = run("--lead", LEAD, "--slice", "rev-rc0", "--cwd", "/repo", "--reservation", "fr-rc0", "--",
                         "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_uncertain.returncode == 1 and "no agentId" in res_uncertain.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
-    res_reuse = run("--lead", LEAD, "--slice", "rev2", "--cwd", "/repo", "--reservation", "fr-retry", "--",
-                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
-    assert res_reuse.returncode == 1 and "already claimed/assigned" in res_reuse.stderr
+    assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
+
+
+def test_frontier_launch_refuses_isolated_ledger_without_ade_worker_run_paseo(tmp_path, monkeypatch):
+    """Round-2 MEDIUM-4: isolated ADE_FRONTIER_RESERVATIONS cannot authorize a live Paseo launch when ADE_WORKER_RUN_PASEO is unset."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-iso", pool="codex", state="held", holder=LEAD)
+    monkeypatch.delenv("ADE_WORKER_RUN_PASEO", raising=False)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "isolated ADE_FRONTIER_RESERVATIONS" in res.stderr and calls() == []
 
 
 @pytest.mark.parametrize("extra_flags,rest_args,expect", [
