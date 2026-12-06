@@ -77,6 +77,7 @@ Transport: **stdio** = a child process per client session (`lazy` = wrapped in `
 | `cloudflare` | remote `mcp.cloudflare.com/mcp` (remote:cloudflare) | 0 | oauth | cloudflare |  |  |  | on-demand |
 | `claude-ai-connectors` | remote `claude.ai` (remote:claude.ai) | 0 | oauth | email, gmail, library-docs, context7 |  |  |  |  |
 | `paseo` | injected (daemon:paseo) | daemon | Paseo | agents, workspaces, schedules, browser | (Paseo) | (Paseo) |  |  |
+| `superlogical` | remote `www.superlogical.com/rex/community-mcp` (remote:www.superlogical.com) | 0 | oauth | rex-docs, rex-changelog, rex-discord-threads |  |  |  |  |
 <!-- mcp-registry:end -->
 
 ### 2.2 Registry schema (`config/mcp-registry.toml`, implemented 2026-11-25)
