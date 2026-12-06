@@ -208,3 +208,88 @@ elif "send" in args:
     assert Path(f"{r_done}.ack").exists()
     logged = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert any("--host" in c and "wss://vps-hub.ts.net:7263" in c and "send" in c for c in logged)
+
+
+def test_remote_sync_ssh_transport_quotes_remote_shell_and_blocks_injection(tmp_path: Path) -> None:
+    """Stub ssh joining remote args through `sh -c` proves fetch and mirror-ack quote safely."""
+    pwn = tmp_path / "pwned"
+    # Directory containing shell metacharacters (semicolon, spaces, quotes) that would execute if unquoted!
+    tricky_dir = tmp_path / f"dir; touch {pwn}; x"
+    tricky_dir.mkdir(parents=True)
+    r_rep = tricky_dir / "slice-report.md"
+    r_done = tricky_dir / "slice-report.md.done"
+    r_rep.write_text("# Remote SSH Report\n\nDONE\n", encoding="utf-8")
+    r_done.write_text("DONE\n", encoding="utf-8")
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    l_rep = local_dir / "slice-report.md"
+    l_done = local_dir / "slice-report.md.done"
+    l_ack = local_dir / "slice-report.md.done.ack"
+    l_ack.write_text("acked-over-ssh\n", encoding="utf-8")
+
+    sidecar = local_dir / "slice-report.md.done.remote.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "host": "fake-remote",
+                "ssh_target": "fake-remote",
+                "remote_report_path": str(r_rep),
+                "remote_done_path": str(r_done),
+                "local_report_path": str(l_rep),
+                "local_done_path": str(l_done),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Faithful ssh simulator: joins all args after `-- <host>` with spaces and passes to `/bin/sh -c`!
+    fake_ssh = tmp_path / "fake-ssh"
+    fake_ssh.write_text(
+        """#!/usr/bin/env python3
+import subprocess, sys
+args = sys.argv[1:]
+idx = args.index("--")
+# args[idx+1] is host; args[idx+2:] are joined with spaces by real ssh and handed to remote shell!
+remote_cmd = " ".join(args[idx + 2:])
+r = subprocess.run(["/bin/sh", "-c", remote_cmd])
+sys.exit(r.returncode)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_ssh, 0o755)
+
+    env = {**os.environ, "ADE_REMOTE_SYNC_SSH_BIN": str(fake_ssh)}
+    sync_r = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once", "--expect-local-done", str(l_done)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sync_r.returncode == 0, f"stderr={sync_r.stderr}"
+    assert l_rep.read_text(encoding="utf-8") == "# Remote SSH Report\n\nDONE\n"
+    assert l_done.read_text(encoding="utf-8") == "DONE\n"
+    assert not pwn.exists(), "shell metacharacters in remote path executed!"
+
+    ack_r = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--mirror-ack", str(l_ack)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ack_r.returncode == 0, f"stderr={ack_r.stderr}"
+    assert Path(f"{r_done}.ack").read_text(encoding="utf-8") == "acked-over-ssh\n"
+    assert not pwn.exists(), "shell metacharacters in mirror-ack path executed!"
+
+    # Also verify mismatched --expect-local-done fails with exit 2.
+    bad = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once", "--expect-local-done", str(local_dir / "other.done")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+

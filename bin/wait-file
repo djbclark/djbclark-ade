@@ -51,7 +51,7 @@ if [ -f "$remote_sidecar" ] && [ ! -e "$path" ]; then
   remote_sync="${self_dir}/ade-remote-sync"
   if [ -x "$remote_sync" ]; then
     echo "wait-file: detected remote sidecar $remote_sidecar; syncing up to ${timeout}s" >&2
-    "$remote_sync" --sidecar "$remote_sidecar" --watch --timeout "$timeout"
+    "$remote_sync" --sidecar "$remote_sidecar" --expect-local-done "$path" --watch --timeout "$timeout"
     sync_rc=$?
     if [ "$sync_rc" -ne 0 ]; then
       exit "$sync_rc"

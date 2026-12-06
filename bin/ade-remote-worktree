@@ -118,6 +118,10 @@ def provision_remote_worktree(
     if push_remote_name and not SAFE_NAME_RE.fullmatch(push_remote_name):
         raise ValueError(f"invalid push_remote_name: {push_remote_name!r}")
 
+    if not origin_url or origin_url.strip().startswith("-"):
+        raise ValueError(f"unsafe option-shaped origin_url refused: {origin_url!r}")
+    if push_remote_url and push_remote_url.strip().startswith("-"):
+        raise ValueError(f"unsafe option-shaped push_remote_url refused: {push_remote_url!r}")
     if not allow_any_origin:
         if not is_safe_remote_url(origin_url):
             raise ValueError(f"unsafe origin_url refused: {origin_url!r}")
@@ -145,7 +149,7 @@ def provision_remote_worktree(
     if push_remote_name and push_remote_url and push_remote_name != "origin":
         chk = _git(repo_path, ["remote", "get-url", push_remote_name], timeout=10.0)
         if chk.returncode != 0:
-            add_r = _git(repo_path, ["remote", "add", push_remote_name, push_remote_url], timeout=10.0)
+            add_r = _git(repo_path, ["remote", "add", "--", push_remote_name, push_remote_url], timeout=10.0)
             if add_r.returncode != 0:
                 raise RuntimeError(f"git remote add {push_remote_name} failed: {add_r.stderr.strip()}")
         remotes.append(push_remote_name)
