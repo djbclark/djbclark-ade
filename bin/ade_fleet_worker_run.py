@@ -514,6 +514,17 @@ def launch_remote(
     git_dir = worktree or cwd
     git_meta = verify_git_remote_ready(git_dir)
 
+    sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
+    need_sync_watcher = (
+        (not is_nats_enrolled)
+        and bool(local_report_info)
+        and os.environ.get("ADE_FLEET_NO_SPAWN_SYNC", "").strip() != "1"
+    )
+    if need_sync_watcher and not sync_bin.exists():
+        raise RuntimeError(
+            f"remote launch for non-enrolled lead requires {sync_bin} to sync report/done back; refusing to launch"
+        )
+
     local_server_id = _resolve_local_server_id(fleet_cfg, paseo_json_fn)
     if frontier_plan is not None and (not local_server_id or not target_server_id):
         raise RuntimeError(
@@ -635,9 +646,7 @@ def launch_remote(
             remote_argv += ["--window-middle", window_middle]
         if no_footer:
             remote_argv.append("--no-footer")
-        sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
-        can_sync_wake = (not is_nats_enrolled) and sync_bin.exists()
-        if can_sync_wake:
+        if need_sync_watcher:
             remote_argv.append("--defer-wake-to-sync")
         for m in mcp_list:
             remote_argv += ["--mcp", m]
@@ -711,29 +720,27 @@ def launch_remote(
             f"(sidecar {sidecar_path})\n"
         )
         # Spawn detached ade-remote-sync watcher for non-enrolled leads so report materializes before wake.
-        if not is_nats_enrolled and os.environ.get("ADE_FLEET_NO_SPAWN_SYNC", "").strip() != "1":
-            sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
-            if sync_bin.exists():
-                try:
-                    subprocess.Popen(
-                        [
-                            sys.executable,
-                            str(sync_bin),
-                            "--sidecar",
-                            str(sidecar_path),
-                            "--expect-local-done",
-                            local_done,
-                            "--watch",
-                            "--notify-lead",
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                except OSError as exc:
-                    sys.stderr.write(f"ade-worker-run: warning: could not spawn ade-remote-sync watcher: {exc}\n")
+        if need_sync_watcher:
+            try:
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(sync_bin),
+                        "--sidecar",
+                        str(sidecar_path),
+                        "--expect-local-done",
+                        local_done,
+                        "--watch",
+                        "--notify-lead",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                sys.stderr.write(f"ade-worker-run: warning: could not spawn ade-remote-sync watcher: {exc}\n")
     return 0, out
 
 
