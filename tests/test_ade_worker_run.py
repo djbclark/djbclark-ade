@@ -4287,7 +4287,7 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     res_rc1 = run("--lead", LEAD, "--slice", "rev-rc1", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_rc1.returncode == 1
-    assert "route_agent.py recover fr-rc1" in res_rc1.stderr
+    assert f"route_agent.py recover fr-rc1 --holder {LEAD} --settle" in res_rc1.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
     # Blind retry on the same reservation must be refused
@@ -4362,35 +4362,73 @@ def test_frontier_launch_enforces_full_daemon_isolation_for_isolated_ledger(tmp_
                "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
     assert res4.returncode == 1 and "~/.paseo" in res4.stderr and calls() == []
 
-    # 5. Both isolated -> allowed!
+    # 5. Isolated launcher & PASEO_HOME, but PASEO_HOST or production PASEO_DAEMON_URL/PASEO_TARGET (:7263) -> refused (Round-4 MEDIUM-4)
     monkeypatch.setenv("PASEO_HOME", saved_home)
+    for var, bad_val in (
+        ("PASEO_HOST", "http://127.0.0.1:7263"),
+        ("PASEO_DAEMON_URL", "http://127.0.0.1:7263"),
+        ("PASEO_DAEMON_URL", "http://localhost:7263"),
+        ("PASEO_TARGET", "127.0.0.1:7263"),
+    ):
+        monkeypatch.setenv(var, bad_val)
+        res_bad = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+                      "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+        assert res_bad.returncode == 1 and var in res_bad.stderr and calls() == [], (var, bad_val, res_bad.stderr)
+        monkeypatch.delenv(var, raising=False)
+
+    # 6. Fully isolated (plus optional non-7263 PASEO_DAEMON_URL) -> allowed!
+    monkeypatch.setenv("PASEO_DAEMON_URL", "http://127.0.0.1:19999")
     res5 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
                "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
     assert res5.returncode == 0, res5.stderr
 
 
-@pytest.mark.parametrize("env_flags", [
-    ["--env", "CLAUDE_CONFIG_DIR=/tmp/alt-claude"],
-    ["-e", "CODEX_HOME=/tmp/alt-codex"],
-    ["--env", "GEMINI_CLI_HOME=/tmp/alt-gemini"],
-    ["--env", "ANTHROPIC_API_KEY=sk-test"],
-    ["-e", "OPENAI_API_KEY=sk-test"],
+@pytest.mark.parametrize("env_flags,expect_sub", [
+    (["--env", "CLAUDE_CONFIG_DIR=/tmp/alt-claude"], "billing/backend/account"),
+    (["-e", "CODEX_HOME=/tmp/alt-codex"], "billing/backend/account"),
+    (["--env", "GEMINI_CLI_HOME=/tmp/alt-gemini"], "billing/backend/account"),
+    (["--env", "ANTHROPIC_API_KEY=sk-test"], "billing/backend/account"),
+    (["-e", "OPENAI_API_KEY=sk-test"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_BEDROCK=1"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_VERTEX=1"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_FOUNDRY=1"], "billing/backend/account"),
+    (["--env", "ANTHROPIC_BASE_URL=https://proxy.example"], "billing/backend/account"),
+    (["--env", "OPENAI_BASE_URL=https://proxy.example"], "billing/backend/account"),
+    (["--env", "AWS_PROFILE=prod"], "billing/backend/account"),
+    (["--env", "GOOGLE_CLOUD_PROJECT=my-proj"], "billing/backend/account"),
+    (["--env", "CLOUD_ML_REGION=us-east5"], "billing/backend/account"),
+    (["--env", "FOO=bar"], "non-allowlisted environment override"),
 ])
-def test_frontier_launch_refuses_account_switching_env_overrides(tmp_path, monkeypatch, env_flags):
-    """Round-3 MEDIUM-4: launch-scoped account-switching --env/-e overrides fail closed on frontier launches."""
+def test_frontier_launch_refuses_billing_backend_and_non_allowlisted_env_overrides(tmp_path, monkeypatch, env_flags, expect_sub):
+    """Round-4 MEDIUM-5: billing/backend/account selectors and any non-allowlisted --env/-e fail closed on frontier launches."""
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-env", pool="codex", state="held", holder=LEAD)
     res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env", "--",
               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", *env_flags, "--no-wait", "Review PR")
-    assert res.returncode == 1 and "account-switching environment override" in res.stderr and calls() == []
+    assert res.returncode == 1 and expect_sub in res.stderr and calls() == []
 
 
-def test_frontier_launch_allows_benign_env_overrides(tmp_path, monkeypatch):
-    """Round-3 MEDIUM-4 positive control: benign --env overrides still launch cleanly on frontier reservations."""
+def test_billing_backend_env_refused_before_non_frontier_return_and_malformed_env_never_echoes_secret(tmp_path, monkeypatch):
+    """Round-4 MEDIUM-5 & LOW-8: backend selectors fail before non-frontier return; malformed --env never echoes value."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    # Non-frontier model (would otherwise take early return) still refuses billing backend selectors
+    res_nf = run("--lead", LEAD, "--slice", "c1", "--cwd", "/repo", "--",
+                 "--provider", "claude/claude-sonnet-5-5", "--env", "CLAUDE_CODE_USE_BEDROCK=1", "--no-wait", "Code")
+    assert res_nf.returncode == 1 and "billing/backend/account" in res_nf.stderr and calls() == []
+    # Malformed --env with empty key never echoes the secret value (LOW-8)
+    secret = "SUPER_SECRET_TOKEN_XYZ"
+    res_bad = run("--lead", LEAD, "--slice", "c2", "--cwd", "/repo", "--",
+                  "--provider", "claude/claude-sonnet-5-5", "--env", f"={secret}", "--no-wait", "Code")
+    assert res_bad.returncode == 1 and "missing environment variable name" in res_bad.stderr
+    assert secret not in res_bad.stderr and calls() == []
+
+
+def test_frontier_launch_allows_allowlisted_safe_env_overrides(tmp_path, monkeypatch):
+    """Round-4 MEDIUM-5 positive control: allowlisted safe display/pacing env vars still launch cleanly."""
     ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-env-ok", pool="codex", state="held", holder=LEAD)
     res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env-ok", "--",
-              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--env", "FOO=bar", "--no-wait", "Review PR")
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--env", "NO_COLOR=1", "--no-wait", "Review PR")
     assert res.returncode == 0, res.stderr
 
 

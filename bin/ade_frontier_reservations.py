@@ -74,13 +74,37 @@ def ledger_path() -> Path:
     return DEFAULT_LEDGER_PATH
 
 
+def _canonical_ledger_path(path: Path | None = None) -> Path:
+    """Resolve the single canonical non-symlink ledger path `(parent.resolve() / name)` for read, flock, and replace.
+
+    Refuses any symlink leaf path (`LedgerError`) so a symlink alias can never split the lock and atomic replace from the
+    canonical ledger file (Round-4 HIGH-2)."""
+    raw = ledger_path() if path is None else Path(path).expanduser()
+    try:
+        if raw.is_symlink():
+            raise LedgerError(f"refusing symlink frontier ledger path: {raw}")
+        canon = raw.parent.resolve() / raw.name
+        if canon.is_symlink():
+            raise LedgerError(f"refusing symlink frontier ledger path: {canon}")
+    except OSError as exc:
+        raise LedgerError(f"cannot resolve frontier ledger path {raw}: {exc.__class__.__name__}") from exc
+    return canon
+
+
 def is_isolated_ledger() -> bool:
-    """True only when ADE_FRONTIER_RESERVATIONS is explicitly set to a path distinct from the production ledger."""
+    """True only when ADE_FRONTIER_RESERVATIONS is explicitly set to a non-symlink path distinct from the production ledger."""
     env = (os.environ.get(LEDGER_ENV) or "").strip()
     if not env:
         return False
     try:
-        return ledger_path().resolve() != DEFAULT_LEDGER_PATH.expanduser().resolve()
+        raw = ledger_path()
+        if raw.is_symlink():
+            return False
+        canon = raw.parent.resolve() / raw.name
+        if canon.is_symlink():
+            return False
+        default_canon = DEFAULT_LEDGER_PATH.expanduser().parent.resolve() / DEFAULT_LEDGER_PATH.name
+        return canon != default_canon
     except OSError:
         return False
 
@@ -128,14 +152,20 @@ def _valid_watermarks(x: Any) -> dict[str, float] | None:
 
 
 def read_state(path: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    """`(rows, reconciled_watermarks)` from the ledger. Missing file: `([], {})`. Unparsable/invalid: LedgerError."""
-    path = path or ledger_path()
+    """`(rows, reconciled_watermarks)` from the ledger. Missing file: `([], {})`. Unparsable/invalid/symlink: LedgerError."""
+    canon = _canonical_ledger_path(path)
     try:
-        text = path.read_text()
+        fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return [], {}
+    except OSError as exc:
+        raise LedgerError(f"cannot read {canon}: {exc.__class__.__name__}") from exc
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            text = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
-        raise LedgerError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+        raise LedgerError(f"cannot read {canon}: {exc.__class__.__name__}") from exc
+    path = canon
     try:
         data = json.loads(text)
     except (ValueError, RecursionError) as exc:
@@ -172,6 +202,7 @@ def _validate_consumers(consumers: list[str] | None) -> list[str]:
 
 
 def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, float] | None = None) -> None:
+    canon = _canonical_ledger_path(path)
     if not all(_valid_row(x) for x in rows):
         raise ValueError("refusing to write invalid reservation row")
     payload: dict[str, Any] = {"schema": SCHEMA, "r": rows}
@@ -180,17 +211,19 @@ def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, f
         if clean_wm is None:
             raise ValueError("refusing to write invalid reconciled_at watermarks")
         payload["reconciled_at"] = clean_wm
-    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    tmp = canon.with_name(f"{canon.name}.tmp{os.getpid()}")
     try:
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=1, sort_keys=True))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        if canon.is_symlink():
+            raise LedgerError(f"refusing symlink frontier ledger path: {canon}")
+        os.replace(tmp, canon)
     except OSError as exc:
         with contextlib.suppress(OSError):
             tmp.unlink()
-        raise LedgerError(f"cannot write {path}: {exc.__class__.__name__}") from exc
+        raise LedgerError(f"cannot write {canon}: {exc.__class__.__name__}") from exc
 
 
 def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -199,12 +232,17 @@ def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
 
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
-    """Exclusive flock on `<ledger>.lock`, waiting at most LOCK_WAIT_S (then LedgerError: fail toward not launching)."""
+    """Exclusive flock on `<canonical-ledger>.lock`, waiting at most LOCK_WAIT_S (then LedgerError: fail toward not launching)."""
+    canon = _canonical_ledger_path(path)
+    lock_path = canon.with_name(canon.name + ".lock")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(path.with_name(path.name + ".lock"), "a")
+        canon.parent.mkdir(parents=True, exist_ok=True)
+        if lock_path.is_symlink():
+            raise LedgerError(f"refusing symlink frontier ledger lock: {lock_path}")
+        fd = os.open(lock_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fh = os.fdopen(fd, "a")
     except OSError as exc:
-        raise LedgerError(f"cannot open the ledger lock beside {path}: {exc.__class__.__name__}") from exc
+        raise LedgerError(f"cannot open the ledger lock beside {canon}: {exc.__class__.__name__}") from exc
     try:
         deadline = time.monotonic() + LOCK_WAIT_S
         while True:
@@ -213,7 +251,7 @@ def _locked(path: Path) -> Iterator[None]:
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
-                    raise LedgerError(f"ledger lock busy for {LOCK_WAIT_S:g}s ({path})") from exc
+                    raise LedgerError(f"ledger lock busy for {LOCK_WAIT_S:g}s ({canon})") from exc
                 time.sleep(0.02)
         yield
     finally:
@@ -317,7 +355,7 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
     `cap` may be a callable of the counted rows + unreserved consumers, evaluated inside the lock), refuse when `admit(rows)`
     returns a reason, re-check the settlement deadline against a fresh post-census clock right before committing, else record
     the row and return it. LedgerError: unreadable, unlockable or unwritable ledger, nothing recorded."""
-    path = path or ledger_path()
+    path = _canonical_ledger_path(path)
     if not holder or not pool:
         raise ValueError("pool and holder are required")
     if not isinstance(kind, str) or not kind:
@@ -395,7 +433,7 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
     launches cannot reuse one reservation slot."""
     if not isinstance(claim_token, str) or not claim_token:
         raise ValueError("claim_token must be a non-empty string")
-    path = path or ledger_path()
+    path = _canonical_ledger_path(path)
     owners = set(allowed_holders) if allowed_holders is not None else ({holder} if holder else None)
     with _locked(path):
         t = time.time() if now is None else now
@@ -429,7 +467,7 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
 
 def unclaim_launch(rid: str, *, claim_token: str, now: float | None = None, path: Path | None = None) -> bool:
     """Release a pending `launch_claim` ONLY after a definite pre-spawn launch failure (never on uncertain outcome)."""
-    path = path or ledger_path()
+    path = _canonical_ledger_path(path)
     with _locked(path):
         t = time.time() if now is None else now
         raw_rows, raw_wm = read_state(path)
@@ -452,7 +490,7 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
     """Apply `fn(row, now)` to the active row `rid` under the lock (its result replaces the row; None drops it). Returns the
     resulting row (or the dropped one), None when `rid` is not kept (never recorded or expired/pruned) or `holder` is given and
     is not the row's holder (the optional guard against freeing someone else's slot with a pasted id)."""
-    path = path or ledger_path()
+    path = _canonical_ledger_path(path)
     with _locked(path):
         t = time.time() if now is None else now
         raw_rows, raw_wm = read_state(path)
@@ -477,32 +515,38 @@ def recover_launch(
     *,
     holder: str,
     consumer: str | None = None,
-    no_spawn: bool = False,
+    settle: bool = False,
     verify_consumer: Callable[[dict[str, Any], str], str | None] | None = None,
-    verify_no_spawn: Callable[[dict[str, Any]], str | None] | None = None,
+    verify_no_live_claim: Callable[[dict[str, Any]], str | None] | None = None,
     ttl: float | None = None,
     now: float | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`, Round-3 MEDIUM-2).
+    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`; Round-4 HIGH-1 & MEDIUM-3).
 
-    * `consumer=<agent_id>`: verifies the created consumer via `verify_consumer(row, consumer)` (matching durable
-      `ade.launch_claim` label), binds `consumers=[consumer]`, clears `launch_claim`, and extends `until` if expired
-      so the caller can let it run or run normal `release` (never silently dropping spend).
-    * `no_spawn=True`: requires `verify_no_spawn(row)` to prove via live/full Paseo census that no agent carries
-      `ade.launch_claim=<claim_token>`, then clears `launch_claim` (so `release --unused` works on unexpired rows, or
-      drops an already-expired no-spawn row outright). Fails closed if verification returns an error.
+    * `consumer=<agent_id>`: requires `verify_consumer(row, consumer)` to prove the agent matches `ade.launch_claim`,
+      samples `t_commit` AFTER verification completes, binds `consumers=[consumer]`, clears `launch_claim`, and sets
+      `until = max(row["until"], t_commit + (ttl or DEFAULT_TTL_S))` so the recovered hold is never committed already expired.
+    * `settle=True`: requires `verify_no_live_claim(row)` to prove via live Paseo census that no LIVE agent carries
+      `ade.launch_claim=<claim_token>`, samples `t_commit` AFTER verification completes, clears `launch_claim`, and
+      transitions the row to `settling` (`released_at = t_commit`, `settle_until = t_commit + SETTLE_MAX_S`) so the
+      estimate stays charged until a verified post-release quota reading arrives (NEVER dropped without settling!).
     """
     if not isinstance(holder, str) or not holder.strip():
         raise ValueError("holder is required for launch recovery")
-    if bool(consumer) == bool(no_spawn):
-        raise ValueError("recover_launch requires exactly one of consumer or no_spawn=True")
+    if bool(consumer) == bool(settle):
+        raise ValueError("recover_launch requires exactly one of consumer or settle=True")
     if ttl is not None and not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
-    clean_consumers = _validate_consumers([consumer]) if consumer is not None else []
-    if no_spawn and verify_no_spawn is None:
-        raise ValueError("verify_no_spawn callback is required for no_spawn recovery")
-    path = path or ledger_path()
+    if consumer is not None:
+        if verify_consumer is None:
+            raise ValueError("verify_consumer callback is required for consumer recovery")
+        clean_consumers = _validate_consumers([consumer])
+    else:
+        clean_consumers = []
+        if verify_no_live_claim is None:
+            raise ValueError("verify_no_live_claim callback is required for settle recovery")
+    path = _canonical_ledger_path(path)
     with _locked(path):
         t = time.time() if now is None else now
         raw_rows, raw_wm = read_state(path)
@@ -520,31 +564,28 @@ def recover_launch(
                 raise Refused(
                     f"frontier reservation {rid!r} already has competing consumer(s) {row['consumers']}"
                 )
-            if verify_consumer is not None:
-                err = verify_consumer(dict(row), clean_consumers[0])
-                if err:
-                    raise Refused(err)
+            err = verify_consumer(dict(row), clean_consumers[0])
+            if err:
+                raise Refused(err)
+            t_commit = time.time() if now is None else now
+            ext = DEFAULT_TTL_S if ttl is None else ttl
             row["consumers"] = sorted(set(row["consumers"]) | set(clean_consumers))
             row.pop("launch_claim", None)
-            if row["until"] <= t or ttl is not None:
-                ext = DEFAULT_TTL_S if ttl is None else ttl
-                row["until"] = max(row["until"], t + ext)
+            row["until"] = max(row["until"], t_commit + ext)
             keep[idx] = row
             _write_state(path, keep, wm)
             return row
         if row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}; "
-                "cannot recover with --no-spawn"
+                "cannot recover with --settle (use normal `release`)"
             )
-        err = verify_no_spawn(dict(row))
+        err = verify_no_live_claim(dict(row))
         if err:
             raise Refused(err)
+        t_commit = time.time() if now is None else now
         row.pop("launch_claim", None)
-        if row["until"] <= t:
-            keep.pop(idx)
-            _write_state(path, keep, wm)
-            return {**row, "dropped": True, "recovered": "no_spawn"}
+        row.update(state="settling", released_at=t_commit, settle_until=t_commit + SETTLE_MAX_S)
         keep[idx] = row
         _write_state(path, keep, wm)
         return row

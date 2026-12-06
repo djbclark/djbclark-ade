@@ -1524,18 +1524,52 @@ class FrontierPlan(NamedTuple):
 
 
 DEFAULT_PASEO_HOME = Path.home() / ".paseo"
-ACCOUNT_SWITCH_ENV_KEYS = frozenset({
+DEFAULT_PASEO_PORT = 7263
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Env keys/prefixes that select a billing backend, API endpoint, or account/auth identity.
+# Checked BEFORE early non-frontier classification return so billing/backend selectors cannot bypass review (Round-4 MEDIUM-5).
+BILLING_OR_ACCOUNT_ENV_KEYS = frozenset({
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GEMINI_CLI_HOME",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+    "CLOUD_ML_REGION",
     "XAI_API_KEY",
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
+})
+BILLING_OR_ACCOUNT_ENV_PREFIXES = (
+    "AWS_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CLAUDE_",
+    "CODEX_",
+    "GEMINI_",
+    "VERTEX_",
+    "GOOGLE_CLOUD_",
+)
+# Tiny explicit allowlist of non-billing/non-account env vars allowed via --env/-e on frontier launches (Round-4 MEDIUM-5).
+FRONTIER_SAFE_ENV_KEYS = frozenset({
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "PI_GOAL_MAX_CONSECUTIVE_EMPTY_TURNS",
+    "PI_GOAL_EMPTY_TURN_BACKOFF_MS",
+    "PI_GOAL_MAX_CONSECUTIVE_RATE_LIMITS",
+    "PI_GOAL_RATE_LIMIT_BACKOFF_MS",
 })
 
 
@@ -1558,13 +1592,32 @@ def _resolve_executable(name_or_path: str) -> Path | None:
     return None
 
 
-def _check_frontier_ledger_isolation(led) -> None:
-    """Refuse an isolated non-default ADE_FRONTIER_RESERVATIONS ledger unless BOTH:
-    (1) ADE_WORKER_RUN_PASEO is set and resolves to a different executable than installed `paseo`, AND
-    (2) PASEO_HOME is set and resolves to a directory different from `~/.paseo` (Round-3 MEDIUM-3).
+def _targets_production_paseo_endpoint(raw: str) -> bool:
+    """True when a URL/host target string points at the local production Paseo daemon (:7263 on loopback)."""
+    from urllib.parse import urlparse
 
-    Prevents a test ledger (which may have been admitted against canned census data) from authorizing a real live
-    launch against the production Paseo daemon.
+    s = raw.strip()
+    if not s:
+        return False
+    parsed = urlparse(s if "://" in s else f"http://{s}")
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return True  # unparseable port -> fail closed
+    if host in _LOOPBACK_HOSTS and (port is None or port == DEFAULT_PASEO_PORT):
+        return True
+    return False
+
+
+def _check_frontier_ledger_isolation(led) -> None:
+    """Test-harness isolation guard: refuse an isolated non-default ADE_FRONTIER_RESERVATIONS ledger unless ALL of:
+    (1) ADE_WORKER_RUN_PASEO is set and resolves to a different executable than installed `paseo`,
+    (2) PASEO_HOME is set and resolves to a directory different from `~/.paseo`, AND
+    (3) no production Paseo daemon target override (`PASEO_HOST`, or `PASEO_DAEMON_URL`/`PASEO_TARGET` pointing to
+        local `:7263` loopback) is set in the environment (Round-4 MEDIUM-4).
+
+    Prevents accidental use of a rehearsal/test ledger against the local production Paseo daemon.
     """
     if not led.is_isolated_ledger():
         return
@@ -1601,22 +1654,50 @@ def _check_frontier_ledger_isolation(led) -> None:
             )
     except OSError as exc:
         raise Refused(f"cannot verify PASEO_HOME isolation: {exc}") from exc
+    if (os.environ.get("PASEO_HOST") or "").strip():
+        raise Refused(
+            "refusing frontier launch with isolated ADE_FRONTIER_RESERVATIONS while PASEO_HOST is set "
+            "(PASEO_HOST overrides/conflicts with isolated PASEO_HOME)"
+        )
+    for var in ("PASEO_DAEMON_URL", "PASEO_TARGET"):
+        val = (os.environ.get(var) or "").strip()
+        if val and _targets_production_paseo_endpoint(val):
+            raise Refused(
+                f"refusing frontier launch with isolated ADE_FRONTIER_RESERVATIONS while {var} targets "
+                "the production Paseo daemon endpoint"
+            )
 
 
-def _check_frontier_launch_options(options: list[tuple[str, str]]) -> None:
-    """Refuse launch-scoped account-switching env overrides and spoofed `ade.launch_claim` labels on frontier launches (Round-3 MEDIUM-2/4)."""
+def _is_billing_or_account_env_key(env_key: str) -> bool:
+    return env_key in BILLING_OR_ACCOUNT_ENV_KEYS or env_key.startswith(BILLING_OR_ACCOUNT_ENV_PREFIXES)
+
+
+def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allowlist: bool) -> None:
+    """Validate forwarded `--env`/`-e` and `--label` options without ever echoing env values (Round-4 MEDIUM-5 & LOW-8).
+
+    * Always blocks malformed empty-key `--env`/`-e` and billing/backend/account selectors (`CLAUDE_CODE_USE_BEDROCK`,
+      `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `AWS_*`,
+      `GOOGLE_CLOUD_PROJECT`, `CLOUD_ML_REGION`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, API keys, etc.).
+    * When `strict_allowlist=True` (frontier or reservation-bound launch), fails closed on ANY `--env`/`-e` key not in
+      `FRONTIER_SAFE_ENV_KEYS` and refuses user-supplied `--label ade.launch_claim=...`.
+    """
     for flag, val in options:
         if flag in ("--env", "-e"):
             raw = (val or "").strip()
             env_key = raw.split("=", 1)[0].strip().upper()
             if not env_key:
-                raise Refused(f"malformed {flag} option {val!r} on frontier launch")
-            if env_key in ACCOUNT_SWITCH_ENV_KEYS:
+                raise Refused(f"malformed {flag} option (missing environment variable name)")
+            if _is_billing_or_account_env_key(env_key):
                 raise Refused(
-                    f"refusing account-switching environment override {env_key!r} ({flag}) on frontier launch: "
-                    "routed quota accounting cannot verify the billing pool under launch-scoped auth overrides"
+                    f"refusing billing/backend/account environment override {env_key!r} ({flag}): "
+                    "routed quota accounting cannot verify the billing pool under launch-scoped backend/auth overrides"
                 )
-        elif flag == "--label":
+            if strict_allowlist and env_key not in FRONTIER_SAFE_ENV_KEYS:
+                raise Refused(
+                    f"refusing non-allowlisted environment override {env_key!r} ({flag}) on frontier launch "
+                    "(only safe non-billing display/pacing env vars are permitted on frontier launches)"
+                )
+        elif strict_allowlist and flag == "--label":
             key = (val or "").split("=", 1)[0].strip().lower()
             if key == "ade.launch_claim":
                 raise Refused("--label ade.launch_claim is reserved for ade-worker-run frontier launch tracking")
@@ -1625,14 +1706,17 @@ def _check_frontier_launch_options(options: list[tuple[str, str]]) -> None:
 def plan_frontier_reservation(
     options: list[tuple[str, str]], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
 ) -> FrontierPlan | None:
-    """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2/3/4, LOW-7).
+    """Preflight frontier reservation requirements before placement/workspace work (HIGH-1, MEDIUM-2/3/4/5, LOW-7/8).
 
     Returns a `FrontierPlan` (to be atomically claimed right before `paseo run`) when this launch requires or binds a
     reservation, or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on
-    indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like claude-pro/fable),
-    launch-scoped account-switching `--env`/`-e` overrides, an isolated test ledger targeting the live Paseo daemon,
-    missing/unknown/expired/non-held/wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
+    billing/backend/account `--env`/`-e` overrides (checked BEFORE early non-frontier return), non-allowlisted `--env`/`-e`
+    on frontier launches, indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like
+    claude-pro/fable), an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/
+    wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
     """
+    # Always screen billing/backend/account env overrides before any early non-frontier return (Round-4 MEDIUM-5).
+    _check_launch_env_and_labels(options, strict_allowlist=False)
     is_frontier_kind, provider_spec, model_spec = _frontier_info_from_options(options)
     rid = (reservation_id or "").strip() or None
     if not is_frontier_kind and not rid and not provider_spec and not model_spec:
@@ -1649,7 +1733,7 @@ def plan_frontier_reservation(
         raise Refused(f"cannot verify frontier launch ({cls_err}); {hint}")
     if verdict == "non_frontier" and rid is None:
         return None
-    _check_frontier_launch_options(options)
+    _check_launch_env_and_labels(options, strict_allowlist=True)
     _check_frontier_ledger_isolation(led)
     check_pool = target_pool
     if check_pool is None and (provider_spec or model_spec):
@@ -1977,12 +2061,13 @@ def launch(opts, rest: list[str]) -> int:
                 cleanup_failed_workspace(err, before)
             # Do NOT drop_stub() or unclaim_launch() on a nonzero paseo run exit: a CLI failure, timeout,
             # or interrupt after daemon handoff does not prove no worker was created (HIGH-2).
-            recover_note = (
-                f" (pending launch_claim kept on {frontier_plan.reservation_id}; inspect `paseo ls -a -g --json` "
-                f"and run `route_agent.py recover {frontier_plan.reservation_id} --holder {lead} "
-                "--consumer <agent_id>` or `--no-spawn`)"
-                if frontier_plan is not None else ""
-            )
+            recover_note = ""
+            if frontier_plan is not None:
+                settle_cmd = shlex.join(["route_agent.py", "recover", frontier_plan.reservation_id, "--holder", lead, "--settle"])
+                recover_note = (
+                    f" (pending launch_claim kept on {frontier_plan.reservation_id}; inspect `paseo ls -a -g --json`, "
+                    f"then either bind the spawned agent id via `route_agent.py recover` with --consumer or settle via `{settle_cmd}`)"
+                )
             raise Refused(
                 f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}{recover_note}"
             )
@@ -1990,11 +2075,13 @@ def launch(opts, rest: list[str]) -> int:
             result = json.loads(out)
             agent_id = result["agentId"]
         except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist, so stub and pending launch claim stay
-            recover_note = (
-                f"; inspect `paseo ls -a -g --json` and run `route_agent.py recover {frontier_plan.reservation_id} "
-                f"--holder {lead} --consumer <agent_id>` or `--no-spawn`"
-                if frontier_plan is not None else ""
-            )
+            recover_note = ""
+            if frontier_plan is not None:
+                settle_cmd = shlex.join(["route_agent.py", "recover", frontier_plan.reservation_id, "--holder", lead, "--settle"])
+                recover_note = (
+                    f"; inspect `paseo ls -a -g --json`, then either bind the spawned agent id via `route_agent.py recover` "
+                    f"with --consumer or settle via `{settle_cmd}`"
+                )
             raise Refused(f"paseo run printed no agentId; check `paseo ls -g --json` for the new agent{recover_note}") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
             raise Refused("paseo run printed an unusable agentId (expected a UUID)")
