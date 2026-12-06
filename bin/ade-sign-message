@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = p.parse_args(argv)
     try:
-        raw = ade_sign.decode_strict_utf8(sys.stdin.buffer.read())
+        raw = ade_sign.read_bounded_stdin()
         signed = ade_sign.sign_message(
             raw,
             key_id=a.key_id,

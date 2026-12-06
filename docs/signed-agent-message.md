@@ -178,7 +178,7 @@ shell strings:
 
 | CLI | Interface | Notes |
 |---|---|---|
-| `bin/ade-sign-message` | `--key-id K [--exp S] [--kind live\|report] [--private-key-env VAR \| --private-key-file PATH]` (fields JSON on stdin) | Reads private key from `sudo-secretspec`-injected env or `0600` non-symlink file; refuses unregistered/revoked/expired keys. Installable with no keys (`--profile cloud`). |
+| `bin/ade-sign-message` | `--key-id K [--exp S] [--kind live\|report] [--private-key-env VAR \| --private-key-file PATH]` (fields JSON on stdin) | Reads private key from `sudo-secretspec`-injected env or `0600` non-symlink file; refuses unregistered/revoked/expired keys or mismatched private keys. Key-less CLI shipped in Phase 0; `--profile cloud` installer lands in Phase 1. |
 | `bin/ade-verify-message` | `--expected-to ID [--expected-inbox INBOX] [--skew S] [--no-payload]` (strict UTF-8 envelope on stdin) | Exit `0` → verified metadata (+ payload unless `--no-payload`); exit `1` → fixed-reason, payload-free failure metadata (`version`\|`alg`\|`key`\|`provenance`\|`recipient`\|`expiry`\|`replay`\|`hash`\|`signature`\|`audit`). |
 | `bin/ade-sign-approval` | `--key-id K --action-file PATH [--action-type T] [--exp S]` | Static operator key only; canonical action request must carry `action_type`; `exp <= 900 s`. |
 | `bin/ade-check-approval` | `--expected-action-type TYPE [--assertion-file A --action-file R]` or stdin `{"assertion":…,"action_request":…}` | Exit `0` only on operator key, expected operation & digest match, unexpired, unspent, and audited; consumes nonce atomically. |
@@ -188,7 +188,8 @@ shell strings:
 
 1. **Canonicalization:** RFC 8785 JCS restricted to the I-JSON integer-only
    profile with UTF-16 code-unit key sort (§C1), zero external npm/PyPI deps.
-2. **Key registry & cloud bootstrap:** Split static TOML (`sign-keys.toml`) +
+2. **Key registry & cloud bootstrap:** Split static TOML
+   (`~/.config/djbclark-ade/signing/sign-keys.toml`, `0700` subdirectory) +
    dynamic SQLite (`session-keys.sqlite`, operator keys hard-refused),
    serialized under `registry.lock`. Cloud sandboxes generate their own
    Ed25519 keypair in `/dev/shm/ade-cloud/` and authenticate enrollment in

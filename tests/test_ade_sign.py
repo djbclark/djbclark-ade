@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,9 @@ def test_schemas_canonical_signature_regex_and_golden_fixtures() -> None:
     assert msg_fix["type"] == "ade-agent-message" and msg_fix["v"] == 1 and "sig" not in msg_fix
     appr_fix = ade_sign.parse_strict_json((FIXTURES_DIR / "unsigned-approval.v1.json").read_text(encoding="utf-8"))
     assert appr_fix["unsigned_assertion"]["type"] == "ade-operator-approval" and "action_type" in appr_fix["action_request"]
+    assert appr_fix["unsigned_assertion"]["action_digest"] == ade_sign.sha256_digest(
+        ade_sign.canonicalize_jcs(appr_fix["action_request"])
+    )
 
 
 def test_message_verify_endpoint_binding_all_failure_classes_and_no_leaks(
@@ -442,6 +446,7 @@ def test_cli_end_to_end_noclobber_keygen_and_roundtrip(tmp_path: Path) -> None:
     )
     assert r.returncode == 0 and "PRIVATE KEY" not in r.stdout
 
+    future_exp = ade_sign.format_utc(int(time.time()) + 86400 * 30)
     r_add = subprocess.run(
         [
             str(BIN_DIR / "ade-sign-keys"),
@@ -455,7 +460,7 @@ def test_cli_end_to_end_noclobber_keygen_and_roundtrip(tmp_path: Path) -> None:
             "--pubkey-file",
             str(pub),
             "--expires",
-            "2027-01-01T00:00:00Z",
+            future_exp,
             "--store",
             "session",
         ],
@@ -509,3 +514,72 @@ def test_cli_end_to_end_noclobber_keygen_and_roundtrip(tmp_path: Path) -> None:
         env=env,
     )
     assert r_dup.returncode == 1 and json.loads(r_dup.stdout)["failure_class"] == "replay"
+
+    # Non-ASCII payload succeeds even with PYTHONIOENCODING=ascii:strict (ensure_ascii=True).
+    ascii_env = {**env, "PYTHONIOENCODING": "ascii:strict"}
+    r_utf = subprocess.run(
+        [
+            str(BIN_DIR / "ade-sign-message"),
+            "--key-id",
+            "cloud-cli-1",
+            "--private-key-file",
+            str(priv),
+            "--kind",
+            "live",
+        ],
+        input=json.dumps({"to": {"id": "lead:djbclark-ade"}, "payload": {"msg": "café"}}),
+        capture_output=True,
+        text=True,
+        env=ascii_env,
+    )
+    assert r_utf.returncode == 0
+    r_utf_v = subprocess.run(
+        [str(BIN_DIR / "ade-verify-message"), "--expected-to", "lead:djbclark-ade"],
+        input=r_utf.stdout,
+        capture_output=True,
+        text=True,
+        env=ascii_env,
+    )
+    assert r_utf_v.returncode == 0 and json.loads(r_utf_v.stdout)["payload"] == {"msg": "café"}
+
+    # Mismatched private key rejected at sign time with failure_class='key'.
+    kp_other = ade_sign.generate_keypair()
+    other_priv = state / "other.key.pem"
+    other_priv.write_text(kp_other["private_key_pem"], encoding="utf-8")
+    os.chmod(other_priv, 0o600)
+    r_mis = subprocess.run(
+        [
+            str(BIN_DIR / "ade-sign-message"),
+            "--key-id",
+            "cloud-cli-1",
+            "--private-key-file",
+            str(other_priv),
+            "--kind",
+            "live",
+        ],
+        input=json.dumps({"to": {"id": "lead:djbclark-ade"}, "payload": {"msg": "x"}}),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r_mis.returncode == 1 and json.loads(r_mis.stdout)["failure_class"] == "key"
+
+    # Skew > MAX_SKEW_SEC rejected fail-closed.
+    r_skew = subprocess.run(
+        [str(BIN_DIR / "ade-verify-message"), "--expected-to", "lead:djbclark-ade", "--skew", "99999"],
+        input=r_sign.stdout,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r_skew.returncode == 1 and json.loads(r_skew.stdout)["failure_class"] == "expiry"
+
+    # Oversized stdin rejected by bounded reader before decoding.
+    r_big = subprocess.run(
+        [str(BIN_DIR / "ade-verify-message"), "--expected-to", "lead:djbclark-ade"],
+        input="x" * (ade_sign.MAX_STDIN_BYTES + 16),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r_big.returncode == 1 and json.loads(r_big.stdout)["failure_class"] == "version"

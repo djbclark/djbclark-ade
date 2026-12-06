@@ -110,15 +110,20 @@ def main(argv: list[str] | None = None) -> int:
                     2,
                 )
             kp = ade_sign.generate_keypair()
-            ade_sign._create_exclusive_private(a.private_out, kp["private_key_pem"], failure_class="key")
+            try:
+                ade_sign._create_exclusive_private(a.private_out, kp["private_key_pem"], failure_class="key")
+            except OSError as exc:
+                raise ade_sign.SignError("key", "failed to write private key") from exc
             try:
                 ade_sign._create_exclusive_private(a.public_out, kp["public_key_pem"], failure_class="key")
-            except Exception:
+            except Exception as exc:
                 try:
                     os.unlink(a.private_out)
                 except OSError:
                     pass
-                raise
+                if isinstance(exc, ade_sign.SignError):
+                    raise
+                raise ade_sign.SignError("key", "failed to write public key") from exc
             return ade_sign.emit_json(
                 {
                     "ok": True,

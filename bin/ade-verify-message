@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-payload", action="store_true", help="Omit payload from verified stdout JSON")
     a = p.parse_args(argv)
     try:
-        raw = ade_sign.decode_strict_utf8(sys.stdin.buffer.read())
+        raw = ade_sign.read_bounded_stdin()
     except ade_sign.SignError as exc:
         try:
             ade_sign.append_audit(

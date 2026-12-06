@@ -61,10 +61,12 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code=2,
             )
         else:
-            raw_stdin = ade_sign.decode_strict_utf8(sys.stdin.buffer.read())
-            bundle = ade_sign.parse_strict_json(raw_stdin)
+            raw_stdin = ade_sign.read_bounded_stdin()
+            bundle = ade_sign.parse_strict_json(raw_stdin, max_depth=ade_sign.MAX_DEPTH + 1)
             if not isinstance(bundle, dict) or set(bundle.keys()) != {"assertion", "action_request"}:
                 return _early_fail("version", "stdin must be JSON with assertion and action_request keys", exit_code=1)
+            ade_sign._check_depth(bundle["assertion"], 0, max_depth=ade_sign.MAX_DEPTH)
+            ade_sign._check_depth(bundle["action_request"], 0, max_depth=ade_sign.MAX_DEPTH)
             raw_assertion = ade_sign.canonicalize_jcs(bundle["assertion"])
             raw_action = ade_sign.canonicalize_jcs(bundle["action_request"])
     except ade_sign.SignError as exc:

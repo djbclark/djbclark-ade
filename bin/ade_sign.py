@@ -49,7 +49,10 @@ ALLOWED_KINDS = ("live", "report")
 MAX_SAFE_INT = (1 << 53) - 1
 MAX_DEPTH = 64
 DEFAULT_SKEW_SEC = 60
+MAX_SKEW_SEC = 3600
 MIN_REPLAY_RETENTION_SEC = 90000  # 25 hours
+MAX_STDIN_BYTES = 1024 * 1024  # 1 MiB bounded CLI stdin cap
+MIN_NODE_MAJOR = 22
 NODE_TIMEOUT_SEC = 30
 
 KEY_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -172,7 +175,15 @@ def default_static_keys_path() -> Path:
     env = os.environ.get("ADE_SIGN_KEYS_TOML", "").strip()
     if env:
         return Path(env)
-    return Path.home() / ".config" / "djbclark-ade" / "sign-keys.toml"
+    return Path.home() / ".config" / "djbclark-ade" / "signing" / "sign-keys.toml"
+
+
+def read_bounded_stdin(max_bytes: int = MAX_STDIN_BYTES) -> str:
+    """Read strict UTF-8 stdin up to max_bytes + 1 so oversized streams fail closed without OOM."""
+    data = sys.stdin.buffer.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise SignError("version", "input exceeds maximum allowed size")
+    return decode_strict_utf8(data)
 
 
 def default_session_keys_db() -> Path:
@@ -605,21 +616,21 @@ def _check_no_lone_surrogates(s: str) -> None:
         raise SignError("version", "lone UTF-16 surrogate rejected") from exc
 
 
-def _check_depth(val: Any, depth: int = 0) -> None:
-    if depth > MAX_DEPTH:
+def _check_depth(val: Any, depth: int = 0, *, max_depth: int = MAX_DEPTH) -> None:
+    if depth > max_depth:
         raise SignError("version", "nesting depth exceeded")
     if isinstance(val, dict):
         for k, v in val.items():
             _check_no_lone_surrogates(k)
-            _check_depth(v, depth + 1)
+            _check_depth(v, depth + 1, max_depth=max_depth)
     elif isinstance(val, list):
         for item in val:
-            _check_depth(item, depth + 1)
+            _check_depth(item, depth + 1, max_depth=max_depth)
     elif isinstance(val, str):
         _check_no_lone_surrogates(val)
 
 
-def parse_strict_json(raw: str) -> Any:
+def parse_strict_json(raw: str, *, max_depth: int = MAX_DEPTH) -> Any:
     if not isinstance(raw, str):
         raise SignError("version", "input must be a string")
     if raw.startswith("\ufeff"):
@@ -660,7 +671,7 @@ def parse_strict_json(raw: str) -> Any:
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise SignError("version", "invalid JSON input") from exc
 
-    _check_depth(val)
+    _check_depth(val, 0, max_depth=max_depth)
     return val
 
 
@@ -766,13 +777,41 @@ def _is_trusted_executable(candidate: str) -> str | None:
     return str(real)
 
 
+_NODE_VERSION_CACHE: dict[str, bool] = {}
+
+
+def _node_meets_min_version(node_bin: str) -> bool:
+    cached = _NODE_VERSION_CACHE.get(node_bin)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [node_bin, "-p", "process.versions.node"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={"HOME": os.environ.get("HOME", "")},
+            check=False,
+        )
+        ok = False
+        if proc.returncode == 0:
+            major_str = proc.stdout.strip().split(".", 1)[0]
+            ok = major_str.isdigit() and int(major_str) >= MIN_NODE_MAJOR
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    _NODE_VERSION_CACHE[node_bin] = ok
+    return ok
+
+
 def resolve_trusted_node() -> str:
-    """Resolve Node from explicit ADE_SIGN_NODE_BIN or fixed system paths (never ambient PATH)."""
+    """Resolve Node >= 22 from explicit ADE_SIGN_NODE_BIN or fixed system paths (never ambient PATH)."""
     explicit = os.environ.get("ADE_SIGN_NODE_BIN", "").strip()
     if explicit:
         resolved = _is_trusted_executable(explicit)
         if resolved is None:
             raise SignError("signature", "ADE_SIGN_NODE_BIN is not a trusted executable")
+        if not _node_meets_min_version(resolved):
+            raise SignError("signature", f"ADE_SIGN_NODE_BIN must be Node >= {MIN_NODE_MAJOR}")
         return resolved
 
     candidates: list[str] = list(TRUSTED_NODE_PATHS)
@@ -781,9 +820,9 @@ def resolve_trusted_node() -> str:
 
     for path in candidates:
         resolved = _is_trusted_executable(path)
-        if resolved is not None:
+        if resolved is not None and _node_meets_min_version(resolved):
             return resolved
-    raise SignError("signature", "no trusted node executable found; set ADE_SIGN_NODE_BIN")
+    raise SignError("signature", f"no trusted node >= {MIN_NODE_MAJOR} executable found; set ADE_SIGN_NODE_BIN")
 
 
 def _run_node_core(
@@ -1339,7 +1378,7 @@ class ReplayStore:
             )
             conn.execute(
                 "DELETE FROM seen_nonces WHERE exp_unix < ? AND recorded_at < ?",
-                (int(now_epoch) - int(skew_sec), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
+                (int(now_epoch) - max(int(skew_sec), MAX_SKEW_SEC), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
             )
             conn.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
@@ -1502,6 +1541,10 @@ def sign_message(
     signed = res.get("signed")
     if not isinstance(signed, dict):
         raise SignError("signature", "signing core returned invalid envelope")
+    vreq = canonicalize_jcs({"raw_object": canonicalize_jcs(signed), "public_key": rec.public_key})
+    vres = _run_node_core("verify", vreq)
+    if vres.get("verified") is not True:
+        raise SignError("key", "private key does not match registered key_id")
     return signed
 
 
@@ -1559,6 +1602,8 @@ def verify_message(
         )
 
     # Validate trusted receiver configuration through the audited fail path (LOW-8)
+    if not isinstance(skew_sec, int) or isinstance(skew_sec, bool) or skew_sec < 0 or skew_sec > MAX_SKEW_SEC:
+        return fail("expiry", f"skew_sec must be between 0 and {MAX_SKEW_SEC}")
     if not isinstance(expected_to, str) or not ID_STR_RE.fullmatch(expected_to):
         return fail("recipient", "expected_to receiver identity is required")
     if expected_inbox is not None and (not isinstance(expected_inbox, str) or not ID_STR_RE.fullmatch(expected_inbox)):
@@ -1709,9 +1754,14 @@ def verify_message(
             },
         )
 
-    # Step 9: Atomic commit of replay nonce + durable SQLite acceptance audit
+    # Step 9: Recheck live expiry right before commit, then atomically record replay nonce + audit
+    now_commit = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else now
+    if key_exp <= now_commit:
+        return fail("key", "signing key expired before commit")
+    if exp_unix <= now_commit - skew_sec:
+        return fail("expiry", "envelope expired before commit")
     try:
-        store.record_nonce_and_audit(replay_scope, rec.key_id, rec.provenance, nonce, exp_unix, now, skew_sec=skew_sec)
+        store.record_nonce_and_audit(replay_scope, rec.key_id, rec.provenance, nonce, exp_unix, now_commit, skew_sec=skew_sec)
     except SignError as exc:
         return fail("replay", exc.message)
 
@@ -1819,6 +1869,10 @@ def sign_approval(
     signed = res.get("signed")
     if not isinstance(signed, dict):
         raise SignError("signature", "signing core returned invalid approval")
+    vreq = canonicalize_jcs({"raw_object": canonicalize_jcs(signed), "public_key": rec.public_key})
+    vres = _run_node_core("verify", vreq)
+    if vres.get("verified") is not True:
+        raise SignError("key", "private key does not match registered key_id")
     return signed
 
 
@@ -1866,6 +1920,8 @@ def check_approval(
 
     if not isinstance(expected_action_type, str) or not ACTION_TYPE_RE.fullmatch(expected_action_type):
         return fail("version", "expected_action_type is required")
+    if not isinstance(skew_sec, int) or isinstance(skew_sec, bool) or skew_sec < 0 or skew_sec > MAX_SKEW_SEC:
+        return fail("expiry", f"skew_sec must be between 0 and {MAX_SKEW_SEC}")
 
     try:
         obj = parse_strict_json(raw_assertion_json)
@@ -1981,9 +2037,14 @@ def check_approval(
             },
         )
 
-    # Step 9: Atomic single-use consumption + durable SQLite acceptance audit
+    # Step 9: Recheck live expiry right before commit, then atomically spend approval + audit
+    now_commit = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else now
+    if key_exp <= now_commit:
+        return fail("key", "operator key expired before commit")
+    if exp_unix <= now_commit - skew_sec:
+        return fail("expiry", "approval expired before commit")
     try:
-        store.spend_approval_and_audit(rec.key_id, obj["nonce"], obj["action_digest"], exp_unix, now)
+        store.spend_approval_and_audit(rec.key_id, obj["nonce"], obj["action_digest"], exp_unix, now_commit)
     except SignError as exc:
         return fail("replay", exc.message)
 
@@ -2029,5 +2090,6 @@ def check_approval(
 
 
 def emit_json(obj: dict[str, Any], exit_code: int = 0) -> int:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+    # ensure_ascii=True produces valid ASCII JSON with lossless \uXXXX escapes regardless of PYTHONIOENCODING.
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True, sort_keys=True) + "\n")
     return exit_code

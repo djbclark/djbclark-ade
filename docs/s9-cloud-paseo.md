@@ -98,7 +98,10 @@ config, cloud routing row, or daemon pairing is deployed yet.
 3. **Verify-before-parse software diode:** `bin/ade-verify-message` runs all
    item-24 gates (including Step 3b registry provenance/owner match, expiry,
    SQLite replay, payload hash, and domain-separated Ed25519 signature) before
-   any payload reaches a lead's inbox.
+   any payload reaches a lead's inbox. In Phase 2, `bin/ade-cloud-intake`
+   persists the verified inbox entry durably alongside the replay commit (and
+   before acknowledging JetStream) so a mid-intake crash never silently drops a
+   message behind a spent nonce.
 4. **Mandatory `<untrusted-cloud-message>` fencing & marker stripping:**
    `bin/ade-cloud-inbox read` frames all cloud content with
    `provenance="cloud" operator_approval="false"` and strips/flags
