@@ -1,0 +1,573 @@
+"""Joint (model pool x host) fleet router for bin/route_agent.py plan (Phase 1B-2).
+
+Implements docs/fleet-load-distribution.md §V.A:
+- Zero live SSH probes inside `plan`: reads ONLY local cached beacons, local fleet config overlay,
+  and local/cached interactive-host state (< 50 ms).
+- Enforces hard host gates: eligible_workers, online peer, beacon validity (-10 s <= age <= 90 s),
+  admit_workers_ok, running+reserved < max_agents, OS affinity (ui-automation -> macos),
+  required capabilities, allow_private_repos, Phase-1B launch transport (Mac-origin SSH; Linux stays local),
+  and target-host provider_catalogs availability.
+- Quality-preserving two-tier ranking:
+  * `frontier`: pool choice is 100% lexicographically primary; host tier only chooses WHERE to run it.
+  * `judgment`, `code`, `research`, `ui-automation`: Tier 1 (non-interactive) beats Tier 2 (interactive)
+    only when `tier1_rank - tier2_rank <= max_host_rank_tradeoff` (default 2).
+  * `bulk`, `mechanical`: Tier 1 preferred across all eligible pools.
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import socket
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+
+DEFAULT_STALE_S = 90.0
+DEFAULT_FUTURE_SKEW_S = 10.0
+DEFAULT_MAX_RANK_TRADEOFF = 2
+RANK_BOUNDED_KINDS = frozenset({"judgment", "code", "research", "ui-automation"})
+
+
+@dataclass
+class HostPlacement:
+    target_host: str
+    target_server_id: str | None
+    is_remote: bool
+    host_tier: str  # "non-interactive" | "interactive" | "local"
+    host_reason: str
+    host_candidates_rejected: dict[str, list[str]] = field(default_factory=dict)
+    selected_service: str | None = None
+    selected_model: str | None = None
+
+
+def local_host_name() -> str:
+    env = os.environ.get("ADE_FLEET_HOST_NAME") or os.environ.get("LW_HOST_NAME")
+    if env and env.strip():
+        return env.strip()
+    return socket.gethostname().split(".", 1)[0].lower()
+
+
+def _load_json_safe(path: Path) -> Any:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _load_toml_safe(path: Path) -> dict[str, Any] | None:
+    if tomllib is None:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _state_order_key(rec: dict[str, Any] | None) -> tuple[int, int, str]:
+    if not isinstance(rec, dict):
+        return (-1, -1, "")
+    try:
+        return (int(rec.get("hlc_ms", 0)), int(rec.get("nats_seq", 0)), str(rec.get("writer_host") or ""))
+    except (TypeError, ValueError):
+        return (-1, -1, "")
+
+
+def _unwrap_interactive(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("record"), dict):
+        rec = dict(raw["record"])
+        if isinstance(raw.get("seq"), int) and not isinstance(raw.get("seq"), bool):
+            rec["nats_seq"] = max(int(rec.get("nats_seq", 0) or 0), raw["seq"])
+        return rec
+    return raw
+
+
+def _discover_coord_state_dir() -> Path | None:
+    cfg_env = os.environ.get("ADE_COORD_CONFIG", "").strip()
+    cfg_path: Path | None = Path(cfg_env).expanduser() if cfg_env else None
+    if cfg_path is None:
+        marker_env = os.environ.get("ADE_COORD_ENROLLMENT_MARKER", "").strip()
+        marker = Path(marker_env).expanduser() if marker_env else (Path.home() / ".local/state/ade-coord/enrollment.json")
+        mdata = _load_json_safe(marker)
+        if isinstance(mdata, dict) and isinstance(mdata.get("config"), str) and mdata["config"]:
+            cfg_path = Path(mdata["config"]).expanduser()
+    if cfg_path is None:
+        return None
+    cdata = _load_json_safe(cfg_path)
+    if isinstance(cdata, dict) and isinstance(cdata.get("state_dir"), str) and cdata["state_dir"]:
+        return Path(cdata["state_dir"]).expanduser()
+    return None
+
+
+def load_fleet_snapshot(
+    *,
+    overlay_path: Path | None = None,
+    tracked_path: Path | None = None,
+    fleet_state_dir: Path | None = None,
+    coord_state_dir: Path | None = None,
+    local_beacon_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read local tracked+overlay fleet config, interactive state, and cached beacons (< 50 ms, zero SSH)."""
+    ade_root = Path(__file__).resolve().parent.parent
+    t_path = ade_root / "config" / "fleet.toml" if tracked_path is None else tracked_path
+    o_env = os.environ.get("ADE_FLEET_OVERLAY", "").strip()
+    o_path = (Path(o_env).expanduser() if o_env else Path.home() / ".config/djbclark-ade/fleet.toml") if overlay_path is None else overlay_path
+
+    settings: dict[str, Any] = {
+        "enabled": False,
+        "beacon_stale_seconds": DEFAULT_STALE_S,
+        "beacon_future_skew_seconds": DEFAULT_FUTURE_SKEW_S,
+        "max_host_rank_tradeoff": DEFAULT_MAX_RANK_TRADEOFF,
+        "default_interactive": "bigmac",
+    }
+    hosts: dict[str, dict[str, Any]] = {}
+
+    for src in (_load_toml_safe(t_path), _load_toml_safe(o_path)):
+        if not isinstance(src, dict):
+            continue
+        fl = src.get("fleet")
+        if not isinstance(fl, dict):
+            continue
+        for k, v in fl.items():
+            if k not in ("host", "profiles", "sync_deny"):
+                settings[k] = v
+        for h in fl.get("host") or []:
+            if isinstance(h, dict) and isinstance(h.get("name"), str) and h["name"]:
+                hosts[h["name"]] = dict(h)
+
+    env_en = os.environ.get("ADE_FLEET_ENABLED", "").strip().lower()
+    if env_en in ("1", "true", "yes"):
+        settings["enabled"] = True
+    elif env_en in ("0", "false", "no"):
+        settings["enabled"] = False
+
+    fstate_env = os.environ.get("ADE_FLEET_STATE_DIR", "").strip()
+    fstate = (Path(fstate_env).expanduser() if fstate_env else Path.home() / ".local/state/djbclark-ade/fleet") if fleet_state_dir is None else fleet_state_dir
+    cdir = _discover_coord_state_dir() if coord_state_dir is None else coord_state_dir
+
+    candidates: list[dict[str, Any]] = []
+    loc_i = _unwrap_interactive(_load_json_safe(fstate / "interactive-host.json"))
+    if isinstance(loc_i, dict) and isinstance(loc_i.get("interactive_host"), str):
+        candidates.append(loc_i)
+    if cdir is not None:
+        cac_i = _unwrap_interactive(_load_json_safe(cdir / "fleet_interactive_cache.json"))
+        if isinstance(cac_i, dict) and isinstance(cac_i.get("interactive_host"), str):
+            candidates.append(cac_i)
+    interactive_rec = max(candidates, key=_state_order_key) if candidates else None
+    interactive_host = (
+        str(interactive_rec["interactive_host"])
+        if interactive_rec is not None
+        else str(settings.get("default_interactive") or "")
+    )
+
+    beacons: dict[str, dict[str, Any]] = {}
+    if cdir is not None:
+        raw_b = _load_json_safe(cdir / "fleet_beacons.json")
+        if isinstance(raw_b, dict):
+            bmap = raw_b.get("beacons") if isinstance(raw_b.get("beacons"), dict) else raw_b
+            if isinstance(bmap, dict):
+                for hname, entry in bmap.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    inner = entry.get("beacon") if isinstance(entry.get("beacon"), dict) else entry
+                    if isinstance(inner, dict):
+                        beacons[str(hname)] = inner
+    # Also read local load-watch beacon.json so self always has a fresh beacon even without coord daemon.
+    lb_path = (Path.home() / ".local/state/load-watch/beacon.json") if local_beacon_path is None else local_beacon_path
+    loc_b = _load_json_safe(lb_path)
+    if isinstance(loc_b, dict) and isinstance(loc_b.get("host"), str):
+        h = str(loc_b["host"])
+        prev = beacons.get(h)
+        if prev is None or float(loc_b.get("ts_epoch", 0) or 0) >= float(prev.get("ts_epoch", 0) or 0):
+            beacons[h] = loc_b
+
+    return {
+        "settings": settings,
+        "hosts": hosts,
+        "interactive_host": interactive_host,
+        "interactive_record": interactive_rec,
+        "beacons": beacons,
+    }
+
+
+def load_repo_constraints(repo_dir: Path | None) -> dict[str, Any]:
+    if repo_dir is None:
+        return {}
+    p = repo_dir / ".ade" / "fleet.toml"
+    data = _load_toml_safe(p)
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def read_online_server_ids(paseo_cli: str = "paseo") -> set[str] | None:
+    """Fast local daemon peer table read (`paseo host ls --json`), returning online serverIds or None."""
+    try:
+        r = subprocess.run([paseo_cli, "host", "ls", "--json"], capture_output=True, text=True, timeout=3.0, check=False)
+        if r.returncode != 0:
+            return None
+        rows = json.loads(r.stdout or "[]")
+        if not isinstance(rows, list):
+            return None
+        return {
+            str(row["serverId"])
+            for row in rows
+            if isinstance(row, dict) and row.get("status") == "online" and isinstance(row.get("serverId"), str)
+        }
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s: float) -> tuple[bool, str]:
+    ts = beacon.get("ts_epoch")
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return False, "missing_beacon_ts"
+    age = now_ts - float(ts)
+    if age < -skew_s:
+        return False, f"clock_skew({age:.1f}s)"
+    if age > stale_s:
+        return False, f"stale_beacon({age:.1f}s)"
+    return True, "ok"
+
+
+def _capacity_score(beacon: dict[str, Any], host_cfg: dict[str, Any], *, warm_repo: bool = False) -> float:
+    max_a = max(1, int(beacon.get("max_agents") or host_cfg.get("max_agents_headless") or 10))
+    used_a = int(beacon.get("running_agents") or 0) + int(beacon.get("reserved_agents") or 0)
+    free_ratio = max(0.0, (max_a - used_a) / max_a)
+
+    lpc = float(beacon.get("load1_per_core") or 0.0)
+    load_headroom = max(0.0, min(1.0, (5.0 - lpc) / 5.0))
+
+    mem_avail = float(beacon.get("mem_avail_mb") or 0.0)
+    mem_total = max(1024.0, float(beacon.get("mem_total_mb") or (host_cfg.get("memory_cap_gb", 16) * 1024)))
+    mem_headroom = max(0.0, min(1.0, mem_avail / mem_total))
+
+    return round(free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + (0.5 if warm_repo else 0.0), 4)
+
+
+def host_supports_provider(
+    beacon: dict[str, Any],
+    provider: str,
+    *,
+    mcp_profile: str | None = None,
+    model_family: str | None = None,
+) -> tuple[bool, str]:
+    avail = beacon.get("providers_available")
+    if isinstance(avail, list) and avail:
+        if provider not in avail:
+            return False, f"provider_unavailable:{provider}"
+    if mcp_profile:
+        mcps = beacon.get("mcp_profiles") or []
+        if mcp_profile not in mcps and (not isinstance(avail, list) or mcp_profile not in avail):
+            return False, f"mcp_unavailable:{mcp_profile}"
+    if model_family:
+        cats = beacon.get("provider_catalogs")
+        if isinstance(cats, dict) and isinstance(cats.get(provider), dict):
+            models = cats[provider].get("models")
+            if isinstance(models, list) and models:
+                import fnmatch  # noqa: PLC0415
+                fam = model_family.split()[0]
+                if "*" in fam and not any(fnmatch.fnmatchcase(str(m), fam) or fnmatch.fnmatchcase(str(m).split("/")[-1], fam) for m in models):
+                    return False, f"model_family_unavailable:{provider}/{fam}"
+    return True, "ok"
+
+
+def filter_candidate_hosts(
+    snapshot: dict[str, Any],
+    *,
+    caller_host: str,
+    caller_os: str | None = None,
+    requested_host: str = "auto",
+    required_os: str = "any",
+    required_caps: list[str] | None = None,
+    repo_private: bool | None = True,
+    online_server_ids: set[str] | None = None,
+    now_ts: float | None = None,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], dict[str, list[str]]]:
+    """Return `(eligible_list, rejected_reasons)` where each eligible item is `(host_cfg, beacon, tier)`."""
+    t = time.time() if now_ts is None else now_ts
+    settings = snapshot["settings"]
+    hosts = snapshot["hosts"]
+    beacons = snapshot["beacons"]
+    interactive_host = snapshot["interactive_host"]
+    stale_s = float(settings.get("beacon_stale_seconds", DEFAULT_STALE_S))
+    skew_s = float(settings.get("beacon_future_skew_seconds", DEFAULT_FUTURE_SKEW_S))
+    req_caps = set(required_caps or [])
+    c_os = (caller_os or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
+
+    eligible: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    rejected: dict[str, list[str]] = {}
+
+    for name, hcfg in sorted(hosts.items()):
+        if requested_host not in ("auto", "local") and name != requested_host:
+            continue
+        if requested_host == "local" and name != caller_host:
+            continue
+
+        reasons: list[str] = []
+        if not hcfg.get("eligible_workers", False):
+            reasons.append("not_eligible_workers")
+
+        is_local = name == caller_host
+        srv_id = hcfg.get("server_id")
+        if not is_local and online_server_ids is not None and srv_id and srv_id not in online_server_ids:
+            reasons.append("peer_offline")
+
+        # Phase 1B launch transport gate: Linux-origin (vps-hub) stays local until Phase 2 Core NATS RPC.
+        if not is_local:
+            if c_os != "macos":
+                reasons.append("no_phase1_transport_from_linux")
+            elif not hcfg.get("ssh_target"):
+                reasons.append("missing_ssh_target")
+
+        host_os = str(hcfg.get("os") or "").lower()
+        if required_os != "any" and host_os != required_os.lower():
+            reasons.append(f"os_mismatch:{host_os}!={required_os}")
+
+        host_caps = set(hcfg.get("capabilities") or [])
+        missing_caps = sorted(req_caps - host_caps)
+        if missing_caps:
+            reasons.append(f"missing_caps:{','.join(missing_caps)}")
+
+        if repo_private is not False and not hcfg.get("allow_private_repos", False):
+            reasons.append("private_repo_disallowed")
+
+        beacon = beacons.get(name)
+        if not isinstance(beacon, dict):
+            reasons.append("no_beacon")
+        else:
+            ok_age, why_age = _beacon_age_ok(beacon, t, stale_s, skew_s)
+            if not ok_age:
+                reasons.append(why_age)
+            if beacon.get("admit_workers_ok") is not True:
+                bref = beacon.get("refused_reasons") or ["admit_refused"]
+                reasons.append(f"admit_workers_refused:{','.join(str(x) for x in bref)}")
+            max_a = int(beacon.get("max_agents") or 0)
+            used_a = int(beacon.get("running_agents") or 0) + int(beacon.get("reserved_agents") or 0)
+            if max_a > 0 and used_a >= max_a:
+                reasons.append(f"agents_full:{used_a}/{max_a}")
+
+        if reasons:
+            rejected[name] = reasons
+            continue
+
+        assert beacon is not None
+        is_interactive = (
+            name == interactive_host
+            or beacon.get("profile") == "interactive"
+            or beacon.get("interactive") is True
+        )
+        tier = "interactive" if is_interactive else "non-interactive"
+        eligible.append((hcfg, beacon, tier))
+
+    return eligible, rejected
+
+
+def select_host_for_slice(
+    *,
+    kind: str,
+    ranked_candidates: list[dict[str, Any]],
+    snapshot: dict[str, Any],
+    caller_host: str | None = None,
+    caller_os: str | None = None,
+    requested_host: str = "auto",
+    requested_os: str | None = None,
+    required_caps: list[str] | None = None,
+    repo_private: bool | None = True,
+    mcp_profile: str | None = None,
+    online_server_ids: set[str] | None = None,
+    now_ts: float | None = None,
+) -> HostPlacement:
+    """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
+    chost = local_host_name() if caller_host is None else caller_host
+    settings = snapshot["settings"]
+    hosts = snapshot["hosts"]
+    local_srv = (hosts.get(chost) or {}).get("server_id")
+
+    if requested_host == "local":
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="local",
+            host_reason="pinned_local",
+        )
+
+    if not settings.get("enabled", False) and requested_host == "auto":
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="local",
+            host_reason="fleet_disabled",
+        )
+
+    eff_os = requested_os or ("macos" if kind == "ui-automation" else "any")
+    eligible, rejected = filter_candidate_hosts(
+        snapshot,
+        caller_host=chost,
+        caller_os=caller_os,
+        requested_host=requested_host,
+        required_os=eff_os,
+        required_caps=required_caps,
+        repo_private=repo_private,
+        online_server_ids=online_server_ids,
+        now_ts=now_ts,
+    )
+
+    if not eligible or not ranked_candidates:
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="local",
+            host_reason="no_eligible_fleet_host_fallback_local" if requested_host == "auto" else f"requested_host_ineligible:{requested_host}",
+            host_candidates_rejected=rejected,
+        )
+
+    # 1. FRONTIER: 100% pool-primary (never downgrade winning frontier model to avoid interactive Mac).
+    if kind == "frontier":
+        winner = ranked_candidates[0]
+        prov = str(winner.get("provider") or "")
+        t1: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        t2: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        for hcfg, beacon, tier in eligible:
+            ok_p, why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile)
+            if not ok_p:
+                rejected.setdefault(hcfg["name"], []).append(why_p)
+                continue
+            cap = _capacity_score(beacon, hcfg)
+            (t1 if tier == "non-interactive" else t2).append((cap, hcfg, beacon))
+        if t1:
+            t1.sort(key=lambda x: (-x[0], x[1]["name"]))
+            cap, hcfg, _b = t1[0]
+            return HostPlacement(
+                target_host=hcfg["name"],
+                target_server_id=hcfg.get("server_id"),
+                is_remote=hcfg["name"] != chost,
+                host_tier="non-interactive",
+                host_reason=f"frontier_pool_primary_tier1(cap={cap})",
+                host_candidates_rejected=rejected,
+                selected_service=winner.get("service"),
+                selected_model=winner.get("model"),
+            )
+        if t2:
+            t2.sort(key=lambda x: (-x[0], x[1]["name"]))
+            cap, hcfg, _b = t2[0]
+            return HostPlacement(
+                target_host=hcfg["name"],
+                target_server_id=hcfg.get("server_id"),
+                is_remote=hcfg["name"] != chost,
+                host_tier="interactive",
+                host_reason=f"frontier_pool_primary_tier2_spillover(cap={cap})",
+                host_candidates_rejected=rejected,
+                selected_service=winner.get("service"),
+                selected_model=winner.get("model"),
+            )
+        return HostPlacement(
+            target_host=chost,
+            target_server_id=local_srv,
+            is_remote=False,
+            host_tier="local",
+            host_reason="frontier_no_host_with_winning_pool_fallback_local",
+            host_candidates_rejected=rejected,
+            selected_service=winner.get("service"),
+            selected_model=winner.get("model"),
+        )
+
+    # 2. Non-frontier kinds: compare best Tier 1 vs best Tier 2 with max_host_rank_tradeoff for quality-sensitive kinds.
+    max_tradeoff = int(settings.get("max_host_rank_tradeoff", DEFAULT_MAX_RANK_TRADEOFF))
+    tier1_pairs: list[tuple[int, float, dict[str, Any], dict[str, Any]]] = []
+    tier2_pairs: list[tuple[int, float, dict[str, Any], dict[str, Any]]] = []
+
+    for cand in ranked_candidates:
+        rank = int(cand.get("rank", 999))
+        prov = str(cand.get("provider") or "")
+        for hcfg, beacon, tier in eligible:
+            ok_p, _why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile)
+            if not ok_p:
+                continue
+            cap = _capacity_score(beacon, hcfg)
+            entry = (rank, -cap, cand, hcfg)
+            (tier1_pairs if tier == "non-interactive" else tier2_pairs).append(entry)
+
+    tier1_pairs.sort(key=lambda x: (x[0], x[1], x[3]["name"]))
+    tier2_pairs.sort(key=lambda x: (x[0], x[1], x[3]["name"]))
+
+    best_t1 = tier1_pairs[0] if tier1_pairs else None
+    best_t2 = tier2_pairs[0] if tier2_pairs else None
+
+    if best_t1 is not None:
+        t1_rank, neg_cap, cand, hcfg = best_t1
+        if best_t2 is not None and kind in RANK_BOUNDED_KINDS:
+            t2_rank, t2_neg_cap, t2_cand, t2_hcfg = best_t2
+            if (t1_rank - t2_rank) > max_tradeoff:
+                return HostPlacement(
+                    target_host=t2_hcfg["name"],
+                    target_server_id=t2_hcfg.get("server_id"),
+                    is_remote=t2_hcfg["name"] != chost,
+                    host_tier="interactive",
+                    host_reason=f"rank_tradeoff_exceeded(t1_r{t1_rank}-t2_r{t2_rank}>{max_tradeoff})",
+                    host_candidates_rejected=rejected,
+                    selected_service=t2_cand.get("service"),
+                    selected_model=t2_cand.get("model"),
+                )
+        return HostPlacement(
+            target_host=hcfg["name"],
+            target_server_id=hcfg.get("server_id"),
+            is_remote=hcfg["name"] != chost,
+            host_tier="non-interactive",
+            host_reason=f"tier1_non_interactive(r{t1_rank},cap={-neg_cap})",
+            host_candidates_rejected=rejected,
+            selected_service=cand.get("service"),
+            selected_model=cand.get("model"),
+        )
+
+    if best_t2 is not None:
+        t2_rank, neg_cap, cand, hcfg = best_t2
+        return HostPlacement(
+            target_host=hcfg["name"],
+            target_server_id=hcfg.get("server_id"),
+            is_remote=hcfg["name"] != chost,
+            host_tier="interactive",
+            host_reason=f"tier2_interactive_spillover(r{t2_rank},cap={-neg_cap})",
+            host_candidates_rejected=rejected,
+            selected_service=cand.get("service"),
+            selected_model=cand.get("model"),
+        )
+
+    return HostPlacement(
+        target_host=chost,
+        target_server_id=local_srv,
+        is_remote=False,
+        host_tier="local",
+        host_reason="no_matching_provider_on_eligible_hosts_fallback_local",
+        host_candidates_rejected=rejected,
+    )
+
+
+def inject_target_host_flag(dispatch: str | None, target_host: str) -> str | None:
+    """Insert `--target-host <target_host>` into an `ade-worker-run ... -- ...` dispatch string."""
+    if not dispatch or not target_host or "--target-host" in dispatch:
+        return dispatch
+    marker = " -- "
+    if marker in dispatch:
+        head, tail = dispatch.split(marker, 1)
+        return f"{head} --target-host {target_host}{marker}{tail}"
+    return f"{dispatch} --target-host {target_host}"

@@ -3720,6 +3720,7 @@ class Placement:
     repo: str | None = None             # window repo name when the cwd's own is not the one wanted
     caller: str | None = None           # $PASEO_AGENT_ID when plan ran: ade-worker-run refuses any other --lead
     reservation: str | None = None      # frontier reservation id for ade-worker-run --reservation (placed before `--`)
+    target_host: str | None = None      # optional remote fleet host for ade-worker-run --target-host (placed before `--`)
 
 
 @dataclass
@@ -3811,6 +3812,8 @@ class Choice:
             head += ["--reservation", shlex.quote(pl.reservation or RESERVATION_PLACEHOLDER)]
         elif pl.reservation:
             head += ["--reservation", shlex.quote(pl.reservation)]
+        if pl.target_host:
+            head += ["--target-host", shlex.quote(pl.target_host)]
         return " ".join(head) + f" -- {run}"
 
     def _cursor_cloud_dispatch(self) -> str:
@@ -6068,6 +6071,14 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
+    pl.add_argument("--host", default="auto",
+                    help="target fleet host selector: auto (default), local, or an explicit host name")
+    pl.add_argument("--os", dest="target_os", choices=("any", "macos", "linux"), default=None,
+                    help="target OS constraint (default: macos for ui-automation, any otherwise)")
+    pl.add_argument("--require-cap", action="append", default=[],
+                    help="required host capability from fleet.toml (repeatable, e.g. --require-cap xcode)")
+    pl.add_argument("--local-only", action="store_true",
+                    help="pin planning to the local host (alias for --host local)")
     add_placement_args(pl)
     ad = sub.add_parser("adjust", help="plan a wave like `plan`, but move kinds off a pool that fell below its "
                         "floor and back once it recovers (hysteresis, state and change log; new launches only)")
@@ -6169,6 +6180,60 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--brief must be given once per kind, in --kinds order")
         apply_placement(rows, args, parser, kinds)
         warn_dispatch(rows)
+        # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
+        fleet_placements: list[Any] = [None] * len(rows)
+        try:
+            import ade_fleet_router as _fr  # noqa: PLC0415
+            req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
+            req_os = getattr(args, "target_os", None)
+            req_caps = list(getattr(args, "require_cap", None) or [])
+            snap = _fr.load_fleet_snapshot()
+            cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
+            repo_cfg = _fr.load_repo_constraints(cwd_repo)
+            if not req_os and isinstance(repo_cfg.get("worker_os"), str):
+                req_os = repo_cfg["worker_os"]
+            if isinstance(repo_cfg.get("required_capabilities"), list):
+                req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
+            online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") or req_host not in ("auto", "local")) else None
+            for i, (k, c) in enumerate(rows):
+                if c is None:
+                    continue
+                cands = [{
+                    "service": c.service.name,
+                    "provider": c.service.acp_agent,
+                    "model": c.model,
+                    "rank": c.service.rank_for(k),
+                }]
+                for alt_name in (c.alternatives or []):
+                    alt_svc = BY_NAME.get(alt_name)
+                    if alt_svc is not None:
+                        cands.append({
+                            "service": alt_svc.name,
+                            "provider": alt_svc.acp_agent,
+                            "model": alt_svc.model_for(k),
+                            "rank": alt_svc.rank_for(k),
+                        })
+                hp = _fr.select_host_for_slice(
+                    kind=k,
+                    ranked_candidates=cands,
+                    snapshot=snap,
+                    requested_host=req_host,
+                    requested_os=req_os,
+                    required_caps=req_caps,
+                    mcp_profile=getattr(args, "mcp", None),
+                    online_server_ids=online_ids,
+                )
+                fleet_placements[i] = hp
+                if hp.selected_service and hp.selected_service != c.service.name:
+                    alt_svc = BY_NAME.get(hp.selected_service)
+                    if alt_svc is not None:
+                        c.service = alt_svc
+                        c.model = alt_svc.model_for(k)
+                if hp.is_remote and c.placement is not None:
+                    from dataclasses import replace as _dc_replace  # noqa: PLC0415
+                    c.placement = _dc_replace(c.placement, target_host=hp.target_host)
+        except Exception:  # noqa: BLE001 - fleet router errors must never break local routing
+            pass
         stale = (not quota) or age is None or age > STALE_SOFT
         if args.json:
             print(json.dumps({
@@ -6182,6 +6247,11 @@ def main(argv: list[str] | None = None) -> int:
                             "model": c.model if c else None,
                             "dispatch": c.dispatch if c else None,
                             "dispatch_warnings": c.dispatch_warnings if c else [],
+                            "target_host": fleet_placements[i].target_host if fleet_placements[i] else None,
+                            "target_server_id": fleet_placements[i].target_server_id if fleet_placements[i] else None,
+                            "host_tier": fleet_placements[i].host_tier if fleet_placements[i] else None,
+                            "host_reason": fleet_placements[i].host_reason if fleet_placements[i] else None,
+                            "host_candidates_rejected": fleet_placements[i].host_candidates_rejected if fleet_placements[i] else {},
                             "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role),
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
                             "model_note": c.model_note if c else "",
