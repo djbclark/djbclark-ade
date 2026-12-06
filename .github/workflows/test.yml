@@ -162,18 +162,19 @@ jobs:
           node-version: 24
 
       # actions/setup-node installs under /opt/hostedtoolcache (0777 on GitHub-hosted
-      # ubuntu-latest runners), which bin/ade_sign.py's fail-closed ancestor check
-      # intentionally rejects. Install the verified Node 24 binary into root-owned
-      # /usr/local/bin/node (0755) so resolve_trusted_node() succeeds without relaxing
-      # directory permission checks.
+      # ubuntu-latest runners) and Debian/Ubuntu /usr/local/bin is 2775 root:staff,
+      # both of which bin/ade_sign.py's fail-closed ancestor check intentionally rejects.
+      # Install the verified Node 24 binary into root-owned /usr/bin/node (0755 under
+      # 0755 /usr/bin) so resolve_trusted_node() succeeds without relaxing directory checks.
       - name: Expose trusted Node 24 binary for signing tests
         if: steps.suite.outputs.needed == 'true'
         run: |
           set -eu
           node_src="$(command -v node)"
-          sudo install -m 0755 -o root -g root "$node_src" /usr/local/bin/node
-          /usr/local/bin/node -p "process.versions.node"
-          /usr/local/bin/node --test lib/ade-sign/test/ade_sign.test.js
+          sudo install -m 0755 -o root -g root "$node_src" /usr/bin/node
+          /usr/bin/node -p "process.versions.node"
+          /usr/bin/node --test lib/ade-sign/test/ade_sign.test.js
+          python3 -c 'import sys; sys.path.insert(0, "bin"); import ade_sign; print("trusted node:", ade_sign.resolve_trusted_node())'
 
       - name: Prepare CI-only CJS fixture compiler
         if: steps.suite.outputs.needed == 'true'
