@@ -310,12 +310,17 @@ def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_p
 
     # End-to-end route_agent.py plan --json integration with mocked fleet snapshot and online peers.
     import route_agent as ra  # noqa: PLC0415
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_route_agent import IDLE  # noqa: PLC0415
 
     lead = "11111111-1111-4111-8111-111111111111"
     monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: _make_snapshot(interactive_host="bigmac", now_ts=now_ts))
     monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
     monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
     # Also test with --local-only vs auto placement!
     buf = io.StringIO()
     with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()):
