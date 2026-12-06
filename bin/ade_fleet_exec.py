@@ -157,11 +157,20 @@ def _validate_symlink_target(repo_root: Path, rel_path: str, raw_target: str) ->
     if not _is_within_root(repo_root, resolved_lex):
         return f"escaping_symlink:{rel_path}"
     try:
+        lex_rel = resolved_lex.relative_to(repo_root)
+        if any(part.lower() == ".git" for part in lex_rel.parts):
+            return f"symlink_to_git_dir:{rel_path}"
+    except ValueError:
+        return f"escaping_symlink:{rel_path}"
+    try:
         real_root = repo_root.resolve()
         real_target = (link_parent / raw_target).resolve()
         if not _is_within_root(real_root, real_target):
             return f"realpath_escaping_symlink:{rel_path}"
-        rel_resolved = str(real_target.relative_to(real_root))
+        rel_target_path = real_target.relative_to(real_root)
+        if any(part.lower() == ".git" for part in rel_target_path.parts):
+            return f"symlink_to_git_dir:{rel_path}"
+        rel_resolved = str(rel_target_path)
     except OSError:
         return f"unresolvable_symlink:{rel_path}"
     pat = _matches_secret_pattern(rel_resolved)
@@ -171,11 +180,16 @@ def _validate_symlink_target(repo_root: Path, rel_path: str, raw_target: str) ->
 
 
 def _git(repo: Path, args: list[str], *, check: bool = True, text: bool = True, input_data: Any = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
+    env["GIT_CONFIG_VALUE_0"] = "/dev/null"
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         input=input_data,
         capture_output=True,
         text=text,
+        env=env,
         timeout=timeout,
         check=check,
     )
@@ -350,7 +364,7 @@ def screen_unpushed_commits(
     """
     root = repo_dir.resolve()
     rev_range = f"{base_ref}..HEAD"
-    log_r = _git(root, ["log", "--name-only", "--pretty=format:", rev_range], check=False)
+    log_r = _git(root, ["log", "-m", "--name-only", "--pretty=format:", rev_range], check=False)
     if log_r.returncode != 0:
         return {"ok": False, "reason": f"git_log_unpushed_failed:{base_ref}"}
     for line in log_r.stdout.splitlines():
@@ -361,13 +375,20 @@ def screen_unpushed_commits(
         if pat:
             return {"ok": False, "reason": f"unpushed_secret_path:{rel} ({pat})"}
 
-    # Check sizes of all new blob objects in base_ref..HEAD
+    # Check paths AND sizes of all new blob objects in base_ref..HEAD (catches merge-only & renamed blobs too).
     objs_r = _git(root, ["rev-list", "--objects", "--filter=object:type=blob", rev_range], check=False)
     if objs_r.returncode != 0:
         return {"ok": False, "reason": f"git_rev_list_failed:{base_ref}"}
     blob_lines = [ln.strip() for ln in objs_r.stdout.splitlines() if ln.strip()]
     if not blob_lines:
         return {"ok": True, "reason": "ok", "unpushed_blob_bytes": 0}
+    for ln in blob_lines:
+        parts = ln.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip():
+            obj_path = parts[1].strip()
+            pat = _matches_secret_pattern(obj_path, extra_secret_patterns, allow_safe_template=True)
+            if pat:
+                return {"ok": False, "reason": f"unpushed_secret_object:{obj_path} ({pat})"}
     shas = "\n".join(ln.split(" ", 1)[0] for ln in blob_lines) + "\n"
     size_r = _git(root, ["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"], input_data=shas, check=False)
     if size_r.returncode != 0:
@@ -416,15 +437,25 @@ def extract_safe_untracked_tar(shadow_dir: Path, tar_bytes: bytes) -> list[str]:
             name = member.name
             while name.startswith("./"):
                 name = name[2:]
-            if not name or name.startswith("/") or ".." in Path(name).parts or ".git" in Path(name).parts:
+            rel_parts = Path(name).parts
+            if not name or name.startswith("/") or ".." in rel_parts or any(p.lower() == ".git" for p in rel_parts):
                 raise FleetExecError("UNSAFE_TAR", f"unsafe tar entry {member.name!r}", EX_SECURITY)
             if not member.isreg():
                 raise FleetExecError("UNSAFE_TAR", f"refusing non-regular tar entry {member.name!r}", EX_SECURITY)
             pat = _matches_secret_pattern(name, allow_safe_template=True)
             if pat:
                 raise FleetExecError("SECRET_TAR", f"secret pattern {pat} matched tar entry {name!r}", EX_SECURITY)
-            dest = (root / name).resolve()
-            if not _is_within_root(root, dest):
+            # Refuse any intermediate symlink parent component (prevents symlink-into-.git/hooks planting!).
+            cur = root
+            for comp in rel_parts[:-1]:
+                cur = cur / comp
+                if cur.is_symlink():
+                    raise FleetExecError("UNSAFE_TAR", f"tar parent is symlink: {name!r}", EX_SECURITY)
+            raw_dest = root / name
+            if raw_dest.is_symlink():
+                raise FleetExecError("UNSAFE_TAR", f"tar destination is symlink: {name!r}", EX_SECURITY)
+            dest = raw_dest.resolve()
+            if not _is_within_root(root, dest) or any(p.lower() == ".git" for p in dest.relative_to(root).parts):
                 raise FleetExecError("UNSAFE_TAR", f"tar escape {name!r}", EX_SECURITY)
             dest.parent.mkdir(parents=True, exist_ok=True)
             fobj = tf.extractfile(member)
