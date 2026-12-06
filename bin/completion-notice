@@ -486,20 +486,16 @@ def lead_ack(
         return 2, {"status": "failed", "error": "--msg-id is required for legacy --lead-ack"}
 
     remote_host: str | None = None
+    remote_host_err: str | None = None
     if sidecar is not None and sidecar.get("server_id") and not disk_only:
         try:
             remote_host = _resolve_remote_paseo_host(paseo, str(sidecar["server_id"]))
         except LookupError as exc:
-            sys.stderr.write(f"completion-notice: {exc}\n")
-            return 1, {
-                "status": "failed",
-                "worker": worker,
-                "msg_id": msg_id,
-                "routes": [],
-                "error": str(exc),
-            }
+            # Never drop the durable disk ack / remote mirror when Paseo peer lookup is unavailable.
+            remote_host_err = str(exc)
+            sys.stderr.write(f"completion-notice: warning: {exc}; falling back to disk ack\n")
 
-    if not disk_only:
+    if not disk_only and remote_host_err is None:
         _, archived = (
             inspect_agent(worker, paseo=paseo, remote_host=remote_host)
             if remote_host
@@ -528,7 +524,7 @@ def lead_ack(
         if sidecar_path is not None and _mirror_remote_ack(sidecar_path, ack_file):
             routes.append("remote_disk")
 
-    if disk_only:
+    if disk_only or remote_host_err is not None:
         result_disk: dict[str, Any] = {
             "status": "acked" if routes else "failed",
             "worker": worker,
@@ -537,6 +533,8 @@ def lead_ack(
         }
         if ack_file:
             result_disk["ack_file"] = ack_file
+        if remote_host_err is not None:
+            result_disk["warning"] = f"skipped remote prompt ack ({remote_host_err}); disk ack written"
         return (0 if routes else 1), result_disk
 
     # Route (a): wait for idle (stopping immediately if the worker is archived mid-wait)

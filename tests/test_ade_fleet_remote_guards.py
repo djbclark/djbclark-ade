@@ -226,6 +226,40 @@ elif "send" in args:
     logged = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert any("--host" in c and "wss://vps-hub.ts.net:7263" in c and "send" in c for c in logged)
 
+    # Even when Paseo daemon is unreachable, legacy --lead-ack MUST still write local + remote disk ack!
+    Path(f"{l_done}.ack").unlink()
+    Path(f"{r_done}.ack").unlink()
+    down_paseo = tmp_path / "down-paseo"
+    down_paseo.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+    os.chmod(down_paseo, 0o755)
+    cn_down = subprocess.run(
+        [
+            sys.executable,
+            str(BIN / "completion-notice"),
+            "--lead-ack",
+            "--worker",
+            worker_id,
+            "--msg-id",
+            "m-remote-down",
+            "--done",
+            str(l_done),
+            "--paseo",
+            str(down_paseo),
+            "--no-wait-post-ack",
+        ],
+        env=local_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cn_down.returncode == 0, f"stdout={cn_down.stdout} stderr={cn_down.stderr}"
+    res_down = json.loads(cn_down.stdout)
+    assert res_down["status"] == "acked"
+    assert "disk" in res_down["routes"]
+    assert "remote_disk" in res_down["routes"]
+    assert Path(f"{l_done}.ack").exists()
+    assert Path(f"{r_done}.ack").exists()
+
 
 def test_remote_sync_ssh_transport_quotes_remote_shell_and_blocks_injection(tmp_path: Path) -> None:
     """Stub ssh joining remote args through `sh -c` proves fetch and mirror-ack quote safely."""
