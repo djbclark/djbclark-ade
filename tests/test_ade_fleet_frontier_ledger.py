@@ -1,0 +1,168 @@
+"""Tests for Phase 1B-1 shared NATS CAS frontier ledger and fail-closed cross-host recovery."""
+from __future__ import annotations
+
+import copy
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_frontier_reservations as afr  # noqa: E402
+import route_agent as ra  # noqa: E402
+
+
+class _MockNatsBackend:
+    """In-memory JetStream CAS backend with optional conflict injection."""
+
+    def __init__(self, *, fail_once: bool = False, fail_always: bool = False) -> None:
+        self.seq = 0
+        self.record: dict[str, Any] | None = None
+        self.fail_once = fail_once
+        self.fail_always = fail_always
+        self.cas_calls = 0
+
+    def get(self) -> tuple[int, dict[str, Any] | None]:
+        if self.fail_always:
+            raise afr.LedgerError("broker down")
+        return self.seq, copy.deepcopy(self.record)
+
+    def cas(self, expected_seq: int, record: dict[str, Any]) -> int:
+        self.cas_calls += 1
+        if self.fail_always:
+            raise afr.LedgerError("broker down")
+        if self.fail_once:
+            self.fail_once = False
+            # Simulate concurrent writer advancing sequence before our CAS lands
+            self.seq += 1
+            raise afr.NatsCasConflict({"seq": self.seq, "record": copy.deepcopy(self.record)})
+        if expected_seq != self.seq:
+            raise afr.NatsCasConflict({"seq": self.seq, "record": copy.deepcopy(self.record)})
+        self.seq += 1
+        self.record = copy.deepcopy(record)
+        return self.seq
+
+
+def test_shared_nats_cas_ledger_retries_conflict_and_enforces_remote_claim_handshake(tmp_path: Path) -> None:
+    mirror = tmp_path / "frontier.json"
+    backend = _MockNatsBackend(fail_once=True)
+    now = 1_700_000_000.0
+
+    # Reserve through NATS CAS with one injected CAS conflict -> retries cleanly and mirrors locally!
+    row = afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=20.0,
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=now,
+        path=mirror,
+        nats_backend=backend,
+    )
+    assert backend.cas_calls == 2
+    assert row["origin_server_id"] == "srv_bigmac"
+    assert row["target_server_id"] == "srv_vps"
+    assert mirror.exists()
+
+    # Lead claims launch atomically
+    claimed = afr.claim_launch(
+        row["id"],
+        claim_token="lc-remote-1",
+        holder="11111111-1111-4111-8111-111111111111",
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=now + 1,
+        path=mirror,
+        nats_backend=backend,
+    )
+    assert claimed["launch_claim"] == "lc-remote-1"
+
+    # Target verification rejects wrong target_server_id or wrong token
+    with pytest.raises(afr.Refused, match="targets"):
+        afr.verify_remote_claim(
+            row["id"], claim_token="lc-remote-1", target_server_id="srv_mac",
+            now=now + 2, path=mirror, nats_backend=backend,
+        )
+    with pytest.raises(afr.Refused, match="mismatch"):
+        afr.verify_remote_claim(
+            row["id"], claim_token="lc-wrong", target_server_id="srv_vps",
+            now=now + 2, path=mirror, nats_backend=backend,
+        )
+
+    # Target verification passes for exact (id, token, target_server_id)
+    verified = afr.verify_remote_claim(
+        row["id"], claim_token="lc-remote-1", target_server_id="srv_vps",
+        now=now + 2, path=mirror, nats_backend=backend,
+    )
+    assert verified["id"] == row["id"]
+
+    # Attach host-qualified consumer <server_id>:<agent_id>
+    qual = afr.qualify_consumer("22222222-2222-4222-8222-222222222222", "srv_vps")
+    assert qual == "srv_vps:22222222-2222-4222-8222-222222222222"
+    attached = afr.attach(
+        row["id"], [qual], claim_token="lc-remote-1", expected_target_server_id="srv_vps",
+        now=now + 3, path=mirror, nats_backend=backend,
+    )
+    assert attached is not None
+    assert attached["consumers"] == [qual]
+    assert "launch_claim" not in attached
+
+    # Release and verify +5.0 s cross-host clock-skew reconciliation margin!
+    rel = afr.release(row["id"], now=now + 10, path=mirror, nats_backend=backend)
+    assert rel is not None and rel["state"] == "settling"
+    assert afr.reconciled(rel, now + 10.0) is False  # 0 s after release: not yet reconciled!
+    assert afr.reconciled(rel, now + 14.9) is False  # < +5.0 s margin
+    assert afr.reconciled(rel, now + 15.0) is True   # >= +5.0 s margin
+
+
+def test_nats_backend_fails_closed_when_broker_unavailable(tmp_path: Path) -> None:
+    mirror = tmp_path / "frontier.json"
+    down = _MockNatsBackend(fail_always=True)
+    v = afr.view(path=mirror, nats_backend=down)
+    assert v.error is not None and "broker down" in v.error
+
+
+def test_unreserved_frontier_consumers_matches_host_qualified_consumer() -> None:
+    aid = "33333333-3333-4333-8333-333333333333"
+    active_rows = [{
+        "id": "fr-1",
+        "kind": "frontier",
+        "pool": "claude",
+        "holder": "11111111-1111-4111-8111-111111111111",
+        "state": "held",
+        "consumers": [f"srv_vps:{aid}"],
+        "target_server_id": "srv_vps",
+    }]
+    paseo_rows = [{
+        "id": aid,
+        "serverId": "srv_vps",
+        "provider": "claude",
+        "model": "claude-opus-5-5-20261101",
+        "status": "running",
+        "archived": False,
+        "labels": {"ade.kind": "frontier"},
+    }]
+    unres, err = ra.unreserved_frontier_consumers(paseo_rows, active_rows)
+    assert err is None
+    assert unres == []
+
+
+def test_remote_recover_settle_fails_closed_when_target_server_offline(monkeypatch) -> None:
+    def fake_paseo_json(cmd: list[str], **_kw):
+        if cmd == ["status"]:
+            return {"serverId": "srv_bigmac"}, "ok"
+        if cmd == ["host", "ls"]:
+            return [{"serverId": "srv_vps", "status": "offline", "targetDescription": "wss://vps:7263"}], "ok"
+        return None, "unreachable"
+
+    monkeypatch.setattr(ra, "_paseo_json", fake_paseo_json)
+    rows, why = ra._read_remote_paseo_rows("srv_vps", include_archived=False)
+    assert rows is None
+    assert "not online" in why

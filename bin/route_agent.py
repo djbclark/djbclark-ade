@@ -2576,6 +2576,41 @@ def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None
         return paseo_agent_rows()
 
 
+def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -> tuple[list[Any] | None, str]:
+    """Read Paseo agent rows from a specific `server_id` (local if matching local daemon, else paired peer via
+    `paseo host ls --json`). Fails closed (`(None, reason)`) whenever `server_id` is offline, unpaired, or unreadable
+    (CRITICAL-2 / docs/fleet-load-distribution.md §VIII)."""
+    st_data, st_why = _paseo_json(["status"])
+    if isinstance(st_data, dict) and st_data.get("serverId") == server_id:
+        return (
+            _read_all_paseo_rows(bypass_memo=True)
+            if include_archived
+            else _read_live_paseo_rows(bypass_memo=True)
+        )
+    hosts_data, hosts_why = _paseo_json(["host", "ls"])
+    if not isinstance(hosts_data, list):
+        return None, f"cannot list paired Paseo hosts to verify target_server_id {server_id!r} ({hosts_why})"
+    peer = next((h for h in hosts_data if isinstance(h, dict) and h.get("serverId") == server_id), None)
+    if peer is None:
+        return None, f"target_server_id {server_id!r} is not paired in local Paseo host list (failing closed)"
+    if peer.get("status") != "online":
+        return None, f"target_server_id {server_id!r} is not online (status={peer.get('status')!r}; failing closed)"
+    target_url = peer.get("targetDescription")
+    if not isinstance(target_url, str) or not target_url:
+        return None, f"target_server_id {server_id!r} has no targetDescription endpoint (failing closed)"
+    cmd = ["--host", target_url, "ls", "-a", "-g"] if include_archived else ["--host", target_url, "ls", "--background", "-g"]
+    rows, why = _paseo_json(cmd)
+    if not isinstance(rows, list):
+        return None, f"remote Paseo census on {server_id!r} failed ({why}; failing closed)"
+    tagged: list[Any] = []
+    for item in rows:
+        if isinstance(item, dict):
+            tagged.append({**item, "serverId": item.get("serverId") or server_id})
+        else:
+            tagged.append(item)
+    return tagged, "remote-paseo"
+
+
 def _validate_archived_and_status(row: dict[str, Any]) -> tuple[bool, str | None]:
     """Validate `archived`, `archivedAt`, and `status` types BEFORE excluding a census row.
 
@@ -3560,9 +3595,20 @@ def unreserved_frontier_consumers(
     pool_filter = reservation_peers(pool, quota) if pool else None
     out: list[dict[str, Any]] = []
     for aid, svc_name, item, labels, model in live_frontier:
+        row_srv = item.get("serverId") if isinstance(item.get("serverId"), str) else None
+
+        def _matches_consumer(cids: set[str], _aid: str = aid, _srv: str | None = row_srv) -> bool:
+            if _aid in cids:
+                return True
+            if _srv and f"{_srv}:{_aid}" in cids:
+                return True
+            if _srv is None:
+                return any(_ledger.parse_consumer(c)[1] == _aid for c in cids)
+            return False
+
         matched_slot = next(
             (idx for idx, (peers, cids) in enumerate(held_slots)
-             if idx not in used_slots and svc_name in peers and aid in cids),
+             if idx not in used_slots and svc_name in peers and _matches_consumer(cids)),
             None,
         )
         if matched_slot is not None:
@@ -5721,11 +5767,14 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             if args.operator_confirmed and not args.settle:
                 parser.error("--operator-confirmed requires --settle")
 
-            def _verified_rows(include_archived: bool) -> tuple[list[dict[str, Any]] | None, str | None]:
-                raw_rows, why = (
-                    _read_all_paseo_rows(bypass_memo=True) if include_archived
-                    else _read_live_paseo_rows(bypass_memo=True)
-                )
+            def _verified_rows(include_archived: bool, *, target_server_id: str | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
+                if target_server_id:
+                    raw_rows, why = _read_remote_paseo_rows(target_server_id, include_archived=include_archived)
+                else:
+                    raw_rows, why = (
+                        _read_all_paseo_rows(bypass_memo=True) if include_archived
+                        else _read_live_paseo_rows(bypass_memo=True)
+                    )
                 if raw_rows is None or not isinstance(raw_rows, list):
                     return None, f"Paseo census unreadable, failing recovery closed: {why}"
                 clean: list[dict[str, Any]] = []
@@ -5745,11 +5794,15 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return clean, None
 
             def _verify_consumer(row: dict[str, Any], cid: str) -> str | None:
-                rows_all, err = _verified_rows(include_archived=True)
+                target_srv = row.get("target_server_id")
+                rows_all, err = _verified_rows(include_archived=True, target_server_id=target_srv)
                 if err is not None:
                     return err
                 claim = row.get("launch_claim")
-                hit = next((x for x in (rows_all or []) if x.get("id") == cid), None)
+                cid_srv, bare_cid = _ledger.parse_consumer(cid)
+                if target_srv and cid_srv and cid_srv != target_srv:
+                    return f"consumer {cid!r} server {cid_srv!r} does not match reservation target_server_id {target_srv!r}"
+                hit = next((x for x in (rows_all or []) if x.get("id") == bare_cid), None)
                 if hit is None:
                     return f"consumer {cid!r} was not found in Paseo; cannot verify recovery for {row['id']}"
                 got_claim = (hit.get("labels") or {}).get("ade.launch_claim")
@@ -5761,7 +5814,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return None
 
             def _verify_no_live_claim(row: dict[str, Any]) -> str | None:
-                live_rows, err = _verified_rows(include_archived=False)
+                target_srv = row.get("target_server_id")
+                live_rows, err = _verified_rows(include_archived=False, target_server_id=target_srv)
                 if err is not None:
                     return err
                 claim = row.get("launch_claim")
@@ -5771,7 +5825,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                     if (x.get("labels") or {}).get("ade.launch_claim") == claim
                 ]
                 if matches:
-                    bind_cmd = shlex.join(["route_agent.py", "recover", row["id"], "--holder", holder, "--consumer", matches[0]])
+                    bind_cid = _ledger.qualify_consumer(matches[0], target_srv) if target_srv else matches[0]
+                    bind_cmd = shlex.join(["route_agent.py", "recover", row["id"], "--holder", holder, "--consumer", bind_cid])
                     return (
                         f"live agent(s) {', '.join(matches)} carry ade.launch_claim={claim!r}; "
                         f"cannot settle while live (run `{bind_cmd}`)"
@@ -5866,7 +5921,9 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
         row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota), cap=cap,
                               estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
-                              consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at)
+                              consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at,
+                              origin_server_id=getattr(args, "origin_server_id", None),
+                              target_server_id=getattr(args, "target_server_id", None))
     except _ledger.Refused as exc:
         print(f"route_agent {cmd}: refused: {exc.reason}", file=sys.stderr)
         return 75
@@ -5908,6 +5965,8 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--estimate", type=float, default=None, metavar="PCT",
                     help="percent of the pool's headroom this consumer is expected to spend (default: the slice's estimate floor)")
     rs.add_argument("--consumer", action="append", default=[], help="full agent id that will consume the pool (repeatable; `attach` adds later)")
+    rs.add_argument("--origin-server-id", default=None, help="origin Paseo serverId reserving this cross-host frontier slot")
+    rs.add_argument("--target-server-id", default=None, help="target Paseo serverId where the frontier worker will run")
     rs.add_argument("--json", action="store_true")
     rl = sub.add_parser("release", help="the consumer finished: free the slot; its estimate keeps counting until a newer quota reading")
     rl.add_argument("id")
