@@ -2328,17 +2328,45 @@ def expand_argv(
     return out
 
 
+def linux_distro_family(os_release: Path = Path("/etc/os-release")) -> str | None:
+    """Return ``arch`` on Arch/Omarchy Linux hosts (from ``/etc/os-release``), else ``None``."""
+    try:
+        raw = os_release.read_text(encoding="utf-8", errors="replace")[:8192]
+    except OSError:
+        return None
+    tokens: set[str] = set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key not in ("ID", "ID_LIKE"):
+            continue
+        cleaned = value.strip().strip('"').strip("'").lower()
+        tokens.update(cleaned.split())
+    if tokens & {"arch", "archlinux", "omarchy"}:
+        return "arch"
+    return None
+
+
 def pick_system_argv(
     row: dict[str, Any],
     *,
     system: str | None = None,
+    distro_family: str | None = None,
 ) -> list[str] | None:
-    """Choose platform system recipe: Darwin prefers ``system_argv_darwin``, else ``system_argv``."""
+    """Choose platform system recipe: Darwin prefers ``system_argv_darwin``, Arch/Omarchy Linux prefers ``system_argv_arch``, else ``system_argv``."""
     sysname = (system or platform.system()).lower()
     if sysname == "darwin":
         darwin = row.get("system_argv_darwin")
         if isinstance(darwin, list) and darwin:
             return list(darwin)
+    elif sysname == "linux":
+        family = distro_family.lower() if isinstance(distro_family, str) else linux_distro_family()
+        if family == "arch":
+            arch_argv = row.get("system_argv_arch")
+            if isinstance(arch_argv, list) and arch_argv:
+                return list(arch_argv)
     generic = row.get("system_argv")
     if isinstance(generic, list) and generic:
         return list(generic)

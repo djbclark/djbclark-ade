@@ -65,7 +65,9 @@ router/gate readers retain their explicit existing domain scope.
   Tokens: `{bin}`, `{root}`, `{home}`, `{prefix}` (default `~/.local/bin` or
   `ADE_INSTALL_PREFIX`).
 - `needs_system = true` marks package-manager / root paths; pair with
-  `system_argv` (Linux) and optional `system_argv_darwin` (Homebrew).
+  `system_argv` (Debian/Ubuntu `apt-get`), optional `system_argv_arch`
+  (Arch/Omarchy `pacman`, detected via `/etc/os-release` `ID`/`ID_LIKE`, added
+  2026-12-06), and optional `system_argv_darwin` (Homebrew).
   `--system --dry-run` / `--print-system-argv` preview the platform pick;
   live system exec needs `--yes --system --apply-system` (default refuse).
 - `probe_warn_exit` (optional, array of exit codes 1-255, needs `probe_argv` and

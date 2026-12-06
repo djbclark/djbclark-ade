@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""ade-try-omarchy-status: read-only check whether Try Omarchy is running and SSH-reachable for opportunistic testing.
+
+usage: ade-try-omarchy-status [--json] [--host HOST] [--port PORT] [--timeout SECONDS] [--ssh-check] [--ssh-target TARGET]
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_try_omarchy import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
