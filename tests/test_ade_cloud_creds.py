@@ -1329,6 +1329,80 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     assert recovered_claims["nats"]["revocations"][u_cmp] > sealed_revoked_at
     assert recovered_claims["nats"]["revocations"][cb["uExtra"]] == cb["revSupTs"]
 
+    # Authenticated legacy v1 seal transition (both 9-field and 11-field historical shapes):
+    # refuses policy rollback (source iat <= seal.iat) and clears cleanly on a strictly newer
+    # compacted policy even after wall-clock cutoff advancement.
+    v1_builder = """
+    import crypto from 'node:crypto';
+    import fs from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    const { encodeJwt, fromSeed } = await import(pathToFileURL(process.env.NKEYS_JS).href);
+    const baseJwt = fs.readFileSync(process.env.CLOUD_JWT, 'utf8').trim();
+    const opSeed = fs.readFileSync(process.env.OP_SEED_FILE, 'utf8').trim();
+    const op = fromSeed(opSeed, 'operator');
+    const base = JSON.parse(Buffer.from(baseJwt.split('.')[1], 'base64url').toString('utf8'));
+    const uCmp = process.env.U_CMP;
+    const sealIat = Math.floor(Date.now() / 1000) - 20;
+    const revMap = { [uCmp]: sealIat - 5 };
+    const revHash = crypto.createHash('sha256').update(JSON.stringify(Object.entries(revMap).sort())).digest('hex');
+    const p9 = {
+      version: 1, type: 'ade-cloud-creds-overflow-seal', operator_pub: op.publicKey,
+      account_pub: base.sub, iat: sealIat, revocation_count: 1, revocations_sha256: revHash,
+      merged_jwt_bytes: 140000, max_jwt_bytes: 131072,
+    };
+    const p11 = {
+      version: 1, type: 'ade-cloud-creds-overflow-seal', operator_pub: op.publicKey,
+      account_pub: base.sub, iat: sealIat, revoked_user_pub: uCmp, revoked_at: sealIat - 5,
+      revocation_count: 1, revocations_sha256: revHash, merged_jwt_bytes: 140000, max_jwt_bytes: 131072,
+    };
+    const signV1 = (p) => JSON.stringify({
+      payload: p,
+      sig_b64u: op.sign(Buffer.from('ade-cloud-creds-overflow-seal-v1\\n' + JSON.stringify(p), 'utf8')).toString('base64url'),
+    });
+    const staleJwt = encodeJwt({ ...base, iat: sealIat, nats: { ...base.nats, revocations: revMap } }, opSeed, 'operator').jwt;
+    const freshJwt = encodeJwt({ ...base, iat: sealIat + 5, nats: { ...base.nats, description: 'v1-migrated', revocations: revMap } }, opSeed, 'operator').jwt;
+    process.stdout.write(JSON.stringify({ seal9: signV1(p9), seal11: signV1(p11), staleJwt, freshJwt, sealIat }));
+    """
+    r_v1b = subprocess.run(
+        [node, "--input-type=module", "-e", v1_builder],
+        capture_output=True, text=True, check=True, timeout=30,
+        env={
+            **os.environ,
+            "NKEYS_JS": str(nkeys_js),
+            "CLOUD_JWT": str(cloud_jwt_path),
+            "OP_SEED_FILE": str(op_seed_file),
+            "U_CMP": u_cmp,
+        },
+    )
+    v1 = json.loads(r_v1b.stdout)
+    v1_stale_p = tmp_path / "v1_stale.jwt"
+    v1_stale_p.write_text(v1["staleJwt"] + "\n", encoding="utf-8")
+    v1_fresh_p = tmp_path / "v1_fresh.jwt"
+    v1_fresh_p.write_text(v1["freshJwt"] + "\n", encoding="utf-8")
+
+    for label, seal_str in (("9field", v1["seal9"]), ("11field", v1["seal11"])):
+        v1_st = tmp_path / f"v1_{label}.json"
+        v1_out = tmp_path / f"v1_{label}_out.jwt"
+        v1_seal = v1_st.parent / f".{v1_st.name}.{init['cloud_account_pub']}.overflow-seal.json"
+        v1_seal.write_text(seal_str + "\n", encoding="utf-8")
+        os.chmod(v1_seal, 0o600)
+        r_v1_stale = _run(
+            "revoke", "--account-jwt-file", str(v1_stale_p), "--user-pub", u_cmp,
+            "--out-jwt", str(v1_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(v1_st),
+        )
+        assert r_v1_stale.returncode == 1
+        assert "policy rollback" in json.loads(r_v1_stale.stdout)["error"]
+        assert not v1_out.exists()
+        r_v1_ok = _run(
+            "revoke", "--account-jwt-file", str(v1_fresh_p), "--user-pub", u_cmp,
+            "--out-jwt", str(v1_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(v1_st),
+        )
+        assert r_v1_ok.returncode == 0, f"{label}: stdout={r_v1_ok.stdout} stderr={r_v1_ok.stderr}"
+        assert v1_out.exists() and not v1_seal.exists()
+        assert _decode_jwt_claims(v1_out.read_text(encoding="utf-8"))["nats"]["revocations"][u_cmp] > v1["sealIat"]
+
     # Bridge stdin cap error reports the configured 4 MiB byte limit (not hardcoded 1 MiB).
     r_stdin = subprocess.run(
         [node, str(BRIDGE_JS), "verify-user"],
