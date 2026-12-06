@@ -521,7 +521,7 @@ owner = "remote:www.superlogical.com"
 state = "shared-safe"
 auth = { kind = "oauth", keys = [], store = "client-oauth" }
 capabilities = ["rex-docs", "rex-changelog", "rex-discord-threads"]
-expected = { pi = "user" }
+expected = {}
 footprint_label = "0"
 doc = "https://www.superlogical.com/rex/docs/community/community-mcp"
-notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via the docs form). Sign in (Discord OAuth): pi mcp login superlogical. Added 2026-12-05."
+notes = "Official Superlogical read-only community MCP (Rex docs, changelog, Discord threads). Blocked until djbclark joins the Rex Discord (invite requested 2026-12-05 via the docs form). Not yet configured in any client (add a Pi expected state once sign-in works): pi mcp login superlogical. Added 2026-12-05."
