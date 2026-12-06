@@ -295,7 +295,7 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 
 1. Send with native `paseo send --json`. Shape: positional agent id (or unique shortId prefix — never a title)
    plus `--prompt '…'` or `--prompt-file PATH` (not `--agent` / `--text`). Examples:
-   `paseo send --json --no-wait <id> --prompt '…'`, or a trailing message string where the installed CLI accepts it.
+   `paseo send --json --no-wait <id> --prompt '…'`, or `paseo send --json --no-wait -- <id> '…'` (positional message; **never** put `--` before `--prompt`, because `--` ends option parsing and sends the literal string `"--prompt"` as the message).
    For owner / deadline / load-watch notices that must interrupt a steerable turn, add `--behavior steer`.
 2. **What counts as delivered**: a sourceless send (deadline, load-watch: no `$PASEO_AGENT_ID`) is delivered when
    JSON `.status` is `sent` or `completed` only. An agent's send is **accepted** when Paseo queues it: agent-to-agent

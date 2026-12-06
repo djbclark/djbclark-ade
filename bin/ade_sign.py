@@ -2,11 +2,13 @@
 
 Implements docs/signed-agent-message.md:
 - Strict UTF-8 (no BOM, no replacement) + RFC 8785 JCS integer-only profile
-- Domain-separated Ed25519 signing/verification via Node 22+ lib/ade-sign/cli.js
-- Split key registry serialized by flock: static TOML (~/.config/djbclark-ade/sign-keys.toml)
-  + dynamic SQLite session registry (~/.local/state/djbclark-ade/sign-keys/session-keys.sqlite)
-- Shared host-local SQLite WAL replay + single-use spent-approval store
-- Fail-closed payload-free verification audit log (~/.local/state/djbclark-ade/sign-audit/verify.jsonl)
+- Domain-separated Ed25519 signing/verification via trusted Node 22+ lib/ade-sign/cli.js
+  (no ambient PATH fallback; fixed public error mapping)
+- Split key registry serialized by per-store authoritative flock files:
+  static TOML (~/.config/djbclark-ade/sign-keys.toml) +
+  dynamic SQLite session registry (~/.local/state/djbclark-ade/sign-keys/session-keys.sqlite)
+- Shared host-local SQLite WAL replay + single-use spent-approval + durable audit store
+- Fail-closed payload-free JSONL audit mirror (~/.local/state/djbclark-ade/sign-audit/verify.jsonl)
 """
 
 from __future__ import annotations
@@ -14,12 +16,12 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import fcntl
+import glob
 import hashlib
 import hmac
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -56,7 +58,7 @@ ISO_UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 ID_STR_RE = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
 ACTION_TYPE_RE = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
-SIG_B64_RE = re.compile(r"[A-Za-z0-9+/]{86}==")
+SIG_B64_RE = re.compile(r"[A-Za-z0-9+/]{85}[AQgw]==")
 
 # (default_ttl_sec, max_ttl_sec) per (provenance, kind)
 TTL_LIMITS: dict[tuple[str, str], tuple[int, int]] = {
@@ -126,6 +128,19 @@ TRUSTED_NODE_PATHS = (
     "/usr/local/bin/node",
     "/usr/bin/node",
 )
+TRUSTED_HOSTED_NODE_GLOBS = (
+    "/opt/hostedtoolcache/node/*/x64/bin/node",
+    "/opt/hostedtoolcache/node/*/arm64/bin/node",
+)
+
+_NODE_ERROR_REASONS: dict[str, tuple[str, str]] = {
+    "parse": ("version", "invalid JSON input"),
+    "canonicalize": ("version", "canonicalization failed"),
+    "key": ("key", "cryptographic key rejected"),
+    "version": ("version", "unsupported signed object type"),
+    "signature": ("signature", "cryptographic operation failed"),
+    "usage": ("signature", "invalid cryptographic core invocation"),
+}
 
 
 class SignError(Exception):
@@ -149,7 +164,7 @@ class KeyRecord:
 
 
 # ---------------------------------------------------------------------------
-# Paths, strict UTF-8, & fail-closed filesystem helpers
+# Paths, strict UTF-8, & fail-closed ancestor/filesystem helpers
 # ---------------------------------------------------------------------------
 
 
@@ -165,14 +180,6 @@ def default_session_keys_db() -> Path:
     if env:
         return Path(env)
     return Path.home() / ".local" / "state" / "djbclark-ade" / "sign-keys" / "session-keys.sqlite"
-
-
-def default_registry_lock_path(session_db: Path | None = None) -> Path:
-    env = os.environ.get("ADE_SIGN_KEYS_LOCK", "").strip()
-    if env:
-        return Path(env)
-    base = (session_db or default_session_keys_db()).parent
-    return base / "registry.lock"
 
 
 def default_replay_db() -> Path:
@@ -198,14 +205,82 @@ def decode_strict_utf8(raw_bytes: bytes) -> str:
         raise SignError("version", "invalid UTF-8 byte sequence") from exc
 
 
-def _ensure_trusted_dir(path: Path, failure_class: str = "key") -> None:
-    """Ensure a non-symlink, owner-only (0700) state directory exists, failing closed."""
+def _validate_ancestors(target: Path, *, failure_class: str, allow_missing_tail: bool = False) -> None:
+    """Validate every existing ancestor component from root down to target.parent.
+
+    Rejects user-owned intermediate symlinks and non-sticky group/world-writable
+    directories so a protected leaf directory cannot be redirected through an
+    untrusted ancestor. Permits root-owned OS top-level symlinks (e.g. macOS
+    /var -> /private/var and /tmp -> /private/tmp).
+    """
     euid = os.geteuid()
+    abs_path = Path(os.path.abspath(str(target)))
+    ancestors = list(reversed(abs_path.parents))
+    for anc in ancestors:
+        try:
+            st = os.lstat(anc)
+        except FileNotFoundError as exc:
+            if allow_missing_tail:
+                break
+            raise SignError(failure_class, "ancestor directory missing") from exc
+        except OSError as exc:
+            raise SignError(failure_class, "ancestor directory unreadable") from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            if st.st_uid != 0:
+                raise SignError(failure_class, "untrusted intermediate symlink rejected")
+            try:
+                resolved_st = os.stat(anc)
+            except OSError as exc:
+                raise SignError(failure_class, "dangling intermediate symlink rejected") from exc
+            if resolved_st.st_uid != 0 or not stat.S_ISDIR(resolved_st.st_mode):
+                raise SignError(failure_class, "untrusted intermediate symlink target rejected")
+            continue
+
+        if not stat.S_ISDIR(st.st_mode):
+            raise SignError(failure_class, "ancestor path component is not a directory")
+        if st.st_uid not in (0, euid):
+            raise SignError(failure_class, "ancestor directory owner untrusted")
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o022) != 0 and not (bool(mode & stat.S_ISVTX) and st.st_uid == 0):
+            raise SignError(failure_class, "ancestor directory is group/world writable")
+
+
+def _ensure_trusted_dir(path: Path, failure_class: str = "key") -> Path:
+    """Ensure a non-symlink, owner-only (0700) state directory under trusted ancestors."""
+    euid = os.geteuid()
+    abs_dir = Path(os.path.abspath(str(path)))
+    _validate_ancestors(abs_dir, failure_class=failure_class, allow_missing_tail=True)
+
+    # Create any missing tail components strictly with mode 0700
+    missing: list[Path] = []
+    cur = abs_dir
+    while True:
+        try:
+            os.lstat(cur)
+            break
+        except FileNotFoundError:
+            missing.append(cur)
+            if cur.parent == cur:
+                raise SignError(failure_class, "cannot locate filesystem root") from None
+            cur = cur.parent
+        except OSError as exc:
+            raise SignError(failure_class, "state directory stat failed") from exc
+
+    for to_create in reversed(missing):
+        try:
+            os.mkdir(to_create, 0o700)
+            os.chmod(to_create, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SignError(failure_class, "state directory creation failed") from exc
+
+    # Re-validate all ancestors now that the chain exists
+    _validate_ancestors(abs_dir, failure_class=failure_class, allow_missing_tail=False)
+
     try:
-        if not path.exists() and not path.is_symlink():
-            path.mkdir(parents=True, mode=0o700, exist_ok=True)
-            os.chmod(path, 0o700)
-        st = os.lstat(path)
+        st = os.lstat(abs_dir)
     except OSError as exc:
         raise SignError(failure_class, "state directory unavailable") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -214,6 +289,7 @@ def _ensure_trusted_dir(path: Path, failure_class: str = "key") -> None:
         raise SignError(failure_class, "state directory owner mismatch")
     if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
         raise SignError(failure_class, "state directory permissions too broad")
+    return Path(os.path.realpath(abs_dir))
 
 
 def _validate_existing_private_file(path: Path, failure_class: str) -> None:
@@ -238,8 +314,11 @@ def _read_regular_nofollow(
     *,
     require_private_mode: bool = False,
     require_owner: bool = False,
+    require_trusted_ancestors: bool = False,
     failure_class: str = "key",
 ) -> str:
+    if require_trusted_ancestors:
+        _ensure_trusted_dir(path.parent, failure_class=failure_class)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(path), flags)
@@ -263,9 +342,10 @@ def _read_regular_nofollow(
 
 
 def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") -> None:
-    _ensure_trusted_dir(path.parent, failure_class=failure_class)
-    _validate_existing_private_file(path, failure_class=failure_class)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    trusted_dir = _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    real_target = trusted_dir / path.name
+    _validate_existing_private_file(real_target, failure_class=failure_class)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{real_target.name}.", dir=str(trusted_dir))
     try:
         os.chmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -273,7 +353,7 @@ def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") 
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        os.replace(tmp_name, real_target)
     except Exception:
         if fd >= 0:
             os.close(fd)
@@ -286,10 +366,11 @@ def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") 
 
 def _create_exclusive_private(path: Path, text: str, *, failure_class: str = "key") -> None:
     """Create a brand-new 0600 regular file without clobbering any existing entry."""
-    _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    trusted_dir = _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    real_target = trusted_dir / path.name
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(path), flags, 0o600)
+        fd = os.open(str(real_target), flags, 0o600)
     except FileExistsError as exc:
         raise SignError(failure_class, "refusing to overwrite existing file") from exc
     except OSError as exc:
@@ -305,39 +386,93 @@ def _create_exclusive_private(path: Path, text: str, *, failure_class: str = "ke
         if fd >= 0:
             os.close(fd)
         try:
-            os.unlink(path)
+            os.unlink(real_target)
         except OSError:
             pass
         raise
 
 
-def _validate_sqlite_path(db_path: Path, *, failure_class: str) -> None:
-    _ensure_trusted_dir(db_path.parent, failure_class=failure_class)
+def _prepare_sqlite_file(db_path: Path, *, failure_class: str) -> Path:
+    """Validate trusted directory + sidecars and pre-create DB 0600 without mutating process umask."""
+    trusted_dir = _ensure_trusted_dir(db_path.parent, failure_class=failure_class)
+    real_db = trusted_dir / db_path.name
     for suffix in ("", "-wal", "-shm"):
-        candidate = Path(str(db_path) + suffix)
-        _validate_existing_private_file(candidate, failure_class=failure_class)
+        _validate_existing_private_file(Path(str(real_db) + suffix), failure_class=failure_class)
+    if not real_db.exists():
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(real_db), flags, 0o600)
+            try:
+                os.chmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            _validate_existing_private_file(real_db, failure_class=failure_class)
+        except OSError as exc:
+            raise SignError(failure_class, "failed to create sqlite database") from exc
+    return real_db
+
+
+def _harden_sqlite_sidecars(real_db: Path, *, failure_class: str) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(real_db) + suffix)
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SignError(failure_class, "sqlite sidecar stat failed") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise SignError(failure_class, "sqlite sidecar unsafe")
+        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            try:
+                os.chmod(p, 0o600)
+            except OSError as exc:
+                raise SignError(failure_class, "sqlite sidecar chmod failed") from exc
 
 
 @contextlib.contextmanager
-def _registry_lock(lock_path: Path) -> Iterator[None]:
-    _ensure_trusted_dir(lock_path.parent, failure_class="key")
-    _validate_existing_private_file(lock_path, failure_class="key")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+def _acquire_store_locks(static_path: Path, session_db: Path) -> Iterator[None]:
+    """Acquire authoritative per-store flock files in deterministic sorted order.
+
+    Every writer sharing either static_path or session_db serializes on that exact
+    store's lock file, eliminating lost revocations and cross-store duplicate races.
+    """
+    static_dir = _ensure_trusted_dir(static_path.parent, failure_class="key")
+    session_dir = _ensure_trusted_dir(session_db.parent, failure_class="key")
+    lock_paths = sorted(
+        {
+            static_dir / f"{static_path.name}.lock",
+            session_dir / f"{session_db.name}.lock",
+        },
+        key=lambda p: str(p),
+    )
+    fds: list[int] = []
     try:
-        fd = os.open(str(lock_path), flags, 0o600)
-    except OSError as exc:
-        raise SignError("key", "registry lock unavailable") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-            raise SignError("key", "registry lock file unsafe")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        for lp in lock_paths:
+            _validate_existing_private_file(lp, failure_class="key")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(lp), flags, 0o600)
+            except OSError as exc:
+                raise SignError("key", "registry lock unavailable") from exc
+            try:
+                os.chmod(fd, 0o600)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                    raise SignError("key", "registry lock file unsafe")
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+            fds.append(fd)
+        yield
     finally:
-        os.close(fd)
+        for fd in reversed(fds):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _safe_meta(val: Any, max_len: int) -> str | None:
@@ -346,6 +481,25 @@ def _safe_meta(val: Any, max_len: int) -> str | None:
     if not KEY_ID_RE.fullmatch(val):
         return None
     return val
+
+
+def preflight_audit(audit_path: Path) -> Path:
+    """Verify the audit log path can be opened safely for append before committing state."""
+    trusted_dir = _ensure_trusted_dir(audit_path.parent, failure_class="audit")
+    real_audit = trusted_dir / audit_path.name
+    _validate_existing_private_file(real_audit, failure_class="audit")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(real_audit), flags, 0o600)
+    except OSError as exc:
+        raise SignError("audit", "audit log unavailable") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise SignError("audit", "audit log file unsafe")
+    finally:
+        os.close(fd)
+    return real_audit
 
 
 def append_audit(
@@ -361,12 +515,8 @@ def append_audit(
     nonce: str | None = None,
     receiver_scope: str | None = None,
 ) -> None:
-    """Write strictly payload-free metadata to the protected verification audit log.
-
-    Fails closed (raises SignError('audit', ...)) when the audit log cannot be safely written.
-    """
-    _ensure_trusted_dir(audit_path.parent, failure_class="audit")
-    _validate_existing_private_file(audit_path, failure_class="audit")
+    """Write strictly payload-free metadata to the protected verification audit log."""
+    real_audit = preflight_audit(audit_path)
     row = {
         "ts": format_utc(int(dt.datetime.now(dt.timezone.utc).timestamp())),
         "op": op,
@@ -382,7 +532,7 @@ def append_audit(
     payload = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(audit_path), flags, 0o600)
+        fd = os.open(str(real_audit), flags, 0o600)
     except OSError as exc:
         raise SignError("audit", "audit log unavailable") from exc
     try:
@@ -531,45 +681,65 @@ def format_utc(epoch: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Trusted Node Ed25519 bridge
+# Trusted Node Ed25519 bridge (NO ambient PATH fallback)
 # ---------------------------------------------------------------------------
 
 
 def _is_trusted_executable(candidate: str) -> str | None:
+    euid = os.geteuid()
+    egid = os.getegid()
     try:
-        real = os.path.realpath(candidate)
+        real = Path(os.path.realpath(candidate))
         st = os.stat(real)
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    if not os.access(real, os.X_OK):
+    if not os.access(str(real), os.X_OK):
         return None
-    # Reject world-writable executables; require root or current-user ownership
-    if (stat.S_IMODE(st.st_mode) & 0o002) != 0:
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
         return None
-    if st.st_uid not in (0, os.geteuid()):
+    if st.st_uid not in (0, euid):
         return None
-    return real
+    # Validate ancestors of the resolved executable: no untrusted symlinks, no world-writable
+    # dirs, and group-writable permitted only for root/self/macOS-Homebrew-admin (gid 80).
+    for anc in reversed(real.parents):
+        try:
+            ast = os.lstat(anc)
+        except OSError:
+            return None
+        if stat.S_ISLNK(ast.st_mode):
+            if ast.st_uid != 0:
+                return None
+            continue
+        if not stat.S_ISDIR(ast.st_mode) or ast.st_uid not in (0, euid):
+            return None
+        amode = stat.S_IMODE(ast.st_mode)
+        if (amode & 0o002) != 0:
+            return None
+        if (amode & 0o020) != 0 and ast.st_gid not in (0, egid, 80):
+            return None
+    return str(real)
 
 
 def resolve_trusted_node() -> str:
+    """Resolve Node from explicit ADE_SIGN_NODE_BIN or fixed system paths (never ambient PATH)."""
     explicit = os.environ.get("ADE_SIGN_NODE_BIN", "").strip()
     if explicit:
         resolved = _is_trusted_executable(explicit)
         if resolved is None:
             raise SignError("signature", "ADE_SIGN_NODE_BIN is not a trusted executable")
         return resolved
-    for path in TRUSTED_NODE_PATHS:
+
+    candidates: list[str] = list(TRUSTED_NODE_PATHS)
+    for pattern in TRUSTED_HOSTED_NODE_GLOBS:
+        candidates.extend(sorted(glob.glob(pattern), reverse=True))
+
+    for path in candidates:
         resolved = _is_trusted_executable(path)
         if resolved is not None:
             return resolved
-    found = shutil.which("node")
-    if found:
-        resolved = _is_trusted_executable(found)
-        if resolved is not None:
-            return resolved
-    raise SignError("signature", "no trusted node executable found")
+    raise SignError("signature", "no trusted node executable found; set ADE_SIGN_NODE_BIN")
 
 
 def _run_node_core(
@@ -581,9 +751,7 @@ def _run_node_core(
     if not SIGN_CLI_JS.is_file():
         raise SignError("key", "signing core script missing")
     node_bin = resolve_trusted_node()
-    env = {
-        "HOME": os.environ.get("HOME", ""),
-    }
+    env = {"HOME": os.environ.get("HOME", "")}
     if private_key_pem is not None:
         if op != "sign":
             raise SignError("key", "private key only permitted for sign operation")
@@ -611,10 +779,10 @@ def _run_node_core(
         raise SignError("signature", "node signing core returned malformed envelope")
     if proc.returncode != 0 or data["ok"] is not True:
         raw_code = data.get("error_code")
-        code = raw_code if isinstance(raw_code, str) and KEY_ID_RE.fullmatch(raw_code) else "signature"
-        err = data.get("error")
-        msg = err if isinstance(err, str) and len(err) <= 200 else "cryptographic core rejected input"
-        raise SignError(code, msg)
+        mapped_cls, mapped_msg = _NODE_ERROR_REASONS.get(
+            str(raw_code), ("signature", "cryptographic core rejected input")
+        )
+        raise SignError(mapped_cls, mapped_msg)
     return data
 
 
@@ -644,7 +812,7 @@ def _normalize_public_key_pem(pub_text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Split Key Registry (Static TOML + Dynamic SQLite, flock-serialized)
+# Split Key Registry (Static TOML + Dynamic SQLite, per-store flock-serialized)
 # ---------------------------------------------------------------------------
 
 
@@ -690,8 +858,13 @@ def _toml_quote(val: str) -> str:
 def load_static_registry(path: Path) -> dict[str, KeyRecord]:
     if not path.exists() and not path.is_symlink():
         return {}
-    _ensure_trusted_dir(path.parent, failure_class="key")
-    raw = _read_regular_nofollow(path, require_private_mode=True, require_owner=True, failure_class="key")
+    raw = _read_regular_nofollow(
+        path,
+        require_private_mode=True,
+        require_owner=True,
+        require_trusted_ancestors=True,
+        failure_class="key",
+    )
     try:
         doc = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as exc:
@@ -750,16 +923,12 @@ def save_static_registry(path: Path, records: dict[str, KeyRecord]) -> None:
 
 
 def _open_session_keys_db(db_path: Path) -> sqlite3.Connection:
-    _validate_sqlite_path(db_path, failure_class="key")
-    prev_umask = os.umask(0o077)
+    real_db = _prepare_sqlite_file(db_path, failure_class="key")
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(real_db), timeout=5.0, isolation_level=None)
     except sqlite3.Error as exc:
         raise SignError("key", "session key store unavailable") from exc
-    finally:
-        os.umask(prev_umask)
     try:
-        os.chmod(db_path, 0o600)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute(
@@ -776,13 +945,12 @@ def _open_session_keys_db(db_path: Path) -> sqlite3.Connection:
             )
             """
         )
-        for suffix in ("-wal", "-shm"):
-            p = Path(str(db_path) + suffix)
-            if p.exists():
-                os.chmod(p, 0o600)
+        _harden_sqlite_sidecars(real_db, failure_class="key")
         return conn
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, SignError) as exc:
         conn.close()
+        if isinstance(exc, SignError):
+            raise
         raise SignError("key", "session key store initialization failed") from exc
 
 
@@ -841,7 +1009,6 @@ def add_key(
     store: str = "static",
     static_path: Path | None = None,
     session_db: Path | None = None,
-    lock_path: Path | None = None,
     now_epoch: int | None = None,
 ) -> KeyRecord:
     if store not in ("static", "session"):
@@ -861,9 +1028,8 @@ def add_key(
     )
     sp = static_path or default_static_keys_path()
     sdb = session_db or default_session_keys_db()
-    lp = lock_path or default_registry_lock_path(sdb)
 
-    with _registry_lock(lp):
+    with _acquire_store_locks(sp, sdb):
         static_map = load_static_registry(sp)
         session_map = load_session_registry(sdb)
         if key_id in static_map or key_id in session_map:
@@ -903,7 +1069,8 @@ def add_key(
                 )
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise SignError("key", "failed to insert session key") from exc
             finally:
                 conn.close()
@@ -915,15 +1082,13 @@ def revoke_key(
     *,
     static_path: Path | None = None,
     session_db: Path | None = None,
-    lock_path: Path | None = None,
 ) -> KeyRecord:
     if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
         raise SignError("key", "invalid key_id")
     sp = static_path or default_static_keys_path()
     sdb = session_db or default_session_keys_db()
-    lp = lock_path or default_registry_lock_path(sdb)
 
-    with _registry_lock(lp):
+    with _acquire_store_locks(sp, sdb):
         static_map = load_static_registry(sp)
         session_map = load_session_registry(sdb)
         if key_id in static_map and key_id in session_map:
@@ -952,7 +1117,8 @@ def revoke_key(
                 conn.execute("UPDATE session_keys SET revoked = 1 WHERE key_id = ?", (key_id,))
                 conn.execute("COMMIT")
             except sqlite3.Error as exc:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise SignError("key", "failed to revoke session key") from exc
             finally:
                 conn.close()
@@ -1028,7 +1194,7 @@ def list_keys(
 
 
 # ---------------------------------------------------------------------------
-# Durable SQLite Replay & Spent-Approval Store
+# Durable SQLite Replay, Spent-Approval & Atomic Audit Store
 # ---------------------------------------------------------------------------
 
 
@@ -1037,16 +1203,12 @@ class ReplayStore:
         self.db_path = db_path
 
     def _connect(self) -> sqlite3.Connection:
-        _validate_sqlite_path(self.db_path, failure_class="replay")
-        prev_umask = os.umask(0o077)
+        real_db = _prepare_sqlite_file(self.db_path, failure_class="replay")
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+            conn = sqlite3.connect(str(real_db), timeout=5.0, isolation_level=None)
         except sqlite3.Error as exc:
             raise SignError("replay", "replay store unavailable") from exc
-        finally:
-            os.umask(prev_umask)
         try:
-            os.chmod(self.db_path, 0o600)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute(
@@ -1073,13 +1235,26 @@ class ReplayStore:
                 )
                 """
             )
-            for suffix in ("-wal", "-shm"):
-                p = Path(str(self.db_path) + suffix)
-                if p.exists():
-                    os.chmod(p, 0o600)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    op TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    verified_key_id TEXT,
+                    verified_provenance TEXT,
+                    nonce TEXT,
+                    receiver_scope TEXT
+                )
+                """
+            )
+            _harden_sqlite_sidecars(real_db, failure_class="replay")
             return conn
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, SignError) as exc:
             conn.close()
+            if isinstance(exc, SignError):
+                raise
             raise SignError("replay", "replay store initialization failed") from exc
 
     def has_nonce(self, receiver_scope: str, key_id: str, nonce: str) -> bool:
@@ -1095,10 +1270,11 @@ class ReplayStore:
         finally:
             conn.close()
 
-    def record_nonce(
+    def record_nonce_and_audit(
         self,
         receiver_scope: str,
         key_id: str,
+        provenance: str,
         nonce: str,
         exp_unix: int,
         now_epoch: int,
@@ -1113,15 +1289,22 @@ class ReplayStore:
                 (receiver_scope, key_id, nonce, int(exp_unix), int(now_epoch)),
             )
             conn.execute(
+                "INSERT INTO audit_events (ts, op, ok, verified_key_id, verified_provenance, nonce, receiver_scope) "
+                "VALUES (?, 'verify-message', 1, ?, ?, ?, ?)",
+                (format_utc(now_epoch), key_id, provenance, nonce, receiver_scope),
+            )
+            conn.execute(
                 "DELETE FROM seen_nonces WHERE exp_unix < ? AND recorded_at < ?",
                 (int(now_epoch) - int(skew_sec), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
             )
             conn.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise SignError("replay", "duplicate (key_id, nonce) replay detected") from exc
         except sqlite3.Error as exc:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise SignError("replay", "replay persist failed") from exc
         finally:
             conn.close()
@@ -1139,7 +1322,7 @@ class ReplayStore:
         finally:
             conn.close()
 
-    def spend_approval(
+    def spend_approval_and_audit(
         self,
         key_id: str,
         nonce: str,
@@ -1155,12 +1338,19 @@ class ReplayStore:
                 "VALUES (?, ?, ?, ?, ?)",
                 (key_id, nonce, action_digest, int(exp_unix), int(now_epoch)),
             )
+            conn.execute(
+                "INSERT INTO audit_events (ts, op, ok, verified_key_id, verified_provenance, nonce, receiver_scope) "
+                "VALUES (?, 'check-approval', 1, ?, 'operator', ?, NULL)",
+                (format_utc(now_epoch), key_id, nonce),
+            )
             conn.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise SignError("replay", "operator approval already spent") from exc
         except sqlite3.Error as exc:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise SignError("replay", "spent-approval persist failed") from exc
         finally:
             conn.close()
@@ -1178,7 +1368,11 @@ def _load_private_key(
 ) -> str:
     if private_key_file is not None:
         pem = _read_regular_nofollow(
-            private_key_file, require_private_mode=True, require_owner=True, failure_class="key"
+            private_key_file,
+            require_private_mode=True,
+            require_owner=True,
+            require_trusted_ancestors=True,
+            failure_class="key",
         ).strip()
         if not pem:
             raise SignError("key", "empty private key file")
@@ -1290,35 +1484,9 @@ def verify_message(
     claimed_key_id: str | None = None
     claimed_prov: str | None = None
     nonce_meta: str | None = None
+    replay_scope: str | None = None
 
-    if not isinstance(expected_to, str) or not ID_STR_RE.fullmatch(expected_to):
-        return (
-            False,
-            {
-                "ok": False,
-                "failure_class": "recipient",
-                "reason": "expected_to receiver identity is required",
-                "claimed_key_id": None,
-                "claimed_provenance": None,
-                "nonce": None,
-            },
-        )
-    if expected_inbox is not None and (not isinstance(expected_inbox, str) or not ID_STR_RE.fullmatch(expected_inbox)):
-        return (
-            False,
-            {
-                "ok": False,
-                "failure_class": "recipient",
-                "reason": "invalid expected_inbox",
-                "claimed_key_id": None,
-                "claimed_provenance": None,
-                "nonce": None,
-            },
-        )
-
-    replay_scope = _derive_replay_scope(expected_to)
-
-    def fail(fclass: str, reason: str) -> tuple[bool, dict[str, Any]]:
+    def fail(fclass: str, reason: str, *, consumed: bool = False) -> tuple[bool, dict[str, Any]]:
         try:
             append_audit(
                 audit_path,
@@ -1339,11 +1507,19 @@ def verify_message(
                 "ok": False,
                 "failure_class": fclass,
                 "reason": reason,
+                "consumed": consumed,
                 "claimed_key_id": _safe_meta(claimed_key_id, 128),
                 "claimed_provenance": claimed_prov if claimed_prov in ALLOWED_PROVENANCE else None,
                 "nonce": _safe_meta(nonce_meta, 128),
             },
         )
+
+    # Validate trusted receiver configuration through the audited fail path (LOW-8)
+    if not isinstance(expected_to, str) or not ID_STR_RE.fullmatch(expected_to):
+        return fail("recipient", "expected_to receiver identity is required")
+    if expected_inbox is not None and (not isinstance(expected_inbox, str) or not ID_STR_RE.fullmatch(expected_inbox)):
+        return fail("recipient", "invalid expected_inbox")
+    replay_scope = _derive_replay_scope(expected_to)
 
     # Step 1: Envelope parses strictly; type, major version, and schema fields match
     try:
@@ -1424,7 +1600,7 @@ def verify_message(
     if from_raw["type"] != rec.owner_type or from_raw["id"] != rec.owner_id:
         return fail("provenance", "envelope sender identity does not match registered key owner")
 
-    # Step 3c: Receiving endpoint binding (prevents cross-recipient misdelivery/replay)
+    # Step 3c: Receiving endpoint binding
     if to_obj["id"] != expected_to:
         return fail("recipient", "envelope recipient does not match expected receiver")
     if expected_inbox is not None and to_obj.get("inbox") != expected_inbox:
@@ -1472,13 +1648,30 @@ def verify_message(
     if type(verified) is not bool or verified is not True:
         return fail("signature", "Ed25519 signature verification failed")
 
-    # Step 8: Durable replay commit (atomic BEGIN IMMEDIATE)
+    # Step 8: Pre-flight JSONL audit path BEFORE consuming nonce (MEDIUM-5)
     try:
-        store.record_nonce(replay_scope, rec.key_id, nonce, exp_unix, now, skew_sec=skew_sec)
+        preflight_audit(audit_path)
+    except SignError:
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "audit",
+                "reason": "audit log unavailable",
+                "consumed": False,
+                "claimed_key_id": rec.key_id,
+                "claimed_provenance": rec.provenance,
+                "nonce": nonce,
+            },
+        )
+
+    # Step 9: Atomic commit of replay nonce + durable SQLite acceptance audit
+    try:
+        store.record_nonce_and_audit(replay_scope, rec.key_id, rec.provenance, nonce, exp_unix, now, skew_sec=skew_sec)
     except SignError as exc:
         return fail("replay", exc.message)
 
-    # Step 9: Fail-closed audit record (audit availability gates acceptance)
+    # Step 10: Mirror committed acceptance to JSONL audit log (report consumed=True on post-commit I/O error)
     try:
         append_audit(
             audit_path,
@@ -1496,7 +1689,8 @@ def verify_message(
             {
                 "ok": False,
                 "failure_class": "audit",
-                "reason": "audit log unavailable",
+                "reason": "audit mirror write failed after durable commit",
+                "consumed": True,
                 "claimed_key_id": rec.key_id,
                 "claimed_provenance": rec.provenance,
                 "nonce": nonce,
@@ -1600,7 +1794,7 @@ def check_approval(
     claimed_key_id: str | None = None
     nonce_meta: str | None = None
 
-    def fail(fclass: str, reason: str) -> tuple[bool, dict[str, Any]]:
+    def fail(fclass: str, reason: str, *, consumed: bool = False) -> tuple[bool, dict[str, Any]]:
         try:
             append_audit(
                 audit_path,
@@ -1620,6 +1814,7 @@ def check_approval(
                 "ok": False,
                 "failure_class": fclass,
                 "reason": reason,
+                "consumed": consumed,
                 "claimed_key_id": _safe_meta(claimed_key_id, 128),
                 "nonce": _safe_meta(nonce_meta, 128),
             },
@@ -1726,13 +1921,29 @@ def check_approval(
     if type(verified) is not bool or verified is not True:
         return fail("signature", "Ed25519 signature verification failed")
 
-    # Step 8: Atomic single-use consumption
+    # Step 8: Pre-flight JSONL audit path BEFORE spending the approval (MEDIUM-5)
     try:
-        store.spend_approval(rec.key_id, obj["nonce"], obj["action_digest"], exp_unix, now)
+        preflight_audit(audit_path)
+    except SignError:
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "audit",
+                "reason": "audit log unavailable",
+                "consumed": False,
+                "claimed_key_id": rec.key_id,
+                "nonce": obj["nonce"],
+            },
+        )
+
+    # Step 9: Atomic single-use consumption + durable SQLite acceptance audit
+    try:
+        store.spend_approval_and_audit(rec.key_id, obj["nonce"], obj["action_digest"], exp_unix, now)
     except SignError as exc:
         return fail("replay", exc.message)
 
-    # Step 9: Fail-closed audit record
+    # Step 10: Mirror committed acceptance to JSONL audit log
     try:
         append_audit(
             audit_path,
@@ -1749,7 +1960,8 @@ def check_approval(
             {
                 "ok": False,
                 "failure_class": "audit",
-                "reason": "audit log unavailable",
+                "reason": "audit mirror write failed after durable commit",
+                "consumed": True,
                 "claimed_key_id": rec.key_id,
                 "nonce": obj["nonce"],
             },

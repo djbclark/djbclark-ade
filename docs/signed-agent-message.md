@@ -146,11 +146,14 @@ message**, writes a payload-free audit line to
    against `payload_hash`.
 9. **`signature`:** Ed25519 verify over `ADE-MSG-V1\x00 || canonicalize(envelope - sig)`
    (strict boolean result from trusted Node runtime `ADE_SIGN_NODE_BIN`).
-10. **`replay` (commit):** atomic `BEGIN IMMEDIATE` insert into `seen_nonces`.
-11. **`audit`:** fail-closed write + `fsync` of a payload-free metadata line
-    (separating `claimed_*` from `verified_*` fields); audit availability gates
-    acceptance.
-12. Only now: payload is returned as **untrusted data** with
+10. **`audit` (pre-flight) & `replay` (atomic commit):** pre-flight validates
+    the JSONL audit path before consuming state (so an unavailable audit path
+    does not spend a valid approval or nonce), then commits `seen_nonces` (or
+    `spent_approvals`) together with a durable `audit_events` row inside one
+    atomic SQLite `BEGIN IMMEDIATE` transaction and mirrors the committed line
+    to `verify.jsonl` (explicitly reporting `consumed: true` if the post-commit
+    mirror write ever fails).
+11. Only now: payload is returned as **untrusted data** with
     `operator_approval: false` and verified `provenance`.
 
 ## G. Operator approval tokens (separate mechanism)
