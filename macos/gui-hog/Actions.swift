@@ -20,6 +20,7 @@ struct VetResult {
 
 final class Runner {
     let cfg: Config
+    private let demoLock = NSLock()
     private var demoUserExceptions: [ExceptionItem] = [
         ExceptionItem(kind: .bundleId, value: "com.example.demo.excluded"),
     ]
@@ -87,8 +88,11 @@ final class Runner {
     /// List user, built-in, and hard-floor protected exceptions (`gui-hog exceptions list --json`).
     func listExceptions() -> ExceptionsList? {
         if cfg.demo {
+            demoLock.lock()
+            let userCopy = demoUserExceptions
+            demoLock.unlock()
             return ExceptionsList(localPath: "~/.config/load-watch/gui-hog.toml (demo)", shippedPath: "config/gui-hog.toml (demo)",
-                                  localError: nil, user: demoUserExceptions,
+                                  localError: nil, user: userCopy,
                                   shipped: [ExceptionItem(kind: .bundleIdPrefix, value: "org.pqrs.Karabiner"),
                                             ExceptionItem(kind: .bundleId, value: "sh.paseo.desktop")],
                                   hardBundleIds: ["com.apple.dock", "com.apple.finder"], hardPathPrefixes: ["/System", "/usr"])
@@ -100,8 +104,10 @@ final class Runner {
     /// Add one user exception to `~/.config/load-watch/gui-hog.toml`.
     func addException(kind: ExceptionKind, value: String) -> VetResult {
         if cfg.demo {
-            let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = sanitize(value.trimmingCharacters(in: .whitespacesAndNewlines), limit: 512)
             if v.isEmpty { return VetResult(code: 2, reason: "value is empty") }
+            demoLock.lock()
+            defer { demoLock.unlock() }
             if !demoUserExceptions.contains(where: { $0.kind == kind && $0.value.lowercased() == v.lowercased() }) {
                 demoUserExceptions.append(ExceptionItem(kind: kind, value: v))
             }
@@ -125,6 +131,8 @@ final class Runner {
     /// Remove one user exception from `~/.config/load-watch/gui-hog.toml`.
     func removeException(kind: ExceptionKind, value: String) -> VetResult {
         if cfg.demo {
+            demoLock.lock()
+            defer { demoLock.unlock() }
             let before = demoUserExceptions.count
             demoUserExceptions.removeAll { $0.kind == kind && $0.value.lowercased() == value.lowercased() }
             return demoUserExceptions.count < before ? VetResult(code: 0, reason: "") : VetResult(code: 1, reason: "not found in demo exceptions")

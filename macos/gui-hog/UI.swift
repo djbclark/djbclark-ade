@@ -68,8 +68,11 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     init(_ cfg: Config) { self.cfg = cfg; self.runner = Runner(cfg) }
 
     func installEditMenu() {
-        // Minimal Edit menu so Cmd+C/V/X/A work in the Exceptions sheet text field; no Quit item (Cmd+Q never bypasses Wait).
+        // Minimal App + Edit menu so Cmd+C/V/X/A work in the Exceptions sheet text field; no Quit item (Cmd+Q never bypasses Wait).
         let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        appMenuItem.submenu = NSMenu(title: "ADE GUI Hog")
+        mainMenu.addItem(appMenuItem)
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -245,7 +248,7 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func allowed(_ key: String) -> Bool { grace.allowed(key, now: Date().timeIntervalSince1970) }
 
     func rebuild() {
-        let excSig = exceptionsList.map { "\($0.user.count)|\($0.user.map { $0.value }.joined(separator: ","))|\($0.shipped.count)" } ?? ""
+        let excSig = exceptionsList.map { "\($0.user.count)|\($0.user.map { "\($0.kind.rawValue):\($0.value)" }.joined(separator: ","))|\($0.shipped.count)" } ?? ""
         let sig = "\(snap)|\(rows)|\(status.sorted(by: { $0.key < $1.key }))|\(frozenEntries)|\(noHoldSince != nil)|\(busyRows.sorted())|\(busyEntries.sorted())|\(excSig)"
         if sig == renderSig { return }
         renderSig = sig
@@ -265,10 +268,11 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topStack.addArrangedSubview(head)
 
         // Scrollable middle: app rows, frozen apps, CPU load sources, and footer counts.
+        var rowExcludedFlags: [Bool] = []
         for (i, r) in rows.enumerated() {
             let excluded = isRowExcluded(r)
+            rowExcludedFlags.append(excluded)
             let note = excluded ? "excluded (saved to gui-hog.toml)" : rowNote(r)
-            grace.note("row:" + r.appId, sig: "\(rowLayoutSig(r, index: i, snap))|\(excluded)", now: now)
             let busy = busyRows.contains(r.appId)
             let dim: NSColor = note == nil ? .labelColor : .tertiaryLabelColor
             let nameBox = NSStackView(views: [label(r.name, weight: .medium, color: dim), label(r.bundleId.isEmpty ? "no bundle id" : r.bundleId, size: 10, color: .secondaryLabelColor)])
@@ -307,7 +311,6 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bodyStack.addArrangedSubview(NSBox.separator(width: rowAreaWidth))
             bodyStack.addArrangedSubview(label("Frozen (stopped, not quit): Resume undoes it", size: 11, color: .secondaryLabelColor))
             for (i, e) in frozenEntries.enumerated() {
-                grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)", now: Double(now))
                 let line = NSStackView(views: [label(e.name, weight: .medium, width: 250), label(e.alive ? thawText(e, now: Int(now)) : "root is gone", size: 11, color: .secondaryLabelColor, width: 200),
                                                button("Resume", tag: i, action: #selector(resumePressed(_:)), enabled: !busyEntries.contains(e.id))])
                 if let k = frozenKeptText(e) { line.addArrangedSubview(label(k, size: 11, color: .secondaryLabelColor)) }
@@ -355,6 +358,7 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let fixedHeight = Double(16 + topStack.fittingSize.height + 8 + 8 + bottomStack.fittingSize.height + 16)
         let bodyHeight = Double(bodyStack.fittingSize.height)
+        var finalScrollY = 0
         if let w = window {
             let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let titlebarH = max(0, Double(w.frame.height - w.contentLayoutRect.height))
@@ -386,12 +390,21 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             isProgrammaticResize = false
             w.layoutIfNeeded()
             let clampedY = clampScrollOriginY(savedScrollY, contentHeight: bodyHeight, viewportHeight: Double(scrollView.contentView.bounds.height))
+            finalScrollY = Int(clampedY.rounded())
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(clampedY)))
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
         if let w = waitButton, window?.isKeyWindow == true { window?.makeFirstResponder(w) }
-        let h = window.map { Int($0.contentLayoutRect.height) } ?? 0
-        grace.note("bottom", sig: "\(h)|\(liveTargets.isEmpty)", now: now)   // the bottom bar moves only when the window's height changes
+        // Record ClickGrace AFTER frame clamping and scroll restoration so any upward frame clamp or scroll shift restarts grace.
+        let topY = window.map { Int($0.frame.maxY.rounded()) } ?? 0
+        let bottomY = window.map { Int($0.frame.minY.rounded()) } ?? 0
+        for (i, r) in rows.enumerated() {
+            grace.note("row:" + r.appId, sig: rowScreenLayoutSig(r, index: i, snap, excluded: rowExcludedFlags[i], topY: topY, scrollY: finalScrollY), now: now)
+        }
+        for (i, e) in frozenEntries.enumerated() {
+            grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)|\(topY)|\(finalScrollY)", now: now)
+        }
+        grace.note("bottom", sig: "\(bottomY)|\(liveTargets.isEmpty)", now: now)
         grace.keepOnly(Set(rows.map { "row:" + $0.appId } + frozenEntries.map { "entry:" + $0.id } + ["bottom"]))
     }
 
@@ -789,15 +802,20 @@ final class ExceptionsController: NSObject {
         panel.allowedContentTypes = [.applicationBundle]
         panel.beginSheetModal(for: sheet) { resp in
             guard resp == .OK, let url = panel.url else { return }
-            if let bid = Bundle(url: url)?.bundleIdentifier, !bid.isEmpty {
-                self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundleId) ?? 0)
-                self.inputField.stringValue = bid
-                self.statusLabel.stringValue = "Picked \(url.lastPathComponent) (\(bid)). Click Add to save."
-            } else {
-                self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundlePath) ?? 2)
-                self.inputField.stringValue = url.path
-                self.statusLabel.stringValue = "Picked \(url.path). Click Add to save."
+            let cleanName = sanitize(url.lastPathComponent, limit: 80)
+            if let rawBid = Bundle(url: url)?.bundleIdentifier {
+                let cleanBid = sanitize(rawBid, limit: 200)
+                if !cleanBid.isEmpty {
+                    self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundleId) ?? 0)
+                    self.inputField.stringValue = cleanBid
+                    self.statusLabel.stringValue = "Picked \(cleanName) (\(cleanBid)). Click Add to save."
+                    return
+                }
             }
+            let cleanPath = sanitize(url.path, limit: 512)
+            self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundlePath) ?? 2)
+            self.inputField.stringValue = cleanPath
+            self.statusLabel.stringValue = "Picked \(cleanPath). Click Add to save."
         }
     }
 
@@ -807,6 +825,7 @@ final class ExceptionsController: NSObject {
         let kind = ExceptionKind.allCases[idx]
         let val = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !val.isEmpty else { statusLabel.stringValue = "Enter a bundle ID, prefix, or .app path first."; return }
+        let displayVal = sanitize(val, limit: 120)
         busy = true
         statusLabel.stringValue = "Saving…"
         render()
@@ -818,7 +837,7 @@ final class ExceptionsController: NSObject {
                 if let updated = updated { self.currentList = updated; self.onChange(updated) }
                 if res.code == 0 {
                     self.inputField.stringValue = ""
-                    self.statusLabel.stringValue = res.reason.isEmpty ? "Added \(val)." : "\(val): \(res.reason)."
+                    self.statusLabel.stringValue = res.reason.isEmpty ? "Added \(displayVal)." : "\(displayVal): \(res.reason)."
                 } else {
                     self.statusLabel.stringValue = res.reason.isEmpty ? "Could not add exception." : res.reason
                 }

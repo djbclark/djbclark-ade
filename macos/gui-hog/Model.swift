@@ -326,7 +326,7 @@ private func parseExceptionItems(_ dict: [String: Any]?) -> [ExceptionItem] {
     for kind in ExceptionKind.allCases {
         for raw in (dict[kind.rawValue] as? [Any] ?? []).prefix(500) {
             if let s = raw as? String {
-                let clean = sanitize(s, limit: 200)
+                let clean = sanitize(s, limit: 512)
                 if !clean.isEmpty { out.append(ExceptionItem(kind: kind, value: clean)) }
             }
         }
@@ -365,10 +365,17 @@ func rowExceptionTarget(_ r: Row) -> ExceptionItem? {
     return nil
 }
 
-/// True when `r` matches any item in `items` (case-insensitive bundle id, prefix, or path component prefix).
+private func normalizePathForMatch(_ raw: String) -> String {
+    let expanded = raw.hasPrefix("~") ? (raw as NSString).expandingTildeInPath : raw
+    var s = expanded.lowercased()
+    while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+    return s
+}
+
+/// True when `r` matches any item in `items` (case-insensitive bundle id, prefix, or path component prefix with `~` expanded).
 func rowMatchesExceptionItems(_ r: Row, _ items: [ExceptionItem]) -> Bool {
     let bid = r.bundleId.lowercased()
-    let bp = r.bundlePath.lowercased()
+    let bp = normalizePathForMatch(r.bundlePath)
     for item in items {
         let v = item.value.lowercased()
         switch item.kind {
@@ -377,12 +384,19 @@ func rowMatchesExceptionItems(_ r: Row, _ items: [ExceptionItem]) -> Bool {
         case .bundleIdPrefix:
             if !bid.isEmpty && !v.isEmpty && bid.hasPrefix(v) { return true }
         case .bundlePath:
-            if !bp.isEmpty && (bp == v || bp.hasPrefix(v + "/")) { return true }
+            let pv = normalizePathForMatch(item.value)
+            if !bp.isEmpty && !pv.isEmpty && (bp == pv || bp.hasPrefix(pv + "/")) { return true }
         case .exePath:
             continue
         }
     }
     return false
+}
+
+/// Screen-position-aware layout signature for a row inside the scroll view: restarts ClickGrace whenever
+/// the row's own controls, window screen top (`topY`), or scroll offset (`scrollY`) shifts.
+func rowScreenLayoutSig(_ r: Row, index: Int, _ s: Snapshot, excluded: Bool, topY: Int, scrollY: Int) -> String {
+    "\(rowLayoutSig(r, index: index, s))|\(excluded)|\(topY)|\(scrollY)"
 }
 
 // MARK: scroll layout and window height clamping

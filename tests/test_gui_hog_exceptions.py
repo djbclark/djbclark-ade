@@ -21,17 +21,56 @@ def test_dumps_toml_round_trips_nested_tables_and_quoted_keys():
     data = {
         "protected": {
             "bundle_ids": ["com.example.one", "com.example.two", "com.example.three"],
-            "bundle_paths": ["/Applications/Example.app"],
+            "bundle_paths": ["/Applications/Example.app", "/Applications/🚀 Rocket.app"],
         },
         "freeze": {
             "auto": {"enabled": False, "order": ["com.example.a"], "minutes": 15, "min_cores": 0.25},
             "keep_running": {"com.google.Chrome": ["/Applications/Foo.app/Contents/MacOS/foo"]},
-            "depends": {"com.example.b": ["local API"]},
+            "depends": {"com.example.b": ["local API 🚀", "del\x7fchar"]},
         },
     }
     text = gh.dumps_toml(data, header=gh.LOCAL_HEADER)
     assert tomllib.loads(text) == data
     assert text.startswith("# User exceptions")
+    assert "\\ud83d" not in text   # TOML 1.0 forbids UTF-16 surrogates
+
+
+def test_tilde_paths_in_user_exceptions_actually_protect_in_protect_reason(tmp_path):
+    """Adversary finding #1 (2026-12-06): `~/...` path exceptions must expand `~` in `protect_reason`."""
+    local = tmp_path / "gui-hog.toml"
+    code, info = gh.add_exceptions([("bundle_paths", "~/Applications/TildeApp.app"),
+                                    ("exe_paths", "~/bin/tilde-helper")], local=local)
+    assert code == 0 and len(info["added"]) == 2
+    cfg = gh.load_config(local=local)
+    home = os.path.expanduser("~")
+    assert gh.protect_reason(None, os.path.realpath(f"{home}/Applications/TildeApp.app"), None, ME, ME, cfg) == "cfg:bundle-path"
+    assert gh.protect_reason(None, "/Applications/Other.app", os.path.realpath(f"{home}/bin/tilde-helper"), ME, ME, cfg) == "cfg:exe"
+
+
+def test_fifo_at_local_config_or_lock_is_refused_without_blocking(tmp_path):
+    """Adversary finding #4 (2026-12-06): FIFOs at the local config or lock file must fail closed without hanging."""
+    fifo = tmp_path / "gui-hog.toml"
+    os.mkfifo(fifo)
+    code, info = gh.add_exceptions([("bundle_ids", "com.example.fifo")], local=fifo)
+    assert code == 1 and "regular file" in info["reason"]
+    ex = gh.read_exceptions(local=fifo)
+    assert ex["local_error"] and "regular file" in ex["local_error"]
+
+    d2 = tmp_path / "d2"
+    d2.mkdir()
+    os.mkfifo(d2 / ".gui-hog.toml.lock")
+    code2, info2 = gh.add_exceptions([("bundle_ids", "com.example.fifo")], local=d2 / "gui-hog.toml")
+    assert code2 == 1 and "regular file" in info2["reason"]
+
+
+def test_unsupported_toml_types_in_existing_overlay_fail_closed_cleanly(tmp_path):
+    """Adversary finding #3 (2026-12-06): datetime/nan in existing overlay returns structured error instead of traceback."""
+    local = tmp_path / "gui-hog.toml"
+    raw = "updated = 2026-12-06T12:00:00Z\n"
+    local.write_text(raw)
+    code, info = gh.add_exceptions([("bundle_ids", "com.example.dt")], local=local)
+    assert code == 1 and "could not save" in info["reason"]
+    assert local.read_text() == raw
 
 
 @pytest.mark.parametrize("kind,bad", [

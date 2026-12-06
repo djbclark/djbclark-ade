@@ -234,23 +234,31 @@ func runSelfTest() -> Int32 {
     check(clampedWindowOriginY(topY: 850, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 250, "window inside visible frame keeps top pinned")
     check(clampedWindowOriginY(topY: 500, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 80, "window never drops below visibleMinY (the Dock)")
     check(clampedWindowOriginY(topY: 980, windowHeight: 600, visibleMinY: 80, visibleMaxY: 900) == 300, "window top never rises above visibleMaxY (the menu bar)")
+    let s1 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 800, scrollY: 0)
+    let s2 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 840, scrollY: 0)
+    let s3 = rowScreenLayoutSig(row, index: 0, snap0, excluded: false, topY: 800, scrollY: 40)
+    check(s1 != s2 && s1 != s3, "rowScreenLayoutSig changes on window top shift or scroll shift so ClickGrace restarts")
 
     // Exceptions parsing, argv, and row matching (2026-12-06)
+    let longPath = "/Applications/" + String(repeating: "a", count: 240) + ".app"
     let excJson = """
     {"v":1,"local_path":"/Users/x/.config/load-watch/gui-hog.toml","shipped_path":"/repo/config/gui-hog.toml","local_error":null,
-     "user":{"bundle_ids":["com.example.Mine\\u202e"],"bundle_id_prefixes":["org.example."],"bundle_paths":["/Applications/Mine.app"],"exe_paths":[]},
+     "user":{"bundle_ids":["com.example.Mine\\u202e"],"bundle_id_prefixes":["org.example."],"bundle_paths":["/Applications/Mine.app/","~/Applications/HomeApp.app","\(longPath)"],"exe_paths":[]},
      "shipped":{"bundle_ids":["sh.paseo.desktop"],"bundle_id_prefixes":["org.pqrs.Karabiner"],"bundle_paths":[],"exe_paths":[]},
      "hard":{"bundle_ids":["com.apple.dock"],"path_prefixes":["/System","/usr"],"exe_names":["dock"]}}
     """
     if let ex = parseExceptions(Data(excJson.utf8)) {
-        check(ex.user.count == 3 && ex.user[0] == ExceptionItem(kind: .bundleId, value: "com.example.Mine"), "exceptions parse and sanitize user entries")
+        check(ex.user.count == 5 && ex.user[0] == ExceptionItem(kind: .bundleId, value: "com.example.Mine"), "exceptions parse and sanitize user entries")
+        check(ex.user.contains(ExceptionItem(kind: .bundlePath, value: longPath)), "exceptions preserve paths >200 chars up to 512 without truncation")
         check(ex.shipped.count == 2 && ex.shipped[1] == ExceptionItem(kind: .bundleIdPrefix, value: "org.pqrs.Karabiner"), "exceptions parse shipped entries")
         let karabiner = Row(appId: "55", name: "Karabiner-Elements", bundleId: "org.pqrs.Karabiner-Elements.Settings", bundlePath: "/Applications/Karabiner-Elements.app",
                             rootPid: 55, rootStart: "s", rootStartEpoch: 5, cores5m: 0.1, cpuNow: 0, rssMb: 100, present: true, hostsBuild: false, frozen: false)
         check(rowMatchesExceptionItems(karabiner, ex.shipped), "prefix exception matches Karabiner")
         check(!rowMatchesExceptionItems(row, ex.user) && !rowMatchesExceptionItems(row, ex.shipped), "unlisted app does not match exceptions")
         var byPath = row; byPath.bundleId = ""; byPath.bundlePath = "/Applications/Mine.app"
-        check(rowMatchesExceptionItems(byPath, ex.user), "bundle path exception matches when bundle id is empty")
+        check(rowMatchesExceptionItems(byPath, ex.user), "bundle path exception matches even with trailing slash in exception")
+        var byHome = row; byHome.bundleId = ""; byHome.bundlePath = ("~/Applications/HomeApp.app" as NSString).expandingTildeInPath
+        check(rowMatchesExceptionItems(byHome, ex.user), "tilde bundle path exception matches expanded path")
         check(rowExceptionTarget(row) == ExceptionItem(kind: .bundleId, value: "com.tinyspeck.slackmacgap"), "rowExceptionTarget prefers bundle id")
         check(rowExceptionTarget(byPath) == ExceptionItem(kind: .bundlePath, value: "/Applications/Mine.app"), "rowExceptionTarget falls back to .app bundle path")
     } else { check(false, "version-1 exceptions JSON parses") }

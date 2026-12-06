@@ -194,7 +194,7 @@ def load_config(path=None, local=None):
             cfg[sec].update(vals)
     loc = local_config_path(local)
     try:
-        over = _read_toml(loc) if loc.exists() else {}
+        over = _read_local_toml(loc) or {}
     except Exception:  # noqa: BLE001 - the overlay is optional
         over = {}
     extra = over.get("protected", {}) if isinstance(over, dict) else {}
@@ -227,8 +227,37 @@ def local_config_path(local=None):
     return Path(env) if env else LOCAL_CONFIG
 
 
+def _toml_str(s):
+    """TOML 1.0 basic string literal: preserves valid UTF-8 (including non-BMP emoji) and escapes backslash, quotes, and control chars."""
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif o < 0x20 or o == 0x7F:
+            out.append(f"\\u{o:04x}")
+        elif 0xD800 <= o <= 0xDFFF:
+            raise ValueError("surrogate code point not allowed in TOML string")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def _toml_key(k):
-    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else _toml_str(k)
 
 
 def _toml_scalar(v):
@@ -241,7 +270,7 @@ def _toml_scalar(v):
             raise ValueError("non-finite float in TOML")
         return repr(v)
     if isinstance(v, str):
-        return json.dumps(v)
+        return _toml_str(v)
     raise TypeError(f"unsupported TOML value: {type(v).__name__}")
 
 
@@ -249,7 +278,7 @@ def _toml_list(items):
     if not items:
         return "[]"
     if all(isinstance(x, str) for x in items) and (len(items) > 2 or sum(len(x) for x in items) > 60):
-        return "[\n" + "".join(f"  {json.dumps(x)},\n" for x in items) + "]"
+        return "[\n" + "".join(f"  {_toml_str(x)},\n" for x in items) + "]"
     parts = [_toml_list(x) if isinstance(x, list) else _toml_scalar(x) for x in items]
     return "[" + ", ".join(parts) + "]"
 
@@ -333,6 +362,28 @@ def _clean_protected_table(raw):
     return out
 
 
+def _read_local_toml(loc, cap=256 * 1024):
+    """Read and parse the user overlay TOML safely via O_NOFOLLOW | O_NONBLOCK + S_ISREG + byte cap.
+    Returns None when `loc` does not exist; raises OSError/ValueError on symlink, FIFO, oversize, invalid UTF-8, or invalid TOML."""
+    import tomllib
+    try:
+        fd = os.open(loc, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("local config is not a regular file")
+        if info.st_size > cap:
+            raise OSError(f"local config exceeds {cap} bytes")
+        data = os.read(fd, cap + 1)
+    finally:
+        os.close(fd)
+    if len(data) > cap:
+        raise OSError(f"local config grew past {cap} bytes")
+    return tomllib.loads(data.decode("utf-8"))
+
+
 def read_exceptions(path=None, local=None):
     """Return user overlay, shipped config/gui-hog.toml, and hard-floor protection lists."""
     ship = Path(path) if path is not None else DEFAULT_CONFIG
@@ -340,13 +391,14 @@ def read_exceptions(path=None, local=None):
     ship_raw = _read_toml(ship) if ship.exists() else {}
     loc_err = None
     loc_raw = {}
-    if loc.exists() or loc.is_symlink():
-        try:
-            if loc.is_symlink():
-                raise ValueError("local config must not be a symlink")
-            loc_raw = _read_toml(loc)
-        except Exception as exc:  # noqa: BLE001
-            loc_err = str(exc)
+    try:
+        parsed = _read_local_toml(loc)
+        if parsed is not None:
+            loc_raw = parsed
+    except OSError as exc:
+        loc_err = "local config must not be a symlink" if loc.is_symlink() else str(exc)
+    except Exception as exc:  # noqa: BLE001
+        loc_err = str(exc)
     return {
         "v": 1,
         "local_path": str(loc),
@@ -363,18 +415,18 @@ def read_exceptions(path=None, local=None):
 
 
 def _open_local_lock(loc):
-    """Ensure loc.parent exists safely (no symlink on parent or loc), return open flock fd."""
+    """Ensure loc.parent is a safe user-owned real directory and return an exclusively flocked regular lockfile fd."""
     parent = loc.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if parent.is_symlink() or not parent.is_dir():
-        raise OSError(f"config directory is not a plain directory: {parent}")
+    if not safe_dir(parent):
+        raise OSError(f"config directory is not a safe user-owned directory: {parent}")
     if loc.is_symlink():
         raise OSError(f"local config must not be a symlink: {loc}")
-    if loc.exists() and not loc.is_file():
-        raise OSError(f"local config is not a regular file: {loc}")
     lock_path = parent / (".%s.lock" % loc.name)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"lock file is not a regular file: {lock_path}")
         fcntl.flock(fd, fcntl.LOCK_EX)
     except Exception:
         os.close(fd)
@@ -404,10 +456,10 @@ def _matches_hard(kind, value):
     if kind == "bundle_ids":
         return v in HARD_BUNDLE_IDS
     if kind == "bundle_paths":
-        real = _real(os.path.expanduser(value) if value.startswith("~") else value)
+        real = _real_user(value)
         return any(_under(real, p) for p in HARD_PATH_PREFIXES)
     if kind == "exe_paths":
-        real = _real(os.path.expanduser(value) if value.startswith("~") else value)
+        real = _real_user(value)
         return any(_under(real, p) for p in HARD_PATH_PREFIXES) or os.path.basename(real).casefold() in HARD_EXE_NAMES
     return False
 
@@ -415,14 +467,14 @@ def _matches_hard(kind, value):
 def _matches_shipped(kind, value, shipped_tbl):
     v = value.casefold()
     if kind in ("bundle_paths", "exe_paths"):
-        target = _real(os.path.expanduser(value) if value.startswith("~") else value).casefold()
-        return any(x.casefold() == v or _real(os.path.expanduser(x) if x.startswith("~") else x).casefold() == target for x in shipped_tbl.get(kind, []))
+        target = _real_user(value).casefold()
+        return any(x.casefold() == v or _real_user(x).casefold() == target for x in shipped_tbl.get(kind, []))
     return any(x.casefold() == v for x in shipped_tbl.get(kind, []))
 
 
 def add_exceptions(entries, *, path=None, local=None):
     """Add [(kind, value), ...] to `[protected]` in the user overlay TOML atomically. Preserves all other sections.
-    Refuses to overwrite a malformed existing overlay (fail closed). Returns (code, info_dict)."""
+    Refuses to overwrite a malformed existing overlay or symlink (fail closed). Returns (code, info_dict)."""
     if not entries:
         return 2, {"ok": False, "code": 2, "reason": "no exception specified"}
     norm = []
@@ -439,12 +491,14 @@ def add_exceptions(entries, *, path=None, local=None):
     except OSError as exc:
         return 1, {"ok": False, "code": 1, "reason": str(exc)}
     try:
-        over = {}
-        if loc.exists():
-            try:
-                over = _read_toml(loc)
-            except Exception as exc:  # noqa: BLE001 - fail closed: never clobber a broken hand-edited overlay
-                return 1, {"ok": False, "code": 1, "reason": f"existing local config is invalid TOML ({exc}); fix it before editing"}
+        try:
+            loaded = _read_local_toml(loc)
+        except OSError as exc:
+            msg = f"local config must not be a symlink: {loc}" if loc.is_symlink() else str(exc)
+            return 1, {"ok": False, "code": 1, "reason": msg}
+        except Exception as exc:  # noqa: BLE001 - fail closed: never clobber a broken hand-edited overlay
+            return 1, {"ok": False, "code": 1, "reason": f"existing local config is invalid TOML ({exc}); fix it before editing"}
+        over = {} if loaded is None else loaded
         if not isinstance(over, dict):
             return 1, {"ok": False, "code": 1, "reason": "existing local config root is not a table"}
         pr = over.setdefault("protected", {})
@@ -466,7 +520,12 @@ def add_exceptions(entries, *, path=None, local=None):
             pr[kind] = cur
             added.append({"kind": kind, "value": val})
         if added:
-            _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+            if loc.is_symlink():
+                return 1, {"ok": False, "code": 1, "reason": f"local config must not be a symlink: {loc}"}
+            try:
+                _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+            except (TypeError, ValueError, OSError) as exc:
+                return 1, {"ok": False, "code": 1, "reason": f"could not save local config: {exc}"}
         return 0, {"ok": True, "code": 0, "added": added, "already_present": already_present,
                    "already_shipped": already_shipped, "local_path": str(loc)}
     finally:
@@ -486,22 +545,31 @@ def remove_exceptions(entries, *, path=None, local=None):
     ship = Path(path) if path is not None else DEFAULT_CONFIG
     ship_tbl = _clean_protected_table(_read_toml(ship) if ship.exists() else {})
     loc = local_config_path(local)
-    if not loc.exists() and not loc.is_symlink():
-        for kind, val in norm:
+
+    def _refusal(items):
+        for kind, val in items:
             if _matches_hard(kind, val):
                 return 3, {"ok": False, "code": 3, "reason": "hard-floor protected entry (cannot be removed)"}
             if _matches_shipped(kind, val, ship_tbl):
                 return 3, {"ok": False, "code": 3, "reason": "built-in protected entry in config/gui-hog.toml (cannot be removed via overlay)"}
         return 1, {"ok": False, "code": 1, "reason": "not found in user exceptions"}
+
+    if not loc.exists() and not loc.is_symlink():
+        return _refusal(norm)
     try:
         lock_fd = _open_local_lock(loc)
     except OSError as exc:
         return 1, {"ok": False, "code": 1, "reason": str(exc)}
     try:
         try:
-            over = _read_toml(loc)
+            over = _read_local_toml(loc)
+        except OSError as exc:
+            msg = f"local config must not be a symlink: {loc}" if loc.is_symlink() else str(exc)
+            return 1, {"ok": False, "code": 1, "reason": msg}
         except Exception as exc:  # noqa: BLE001 - fail closed
             return 1, {"ok": False, "code": 1, "reason": f"existing local config is invalid TOML ({exc}); fix it before editing"}
+        if over is None:
+            return _refusal(norm)
         pr = over.get("protected") if isinstance(over, dict) else None
         removed, not_found = [], []
         for kind, val in norm:
@@ -519,14 +587,14 @@ def remove_exceptions(entries, *, path=None, local=None):
         if isinstance(pr, dict) and not pr:
             over.pop("protected", None)
         if removed:
-            _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+            if loc.is_symlink():
+                return 1, {"ok": False, "code": 1, "reason": f"local config must not be a symlink: {loc}"}
+            try:
+                _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+            except (TypeError, ValueError, OSError) as exc:
+                return 1, {"ok": False, "code": 1, "reason": f"could not save local config: {exc}"}
             return 0, {"ok": True, "code": 0, "removed": removed, "local_path": str(loc)}
-        for kind, val in not_found:
-            if _matches_hard(kind, val):
-                return 3, {"ok": False, "code": 3, "reason": "hard-floor protected entry (cannot be removed)"}
-            if _matches_shipped(kind, val, ship_tbl):
-                return 3, {"ok": False, "code": 3, "reason": "built-in protected entry in config/gui-hog.toml (cannot be removed via overlay)"}
-        return 1, {"ok": False, "code": 1, "reason": "not found in user exceptions"}
+        return _refusal(not_found)
     finally:
         os.close(lock_fd)
 
@@ -542,6 +610,12 @@ def _real(path):
         return os.path.realpath(path)
     except (OSError, ValueError):
         return str(path)
+
+
+def _real_user(path):
+    """Expand a leading `~` (as in `~/Applications/Foo.app`) before resolving realpath."""
+    s = str(path)
+    return _real(os.path.expanduser(s) if s.startswith("~") else s)
 
 
 def protect_reason(bundle_id, bundle_real, exe_real, uid, my_uid, cfg):
@@ -563,11 +637,11 @@ def protect_reason(bundle_id, bundle_real, exe_real, uid, my_uid, cfg):
         return "cfg:bundle-id"
     if bid and any(bid.startswith(str(x).casefold()) for x in pr.get("bundle_id_prefixes", []) if x):
         return "cfg:bundle-id-prefix"
-    if bundle_real and any(_under(bundle_real, _real(x)) for x in pr.get("bundle_paths", [])):
+    if bundle_real and any(_under(bundle_real, _real_user(x)) for x in pr.get("bundle_paths", [])):
         return "cfg:bundle-path"
-    if exe_real and any(_under(exe_real, _real(x)) for x in pr.get("bundle_paths", [])):
+    if exe_real and any(_under(exe_real, _real_user(x)) for x in pr.get("bundle_paths", [])):
         return "cfg:bundle-path"
-    if exe_real and any(_under(exe_real, _real(x)) for x in pr.get("exe_paths", [])):
+    if exe_real and any(_under(exe_real, _real_user(x)) for x in pr.get("exe_paths", [])):
         return "cfg:exe"
     return None
 
