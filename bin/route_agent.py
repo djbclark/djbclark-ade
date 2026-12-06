@@ -5929,7 +5929,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="requires --operator-confirmed: verify via live Paseo census that no live agent carries "
                              "ade.launch_claim=<claim_token> and transition the row to settling so its estimate stays charged until reconciled")
     rc_p.add_argument("--operator-confirmed", action="store_true",
-                      help="required with --settle: operator attests no launch request is still in flight on the Paseo daemon")
+                      help="required with --settle: operator confirms that the launcher has exited and cannot still submit, "
+                           "and no creation request is in flight on the Paseo daemon")
     rc_p.add_argument("--holder", help="full Paseo agent id of the lead holding the reservation (default $PASEO_AGENT_ID)")
     rc_p.add_argument("--ttl", type=float, default=None, metavar="SECONDS",
                       help="optional positive TTL extension when recovering a --consumer row (default 10800s from commit)")

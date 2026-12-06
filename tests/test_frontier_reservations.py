@@ -1389,10 +1389,19 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
     rc, _, err = cli("recover", row["id"], "--holder", "LEAD-B", "--consumer", "agent-spawned")
     assert rc == 75 and "held by 'LEAD-A'" in err
 
-    # --settle without --operator-confirmed MUST refuse (Round-5 HIGH-1)
+    # --settle without --operator-confirmed MUST refuse and state BOTH launcher-exited & daemon-in-flight preconditions (Round-5 HIGH-1, Round-7 MEDIUM-1)
     rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--settle")
     assert rc == 75 and "--operator-confirmed" in err
+    assert "launcher has exited and cannot still submit" in err
+    assert "no creation request is in flight on the daemon" in err
     assert led.read_rows(path)[0]["launch_claim"] == "tok-spawn"
+
+    # CLI `recover --help` must also state BOTH launcher-exited & daemon-in-flight preconditions (Round-7 MEDIUM-1)
+    rc_help, out_help, _ = cli("recover", "--help")
+    help_flat = " ".join(out_help.split())
+    assert rc_help == 0
+    assert "launcher has exited and cannot still submit" in help_flat
+    assert "no creation request is in flight on the Paseo daemon" in help_flat
 
     # --operator-confirmed with --consumer is a usage error (exit 2)
     rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--consumer", "agent-spawned", "--operator-confirmed")

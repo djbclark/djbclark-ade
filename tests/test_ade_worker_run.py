@@ -4288,6 +4288,8 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_rc1.returncode == 1
     assert f"route_agent.py recover fr-rc1 --holder {LEAD} --settle --operator-confirmed" in res_rc1.stderr
+    assert "launcher has exited and cannot still submit" in res_rc1.stderr
+    assert "no creation request is in flight on the daemon" in res_rc1.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
     # Blind retry on the same reservation must be refused
@@ -4303,6 +4305,8 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     res_uncertain = run("--lead", LEAD, "--slice", "rev-rc0", "--cwd", "/repo", "--reservation", "fr-rc0", "--",
                         "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_uncertain.returncode == 1 and "no agentId" in res_uncertain.stderr
+    assert "launcher has exited and cannot still submit" in res_uncertain.stderr
+    assert "no creation request is in flight on the daemon" in res_uncertain.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
 
@@ -4344,7 +4348,10 @@ def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_lab
         "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
     ])
     assert rc_to == 1
-    assert "pending launch_claim kept on fr-to" in buf.getvalue() and "--operator-confirmed" in buf.getvalue()
+    to_err = buf.getvalue()
+    assert "pending launch_claim kept on fr-to" in to_err and "--operator-confirmed" in to_err
+    assert "launcher has exited and cannot still submit" in to_err
+    assert "no creation request is in flight on the daemon" in to_err
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
 
@@ -4484,7 +4491,7 @@ def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_ru
 
 
 def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
-    """Round-6 MEDIUM-1: ade-worker-run explicitly passes canonical PASEO_HOME when launching against production ledger."""
+    """Round-6 MEDIUM-1 & Round-7 LOW-2: ade-worker-run propagates canonical PASEO_HOME to ALL paseo calls in launch()."""
     ledger_path, _, _ = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-canon", pool="codex", state="held", holder=LEAD)
     mod = load_script(monkeypatch)
@@ -4503,31 +4510,51 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
     monkeypatch.setattr(led, "DEFAULT_LEDGER_PATH", ledger_path)
     monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
 
-    captured_env_override: list[dict[str, str] | None] = []
+    seen_calls: list[tuple[list[str], str | None]] = []
     launched = False
+    real_run = mod.subprocess.run
 
-    def fake_paseo(args, timeout=mod.CLI_TIMEOUT, *, env_override=None):
+    def fake_subprocess_run(cmd, *a, **kw):
         nonlocal launched
+        if not cmd or Path(str(cmd[0])).name != "paseo":
+            return real_run(cmd, *a, **kw)
+        args = list(cmd[1:])
+        env = kw.get("env") or {}
+        seen_calls.append((args, env.get("PASEO_HOME")))
+        payload = "{}"
         if args and args[0] == "run":
             launched = True
-            captured_env_override.append(env_override)
-            return 0, json.dumps({"agentId": "12345678-1234-4123-8123-123456789abc", "workspaceId": "wks_abc123"}), ""
-        if args[:2] == ["workspace", "ls"]:
+            payload = json.dumps({"agentId": "12345678-1234-4123-8123-123456789abc", "workspaceId": "wks_abc123"})
+        elif args[:2] == ["workspace", "ls"]:
             rows = [{"workspaceId": "wks_abc123", "name": "new", "cwd": "/repo"}] if launched else []
-            return 0, json.dumps(rows), ""
-        if args[:1] == ["ls"]:
-            return 0, json.dumps([]), ""
-        return 0, json.dumps({}), ""
+            payload = json.dumps(rows)
+        elif args[:1] == ["ls"]:
+            payload = json.dumps([])
+        elif args[:2] == ["agent", "inspect"]:
+            payload = json.dumps({"Cwd": "/repo"})
+        stdout = kw.get("stdout")
+        if stdout is not None:
+            stdout.write(payload)
+        return type("Res", (), {"returncode": 0})()
 
-    monkeypatch.setattr(mod, "paseo", fake_paseo)
+    monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
     rc = mod.main([
         "--lead", LEAD, "--slice", "rev-canon", "--cwd", "/repo", "--reservation", "fr-canon", "--",
         "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
     ])
     expected_home = str(fake_default.resolve())
     assert rc == 0
-    assert captured_env_override == [{"PASEO_HOME": expected_home}]
-    assert mod.child_env({"PASEO_HOME": expected_home})["PASEO_HOME"] == expected_home
+    # Verify BOTH create (`run`) AND non-create helpers (`workspace ls`, `workspace rename`, `agent update`, `agent inspect`)
+    # received the exact canonical PASEO_HOME, and os.environ was restored cleanly afterwards.
+    verbs = [tuple(args[:2]) for args, _ in seen_calls]
+    assert ("workspace", "ls") in verbs
+    assert any(args and args[0] == "run" for args, _ in seen_calls)
+    assert ("workspace", "rename") in verbs
+    assert ("agent", "update") in verbs
+    assert ("agent", "inspect") in verbs
+    for args, got_home in seen_calls:
+        assert got_home == expected_home, (args, got_home, expected_home)
+    assert os.environ.get("PASEO_HOME") == str(alias_home)
 
 
 def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_path, monkeypatch):

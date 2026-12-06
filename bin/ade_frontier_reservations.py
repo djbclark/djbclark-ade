@@ -611,8 +611,9 @@ def recover_launch(
     * `consumer=<agent_id>`: requires `verify_consumer(row, consumer)` to prove the agent matches `ade.launch_claim`,
       samples `t_commit` AFTER verification completes, binds `consumers=[consumer]`, clears `launch_claim`, and sets
       `until = max(row["until"], t_commit + (ttl or DEFAULT_TTL_S))` so the recovered hold is never committed already expired.
-    * `settle=True`: requires BOTH `operator_confirmed=True` (explicit operator attestation that no creation request is still
-      in flight, because Paseo CLI lacks a server-side create receipt) AND `verify_no_live_claim(row)` proving via live Paseo
+    * `settle=True`: requires BOTH `operator_confirmed=True` (explicit operator attestation that the launcher has exited
+      and cannot still submit, and no creation request is in flight on the daemon, because Paseo CLI lacks a server-side
+      create receipt) AND `verify_no_live_claim(row)` proving via live Paseo
       census that no LIVE agent carries `ade.launch_claim=<claim_token>`, samples `t_commit` AFTER verification completes,
       clears `launch_claim`, and transitions the row to `settling` (`released_at = t_commit`, `settle_until = t_commit + SETTLE_MAX_S`)
       so the estimate stays charged until a verified post-release quota reading arrives (NEVER dropped without settling!).
@@ -631,7 +632,8 @@ def recover_launch(
         clean_consumers = []
         if not operator_confirmed:
             raise Refused(
-                "recover --settle requires --operator-confirmed after confirming no launch request is still in flight "
+                "recover --settle requires --operator-confirmed after confirming that the launcher has exited "
+                "and cannot still submit, and no creation request is in flight on the daemon "
                 "(Paseo CLI has no server-side create receipt, so an empty census alone cannot free an unresolved slot)"
             )
         if verify_no_live_claim is None:

@@ -68,6 +68,7 @@ See docs/workspace-layout.md and skills/fan-out section 3.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import functools
 import json
@@ -142,8 +143,35 @@ class PreExecRefused(Refused):
     """Raised when paseo could not even be exec'd (no child started, so any reserved stub can be cleaned up)."""
 
 
+_PASEO_ENV_OVERRIDE: dict[str, str] | None = None
+
+
+@contextlib.contextmanager
+def _with_paseo_env_override(extra: dict[str, str] | None):
+    """Apply verified canonical environment overrides across the entire Paseo launch transaction (Round-7 LOW-2)."""
+    global _PASEO_ENV_OVERRIDE
+    prev_override = _PASEO_ENV_OVERRIDE
+    prev_env: dict[str, str | None] = {}
+    if extra:
+        _PASEO_ENV_OVERRIDE = dict(extra)
+        for key, val in extra.items():
+            prev_env[key] = os.environ.get(key)
+            os.environ[key] = val
+    try:
+        yield
+    finally:
+        _PASEO_ENV_OVERRIDE = prev_override
+        for key, old in prev_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
 def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in STRIP}
+    if _PASEO_ENV_OVERRIDE:
+        env.update(_PASEO_ENV_OVERRIDE)
     if extra:
         env.update(extra)
     return env
@@ -692,7 +720,7 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
 
 
 def state_paths(agent_id: str) -> list[Path]:
-    home = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    home = Path((_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
     return sorted((home / "agents").glob(f"*/{agent_id}.json"))
 
 
@@ -1384,6 +1412,20 @@ def validate_flags_only_for_brief_file(rest: list[str]) -> None:
         i += 1
 
 
+def _frontier_recover_hint(reservation_id: str, holder: str) -> str:
+    """Uniform holder-scoped recovery hint with both launcher-exited and daemon-in-flight preconditions (Round-7 MEDIUM-1)."""
+    settle_cmd = shlex.join([
+        "route_agent.py", "recover", reservation_id,
+        "--holder", holder, "--settle", "--operator-confirmed",
+    ])
+    return (
+        f"pending launch_claim kept on {reservation_id}; inspect `paseo ls -a -g --json`, "
+        f"then bind the spawned agent id via `route_agent.py recover` with --consumer, or ONLY after confirming "
+        f"that the launcher has exited and cannot still submit and no creation request is in flight on the daemon "
+        f"settle via `{settle_cmd}`"
+    )
+
+
 def _frontier_modules():
     """Lazy-import `ade_frontier_reservations` and `route_agent` for frontier launch validation and attach."""
     import ade_frontier_reservations as led
@@ -1929,8 +1971,6 @@ def launch(opts, rest: list[str]) -> int:
                                  f"{report_info['report']}, but the brief names {', '.join(mentioned[:3])}; if that is the report, "
                                  "label it (`Report: <path>`) and launch again\n")
         rest = add_footer_values(rest, report_info, created=report_generated, msg_id=coord_msg_id)
-    rest = preflight_mode(rest)
-    rest = inject_pi_goal_pacing_defaults(rest)
     main_place = opts.placement == "lead"
     box = "OTHER" if opts.placement == "other" else "WORKER"  # the box the window is looked up or opened in (not the lead's own)
     if main_place and opts.window_middle is not None:
@@ -1944,13 +1984,23 @@ def launch(opts, rest: list[str]) -> int:
     frontier_plan = plan_frontier_reservation(
         canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
     )
+    paseo_env_override: dict[str, str] | None = None
+    if frontier_plan is not None:
+        _led, _ = _frontier_modules()
+        if not _led.is_isolated_ledger():
+            paseo_env_override = {"PASEO_HOME": _led.canonical_production_paseo_home()}
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
     claim_path = claim_root_for(raw_claim_path) if raw_claim_path else None
-    lock = lock_for(lead)  # held to the end: launches, claim handovers, and archive-window of one lead serialize
+    paseo_env_stack = contextlib.ExitStack()
+    lock = None
     claim_out: dict[str, object] = {}
     try:
+        paseo_env_stack.enter_context(_with_paseo_env_override(paseo_env_override))
+        rest = preflight_mode(rest)
+        rest = inject_pi_goal_pacing_defaults(rest)
+        lock = lock_for(lead)  # held to the end: launches, claim handovers, and archive-window of one lead serialize
         claim_plan = plan_claim_handover(claim_path, lead, rebind_claim=bool(getattr(opts, "rebind_claim", False)))
         rename_to = None
         found_meta: Found | None = None
@@ -2075,15 +2125,7 @@ def launch(opts, rest: list[str]) -> int:
                 raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
         try:
-            paseo_env_override: dict[str, str] | None = None
-            if frontier_plan is not None:
-                _led, _ = _frontier_modules()
-                if not _led.is_isolated_ledger():
-                    paseo_env_override = {"PASEO_HOME": _led.canonical_production_paseo_home()}
-            if paseo_env_override is not None:
-                rc, out, err = paseo(final_argv, timeout=300, env_override=paseo_env_override)
-            else:
-                rc, out, err = paseo(final_argv, timeout=300)
+            rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:
@@ -2092,15 +2134,8 @@ def launch(opts, rest: list[str]) -> int:
         except Refused as exc:
             # Post-exec Refused (e.g. `paseo run` subprocess timeout): keep pending launch_claim and print recovery options.
             if frontier_plan is not None:
-                settle_cmd = shlex.join([
-                    "route_agent.py", "recover", frontier_plan.reservation_id,
-                    "--holder", frontier_holder, "--settle", "--operator-confirmed",
-                ])
-                raise Refused(
-                    f"{exc} (pending launch_claim kept on {frontier_plan.reservation_id}; inspect `paseo ls -a -g --json`, "
-                    f"then bind the spawned agent id via `route_agent.py recover` with --consumer, or ONLY after confirming "
-                    f"neither this launcher nor a daemon launch request is still in flight settle via `{settle_cmd}`)"
-                ) from exc
+                hint = _frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)
+                raise Refused(f"{exc} ({hint})") from exc
             raise
         if err:
             sys.stderr.write(err)
@@ -2109,17 +2144,10 @@ def launch(opts, rest: list[str]) -> int:
                 cleanup_failed_workspace(err, before)
             # Do NOT drop_stub() or unclaim_launch() on a nonzero paseo run exit: a CLI failure, timeout,
             # or interrupt after daemon handoff does not prove no worker was created (HIGH-2).
-            recover_note = ""
-            if frontier_plan is not None:
-                settle_cmd = shlex.join([
-                    "route_agent.py", "recover", frontier_plan.reservation_id,
-                    "--holder", frontier_holder, "--settle", "--operator-confirmed",
-                ])
-                recover_note = (
-                    f" (pending launch_claim kept on {frontier_plan.reservation_id}; inspect `paseo ls -a -g --json`, "
-                    f"then bind the spawned agent id via `route_agent.py recover` with --consumer, or ONLY after confirming "
-                    f"no launch request is still in flight settle via `{settle_cmd}`)"
-                )
+            recover_note = (
+                f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
+                if frontier_plan is not None else ""
+            )
             raise Refused(
                 f"paseo run failed (rc {rc}): {esc((out.strip() or err.strip())[:300]) or 'paseo printed nothing'}{recover_note}"
             )
@@ -2127,19 +2155,17 @@ def launch(opts, rest: list[str]) -> int:
             result = json.loads(out)
             agent_id = result["agentId"]
         except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist, so stub and pending launch claim stay
-            recover_note = ""
-            if frontier_plan is not None:
-                settle_cmd = shlex.join([
-                    "route_agent.py", "recover", frontier_plan.reservation_id,
-                    "--holder", frontier_holder, "--settle", "--operator-confirmed",
-                ])
-                recover_note = (
-                    f"; inspect `paseo ls -a -g --json`, then bind the spawned agent id via `route_agent.py recover` "
-                    f"with --consumer, or ONLY after confirming no launch request is still in flight settle via `{settle_cmd}`"
-                )
+            recover_note = (
+                f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
+                if frontier_plan is not None else ""
+            )
             raise Refused(f"paseo run printed no agentId; check `paseo ls -g --json` for the new agent{recover_note}") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
-            raise Refused("paseo run printed an unusable agentId (expected a UUID)")
+            recover_note = (
+                f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
+                if frontier_plan is not None else ""
+            )
+            raise Refused(f"paseo run printed an unusable agentId (expected a UUID){recover_note}")
         reservation_out: dict[str, object] = {}
         if frontier_plan is not None and frontier_claim_token is not None:
             reservation_out = attach_frontier_reservation(
@@ -2196,6 +2222,7 @@ def launch(opts, rest: list[str]) -> int:
     finally:
         if lock is not None:
             lock.close()
+        paseo_env_stack.close()
     out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
