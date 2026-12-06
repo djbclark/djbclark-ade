@@ -106,6 +106,13 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-X", "--metho
                   "--cache", "-b", "--body", "-F", "--body-file", "-f", "--field", "--raw-field", "--input", "-T",
                   "--title", "--base", "-B", "--head", "--assignee", "-a", "--label", "-l", "--milestone", "-m",
                   "--project", "-p", "--reviewer", "--comment", "-c", "--reason", "-r"}
+# Before the verb, gh's parser (cobra) takes every `--flag` without `=` and every two-letter `-x` as taking the next word, since
+# the leaf command's flags are not known yet; only help (and `--version` at the root) is a switch there, and an empty word or a bare
+# `-` is skipped, not taken as the group or verb (issue #1323 item 7: `gh pr --subject x merge 5`; `gh pr "" comment`).
+PRE_VERB_SWITCHES = {"-h", "--help"}
+# Short flags that are switches for one verb although another verb gives them a value (`pr merge -m` is --merge, `pr review -r`
+# is --request-changes): the same table as the gh shim's VERB_SWITCHES, for the verbs whose bodies this gate reads.
+VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
 API_BODY_FLAG = re.compile(r"-[fF]|--field|--raw-field|--input")
 # the loose forms (a script's argv list, an unparseable command): `gh` then a group and a verb, quotes and commas between
 GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*(?:pr|issue)['",\s]+(?:-\S+\s+)*"""
@@ -325,11 +332,18 @@ def gh_invocation(words):
     args = words[i + 1:]
     pos, skip = [], False
     for a in args:
+        pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")   # before the verb: cobra's rule (an endpoint is not a verb)
         if skip:
             skip = False
+        elif a == "--" and pre_verb:
+            break                                    # cobra ends its group/verb search at `--`: gh then runs no verb
         elif a.startswith("-"):
-            skip = a in GH_VALUE_FLAGS
-        else:
+            if pre_verb:
+                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
+            else:
+                skip = a in GH_VALUE_FLAGS
+        elif a or not pre_verb:
             pos.append(a)
     return (pos[0] if pos else "", pos[1] if len(pos) > 1 else "", args, i)
 
@@ -676,15 +690,17 @@ def sub_files(word: str):
     return sub_files_for_inners(substitutions(word))
 
 
-def prefix_stripped(words):
+def prefix_stripped(words, group: str = "", verb: str = ""):
     """The texts a write's words send: a flag prefix glued before a fence (`--body="```...`, `-b"```...`, `-f body=```...`)
-    is not part of the body (a prefix before anything else is, and stays)."""
+    is not part of the body (a prefix before anything else is, and stays). A verb's own switches (`pr merge -m`) take no value,
+    so the word after one is judged as a word of its own (issue #1323 item 6)."""
+    value_flags = GH_VALUE_FLAGS - VERB_SWITCHES.get((group, verb), frozenset())
     out, prev = [], ""
     for w in words:
         if prev in ("-f", "-F", "--field", "--raw-field"):
             m = KEY_PREFIX.match(w)
         else:                                  # a value of a flag (`--body "-b```..."`) is the body itself
-            m = FLAG_PREFIX.match(w) if w.startswith("-") and prev not in GH_VALUE_FLAGS else None
+            m = FLAG_PREFIX.match(w) if w.startswith("-") and prev not in value_flags else None
         out.append(w[m.end():] if m else w)
         prev = w
     return out
@@ -788,7 +804,7 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
         for seg, g in gh:
             if g and is_write(g[0], g[1], g[2]):
                 own.update(g[2])
-                for shown in prefix_stripped(g[2]):
+                for shown in prefix_stripped(g[2], g[0], g[1]):
                     scan.add(shown, force=True)
                 for f in operand_files(g[0], g[2]):
                     scan.add_file(f, seg["cwd"], operand=True)
@@ -825,7 +841,7 @@ def collect_argv(argv: list[str], cwd: str, scan: Scan, stdin_path: str | None =
     if not (g and is_write(g[0], g[1], g[2])):
         return
     scan.write = scan.token_write = True
-    for shown in prefix_stripped(g[2]):
+    for shown in prefix_stripped(g[2], g[0], g[1]):
         scan.add(shown, force=True)
     for f in operand_files(g[0], g[2]):
         scan.add_file(f, cwd, operand=True)

@@ -591,3 +591,104 @@ def test_a_removed_working_directory_still_judges_a_body(world, tmp_path, args, 
 def test_the_write_classifier_on_aliases_graphql_and_stray_words(world, args, audited):
     assert run(world, *args).returncode == 0
     assert bool(audit_rows(world)) is audited
+
+
+def test_a_write_with_a_value_flag_before_its_verb_is_judged(world):
+    """Issue #1323 item 7: `gh pr --subject x merge ...` is a merge to gh; the shim must judge it, not pass it as a read."""
+    r = run(world, "pr", "--subject", "x", "merge", "5", "--body", APPROVE)
+    assert r.returncode == 4 and calls(world) == []
+
+
+def test_a_ctrl_c_taken_around_the_mask_unblocks_the_signals_and_records_that_gh_never_ran(guard, monkeypatch, world):
+    """Issue #1323 item 4: a KeyboardInterrupt raised right after SIG_BLOCK used to escape with the signals still blocked, so the
+    helper exited 130 instead of dying of SIGINT; it must leave the mask as it found it and close the `started` line."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+    fired = []
+
+    def audit_then_interrupt(path, rec):
+        ok = guard_audit(path, rec)
+        if not fired:
+            fired.append(True)
+            raise KeyboardInterrupt
+        return ok
+    guard_audit = guard.audit_line
+    monkeypatch.setattr(guard, "audit_line", audit_then_interrupt)
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked after the interrupt"))
+    log = world["tmp"] / "audit.jsonl"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["state"] for r in rows] == ["started", "failed"] and rows[1]["ran"] is False
+
+
+def test_the_unaudited_fallback_gives_sigint_its_default_action_before_unmasking(guard, monkeypatch, world):
+    """Issue #1323 item 5: when the `started` line cannot be written, the fallback exec lifts the mask; a ^C held by it must kill
+    the helper as it would kill gh, not raise a KeyboardInterrupt traceback."""
+    import signal
+    seen = []
+    monkeypatch.setattr(guard, "audit_line", lambda path, rec: False)
+    monkeypatch.setattr(os, "execv", lambda path, argv: seen.append(signal.getsignal(signal.SIGINT)))
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], world["tmp"] / "a.jsonl", {"sub": "pr"})
+    except Exception:  # noqa: BLE001 - execv is a stub, so run_audited carries on past it; only the exec matters here
+        pass
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert seen and seen[0] is signal.SIG_DFL
+
+
+def test_a_ctrl_c_raised_from_inside_the_block_call_still_restores_the_callers_mask(guard, monkeypatch, world):
+    """Adversary review of the #1323 fix: CPython runs pending handlers right after `pthread_sigmask` blocks, so a ^C that came
+    just before it raises from inside that call with the signals already blocked; the caller's mask must still come back."""
+    import signal
+    real_mask = signal.pthread_sigmask
+    before = real_mask(signal.SIG_BLOCK, [])
+
+    def block_then_interrupt(how, sigs):
+        old = real_mask(how, sigs)
+        if how == signal.SIG_BLOCK and set(sigs) == set(guard.FORWARDED):
+            raise KeyboardInterrupt
+        return old
+    monkeypatch.setattr(signal, "pthread_sigmask", block_then_interrupt)
+    log = world["tmp"] / "audit.jsonl"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            guard.run_audited(str(world["bin"] / "gh"), ["pr", "close", "1"], log, {"sub": "pr", "verb": "close"})
+        assert real_mask(signal.SIG_BLOCK, []) == before
+    finally:
+        real_mask(signal.SIG_SETMASK, before)
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("args,verb", [
+    (["pr", "--squash", "5", "merge"], "merge"),
+    (["pr", "-d", "5", "merge"], "merge"),
+    (["issue", "--edit-last", "5", "comment"], "comment"),
+    (["--squash", "5", "pr", "merge"], "merge"),
+])
+def test_a_switch_before_the_verb_does_not_hide_a_write_from_the_audit(world, args, verb):
+    """Adversary review of the #1323 fix: cobra takes any flag before the verb as taking the next word, so `gh pr --squash 5 merge`
+    merges #5; the audit must record it like any other write."""
+    assert run(world, *args).returncode == 0
+    rows = audit_rows(world)
+    assert [r["state"] for r in rows] == ["started", "done"] and rows[0]["verb"] == verb and rows[0]["target"] == "5"
+
+
+@pytest.mark.parametrize("args", [
+    ["pr", "", "comment", "5", "--body", APPROVE],
+    ["", "pr", "comment", "5", "--body", APPROVE],
+    ["pr", "-", "comment", "5", "--body", APPROVE],
+])
+def test_an_empty_word_before_the_verb_does_not_hide_a_write(world, args):
+    """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` when it looks for the group and verb, so
+    `gh pr "" comment ...` comments; the shim must judge it (and audit it) rather than pass it as a read."""
+    r = run(world, *args)
+    assert r.returncode == 4 and calls(world) == []
+    assert [row["state"] for row in audit_rows(world)] == ["refused"]

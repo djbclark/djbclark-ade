@@ -865,3 +865,38 @@ def test_q117_unclosed_ansi_c_and_backticks_stay_linear(live):
     assert run("gh pr comment 1 --body-file live.md " + "$'\\'" * 4000, cwd=live)
     assert run("gh pr comment 1 --body-file live.md " + "`" * 4000, cwd=live)
     assert time.time() - t0 < 10
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr --subject x merge 5 --body " + q(APPROVE),
+    "gh pr --match-head-commit abc merge 5 --body-file live.md",
+    "gh pr --add-label x edit 5 --body " + q(APPROVE),
+    "gh --some-root-flag v pr comment 5 --body " + q(APPROVE),
+])
+def test_a_value_flag_before_the_verb_does_not_hide_the_write(live, command):
+    """Issue #1323 item 7: gh (cobra) takes a `--flag` without `=` before the verb as taking the next word, so the verb is the
+    word after that value; reading the value as the verb let the write run unjudged."""
+    assert run(command, cwd=live), command
+
+
+@pytest.mark.parametrize("verb_switch", ["merge 5 -m", "merge 5 -r", "review 5 -r", "review 5 -a"])
+def test_a_verb_switch_before_a_glued_fenced_body_is_not_its_value(live, verb_switch):
+    """Issue #1323 item 6: `pr merge -m` is --merge and `pr review -r` is --request-changes, so `-b"```..."` after one is the body
+    flag with a fenced example, not the switch's value; a live marker there is still refused."""
+    fenced = "```\n%s\n```" % APPROVE
+    assert run("gh pr %s -b%s" % (verb_switch, q(fenced)), cwd=live) is None
+    assert run("gh pr %s -b%s" % (verb_switch, q(APPROVE)), cwd=live)
+
+
+@pytest.mark.parametrize("argv", [["gh", "pr", "", "comment", "5"], ["gh", "", "pr", "comment", "5"], ["gh", "pr", "-", "comment"]])
+def test_an_empty_word_before_the_verb_is_not_the_verb(argv):
+    """Adversary re-review of the #1323 fix: cobra skips an empty word and a bare `-` before the verb."""
+    g = gate.gh_invocation(argv)
+    assert g[:2] == ("pr", "comment") and gate.is_write(*g[:3])
+
+
+@pytest.mark.parametrize("argv", [["gh", "pr", "--", "x", "comment", "5"], ["gh", "--", "pr", "comment", "5"], ["gh", "pr", "--", "comment"]])
+def test_a_double_dash_before_the_verb_ends_the_verb_search(argv):
+    """Cursor Bugbot on PR 1343: cobra stops looking for the group and verb at `--`, so gh runs no write; the hook must not take
+    `--` as a flag that eats the next word and then find a verb gh never runs (the shim's audit already stops there)."""
+    assert not gate.is_write(*gate.gh_invocation(argv)[:3])
