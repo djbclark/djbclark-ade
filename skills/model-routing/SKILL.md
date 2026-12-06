@@ -151,7 +151,8 @@ atomically; `release` frees it. Before EVERY frontier launch (cross-family revie
 `route_agent.py reserve --kinds frontier --pool POOL --holder "$PASEO_AGENT_ID" --repo REPO --slice NAME --ttl 10800`
 (exit 0 prints the reservation id; **75 = refused, hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
 launch, `route_agent.py attach ID --consumer <full agent id>`, and `route_agent.py release ID` only when the consumer has
-finished (`release ID --unused` if the launch never happened; `renew ID` for a run past its TTL). Non-frontier kinds still rely on
+finished (`release ID --unused` if the launch never happened; `renew ID --ttl SECONDS` **before** `until` when a run will
+outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). Non-frontier kinds still rely on
 re-running `plan` just before each `paseo run` and on not launching more same-pool slices from one snapshot than the floor
 estimate fits in remaining.
 D5b. **A quota window that already reset reads fresh, not as its old reading (2026-11-20).** Never dispatch from memory of a pool's

@@ -1432,6 +1432,41 @@ def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None
 ACCOUNT_FIELDS = ("account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
 
 
+def _entry_own_age(entry: dict[str, Any]) -> float | None:
+    return _clean_age(entry.get("age_s")) if entry.get("age_own") is True else None
+
+
+def _merge_window_ages(prior_wins: dict[str, Any] | None, prior_age_for: Callable[[str], float | None],
+                       entry_wins: dict[str, Any] | None, entry_age_for: Callable[[str], float | None],
+                       merged_wins: dict[str, Any]) -> dict[str, float | None]:
+    """Per-window own capture age for a merged pool reading: each measured window keeps the own age of the source that
+    produced its tighter value (if both produced the exact same value, the fresher known own age applies)."""
+    out: dict[str, float | None] = {}
+    pw = prior_wins or {}
+    ew = entry_wins or {}
+    for k, v in merged_wins.items():
+        if v is None:
+            continue
+        p_match = pw.get(k) is not None and pw.get(k) == v
+        e_match = ew.get(k) is not None and ew.get(k) == v
+        if p_match and e_match:
+            known = [a for a in (prior_age_for(k), entry_age_for(k)) if a is not None]
+            out[k] = min(known) if known else None
+        elif e_match:
+            out[k] = entry_age_for(k)
+        else:
+            out[k] = prior_age_for(k)
+    return out
+
+
+def _win_age_lookup(entry: dict[str, Any]) -> Callable[[str], float | None]:
+    ages = entry.get("window_ages")
+    fallback = _entry_own_age(entry)
+    if isinstance(ages, dict):
+        return lambda k: _clean_age(ages[k]) if k in ages else fallback
+    return lambda _k: fallback
+
+
 def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accounts: bool = False) -> None:
     """Fold one pool entry into `into`: the tightest known remaining wins and carries its bind.
 
@@ -1454,6 +1489,11 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
             merged["windows"] = {**merged["windows"], UNMEASURED_WINDOW: None}
     else:
         merged["windows"] = _merge_caps(prior.get("windows"), entry.get("windows"))   # per window, the tighter known reading
+    merged["window_ages"] = _merge_window_ages(
+        prior.get("windows"), _win_age_lookup(prior),
+        entry.get("windows"), _win_age_lookup(entry),
+        merged["windows"],
+    )
     merged["sublimits"] = _merge_caps(prior.get("sublimits"), entry.get("sublimits"))
     resets = _later_resets(prior.get("sublimit_resets"), entry.get("sublimit_resets"))
     if resets:
@@ -1761,12 +1801,21 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 # mark UNMEASURED_WINDOW: None so `_fold_paseo`'s `_merge_caps` cannot overwrite a
                 # named window back to a number and re-open the frontier/plenty gate (Carried 84).
                 merged_windows = {**merged_windows, UNMEASURED_WINDOW: None}
+            merged_win_ages = (
+                _merge_window_ages(
+                    prior.get("windows"), _win_age_lookup(prior),
+                    detail, lambda _k, _a=(acct_age if acct_age_own else None): _a,
+                    merged_windows,
+                )
+                if key in providers else None
+            )
             providers[key] = {
                 "remaining": None if worst is None else round(float(worst), 1),
                 # several accounts: every account's windows and model sublimits survive; per window the tighter known
                 # reading, a window either account could not measure stays None (`_merge_windows`); sublimits keep
                 # known-beats-unknown
                 "windows": merged_windows,
+                **({"window_ages": merged_win_ages} if merged_win_ages is not None else {}),
                 "sublimits": _merge_caps(prior.get("sublimits"), sublimits),
                 "age_s": entry_age,
                 "age_own": entry_age_own,
@@ -1889,6 +1938,7 @@ def aiuse_available(bypass_memo: bool = False) -> tuple[dict[str, Any] | None, s
         if 0 <= elapsed < AIUSE_MEMO_TTL:
             return _aged_copy(hit[1], elapsed)
     label = "aiuse --available --json"
+    started = time.monotonic()
     try:
         proc = subprocess.run([exe, "--available", "--json"], capture_output=True,
                               timeout=timeout, check=False)
@@ -1902,7 +1952,7 @@ def aiuse_available(bypass_memo: bool = False) -> tuple[dict[str, Any] | None, s
             result = (None, f"{label} exited {proc.returncode}")
         else:
             result = _parse_available(proc.stdout, label)
-    _AIUSE_MEMO[key] = (time.monotonic(), result)
+    _AIUSE_MEMO[key] = (started, result)
     return result
 
 
@@ -2898,9 +2948,22 @@ def reading_epoch(quota: dict[str, Any] | None, now: float | None = None) -> Cal
 
     def at(row: dict[str, Any]) -> float | None:
         info = (quota or {}).get(row["pool"])
-        # `age_own` (load_snapshot): the age is the pool's own reading's, not the payload's or the snapshot file's
-        age = _clean_age(info.get("age_s")) if isinstance(info, dict) and info.get("age_own") is True else None
-        return None if age is None else t - age
+        # `age_own` (load_snapshot): the age is the pool's own reading's, not the payload's or the snapshot file's.
+        # Require a measured top-level `remaining` (0 still qualifies) so an unavailable report cannot reconcile a release.
+        measured = isinstance(info, dict) and info.get("remaining") is not None
+        age = _clean_age(info.get("age_s")) if measured and info.get("age_own") is True else None
+        if age is None:
+            return None
+        win_ages = info.get("window_ages")
+        if isinstance(win_ages, dict):
+            for k, v in (info.get("windows") or {}).items():
+                if v is None:
+                    continue
+                wa = _clean_age(win_ages.get(k))
+                if wa is None:
+                    return None
+                age = max(age, wa)
+        return t - age
     return at
 
 
@@ -3957,12 +4020,14 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
          ) -> list[tuple[str, Choice | None]]:
     """Assign each slice kind to a service for ONE wave, right now.
 
-    `reservations` (the active rows of the frontier ledger, `_ledger.view`) are other leads' capacity already spoken for:
-    those held by anyone but `holder` (None: everyone) are subtracted from pool headroom (`subtract_reservations`) and each
-    `held` one counts against its pool's frontier per-wave cap, so two repos cannot both take the last frontier slot. The
-    holder's own reservations are not counted: re-planning the slice it already reserved must not block itself (`reserve`
-    counts every row, so it cannot over-reserve). `reservation_error` (an unreadable ledger) fails closed: every `frontier`
-    slice comes back None with that reason in `refusals`. None for both (the default) leaves a plan as it was before the ledger.
+    `reservations` (the active rows of the frontier ledger, `_ledger.view`) are capacity already spoken for: every
+    `held` row owned by anyone but `holder` (None: everyone) counts against its pool's frontier per-wave cap, and
+    every counted row — others' `held` rows plus every unreconciled `settling` row (the holder's own included, matching
+    `reserve`) — is subtracted from pool headroom (`subtract_reservations`), so two repos cannot both take the last
+    frontier slot. The holder's own `held` rows are not counted: re-planning the slice it already holds must not block
+    itself (`reserve` counts every row, so it cannot over-reserve). `reservation_error` (an unreadable ledger) fails
+    closed: every `frontier` slice comes back None with that reason in `refusals`. None for both (the default) leaves a
+    plan as it was before the ledger.
 
     `kind_exclude` (route_adjust, W8) holds pools off per kind (`route(avoid=)`, so the quality band
     keeps its anchor); it is soft: a kind that finds no room, or only a choice `reject` refuses, is routed
@@ -3982,12 +4047,12 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     full = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
     out: list[tuple[str, Choice | None]] = []
     if reservations:
-        others = [x for x in reservations if holder is None or x["holder"] != holder]
-        for x in others:
+        counted = [x for x in reservations if holder is None or x["holder"] != holder or x["state"] != "held"]
+        for x in counted:
             if x["state"] == "held":
                 for n in reservation_peers(x["pool"], quota):
                     frontier[n] = frontier.get(n, 0) + 1
-        quota = subtract_reservations(quota or {}, others)
+        quota = subtract_reservations(quota or {}, counted)
     for kind in kinds:
         if kind == "frontier" and reservation_error:
             if refusals is not None:
@@ -4914,7 +4979,10 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                       + ("; --unused drops only a held one, not one already released" if args.unused else "") + ")", file=sys.stderr)
                 return 66
             if args.unused:
-                print(f"{args.id} dropped (unused)")
+                if args.json:
+                    print(json.dumps({**row, "dropped": True, "unused": True}, indent=2, sort_keys=True))
+                else:
+                    print(f"{args.id} dropped (unused)")
             else:
                 _ledger_print(row, args.json)
             return 0
@@ -4958,7 +5026,12 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         if svc is None:
             parser.error(f"unknown pool {args.pool!r}; a service name (route_agent.py services), e.g. codex, claude, antigravity-neon")
         info = quota.get(svc.name) or {}
-        estimate = args.estimate if args.estimate is not None else estimate_floor(svc, "frontier", info, args.repo)[0]
+        if args.estimate is not None:
+            estimate = args.estimate
+        else:
+            floor, est_cap = estimate_floor(svc, "frontier", info, args.repo)
+            hist_rows = kind_rows(svc, "frontier", info)
+            estimate = min(100.0, max(0.0, estimate_from_history(_scalar_pcts(hist_rows), floor, cap=est_cap)))
         gate = frontier_gate()
 
         def cap(rows: list[dict[str, Any]]) -> int:

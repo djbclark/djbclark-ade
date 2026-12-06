@@ -117,7 +117,16 @@ def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
     return data["r"]
 
 
+def _validate_consumers(consumers: list[str] | None) -> list[str]:
+    out = list(consumers or [])
+    if any(not isinstance(c, str) or not c for c in out):
+        raise ValueError("consumer ids must be non-empty strings")
+    return sorted(set(out))
+
+
 def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not all(_valid_row(x) for x in rows):
+        raise ValueError("refusing to write invalid reservation row")
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     try:
         with open(tmp, "w") as fh:
@@ -190,17 +199,21 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
     on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`; `cap` may be a callable of the counted rows, evaluated
     inside the lock), refuse when `admit(rows)` returns a reason (the headroom check; `rows` are the held and the UNRECONCILED
     settling reservations), else record the row and return it. LedgerError: unreadable,
-    unlockable or unwritable ledger, nothing recorded. Exactly `cap` of N racing callers win: the check and the write share the lock."""
+    unlockable or unwritable ledger, nothing recorded. At most `cap` of N racing callers win (fewer if headroom checks refuse
+    callers before the cap is reached): the check and the write share the lock."""
     path = path or ledger_path()
     if not holder or not pool:
         raise ValueError("pool and holder are required")
+    if not isinstance(kind, str) or not kind:
+        raise ValueError("kind must be a non-empty string")
     if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
     if not (math.isfinite(estimate_pct) and 0 <= estimate_pct <= 100):
         raise ValueError("estimate_pct must be a finite percentage in [0, 100]")
-    t = time.time() if now is None else now
+    clean_consumers = _validate_consumers(consumers)
     names = set(peers) | {pool}
     with _locked(path):
+        t = time.time() if now is None else now
         keep = active(read_rows(path), t)                      # a write prunes by expiry only, never by reconciliation
         counted = [x for x in keep if x["state"] == "held" or not reconciled(x, reading_at)]
         limit = cap(counted) if callable(cap) else cap
@@ -213,7 +226,7 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             if why:
                 raise Refused(why)
         row = {"id": new_id(t), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
-               "consumers": sorted(set(consumers or [])), "estimate_pct": float(estimate_pct), "created": t,
+               "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t,
                "until": t + ttl, "state": "held"}
         _write_rows(path, keep + [row])
         return row
@@ -225,8 +238,8 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
     resulting row (or the dropped one), None when `rid` is not active (never recorded or expired) or `holder` is given and is not
     the row's holder (the optional guard against freeing someone else's slot with a pasted id)."""
     path = path or ledger_path()
-    t = time.time() if now is None else now
     with _locked(path):
+        t = time.time() if now is None else now
         keep = active(read_rows(path), t)
         out: list[dict[str, Any]] = []
         hit: dict[str, Any] | None = None
@@ -275,8 +288,9 @@ def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None 
 def attach(rid: str, consumers: list[str], *, holder: str | None = None, now: float | None = None,
            path: Path | None = None) -> dict[str, Any] | None:
     """Record the consumer agent id(s) once they exist (the launch comes after the reservation). None: not active."""
+    clean_consumers = _validate_consumers(consumers)
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
-        row["consumers"] = sorted(set(row["consumers"]) | set(consumers))
+        row["consumers"] = sorted(set(row["consumers"]) | set(clean_consumers))
         return row
     return _mutate(rid, fn, now=now, holder=holder, path=path)
 

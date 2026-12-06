@@ -247,6 +247,7 @@ def test_plan_without_a_ledger_argument_is_unchanged(closed_gate):
 @pytest.fixture
 def cli(closed_gate, path, monkeypatch):
     monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(path))
+    monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(path.parent / "adjust"))
     monkeypatch.setenv("PASEO_AGENT_ID", "ME")
     state = {"quota": IDLE, "age": 30.0}
     monkeypatch.setattr(r, "load_snapshot", lambda bypass_memo=False: (state["quota"], state["age"]))
@@ -503,8 +504,9 @@ def test_a_payload_age_copied_into_a_row_is_not_that_pools_own_reading_age(tmp_p
 
 
 def test_reading_epoch_trusts_only_an_age_marked_as_the_pools_own():
-    at = r.reading_epoch({"codex": {"age_s": 10.0, "age_own": True}, "claude": {"age_s": 10.0},
-                          "zai": {"age_s": 10.0, "age_own": False}}, now=T0)
+    at = r.reading_epoch({"codex": {"remaining": 80.0, "age_s": 10.0, "age_own": True},
+                          "claude": {"remaining": 80.0, "age_s": 10.0},
+                          "zai": {"remaining": 80.0, "age_s": 10.0, "age_own": False}}, now=T0)
     assert at({"pool": "codex"}) == T0 - 10 and at({"pool": "claude"}) is None and at({"pool": "zai"}) is None
     assert at({"pool": "nope"}) is None
 
@@ -526,3 +528,100 @@ def test_cli_the_reading_clock_is_taken_before_the_snapshot_load(cli, path, monk
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         assert r.main(["ls", "--json"]) == 0
     assert [x["state"] for x in json.loads(out.getvalue())] == ["settling"]      # not reconciled: the reading predates the release
+
+
+# -- CodeRabbit follow-ups on PR 1334 (2026-12-06) ------------------------------------------------------------------
+
+def test_empty_consumer_id_is_rejected_without_corrupting_ledger(cli, path):
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--consumer", "")
+    assert rc == 2 and "consumer" in err and not path.exists()
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--consumer", "a1", "--consumer", "a1", "--json")
+    assert rc == 0
+    row = json.loads(out)
+    assert row["consumers"] == ["a1"]
+    before = path.read_text()
+    rc, _, err = cli("attach", row["id"], "--consumer", "")
+    assert rc == 2 and "consumer" in err and path.read_text() == before
+    assert cli("attach", row["id"], "--consumer", "a2", "--consumer", "a1")[0] == 0
+    assert json.loads(cli("ls", "--json")[1])[0]["consumers"] == ["a1", "a2"]
+
+
+def test_clock_is_sampled_after_acquiring_the_ledger_lock(path, monkeypatch):
+    clock = {"t": T0}
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+    real_locked = led._locked
+
+    @contextlib.contextmanager
+    def slow_lock(p):
+        clock["t"] += 10.0
+        with real_locked(p):
+            yield
+
+    monkeypatch.setattr(led, "_locked", slow_lock)
+    row = led.reserve(pool="codex", holder="A", peers=set(), cap=1, estimate_pct=10.0, ttl=100.0, path=path)
+    assert row["created"] == T0 + 10.0 and row["until"] == T0 + 110.0
+    rel = led.release(row["id"], path=path)
+    assert rel is not None and rel["released_at"] == T0 + 20.0
+
+
+def test_aiuse_memo_stamps_before_subprocess_runs(monkeypatch):
+    r._reset_aiuse_cache()
+    mono = {"t": 1000.0}
+    monkeypatch.delenv("ROUTE_AGENT_AIUSE_JSON", raising=False)
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_BIN", "/fake/aiuse")
+    monkeypatch.setattr(r.time, "monotonic", lambda: mono["t"])
+    payload = json.dumps({"fresh": True, "age_seconds": 5, "available": []}).encode()
+
+    def slow_run(*args, **kwargs):
+        mono["t"] += 4.0
+        return mock.Mock(returncode=0, stdout=payload)
+
+    monkeypatch.setattr(r.subprocess, "run", slow_run)
+    first, _ = r.aiuse_available(bypass_memo=True)
+    assert first is not None and first["age_seconds"] == 5
+    mono["t"] += 2.0  # 6.0 s since subprocess started (4 s run + 2 s wait)
+    second, _ = r.aiuse_available()
+    assert second is not None and second["age_seconds"] == pytest.approx(11.0)
+    r._reset_aiuse_cache()
+
+
+def test_reading_epoch_requires_measured_remaining_and_respects_older_merged_windows():
+    at = r.reading_epoch({
+        "codex": {"remaining": None, "age_s": 5.0, "age_own": True},
+        "claude": {"remaining": 0.0, "age_s": 5.0, "age_own": True},
+    }, now=T0)
+    assert at({"pool": "codex"}) is None
+    assert at({"pool": "claude"}) == T0 - 5.0
+
+    # Merged pool: Paseo (age 5s, after release) sets scalar 75%, aiuse (age 100s, before release) sets weekly 85%
+    merged: dict = {"codex": {"remaining": 80.0, "windows": {"weekly": 85.0}, "age_s": 100.0, "age_own": True}}
+    r._merge_pool(merged, "codex", {"remaining": 75.0, "windows": {"5h": 75.0}, "age_s": 5.0, "age_own": True})
+    at_merged = r.reading_epoch(merged, now=T0)
+    assert at_merged({"pool": "codex"}) == T0 - 100.0
+
+
+def test_plan_subtracts_holders_own_settling_row_matching_reserve(closed_gate):
+    settling = row_for("codex", "ME", est=75.0, state="settling")
+    quota = dict(IDLE, codex={"remaining": 100.0})
+    assert names(r.plan(["frontier"], quota=quota, reservations=[settling], holder="ME")) == ["claude"]
+
+
+def test_cli_release_unused_honors_json(cli):
+    rid = json.loads(cli("reserve", "--kinds", "frontier", "--pool", "codex", "--json")[1])["id"]
+    rc, out, _ = cli("release", rid, "--unused", "--json")
+    assert rc == 0
+    data = json.loads(out)
+    assert data["id"] == rid and data["dropped"] is True and data["unused"] is True
+    assert json.loads(cli("ls", "--json")[1]) == []
+
+
+def test_cli_reserve_uses_nonzero_default_estimate_on_unfloored_pool(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    cli.state["quota"] = dict(IDLE, **{"antigravity-neon": {"remaining": 90.0, "age_s": 5.0, "age_own": True}})
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "antigravity-neon", "--json")
+    assert rc == 0
+    row = json.loads(out)
+    assert row["estimate_pct"] == 3.0
+    assert cli("release", row["id"], "--unused")[0] == 0
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "antigravity-neon", "--estimate", "0", "--json")
+    assert rc == 0 and json.loads(out)["estimate_pct"] == 0.0
