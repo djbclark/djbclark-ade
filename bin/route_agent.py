@@ -2531,14 +2531,13 @@ def paseo_agent_rows(
 
 
 def _read_live_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
-    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Refuses ROUTE_AGENT_PASEO_LS_JSON against the
-    production frontier ledger (MEDIUM-4). Falls back to 0-arg call when tests patch `paseo_agent_rows` with a simple callable."""
+    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Pins production frontier ledger to the default
+    local `~/.paseo` daemon (Round-5 MEDIUM-3) and refuses ROUTE_AGENT_PASEO_LS_JSON on the production ledger. Falls back
+    to 0-arg call when tests patch `paseo_agent_rows` with a simple callable."""
+    prod_err = _ledger.production_daemon_error()
+    if prod_err is not None:
+        return None, prod_err
     allow_canned = _ledger.is_isolated_ledger()
-    if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not allow_canned:
-        return None, (
-            "ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the live Paseo census against the production frontier ledger "
-            "(unset ROUTE_AGENT_PASEO_LS_JSON, or set ADE_FRONTIER_RESERVATIONS to an isolated test path)"
-        )
     try:
         return paseo_agent_rows(include_archived=False, bypass_memo=bypass_memo, allow_canned=allow_canned)
     except TypeError:
@@ -2546,14 +2545,12 @@ def _read_live_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | Non
 
 
 def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
-    """Read ALL Paseo agent rows (live, background, and archived) for launch recovery verification, refusing
-    ROUTE_AGENT_PASEO_LS_JSON against the production frontier ledger (Round-3 MEDIUM-2)."""
+    """Read ALL Paseo agent rows (live, background, and archived) for launch recovery verification, pinning the
+    production frontier ledger to the default local `~/.paseo` daemon (Round-5 MEDIUM-3)."""
+    prod_err = _ledger.production_daemon_error()
+    if prod_err is not None:
+        return None, prod_err
     allow_canned = _ledger.is_isolated_ledger()
-    if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not allow_canned:
-        return None, (
-            "ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the Paseo census against the production frontier ledger "
-            "(unset ROUTE_AGENT_PASEO_LS_JSON, or set ADE_FRONTIER_RESERVATIONS to an isolated test path)"
-        )
     try:
         return paseo_agent_rows(include_archived=True, bypass_memo=bypass_memo, allow_canned=allow_canned)
     except TypeError:
@@ -5700,6 +5697,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             return 0
         if cmd == "recover":
             holder = _holder_of(args, parser)
+            if args.operator_confirmed and not args.settle:
+                parser.error("--operator-confirmed requires --settle")
 
             def _verified_rows(include_archived: bool) -> tuple[list[dict[str, Any]] | None, str | None]:
                 raw_rows, why = (
@@ -5763,6 +5762,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 holder=holder,
                 consumer=args.consumer,
                 settle=bool(args.settle),
+                operator_confirmed=bool(args.operator_confirmed),
                 verify_consumer=_verify_consumer if args.consumer else None,
                 verify_no_live_claim=_verify_no_live_claim if args.settle else None,
                 ttl=args.ttl,
@@ -5901,8 +5901,10 @@ def main(argv: list[str] | None = None) -> int:
     rc_grp = rc_p.add_mutually_exclusive_group(required=True)
     rc_grp.add_argument("--consumer", help="verified spawned agent id carrying ade.launch_claim=<claim_token>")
     rc_grp.add_argument("--settle", action="store_true",
-                        help="verify via live Paseo census that no live agent carries ade.launch_claim=<claim_token> "
-                             "and transition the row to settling so its estimate stays charged until reconciled")
+                        help="requires --operator-confirmed: verify via live Paseo census that no live agent carries "
+                             "ade.launch_claim=<claim_token> and transition the row to settling so its estimate stays charged until reconciled")
+    rc_p.add_argument("--operator-confirmed", action="store_true",
+                      help="required with --settle: operator attests no launch request is still in flight on the Paseo daemon")
     rc_p.add_argument("--holder", help="full Paseo agent id of the lead holding the reservation (default $PASEO_AGENT_ID)")
     rc_p.add_argument("--ttl", type=float, default=None, metavar="SECONDS",
                       help="optional positive TTL extension when recovering a --consumer row (default 10800s from commit)")

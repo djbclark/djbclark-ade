@@ -91,8 +91,12 @@ def _canonical_ledger_path(path: Path | None = None) -> Path:
     return canon
 
 
+DEFAULT_PASEO_HOME = Path.home() / ".paseo"
+
+
 def is_isolated_ledger() -> bool:
-    """True only when ADE_FRONTIER_RESERVATIONS is explicitly set to a non-symlink path distinct from the production ledger."""
+    """True only when ADE_FRONTIER_RESERVATIONS is explicitly set to a non-symlink path in a DIFFERENT directory
+    from DEFAULT_LEDGER_PATH.parent (never the same directory, APFS case-variant basename, or hardlink; Round-5 HIGH-2)."""
     env = (os.environ.get(LEDGER_ENV) or "").strip()
     if not env:
         return False
@@ -103,10 +107,62 @@ def is_isolated_ledger() -> bool:
         canon = raw.parent.resolve() / raw.name
         if canon.is_symlink():
             return False
-        default_canon = DEFAULT_LEDGER_PATH.expanduser().parent.resolve() / DEFAULT_LEDGER_PATH.name
-        return canon != default_canon
+        default_raw = DEFAULT_LEDGER_PATH.expanduser()
+        default_parent = default_raw.parent.resolve()
+        cand_parent = canon.parent
+        # Same directory (case-folded path or filesystem identity) is NEVER treated as an isolated test fixture.
+        if cand_parent.as_posix().casefold() == default_parent.as_posix().casefold():
+            return False
+        if default_parent.exists() and cand_parent.exists() and os.path.samefile(cand_parent, default_parent):
+            return False
+        default_file = default_parent / default_raw.name
+        if default_file.exists() and canon.exists() and os.path.samefile(canon, default_file):
+            return False
+        return True
     except OSError:
         return False
+
+
+def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
+    """Pin the production frontier boundary end-to-end: when using the production ledger (`not is_isolated_ledger()`),
+    refuse any non-default Paseo daemon target or binary override so census, admission, launch, and recovery all consult
+    the exact same local production Paseo daemon (`~/.paseo`, Round-5 MEDIUM-3). Returns an error string or None."""
+    if is_isolated_ledger():
+        return None
+    env_map = os.environ if env is None else env
+    paseo_home = (env_map.get("PASEO_HOME") or "").strip()
+    if paseo_home:
+        try:
+            cand_home = Path(paseo_home).expanduser().resolve()
+            default_home = DEFAULT_PASEO_HOME.expanduser().resolve()
+            same = (
+                cand_home.as_posix().casefold() == default_home.as_posix().casefold()
+                or (cand_home.exists() and default_home.exists() and os.path.samefile(cand_home, default_home))
+            )
+            if not same:
+                return (
+                    "production frontier ledger requires default PASEO_HOME (~/.paseo); "
+                    "refusing non-default PASEO_HOME override"
+                )
+        except OSError as exc:
+            return f"cannot verify default PASEO_HOME for production frontier ledger: {exc.__class__.__name__}"
+    for var in (
+        "PASEO_HOST",
+        "PASEO_DAEMON_URL",
+        "PASEO_TARGET",
+        "ADE_WORKER_RUN_PASEO",
+        "ADE_PASEO_BIN",
+        "ROUTE_AGENT_PASEO",
+        "ROUTE_AGENT_PASEO_BIN",
+        "ROUTE_AGENT_PASEO_LS_JSON",
+    ):
+        if (env_map.get(var) or "").strip():
+            return (
+                f"production frontier ledger refuses {var} override "
+                "(census, admission, launch, and recovery must target the local ~/.paseo production daemon; "
+                "use an isolated ADE_FRONTIER_RESERVATIONS directory for tests)"
+            )
+    return None
 
 
 def _num(x: Any) -> bool:
@@ -516,21 +572,23 @@ def recover_launch(
     holder: str,
     consumer: str | None = None,
     settle: bool = False,
+    operator_confirmed: bool = False,
     verify_consumer: Callable[[dict[str, Any], str], str | None] | None = None,
     verify_no_live_claim: Callable[[dict[str, Any]], str | None] | None = None,
     ttl: float | None = None,
     now: float | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`; Round-4 HIGH-1 & MEDIUM-3).
+    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`; Round-5 HIGH-1 & Round-4 MEDIUM-3).
 
     * `consumer=<agent_id>`: requires `verify_consumer(row, consumer)` to prove the agent matches `ade.launch_claim`,
       samples `t_commit` AFTER verification completes, binds `consumers=[consumer]`, clears `launch_claim`, and sets
       `until = max(row["until"], t_commit + (ttl or DEFAULT_TTL_S))` so the recovered hold is never committed already expired.
-    * `settle=True`: requires `verify_no_live_claim(row)` to prove via live Paseo census that no LIVE agent carries
-      `ade.launch_claim=<claim_token>`, samples `t_commit` AFTER verification completes, clears `launch_claim`, and
-      transitions the row to `settling` (`released_at = t_commit`, `settle_until = t_commit + SETTLE_MAX_S`) so the
-      estimate stays charged until a verified post-release quota reading arrives (NEVER dropped without settling!).
+    * `settle=True`: requires BOTH `operator_confirmed=True` (explicit operator attestation that no creation request is still
+      in flight, because Paseo CLI lacks a server-side create receipt) AND `verify_no_live_claim(row)` proving via live Paseo
+      census that no LIVE agent carries `ade.launch_claim=<claim_token>`, samples `t_commit` AFTER verification completes,
+      clears `launch_claim`, and transitions the row to `settling` (`released_at = t_commit`, `settle_until = t_commit + SETTLE_MAX_S`)
+      so the estimate stays charged until a verified post-release quota reading arrives (NEVER dropped without settling!).
     """
     if not isinstance(holder, str) or not holder.strip():
         raise ValueError("holder is required for launch recovery")
@@ -544,6 +602,11 @@ def recover_launch(
         clean_consumers = _validate_consumers([consumer])
     else:
         clean_consumers = []
+        if not operator_confirmed:
+            raise Refused(
+                "recover --settle requires --operator-confirmed after confirming no launch request is still in flight "
+                "(Paseo CLI has no server-side create receipt, so an empty census alone cannot free an unresolved slot)"
+            )
         if verify_no_live_claim is None:
             raise ValueError("verify_no_live_claim callback is required for settle recovery")
     path = _canonical_ledger_path(path)

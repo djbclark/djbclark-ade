@@ -4287,7 +4287,7 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     res_rc1 = run("--lead", LEAD, "--slice", "rev-rc1", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_rc1.returncode == 1
-    assert f"route_agent.py recover fr-rc1 --holder {LEAD} --settle" in res_rc1.stderr
+    assert f"route_agent.py recover fr-rc1 --holder {LEAD} --settle --operator-confirmed" in res_rc1.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
     # Blind retry on the same reservation must be refused
@@ -4419,7 +4419,7 @@ def test_billing_backend_env_refused_before_non_frontier_return_and_malformed_en
     secret = "SUPER_SECRET_TOKEN_XYZ"
     res_bad = run("--lead", LEAD, "--slice", "c2", "--cwd", "/repo", "--",
                   "--provider", "claude/claude-sonnet-5-5", "--env", f"={secret}", "--no-wait", "Code")
-    assert res_bad.returncode == 1 and "missing environment variable name" in res_bad.stderr
+    assert res_bad.returncode == 1 and "missing or invalid environment variable name" in res_bad.stderr
     assert secret not in res_bad.stderr and calls() == []
 
 
@@ -4440,6 +4440,41 @@ def test_blank_positional_brief_is_refused_before_claiming_frontier_slot(tmp_pat
               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "   ")
     assert res.returncode == 1 and "empty" in res.stderr and calls() == []
     assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+
+def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_run(tmp_path, monkeypatch):
+    """Round-5 MEDIUM-3: production ledger refuses non-default PASEO_HOME / PASEO_HOST / ADE_WORKER_RUN_PASEO in ade-worker-run."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-prod", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "production frontier ledger" in res.stderr and calls() == []
+
+
+def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_path, monkeypatch):
+    """Round-5 MEDIUM-4: bare `--env SECRET`, post-brief `--env=TOPSECRET`, and bundled `-eTOPSECRET` never echo secrets."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-sec", pool="codex", state="held", holder=LEAD)
+
+    # 1. Bare `--env SECRET_TOKEN` (no `=`) rejected before claim, never echoes token
+    res1 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-sec", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier",
+               "--env", "SECRET_TOKEN_123", "--no-wait", "Review PR")
+    assert res1.returncode == 1 and "expected KEY=VALUE" in res1.stderr
+    assert "SECRET_TOKEN_123" not in res1.stderr and calls() == []
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+    # 2. Post-brief `--env=TOPSECRET_456` redacted in parser diagnostic
+    res2 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "--env=TOPSECRET_456")
+    assert res2.returncode == 1 and "after a positional brief" in res2.stderr and "--env=<redacted>" in res2.stderr
+    assert "TOPSECRET_456" not in res2.stderr and calls() == []
+
+    # 3. Bundled `-eTOPSECRET_789` redacted in parser diagnostic
+    res3 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "-eTOPSECRET_789", "--no-wait", "BRIEF")
+    assert res3.returncode == 1 and "-e<redacted>" in res3.stderr
+    assert "TOPSECRET_789" not in res3.stderr and calls() == []
 
 
 @pytest.mark.parametrize("extra_flags,rest_args,expect", [

@@ -1389,8 +1389,17 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
     rc, _, err = cli("recover", row["id"], "--holder", "LEAD-B", "--consumer", "agent-spawned")
     assert rc == 75 and "held by 'LEAD-A'" in err
 
-    # --settle refused when matching LIVE agent exists in Paseo (prints shlex-quoted --consumer recovery hint!)
+    # --settle without --operator-confirmed MUST refuse (Round-5 HIGH-1)
     rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--settle")
+    assert rc == 75 and "--operator-confirmed" in err
+    assert led.read_rows(path)[0]["launch_claim"] == "tok-spawn"
+
+    # --operator-confirmed with --consumer is a usage error (exit 2)
+    rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--consumer", "agent-spawned", "--operator-confirmed")
+    assert rc == 2 and "--operator-confirmed requires --settle" in err
+
+    # --settle --operator-confirmed refused when matching LIVE agent exists in Paseo (prints shlex-quoted --consumer recovery hint!)
+    rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--settle", "--operator-confirmed")
     assert rc == 75 and "agent-spawned" in err and "--consumer agent-spawned" in err
     assert led.read_rows(path)[0]["launch_claim"] == "tok-spawn"
 
@@ -1421,20 +1430,25 @@ def test_recover_launch_handles_verified_consumer_and_settle_even_past_ttl(cli, 
     assert recovered["until"] == pytest.approx(clock["t"] + 120.0) and recovered["until"] > clock["t"]
     assert led.release(row_mid["id"], now=clock["t"] + 1, path=path)["state"] == "settling"
 
-    # Case 3 (HIGH-1): --settle transitions stuck pending claim to `settling` (NEVER drops without settling!)
+    # Case 3 (Round-5 HIGH-1): --settle requires --operator-confirmed and transitions stuck pending claim to `settling` (NEVER drops!)
     clock["t"] = T0 + 500.0
     row2 = led.reserve(pool="antigravity-neon", holder="LEAD-A", peers=set(), cap=1, estimate_pct=15.0, ttl=60.0, now=clock["t"], path=path)
     led.claim_launch(row2["id"], claim_token="tok-settle", allowed_holders={"LEAD-A"}, peers={"antigravity-neon"}, now=clock["t"] + 1, path=path)
     clock["t"] += 200.0  # past original until
-    # Unreadable census fails closed
+    # Without --operator-confirmed, even with empty census, --settle MUST refuse and keep launch_claim charged!
+    cli.set_agents([{"id": "unrelated", "provider": "codex/gpt-6.2-sol", "status": "idle", "archivedAt": None, "labels": {}}])
+    rc, _, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--settle")
+    assert rc == 75 and "--operator-confirmed" in err
+    assert led.read_rows(path)[-1].get("launch_claim") == "tok-settle"
+    # Unreadable census fails closed even with --operator-confirmed
     saved_ls = r.os.environ["ROUTE_AGENT_PASEO_LS_JSON"]
     monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", "/nonexistent/recover-ls.json")
-    rc, _, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--settle")
+    rc, _, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--settle", "--operator-confirmed")
     assert rc == 75 and "census unreadable" in err
-    # No live agent carries ade.launch_claim -> transitions to `settling` at t_commit, keeping estimate charged until reconciled!
+    # No live agent carries ade.launch_claim + --operator-confirmed -> transitions to `settling` at t_commit!
     monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", saved_ls)
     cli.set_agents([{"id": "unrelated", "provider": "codex/gpt-6.2-sol", "status": "idle", "archivedAt": None, "labels": {}}])
-    rc, out, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--settle", "--json")
+    rc, out, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--settle", "--operator-confirmed", "--json")
     assert rc == 0, err
     settled = json.loads(out)
     assert settled["state"] == "settling" and "launch_claim" not in settled
@@ -1646,3 +1660,60 @@ def test_coderabbit_round3_edge_cases(cli, path, monkeypatch):
     rows = r.plan(["frontier"], quota=IDLE, reservations=[assigned], holder="ME",
                   exclude={"claude", "antigravity-neon", "antigravity-carbon", "cursor-grok"})
     assert rows[0][1] is None
+
+
+def test_case_variant_and_same_directory_ledger_paths_are_never_isolated(tmp_path, monkeypatch):
+    """Round-5 HIGH-2: APFS case-variant basenames and any file in DEFAULT_LEDGER_PATH.parent are NEVER isolated."""
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]")
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", str(empty))
+    default_dir = led.DEFAULT_LEDGER_PATH.expanduser().parent
+    for bad_path in (
+        default_dir / "Frontier-Reservations.json",
+        default_dir / "FRONTIER-RESERVATIONS.JSON",
+        default_dir / "other-rehearsal.json",
+    ):
+        monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(bad_path))
+        assert led.is_isolated_ledger() is False, bad_path
+        rows, why = r._read_live_paseo_rows()
+        assert rows is None and "production frontier ledger" in why, (bad_path, why)
+    # Distinct temp directory IS isolated
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(tmp_path / "isolated" / "frontier-reservations.json"))
+    assert led.is_isolated_ledger() is True
+
+
+def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, monkeypatch):
+    """Round-5 MEDIUM-3: production ledger refuses non-default PASEO_HOME / target / binary overrides across census & recovery."""
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+    for var in (
+        "PASEO_HOME", "PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET",
+        "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN", "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    assert led.production_daemon_error() is None
+    # Explicit default ~/.paseo is allowed on production ledger
+    monkeypatch.setenv("PASEO_HOME", str(Path.home() / ".paseo"))
+    assert led.production_daemon_error() is None
+
+    # Every non-default override fails closed on both _read_live_paseo_rows and _read_all_paseo_rows
+    for var, bad_val in (
+        ("PASEO_HOME", str(tmp_path / "alt-paseo-home")),
+        ("PASEO_HOST", "http://127.0.0.1:19999"),
+        ("PASEO_DAEMON_URL", "http://127.0.0.1:19999"),
+        ("PASEO_TARGET", "remote-host"),
+        ("ADE_WORKER_RUN_PASEO", "/tmp/fake-paseo"),
+        ("ROUTE_AGENT_PASEO", "off"),
+        ("ROUTE_AGENT_PASEO_BIN", "/tmp/fake-paseo"),
+        ("ROUTE_AGENT_PASEO_LS_JSON", str(tmp_path / "ls.json")),
+    ):
+        monkeypatch.setenv(var, bad_val)
+        err = led.production_daemon_error()
+        assert err is not None and var in err, (var, err)
+        rows_live, why_live = r._read_live_paseo_rows()
+        rows_all, why_all = r._read_all_paseo_rows()
+        assert rows_live is None and var in why_live
+        assert rows_all is None and var in why_all
+        if var == "PASEO_HOME":
+            monkeypatch.setenv("PASEO_HOME", str(Path.home() / ".paseo"))
+        else:
+            monkeypatch.delenv(var, raising=False)
