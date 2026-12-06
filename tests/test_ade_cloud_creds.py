@@ -1207,29 +1207,38 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     const baseClaims = JSON.parse(Buffer.from(baseJwt.split('.')[1], 'base64url').toString('utf8'));
     const uCmp = process.env.U_CMP;
     const uExtra = generateKeyPair('user').publicKey;
-    const revPend = { [uCmp]: baseClaims.iat + 5 };
+    const t0 = Math.floor(Date.now() / 1000) - 30;
+    const revPend = { [uCmp]: t0 };
     for (let i = 0; i < 400; i++) {
-      revPend[generateKeyPair('user').publicKey] = baseClaims.iat + 5;
+      revPend[generateKeyPair('user').publicKey] = t0;
     }
-    const revSup = { [uExtra]: baseClaims.iat + 15 };
-    const cPend = { ...baseClaims, iat: baseClaims.iat + 5, nats: { ...baseClaims.nats, revocations: revPend } };
+    const revSupTs = t0 + 10;
+    const revSup = { [uExtra]: revSupTs };
+    const cPend = { ...baseClaims, iat: t0, nats: { ...baseClaims.nats, revocations: revPend } };
     const cBulky = {
       ...baseClaims,
-      iat: baseClaims.iat + 15,
+      iat: t0 + 10,
       nats: { ...baseClaims.nats, description: 'D'.repeat(72 * 1024), revocations: revSup },
+    };
+    const cOlderPolicy = {
+      ...baseClaims,
+      iat: t0 + 5,
+      nats: { ...baseClaims.nats, description: 'stale-older-policy', revocations: revSup },
     };
     const cCompact = {
       ...baseClaims,
-      iat: baseClaims.iat + 25,
+      iat: t0 + 15,
       nats: { ...baseClaims.nats, description: 'compacted', revocations: revSup },
     };
     const jwtPend = encodeJwt(cPend, opSeed, 'operator').jwt;
     const jwtBulky = encodeJwt(cBulky, opSeed, 'operator').jwt;
+    const jwtOlderPolicy = encodeJwt(cOlderPolicy, opSeed, 'operator').jwt;
     const jwtCompact = encodeJwt(cCompact, opSeed, 'operator').jwt;
     process.stdout.write(JSON.stringify({
-      jwtPend, jwtBulky, jwtCompact, uExtra, iatPend: cPend.iat, revPend,
+      jwtPend, jwtBulky, jwtOlderPolicy, jwtCompact, uExtra, revSupTs, iatPend: cPend.iat, revPend,
       bytesPend: Buffer.byteLength(jwtPend) + 1,
       bytesBulky: Buffer.byteLength(jwtBulky) + 1,
+      bytesOlderPolicy: Buffer.byteLength(jwtOlderPolicy) + 1,
       bytesCompact: Buffer.byteLength(jwtCompact) + 1,
     }));
     """
@@ -1247,10 +1256,13 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     cb = json.loads(r_cb.stdout)
     assert cb["bytesPend"] < 128 * 1024
     assert cb["bytesBulky"] < 128 * 1024
+    assert cb["bytesOlderPolicy"] < 128 * 1024
     assert cb["bytesCompact"] < 128 * 1024
 
     bulky_path = tmp_path / "bulky_sup.jwt"
     bulky_path.write_text(cb["jwtBulky"] + "\n", encoding="utf-8")
+    older_policy_path = tmp_path / "older_policy_sup.jwt"
+    older_policy_path.write_text(cb["jwtOlderPolicy"] + "\n", encoding="utf-8")
     compact_path = tmp_path / "compact_sup.jwt"
     compact_path.write_text(cb["jwtCompact"] + "\n", encoding="utf-8")
 
@@ -1280,9 +1292,30 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     cmp_seal = cmp_state.parent / f".{cmp_state.name}.{init['cloud_account_pub']}.overflow-seal.json"
     assert cmp_seal.exists()
     assert not cmp_out.exists()
+    sealed_payload = json.loads(cmp_seal.read_text(encoding="utf-8"))["payload"]
+    assert sealed_payload["version"] == 2
+    sealed_revoked_at = sealed_payload["revoked_at"]
 
-    # Wait >1s so wall-clock cutoff advances past the sealed revoked_at before retrying with the compacted claim.
-    _time.sleep(1.1)
+    # Wait deterministically until wall clock strictly exceeds sealed_revoked_at (bounded wait <= 3s).
+    deadline = _time.time() + 3.0
+    while int(_time.time()) <= sealed_revoked_at and _time.time() < deadline:
+        _time.sleep(0.1)
+    assert int(_time.time()) > sealed_revoked_at
+
+    # Policy rollback refusal: an older verified policy (iat < sealed policy_source_iat) MUST be refused
+    # even when it carries all sealed revocations and fits under 128 KiB.
+    r_policy_rb = _run(
+        "revoke", "--account-jwt-file", str(older_policy_path), "--user-pub", u_cmp,
+        "--out-jwt", str(cmp_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(cmp_state),
+    )
+    assert r_policy_rb.returncode == 1
+    assert "policy rollback" in json.loads(r_policy_rb.stdout)["error"]
+    assert not cmp_out.exists()
+    assert cmp_seal.exists()
+
+    # Compacted strictly newer policy succeeds, advances u_cmp cutoff strictly above sealed_revoked_at,
+    # keeps uExtra cutoff intact, and removes the overflow seal.
     r_compact = _run(
         "revoke", "--account-jwt-file", str(compact_path), "--user-pub", u_cmp,
         "--out-jwt", str(cmp_out), "--operator-pub", init["operator_pub"],
@@ -1293,8 +1326,8 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     assert not cmp_seal.exists()
     recovered_claims = _decode_jwt_claims(cmp_out.read_text(encoding="utf-8"))
     assert recovered_claims["nats"]["description"] == "compacted"
-    assert u_cmp in recovered_claims["nats"]["revocations"]
-    assert cb["uExtra"] in recovered_claims["nats"]["revocations"]
+    assert recovered_claims["nats"]["revocations"][u_cmp] > sealed_revoked_at
+    assert recovered_claims["nats"]["revocations"][cb["uExtra"]] == cb["revSupTs"]
 
     # Bridge stdin cap error reports the configured 4 MiB byte limit (not hardcoded 1 MiB).
     r_stdin = subprocess.run(
