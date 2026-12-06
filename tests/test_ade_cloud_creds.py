@@ -1028,3 +1028,157 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
     assert r_big.returncode == 1
     assert "capacity cap" in json.loads(r_big.stdout)["error"]
     assert not c_big.exists()
+
+
+def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
+    node = _trusted_node()
+    if node is None:
+        pytest.skip("trusted node binary not found")
+    ceremony_dir = tmp_path / "ceremony"
+    r_init = _run("init-hierarchy", "--out-dir", str(ceremony_dir))
+    assert r_init.returncode == 0
+    init = json.loads(r_init.stdout)
+    seed_file = ceremony_dir / "private" / "cloud-signing.nk"
+    op_seed_file = ceremony_dir / "private" / "operator.nk"
+    cloud_jwt_path = ceremony_dir / "public" / "cloud.jwt"
+
+    ovf_state = tmp_path / "ovf_state.json"
+    ovf_creds = tmp_path / "ovf.creds"
+    r_mint = _run(
+        "mint", "--session-id", "sess_ovf_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(ovf_creds), "--seed-file", str(seed_file), "--state-file", str(ovf_state),
+    )
+    assert r_mint.returncode == 0
+    u_ovf = json.loads(r_mint.stdout)["user_pub"]
+    ovf_out = tmp_path / "ovf_out.jwt"
+
+    # Build two individually admissible (< 128 KiB) signed account JWTs whose disjoint revocation
+    # union exceeds the 128 KiB ceiling (~850 + ~850 revocations => ~140 KiB merged JWT).
+    nkeys_js = REPO / "lib" / "ade-cloud" / "nkeys.js"
+    builder = """
+    import fs from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    const { encodeJwt, generateKeyPair } = await import(pathToFileURL(process.env.NKEYS_JS).href);
+    const baseJwt = fs.readFileSync(process.env.CLOUD_JWT, 'utf8').trim();
+    const opSeed = fs.readFileSync(process.env.OP_SEED_FILE, 'utf8').trim();
+    const baseClaims = JSON.parse(Buffer.from(baseJwt.split('.')[1], 'base64url').toString('utf8'));
+    const uOvf = process.env.U_OVF;
+    const revA = { [uOvf]: baseClaims.iat + 10 };
+    const revB = {};
+    for (let i = 0; i < 850; i++) {
+      revA[generateKeyPair('user').publicKey] = baseClaims.iat + 10;
+      revB[generateKeyPair('user').publicKey] = baseClaims.iat + 20;
+    }
+    const cA = { ...baseClaims, iat: baseClaims.iat + 10, nats: { ...baseClaims.nats, revocations: revA } };
+    const cB = { ...baseClaims, iat: baseClaims.iat + 20, nats: { ...baseClaims.nats, revocations: revB } };
+    const jwtA = encodeJwt(cA, opSeed, 'operator').jwt;
+    const jwtB = encodeJwt(cB, opSeed, 'operator').jwt;
+    process.stdout.write(JSON.stringify({
+      jwtA, jwtB,
+      iatA: cA.iat, revA,
+      bytesA: Buffer.byteLength(jwtA) + 1,
+      bytesB: Buffer.byteLength(jwtB) + 1,
+    }));
+    """
+    r_build = subprocess.run(
+        [node, "--input-type=module", "-e", builder],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "NKEYS_JS": str(nkeys_js),
+            "CLOUD_JWT": str(cloud_jwt_path),
+            "OP_SEED_FILE": str(op_seed_file),
+            "U_OVF": u_ovf,
+        },
+    )
+    built = json.loads(r_build.stdout)
+    assert built["bytesA"] < 128 * 1024
+    assert built["bytesB"] < 128 * 1024
+
+    sup_jwt_path = tmp_path / "superseding_half.jwt"
+    sup_jwt_path.write_text(built["jwtB"] + "\n", encoding="utf-8")
+
+    # Install jwtA as an interrupted write-ahead pending_revoke in ovf_state.
+    st = json.loads(ovf_state.read_text(encoding="utf-8"))
+    st["accounts"][init["cloud_account_pub"]] = {
+        "last_iat": built["iatA"],
+        "revocations": built["revA"],
+        "pending_revoke": {
+            "user_pub": u_ovf,
+            "out_jwt_path": str(ovf_out.resolve()),
+            "jwt": built["jwtA"],
+            "iat": built["iatA"],
+            "revoked_at": built["iatA"],
+        },
+    }
+    st["sessions"]["sess_ovf_0001"]["revocation_pending"] = True
+    ovf_state.write_text(json.dumps(st), encoding="utf-8")
+    os.chmod(ovf_state, 0o600)
+
+    # Merging jwtA + superseding jwtB exceeds 128 KiB -> refuses publication AND persists 0600 signed overflow seal.
+    r_ovf = _run(
+        "revoke", "--account-jwt-file", str(sup_jwt_path), "--user-pub", u_ovf,
+        "--out-jwt", str(ovf_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(ovf_state),
+    )
+    assert r_ovf.returncode == 1
+    assert "overflow seal" in json.loads(r_ovf.stdout)["error"]
+    assert not ovf_out.exists()
+
+    seal_path = ovf_state.parent / f".{ovf_state.name}.{init['cloud_account_pub']}.overflow-seal.json"
+    assert seal_path.exists()
+    assert stat.S_IMODE(seal_path.stat().st_mode) == 0o600
+
+    # Retrying with the older baseline MUST NOT replay pending jwtA (zero silent rollback).
+    r_replay = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_path), "--user-pub", u_ovf,
+        "--out-jwt", str(ovf_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(ovf_state),
+    )
+    assert r_replay.returncode == 1
+    assert "overflow seal" in json.loads(r_replay.stdout)["error"]
+    assert not ovf_out.exists()
+
+    # Minting on the sealed account is refused (both via scoped signing key + --account-pub and via primary account key without --account-pub).
+    acct_seed_file = ceremony_dir / "private" / "cloud-account.nk"
+    for idx, (sf, extra) in enumerate([
+        (seed_file, ["--account-pub", init["cloud_account_pub"]]),
+        (acct_seed_file, []),
+    ]):
+        c_new = tmp_path / f"sealed_mint_{idx}.creds"
+        r_m = _run(
+            "mint", "--session-id", f"sess_sealed_{idx}", *extra,
+            "--creds-out", str(c_new), "--seed-file", str(sf), "--state-file", str(ovf_state),
+        )
+        assert r_m.returncode == 2
+        assert "overflow seal" in json.loads(r_m.stdout)["error"]
+        assert not c_new.exists()
+
+    # Tampering with the signed overflow seal fails closed.
+    seal_obj = json.loads(seal_path.read_text(encoding="utf-8"))
+    seal_obj["payload"]["revocation_count"] = 1
+    seal_path.write_text(json.dumps(seal_obj) + "\n", encoding="utf-8")
+    os.chmod(seal_path, 0o600)
+    r_tamper = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_path), "--user-pub", u_ovf,
+        "--out-jwt", str(ovf_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(ovf_state),
+    )
+    assert r_tamper.returncode == 1
+    assert "signature" in json.loads(r_tamper.stdout)["error"]
+    assert not ovf_out.exists()
+
+    # Bridge stdin cap error reports the configured 4 MiB byte limit (not hardcoded 1 MiB).
+    r_stdin = subprocess.run(
+        [node, str(BRIDGE_JS), "verify-user"],
+        input="x" * (4 * 1024 * 1024 + 16),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert r_stdin.returncode == 1
+    assert "4194304 byte limit" in json.loads(r_stdin.stdout)["error"]

@@ -480,6 +480,16 @@ def _recovery_jwt_name(state_name: str, acct_pub: str) -> str:
     return f".{state_name}.{acct_pub}.recovery.jwt"
 
 
+def _overflow_seal_name(state_name: str, acct_pub: str) -> str:
+    if not _is_account_nkey(acct_pub):
+        raise CredsError("invalid Account NKey for overflow seal name", EXIT_FAIL)
+    return f".{state_name}.{acct_pub}.overflow-seal.json"
+
+
+def _is_reserved_sidecar_name(name_cf: str) -> bool:
+    return name_cf.endswith(".recovery.jwt") or name_cf.endswith(".overflow-seal.json")
+
+
 def _assert_jwt_size(jwt_str: str, label: str) -> str:
     body = jwt_str.strip() + "\n"
     if len(body.encode("utf-8")) > MAX_JWT_BYTES:
@@ -731,34 +741,54 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         lock_name = f".{state_path.name}.lock"
         creds_dir_fd, abs_creds_parent = _open_trusted_dir_fd(a.creds_out.parent, "--creds-out parent", create=True, mode=0o700)
 
-        # Reject path aliasing between --creds-out, --state-file, lock file, and any recovery sidecar.
+        # Reject path aliasing between --creds-out, --state-file, lock file, and any sidecar/seal file.
         creds_key = _dir_file_key(creds_dir_fd, a.creds_out.name)
         if creds_key in (
             _dir_file_key(state_dir_fd, state_path.name),
             _dir_file_key(state_dir_fd, lock_name),
         ) or (
             creds_key[:2] == _dir_file_key(state_dir_fd, state_path.name)[:2]
-            and creds_key[2].endswith(".recovery.jwt")
+            and _is_reserved_sidecar_name(creds_key[2])
         ):
-            raise CredsError("--creds-out must not alias --state-file, its lock file, or recovery sidecar")
+            raise CredsError("--creds-out must not alias --state-file, its lock file, or recovery/seal sidecar")
 
         lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=state_dir_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
         state = _load_state_locked(state_dir_fd, state_path.name)
+        if a.account_pub:
+            try:
+                os.lstat(_overflow_seal_name(state_path.name, a.account_pub), dir_fd=state_dir_fd)
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
+            except FileNotFoundError:
+                pass
         existing = state["sessions"].get(a.session_id)
         if isinstance(existing, dict):
             # Refuse reminting if the session is unrevoked, has a pending revocation,
-            # or its account has an unfinished pending revocation journal entry.
+            # or its account has an unfinished pending revocation journal entry, sidecar, or overflow seal.
             acct_pub_chk = existing.get("account_pub") if isinstance(existing.get("account_pub"), str) else None
             acct_rec = state["accounts"].get(acct_pub_chk) if acct_pub_chk else None
             sidecar_exists = False
+            seal_exists = False
             if acct_pub_chk:
                 try:
                     os.lstat(_recovery_jwt_name(state_path.name, acct_pub_chk), dir_fd=state_dir_fd)
                     sidecar_exists = True
                 except FileNotFoundError:
                     pass
+                try:
+                    os.lstat(_overflow_seal_name(state_path.name, acct_pub_chk), dir_fd=state_dir_fd)
+                    seal_exists = True
+                except FileNotFoundError:
+                    pass
+            if seal_exists:
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
             has_pending_rev = (
                 bool(existing.get("revocation_pending"))
                 or sidecar_exists
@@ -824,6 +854,16 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             req["account_pub"] = a.account_pub
         res, sec = _run_node_bridge("mint-user", req, signing_seed=seed, expect_secret_channel=True)
         assert sec is not None
+        mint_acct_pub = res.get("account_pub")
+        if _is_account_nkey(mint_acct_pub):
+            try:
+                os.lstat(_overflow_seal_name(state_path.name, mint_acct_pub), dir_fd=state_dir_fd)
+                raise CredsError(
+                    "account has an active overflow seal from revocations exceeding MAX_JWT_BYTES; "
+                    "refusing to mint credentials on this account"
+                )
+            except FileNotFoundError:
+                pass
 
         # Persist state BEFORE publishing .creds on disk (enforcing MAX_STATE_BYTES first) so
         # no crash or interrupt can ever produce an untracked credential or overflow the registry.
@@ -957,9 +997,9 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
         out_lock_key = _dir_file_key(out_dir_fd, out_lock_name)
         state_lock_key = _dir_file_key(state_dir_fd, state_lock_name)
         if len({out_key, state_key, out_lock_key, state_lock_key}) < 4 or (
-            out_key[:2] == state_key[:2] and out_key[2].endswith(".recovery.jwt")
+            out_key[:2] == state_key[:2] and _is_reserved_sidecar_name(out_key[2])
         ):
-            raise CredsError("--out-jwt, --state-file, recovery sidecar, and lock files must be distinct paths")
+            raise CredsError("--out-jwt, --state-file, recovery/seal sidecar, and lock files must be distinct paths")
 
         state_lock_fd = os.open(
             state_lock_name,
@@ -1031,11 +1071,17 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             except (ValueError, UnicodeDecodeError):
                 pass
 
-        # Load any authenticated sidecar recovery JWT persisted outside the bounded registry.
+        # Load any authenticated sidecar recovery JWT and signed overflow seal persisted outside the bounded registry.
         sidecar_name = _recovery_jwt_name(state_path.name, peek_sub) if isinstance(peek_sub, str) else None
         sidecar_jwt = (
             _read_regular_in_dir(state_dir_fd, sidecar_name, "recovery sidecar JWT", require_private_0600=True)
             if sidecar_name is not None
+            else None
+        )
+        seal_name = _overflow_seal_name(state_path.name, peek_sub) if isinstance(peek_sub, str) else None
+        overflow_seal = (
+            _read_regular_in_dir(state_dir_fd, seal_name, "overflow seal", require_private_0600=True)
+            if seal_name is not None
             else None
         )
 
@@ -1064,6 +1110,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 "expected_iat": pend["iat"],
                 "expected_revoked_at": pend["revoked_at"],
                 "min_revocation_epoch": min_rev_epoch,
+                "max_jwt_bytes": MAX_JWT_BYTES,
                 "authoritative_account_state": {
                     "last_iat": auth_account_state["last_iat"],
                     "revocations": auth_account_state["revocations"],
@@ -1075,11 +1122,27 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 vreq["existing_out_jwt"] = existing_out_jwt
             if sidecar_jwt is not None:
                 vreq["recovery_jwt"] = sidecar_jwt
+            if overflow_seal is not None:
+                vreq["overflow_seal"] = overflow_seal
             if a.operator_pub:
                 vreq["operator_pub"] = a.operator_pub
             vres, _ = _run_node_bridge("reconcile-pending-revoke", vreq, signing_seed=op_seed)
 
             acct_pub_v = vres["account_pub"]
+            if vres.get("overflow"):
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    _overflow_seal_name(state_path.name, acct_pub_v),
+                    str(vres["overflow_seal"]).strip() + "\n",
+                    "overflow seal",
+                    mode=0o600,
+                    exclusive=False,
+                )
+                raise CredsError(
+                    f"rebased account JWT exceeds {MAX_JWT_BYTES} byte ceiling "
+                    f"({vres['merged_jwt_bytes']} bytes); signed overflow seal persisted to block rollback",
+                    EXIT_FAIL,
+                )
             final_jwt = vres["account_jwt"]
             final_jwt_body = _assert_jwt_size(final_jwt, "rebased account JWT")
             rec_name = _recovery_jwt_name(state_path.name, acct_pub_v)
@@ -1141,11 +1204,12 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 mode=0o600,
                 exclusive=False,
             )
-            try:
-                os.unlink(rec_name, dir_fd=state_dir_fd)
-                _fsync_dir_fd(state_dir_fd)
-            except FileNotFoundError:
-                pass
+            for cleanup_name in (rec_name, _overflow_seal_name(state_path.name, acct_pub_v)):
+                try:
+                    os.unlink(cleanup_name, dir_fd=state_dir_fd)
+                    _fsync_dir_fd(state_dir_fd)
+                except FileNotFoundError:
+                    pass
             return {
                 "ok": True,
                 "action": "revoke",
@@ -1165,6 +1229,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             "account_jwt": acct_jwt,
             "user_pub": user_pub,
             "min_revocation_epoch": min_rev_epoch,
+            "max_jwt_bytes": MAX_JWT_BYTES,
         }
         if expected_account_pub is not None:
             req["expected_account_pub"] = expected_account_pub
@@ -1174,14 +1239,30 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             req["existing_out_jwt"] = existing_out_jwt
         if sidecar_jwt is not None:
             req["recovery_jwt"] = sidecar_jwt
+        if overflow_seal is not None:
+            req["overflow_seal"] = overflow_seal
         if a.operator_pub:
             req["operator_pub"] = a.operator_pub
 
         res, _ = _run_node_bridge("revoke-user", req, signing_seed=op_seed)
 
-        # Write-ahead journal: enforce MAX_JWT_BYTES and MAX_STATE_BYTES BEFORE exposing --out-jwt,
-        # keeping session revoked=False (revocation_pending=True) until --out-jwt is durably published.
+        # Write-ahead journal: enforce MAX_JWT_BYTES (recording a signed O(1) overflow seal on breach)
+        # and MAX_STATE_BYTES BEFORE exposing --out-jwt, keeping session revoked=False until published.
         acct_pub = res["account_pub"]
+        if res.get("overflow"):
+            _write_in_dir_fd(
+                state_dir_fd,
+                _overflow_seal_name(state_path.name, acct_pub),
+                str(res["overflow_seal"]).strip() + "\n",
+                "overflow seal",
+                mode=0o600,
+                exclusive=False,
+            )
+            raise CredsError(
+                f"signed account JWT exceeds {MAX_JWT_BYTES} byte ceiling "
+                f"({res['merged_jwt_bytes']} bytes); signed overflow seal persisted to block rollback",
+                EXIT_FAIL,
+            )
         acct_jwt_body = _assert_jwt_size(res["account_jwt"], "signed account JWT")
         state["accounts"][acct_pub] = {
             "last_iat": res["iat"],
@@ -1217,7 +1298,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
         )
 
         # Only after --out-jwt is durably written and dir-fsynced: clear pending_revoke,
-        # mark revoked=True, and idempotently unlink any leftover recovery sidecar.
+        # mark revoked=True, and idempotently unlink any leftover recovery/seal sidecar.
         state["accounts"][acct_pub].pop("pending_revoke", None)
         for rec in state["sessions"].values():
             if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
@@ -1232,11 +1313,15 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             mode=0o600,
             exclusive=False,
         )
-        try:
-            os.unlink(_recovery_jwt_name(state_path.name, acct_pub), dir_fd=state_dir_fd)
-            _fsync_dir_fd(state_dir_fd)
-        except FileNotFoundError:
-            pass
+        for cleanup_name in (
+            _recovery_jwt_name(state_path.name, acct_pub),
+            _overflow_seal_name(state_path.name, acct_pub),
+        ):
+            try:
+                os.unlink(cleanup_name, dir_fd=state_dir_fd)
+                _fsync_dir_fd(state_dir_fd)
+            except FileNotFoundError:
+                pass
 
         return {
             "ok": True,
