@@ -962,3 +962,16 @@ def test_the_shim_itself_reads_no_startup_file(sw, tmp_path):
     rc.write_text(f"echo x > {marker}\n")
     p = sw.run("ls", env={"BASH_ENV": str(rc), "ENV": str(rc)}, timeout=30)
     assert p.returncode == 0 and not marker.exists()
+
+
+def test_the_helper_never_puts_a_non_id_redirect_target_into_paseos_argv(sw, monkeypatch):
+    """D (adversary review of PR 1331 round 2): whatever redirect the guard decides, only a full agent id reaches `paseo send`."""
+    mod = load_helper()
+    seen = []
+    monkeypatch.setattr(guard, "guard", lambda target, **k: guard.Decision(guard.REDIRECT, "--host=evil.example", "enrolled"))
+    monkeypatch.setattr(os, "execv", lambda real, argv: seen.append(argv))
+    rc = mod.run(["send", A, "hi"], env={"PATH": str(sw.bindir), "ADE_REAL_PASEO": f"{sw.bindir}/paseo"})
+    assert rc == mod.EXIT_REFUSED and seen == []
+    monkeypatch.setattr(guard, "guard", lambda target, **k: guard.Decision(guard.REDIRECT, B, "enrolled"))
+    mod.run(["send", A, "hi"], env={"PATH": str(sw.bindir), "ADE_REAL_PASEO": f"{sw.bindir}/paseo"})
+    assert seen and seen[0][-2:] == [B, "hi"]

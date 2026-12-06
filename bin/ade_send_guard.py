@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -296,7 +297,7 @@ def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
                               check=False)
         if proc.returncode != 0:
             text = (proc.stderr + proc.stdout).lower()
-            if "not found" in text or "no agent" in text or "ambiguous" in text:
+            if "agent_not_found" in text or "agent not found" in text or "no agent" in text or "ambiguous" in text:
                 raise LookupError(ident)
             raise OSError(f"paseo agent inspect exited {proc.returncode}")
         return json.loads(proc.stdout)
@@ -402,22 +403,91 @@ def log_revive(
     )
 
 
+def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
+    """When a refusal leaves the sender at a dead end, name why and what to run: the target's state (archived, closed, gone) and,
+    when it is a repo's lead, the exact `ade-lead-of ensure REPO` command that opens a fresh lead (operator ruling 2026-12-05).
+    Read-only (one inspect, a record read), best-effort: never raises and returns "" when nothing dead is proven."""
+    if target.startswith("-"):  # an option, never an agent: nothing to inspect (decide() skips it too)
+        return ""
+    try:
+        inspect_fn = paseo_inspect(paseo, env=env)
+        try:
+            record = inspect_fn(target)
+        except LookupError:
+            record = None
+        state = "gone" if record is None else lead_of.lead_state(record)
+        if state not in lead_of.DEAD_STATES:
+            return ""
+        ident = record.get("Id") if isinstance(record, dict) and isinstance(record.get("Id"), str) else target
+        records = dict(state_dir=kw.get("state_dir"), home=kw.get("home"), env=env)
+        repo = lead_of.repo_for_lead_id(ident, **records)  # the repo this agent is the recorded lead of
+        if repo is None and record and not lead_of._is_worker_row(record):  # a lead-shaped agent the record does not name
+            repo = lead_of.infer_repo_from_agent(record)
+        if repo is None:
+            hold = lead_of._hold_for_hint(ident, state, None, inspect_fn)
+            if hold:
+                return f" The target {ident} is {state} on this Paseo, but {hold}: `ensure` does not apply; message the owner on its host."
+            return (f" The target {ident} is {state}; its repo is not recorded here: `{lead_of.ENSURE_BIN} list --check` names the "
+                    f"repo leads that are dead, and `{lead_of.ENSURE_BIN} ensure REPO` opens a fresh one.")
+        return " " + lead_of.dead_lead_text(repo, ident, state, inspect_fn)
+    except Exception:  # noqa: BLE001 - a hint must never change the refusal
+        return ""
+
+
 def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send", **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
-    (`log_override`, `log_resume`)."""
+    (`log_override`, `log_resume`). An enrolled role's owner unknown to this Paseo (another host) is the authoritative target, not a
+    failure; an archived enrolled owner honours ADE_ALLOW_ARCHIVED_SEND=<its id> (docs/archived-send-guard.md, 2026-12-05)."""
     env = os.environ if env is None else env
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
+    allow = env.get(ALLOW_ENV) or False
     try:
         enrolled = message_owner(target)
+        if enrolled is not None and not succ.UUID_RE.fullmatch(enrolled):
+            # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
+            # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
+            return Decision(REFUSE, target, "enrolled owner id is malformed (not a full agent id): nothing was sent; "
+                            "the coordination record needs the operator")
         if enrolled is not None:
-            record = paseo_inspect(paseo, env=env)(enrolled)
+            try:
+                record = paseo_inspect(paseo, env=env)(enrolled)
+            except LookupError:
+                record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
+            if record is None:
+                # The authority itself was read: the owner is authoritative. A closed or remote lead is a resting state, not an
+                # authority failure (2026-12-05: every send to an alias of a vps-hub lead refused as "authority unavailable").
+                return Decision(REDIRECT if enrolled != target else PASS, enrolled,
+                                "authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
             if record.get("Archived") is not False:
-                return Decision(REFUSE, target, "enrolled owner is archived or unavailable")
+                if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too ...
+                    try:  # ... but never beats a local succession (decide(): a handed-off agent is never resumed)
+                        sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+                        phome = Path(kw["home"]) if kw.get("home") is not None else succ.default_home(env)
+                        hpath = sdir / f"handoff-{enrolled}.json"
+                        if os.path.lexists(hpath) and succ._read_record(hpath) is None:
+                            replaced = True
+                        else:
+                            # Check local completed succession via `succ.chain` directly: `_follow` calls `effective_lead`, which
+                            # short-circuits when `current_role(enrolled) == enrolled` and would miss a completed local handoff.
+                            replaced = (
+                                succ.chain(enrolled, sdir, phome)[-1] != enrolled
+                                or _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), sdir, phome) != enrolled
+                            )
+                    except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
+                        replaced = True
+                    if not replaced:
+                        return Decision(PASS, target, f"{enrolled} is the enrolled role owner and is archived: resumed on {ALLOW_ENV}")
+                    return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived and a completed or acknowledged handoff "
+                                    "replaced it (or its succession ledger cannot be read): it is never resumed; send to its successor")
+                return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
+                                "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
+                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)" + _dead_lead_note(enrolled, paseo, env, kw))
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
-    except Exception:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
+    except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
-        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback")
+        code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
+        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
     inspect_fn = paseo_inspect(paseo, env=env)
     if "find_candidates" not in kw:
@@ -430,7 +500,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             home=kw.get("home"),
             env=env,
         )
-    d = decide(target, inspect_fn, allow_archived=env.get(ALLOW_ENV) or False,
+    d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
     if d.replaced_by:
         log_override(d, log_path, source)

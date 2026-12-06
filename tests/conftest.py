@@ -99,6 +99,14 @@ def _scrub_agent_identity(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_enrollment(monkeypatch, tmp_path_factory):
+    """No test reads the operator's real NATS enrollment (`~/.local/state/ade-coord/enrollment.json`): `ade_coord.config()` then
+    reads none, `message_owner` answers None, and a test that needs an enrolled role patches `message_owner` or sets its own config."""
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path_factory.mktemp("no-enrollment") / "enrollment.json"))
+
+
+@pytest.fixture(autouse=True)
 def _fresh_relay_links():
     """No test inherits another's first-contact state: relay.py's footer and the link ledger depend on it (2026-10-25)."""
     Path(os.environ["RELAY_LINKS_FILE"]).unlink(missing_ok=True)

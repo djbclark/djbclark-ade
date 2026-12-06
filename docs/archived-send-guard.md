@@ -46,6 +46,66 @@ record's successor chain) or refused, and never resurrect it.
    A plain archived target (nothing replaced it) is let through in two cases only: the sender's own worker (logged, below)
    and the operator's `ADE_ALLOW_ARCHIVED_SEND=<its full id>`.
 
+### A dead repo lead opens a fresh one by default (operator ruling, 2026-12-05)
+
+Operator djbclark, 2026-12-05: "You can always open a new lead if it doesnt exist. tell djbclark-ade lead to make this default
+behavior." The trigger was a send to a repo's recorded lead (secretspec-all) that was closed in Paseo: `bin/ade-lead-of list`
+still named it, and the hook refused with `enrolled authority unavailable; no local fallback`, a dead end that named neither
+the state nor a way out. Now every refusal that concerns a dead lead says what state the target is in and runs into one command:
+
+- **`bin/ade-lead-of ensure REPO`** (`ade_lead_of.ensure_repo_lead`; `--cwd DIR`, `--dry-run`, `--json`). Under the per-repo lock
+  that `finish`, `link` and `set` share it re-reads the record and Paseo live. The lead is **dead** when Paseo reports it
+  `archived`, `closed` (or `error`), or does not know it (`gone`); the record is never trusted alone. Only then, and only when
+  no live unrecorded candidate lead of the repo exists either, it routes one `judgment` slice (`route_agent.py plan --json`:
+  fresh evidence, no warnings, model and effort the router's, never pinned here), launches a **top-level** lead from the
+  router's `paseo run` flags (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
+  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), writes the new id as the repo lead
+  (`source: auto-open`, still under the lock) and prints it in full. The new lead's brief tells it to read the repo's
+  `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
+- **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
+  concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a
+  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), and pre-launch failures — Paseo unreachable, a
+  stale or ambiguous router answer, or an unreadable succession ledger (exit `1`) — open nothing and leave the record as it
+  was. A launch failure after `paseo run` starts (timeout, missing `agentId`, or a record-write error; also exit `1`) may have
+  created a lead: inspect `paseo ls -g --json` and record any created lead with `ade-lead-of set REPO <id>` before retrying.
+- **Same death test as `finish`** (round 4): before opening, `ensure` walks every handoff hop from the dead lead (any status,
+  any age: `archive-unknown`, `started`, an old `acknowledged`; the shared `walk_handoff_successors`, which `assess_repo_lead`
+  also uses) and counts every live top-level agent of the repo with no lead label (`live_rivals_in_repo`). A live successor
+  or rival opens nothing (exit `4`, naming it: `set REPO <id>` records it); a hop Paseo cannot show or read fails closed
+  (exit `1`). A truly dead lead with no live successor or rival still gets a fresh lead.
+- **Exit `4` means opposite things per subcommand**: `ensure` exits `4` when it opened nothing because the repo is already
+  covered (healthy); `check` exits `4` when a recorded lead is stale (unhealthy). Read the code together with the subcommand
+  that ran (`ade-lead-of --help`); the numbers are shared for compatibility, not renumbered.
+- **It never sends**: the dead lead is not messaged, resumed or un-archived (that stays the operator's
+  `ADE_ALLOW_ARCHIVED_SEND`, and a closed lead that holds work worth resuming is still resumed with a plain `paseo send`, item 9 of
+  `~/CLAUDE.md`, before this command is chosen). The PreToolUse hook stays fast and side-effect free: it only reads and prints.
+- **Where the command is printed**: the `refuse` reason for an archived repo lead (via `candidates_hint_for_refusal`, which
+  still names a recorded live lead or live candidates first and prints the command only when none exists), the
+  `enrolled authority unavailable; no local fallback` refusal (`guard()` best-effort inspects the target and appends its state
+  and the command; a live target keeps the plain reason), `ade-lead-of REPO` (stale record, or a verified lead that is
+  `closed`) and `ade-lead-of list --check` (state per recorded lead plus the command for a dead one). The text, one line:
+  `The <repo> lead (<7> (<full id>)) is <archived|closed|gone|in error>. A fresh <repo> lead opens by default ... run
+  `~/src/djbclark-ade/bin/ade-lead-of ensure <repo>``.
+- A `closed` or `error` lead no longer counts as a live candidate in `discover_live_candidates`.
+- **The coordination authority outranks this host's Paseo (adversary review of PR 1331, 2026-12-05, rounds 1 and 2).** Before
+  `ensure` opens a fresh lead it asks `ade_coord.message_owner` twice: about the dead recorded lead's id (an alias of an enrolled
+  role) and about the repo's own role `lead_<repo>`, because a recorded lead that was never aliased reads "not enrolled" while the
+  role is active and owned elsewhere (ShizukuPlus: role `lead_ShizukuPlus` owned by an agent on another host). It asks about the
+  role even when no lead is recorded. **Held** (`ensure` opens nothing, exits `4`, `status: enrolled`, the owner named) when the
+  role has an owner other than an agent this Paseo knows is archived: an owner on another host (`gone` here), an owner that is
+  live, and an owner that is **closed here without being archived**, because a closed agent is a normal resting state that the
+  send guard still reaches and resumes (operator ruling 2026-12-05), so a second lead would sit beside it. Only an owner archived
+  on this Paseo releases the hold (the guard refuses an archived owner). A coordination read, or the inspect of the role's
+  owner, that fails stops `ensure` with exit `1` (fail closed) and names the code (for example `ROLE_RETIRED`); `ade-lead-of set
+  REPO <full id>` records a lead without opening one. The same check keeps `ade-lead-of list --check` (`held:` instead of the
+  command, `held` in `--json`), `get` and the send-guard hints from advertising `ensure` for such a repo. **Open (issue filed):**
+  after `ensure` replaces a closed lead that is not enrolled, a message to that old lead still resumes it (no succession link is
+  written).
+- **The broker's owner id is validated before it is used.** `guard()` redirects to or passes an enrolled owner only when it is a
+  full canonical lowercase UUID; any other string (an option such as `--host=...`, a prefix, trailing text) is refused as
+  `enrolled owner id is malformed` without being echoed or handed to `paseo`, and `bin/ade-paseo-guard` refuses any redirect
+  target that is not a full id before it edits `paseo send`'s argv.
+
 ### Own archived workers (operator ruling, 2026-11-21)
 
 Operator ruling (djbclark, relayed by the stayturgid lead): "agents may un-archive their own archived workers WITHOUT asking the
@@ -123,6 +183,30 @@ recorded owner, epoch and bindings until the owner's native archive (docs/nats-c
 must reach it (the 2026-11-29 QA soak drained the bigmac owner and the guard then refused every send to it). Any other state, a
 record without a usable owner id, a read error or a generation mismatch refuses with `enrolled authority unavailable; no local
 fallback`, never a legacy pass. `current_role` stays active-only for lead succession and `ade-revive`.
+
+**Closed is a resting state; an owner on another host is not a failure (2026-12-05).** The enrolled branch used to refuse with
+`enrolled authority unavailable; no local fallback` whenever it could not `paseo agent inspect` the role's owner, which includes
+the common case where the owner lives on another host (`lead_paseo` and `lead_djbclark-ade` are owned by vps-hub agents; every
+old local lead of those roles is an alias, so a send to it read the role, redirected to the remote owner and then failed the local
+inspect with not-found). Now: (1) an owner Paseo does not know here (`LookupError`) is **redirected to** (or passed, when it is the
+target) as the authoritative owner, state unchecked; the send itself reports a wrong host. (2) A `closed` but not archived owner
+reads `Archived: false` and passes or redirects as always: a send resumes it, no override needed. (3) An **archived** enrolled owner
+is refused unless the command carries `ADE_ALLOW_ARCHIVED_SEND=<the owner's full id>` and the send is addressed to that owner
+itself (an alias is replaced, so the override still never beats a redirect: send to the owner instead, the refusal says so),
+and never when a completed or acknowledged handoff replaced that owner or its succession ledger cannot be read (the same rule as
+`decide()`: a handed-off agent is never resumed). The refusal prints `ADE_ALLOW_ARCHIVED_SEND=<its full id>` as a placeholder with the
+operator-instruction wording of `decide()`, never the real id.
+(4) A role the broker cannot read, a generation mismatch, a retired or non-active role, a missing owner id or any inspect error
+other than not-found still refuses with `enrolled authority unavailable; no local fallback`, now followed by the coordination
+error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.
+
+**Where to set the override.** The Claude hook is a PreToolUse hook: it sees the tool call (the command text), not the
+environment the command will run in, so it deliberately reads `ADE_ALLOW_ARCHIVED_SEND=<id>` (and `ADE_ALLOW_REPLACED_SEND=<id>`)
+**only as an assignment written before `paseo` in the same simple command**: `ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`
+or `env ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`. A prior `export ADE_ALLOW_ARCHIVED_SEND=<id>;` in a separate command, the
+shell's own environment and the MCP `send_agent_prompt` tool are never seen by the hook. The PATH shim (`libexec/agent-bin/paseo`,
+`bin/ade-paseo-guard`) and in-repo senders read their own process environment, so the same prefix works there too. Before this
+fix the prefix reached the hook intact and `guard()` dropped it on the enrolled path, which is why it appeared to do nothing.
 
 Trade-offs of reaching a draining owner (adversary review, 2026-11-29; all fail closed or best-effort, none reaches a stale
 or replaced agent): (a) any sender's message (completion notices, deadline wakes, peer sends) can now start a turn on a

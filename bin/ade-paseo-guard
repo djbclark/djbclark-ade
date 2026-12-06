@@ -98,6 +98,9 @@ def run(argv: list[str], env=None) -> int:
                       f"a message to oneself would queue a spurious turn. Message the replaced agent only if you are the operator "
                       f"({sg.ALLOW_REPLACED_ENV}=<its full id> sends to it while it is live).", file=sys.stderr)
                 return EXIT_REFUSED
+            if d.action == sg.REDIRECT and not sg.succ.UUID_RE.fullmatch(d.target):  # never put a non-id into paseo's argv
+                print("ade-paseo-guard: refused, nothing was sent: the redirect target is not a full agent id.", file=sys.stderr)
+                return EXIT_REFUSED
             if d.action == sg.REDIRECT:
                 print(f"ade-paseo-guard: {target} was replaced by {d.target}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
