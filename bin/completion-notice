@@ -500,7 +500,11 @@ def lead_ack(
             }
 
     if not disk_only:
-        _, archived = inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+        _, archived = (
+            inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+            if remote_host
+            else inspect_agent(worker, paseo=paseo)
+        )
         if archived is True:
             err_msg = (
                 f"worker {worker} is already archived; refusing prompt ack so it is not un-archived "
@@ -536,29 +540,38 @@ def lead_ack(
         return (0 if routes else 1), result_disk
 
     # Route (a): wait for idle (stopping immediately if the worker is archived mid-wait)
-    is_idle = wait_for_idle(worker, timeout=timeout, paseo=paseo, remote_host=remote_host)
+    is_idle = (
+        wait_for_idle(worker, timeout=timeout, paseo=paseo, remote_host=remote_host)
+        if remote_host
+        else wait_for_idle(worker, timeout=timeout, paseo=paseo)
+    )
     post_ack_settled: bool | None = None
     if is_idle:
         ack_msg = f"ack {worker} {msg_id}"
-        target, blocked = guard_target(worker, paseo, remote_host=remote_host)  # ls-02: never un-archive
+        target, blocked = (
+            guard_target(worker, paseo, remote_host=remote_host)
+            if remote_host
+            else guard_target(worker, paseo)
+        )  # ls-02: never un-archive
         if blocked:
             sys.stderr.write(f"completion-notice: BLOCKED: no prompt ack: {blocked}\n")
         else:
-            argv = send_argv(target, ack_msg, paseo=paseo, remote_host=remote_host)
+            argv = send_argv(target, ack_msg, paseo=paseo, remote_host=remote_host) if remote_host else send_argv(target, ack_msg, paseo=paseo)
             rc, out, err = run_send(argv)
             if rc == 0:
                 routes.append("prompt")
                 effective_post_ack = timeout if post_ack_timeout is None else max(0.0, post_ack_timeout)
                 if effective_post_ack > 0.0:
-                    post_ack_settled = wait_for_post_ack_idle(
-                        target,
+                    post_ack_kwargs: dict[str, Any] = dict(
                         delivery_status=send_status(out),
                         timeout=effective_post_ack,
                         wake_window=post_ack_wake_window,
                         poll_interval=post_ack_poll_interval,
                         paseo=paseo,
-                        remote_host=remote_host,
                     )
+                    if remote_host:
+                        post_ack_kwargs["remote_host"] = remote_host
+                    post_ack_settled = wait_for_post_ack_idle(target, **post_ack_kwargs)
 
     result: dict[str, Any] = {
         "status": "acked" if routes else "failed",
@@ -575,7 +588,11 @@ def lead_ack(
         if not post_ack_settled:
             result["warning"] = "worker did not return to idle after prompt ack within timeout; wait for idle before archiving"
     if not is_idle:
-        _, archived_now = inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+        _, archived_now = (
+            inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+            if remote_host
+            else inspect_agent(worker, paseo=paseo)
+        )
         if archived_now is True:
             result["archived"] = True
             result["warning"] = "worker was archived during wait; skipped prompt ack (disk ack written)"
