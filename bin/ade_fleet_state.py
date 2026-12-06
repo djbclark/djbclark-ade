@@ -176,9 +176,14 @@ def validate_state_record(rec: Any) -> dict[str, Any]:
 
 
 def state_order_key(rec: dict[str, Any]) -> tuple[int, int, str]:
-    """Total-order tuple ``(nats_seq, hlc_ms, writer_host)`` for conflict resolution."""
+    """Total-order HLC-first tuple ``(hlc_ms, nats_seq, writer_host)`` for conflict resolution.
+
+    Ordering by ``hlc_ms`` first ensures an offline manual switch (``nats_seq = 0`` with
+    advanced ``hlc_ms``) supersedes an older online record on ``_apply-mirror``; when
+    re-anchored online preserving ``hlc_ms``, ``nats_seq > 0`` strictly dominates ``0``.
+    """
     norm = validate_state_record(rec)
-    return (norm["nats_seq"], norm["hlc_ms"], norm["writer_host"])
+    return (norm["hlc_ms"], norm["nats_seq"], norm["writer_host"])
 
 
 def is_newer(candidate: dict[str, Any], current: dict[str, Any] | None) -> bool:
@@ -440,6 +445,31 @@ def resolve_coord_sock(
     return default_sock if default_sock.exists() else None
 
 
+def _resolve_coord_generation(
+    *,
+    home: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> int | None:
+    env = os.environ if environ is None else environ
+    h = home or Path.home()
+    marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(h / ".local/state/ade-coord/enrollment.json"))
+    cfg_path = env.get("ADE_COORD_CONFIG")
+    if not cfg_path and marker.is_file():
+        try:
+            cfg_path = json.loads(marker.read_text(encoding="utf-8")).get("config")
+        except (OSError, ValueError, AttributeError):
+            cfg_path = None
+    if cfg_path:
+        try:
+            cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            gen = cfg_data.get("generation")
+            if isinstance(gen, int) and not isinstance(gen, bool):
+                return gen
+        except (OSError, ValueError, AttributeError):
+            pass
+    return None
+
+
 class CoordFleetClient:
     """Lightweight client for optional fleet state/health verbs over ``coord.sock``."""
 
@@ -474,7 +504,12 @@ class CoordFleetClient:
         except OSError:
             return None, "coord_socket_untrusted"
 
-        envelope = {"command": command, "input": body}
+        req_input = dict(body)
+        if "generation" not in req_input:
+            gen = _resolve_coord_generation(home=self._home, environ=self._environ)
+            if gen is not None:
+                req_input["generation"] = gen
+        envelope = {"command": command, "input": req_input}
         encoded = (json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -520,10 +555,8 @@ class CoordFleetClient:
         *,
         nats_prefix: str = "ade.fleet.v1",
     ) -> tuple[dict[str, Any] | None, str | None]:
-        res, err = self._call(
-            "fleet state get",
-            {"subject": f"{nats_prefix}.interactive", "key": "interactive"},
-        )
+        _ = nats_prefix  # CoordDaemon derives subject strictly from `key` (PR #1367).
+        res, err = self._call("fleet state get", {"key": "interactive"})
         if err is not None:
             return None, err
         if not res:
@@ -548,14 +581,13 @@ class CoordFleetClient:
         expected_seq: int | None = None,
         nats_prefix: str = "ade.fleet.v1",
     ) -> tuple[dict[str, Any] | None, str | None]:
+        _ = nats_prefix  # CoordDaemon derives subject strictly from `key` (PR #1367).
         norm = validate_state_record(record)
         req: dict[str, Any] = {
-            "subject": f"{nats_prefix}.interactive",
             "key": "interactive",
+            "expected_seq": 0 if expected_seq is None else expected_seq,
             "record": norm,
         }
-        if expected_seq is not None:
-            req["expected_seq"] = expected_seq
         res, err = self._call("fleet state cas", req)
         if err is not None:
             return None, err
@@ -572,16 +604,21 @@ class CoordFleetClient:
         *,
         nats_prefix: str = "ade.fleet.v1",
     ) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
-        res, err = self._call(
-            "fleet health list",
-            {"prefix": f"{nats_prefix}.health"},
-        )
+        _ = nats_prefix
+        res, err = self._call("fleet health list", {})
         if err is not None:
             return None, err
         if isinstance(res, dict):
             raw = res.get("beacons", res)
             if isinstance(raw, dict):
-                return {str(k): v for k, v in raw.items() if isinstance(v, dict)}, None
+                out_map: dict[str, dict[str, Any]] = {}
+                for k, v in raw.items():
+                    if not isinstance(v, dict):
+                        continue
+                    # Unwrap CoordDaemon `{seq, beacon}` envelope when present (PR #1367).
+                    inner = v.get("beacon") if isinstance(v.get("beacon"), dict) else v
+                    out_map[str(k)] = inner
+                return out_map, None
             if isinstance(raw, list):
                 out: dict[str, dict[str, Any]] = {}
                 for item in raw:

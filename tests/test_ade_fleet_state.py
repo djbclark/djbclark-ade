@@ -81,14 +81,14 @@ def _rec(
 
 def test_total_order_comparator_and_hlc():
     a = _rec(nats_seq=1, hlc_ms=100, writer_host="bigmac")
-    b = _rec(nats_seq=2, hlc_ms=50, writer_host="bigmac")
-    c = _rec(nats_seq=1, hlc_ms=101, writer_host="bigmac")
+    b = _rec(nats_seq=2, hlc_ms=100, writer_host="bigmac")
+    c = _rec(nats_seq=0, hlc_ms=101, writer_host="bigmac")  # offline switch with newer HLC beats online seq=2
     d = _rec(nats_seq=1, hlc_ms=100, writer_host="mac")
 
-    assert fs.state_order_key(a) == (1, 100, "bigmac")
+    assert fs.state_order_key(a) == (100, 1, "bigmac")
     assert fs.is_newer(b, a) is True
     assert fs.is_newer(a, b) is False
-    assert fs.is_newer(c, a) is True
+    assert fs.is_newer(c, b) is True
     assert fs.is_newer(d, a) is True  # lexical tie-break "mac" > "bigmac"
     assert fs.is_newer(a, a) is False
     assert fs.is_newer(a, None) is True
@@ -116,8 +116,8 @@ def test_apply_mirror_atomic_permissions_and_ordering(tmp_path: Path):
     assert res_eq["applied"] is False
     assert res_eq["status"] == "already_current"
 
-    # Older record is refused without overwriting
-    older = _rec("mac", nats_seq=4, hlc_ms=9999, writer_host="mac")
+    # Older HLC record is refused without overwriting
+    older = _rec("mac", nats_seq=9, hlc_ms=999, writer_host="mac")
     res_old = fs.apply_mirror(older, config=cfg, state_dir=sdir)
     assert res_old["applied"] is False
     assert res_old["status"] == "stale"
