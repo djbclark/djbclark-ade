@@ -372,19 +372,26 @@ func rowExceptionTarget(_ r: Row) -> ExceptionItem? {
 /// falling back to `rowExceptionTarget(r)` only if the snapshot value was not truncated.
 /// Refuses values that change under `sanitize` (invisible/control characters) so we never save a mismatched selector.
 func resolvedExceptionTarget(_ r: Row, liveBundleId: String?, liveBundlePath: String?) -> ExceptionItem? {
+    var sawLive = false
     if let rawBid = liveBundleId {
         let trimmed = rawBid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bid = sanitize(trimmed, limit: 200)
-        if !trimmed.isEmpty && bid == trimmed && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
+        if !trimmed.isEmpty {
+            sawLive = true
+            let bid = sanitize(trimmed, limit: 200)
+            if bid == trimmed && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
+        }
     }
     if let rawBp = liveBundlePath {
         let trimmed = rawBp.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bp = sanitize(trimmed, limit: 512)
-        if trimmed.hasPrefix("/") && bp == trimmed && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
-            return ExceptionItem(kind: .bundlePath, value: bp)
+        if !trimmed.isEmpty {
+            sawLive = true
+            let bp = sanitize(trimmed, limit: 512)
+            if trimmed.hasPrefix("/") && bp == trimmed && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
+                return ExceptionItem(kind: .bundlePath, value: bp)
+            }
         }
     }
-    return rowExceptionTarget(r)
+    return sawLive ? nil : rowExceptionTarget(r)
 }
 
 private func normalizePathForMatch(_ raw: String) -> String {

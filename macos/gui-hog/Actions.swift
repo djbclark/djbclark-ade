@@ -49,7 +49,7 @@ final class Runner {
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if p.isRunning { p.terminate(); return (-2, "") }   // -2: cut off at the timeout (told apart from "could not start" = nil; no shared state between concurrent calls)
-        _ = readDone.wait(timeout: .now() + 2)
+        guard readDone.wait(timeout: .now() + 2) == .success else { return (-2, "") }
         return (p.terminationStatus, String(decoding: outData, as: UTF8.self))
     }
 
