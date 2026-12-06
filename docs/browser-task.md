@@ -28,6 +28,9 @@ Owner/repo defaults come from transitional `config/github.toml` when present
 ade-browser-task list [--root DIR] [--json]
 ade-browser-task render TASK [--root DIR] [--owner O] [--repo R] [--json]
 ade-browser-task relay TASK [--root DIR] [--owner O] [--repo R]
+                            [--via auto|peer-link|coding-bot]
+                            [--peer-link-comm DIR] [--peer-link-from ROLE]
+                            [--peer-link-to ROLE] [--publish]
                             [--dry-run|--send] [--json]
 ade-browser-task track TASK --name NAME --deadline-seconds N --notify-owner ID
                      [--owner O --repo R] [--app-name APP]
@@ -42,10 +45,13 @@ ade-browser-task poll NAME [--interval-seconds N] [--max-wait-seconds N]
 - **render** — substitute `{{owner}}`, `{{repo}}`, `{{owner_repo}}`,
   `{{app_name}}`, `{{manifest}}`; print the prompt. Template `url:` must stay
   on `https://github.com/…` after substitution.
-- **relay** — default dry-run (print prompt, status `dry-run`). `--send` runs
-  `coding-bot ask -` with the prompt on stdin when `coding-bot` is on PATH;
-  missing or failed ask → status `unsent` plus the prompt for operator paste.
-  Status `sent` means only that ask exited 0.
+- **relay** — default dry-run (print prompt, status `dry-run`). `--send` prefers
+  `peer-link send --file <tmp>` when `peer-link` is on PATH and a comm dir is
+  configured (`--peer-link-comm` or `$PEER_LINK_COMM`; roles default to
+  `claude -> coding`), otherwise falls back under `--via auto` to
+  `coding-bot ask -` when on PATH; missing transport/comm or failed send →
+  status `unsent` plus the prompt for operator paste. Status `sent` means only
+  that the transport exited 0.
 
 Just recipes: `just browser-task-list`, `browser-task-render task=<id>`,
 `browser-task task=<id>` (dry-run relay), `browser-task-send task=<id>`

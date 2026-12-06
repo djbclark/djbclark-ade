@@ -108,6 +108,8 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     "ping @codex review please",
     "ping -@codex or .@codex",
     "password = hunter2hunter2",
+    "nats seed " + "SU" + "A" * 54,
+    "-----BEGIN NATS USER JWT-----\nabc\n-----END NATS USER JWT-----",
     "   \n",
 ])
 def test_send_refuses_unsafe_bodies_and_posts_nothing(env, text):

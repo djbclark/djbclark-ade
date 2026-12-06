@@ -291,3 +291,78 @@ def test_send_and_dry_run_are_mutually_exclusive(tmp_path):
     assert proc.returncode == 2
     assert "not allowed with" in proc.stderr or "mutually exclusive" in proc.stderr.lower()
     assert "sent" not in (proc.stdout or "").lower()
+
+
+def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
+    root = _fixture_root(tmp_path)
+    rendered = abt.render_task(root, "github-app-create")
+    comm = tmp_path / "comm"
+    comm.mkdir()
+
+    # Dry-run with peer-link configured: no subprocess invoked.
+    dry = abt.relay_task(
+        rendered,
+        dry_run=True,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+    assert dry.status == "dry-run"
+    assert dry.transport == "peer-link"
+    assert dry.prompt and "ade-merge-gate" in dry.prompt
+
+    # Live send via peer-link: writes prompt to private 0600 file, cleans up temp dir afterward.
+    seen: list[tuple[list[str], str, int]] = []
+
+    def fake_runner(argv: list[str], *, input_text: str | None = None):
+        file_idx = argv.index("--file") + 1
+        body_path = Path(argv[file_idx])
+        mode = body_path.stat().st_mode & 0o777
+        seen.append((list(argv), body_path.read_text(encoding="utf-8"), mode))
+        return subprocess.CompletedProcess(argv, 0, stdout="sent\n", stderr="")
+
+    sent = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        peer_link_from="claude",
+        peer_link_to="coding",
+        publish=True,
+        runner=fake_runner,
+    )
+    assert sent.status == "sent"
+    assert sent.transport == "peer-link"
+    assert "neither completion" in sent.detail
+    assert len(seen) == 1
+    argv, body_text, mode = seen[0]
+    assert argv[:9] == [
+        "/fake/peer-link", "--comm", str(comm), "--from", "claude",
+        "send", "--to", "coding", "--subject",
+    ]
+    assert "--publish" in argv
+    assert "ade-merge-gate" in body_text
+    assert mode == 0o600
+    assert not Path(argv[argv.index("--file") + 1]).exists()  # temp file cleaned up
+
+    # Missing comm dir with via="peer-link": fails closed to unsent, never falls back to coding-bot.
+    unsent = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm="",
+        coding_bot="/fake/coding-bot",
+        runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+    assert unsent.status == "unsent"
+    assert unsent.transport == "peer-link"
+    assert unsent.prompt
+
+    # Bad role name and NATS seed in argv both refused.
+    with pytest.raises(abt.BrowserTaskError, match="role"):
+        abt.relay_task(rendered, dry_run=True, peer_link_to="../evil")
+    with pytest.raises(abt.BrowserTaskError, match="secret material"):
+        abt.refuse_secret_argv(["relay", "issue-access", "SU" + "A" * 54])

@@ -111,7 +111,15 @@ def cmd_relay(args: argparse.Namespace) -> int:
             owner=args.owner,
             repo=args.repo,
         )
-        result = abt.relay_task(rendered, dry_run=dry_run)
+        result = abt.relay_task(
+            rendered,
+            dry_run=dry_run,
+            via=args.via,
+            peer_link_comm=args.peer_link_comm,
+            peer_link_from=args.peer_link_from,
+            peer_link_to=args.peer_link_to,
+            publish=args.publish,
+        )
     except abt.BrowserTaskError as e:
         if args.json:
             _print_json({"ok": False, "errors": [str(e)]})
@@ -128,6 +136,10 @@ def cmd_relay(args: argparse.Namespace) -> int:
     print(f"  task={result.task_id}")
     if rendered.url:
         print(f"  url={rendered.url}")
+    if result.transport:
+        print(f"  transport={result.transport}")
+    if result.peer_link:
+        print(f"  peer_link={result.peer_link}")
     if result.coding_bot:
         print(f"  coding_bot={result.coding_bot}")
     print(f"  detail={result.detail}")
@@ -243,11 +255,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay = sub.add_parser(
         "relay",
         parents=[shared],
-        help="relay a rendered prompt (default --dry-run; --send uses coding-bot ask)",
+        help="relay a rendered prompt (default --dry-run; --send uses peer-link when configured or coding-bot)",
     )
     p_relay.add_argument("task", help="task id (prompts/browser/<task>.md)")
     p_relay.add_argument("--owner", help="GitHub owner (default: config/github.toml)")
     p_relay.add_argument("--repo", help="GitHub repository name")
+    p_relay.add_argument(
+        "--via",
+        choices=abt.RELAY_VIAS,
+        default="auto",
+        help="transport selection: auto (peer-link when configured else coding-bot), peer-link, or coding-bot",
+    )
+    p_relay.add_argument("--peer-link-comm", help="peer-link comm dir (default: $PEER_LINK_COMM)")
+    p_relay.add_argument("--peer-link-from", default="claude", help="peer-link sender role (default: claude)")
+    p_relay.add_argument("--peer-link-to", default="coding", help="peer-link recipient role (default: coding)")
+    p_relay.add_argument("--publish", action="store_true", help="pass --publish to peer-link send")
     mode = p_relay.add_mutually_exclusive_group()
     mode.add_argument(
         "--send",

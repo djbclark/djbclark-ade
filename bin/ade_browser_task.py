@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,9 +29,11 @@ if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
 TASK_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 FRONTMATTER_BOUNDARY = "---"
+RELAY_VIAS = ("auto", "peer-link", "coding-bot")
 
 # Never ship or run a template that widens access (S7 §4).
 WIDEN_TASK_IDS: frozenset[str] = frozenset(
@@ -46,6 +49,7 @@ WIDEN_TASK_IDS: frozenset[str] = frozenset(
 SECRET_ARGV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"),
     re.compile(r"-----BEGIN"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAO][A-Z2-7]{54}(?![A-Za-z0-9])"),
     re.compile(r"(?i)^--?(?:private[-_]?key|pem|client[-_]?secret|token|password)(=|$)"),
 )
 
@@ -107,6 +111,8 @@ class RelayResult:
     detail: str
     coding_bot: str | None = None
     prompt: str | None = None
+    transport: str | None = None
+    peer_link: str | None = None
 
 
 def repo_root_from_here() -> Path:
@@ -370,6 +376,18 @@ def find_coding_bot(path_env: str | None = None) -> str | None:
     return found
 
 
+def find_peer_link(path_env: str | None = None) -> str | None:
+    """Return absolute path to ``peer-link`` if present on PATH."""
+    env = os.environ if path_env is None else {"PATH": path_env}
+    return shutil.which("peer-link", path=env.get("PATH"))
+
+
+def validate_role(value: str, *, kind: str) -> str:
+    if not isinstance(value, str) or not ROLE_RE.fullmatch(value):
+        raise BrowserTaskError(f"{kind} role must match {ROLE_RE.pattern}: {value!r}")
+    return value
+
+
 def _default_runner(
     argv: list[str], *, input_text: str | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -383,21 +401,139 @@ def _default_runner(
     )
 
 
+def _relay_via_peer_link(
+    rendered: Rendered,
+    *,
+    dry_run: bool,
+    pl_bin: str,
+    comm: str,
+    sender_role: str,
+    target_role: str,
+    publish: bool,
+    runner: Runner | None,
+) -> RelayResult:
+    if dry_run:
+        return RelayResult(
+            status="dry-run",
+            task_id=rendered.task_id,
+            detail=(
+                f"would relay via peer-link ({sender_role} -> {target_role}, comm={comm}); no send"
+            ),
+            prompt=rendered.text,
+            transport="peer-link",
+            peer_link=pl_bin,
+        )
+    run = runner or _default_runner
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ade-browser-task-"))
+    try:
+        os.chmod(tmp_dir, 0o700)
+        body_path = tmp_dir / "prompt.md"
+        fd = os.open(str(body_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.chmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(rendered.text)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        argv = [
+            pl_bin,
+            "--comm",
+            comm,
+            "--from",
+            sender_role,
+            "send",
+            "--to",
+            target_role,
+            "--subject",
+            f"browser-task: {rendered.task_id}",
+            "--file",
+            str(body_path),
+        ]
+        if publish:
+            argv.append("--publish")
+        proc = run(argv)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
+        return RelayResult(
+            status="unsent",
+            task_id=rendered.task_id,
+            detail=f"peer-link send failed ({err}); prompt unsent",
+            prompt=rendered.text,
+            transport="peer-link",
+            peer_link=pl_bin,
+        )
+    return RelayResult(
+        status="sent",
+        task_id=rendered.task_id,
+        detail=(
+            f"peer-link send exited 0 ({sender_role} -> {target_role}); a send proves "
+            "neither completion nor the setting (verify the artifact; bot reply is outside data)"
+        ),
+        prompt=None,
+        transport="peer-link",
+        peer_link=pl_bin,
+    )
+
+
 def relay_task(
     rendered: Rendered,
     *,
     dry_run: bool = False,
     coding_bot: str | None = None,
     runner: Runner | None = None,
+    via: str = "auto",
+    peer_link: str | None = None,
+    peer_link_comm: str | None = None,
+    peer_link_from: str = "claude",
+    peer_link_to: str = "coding",
+    publish: bool = False,
 ) -> RelayResult:
-    """Relay a rendered prompt.
+    """Relay a rendered prompt via ``peer-link`` (when configured) or ``coding-bot ask``.
 
-    - ``dry_run``: print-only; status ``dry-run`` (just recipe default).
-    - coding-bot present: ``coding-bot ask`` with the prompt on stdin; status
-      ``sent`` only means the ask subprocess exited 0 — never that the setting
-      changed (S7 §3).
-    - otherwise: status ``unsent`` with the prompt for operator paste.
+    - ``via="peer-link"`` requires ``peer-link`` on PATH (or passed explicitly) AND an explicit
+      comm dir (``peer_link_comm`` or ``$PEER_LINK_COMM``); fails closed to ``unsent`` otherwise.
+    - ``via="auto"`` prefers ``peer-link`` when both binary and comm dir are configured, else
+      falls back to ``coding-bot ask``, else ``unsent`` with the prompt for operator paste.
+    - ``dry_run``: print-only; status ``dry-run`` (never invokes a subprocess).
     """
+    if via not in RELAY_VIAS:
+        raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {via!r}")
+    sender_role = validate_role(peer_link_from, kind="peer-link-from")
+    target_role = validate_role(peer_link_to, kind="peer-link-to")
+
+    if via in ("auto", "peer-link"):
+        pl_bin = peer_link if peer_link is not None else find_peer_link()
+        comm = peer_link_comm if peer_link_comm is not None else os.environ.get("PEER_LINK_COMM")
+        comm = comm.strip() if isinstance(comm, str) else ""
+        if pl_bin and comm:
+            return _relay_via_peer_link(
+                rendered,
+                dry_run=dry_run,
+                pl_bin=pl_bin,
+                comm=comm,
+                sender_role=sender_role,
+                target_role=target_role,
+                publish=publish,
+                runner=runner,
+            )
+        if via == "peer-link":
+            missing = "peer-link binary on PATH" if not pl_bin else "--peer-link-comm / PEER_LINK_COMM"
+            return RelayResult(
+                status="unsent",
+                task_id=rendered.task_id,
+                detail=(
+                    f"peer-link not configured (missing {missing}); prompt below for operator paste; "
+                    "never claim sent"
+                ),
+                prompt=rendered.text,
+                transport="peer-link",
+                peer_link=pl_bin,
+            )
+
     if dry_run:
         return RelayResult(
             status="dry-run",
@@ -405,6 +541,7 @@ def relay_task(
             detail="would relay via coding-bot ask when available; no send",
             coding_bot=coding_bot or find_coding_bot(),
             prompt=rendered.text,
+            transport="coding-bot",
         )
     bot = coding_bot if coding_bot is not None else find_coding_bot()
     if not bot:
@@ -412,7 +549,7 @@ def relay_task(
             status="unsent",
             task_id=rendered.task_id,
             detail=(
-                "coding-bot not on PATH; prompt below for operator paste "
+                "coding-bot not on PATH and peer-link comm not configured; prompt below for operator paste "
                 "(skills/tell-coding-bot); never claim sent"
             ),
             coding_bot=None,
@@ -429,6 +566,7 @@ def relay_task(
             detail=f"coding-bot ask failed ({err}); prompt unsent",
             coding_bot=bot,
             prompt=rendered.text,
+            transport="coding-bot",
         )
     return RelayResult(
         status="sent",
@@ -439,6 +577,7 @@ def relay_task(
         ),
         coding_bot=bot,
         prompt=None,
+        transport="coding-bot",
     )
 
 
@@ -468,7 +607,10 @@ def relay_payload(result: RelayResult) -> dict[str, Any]:
         "task_id": result.task_id,
         "detail": result.detail,
         "coding_bot": result.coding_bot,
+        "transport": result.transport,
     }
+    if result.peer_link is not None:
+        out["peer_link"] = result.peer_link
     if result.prompt is not None:
         out["prompt"] = result.prompt
     return out
