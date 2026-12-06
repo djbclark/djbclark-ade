@@ -389,9 +389,11 @@ def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[l
         if rec is None:
             return [], {}
         rows, wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
-        # Best-effort atomic local mirror (0600) for diagnostics.
+        # Best-effort atomic local mirror (0600) under flock so we never race a local-mode writer.
         with contextlib.suppress(LedgerError):
-            _write_state(_canonical_ledger_path(path), rows, wm)
+            canon = _canonical_ledger_path(path)
+            with _locked(canon):
+                _write_state(canon, rows, wm)
         return rows, wm
     canon = _canonical_ledger_path(path)
     try:
@@ -427,9 +429,9 @@ def _validate_consumers(consumers: list[str] | None) -> list[str]:
 def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, float] | None = None) -> None:
     canon = _canonical_ledger_path(path)
     payload = _build_payload(rows, watermarks)
-    canon.parent.mkdir(parents=True, exist_ok=True)
     tmp = canon.with_name(f"{canon.name}.tmp{os.getpid()}")
     try:
+        canon.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=1, sort_keys=True))
@@ -484,7 +486,8 @@ def _run_atomic_tx(
                 seq, rec = backend.get()
             continue
         with contextlib.suppress(LedgerError):
-            _write_state(canon, new_rows, new_wm)
+            with _locked(canon):
+                _write_state(canon, new_rows, new_wm)
         return result
     raise LedgerError(f"shared NATS frontier ledger CAS failed after {NATS_CAS_MAX_RETRIES} concurrent retries")
 
@@ -938,6 +941,7 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
     attached_ok = {"ok": False}
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
+        attached_ok["ok"] = False
         if row["state"] != "held" or row["until"] <= t:
             return row
         pending = row.get("launch_claim")

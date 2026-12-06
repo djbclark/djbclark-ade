@@ -3602,8 +3602,6 @@ def unreserved_frontier_consumers(
                 return True
             if _srv and f"{_srv}:{_aid}" in cids:
                 return True
-            if _srv is None:
-                return any(_ledger.parse_consumer(c)[1] == _aid for c in cids)
             return False
 
         matched_slot = next(

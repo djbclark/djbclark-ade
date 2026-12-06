@@ -166,3 +166,62 @@ def test_remote_recover_settle_fails_closed_when_target_server_offline(monkeypat
     rows, why = ra._read_remote_paseo_rows("srv_vps", include_archived=False)
     assert rows is None
     assert "not online" in why
+
+
+def test_attach_cas_retry_does_not_return_stale_success(tmp_path: Path) -> None:
+    """If attempt 1 sets ok, hits CAS conflict, and attempt 2 sees claim consumed, attach MUST return None."""
+
+    class ConflictingOnceBackend(_MockNatsBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tripped = False
+
+        def cas(self, expected_seq: int, record: dict[str, Any]) -> int:
+            if not self.tripped and any(r.get("consumers") for r in record.get("r", [])):
+                self.tripped = True
+                # Simulate another writer winning the race and consuming the launch_claim first.
+                assert self.record is not None
+                competing = copy.deepcopy(self.record)
+                competing["r"][0].pop("launch_claim", None)
+                competing["r"][0]["consumers"] = ["srv_other:agent-winner"]
+                self.seq += 1
+                self.record = competing
+                raise afr.NatsCasConflict({"seq": self.seq, "record": copy.deepcopy(self.record)})
+            return super().cas(expected_seq, record)
+
+    backend = ConflictingOnceBackend()
+    mirror = tmp_path / "frontier.json"
+    row = afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=10.0,
+        ttl=600.0,
+        now=1000.0,
+        path=mirror,
+        nats_backend=backend,
+    )
+    afr.claim_launch(
+        row["id"],
+        claim_token="tok-race",
+        holder="11111111-1111-4111-8111-111111111111",
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=1001.0,
+        path=mirror,
+        nats_backend=backend,
+    )
+    attached = afr.attach(
+        row["id"],
+        ["srv_vps:agent-loser"],
+        claim_token="tok-race",
+        expected_target_server_id="srv_vps",
+        now=1002.0,
+        path=mirror,
+        nats_backend=backend,
+    )
+    assert attached is None
+    rows, _ = afr.read_state(mirror, nats_backend=backend)
+    assert rows[0]["consumers"] == ["srv_other:agent-winner"]
+
