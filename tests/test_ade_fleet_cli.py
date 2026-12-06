@@ -416,6 +416,20 @@ print(Path({str(paseo_agents_file)!r}).read_text(encoding="utf-8"))
     assert json.loads(r3.stdout)["worktrees"][0]["reason"] == "dirty_worktree"
     (wt / "untracked.tmp").unlink()
 
+    # 4b. Non-cache ignored local artifact (e.g. .env) -> ignored_local_artifacts (must preserve!)
+    (wt / ".gitignore").write_text(".env\nnode_modules/\n", encoding="utf-8")
+    _git(wt, "add", ".gitignore")
+    _git(wt, "commit", "-m", "add gitignore")
+    _git(wt, "push", "-u", "origin", "slice1")
+    (wt / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    r_ign = _run_cli(["gc", "--worktree-root", str(wt_root), "--json"], env=env)
+    assert json.loads(r_ign.stdout)["worktrees"][0]["reason"] == "ignored_local_artifacts"
+    assert (wt / ".env").exists()
+    (wt / ".env").unlink()
+    # Disposable cache ignored directory (node_modules/) does NOT block gc once other gates clear.
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules" / "pkg.js").write_text("// cache\n", encoding="utf-8")
+
     # 5. Live unarchived Paseo agent -> live_agent
     paseo_agents_file.write_text(
         json.dumps([{"id": "a1", "cwd": str(wt), "archived": False}]),

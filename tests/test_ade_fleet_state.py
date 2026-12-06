@@ -207,9 +207,12 @@ def test_coord_fleet_client_socket_and_degradation():
 
         stored: dict[str, Any] = {"seq": 7, "record": _rec("mac", nats_seq=7, hlc_ms=2000)}
 
+        seen_gens: list[Any] = []
+
         def handler(req: dict[str, Any]) -> dict[str, Any]:
             cmd = req["command"]
             inp = req["input"]
+            seen_gens.append(inp.get("generation"))
             if cmd == "fleet state get":
                 return {"ok": True, "result": {"nats_seq": stored["seq"], "record": stored["record"]}}
             if cmd == "fleet state cas":
@@ -223,12 +226,16 @@ def test_coord_fleet_client_socket_and_degradation():
                 return {"ok": True, "result": {"beacons": {"mac": {"host": "mac", "ts": "2026-12-06T14:00:00Z"}}}}
             return {"ok": False, "error": {"code": "INVALID_COMMAND"}}
 
+        cfg_file = Path(short_dir) / "coord-config.json"
+        cfg_file.write_text(json.dumps({"generation": "nats779_abc123"}), encoding="utf-8")
+        client = fs.CoordFleetClient(sock_path=sock_path, environ={"ADE_COORD_CONFIG": str(cfg_file)})
         srv, stop, thread = _start_fake_coord_server(sock_path, handler)
         try:
             got, err = client.get_interactive_state()
             assert err is None
             assert got["interactive_host"] == "mac"
             assert got["nats_seq"] == 7
+            assert seen_gens[-1] == "nats779_abc123"
 
             cand = _rec("bigmac", previous_host="mac", nats_seq=0, hlc_ms=2001)
             updated, err = client.cas_interactive_state(cand, expected_seq=7)
