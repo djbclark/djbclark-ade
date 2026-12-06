@@ -210,12 +210,12 @@ def placeholder_reason(command: str) -> str | None:
     return None
 
 
-VAR_BRACES = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+BARE_VAR = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _norm_target(path: str) -> str:
     """Normalize lexical path aliases (e.g. `$RUN/./a`, `${RUN}/a`, `$RUN/x/../a`) for equality checks."""
-    return posixpath.normpath(VAR_BRACES.sub(r"$\1", path))
+    return posixpath.normpath(BARE_VAR.sub(r"${\1}", path))
 
 
 def redirect_target(words: list[str]) -> str | None:

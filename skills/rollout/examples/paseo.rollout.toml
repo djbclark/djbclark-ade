@@ -1,11 +1,11 @@
 # DRAFT rollout hook file for Paseo (frdminc/paseo), for skills/rollout in djbclark-ade.
 # To be proposed to frdminc/paseo as `.ade/rollout.toml`; it is not live until it lands there.
-# Derived from the fork 10 cutover kit (2026-12-05): FLEET.md rev 38 for the Linux hosts (with its reviewed
+# Derived from the fork 10 cutover kit (2026-12-05/06): FLEET.md rev 38 for the Linux hosts (with its reviewed
 # readiness helper fork10_wait_ready.py, sha256 6d324abab0aaeb3da090b6c8da43d12ee8541519841d9adc6441e6e5edfce617,
 # added after the vps-hub DAEMON_NOT_READY failure; rev 38 is two-phase: --capture as the service user just before
-# activation, --before FILE for the wait after it) and the separately approved Mac RUNBOOK.md rev 36
-# (cutover_steps.py, the quiet gate, drain, identity and profile-baseline helpers). Schema: djbclark-ade
-# docs/rollout.md.
+# activation, --before FILE for the wait after it) and the Mac RUNBOOK.md rev 41/42 kit (cutover_steps.py,
+# mac_wait_ready.py, outcome-only mac_offline.py, mac-offline42.sh operator console wrapper, plus the quiet gate,
+# drain, identity and profile-baseline helpers). Schema: djbclark-ade docs/rollout.md.
 #
 # Variables a `run` string may use (never a `<placeholder>`, which a shell reads as a redirection):
 #   $KIT            the reviewed, hash-pinned directory holding the runbook, the executor (`cutover_steps.py`)
@@ -32,7 +32,7 @@
 schema = 1
 project = "paseo"
 repo = "frdminc/paseo"
-runbook = "docs/rollout/RUNBOOK.md"        # the Mac cutover procedure (rev 36 today); FLEET.md (rev 37) beside it
+runbook = "docs/rollout/RUNBOOK.md"        # the Mac cutover procedure (rev 42); FLEET.md (rev 38) beside it
 lessons = "docs/rollout/lessons.md"
 
 [hold]
@@ -186,19 +186,21 @@ name = "mac"
 platform = "macos"
 role = "local"
 order = 40
-access = "operator console (in person or Screen Sharing)"
+access = "physical Terminal / tmux session outside Paseo (with an independent device to report while offline)"
 data_root = "~/.paseo"
 install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo", "~/Library/Caches/@getpaseodesktop-updater"]
 rollback_copy = "~/.local/state/paseo-rollback/<date>-vendor-<version>/Paseo.app"
-# Restart evidence on a Mac. NEEDS a reviewed helper `$KIT/mac_wait_ready.py` that the rev 36 kit does not have
-# yet (this draft is not landable until it exists, is hash-pinned and is adversary-reviewed). Its contract is the
-# Linux helper's: `--capture` requires a live Paseo daemon (rejecting a capture when none is running) and records
-# its PID and start time from the process table BEFORE `mac-stop` stops the old supervisor; after `mac-launch`,
-# the wait refuses unless both are NEW (another PID, a later start) and the process has not restarted during the
-# wait; then it polls `paseo ls -g --background --json` until that answers without DAEMON_NOT_READY. For
-# rollback, `rollback_capture` runs BEFORE `mac-rollback` quits the fork (into its own file), and `rollback_run`
-# waits after `mac-launch-old`.
-readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
+# Restart evidence on a Mac (rev 41/42 `$KIT/mac_wait_ready.py`, hash-pinned with the kit). Two-phase like the
+# Linux helper: `--capture` records the live supervisor PID, start time, child worker, observed restarts, and
+# `daemon.log` inode/offset cursor BEFORE entering the offline window / stopping the old supervisor; after
+# `mac-launch`, `--before` polls every 5 s (warn > 120 s, timeout 300 s) for a NEW supervisor PID and start time,
+# a single stable child worker, 0 restarts during startup, `"Worker ready"` in `daemon.log` (following retained
+# rotations up to 32 MiB), and published `listen` + `serverId` in `paseo.pid`. For rollback, `rollback_capture`
+# runs `--capture --allow-stopped` into its own file before `mac-rollback` quits/stops the fork (so rollback still
+# records `supervisor: null` if the fork daemon has already exited), and restoring the stopped snapshot replaces
+# `daemon.log` so `mac-launch-old` arms a fresh log cursor while preserving the pre-rollback supervisor identity
+# check before `rollback_run` waits.
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture --allow-stopped > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
 offline_window = true
 offline_recovery = "Before Quit: keep the GUI open, cancel the quit, run CS window-facts, ask the lead over the operator's independent link. After Quit: keep the vendor GUI closed, run the old after-gate; if it passes, reconnect with the GUI closed and start a fresh sibling run. A failed after-gate is a lead ruling while offline, recorded in $RUN/lead-ruling-<utc>.txt."
 
@@ -207,19 +209,15 @@ name = "bigmac"
 platform = "macos"
 role = "operator-mac"
 order = 50
-access = "local operator terminal outside the Paseo process tree"
+access = "physical Terminal / tmux session outside the Paseo process tree (with an independent device to report while offline)"
 data_root = "~/.paseo"
 install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo", "~/Library/Caches/@getpaseodesktop-updater"]
 rollback_copy = "~/.local/state/paseo-rollback/<date>-vendor-<version>/Paseo.app"
-# Restart evidence on a Mac. NEEDS a reviewed helper `$KIT/mac_wait_ready.py` that the rev 36 kit does not have
-# yet (this draft is not landable until it exists, is hash-pinned and is adversary-reviewed). Its contract is the
-# Linux helper's: `--capture` requires a live Paseo daemon (rejecting a capture when none is running) and records
-# its PID and start time from the process table BEFORE `mac-stop` stops the old supervisor; after `mac-launch`,
-# the wait refuses unless both are NEW (another PID, a later start) and the process has not restarted during the
-# wait; then it polls `paseo ls -g --background --json` until that answers without DAEMON_NOT_READY. For
-# rollback, `rollback_capture` runs BEFORE `mac-rollback` quits the fork (into its own file), and `rollback_run`
-# waits after `mac-launch-old`.
-readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
+# Restart evidence on a Mac (rev 41/42 `$KIT/mac_wait_ready.py`, hash-pinned with the kit). Same contract as `mac`:
+# `--capture` before entering the offline window / stopping the old supervisor; `--before` after `mac-launch`;
+# `--capture --allow-stopped` into a separate file for `rollback_capture` so rollback still works when the fork
+# daemon has already exited, with `mac-launch-old` re-arming the log cursor on the restored `daemon.log`.
+readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture --allow-stopped > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
 offline_window = true
 offline_recovery = "Same as mac. The daemon stop also stops this lead: the operator's console outside Paseo carries the offline interval."
 
@@ -325,7 +323,7 @@ platforms = ["macos"]
 mutates = true
 offline_only = true
 approval = "fresh-dialog"
-describe = "Every link down (Tailscale, VPNs, Wi-Fi, Ethernet), no default route, no proxy, failed canaries; CS quit-gate --target old --phase before; quit the vendor GUI once; CS quit-gate --target old --phase after. The vendor quit handler can install the cached update when online."
+describe = "Run in the physical Terminal / tmux console via mac-offline42.sh (or CS quit-gate --target old --phase before --retry-network): disconnect by any means (routes, VPN state and interfaces are diagnostics only); outcome-only offline probes (IPv4/IPv6 IP-literal + update-host HTTPS, DNS, and CFNetwork when a system proxy is enabled) with bounded operator-driven retry in place (fresh quiet, identity, cache and ShipIt on every attempt); confirm with the lead over the independent channel, run the final full re-probe immediately before manual Cmd-Q (never automated Quit), then run CS quit-gate --target old --phase after immediately once the window closes. The vendor quit handler can install the cached update when online."
 on_fail = "hold"
 
 [[checks]]
@@ -417,7 +415,7 @@ phase = "post"
 platforms = ["macos"]
 mutates = true
 approval = "fresh-dialog"
-describe = "Step 9b, after every verify check passed: in a fresh sibling ONLINE_RUN directly under the run base (never nested, never --recovery), repeat the warning, the reports and the console confirmation there, require a measured QUIET PASS, then quit the fork GUI once while online. Quitting the GUI also stops its managed daemon, and on bigmac the orchestrating lead: a daemon stop, so its own fresh Allow dialog. Then relaunch the fork GUI (with `capture` taken just before) and run the readiness wait before reconnecting agents."
+describe = "Step 9b, after every verify check passed: in a fresh sibling ONLINE_RUN directly under the run base (never nested, never --recovery), repeat the warning, the reports and the console confirmation there, require a measured QUIET PASS, capture the live fork supervisor BEFORE quitting (`readiness` `capture` into ONLINE_RUN while the daemon is still running), then quit the fork GUI once while online. Quitting the GUI can stop its managed daemon, and on bigmac the orchestrating lead: a daemon stop, so its own fresh Allow dialog. Verify the bundle, cache and log, then relaunch the fork GUI as approved and run the readiness wait against that pre-quit capture (if Quit stopped the supervisor; otherwise verify the same supervisor/worker PIDs and start times against it) before reconnecting agents."
 on_fail = "rollback"
 
 [[checks]]
@@ -435,7 +433,7 @@ mutates = true
 offline_only = true
 approval = "fresh-dialog"
 run = "CS rollback --run-dir \"$RUN\" --apply"
-describe = "Quit the fork offline (--target new) and restore the stopped snapshot; check form first, its own fresh Allow dialog. Rollback quiet evidence goes in its own $RUN/rollback-quiescence with --recovery."
+describe = "First run `rollback_capture` (`mac_wait_ready.py --capture --allow-stopped` into its own file; records `supervisor: null` if the fork daemon has already exited), then quit the fork offline (--target new; may proceed without a live recovery listing only when no supervisor, worker or listener remain) and restore the stopped snapshot; check form first, its own fresh Allow dialog. Rollback quiet evidence goes in its own $RUN/rollback-quiescence with --recovery."
 on_fail = "stop"
 
 [[checks]]
@@ -446,7 +444,7 @@ mutates = true
 offline_only = true
 approval = "fresh-dialog"
 run = "CS launch-old --run-dir \"$RUN\" --apply"
-describe = "Launch the vendor app offline, wait for readiness, then old smoke with the same identity and agent continuity checks; check form first, its own fresh Allow dialog."
+describe = "Launch the vendor app offline (re-arming the log cursor on the restored daemon.log while keeping the pre-rollback supervisor identity check), wait for readiness via `rollback_run`, then old smoke with the same identity and agent continuity checks; check form first, its own fresh Allow dialog."
 on_fail = "stop"
 
 [[checks]]
