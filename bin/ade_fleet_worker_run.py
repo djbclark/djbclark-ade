@@ -285,6 +285,20 @@ def verify_git_remote_ready(repo_dir: str) -> dict[str, Any]:
     }
 
 
+def _format_remote_cmd(remote_argv: list[str]) -> str:
+    """Safely shell-quote `remote_argv` for SSH, expanding a leading `~/` on argv[0] via `"$HOME"/`."""
+    if not remote_argv:
+        raise ValueError("remote_argv must be non-empty")
+    exe = remote_argv[0]
+    if exe.startswith("~/"):
+        rel = exe[2:]
+        if not rel or "\n" in rel or "\r" in rel:
+            raise ValueError(f"invalid remote executable path: {exe!r}")
+        head = f'"$HOME"/{shlex.quote(rel)}'
+        return head if len(remote_argv) == 1 else f"{head} {shlex.join(remote_argv[1:])}"
+    return shlex.join(remote_argv)
+
+
 def _ssh_run(
     ssh_target: str,
     remote_argv: list[str],
@@ -292,10 +306,10 @@ def _ssh_run(
     input_bytes: bytes | None = None,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run `remote_argv` over SSH with BatchMode=yes and strict `shlex.join` quoting."""
+    """Run `remote_argv` over SSH with BatchMode=yes and strict shell quoting."""
     if not ssh_target or ssh_target.startswith("-"):
         raise ValueError(f"invalid ssh_target: {ssh_target!r}")
-    remote_cmd = shlex.join(remote_argv)
+    remote_cmd = _format_remote_cmd(remote_argv)
     return subprocess.run(
         [
             _ssh_bin(),
@@ -619,7 +633,9 @@ def launch_remote(
             remote_argv += ["--window-middle", window_middle]
         if no_footer:
             remote_argv.append("--no-footer")
-        if not is_nats_enrolled:
+        sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
+        can_sync_wake = (not is_nats_enrolled) and sync_bin.exists()
+        if can_sync_wake:
             remote_argv.append("--defer-wake-to-sync")
         for m in mcp_list:
             remote_argv += ["--mcp", m]

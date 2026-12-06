@@ -2008,6 +2008,7 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     bi = brief_index(rest)  # before the footer line: the footer names paths of its own
     brief = rest[bi] if bi is not None else ""  # no identifiable brief names no worktree (a moved launch is then refused)
     remote_claim_token = (getattr(opts, "remote_frontier_claim_token", None) or "").strip() or None
+    lead_host = (getattr(opts, "lead_host", None) or "").strip() or None
     lead_server_id = (getattr(opts, "lead_server_id", None) or "").strip() or None
     target_host = (getattr(opts, "target_host", None) or "").strip() or None
     if remote_claim_token:
@@ -2111,6 +2112,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                                  f"{report_info['report']}, but the brief names {', '.join(mentioned[:3])}; if that is the report, "
                                  "label it (`Report: <path>`) and launch again\n")
         footer_vals = dict(report_info)
+        if lead_host:
+            footer_vals["lead_host"] = lead_host
         if lead_server_id:
             footer_vals["lead_server_id"] = lead_server_id
         rest = add_footer_values(
@@ -2227,6 +2230,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         args = ["run", *place, "--label", f"ade.lead={lead}", "--label", f"slice={name}", "--label", f"ade.box={target_box}"]
         if repo and wsn.REPO_RE.fullmatch(repo):
             args += ["--label", f"ade.repo={repo}"]
+        if lead_host:
+            args += ["--label", f"ade.lead_host={lead_host}"]
         if lead_server_id:
             args += ["--label", f"ade.lead_server_id={lead_server_id}"]
         if main_place:

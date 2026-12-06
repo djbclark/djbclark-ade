@@ -381,3 +381,20 @@ def test_remote_launch_target_busy_returns_exit_75(tmp_path: Path) -> None:
         check=False,
     )
     assert r.returncode == 75
+
+
+def test_default_tilde_remote_bin_expands_remote_home_safely_in_sh_c(tmp_path: Path, monkeypatch) -> None:
+    """Default '~/src/djbclark-ade/bin/...' must expand $HOME on the remote shell without unquoting args."""
+    fake_home = tmp_path / "remote home"
+    tool = fake_home / "src" / "djbclark-ade" / "bin" / "echo-arg"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    os.chmod(tool, 0o755)
+
+    pwn = tmp_path / "pwned"
+    cmd = fwr._format_remote_cmd(["~/src/djbclark-ade/bin/echo-arg", f"a; touch {pwn}", "--flag"])
+    r = subprocess.run(["/bin/sh", "-c", cmd], env={**os.environ, "HOME": str(fake_home)}, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, f"cmd={cmd} stderr={r.stderr}"
+    assert json.loads(r.stdout) == [f"a; touch {pwn}", "--flag"]
+    assert not pwn.exists()
+
