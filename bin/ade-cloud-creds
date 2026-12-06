@@ -201,13 +201,6 @@ def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: 
                         raise CredsError(f"refusing symlinked {label} component: /{part}") from exc
                 else:
                     raise CredsError(f"refusing symlink or non-directory {label} component {part}: {exc.strerror}") from exc
-            else:
-                # Even when a user-owned parent already existed (e.g., created concurrently by another process),
-                # sync its parent entry on create=True write paths so ancestor creation is durable.
-                if create:
-                    cur_st = os.fstat(cur_fd)
-                    if cur_st.st_uid == euid:
-                        _fsync_dir_fd(cur_fd)
             st = os.fstat(nxt)
             if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid):
                 os.close(nxt)
@@ -216,6 +209,10 @@ def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: 
             if (smode & 0o022) != 0 and not (bool(smode & stat.S_ISVTX) and st.st_uid == 0):
                 os.close(nxt)
                 raise CredsError(f"group/world-writable {label} directory component rejected: {part}")
+            # On create=True write paths, sync the containing directory for every user-owned child
+            # (including under root-owned sticky parents like /tmp) so concurrent mkdirs are durable.
+            if create and st.st_uid == euid:
+                _fsync_dir_fd(cur_fd)
             os.close(cur_fd)
             cur_fd = nxt
         return cur_fd, abs_p
@@ -490,7 +487,7 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
             "cannot safely recover complete revocation baseline",
             EXIT_FAIL,
         )
-    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
+    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke", "superseded_min_iat"}
     required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
     for acct_pub, acct_val in parsed["accounts"].items():
         if not isinstance(acct_val, dict):
@@ -511,6 +508,10 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
         for r_pub, r_ts in revs.items():
             if not isinstance(r_pub, str) or type(r_ts) is not int or r_ts <= 0:
                 raise CredsError(f"malformed revocation entry in account state for {acct_pub}", EXIT_FAIL)
+        if "superseded_min_iat" in acct_val:
+            s_iat = acct_val["superseded_min_iat"]
+            if type(s_iat) is not int or s_iat <= 0:
+                raise CredsError(f"malformed superseded_min_iat for account {acct_pub}", EXIT_FAIL)
         if "pending_revoke" in acct_val:
             pend = acct_val["pending_revoke"]
             if not isinstance(pend, dict) or set(pend) != required_pend_keys:
@@ -733,7 +734,10 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             acct_rec = state["accounts"].get(existing.get("account_pub")) if isinstance(existing.get("account_pub"), str) else None
             has_pending_rev = (
                 bool(existing.get("revocation_pending"))
-                or (isinstance(acct_rec, dict) and isinstance(acct_rec.get("pending_revoke"), dict))
+                or (
+                    isinstance(acct_rec, dict)
+                    and (isinstance(acct_rec.get("pending_revoke"), dict) or "superseded_min_iat" in acct_rec)
+                )
             )
             if has_pending_rev:
                 raise CredsError(
@@ -1040,8 +1044,11 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             acct_pub_v = vres["account_pub"]
             final_jwt = vres["account_jwt"]
             # If rebased onto a verified superseding snapshot, durably persist the rebased journal
-            # BEFORE publishing --out-jwt so the newer baseline can never be forgotten across retries.
+            # BEFORE publishing --out-jwt. If capacity prevents storing the full rebased JWT,
+            # replace pending_revoke with a strictly smaller superseded_min_iat tombstone so the
+            # obsolete pending JWT can NEVER be replayed later.
             if vres.get("rebased"):
+                prev_acct_entry = state["accounts"][acct_pub_v]
                 state["accounts"][acct_pub_v] = {
                     "last_iat": vres["iat"],
                     "revocations": vres["all_revocations"],
@@ -1053,10 +1060,29 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                         "revoked_at": vres["revoked_at"],
                     },
                 }
+                try:
+                    encoded_rebased = _prune_and_encode_state(state)
+                except CredsError:
+                    # Drop the obsolete multi-KB pending_revoke JWT and persist compact tombstone.
+                    tombstone_iat = max(int(prev_acct_entry["last_iat"]), int(vres["iat"]))
+                    state["accounts"][acct_pub_v] = {
+                        "last_iat": tombstone_iat,
+                        "revocations": prev_acct_entry["revocations"],
+                        "superseded_min_iat": tombstone_iat,
+                    }
+                    _write_in_dir_fd(
+                        state_dir_fd,
+                        state_path.name,
+                        _prune_and_encode_state(state),
+                        "state file",
+                        mode=0o600,
+                        exclusive=False,
+                    )
+                    raise
                 _write_in_dir_fd(
                     state_dir_fd,
                     state_path.name,
-                    _prune_and_encode_state(state),
+                    encoded_rebased,
                     "state file",
                     mode=0o600,
                     exclusive=False,

@@ -753,6 +753,65 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
     assert r_bad_pend.returncode == 1
     assert "inconsistent pending_revoke" in json.loads(r_bad_pend.stdout)["error"]
 
+    # Merging an older-iat input carrying an extra revocation into a NEWER-policy pending_revoke
+    # MUST keep the newer policy (e.g., narrowed conn limit) rather than rolling back to older policy!
+    node = _trusted_node()
+    if node is not None:
+        op_seed = op_seed_file.read_text(encoding="utf-8").strip()
+        cloud_claims_base = _decode_jwt_claims(cloud_jwt_in.read_text(encoding="utf-8"))
+        # Older input (iat = base + 5) has old conn=64 and extra revocation u_iso.
+        older_input_claims = json.loads(json.dumps(cloud_claims_base))
+        older_input_claims["iat"] = cloud_claims_base["iat"] + 5
+        older_input_claims["nats"]["limits"]["conn"] = 64
+        older_input_claims["nats"]["revocations"] = {u_iso: older_input_claims["iat"]}
+        # Newer pending JWT (iat = base + 20) narrowed conn=16 and revokes u_pr.
+        newer_pend_claims = json.loads(json.dumps(cloud_claims_base))
+        newer_pend_claims["iat"] = cloud_claims_base["iat"] + 20
+        newer_pend_claims["nats"]["limits"]["conn"] = 16
+        newer_pend_claims["nats"]["revocations"] = {u_pr: newer_pend_claims["iat"]}
+        sign_js = (
+            "import { encodeJwt } from './lib/ade-cloud/nkeys.js';"
+            f"const c1 = {json.dumps(older_input_claims)};"
+            f"const c2 = {json.dumps(newer_pend_claims)};"
+            f"const seed = {json.dumps(op_seed)};"
+            "process.stdout.write(JSON.stringify({j1: encodeJwt(c1, seed, 'operator').jwt, j2: encodeJwt(c2, seed, 'operator').jwt}));"
+        )
+        signed_pair = json.loads(subprocess.check_output([node, "--input-type=module", "-e", sign_js], cwd=str(REPO), text=True))
+        older_jwt_f = tmp_path / "older_input_policy.jwt"
+        older_jwt_f.write_text(signed_pair["j1"] + "\n", encoding="utf-8")
+        pol_out = tmp_path / "rebased_policy.jwt"
+        pol_state = tmp_path / "pol_state.json"
+        pol_state.write_text(
+            json.dumps({
+                "v": 2,
+                "accounts": {
+                    init["cloud_account_pub"]: {
+                        "last_iat": newer_pend_claims["iat"],
+                        "revocations": {u_pr: newer_pend_claims["iat"]},
+                        "pending_revoke": {
+                            "user_pub": u_pr,
+                            "out_jwt_path": str(pol_out.resolve()),
+                            "jwt": signed_pair["j2"],
+                            "iat": newer_pend_claims["iat"],
+                            "revoked_at": newer_pend_claims["iat"],
+                        },
+                    }
+                },
+                "sessions": {},
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(pol_state, 0o600)
+        r_pol = _run(
+            "revoke", "--account-jwt-file", str(older_jwt_f), "--user-pub", u_pr,
+            "--out-jwt", str(pol_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(pol_state),
+        )
+        assert r_pol.returncode == 0, r_pol.stdout
+        merged_c = _decode_jwt_claims(pol_out.read_text(encoding="utf-8"))
+        assert merged_c["nats"]["limits"]["conn"] == 16, "newer pending policy must not be rolled back to older input policy"
+        assert u_pr in merged_c["nats"]["revocations"] and u_iso in merged_c["nats"]["revocations"]
+
     # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
     state_r4 = tmp_path / "r4_pending_jwt.json"
     state_r4.write_text(
