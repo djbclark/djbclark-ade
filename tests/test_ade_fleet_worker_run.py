@@ -398,3 +398,109 @@ def test_default_tilde_remote_bin_expands_remote_home_safely_in_sh_c(tmp_path: P
     assert json.loads(r.stdout) == [f"a; touch {pwn}", "--flag"]
     assert not pwn.exists()
 
+
+def test_remote_frontier_claim_verify_and_attach_integration(tmp_path: Path) -> None:
+    """Exercise the exact ade_frontier_reservations kwargs used by ade_fleet_worker_run and ade-worker-run."""
+    import ade_frontier_reservations as afr  # noqa: PLC0415
+
+    ledger = tmp_path / "frontier.json"
+    lead = "11111111-1111-4111-8111-111111111111"
+    worker = "22222222-2222-4222-8222-222222222222"
+    now = 1_700_000_000.0
+    row = afr.reserve(
+        pool="claude",
+        holder=lead,
+        peers=set(),
+        cap=1,
+        estimate_pct=15.0,
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=now,
+        path=ledger,
+    )
+    claimed = afr.claim_launch(
+        row["id"],
+        claim_token="tok-remote-42",
+        holder=None,
+        allowed_holders={lead},
+        peers=set(),
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=now + 1,
+        path=ledger,
+    )
+    assert claimed["launch_claim"] == "tok-remote-42"
+    verified = afr.verify_remote_claim(
+        row["id"],
+        claim_token="tok-remote-42",
+        target_server_id="srv_vps",
+        now=now + 2,
+        path=ledger,
+    )
+    assert verified["id"] == row["id"]
+    attached = afr.attach(
+        row["id"],
+        [f"srv_vps:{worker}"],
+        claim_token="tok-remote-42",
+        expected_target_server_id="srv_vps",
+        now=now + 3,
+        path=ledger,
+    )
+    assert attached is not None
+    assert attached["consumers"] == [f"srv_vps:{worker}"]
+
+
+def test_non_enrolled_remote_launch_fails_closed_when_sync_watcher_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Non-enrolled remote launch must refuse before SSH if ade-remote-sync is missing."""
+    import pytest  # noqa: PLC0415
+
+    repo, _origin, _fork, _sha = _init_repo_with_remotes(tmp_path)
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "bigmac")
+    monkeypatch.delenv("ADE_FLEET_NO_SPAWN_SYNC", raising=False)
+    fake_bin_dir = tmp_path / "empty-bin"
+    fake_bin_dir.mkdir()
+    monkeypatch.setattr(fwr, "__file__", str(fake_bin_dir / "ade_fleet_worker_run.py"))
+    ssh_called = {"n": 0}
+
+    def fail_ssh(*_a, **_kw):
+        ssh_called["n"] += 1
+        raise AssertionError("SSH must not be called when ade-remote-sync is missing")
+
+    monkeypatch.setattr(fwr, "_ssh_run", fail_ssh)
+    with pytest.raises(RuntimeError, match="ade-remote-sync"):
+        fwr.dispatch_remote(
+            target_host="vps-hub",
+            force_remote=False,
+            lead="11111111-1111-4111-8111-111111111111",
+            slice_name="s1",
+            repo="demo-repo",
+            cwd=str(repo),
+            worktree=None,
+            primary_checkout=str(repo),
+            placement="worker",
+            window_middle=None,
+            no_footer=False,
+            mcp_list=[],
+            paseo_flags=["--provider", "codex", "--no-wait"],
+            brief=f"Check {repo}",
+            labelled_paths=set(),
+            report_patterns=(),
+            done_patterns=(),
+            local_report_info={"report": str(tmp_path / "r.md"), "done": str(tmp_path / "r.done")},
+            report_generated=True,
+            reserve_local_stub_fn=lambda _info: None,
+            is_nats_enrolled=False,
+            reservation_id=None,
+            frontier_plan=None,
+            frontier_modules_fn=None,
+            frontier_recover_hint_fn=None,
+            paseo_json_fn=None,
+        )
+    assert ssh_called["n"] == 0
+
+
