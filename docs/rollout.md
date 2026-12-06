@@ -167,7 +167,8 @@ contract above. A `log` wait cannot see a restart and is refused for such a host
 The Paseo Linux hosts use FLEET rev 38's `fork10_wait_ready.py` (every 5 s, warn above 120 s, give up at 300 s):
 `--capture` as the service user just before `systemctl start nixos-upgrade.service`, then the wait with
 `--before FILE` after `Result=success`, with separate files for rollout and rollback. The Macs have no unit; their
-equivalent records the supervisor's PID and start time before the launch step, and the wait refuses unless both are
+equivalent requires a live supervisor and records its PID and start time before the first step that stops it
+(`mac-stop` for rollout, and before `mac-rollback` quits the fork for rollback), and the wait refuses unless both are
 new and the process did not restart during the wait. The rev 36 kit has no helper for that yet (the example names
 `$KIT/mac_wait_ready.py` and says so), so the draft stays unlanded until one is written, hash-pinned and reviewed.
 
@@ -189,7 +190,7 @@ published ready state, not only that the port answers.
 | `phase` | yes | `baseline`, `drain`, `preflight`, `apply`, `verify`, `rollback` or `post`. |
 | `hosts` or `platforms` | one of them | Which hosts it covers; every name must exist. |
 | `run` and/or `describe` | at least one | A command (documentation; the validator never runs it) or a manual step. `run` is one exact command: no pseudo-syntax such as `[--apply]` or `a\|b` step lists (one check per step); no `<placeholder>` (a shell reads `<kit>/x` as a redirection from a file `kit` and a write to a path at the filesystem root, so write an environment variable such as `"$KIT"` and document it in the file header; the same rule holds for every readiness command); a `run` that passes `--apply` needs `mutates = true` and is never piped; in a read-only phase it may not stop, start, restart, kill or quit anything (`systemctl`, `launchctl`, `service`, `paseo daemon stop\|restart\|start`, `brew services`, `docker`, `podman`, `kubectl` lifecycle verbs, network-down commands, `kill`, `quit`, `rm -r`). That list is a denylist: `mutates` is self-declared and the reviewer reads the rest. |
-| `on_fail` | yes | `hold`, `rollback` or `stop`. |
+| `on_fail` | yes | `hold`, `rollback` or `stop`. Governs definite failures; a check whose `describe` defines an indeterminate exit code (such as exit 2) holds without rolling back. |
 | `mutates` | no | `true` when it changes installed software, its data or its service state, including quitting an app that stops its daemon. Then `approval` (`fresh-dialog` or `operator-message`) is required, and the phase may not be `baseline`, `drain` or `verify`. `approval` without `mutates = true` is an error. The flag is self-declared: the reviewer checks that a read-only phase's `describe` stops nothing. |
 | `offline_only` | no | `true` when it must run offline; every covered host needs `offline_window = true`. |
 

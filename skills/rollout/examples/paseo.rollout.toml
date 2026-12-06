@@ -192,10 +192,12 @@ install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo
 rollback_copy = "~/.local/state/paseo-rollback/<date>-vendor-<version>/Paseo.app"
 # Restart evidence on a Mac. NEEDS a reviewed helper `$KIT/mac_wait_ready.py` that the rev 36 kit does not have
 # yet (this draft is not landable until it exists, is hash-pinned and is adversary-reviewed). Its contract is the
-# Linux helper's: `--capture` records the supervisor (the Paseo daemon's PID and start time, from the process
-# table) before the launch step, and the wait refuses unless both are NEW (another PID, a later start) and the
-# process has not restarted during the wait; then it polls `paseo ls -g --background --json` until that
-# answers without DAEMON_NOT_READY. Rollback (CS launch-old) has its own capture and wait files.
+# Linux helper's: `--capture` requires a live Paseo daemon (rejecting a capture when none is running) and records
+# its PID and start time from the process table BEFORE `mac-stop` stops the old supervisor; after `mac-launch`,
+# the wait refuses unless both are NEW (another PID, a later start) and the process has not restarted during the
+# wait; then it polls `paseo ls -g --background --json` until that answers without DAEMON_NOT_READY. For
+# rollback, `rollback_capture` runs BEFORE `mac-rollback` quits the fork (into its own file), and `rollback_run`
+# waits after `mac-launch-old`.
 readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
 offline_window = true
 offline_recovery = "Before Quit: keep the GUI open, cancel the quit, run CS window-facts, ask the lead over the operator's independent link. After Quit: keep the vendor GUI closed, run the old after-gate; if it passes, reconnect with the GUI closed and start a fresh sibling run. A failed after-gate is a lead ruling while offline, recorded in $RUN/lead-ruling-<utc>.txt."
@@ -211,10 +213,12 @@ install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo
 rollback_copy = "~/.local/state/paseo-rollback/<date>-vendor-<version>/Paseo.app"
 # Restart evidence on a Mac. NEEDS a reviewed helper `$KIT/mac_wait_ready.py` that the rev 36 kit does not have
 # yet (this draft is not landable until it exists, is hash-pinned and is adversary-reviewed). Its contract is the
-# Linux helper's: `--capture` records the supervisor (the Paseo daemon's PID and start time, from the process
-# table) before the launch step, and the wait refuses unless both are NEW (another PID, a later start) and the
-# process has not restarted during the wait; then it polls `paseo ls -g --background --json` until that
-# answers without DAEMON_NOT_READY. Rollback (CS launch-old) has its own capture and wait files.
+# Linux helper's: `--capture` requires a live Paseo daemon (rejecting a capture when none is running) and records
+# its PID and start time from the process table BEFORE `mac-stop` stops the old supervisor; after `mac-launch`,
+# the wait refuses unless both are NEW (another PID, a later start) and the process has not restarted during the
+# wait; then it polls `paseo ls -g --background --json` until that answers without DAEMON_NOT_READY. For
+# rollback, `rollback_capture` runs BEFORE `mac-rollback` quits the fork (into its own file), and `rollback_run`
+# waits after `mac-launch-old`.
 readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
 offline_window = true
 offline_recovery = "Same as mac. The daemon stop also stops this lead: the operator's console outside Paseo carries the offline interval."
@@ -225,7 +229,7 @@ offline_recovery = "Same as mac. The daemon stop also stops this lead: the opera
 id = "agent-inventory"
 phase = "baseline"
 platforms = ["nixos", "macos"]
-run = "paseo ls -a -g --json --home \"$DATA_ROOT\" > \"$RUN/pre-stop-agents.pre-quit.json\""
+run = "paseo ls -a -g --background --json --home \"$DATA_ROOT\" > \"$RUN/pre-stop-agents.pre-quit.json\""
 describe = "Full agent-ID set including archived, after quiescence; the before side of the subset check."
 on_fail = "hold"
 
@@ -404,7 +408,7 @@ id = "mac-identity-compare"
 phase = "verify"
 platforms = ["macos"]
 run = "python3 -I -B \"$KIT\"/mac-identity.py --worktree \"$TESTED_SOURCE\" --compare \"$RUN/identity-before.json\""
-describe = "Exit 0 same, 1 changed (roll back), 2 could not verify (hold and ask the lead). Relay effective state checked by the operator."
+describe = "Exit 0 same (pass), exit 1 changed (on_fail = rollback), exit 2 could not verify (indeterminate: hold and ask the lead without rolling back). Relay effective state checked by the operator."
 on_fail = "rollback"
 
 [[checks]]

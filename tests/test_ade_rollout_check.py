@@ -427,6 +427,14 @@ def test_a_service_host_without_the_pre_activation_capture_is_refused(tmp_path):
      """rollback_run = 'demo-wait --before "$RUN/rollback-before.json"'""",
      """rollback_capture = 'demo-wait --capture > "$RUN/before.json"', """
      """rollback_run = 'demo-wait --before "$RUN/before.json"'""", "need separate files"),
+    ("""rollback_capture = 'demo-wait --capture > "$RUN/rollback-before.json"', """
+     """rollback_run = 'demo-wait --before "$RUN/rollback-before.json"'""",
+     """rollback_capture = 'demo-wait --capture > "$RUN/./before.json"', """
+     """rollback_run = 'demo-wait --before "$RUN/./before.json"'""", "need separate files"),
+    ("""rollback_capture = 'demo-wait --capture > "$RUN/rollback-before.json"', """
+     """rollback_run = 'demo-wait --before "$RUN/rollback-before.json"'""",
+     """rollback_capture = 'demo-wait --capture > "${RUN}/sub/../before.json"', """
+     """rollback_run = 'demo-wait --before "${RUN}/sub/../before.json"'""", "need separate files"),
     # the rollback wait does not read its own capture
     ("""rollback_run = 'demo-wait --before "$RUN/rollback-before.json"'""", """rollback_run = 'demo-wait --before x'""",
      "`rollback_run` must read the file"),
@@ -490,6 +498,7 @@ def test_a_verify_run_that_stops_or_quits_is_refused(tmp_path, command):
 
 @pytest.mark.parametrize("run, expected", [
     ('CS stop|snapshot --run-dir \\"$RUN\\" --apply', "pipes an --apply"),
+    ('CS rollback --run-dir \\"$RUN\\" --apply |& tee \\"$RUN/log\\"', "pipes an --apply"),
     ('CS rollback --run-dir \\"$RUN\\" [--apply]', "pseudo-syntax"),
 ])
 def test_run_is_one_exact_command(tmp_path, run, expected):

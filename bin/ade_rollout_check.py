@@ -11,6 +11,7 @@ import argparse
 import datetime
 import difflib
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -207,6 +208,14 @@ def placeholder_reason(command: str) -> str | None:
         return ("holds a `<placeholder>`, which a shell reads as a redirection; write an environment variable "
                 'such as "$KIT" and document it in the file header')
     return None
+
+
+VAR_BRACES = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _norm_target(path: str) -> str:
+    """Normalize lexical path aliases (e.g. `$RUN/./a`, `${RUN}/a`, `$RUN/x/../a`) for equality checks."""
+    return posixpath.normpath(VAR_BRACES.sub(r"$\1", path))
 
 
 def redirect_target(words: list[str]) -> str | None:
@@ -504,7 +513,7 @@ def check_restart_evidence(readiness: dict[str, Any], kind: Any, restart: bool, 
             report.error(f"{here}: `{wait_key}` must read the file {target!r} that `{capture_key}` wrote "
                          "(for example `--before FILE`); a wait that does not read the capture cannot tell a "
                          "restart that never happened")
-    if len(targets) == 2 and targets[0] == targets[1]:
+    if len(targets) == 2 and _norm_target(targets[0]) == _norm_target(targets[1]):
         report.error(f"{here}: `capture` and `rollback_capture` need separate files; a rollback must never "
                      "reuse the rollout's record")
 
@@ -606,7 +615,7 @@ def check_run(check: dict[str, Any], phase: str | None, mutates: Any, where: str
     applies = any("--apply" in word for word in words)
     if applies and mutates is not True:
         report.error(f"{where}: `run` passes --apply, so the check must say mutates = true with an approval")
-    if applies and "|" in words:
+    if applies and any(word in ("|", "|&") for word in words):
         report.error(f"{where}: `run` pipes an --apply; an apply command is never piped")
     if phase in READ_ONLY_PHASES:
         if changes_lifecycle([Path(word).name for word in words]):
