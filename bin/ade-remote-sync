@@ -75,7 +75,10 @@ def load_sidecar(sidecar_path: Path) -> dict[str, Any]:
         lp = Path(raw[lk])
         if lp.is_symlink() or lp.parent.resolve() != sidecar_dir:
             raise ValueError(f"sidecar {lk} must reside in the same directory as the sidecar ({sidecar_dir})")
-    if raw.get("transport") != "local":
+    if raw.get("transport") == "local":
+        if os.environ.get("ADE_REMOTE_SYNC_ALLOW_LOCAL", "").strip() != "1":
+            raise ValueError("transport='local' is restricted to tests (set ADE_REMOTE_SYNC_ALLOW_LOCAL=1)")
+    else:
         host = raw.get("ssh_target") or raw.get("host")
         if not isinstance(host, str) or not host or host.startswith("-"):
             raise ValueError(f"invalid sidecar ssh_target/host: {host!r}")
@@ -173,8 +176,9 @@ def sync_once(sidecar: dict[str, Any], *, max_bytes: int = MAX_REPORT_BYTES) -> 
     if not done_exists:
         return False
     rep_exists, rep_bytes = fetch_remote_file(sidecar, str(sidecar["remote_report_path"]), max_bytes=max_bytes)
-    if rep_exists:
-        atomic_write_bytes(Path(str(sidecar["local_report_path"])), rep_bytes, mode=0o600)
+    if not rep_exists:
+        return False
+    atomic_write_bytes(Path(str(sidecar["local_report_path"])), rep_bytes, mode=0o600)
     atomic_write_bytes(Path(str(sidecar["local_done_path"])), done_bytes, mode=0o600)
     return True
 

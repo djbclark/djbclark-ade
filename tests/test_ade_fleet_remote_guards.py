@@ -137,19 +137,35 @@ def test_ade_remote_sync_and_wait_file_and_remote_lead_ack(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    # Not done yet -> --once returns 3
-    r_pend = subprocess.run(
+    # Without ADE_REMOTE_SYNC_ALLOW_LOCAL=1, transport='local' is refused (exit 2) for security!
+    r_denied = subprocess.run(
         [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once"],
         capture_output=True, text=True, check=False,
     )
+    assert r_denied.returncode == 2
+
+    local_env = {**os.environ, "ADE_REMOTE_SYNC_ALLOW_LOCAL": "1"}
+    # Not done yet -> --once returns 3
+    r_pend = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once"],
+        env=local_env, capture_output=True, text=True, check=False,
+    )
     assert r_pend.returncode == 3
+
+    # If done marker exists WITHOUT remote report, must NOT publish local done marker (exit 3)!
+    r_done.write_text("DONE\n", encoding="utf-8")
+    r_no_rep = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once"],
+        env=local_env, capture_output=True, text=True, check=False,
+    )
+    assert r_no_rep.returncode == 3
+    assert not l_done.exists()
 
     # Remote worker writes full report and done marker -> wait-file syncs via .remote.json!
     r_rep.write_text("# Report\n\nDONE\n", encoding="utf-8")
-    r_done.write_text("DONE\n", encoding="utf-8")
     wf = subprocess.run(
         [str(BIN / "wait-file"), "--timeout", "10", str(l_done)],
-        capture_output=True, text=True, check=False,
+        env=local_env, capture_output=True, text=True, check=False,
     )
     assert wf.returncode == 0, wf.stderr
     assert l_rep.read_text(encoding="utf-8") == "# Report\n\nDONE\n"
@@ -193,6 +209,7 @@ elif "send" in args:
             str(fake_paseo),
             "--no-wait-post-ack",
         ],
+        env=local_env,
         capture_output=True,
         text=True,
         check=False,
