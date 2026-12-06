@@ -1541,6 +1541,9 @@ def sign_message(
     signed = res.get("signed")
     if not isinstance(signed, dict):
         raise SignError("signature", "signing core returned invalid envelope")
+    encoded_len = len((json.dumps(signed, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8"))
+    if encoded_len > MAX_STDIN_BYTES:
+        raise SignError("version", "signed envelope exceeds maximum allowed size")
     vreq = canonicalize_jcs({"raw_object": canonicalize_jcs(signed), "public_key": rec.public_key})
     vres = _run_node_core("verify", vreq)
     if vres.get("verified") is not True:

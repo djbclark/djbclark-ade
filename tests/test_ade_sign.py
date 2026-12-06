@@ -583,3 +583,21 @@ def test_cli_end_to_end_noclobber_keygen_and_roundtrip(tmp_path: Path) -> None:
         env=env,
     )
     assert r_big.returncode == 1 and json.loads(r_big.stdout)["failure_class"] == "version"
+
+    # Non-ASCII payload whose ensure_ascii=True signed output exceeds MAX_STDIN_BYTES is rejected at sign time.
+    r_expand = subprocess.run(
+        [
+            str(BIN_DIR / "ade-sign-message"),
+            "--key-id",
+            "cloud-cli-1",
+            "--private-key-file",
+            str(priv),
+            "--kind",
+            "live",
+        ],
+        input=json.dumps({"to": {"id": "lead:djbclark-ade"}, "payload": {"msg": "é" * 180000}}, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r_expand.returncode == 1 and json.loads(r_expand.stdout)["failure_class"] == "version"
