@@ -18,11 +18,11 @@ def _fake_completed(returncode: int = 0, stdout: str = "", stderr: str = "") -> 
     return subprocess.CompletedProcess(args=["fake"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
-def test_parse_ps_output_distinguishes_launcher_from_qemu_vm():
+def test_parse_ps_output_distinguishes_launcher_from_qemu_vm_and_handles_spaces():
     launcher_only = (
         "  123 /Applications/Try Omarchy.app/Contents/MacOS/omarchy-vm-helper\n"
         "  456 /bin/bash\n"
-        "  457 zsh -c echo /Applications/Try Omarchy.app/Contents/Resources/qemu/bin/qemu-system-aarch64\n"
+        "  457 /Applications/Try Omarchy.app/Contents/\n"
     )
     res = ato.parse_ps_output(launcher_only)
     assert res["launcher_running"] is True
@@ -32,8 +32,8 @@ def test_parse_ps_output_distinguishes_launcher_from_qemu_vm():
 
     with_qemu = (
         launcher_only
-        + "  789 /Applications/Try Omarchy.app/Contents/Resources/qemu/bin/qemu-system-aarch64 -accel hvf\n"
-        + "  999 /opt/homebrew/bin/qemu-system-aarch64 -M virt\n"
+        + "  789 /Volumes/External Drive/Applications/Try Omarchy.app/Contents/Resources/qemu/bin/qemu-system-aarch64\n"
+        + "  999 /opt/homebrew/bin/qemu-system-aarch64\n"
     )
     res2 = ato.parse_ps_output(with_qemu)
     assert res2["vm_running"] is True
@@ -41,7 +41,7 @@ def test_parse_ps_output_distinguishes_launcher_from_qemu_vm():
     assert res2["helper_pids"] == [123]
 
 
-def test_inspect_settings_reads_storage_location_and_ssh_port(tmp_path):
+def test_inspect_settings_reads_storage_location_and_skips_udp_forwards(tmp_path):
     support = tmp_path / "Try Omarchy"
     vm_dir = tmp_path / "custom-vm"
     support.mkdir()
@@ -56,8 +56,9 @@ def test_inspect_settings_reads_storage_location_and_ssh_port(tmp_path):
                 "settings": {
                     "networkMode": "nat",
                     "portForwards": [
-                        {"hostPort": 8080, "guestPort": 80, "enabled": True},
-                        {"hostPort": 2229, "guestPort": 22, "enabled": True},
+                        {"hostPort": 2221, "guestPort": 22, "protocol": "udp", "enabled": True},
+                        {"hostPort": 8080, "guestPort": 80, "protocol": "tcp", "enabled": True},
+                        {"hostPort": 2229, "guestPort": 22, "protocol": "tcp", "enabled": True},
                     ],
                 },
             }
@@ -71,51 +72,69 @@ def test_inspect_settings_reads_storage_location_and_ssh_port(tmp_path):
     assert info["note"] is None
 
 
-def test_inspect_settings_refuses_symlinks_and_oversized_files(tmp_path):
+def test_inspect_settings_refuses_symlinks_oversized_and_preserves_both_notes(tmp_path):
     support = tmp_path / "Try Omarchy"
     support.mkdir()
     secret = tmp_path / "secret.json"
     secret.write_text('{"storageRoot": "/etc"}')
     (support / "storage-location.json").symlink_to(secret)
-    info = ato.inspect_settings(support)
-    assert "symlink" in (info["note"] or "")
-
-    (support / "storage-location.json").unlink()
     (support / "settings.json").write_bytes(b"{" + b" " * (ato.MAX_SETTINGS_BYTES + 10) + b"}")
-    info2 = ato.inspect_settings(support)
-    assert "limit" in (info2["note"] or "")
+
+    info = ato.inspect_settings(support)
+    assert "storage-location.json: refused symlink" in (info["note"] or "")
+    assert "settings.json: exceeds" in (info["note"] or "")
+
+    sym_support = tmp_path / "sym-support"
+    sym_support.symlink_to(support)
+    info_sym = ato.inspect_settings(sym_support)
+    assert info_sym["support_dir_present"] is False
+    assert "refused symlink" in (info_sym["note"] or "")
 
 
-def test_probe_status_ready_with_real_loopback_listener(tmp_path):
+def test_probe_status_ready_with_real_loopback_listener_and_hardened_ssh(tmp_path):
     app = tmp_path / "Try Omarchy.app"
     app.mkdir()
     support = tmp_path / "support"
     support.mkdir()
-
-    def fake_runner(argv, **kwargs):
-        assert kwargs.get("shell") is not True
-        if argv[0].endswith("ps"):
-            return _fake_completed(
-                0,
-                stdout=(
-                    "101 /Applications/Try Omarchy.app/Contents/MacOS/omarchy-vm-helper\n"
-                    "102 /Applications/Try Omarchy.app/Contents/Resources/qemu-system-aarch64 -accel hvf\n"
-                ),
-            )
-        assert "BatchMode=yes" in argv
-        assert "StrictHostKeyChecking=yes" in argv
-        return _fake_completed(0)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         port = srv.getsockname()[1]
 
+        def fake_runner(argv, **kwargs):
+            assert kwargs.get("shell") is not True
+            if argv[0].endswith("ps"):
+                assert argv[1:] == ["-axo", "pid=,comm="]
+                return _fake_completed(
+                    0,
+                    stdout=(
+                        "101 /Applications/Try Omarchy.app/Contents/MacOS/omarchy-vm-helper\n"
+                        "102 /Applications/Try Omarchy.app/Contents/Resources/qemu-system-aarch64\n"
+                    ),
+                )
+            if "-G" in argv:
+                return _fake_completed(0, stdout=f"hostname 127.0.0.1\nport {port}\n")
+            for required in (
+                "-T",
+                "BatchMode=yes",
+                "StrictHostKeyChecking=yes",
+                "ClearAllForwardings=yes",
+                "ForwardAgent=no",
+                "ForwardX11=no",
+                "PermitLocalCommand=no",
+                "ControlMaster=no",
+                "ControlPath=none",
+            ):
+                assert required in argv
+            assert "-p" in argv and str(port) in argv
+            return _fake_completed(0)
+
         res = ato.probe_status(
             app_path=app,
             support_dir=support,
-            host="127.0.0.1",
-            port=port,
+            host=" 127.0.0.1 ",
+            port=None,
             timeout=1.0,
             ssh_check=True,
             ssh_target="omarchy",
@@ -125,9 +144,42 @@ def test_probe_status_ready_with_real_loopback_listener(tmp_path):
             ssh_bin="/usr/bin/ssh",
         )
         assert res["ready"] is True
+        assert res["host"] == "127.0.0.1"
+        assert res["port"] == port
         assert res["vm_running"] is True
         assert res["tcp_reachable"] is True
         assert res["ssh"]["ok"] is True
+
+
+def test_probe_status_non_default_app_path_and_ps_error_notes(tmp_path):
+    # Running VM even if /Applications/Try Omarchy.app is absent must not report "not installed" on READY.
+    res_alt = ato.probe_status(
+        app_path=tmp_path / "missing" / "Try Omarchy.app",
+        support_dir=tmp_path / "absent",
+        host="127.0.0.1",
+        port=2222,
+        platform_name="darwin",
+        runner=lambda argv, **kw: _fake_completed(
+            0,
+            stdout="202 /Users/me/Applications/Try Omarchy.app/Contents/Resources/qemu-system-aarch64\n",
+        ),
+        ps_bin="/bin/ps",
+        tcp_probe=lambda h, p, t: (True, "ok"),
+    )
+    assert res_alt["ready"] is True
+    assert "running and reachable" in res_alt["reason"]
+
+    # ps failure must surface in process_note and reason.
+    res_ps_fail = ato.probe_status(
+        app_path=tmp_path / "missing" / "Try Omarchy.app",
+        support_dir=tmp_path / "absent",
+        platform_name="darwin",
+        runner=lambda argv, **kw: _fake_completed(1, stderr="ps error"),
+        ps_bin="/bin/ps",
+    )
+    assert res_ps_fail["ready"] is False
+    assert res_ps_fail["process_note"] == "ps exited 1"
+    assert "ps exited 1" in res_ps_fail["reason"]
 
 
 def test_probe_status_non_darwin_and_closed_port_return_not_ready(tmp_path):
@@ -146,7 +198,7 @@ def test_probe_status_non_darwin_and_closed_port_return_not_ready(tmp_path):
         platform_name="darwin",
         runner=lambda argv, **kw: _fake_completed(
             0,
-            stdout="202 /Applications/Try Omarchy.app/Contents/Resources/qemu-system-aarch64 -accel hvf\n",
+            stdout="202 /Applications/Try Omarchy.app/Contents/Resources/qemu-system-aarch64\n",
         ),
         ps_bin="/bin/ps",
         tcp_probe=lambda h, p, t: (False, "Connection refused"),
@@ -156,22 +208,35 @@ def test_probe_status_non_darwin_and_closed_port_return_not_ready(tmp_path):
     assert res_closed["tcp_reachable"] is False
 
 
-def test_probe_ssh_classifies_host_key_and_rejects_option_injection():
+def test_probe_ssh_classifies_after_long_banner_and_enforces_loopback_on_target():
+    long_banner = ("Welcome to Omarchy banner line! " * 10) + "\nHost key verification failed.\n"
     res = ato.probe_ssh(
         host="127.0.0.1",
         port=2222,
         target="omarchy",
-        runner=lambda argv, **kw: _fake_completed(255, stderr="Host key verification failed.\n"),
+        runner=lambda argv, **kw: _fake_completed(255, stderr=long_banner),
         ssh_bin="/usr/bin/ssh",
     )
     assert res["ok"] is False
     assert res["status"] == "host-key-unknown"
 
+    with pytest.raises(ValueError, match="non-loopback"):
+        ato.probe_status(
+            ssh_check=True,
+            ssh_target="prod.example.com",
+            platform_name="darwin",
+            runner=lambda argv, **kw: _fake_completed(0, stdout="hostname 192.168.1.50\nport 22\n"),
+            ssh_bin="/usr/bin/ssh",
+        )
+
     with pytest.raises(ValueError, match="unsafe ssh target"):
         ato.validate_ssh_target("-oProxyCommand=id")
 
-    with pytest.raises(ValueError, match="non-loopback"):
-        ato.probe_status(host="192.168.1.50", platform_name="darwin")
+    with pytest.raises(ValueError, match="unsafe host"):
+        ato.validate_host("ssh://127.0.0.1")
+
+    assert "\x9b" not in ato._sanitize("a\x9bb\u202ec")
+    assert "\u202e" not in ato._sanitize("a\x9bb\u202ec")
 
 
 def test_cli_wrapper_refuses_non_loopback_with_exit_2():

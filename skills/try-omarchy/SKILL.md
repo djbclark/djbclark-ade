@@ -66,6 +66,6 @@ When running opportunistic tests inside a running Try Omarchy VM:
 ## E. Host coexistence on `bigmac`
 
 1. **No `bridge100` collision in default NAT mode:** Try Omarchy's default QEMU user-mode NAT (`10.0.2.2`) does **not** create a `vmnet` bridge, so it avoids the Apple `container` ↔ Tart `bridge100` collision ([`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) section C.2).
-2. **Bridged mode caveat:** Only one bridged VM can run at a time, and enabling Bridged mode disables `127.0.0.1` port forwards (SSH must then target the VM's LAN IP).
+2. **Bridged mode caveat:** Only one bridged VM can run at a time, and enabling Bridged mode disables `127.0.0.1` port forwards (probe or SSH must then target the VM's LAN IP via `--host <ip> --allow-non-loopback`).
 3. **Settings files:** Stored under `~/Library/Application Support/Try Omarchy/storage-location.json` and `<vm-folder>/settings.json` (`0600`). Agents may inspect them read-only via `bin/ade-try-omarchy-status`; never mutate them by hand while the app or VM is running.
 4. **Nested virtualization:** Opt-in (`OMARCHY_QEMU_GPU_NESTED_VIRT=1`, exposes `/dev/kvm` on macOS 26+ / M3+); off by default.

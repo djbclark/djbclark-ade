@@ -4,7 +4,7 @@ description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
   WarpBuild fallback, Forgejo CI, and confirming whether a run actually
   executed instead of failing silently. For local VMs and containers (Kiri,
-  Apple container, Tart, Orchard, or remote Hyades podman), route to
+  Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
 ---
 

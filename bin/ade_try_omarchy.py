@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import math
@@ -12,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -23,14 +25,22 @@ DEFAULT_TIMEOUT_S = 2.0
 MAX_TIMEOUT_S = 30.0
 MAX_SETTINGS_BYTES = 65_536
 
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]+$")
 
 ProcRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
+def _strip_controls(text: str) -> str:
+    """Replace C0/C1 control and Unicode Cf (bidi/format) characters with spaces."""
+    return "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch
+        for ch in text
+    ).strip()
+
+
 def _sanitize(text: str, limit: int = 160) -> str:
-    cleaned = _CTRL_RE.sub(" ", text).strip()
+    cleaned = _strip_controls(text)
     if len(cleaned) > limit:
         return cleaned[: limit - 3] + "..."
     return cleaned
@@ -39,6 +49,8 @@ def _sanitize(text: str, limit: int = 160) -> str:
 def is_loopback_host(host: str) -> bool:
     """True for localhost or a loopback IPv4/IPv6 literal."""
     stripped = host.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1]
     if not stripped:
         return False
     if stripped.lower() == "localhost":
@@ -47,6 +59,18 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(stripped).is_loopback
     except ValueError:
         return False
+
+
+def validate_host(host: str) -> str:
+    stripped = host.strip()
+    if (
+        not stripped
+        or stripped.startswith("-")
+        or "://" in stripped
+        or not _SAFE_HOST_RE.match(stripped)
+    ):
+        raise ValueError(f"unsafe host {host!r}")
+    return stripped
 
 
 def validate_port(port: Any) -> int:
@@ -66,29 +90,56 @@ def validate_timeout(timeout: Any) -> float:
 
 def validate_ssh_target(target: str) -> str:
     stripped = target.strip()
-    if not stripped or stripped.startswith("-") or not _SAFE_TARGET_RE.match(stripped):
+    if (
+        not stripped
+        or stripped.startswith("-")
+        or "://" in stripped
+        or not _SAFE_TARGET_RE.match(stripped)
+    ):
         raise ValueError(f"unsafe ssh target {target!r}")
     return stripped
 
 
-def _read_regular_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """Read a small regular non-symlink JSON object; never raises on missing/unreadable."""
+def _is_non_symlink_dir(path: Path) -> bool:
     try:
         st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _read_regular_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Open with O_NOFOLLOW|O_NONBLOCK, fstat regular+size, and read bounded bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "refused symlink"
         return None, f"unreadable ({exc.strerror or type(exc).__name__})"
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None, "refused non-regular file or symlink"
-    if st.st_size > MAX_SETTINGS_BYTES:
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "refused non-regular file"
+        if st.st_size > MAX_SETTINGS_BYTES:
+            return None, f"exceeds {MAX_SETTINGS_BYTES} byte limit"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # ownership transferred to fh
+            raw = fh.read(MAX_SETTINGS_BYTES + 1)
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or type(exc).__name__})"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > MAX_SETTINGS_BYTES:
         return None, f"exceeds {MAX_SETTINGS_BYTES} byte limit"
     try:
-        raw = path.read_bytes()
-        if len(raw) > MAX_SETTINGS_BYTES:
-            return None, f"exceeds {MAX_SETTINGS_BYTES} byte limit"
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"invalid JSON ({type(exc).__name__})"
     if not isinstance(data, dict):
         return None, "expected JSON object"
@@ -96,7 +147,7 @@ def _read_regular_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _extract_ssh_forward_port(settings_obj: dict[str, Any]) -> int | None:
-    """Best-effort read of an SSH port forward (guest 22) from Try Omarchy settings.json."""
+    """Best-effort read of a TCP SSH port forward (guest 22) from Try Omarchy settings.json."""
     body = settings_obj.get("settings")
     if not isinstance(body, dict):
         body = settings_obj
@@ -106,6 +157,9 @@ def _extract_ssh_forward_port(settings_obj: dict[str, Any]) -> int | None:
             continue
         for entry in items:
             if not isinstance(entry, dict):
+                continue
+            proto = entry.get("protocol", entry.get("proto"))
+            if isinstance(proto, str) and proto.strip() and proto.strip().lower() != "tcp":
                 continue
             guest = entry.get("guestPort", entry.get("guest_port", entry.get("guest")))
             host = entry.get("hostPort", entry.get("host_port", entry.get("host")))
@@ -119,20 +173,24 @@ def _extract_ssh_forward_port(settings_obj: dict[str, Any]) -> int | None:
 
 def inspect_settings(support_dir: Path = DEFAULT_SUPPORT_DIR) -> dict[str, Any]:
     """Read-only inspection of Try Omarchy's storage-location.json and settings.json."""
+    notes: list[str] = []
+    present = _is_non_symlink_dir(support_dir)
     info: dict[str, Any] = {
-        "support_dir_present": support_dir.is_dir(),
+        "support_dir_present": present,
         "storage_dir": None,
         "ssh_forward_port": None,
         "network_mode": None,
         "note": None,
     }
-    if not support_dir.is_dir():
+    if not present:
+        if support_dir.is_symlink():
+            info["note"] = "support_dir: refused symlink"
         return info
 
     storage_dir: Path | None = None
     loc_data, loc_err = _read_regular_json(support_dir / "storage-location.json")
     if loc_err:
-        info["note"] = f"storage-location.json: {loc_err}"
+        notes.append(f"storage-location.json: {loc_err}")
     elif isinstance(loc_data, dict):
         inner = loc_data.get("settings") if isinstance(loc_data.get("settings"), dict) else loc_data
         for key in ("storageRoot", "storage_root", "path", "folder"):
@@ -145,23 +203,29 @@ def inspect_settings(support_dir: Path = DEFAULT_SUPPORT_DIR) -> dict[str, Any]:
 
     if storage_dir is None:
         default_vm_dir = support_dir / "vm"
-        storage_dir = default_vm_dir if default_vm_dir.is_dir() else support_dir
+        storage_dir = default_vm_dir if _is_non_symlink_dir(default_vm_dir) else support_dir
 
-    info["storage_dir"] = str(storage_dir)
+    if storage_dir.is_symlink():
+        notes.append("storage_dir: refused symlink")
+        info["note"] = "; ".join(notes)
+        return info
+
+    info["storage_dir"] = _sanitize(str(storage_dir), 256)
     settings_data, settings_err = _read_regular_json(storage_dir / "settings.json")
     if settings_err:
-        info["note"] = f"settings.json: {settings_err}"
+        notes.append(f"settings.json: {settings_err}")
     elif isinstance(settings_data, dict):
         info["ssh_forward_port"] = _extract_ssh_forward_port(settings_data)
         body = settings_data.get("settings") if isinstance(settings_data.get("settings"), dict) else settings_data
         net = body.get("networkMode", body.get("network"))
         if isinstance(net, str) and net.strip():
             info["network_mode"] = _sanitize(net, 32)
+    info["note"] = "; ".join(notes) if notes else None
     return info
 
 
 def parse_ps_output(stdout: str, app_name: str = "Try Omarchy.app") -> dict[str, Any]:
-    """Classify Try Omarchy launcher vs running QEMU VM processes from `ps -axo pid=,args=`."""
+    """Classify Try Omarchy launcher vs running QEMU VM processes from `ps -axo pid=,comm=` (macOS)."""
     vm_pids: list[int] = []
     helper_pids: list[int] = []
     app_marker = f"/{app_name}/Contents/"
@@ -173,18 +237,14 @@ def parse_ps_output(stdout: str, app_name: str = "Try Omarchy.app") -> dict[str,
         if len(parts) < 2 or not parts[0].isdigit():
             continue
         pid = int(parts[0])
-        args = parts[1].strip()
-        # Require the executable path itself (start of args) to be inside the app bundle,
-        # never an unrelated shell or grep command that mentions the path in its arguments.
-        if app_marker not in args:
+        comm_path = parts[1].strip()
+        if not comm_path.startswith("/") or app_marker not in comm_path:
             continue
-        idx = args.find(app_marker)
-        prefix = args[:idx]
-        if not prefix.startswith("/") or any(ch in prefix for ch in (" ", "\t", "'", '"')):
+        idx = comm_path.find(app_marker)
+        tail = comm_path[idx + len(app_marker) :].strip()
+        if not tail:
             continue
-        tail = args[idx + len(app_marker) :]
-        exe_rel = tail.split(None, 1)[0]
-        exe_name = Path(exe_rel).name
+        exe_name = Path(tail).name
         if "qemu-system" in exe_name:
             vm_pids.append(pid)
         elif exe_name == "omarchy-vm-helper":
@@ -194,6 +254,7 @@ def parse_ps_output(stdout: str, app_name: str = "Try Omarchy.app") -> dict[str,
         "launcher_running": bool(helper_pids),
         "vm_pids": vm_pids,
         "helper_pids": helper_pids,
+        "note": None,
     }
 
 
@@ -205,7 +266,7 @@ def detect_vm_processes(
     ps_bin: str | None = None,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Inspect local process table without spawning shell or pgrep -f."""
+    """Inspect local process table on macOS via `ps -axo pid=,comm=` (full exec path, no args)."""
     plat = (platform_name or sys.platform).lower()
     if plat != "darwin":
         return {
@@ -218,7 +279,7 @@ def detect_vm_processes(
     exe = ps_bin or shutil.which("ps") or "/bin/ps"
     try:
         res = runner(
-            [exe, "-axo", "pid=,args="],
+            [exe, "-axo", "pid=,comm="],
             capture_output=True,
             text=True,
             check=False,
@@ -244,6 +305,47 @@ def detect_vm_processes(
     return parse_ps_output(res.stdout, app_name=app_name)
 
 
+def resolve_ssh_target_config(
+    target: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    runner: ProcRunner = subprocess.run,
+    ssh_bin: str | None = None,
+) -> tuple[str | None, int | None, str | None]:
+    """Resolve effective `(hostname, port, err)` for an SSH target via read-only `ssh -G`."""
+    safe_target = validate_ssh_target(target)
+    exe = ssh_bin or shutil.which("ssh")
+    if not exe:
+        return None, None, "ssh not found on PATH"
+    try:
+        res = runner(
+            [exe, "-G", "--", safe_target],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(timeout, 3.0),
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, None, f"ssh -G failed: {_sanitize(str(exc))}"
+    if res.returncode != 0:
+        return None, None, f"ssh -G exited {res.returncode}"
+    resolved_host: str | None = None
+    resolved_port: int | None = None
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, val = parts[0].lower(), parts[1].strip()
+        if key == "hostname" and resolved_host is None:
+            resolved_host = val
+        elif key == "port" and resolved_port is None and val.isdigit():
+            p = int(val)
+            if 1 <= p <= 65535:
+                resolved_port = p
+    return resolved_host, resolved_port, None
+
+
 def probe_tcp(host: str, port: int, timeout: float = DEFAULT_TIMEOUT_S) -> tuple[bool, str]:
     """Attempt a bounded TCP connect to verify the forwarded SSH port is listening."""
     try:
@@ -262,13 +364,16 @@ def probe_ssh(
     runner: ProcRunner = subprocess.run,
     ssh_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Run non-interactive SSH readiness check (`BatchMode=yes`, `StrictHostKeyChecking=yes`)."""
+    """Run hardened read-only SSH readiness check (`BatchMode=yes`, `StrictHostKeyChecking=yes`, no forwarding/mux)."""
+    safe_host = validate_host(host)
+    safe_port = validate_port(port)
     exe = ssh_bin or shutil.which("ssh")
     if not exe:
         return {"checked": True, "ok": False, "status": "ssh-missing", "detail": "ssh not found on PATH"}
     connect_timeout = max(1, int(math.ceil(timeout)))
     argv = [
         exe,
+        "-T",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -277,12 +382,26 @@ def probe_ssh(
         "StrictHostKeyChecking=yes",
         "-o",
         "NumberOfPasswordPrompts=0",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-p",
+        str(safe_port),
     ]
     if target is not None:
         safe_target = validate_ssh_target(target)
         argv.extend(["--", safe_target, "true"])
     else:
-        argv.extend(["-p", str(port), "--", host, "true"])
+        argv.extend(["--", safe_host, "true"])
     try:
         res = runner(
             argv,
@@ -299,15 +418,20 @@ def probe_ssh(
 
     if res.returncode == 0:
         return {"checked": True, "ok": True, "status": "ok", "detail": "ssh ready"}
-    err = _sanitize(res.stderr or res.stdout)
-    low = err.lower()
+    full_err = _strip_controls(res.stderr or res.stdout)
+    low = full_err.lower()
     if "host key verification failed" in low or "remote host identification has changed" in low:
         status = "host-key-unknown"
     elif "permission denied" in low:
         status = "auth-failed"
     else:
         status = "ssh-failed"
-    return {"checked": True, "ok": False, "status": status, "detail": err or f"ssh exited {res.returncode}"}
+    return {
+        "checked": True,
+        "ok": False,
+        "status": status,
+        "detail": _sanitize(full_err) or f"ssh exited {res.returncode}",
+    }
 
 
 def probe_status(
@@ -328,10 +452,23 @@ def probe_status(
 ) -> dict[str, Any]:
     """Return a structured read-only readiness snapshot for Try Omarchy."""
     timeout = validate_timeout(timeout)
+    host = validate_host(host)
     if not allow_non_loopback and not is_loopback_host(host):
         raise ValueError(f"refusing non-loopback host {host!r} without --allow-non-loopback")
+
+    resolved_target_port: int | None = None
     if ssh_target is not None:
         ssh_target = validate_ssh_target(ssh_target)
+        r_host, r_port, r_err = resolve_ssh_target_config(
+            ssh_target, timeout=timeout, runner=runner, ssh_bin=ssh_bin
+        )
+        if not allow_non_loopback:
+            if r_err or not r_host or not is_loopback_host(r_host):
+                raise ValueError(
+                    f"refusing ssh target {ssh_target!r} resolving to non-loopback host "
+                    f"{r_host!r} ({r_err or 'loopback required without --allow-non-loopback'})"
+                )
+        resolved_target_port = r_port
 
     plat = (platform_name or sys.platform).lower()
     installed = plat == "darwin" and app_path.is_dir()
@@ -343,7 +480,9 @@ def probe_status(
         "note": None,
     }
     effective_port = validate_port(
-        port if port is not None else (settings["ssh_forward_port"] or DEFAULT_PORT)
+        port
+        if port is not None
+        else (resolved_target_port or settings["ssh_forward_port"] or DEFAULT_PORT)
     )
     procs = detect_vm_processes(
         app_name=app_path.name,
@@ -378,16 +517,24 @@ def probe_status(
             }
 
     ready = bool(procs["vm_running"] and tcp_ok and (ssh_result["ok"] is True if ssh_check else True))
-    if not installed:
-        reason = "Try Omarchy.app not installed"
+    proc_note = procs.get("note")
+    if ready:
+        reason = f"Try Omarchy VM running and reachable on {host}:{effective_port}"
+    elif proc_note:
+        reason = f"process check failed ({proc_note})"
     elif not procs["vm_running"]:
-        reason = "launcher open, VM not running" if procs["launcher_running"] else "Try Omarchy VM not running"
+        if procs["launcher_running"]:
+            reason = "launcher open, VM not running"
+        elif not installed:
+            reason = "Try Omarchy.app not installed"
+        else:
+            reason = "Try Omarchy VM not running"
     elif not tcp_ok:
         reason = f"VM running, SSH port {host}:{effective_port} not reachable ({tcp_detail})"
     elif ssh_check and not ssh_result["ok"]:
         reason = f"SSH check failed ({ssh_result['status']}: {ssh_result['detail']})"
     else:
-        reason = f"Try Omarchy VM running and reachable on {host}:{effective_port}"
+        reason = f"Try Omarchy VM not ready on {host}:{effective_port}"
 
     return {
         "ready": ready,
@@ -398,6 +545,7 @@ def probe_status(
         "vm_running": procs["vm_running"],
         "launcher_running": procs["launcher_running"],
         "vm_pids": procs["vm_pids"],
+        "process_note": proc_note,
         "host": host,
         "port": effective_port,
         "tcp_reachable": tcp_ok,
@@ -410,7 +558,10 @@ def probe_status(
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ade-try-omarchy-status",
-        description="Read-only readiness probe for the Try Omarchy Linux VM (opportunistic testing).",
+        description=(
+            "Read-only readiness probe for the Try Omarchy Linux VM (opportunistic testing). "
+            "Exits 0 when running and reachable, 1 when not ready, 2 on invalid arguments."
+        ),
     )
     p.add_argument("--json", action="store_true", help="Emit JSON output.")
     p.add_argument("--host", default=DEFAULT_HOST, help=f"Loopback host to probe (default: {DEFAULT_HOST}).")
@@ -424,17 +575,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--allow-non-loopback",
         action="store_true",
-        help="Allow probing a non-loopback host (e.g., bridged VM IP).",
+        help="Allow probing a non-loopback host or SSH target (e.g., bridged VM IP).",
     )
     p.add_argument(
         "--ssh-check",
         action="store_true",
-        help="Also run non-interactive `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ... true`.",
+        help="Also run non-interactive hardened `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ... true`.",
     )
     p.add_argument(
         "--ssh-target",
         default=None,
-        help="SSH host alias or user@host for --ssh-check (e.g. `omarchy`).",
+        help="SSH host alias or user@host for --ssh-check (e.g. `omarchy`; loopback-checked via `ssh -G`).",
     )
     return p
 

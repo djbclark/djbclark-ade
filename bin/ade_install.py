@@ -2328,11 +2328,18 @@ def expand_argv(
     return out
 
 
-def linux_distro_family(os_release: Path = Path("/etc/os-release")) -> str | None:
-    """Return ``arch`` on Arch/Omarchy Linux hosts (from ``/etc/os-release``), else ``None``."""
-    try:
-        raw = os_release.read_text(encoding="utf-8", errors="replace")[:8192]
-    except OSError:
+def linux_distro_family(os_release: Path | None = None) -> str | None:
+    """Return ``arch`` on Arch/Omarchy Linux hosts (from ``/etc/os-release`` or ``/usr/lib/os-release``), else ``None``."""
+    candidates = [os_release] if os_release is not None else [Path("/etc/os-release"), Path("/usr/lib/os-release")]
+    raw = ""
+    for path in candidates:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(8192)
+            break
+        except OSError:
+            continue
+    if not raw:
         return None
     tokens: set[str] = set()
     for line in raw.splitlines():
