@@ -7,9 +7,10 @@ agents, and Paseo agents run them") plus implementation contract **§8**
 ("S9 signing prerequisite"). This page does not replace that section; it
 scopes what a first design PR may hold and what must wait.
 
-**Status:** design. No install profile, no inbound mailbox or relay, no
-Paseo provider or skill that starts a cloud agent, no routing-table row, no
-daemon pairing, and no message-signing private key. Build of any of those
+**Status:** local cloud-profile installer (`bin/ade-cloud-profile` and
+`just install --profile cloud`, §D4) is implemented; live routing, inbound
+mailbox/relay delivery, Paseo provider/skill dispatch, daemon pairing, and
+message-signing private keys remain out of scope here. Build of any of those
 waits on the prerequisites below and on operator headroom.
 
 ## A. What S9 is (cite)
@@ -100,8 +101,10 @@ live wiring.
 
 1. **No live wiring.** No mailbox poller, Tailscale relay, webhook, or
    Paseo plugin that delivers cloud → Mac messages.
-2. **No install.** No `just install --profile cloud`, no cloud setup-hook
-   recipe, no secrets or keys in a cloud image.
+2. **No secrets, keys, or host-level install.** `bin/ade-cloud-profile` /
+   `just install --profile cloud` (§D4) installs only the key-less local cloud
+   subset into `--target`; no cloud setup-hook recipe, no system-wide install,
+   no scheduled jobs, and no secrets or keys in a cloud image.
 3. **No routing.** No new `config/routing.toml` / effective-config service
    row that dispatches to a cloud agent as a Paseo provider; no change to
    `route_agent.py` Choice.dispatch for cloud beyond the existing
@@ -115,7 +118,7 @@ live wiring.
 7. **No claiming Carried #24.** Dynamic model/effort (queue #24) is a
    different item; do not fold it into S9 signing work.
 
-## D. Phased experiments (paper only — do not install or route)
+## D. Phased experiments (§D4 local profile installer implemented; live routing, mailbox delivery, and daemon pairing remain out of scope)
 
 Each phase is a **design / probe write-up**. Running it for real requires
 B1–B3 (and for content-bearing paths, B2 un-deferred or rewritten). Exit
@@ -158,7 +161,7 @@ criteria are what a later build PR must prove; this slice only names them.
 
 1. Implemented `bin/ade-cloud-profile` (`plan`, `install`, `verify`) and `just install --profile cloud` (defaults to `--dry-run`; `--yes` installs into `--target`, default `~/.local/share/ade-cloud`).
 2. Required core manifest: `AGENTS.md` (with atomic relative symlink `CLAUDE.md -> AGENTS.md`), read-only policy docs (`signed-agent-message.md`, `s9-cloud-paseo.md`, `code-review.md`, `dispatch-footer.md`), `bin/ade-template-check`, `bin/ade-cloud-relay` plus its complete gh-shim runtime closure (`libexec/agent-bin/gh`, `bin/ade-gh-guard`, `bin/adversary_marker.py`, `claude/hooks/adversary_marker_gate.py`), and the 11 cloud-safe canonical skills. Optional Phase-0 signing files (`lib/ade-sign/`, `bin/ade_sign.py`, `bin/ade-sign-message`, `bin/ade-verify-message`, `bin/ade-sign-keys`) install automatically when present and are enforced by `--require-signing`.
-3. Shared fail-closed preflight across `plan`, `--dry-run`, and `--yes` (walking original path components directly via `dir_fd` `O_NOFOLLOW|O_DIRECTORY` without `realpath()`): audits existing `--target` (including file/directory type conflicts, unmanaged files, and missing execute bits in `verify`), validates source bytes without symlink escape, rejects nested source directory symlinks, rejects non-UTF-8 binary content and unreadable trees, scans files against secret patterns (private-key PEM, NATS JWT blocks, 58-char NATS NKey seeds, API tokens), and refuses forbidden flags/basenames/directories (secrets, operator keys, `ade-sign-approval`/`ade-check-approval`, scheduled jobs, system installs, and Paseo daemon pairing). Standalone `verify` permits any secret-free UTF-8 file inside the 11 allowlisted skill directories (and checks exact manifest membership everywhere else), while `install`/`plan` against a `--root` additionally requires exact file-list equality against that checkout.
+3. Shared fail-closed preflight across `plan`, `--dry-run`, and `--yes` (walking original path components directly via `dir_fd` `O_NOFOLLOW|O_DIRECTORY` without `realpath()`): rejects forbidden destination components (including `--target`'s own name) before `--yes` can create them, audits existing `--target` (including file/directory type conflicts, unmanaged files, and missing execute bits in `verify`), requires a regular `SKILL.md` for all 11 canonical cloud-safe skills, validates source bytes without symlink escape, rejects nested source directory symlinks, rejects non-UTF-8 binary content and unreadable trees, scans files against secret patterns (private-key PEM, NATS JWT blocks, 58-char NATS NKey seeds, API tokens), and refuses forbidden flags/basenames/directories (secrets, operator keys, `ade-sign-approval`/`ade-check-approval`, scheduled jobs, system installs, and Paseo daemon pairing). Standalone `verify` requires the 11 canonical `SKILL.md` entrypoints and permits safe UTF-8 supplemental files inside those skill directories (checking exact manifest membership everywhere else), while `install`/`plan` against a `--root` checks existing target files against that checkout's source-derived install set.
 
 ### D5. Phase 4 — Daemon pairing experiment (gated, optional)
 

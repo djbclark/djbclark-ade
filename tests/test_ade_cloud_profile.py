@@ -51,7 +51,21 @@ def _make_fixture_repo(tmp_path: Path, *, include_signing: bool = True) -> Path:
         (root / "lib" / "ade-sign" / "cli.js").write_text("#!/usr/bin/env node\n", encoding="utf-8")
         for name in ("ade_sign.py", "ade-sign-message", "ade-verify-message", "ade-sign-keys"):
             (root / "bin" / name).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    for skill in ("eli5", "graft", "research", "paseo-fleet-transfer", "rollout"):
+    for skill in (
+        "arxiv-search",
+        "baton",
+        "cspaper-review",
+        "eli5",
+        "graft",
+        "loose",
+        "macroscope-review",
+        "research",
+        "security-review-prompt",
+        "session-handoff",
+        "steps",
+        "paseo-fleet-transfer",
+        "rollout",
+    ):
         sd = root / "skills" / skill
         sd.mkdir(parents=True)
         (sd / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
@@ -238,9 +252,22 @@ def test_real_repo_install_verifies_core_and_installed_gh_shim_enforces_guard(tm
         check=False,
         timeout=30,
     )
-    assert r_block.returncode != 0, f"expected shim block, got rc=0 stdout={r_block.stdout} stderr={r_block.stderr}"
+    assert r_block.returncode == 4, f"expected shim refusal rc=4, got rc={r_block.returncode} stdout={r_block.stdout} stderr={r_block.stderr}"
+    assert "adversary" in (r_block.stderr or "").lower()
     assert "unguarded" not in (r_block.stderr or "").lower()
     assert not fake_log.exists(), "blocked command must never reach real gh"
+
+    # A clean guarded write MUST pass the marker gate and reach the fake gh.
+    r_clean_write = subprocess.run(
+        [str(target / "libexec" / "agent-bin" / "gh"), "pr", "comment", "1", "--body", "plain status note"],
+        capture_output=True,
+        text=True,
+        env=shim_env,
+        check=False,
+        timeout=30,
+    )
+    assert r_clean_write.returncode == 0, r_clean_write.stderr
+    assert "pr comment 1 --body plain status note" in fake_log.read_text(encoding="utf-8")
 
     r_pass = subprocess.run(
         [str(target / "libexec" / "agent-bin" / "gh"), "pr", "view", "1"],
@@ -251,15 +278,72 @@ def test_real_repo_install_verifies_core_and_installed_gh_shim_enforces_guard(tm
         timeout=30,
     )
     assert r_pass.returncode == 0, r_pass.stderr
-    assert fake_log.read_text(encoding="utf-8").strip() == "pr view 1"
+    assert "pr view 1" in fake_log.read_text(encoding="utf-8")
 
-    # Running the installed gh shim must NOT pollute target with __pycache__ bytecode:
+    # Invoking the installed ade-cloud-relay must NOT write __pycache__ into the profile either.
+    r_relay_help = subprocess.run(
+        [str(target / "bin" / "ade-cloud-relay"), "--help"],
+        capture_output=True,
+        text=True,
+        env=shim_env,
+        check=False,
+        timeout=30,
+    )
+    assert r_relay_help.returncode == 0, r_relay_help.stderr
+
+    # Running the installed gh shim and relay must NOT pollute target with __pycache__ bytecode:
     # both standalone verify and reinstall --dry-run must still succeed cleanly afterward.
     assert not (target / "claude" / "hooks" / "__pycache__").exists()
+    assert not (target / "bin" / "__pycache__").exists()
     r_v_after = _run("verify", "--target", str(target), "--json")
     assert r_v_after.returncode == 0, r_v_after.stdout
     r_re_dry = _run("install", "--root", str(REPO), "--target", str(target), "--dry-run", "--json")
     assert r_re_dry.returncode == 0, r_re_dry.stdout
+
+
+def test_canonical_skill_entrypoints_required_and_forbidden_target_destination_rejected(tmp_path: Path) -> None:
+    root = _make_fixture_repo(tmp_path, include_signing=False)
+    target = tmp_path / "good-target"
+
+    # Empty canonical skill directory (missing SKILL.md) must be rejected in source preflight.
+    (root / "skills" / "steps" / "SKILL.md").unlink()
+    r_missing = _run("install", "--root", str(root), "--target", str(target), "--yes", "--json")
+    assert r_missing.returncode == 2
+    assert "steps" in json.loads(r_missing.stdout)["error"]
+    assert not target.exists()
+
+    # Restore SKILL.md, install cleanly, then remove SKILL.md from installed target -> verify must fail.
+    (root / "skills" / "steps" / "SKILL.md").write_text("# steps\n", encoding="utf-8")
+    r_ok = _run("install", "--root", str(root), "--target", str(target), "--yes", "--json")
+    assert r_ok.returncode == 0, r_ok.stderr
+    (target / "skills" / "steps" / "SKILL.md").unlink()
+    r_ver = _run("verify", "--target", str(target), "--json")
+    assert r_ver.returncode == 1
+    assert any("skills/steps/SKILL.md" in f for f in json.loads(r_ver.stdout)["findings"])
+
+    # Forbidden destination path component (including target's own name) must be refused before creation.
+    for bad_target in (tmp_path / ".paseo", tmp_path / "LaunchAgents" / "ade-cloud"):
+        r_forb = _run("install", "--root", str(root), "--target", str(bad_target), "--yes", "--json")
+        assert r_forb.returncode == 2, f"{bad_target}: {r_forb.stdout}"
+        assert not bad_target.exists()
+
+
+def test_filesystem_io_error_during_apply_returns_structured_json(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses directory write mode checks")
+    root = _make_fixture_repo(tmp_path, include_signing=False)
+    target = tmp_path / "ro-subdir-target"
+    (target / "docs").mkdir(parents=True)
+    os.chmod(target / "docs", 0o555)
+    try:
+        r = _run("install", "--root", str(root), "--target", str(target), "--yes", "--json")
+        assert r.returncode == 1
+        data = json.loads(r.stdout)
+        assert data["ok"] is False
+        assert data.get("partial_write_possible") is True
+        assert "filesystem error" in data["error"]
+    finally:
+        os.chmod(target / "docs", 0o755)
 
 
 def test_just_install_profile_cloud_empty_and_duplicate_selectors(tmp_path: Path) -> None:

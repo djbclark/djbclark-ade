@@ -203,6 +203,21 @@ def refuse_forbidden_argv(argv: list[str]) -> None:
                 raise ProfileRefusal(f"unsupported profile {val!r}; only 'cloud' is supported")
 
 
+def _check_target_destination(target: Path) -> None:
+    """Reject destinations whose own path components name forbidden directories, basenames, or suffixes."""
+    if ".." in target.parts:
+        raise ProfileRefusal(f"refusing --target containing '..' traversal: {target}")
+    abs_p = Path(os.path.abspath(str(target)))
+    for part in abs_p.parts[1:]:
+        low = part.lower()
+        if low in FORBIDDEN_DIRNAMES:
+            raise ProfileRefusal(f"refusing forbidden destination directory component: {part}")
+        if part in FORBIDDEN_BASENAMES or low in FORBIDDEN_BASENAMES:
+            raise ProfileRefusal(f"refusing forbidden destination basename: {part}")
+        if low.startswith(".env") or low.endswith(FORBIDDEN_SUFFIXES):
+            raise ProfileRefusal(f"refusing forbidden destination path component: {part}")
+
+
 def _open_trusted_path_fd(
     path: Path,
     label: str,
@@ -279,7 +294,7 @@ def _open_trusted_path_fd(
             os.close(cur_fd)
             cur_fd = nxt
         return cur_fd, abs_p
-    except Exception:
+    except BaseException:
         os.close(cur_fd)
         raise
 
@@ -534,6 +549,7 @@ def collect_and_stage(
     require_signing: bool = False,
 ) -> tuple[dict[str, Any], list[tuple[str, bytes, bool]]]:
     """Preflight --root and existing --target and stage validated source byte snapshots (shared by plan/dry-run/install)."""
+    _check_target_destination(target)
     root_fd, abs_root = _open_trusted_path_fd(root, "--root", create=False, allow_missing=False)
     assert root_fd is not None
     try:
@@ -615,7 +631,7 @@ def collect_and_stage(
                     continue
                 except OSError as exc:
                     raise ProfileRefusal(f"refusing unsafe source skill directory skills/{skill}: {exc.strerror}") from exc
-                present_skills.append(skill)
+                seen_in_skill: set[str] = set()
                 try:
                     def on_sym(rel: Path, _lt: str) -> None:
                         raise ProfileRefusal(f"refusing symlink in source skill: {rel.as_posix()}")
@@ -626,7 +642,7 @@ def collect_and_stage(
                             raise ProfileRefusal(forb)
                         return True
 
-                    def on_f(_pfd: int, _nm: str, rel: Path, _st: os.stat_result) -> None:
+                    def on_f(_pfd: int, _nm: str, rel: Path, _st: os.stat_result, _seen: set[str] = seen_in_skill) -> None:
                         rel_posix = rel.as_posix()
                         forb = _forbidden_path_reason(rel)
                         if forb:
@@ -635,6 +651,7 @@ def collect_and_stage(
                         hit = scan_secret_bytes(data, rel_posix)
                         if hit:
                             raise ProfileRefusal(f"refusing unsafe source file: {hit}")
+                        _seen.add(rel_posix)
                         skill_files.append(rel_posix)
                         staged.append((rel_posix, data, False))
 
@@ -651,9 +668,17 @@ def collect_and_stage(
                     )
                 finally:
                     os.close(s_fd)
+                if f"skills/{skill}/SKILL.md" not in seen_in_skill:
+                    missing_skills.append(skill)
+                else:
+                    present_skills.append(skill)
         finally:
             if skills_root_fd >= 0:
                 os.close(skills_root_fd)
+        if missing_skills:
+            raise ProfileRefusal(
+                f"missing required cloud-safe canonical skill SKILL.md in --root: {', '.join(missing_skills)}"
+            )
     finally:
         os.close(root_fd)
 
@@ -708,6 +733,7 @@ def _atomic_write_rel_fd(target_fd: int, rel: str, data: bytes, *, executable: b
         mode = 0o755 if executable else 0o644
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(tmp_name, flags, mode, dir_fd=parent_fd)
+        replaced = False
         try:
             os.chmod(fd, mode)
             with os.fdopen(fd, "wb") as fh:
@@ -716,13 +742,15 @@ def _atomic_write_rel_fd(target_fd: int, rel: str, data: bytes, *, executable: b
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_name, rel_p.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        except Exception:
+            replaced = True
+        except BaseException:
             if fd >= 0:
                 os.close(fd)
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
             raise
     finally:
         os.close(parent_fd)
@@ -737,13 +765,16 @@ def _atomic_symlink_fd(target_fd: int, link_name: str, link_target: str) -> None
         pass
     tmp_name = f".{link_name}.{secrets.token_hex(6)}.tmp"
     os.symlink(link_target, tmp_name, dir_fd=target_fd)
+    replaced = False
     try:
         os.replace(tmp_name, link_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
-    except Exception:
-        try:
-            os.unlink(tmp_name, dir_fd=target_fd)
-        except OSError:
-            pass
+        replaced = True
+    except BaseException:
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=target_fd)
+            except OSError:
+                pass
         raise
 
 
@@ -773,11 +804,13 @@ def install_profile(root: Path, target: Path, *, dry_run: bool = True, require_s
 def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
     """Audit an installed cloud profile directory via dir_fd traversal (manifest, exec bits, UTF-8, secrets).
 
-    Note: standalone verify permits any UTF-8 secret-free descendant file under the 11 allowlisted
-    skill directories (and checks exact file membership everywhere else), while install/plan against
-    a specific --root additionally verifies exact file-list equality against that checkout.
+    Note: standalone verify requires regular SKILL.md entrypoints for all 11 canonical cloud-safe skills
+    and permits safe UTF-8 supplemental files inside those skill directories (checking exact manifest
+    membership everywhere else), while install/plan against a specific --root checks existing target
+    files against that checkout's source-derived install set.
     """
     try:
+        _check_target_destination(target)
         target_fd, abs_target = _open_trusted_path_fd(target, "--target", create=False, allow_missing=False)
         assert target_fd is not None
     except ProfileRefusal as exc:
@@ -789,7 +822,8 @@ def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
         except ProfileRefusal as exc:
             return False, {"ok": False, "profile": "cloud", "target": str(abs_target), "findings": [str(exc)]}
 
-        for req in REQUIRED_FILES:
+        required_entries = [*REQUIRED_FILES, *(f"skills/{skill}/SKILL.md" for skill in CLOUD_SAFE_SKILLS)]
+        for req in required_entries:
             rel_p = Path(req)
             try:
                 pfd = _open_sub_dir_fd(target_fd, rel_p.parent.parts, create=False, label=req)
@@ -893,6 +927,19 @@ def main(argv: list[str] | None = None) -> int:
     except ProfileRefusal as exc:
         _emit({"ok": False, "error": str(exc)}, a.json)
         return EXIT_REFUSED
+    except OSError as exc:
+        if a.cmd == "install" and a.yes:
+            _emit(
+                {
+                    "ok": False,
+                    "error": f"filesystem error during apply (files may already have been written): {exc}",
+                    "partial_write_possible": True,
+                },
+                a.json,
+            )
+        else:
+            _emit({"ok": False, "error": f"filesystem error: {exc}"}, a.json)
+        return EXIT_FAIL
 
 
 if __name__ == "__main__":
