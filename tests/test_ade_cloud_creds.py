@@ -1171,6 +1171,131 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
     assert "signature" in json.loads(r_tamper.stdout)["error"]
     assert not ovf_out.exists()
 
+    # A truncated empty (0-byte) overflow seal on disk MUST fail closed (never bypassed as absent).
+    seal_path.write_bytes(b"")
+    os.chmod(seal_path, 0o600)
+    r_empty_seal = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_path), "--user-pub", u_ovf,
+        "--out-jwt", str(ovf_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(ovf_state),
+    )
+    assert r_empty_seal.returncode == 1
+    assert not ovf_out.exists()
+
+    # Positive delayed recovery after policy compaction: an oversized claim caused by bulky policy
+    # metadata (nats.description) triggers an overflow seal; after wall clock advances past the
+    # original cutoff, supplying a newer compacted signed claim with the exact sealed revocations
+    # publishes cleanly, updates state, and removes the overflow seal.
+    import time as _time
+
+    cmp_state = tmp_path / "cmp_state.json"
+    cmp_creds = tmp_path / "cmp.creds"
+    r_cm = _run(
+        "mint", "--session-id", "sess_cmp_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(cmp_creds), "--seed-file", str(seed_file), "--state-file", str(cmp_state),
+    )
+    assert r_cm.returncode == 0
+    u_cmp = json.loads(r_cm.stdout)["user_pub"]
+    cmp_out = tmp_path / "cmp_out.jwt"
+
+    cmp_builder = """
+    import fs from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    const { encodeJwt, generateKeyPair } = await import(pathToFileURL(process.env.NKEYS_JS).href);
+    const baseJwt = fs.readFileSync(process.env.CLOUD_JWT, 'utf8').trim();
+    const opSeed = fs.readFileSync(process.env.OP_SEED_FILE, 'utf8').trim();
+    const baseClaims = JSON.parse(Buffer.from(baseJwt.split('.')[1], 'base64url').toString('utf8'));
+    const uCmp = process.env.U_CMP;
+    const uExtra = generateKeyPair('user').publicKey;
+    const revPend = { [uCmp]: baseClaims.iat + 5 };
+    for (let i = 0; i < 400; i++) {
+      revPend[generateKeyPair('user').publicKey] = baseClaims.iat + 5;
+    }
+    const revSup = { [uExtra]: baseClaims.iat + 15 };
+    const cPend = { ...baseClaims, iat: baseClaims.iat + 5, nats: { ...baseClaims.nats, revocations: revPend } };
+    const cBulky = {
+      ...baseClaims,
+      iat: baseClaims.iat + 15,
+      nats: { ...baseClaims.nats, description: 'D'.repeat(72 * 1024), revocations: revSup },
+    };
+    const cCompact = {
+      ...baseClaims,
+      iat: baseClaims.iat + 25,
+      nats: { ...baseClaims.nats, description: 'compacted', revocations: revSup },
+    };
+    const jwtPend = encodeJwt(cPend, opSeed, 'operator').jwt;
+    const jwtBulky = encodeJwt(cBulky, opSeed, 'operator').jwt;
+    const jwtCompact = encodeJwt(cCompact, opSeed, 'operator').jwt;
+    process.stdout.write(JSON.stringify({
+      jwtPend, jwtBulky, jwtCompact, uExtra, iatPend: cPend.iat, revPend,
+      bytesPend: Buffer.byteLength(jwtPend) + 1,
+      bytesBulky: Buffer.byteLength(jwtBulky) + 1,
+      bytesCompact: Buffer.byteLength(jwtCompact) + 1,
+    }));
+    """
+    r_cb = subprocess.run(
+        [node, "--input-type=module", "-e", cmp_builder],
+        capture_output=True, text=True, check=True, timeout=30,
+        env={
+            **os.environ,
+            "NKEYS_JS": str(nkeys_js),
+            "CLOUD_JWT": str(cloud_jwt_path),
+            "OP_SEED_FILE": str(op_seed_file),
+            "U_CMP": u_cmp,
+        },
+    )
+    cb = json.loads(r_cb.stdout)
+    assert cb["bytesPend"] < 128 * 1024
+    assert cb["bytesBulky"] < 128 * 1024
+    assert cb["bytesCompact"] < 128 * 1024
+
+    bulky_path = tmp_path / "bulky_sup.jwt"
+    bulky_path.write_text(cb["jwtBulky"] + "\n", encoding="utf-8")
+    compact_path = tmp_path / "compact_sup.jwt"
+    compact_path.write_text(cb["jwtCompact"] + "\n", encoding="utf-8")
+
+    st_cmp = json.loads(cmp_state.read_text(encoding="utf-8"))
+    st_cmp["accounts"][init["cloud_account_pub"]] = {
+        "last_iat": cb["iatPend"],
+        "revocations": cb["revPend"],
+        "pending_revoke": {
+            "user_pub": u_cmp,
+            "out_jwt_path": str(cmp_out.resolve()),
+            "jwt": cb["jwtPend"],
+            "iat": cb["iatPend"],
+            "revoked_at": cb["iatPend"],
+        },
+    }
+    st_cmp["sessions"]["sess_cmp_0001"]["revocation_pending"] = True
+    cmp_state.write_text(json.dumps(st_cmp), encoding="utf-8")
+    os.chmod(cmp_state, 0o600)
+
+    r_bulky = _run(
+        "revoke", "--account-jwt-file", str(bulky_path), "--user-pub", u_cmp,
+        "--out-jwt", str(cmp_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(cmp_state),
+    )
+    assert r_bulky.returncode == 1
+    assert "overflow seal" in json.loads(r_bulky.stdout)["error"]
+    cmp_seal = cmp_state.parent / f".{cmp_state.name}.{init['cloud_account_pub']}.overflow-seal.json"
+    assert cmp_seal.exists()
+    assert not cmp_out.exists()
+
+    # Wait >1s so wall-clock cutoff advances past the sealed revoked_at before retrying with the compacted claim.
+    _time.sleep(1.1)
+    r_compact = _run(
+        "revoke", "--account-jwt-file", str(compact_path), "--user-pub", u_cmp,
+        "--out-jwt", str(cmp_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(cmp_state),
+    )
+    assert r_compact.returncode == 0, f"stdout={r_compact.stdout} stderr={r_compact.stderr}"
+    assert cmp_out.exists()
+    assert not cmp_seal.exists()
+    recovered_claims = _decode_jwt_claims(cmp_out.read_text(encoding="utf-8"))
+    assert recovered_claims["nats"]["description"] == "compacted"
+    assert u_cmp in recovered_claims["nats"]["revocations"]
+    assert cb["uExtra"] in recovered_claims["nats"]["revocations"]
+
     # Bridge stdin cap error reports the configured 4 MiB byte limit (not hardcoded 1 MiB).
     r_stdin = subprocess.run(
         [node, str(BRIDGE_JS), "verify-user"],
