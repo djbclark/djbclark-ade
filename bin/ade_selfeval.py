@@ -16,12 +16,15 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -41,6 +44,10 @@ INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
 PERMIT_MIN = 5                     # same kept-pending kind, within the window
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
+CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
+CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
+SIGN_FAIL_MIN = 3                  # same item-24 verification op failed (`ok=0`), within the window
+SQLITE_ROW_LIMIT = 5000            # cap SQLite rows scanned per source (bounded memory)
 
 EXIT_OK, EXIT_REPORTED, EXIT_USAGE, EXIT_SOURCE = 0, 1, 2, 3
 
@@ -53,6 +60,7 @@ SCRUBBERS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])S[AOU][A-Z2-7]{56}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}"),
     re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE|PUBLIC KEY|SIGNATURE)[A-Z ]*-----"),
 )
@@ -201,7 +209,82 @@ class Records:
     guard: list[dict] = field(default_factory=list)           # load-watch guard.jsonl rows (inventoried, read, no detector yet)
     permits: list[dict] = field(default_factory=list)         # approval-window permits.jsonl rows
     ghwrites: list[dict] = field(default_factory=list)        # gh-audit writes.jsonl rows
+    cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
+    sign_audits: list[dict] = field(default_factory=list)     # {id, ts, op} where ok=0
     statuses: list[SourceStatus] = field(default_factory=list)
+
+
+def read_sqlite_readonly(
+    name: str,
+    path: Path,
+    query: str,
+    params: tuple[Any, ...],
+    statuses: list[SourceStatus],
+) -> list[tuple[Any, ...]]:
+    """Read metadata rows from a local SQLite DB strictly read-only (`mode=ro`, `PRAGMA query_only=ON`).
+    Refuses symlinks and non-regular files; missing DB is `absent`; corrupt/unreadable DB is `unreadable`."""
+    st = SourceStatus(name, str(path))
+    statuses.append(st)
+    try:
+        lstat = os.lstat(path)
+    except FileNotFoundError:
+        st.state = "absent"
+        return []
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    if stat.S_ISLNK(lstat.st_mode) or not stat.S_ISREG(lstat.st_mode):
+        st.state, st.detail = "unreadable", "not a regular file"
+        return []
+    uri = f"file:{urllib.parse.quote(str(path), safe='/')}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only = ON")
+        cur = conn.execute(query, params)
+        return list(cur.fetchall())
+    except (sqlite3.Error, OSError) as exc:
+        st.state, st.detail = "unreadable", type(exc).__name__
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def collect_cloud_inbox(home: Path, statuses: list[SourceStatus]) -> list[dict]:
+    """Unacknowledged S9 cloud inbox metadata rows (never reads `payload_json` or untrusted text)."""
+    db = home / ".local/state/djbclark-ade/cloud-inbox/inbox.db"
+    rows = read_sqlite_readonly(
+        "cloud-inbox",
+        db,
+        "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
+        "WHERE acked_at IS NULL ORDER BY received_at DESC LIMIT ?",
+        (SQLITE_ROW_LIMIT,),
+        statuses,
+    )
+    out: list[dict] = []
+    for inbox_id, received_at, transport in rows:
+        out.append({"inbox_id": inbox_id, "received_at": received_at, "transport": transport})
+    return out
+
+
+def collect_sign_audits(home: Path, statuses: list[SourceStatus]) -> list[dict]:
+    """Failed item-24 verification/approval audit rows (`ok = 0`) from replay.sqlite."""
+    db = home / ".local/state/djbclark-ade/sign-replay/replay.sqlite"
+    rows = read_sqlite_readonly(
+        "sign-replay-audit",
+        db,
+        "SELECT id, ts, op FROM audit_events WHERE ok = 0 ORDER BY id DESC LIMIT ?",
+        (SQLITE_ROW_LIMIT,),
+        statuses,
+    )
+    out: list[dict] = []
+    for row_id, ts, op in rows:
+        out.append({"id": row_id, "ts": ts, "op": op})
+    return out
 
 
 def default_scan_stalls(home: Path, now: float) -> list[Any]:
@@ -297,6 +380,8 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     ade = home / ".local/state/djbclark-ade"
     rec.permits = read_jsonl("approval-window-permits", ade / "approval-window/permits.jsonl", st)
     rec.ghwrites = read_jsonl("gh-audit-writes", ade / "gh-audit/writes.jsonl", st)
+    rec.cloud_inbox = collect_cloud_inbox(home, st)
+    rec.sign_audits = collect_sign_audits(home, st)
     return rec
 
 
@@ -413,6 +498,51 @@ def detect_gh_write_failed_repeat(records: Records, now: float, window_s: float 
     return [ev for grp in _group(items).values() if len(grp) >= GHFAIL_MIN for ev in grp]
 
 
+def detect_cloud_inbox_unacked(records: Records, now: float) -> list[Evidence]:
+    """An unacknowledged S9 cloud inbox message aged CLOUD_UNACKED_MIN_AGE_S..CLOUD_UNACKED_MAX_AGE_S -> `cloud-inbox-unacked`."""
+    out: list[Evidence] = []
+    for r in records.cloud_inbox:
+        iid = r.get("inbox_id")
+        rec_at = r.get("received_at")
+        if (
+            not isinstance(iid, str)
+            or not SAFE_ID_RE.fullmatch(iid)
+            or not isinstance(rec_at, (int, float))
+            or isinstance(rec_at, bool)
+        ):
+            continue
+        t = float(rec_at)
+        if not math.isfinite(t) or t > now + SKEW_S:
+            continue
+        age = now - t
+        if CLOUD_UNACKED_MIN_AGE_S <= age <= CLOUD_UNACKED_MAX_AGE_S:
+            transport = safe_token(r.get("transport", "unknown"), 24)
+            out.append(Evidence("cloud-inbox-unacked", f"cloud-inbox:{iid}", t,
+                                f"cloud-inbox-unacked id={iid} transport={transport}"))
+    return out
+
+
+def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """>= SIGN_FAIL_MIN failed item-24 verification/approval audit events (`ok=0`) of the same `op` in window -> `sign-verify-failed:<op>`."""
+    items = []
+    for r in records.sign_audits:
+        t = parse_time(r.get("ts"))
+        row_id = r.get("id")
+        if (
+            t is None
+            or now - t > window_s
+            or t > now + SKEW_S
+            or not isinstance(row_id, int)
+            or isinstance(row_id, bool)
+            or row_id < 0
+        ):
+            continue
+        op = safe_token(r.get("op", "unknown"), 32)
+        items.append((op, Evidence(f"sign-verify-failed:{op}", f"sign-audit:{row_id}", t,
+                                   f"sign-verify-failed id={row_id} op={op}")))
+    return [ev for grp in _group(items).values() if len(grp) >= SIGN_FAIL_MIN for ev in grp]
+
+
 DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("stall-repeat", detect_stall_repeat),
     ("blocked-repeat", detect_blocked_repeat),
@@ -420,8 +550,10 @@ DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("incident-lingers", detect_incident_lingers),
     ("permit-kept-repeat", detect_permit_kept_repeat),
     ("gh-write-failed-repeat", detect_gh_write_failed_repeat),
+    ("cloud-inbox-unacked", detect_cloud_inbox_unacked),
+    ("sign-verify-failed-repeat", detect_sign_verify_failed_repeat),
 )
-WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat"}     # take --since; the others have their own fixed windows
+WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat", "sign-verify-failed-repeat"}     # take --since; the others have their own fixed windows
 
 
 def run_detectors(records: Records, now: float, window_s: float) -> list[Evidence]:

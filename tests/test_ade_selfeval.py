@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -637,3 +638,107 @@ def test_the_wrapper_writes_no_bytecode_in_a_dry_run_or_a_real_run(tmp_path, w):
                            capture_output=True, text=True, check=False)
         assert r.returncode in (0, 1), r.stderr
         assert not (bindir / "__pycache__").exists(), flags
+
+
+# ---------------------------------------------------------------- S9 cloud inbox & sign replay audit detectors
+
+def _make_cloud_inbox_db(path: Path, rows: list[tuple[str, int, str, int | None, str]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "CREATE TABLE cloud_inbox_messages ("
+            "inbox_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, transport TEXT NOT NULL, "
+            "acked_at INTEGER, payload_json TEXT NOT NULL)"
+        )
+        conn.executemany(
+            "INSERT INTO cloud_inbox_messages (inbox_id, received_at, transport, acked_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def _make_sign_replay_db(path: Path, rows: list[tuple[int, str, str, int]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "CREATE TABLE audit_events ("
+            "id INTEGER PRIMARY KEY, ts TEXT NOT NULL, op TEXT NOT NULL, ok INTEGER NOT NULL)"
+        )
+        conn.executemany("INSERT INTO audit_events (id, ts, op, ok) VALUES (?, ?, ?, ?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def test_cloud_inbox_unacked_fires_only_in_age_window_and_never_reads_payload(w, capsys):
+    db = w.ade / "cloud-inbox/inbox.db"
+    secret_payload = json.dumps({"body": f"SECRET {TOKEN_GH} SU" + "A" * 56})
+    _make_cloud_inbox_db(
+        db,
+        [
+            ("a1b2c3d4e5f60718293a4b5c", int(NOW - 3 * H), "nats-wss", None, secret_payload),
+            ("b2c3d4e5f60718293a4b5c6d", int(NOW - 0.5 * H), "nats-wss", None, secret_payload),       # too fresh
+            ("c3d4e5f60718293a4b5c6d7e", int(NOW - 3 * H), "github-relay", int(NOW - H), secret_payload),  # acked
+            ("d4e5f60718293a4b5c6d7e8f", int(NOW - 10 * 24 * H), "nats-wss", None, secret_payload),   # too old
+            ("bad id with spaces", int(NOW - 3 * H), "nats-wss", None, secret_payload),               # invalid id
+        ],
+    )
+    assert w.run("--json", "--dry-run") == 1
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    causes = {c["cause"]: c for c in payload["causes"]}
+    assert "cloud-inbox-unacked" in causes
+    ev_list = causes["cloud-inbox-unacked"]["evidence"]
+    assert [e["id"] for e in ev_list] == ["cloud-inbox:a1b2c3d4e5f60718293a4b5c"]
+    assert "transport=nats-wss" in ev_list[0]["line"]
+    assert TOKEN_GH not in out and "SECRET" not in out
+
+
+def test_sign_verify_failed_repeat_threshold_and_window(w, capsys):
+    db = w.ade / "sign-replay/replay.sqlite"
+    _make_sign_replay_db(
+        db,
+        [
+            (1, z(NOW - H), "verify_message", 0),
+            (2, z(NOW - 2 * H), "verify_message", 0),
+            (3, z(NOW - 3 * H), "verify_message", 0),
+            (4, z(NOW - H), "verify_message", 1),          # ok=1 ignored
+            (5, z(NOW - H), "check_approval", 0),          # below threshold (only 2)
+            (6, z(NOW - 2 * H), "check_approval", 0),
+            (7, z(NOW - 48 * H), "check_approval", 0),     # outside 24h window
+        ],
+    )
+    assert w.run("--json", "--dry-run") == 1
+    payload = json.loads(capsys.readouterr().out)
+    causes = {c["cause"]: c for c in payload["causes"]}
+    assert "sign-verify-failed:verify_message" in causes
+    assert causes["sign-verify-failed:verify_message"]["distinct_count"] == 3
+    assert "sign-verify-failed:check_approval" not in causes
+
+
+def test_sqlite_sources_refuse_symlink_and_corrupt_db(w, capsys):
+    real = _make_cloud_inbox_db(w.home / "outside.db", [("a1b2c3d4e5f60718293a4b5c", int(NOW - 3 * H), "nats-wss", None, "{}")])
+    link = w.ade / "cloud-inbox/inbox.db"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real)
+    corrupt = w.ade / "sign-replay/replay.sqlite"
+    corrupt.parent.mkdir(parents=True, exist_ok=True)
+    corrupt.write_bytes(b"not a sqlite database")
+    assert w.run("--json", "--dry-run") == 3
+    payload = json.loads(capsys.readouterr().out)
+    srcs = {s["name"]: s for s in payload["sources"]}
+    assert srcs["cloud-inbox"]["state"] == "unreadable"
+    assert srcs["sign-replay-audit"]["state"] == "unreadable"
+
+
+def test_nkey_seed_is_scrubbed():
+    fake_seed = "SA" + "A" * 56
+    assert fake_seed not in se.scrub(f"leak {fake_seed} here")
+    assert se.REDACTED in se.scrub(f"leak {fake_seed} here")
