@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/djbclark/djbclark-ade/config/schemas/signed-agent-message.v1.schema.json",
+  "title": "ADE Item-24 Signed Agent Message Envelope (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "v",
+    "alg",
+    "from",
+    "provenance",
+    "to",
+    "iat",
+    "exp",
+    "nonce",
+    "payload_hash",
+    "payload",
+    "sig"
+  ],
+  "properties": {
+    "type": {
+      "const": "ade-agent-message"
+    },
+    "v": {
+      "const": 1
+    },
+    "alg": {
+      "const": "ed25519"
+    },
+    "from": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "key_id"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["agent", "operator"]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "key_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+        }
+      }
+    },
+    "provenance": {
+      "type": "string",
+      "enum": ["mac-local", "cloud", "operator", "relay"]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["live", "report"]
+    },
+    "to": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "inbox": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      }
+    },
+    "iat": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "exp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+    },
+    "payload_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "payload": {
+      "oneOf": [
+        { "type": "object" },
+        { "type": "string" }
+      ]
+    },
+    "sig": {
+      "type": "string",
+      "minLength": 86,
+      "maxLength": 88
+    }
+  }
+}
