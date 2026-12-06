@@ -367,15 +367,7 @@ def resolve_profile(
     """
     hname = local_host_name() if host_name is None else host_name
     t = time.time() if now_ts is None else now_ts
-    # Test isolation: if LW_STATE_DIR is explicitly overridden without fleet overrides, keep legacy defaults
-    # so existing load-watch tests on a fleet-configured host stay 100% hermetic.
-    if (
-        overlay_path is None
-        and fleet_state_dir is None
-        and os.environ.get("LW_STATE_DIR", "").strip()
-        and not os.environ.get("ADE_FLEET_OVERLAY", "").strip()
-        and not os.environ.get("ADE_FLEET_STATE_DIR", "").strip()
-    ):
+    if os.environ.get("ADE_FLEET_DISABLE", "").strip() == "1":
         base = dict(fallback_defaults or {})
         base.setdefault("active", False)
         base.setdefault("host", hname)
@@ -442,7 +434,11 @@ def resolve_profile(
 
     if host_entry:
         cap_key = "max_agents_interactive" if profile_name == "interactive" else "max_agents_headless"
-        max_agents = int(host_entry.get(cap_key) or (6 if profile_name == "interactive" else 20))
+        raw_cap = host_entry.get(cap_key)
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 0:
+            max_agents = raw_cap
+        else:
+            max_agents = 6 if profile_name == "interactive" else 20
     else:
         max_agents = 6 if profile_name == "interactive" else 20
 
@@ -464,6 +460,9 @@ def resolve_profile(
     env_swap = _env_float_opt("LW_MAX_SWAPINS_S", 1.0)
     if env_swap is not None:
         max_swapins_s = env_swap
+    max_pageins_s = _env_float_opt("LW_MAX_PAGEINS_S", 1.0)
+    if max_pageins_s is None:
+        max_pageins_s = 4000.0
     env_free = _env_float_opt("LW_MIN_FREE_MB", 0.0)
     if env_free is not None:
         min_free_mb = env_free
@@ -490,6 +489,7 @@ def resolve_profile(
         "boost_per_core": boost_per_core,
         "load_per_core": load_per_core,
         "max_compressor_s": max_compressor_s,
+        "max_pageins_s": max_pageins_s,
         "max_swapins_s": max_swapins_s,
         "min_free_mb": min_free_mb,
         "max_agents": max_agents,
