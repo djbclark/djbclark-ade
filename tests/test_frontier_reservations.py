@@ -1001,8 +1001,8 @@ def test_malformed_census_field_types_fail_closed_before_exclusion(cli, bad_row)
 @pytest.mark.parametrize("agent_row", [
     {"id": "u1", "provider": "codex", "status": "running", "archivedAt": None, "labels": {}},
     {"id": "u2", "provider": "claude", "status": "running", "archivedAt": None, "labels": {}},
-    {"id": "u3", "provider": "claude-pro/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
-    {"id": "u4", "provider": "claude-pro", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u3", "provider": "claude-mit/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
+    {"id": "u4", "provider": "claude-mit", "status": "running", "archivedAt": None, "labels": {}},
     {"id": "u5", "provider": "unknown-prov/gpt-6.2-astra", "status": "running", "archivedAt": None, "labels": {}},
     {"id": "u6", "provider": "unknown-prov/foo", "status": "running", "archivedAt": None, "labels": {"ade.kind": "frontier"}},
 ])
@@ -1016,9 +1016,9 @@ def test_unset_models_and_named_provider_profiles_fail_closed_in_census(cli, age
 
 
 def test_explicit_non_frontier_model_on_named_profile_is_allowed_in_census(cli):
-    """MEDIUM-2 positive control: claude-pro running an explicit non-frontier model is non-frontier."""
+    """MEDIUM-2 positive control: claude-mit running an explicit non-frontier model is non-frontier."""
     cli.set_agents([
-        {"id": "pro-sonnet", "provider": "claude-pro/claude-sonnet-5-5", "status": "running",
+        {"id": "pro-sonnet", "provider": "claude-mit/claude-sonnet-5-5", "status": "running",
          "archivedAt": None, "labels": {"ade.kind": "code"}},
     ])
     assert json.loads(cli("ls", "--json")[1]) == []

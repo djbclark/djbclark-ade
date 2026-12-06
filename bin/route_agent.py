@@ -3188,7 +3188,7 @@ _CLAUDE_ACCOUNT_PROFILES_CACHE: set[str] | None = None
 
 
 def _claude_account_profiles() -> set[str]:
-    """Named Claude subscription profile ids declared in `config/claude-accounts.toml` (e.g. `claude-pro`)."""
+    """Named Claude subscription profile ids declared in `config/claude-accounts.toml` (e.g. `claude-mit`)."""
     global _CLAUDE_ACCOUNT_PROFILES_CACHE
     if _CLAUDE_ACCOUNT_PROFILES_CACHE is not None:
         return _CLAUDE_ACCOUNT_PROFILES_CACHE
@@ -3393,13 +3393,13 @@ def classify_frontier_consumer(
     """Classify a Paseo agent or launch as `("frontier", pool, None)`, `("non_frontier", None, None)`, or
     `("indeterminate", None, error)`.
 
-    * Unset/default model on a `frontier_models`-capable provider or profile (`codex`, `claude`, `claude-pro`, or any
+    * Unset/default model on a `frontier_models`-capable provider or profile (`codex`, `claude`, `claude-mit`, or any
       profile extending them) returns `"indeterminate"` (fail closed: effective model could be frontier).
     * Named non-`-mcp-*` profiles extending a frontier-capable provider without a dedicated `BY_NAME` service row (e.g.
-      `claude-pro/fable`) return `"indeterminate"` for frontier models / `ade.kind=frontier` (fail closed).
+      `claude-mit/fable`) return `"indeterminate"` for frontier models / `ade.kind=frontier` (fail closed).
     * Any recognized `frontier_models` model (`gpt-*-astra`, `fable`, ...) or `ade.kind=frontier` that cannot map to a
       known non-retired routing service returns `"indeterminate"` (fail closed).
-    * Ordinary non-frontier explicit models (e.g. `codex/gpt-6.2-sol`, `claude-pro/claude-sonnet-5-5`,
+    * Ordinary non-frontier explicit models (e.g. `codex/gpt-6.2-sol`, `claude-mit/claude-sonnet-5-5`,
       `antigravity/gemini-4-neon` with `ade.kind != "frontier"`) return `"non_frontier"`.
     """
     if provider_spec is not None and not isinstance(provider_spec, str):
