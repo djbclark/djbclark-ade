@@ -1467,6 +1467,14 @@ def _win_age_lookup(entry: dict[str, Any]) -> Callable[[str], float | None]:
     return lambda _k: fallback
 
 
+def _sublimit_age_lookup(entry: dict[str, Any]) -> Callable[[str], float | None]:
+    ages = entry.get("sublimit_ages")
+    fallback = _entry_own_age(entry)
+    if isinstance(ages, dict):
+        return lambda k: _clean_age(ages[k]) if k in ages else fallback
+    return lambda _k: fallback
+
+
 def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accounts: bool = False) -> None:
     """Fold one pool entry into `into`: the tightest known remaining wins and carries its bind.
 
@@ -1495,6 +1503,11 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
         merged["windows"],
     )
     merged["sublimits"] = _merge_caps(prior.get("sublimits"), entry.get("sublimits"))
+    merged["sublimit_ages"] = _merge_window_ages(
+        prior.get("sublimits"), _sublimit_age_lookup(prior),
+        entry.get("sublimits"), _sublimit_age_lookup(entry),
+        merged["sublimits"],
+    )
     resets = _later_resets(prior.get("sublimit_resets"), entry.get("sublimit_resets"))
     if resets:
         merged["sublimit_resets"] = resets      # when each model sublimit (`fable`) next resets, for the wait message
@@ -1589,7 +1602,15 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
         for fkey, finfo in folded.items():
             if fkey == key:
                 entry["windows"].update(finfo.get("windows") or {})
+                prev_subs = dict(entry["sublimits"])
+                prev_sub_ages = _sublimit_age_lookup(entry)
                 entry["sublimits"] = _merge_caps(entry["sublimits"], finfo.get("sublimits"))
+                if entry["sublimits"]:
+                    entry["sublimit_ages"] = _merge_window_ages(
+                        prev_subs, prev_sub_ages,
+                        finfo.get("sublimits"), _sublimit_age_lookup(finfo),
+                        entry["sublimits"],
+                    )
                 if finfo.get("sublimit_resets"):
                     entry["sublimit_resets"] = {**(entry.get("sublimit_resets") or {}), **finfo["sublimit_resets"]}
                 for k in ("pace_ratio", "resets_at", "window_minutes"):
@@ -1610,16 +1631,28 @@ def _providers_from_available(rows: list[Any], age: float | None) -> dict[str, A
             # must not drag the whole account down
             cap = _tighter(entry["remaining"], entry["sublimits"].get(family))
             entry = {**entry, "remaining": None, "windows": {},
-                     "sublimits": {family: cap}}
+                     "sublimits": {family: cap},
+                     "sublimit_ages": {family: (row_age if row_age_own else None)}}
         for cap in row.get("model_sublimits") or []:
             if name == "claude" and cap.get("pool_family") in SUBLIMIT_FAMILIES:
                 value = (0.0 if cap.get("usable_now") is False
                          else _pct(cap.get("headroom_percent")))
+                cap_fam = cap["pool_family"]
+                cap_age = _clean_age(cap.get("age_seconds"))
+                cap_age_own = cap_age is not None and cap.get("age_own") is not False
+                cap_own_age = cap_age if cap_age_own else (row_age if row_age_own else None)
+                prev_subs = dict(entry["sublimits"])
+                prev_sub_ages = _sublimit_age_lookup(entry)
                 entry["sublimits"] = _merge_caps(
-                    entry["sublimits"], {cap["pool_family"]: value})
+                    entry["sublimits"], {cap_fam: value})
+                entry["sublimit_ages"] = _merge_window_ages(
+                    prev_subs, prev_sub_ages,
+                    {cap_fam: value}, lambda _k, _a=cap_own_age: _a,
+                    entry["sublimits"],
+                )
                 if cap.get("available_at"):
                     entry["sublimit_resets"] = {**(entry.get("sublimit_resets") or {}),
-                                                cap["pool_family"]: cap["available_at"]}
+                                                cap_fam: cap["available_at"]}
         # a model-cap row is no account (it has no reading of its own); every other row is one, told apart by `account` AND an organization field (`_aiuse_identity`)
         if cap_row:
             _merge_pool(pools, key, entry)
@@ -1809,6 +1842,15 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 )
                 if key in providers else None
             )
+            merged_sublimits = _merge_caps(prior.get("sublimits"), sublimits)
+            merged_sub_ages = (
+                _merge_window_ages(
+                    prior.get("sublimits"), _sublimit_age_lookup(prior),
+                    sublimits, lambda _k, _a=(acct_age if acct_age_own else None): _a,
+                    merged_sublimits,
+                )
+                if merged_sublimits else None
+            )
             providers[key] = {
                 "remaining": None if worst is None else round(float(worst), 1),
                 # several accounts: every account's windows and model sublimits survive; per window the tighter known
@@ -1816,7 +1858,8 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
                 # known-beats-unknown
                 "windows": merged_windows,
                 **({"window_ages": merged_win_ages} if merged_win_ages is not None else {}),
-                "sublimits": _merge_caps(prior.get("sublimits"), sublimits),
+                "sublimits": merged_sublimits,
+                **({"sublimit_ages": merged_sub_ages} if merged_sub_ages is not None else {}),
                 "age_s": entry_age,
                 "age_own": entry_age_own,
                 "billing_kind": acct.get("billing_kind"),
@@ -2342,6 +2385,7 @@ def usage_from_paseo(rows: list[Any], now: datetime | None = None) -> dict[str, 
             family = next((f for f in SUBLIMIT_FAMILIES if f in label.lower()), None)
             if family:
                 entry["sublimits"][family] = _tighter(entry["sublimits"].get(family), rem)
+                entry.setdefault("sublimit_ages", {})[family] = age if entry["age_own"] else None
                 if w.get("resetsAt"):
                     entry.setdefault("sublimit_resets", {})[family] = w["resetsAt"]
                 continue
@@ -2496,6 +2540,21 @@ def _read_live_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | Non
         )
     try:
         return paseo_agent_rows(include_archived=False, bypass_memo=bypass_memo, allow_canned=allow_canned)
+    except TypeError:
+        return paseo_agent_rows()
+
+
+def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
+    """Read ALL Paseo agent rows (live, background, and archived) for launch recovery verification, refusing
+    ROUTE_AGENT_PASEO_LS_JSON against the production frontier ledger (Round-3 MEDIUM-2)."""
+    allow_canned = _ledger.is_isolated_ledger()
+    if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not allow_canned:
+        return None, (
+            "ROUTE_AGENT_PASEO_LS_JSON cannot substitute for the Paseo census against the production frontier ledger "
+            "(unset ROUTE_AGENT_PASEO_LS_JSON, or set ADE_FRONTIER_RESERVATIONS to an isolated test path)"
+        )
+    try:
+        return paseo_agent_rows(include_archived=True, bypass_memo=bypass_memo, allow_canned=allow_canned)
     except TypeError:
         return paseo_agent_rows()
 
@@ -2971,7 +3030,7 @@ def frontier_gate() -> dict[str, float]:
 
 
 def frontier_per_wave(pool: str, gate: dict[str, float] | None = None, quota: dict[str, Any] | None = None,
-                      now: datetime | None = None) -> int:
+                      now: datetime | None = None, *, adjusted: bool = False) -> int:
     """Most frontier slices one wave puts on `pool`: frontier1_per_wave for claude, frontier2_per_wave for every other pool.
 
     A cap above the closed per-wave (ade_gates.FRONTIER_DEFAULTS, 1) is the standing allowance (gates.toml, docs/gates.md), and it holds only
@@ -2994,12 +3053,28 @@ def frontier_per_wave(pool: str, gate: dict[str, float] | None = None, quota: di
         q_claude = (quota or {}).get("claude")
         if isinstance(q_claude, dict):
             q_rem = plenty_remaining(q_claude)
-            if q_rem is not None and claude_state.get("remaining") is not None:
+            if q_rem is None:
+                # Supplied/adjusted Claude snapshot cannot substantiate plenty_remaining -> close judged cap (Round-3 MEDIUM-5)
+                claude_state = {**claude_state, "remaining": None}
+            elif claude_state.get("remaining") is not None:
                 claude_state = {**claude_state, "remaining": min(float(claude_state["remaining"]), float(q_rem))}
-            q_fable = (q_claude.get("sublimits") or {}).get("fable")
-            if (isinstance(q_fable, (int, float)) and not isinstance(q_fable, bool)
-                    and claude_state.get("fable_left") is not None):
-                claude_state = {**claude_state, "fable_left": min(float(claude_state["fable_left"]), float(q_fable))}
+            if q_claude.get("unknown"):
+                claude_state = {**claude_state, "unknown": q_claude["unknown"]}
+            if adjusted or "sublimits" in q_claude or "windows" in q_claude:
+                q_fable = (q_claude.get("sublimits") or {}).get("fable")
+                if not isinstance(q_fable, (int, float)) or isinstance(q_fable, bool) or not math.isfinite(q_fable):
+                    # Adjusted/full snapshot lacks a valid Fable sublimit -> never fall back to raw Fable from a second read
+                    claude_state = {**claude_state, "fable_left": None}
+                elif claude_state.get("fable_left") is not None:
+                    claude_state = {**claude_state, "fable_left": min(float(claude_state["fable_left"]), float(q_fable))}
+            sub_ages = q_claude.get("sublimit_ages")
+            if isinstance(sub_ages, dict) and "fable" in sub_ages:
+                fa = _clean_age(sub_ages.get("fable"))
+                if fa is None or fa > ade_gates.GUARD_STATE_MAX_AGE_S:
+                    claude_state = {**claude_state, "checked_at": None}
+        elif quota is not None:
+            # Explicit/adjusted snapshot has no Claude entry -> close judged cap
+            claude_state = {**claude_state, "remaining": None, "fable_left": None}
     block = ade_gates.judged_pool_block(fam, gate, now or datetime.now(UTC), claude_state,
                                         ((quota or {}).get(pool) or {}).get("remaining"))
     return closed if block else cap
@@ -3039,6 +3114,17 @@ def reading_epoch(quota: dict[str, Any] | None, now: float | None = None) -> Cal
                 if wa is None:
                     return None
                 age = max(age, wa)
+        if row.get("pool") == "claude":
+            subs = info.get("sublimits")
+            if isinstance(subs, dict) and "fable" in subs:
+                if subs["fable"] is None:
+                    return None
+                sub_ages = info.get("sublimit_ages")
+                if isinstance(sub_ages, dict):
+                    fa = _clean_age(sub_ages.get("fable"))
+                    if fa is None:
+                        return None
+                    age = max(age, fa)
         return t - age
     return at
 
@@ -3465,6 +3551,8 @@ def unreserved_frontier_consumers(
         if pool_filter is not None and svc_name not in pool_filter:
             continue
         repo_label = str(labels.get("ade.repo") or "").strip()
+        est_global = default_frontier_estimate(svc_name, quota, None)
+        est_repo = default_frontier_estimate(svc_name, quota, repo_label) if repo_label else est_global
         out.append({
             "id": aid,
             "kind": "frontier",
@@ -3474,7 +3562,7 @@ def unreserved_frontier_consumers(
             "slice": str(labels.get("slice") or ""),
             "lead": str(labels.get("ade.lead") or ""),
             "consumers": [aid],
-            "estimate_pct": default_frontier_estimate(svc_name, quota, repo_label or None),
+            "estimate_pct": max(est_global, est_repo),
             "state": "unreserved",
             "unreserved": True,
             "provider": str(item.get("provider") or ""),
@@ -4611,7 +4699,7 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                        if canary_pool(s) in canaries}
         if kind == "frontier":
             gate = frontier_gate()
-            skip = (skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota)}
+            skip = (skip | {n for n, k in frontier.items() if k >= frontier_per_wave(n, gate, quota, adjusted=bool(subtract_rows))}
                     | set(timed_out_by_pool) | stale_wm_pools)
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
@@ -5593,6 +5681,74 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return 66
             _ledger_print(row, args.json)
             return 0
+        if cmd == "recover":
+            holder = _holder_of(args, parser)
+
+            def _verified_all_rows() -> tuple[list[dict[str, Any]] | None, str | None]:
+                all_rows, why = _read_all_paseo_rows(bypass_memo=True)
+                if all_rows is None or not isinstance(all_rows, list):
+                    return None, f"Paseo census unreadable, failing recovery closed: {why}"
+                clean: list[dict[str, Any]] = []
+                for item in all_rows:
+                    if not isinstance(item, dict):
+                        return None, "Paseo census returned a non-object agent entry, failing recovery closed"
+                    lbls = item.get("labels")
+                    if not isinstance(lbls, dict) or not all(isinstance(k, str) for k in lbls):
+                        return None, f"Paseo census entry {item.get('id')!r} has missing or malformed labels, failing recovery closed"
+                    clean.append(item)
+                return clean, None
+
+            def _verify_consumer(row: dict[str, Any], cid: str) -> str | None:
+                rows_all, err = _verified_all_rows()
+                if err is not None:
+                    return err
+                claim = row.get("launch_claim")
+                hit = next((x for x in (rows_all or []) if x.get("id") == cid), None)
+                if hit is None:
+                    return f"consumer {cid!r} was not found in Paseo; cannot verify recovery for {row['id']}"
+                got_claim = (hit.get("labels") or {}).get("ade.launch_claim")
+                if got_claim != claim:
+                    return (
+                        f"consumer {cid!r} does not carry matching ade.launch_claim={claim!r} "
+                        f"(got {got_claim!r}); failing recovery closed"
+                    )
+                return None
+
+            def _verify_no_spawn(row: dict[str, Any]) -> str | None:
+                rows_all, err = _verified_all_rows()
+                if err is not None:
+                    return err
+                claim = row.get("launch_claim")
+                matches = [
+                    str(x.get("id") or "?")
+                    for x in (rows_all or [])
+                    if (x.get("labels") or {}).get("ade.launch_claim") == claim
+                ]
+                if matches:
+                    return (
+                        f"agent(s) {', '.join(matches)} carry ade.launch_claim={claim!r}; "
+                        f"cannot clear with --no-spawn (run `route_agent.py recover {row['id']} "
+                        f"--holder {holder} --consumer {matches[0]}`)"
+                    )
+                return None
+
+            row = _ledger.recover_launch(
+                args.id,
+                holder=holder,
+                consumer=args.consumer,
+                no_spawn=bool(args.no_spawn),
+                verify_consumer=_verify_consumer if args.consumer else None,
+                verify_no_spawn=_verify_no_spawn if args.no_spawn else None,
+                ttl=args.ttl,
+            )
+            if row.get("dropped"):
+                if args.json:
+                    print(json.dumps(row, indent=2, sort_keys=True))
+                else:
+                    print(f"{args.id} recovered and dropped (verified no-spawn, TTL expired)")
+            else:
+                _ledger_print(row, args.json)
+            return 0
         loaded_at = time.time()                     # before the load: the readings' ages are measured inside it
         quota, age = load_snapshot()
         reading_at = reading_epoch(quota, loaded_at)
@@ -5646,7 +5802,7 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             return found or []
 
         def cap(rows: list[dict[str, Any]]) -> int:
-            return frontier_per_wave(svc.name, gate, subtract_reservations(quota, rows))   # the same inputs `plan` uses
+            return frontier_per_wave(svc.name, gate, subtract_reservations(quota, rows), adjusted=bool(rows))   # the same inputs `plan` uses
 
         def admit(rows: list[dict[str, Any]]) -> str | None:
             # every active reservation (the holder's own too) + unreserved live consumers are already spoken for
@@ -5720,6 +5876,16 @@ def main(argv: list[str] | None = None) -> int:
     at.add_argument("--consumer", action="append", required=True, help="full agent id (repeatable)")
     at.add_argument("--holder", help="only if this agent id holds it")
     at.add_argument("--json", action="store_true")
+    rc_p = sub.add_parser("recover", help="holder-authorized recovery for a stuck pending launch_claim reservation")
+    rc_p.add_argument("id")
+    rc_grp = rc_p.add_mutually_exclusive_group(required=True)
+    rc_grp.add_argument("--consumer", help="verified spawned agent id carrying ade.launch_claim=<claim_token>")
+    rc_grp.add_argument("--no-spawn", action="store_true",
+                        help="verify via Paseo census that no agent carries ade.launch_claim=<claim_token> and clear launch_claim")
+    rc_p.add_argument("--holder", help="full Paseo agent id of the lead holding the reservation (default $PASEO_AGENT_ID)")
+    rc_p.add_argument("--ttl", type=float, default=None, metavar="SECONDS",
+                      help="optional TTL extension when recovering an expired --consumer row (default 10800s if expired)")
+    rc_p.add_argument("--json", action="store_true")
     ls = sub.add_parser("ls", help="the active frontier reservations (held, and released ones not yet reconciled); exit 1 when the ledger is unreadable")
     ls.add_argument("--pool", help="only this pool and the services sharing its quota")
     ls.add_argument("--check-holders", action="store_true", help="add holder_live from `paseo ls` (informational; expiry is what reaps a row)")
@@ -5810,7 +5976,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "models":
         return _models_command(args)
 
-    if args.command in ("reserve", "release", "renew", "attach", "ls"):
+    if args.command in ("reserve", "release", "renew", "attach", "recover", "ls"):
         return _ledger_command(args, parser)
 
     loaded_at = time.time()                         # before the load: reading_epoch places each capture from this clock

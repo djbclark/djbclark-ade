@@ -467,13 +467,92 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
         return hit
 
 
+def recover_launch(
+    rid: str,
+    *,
+    holder: str,
+    consumer: str | None = None,
+    no_spawn: bool = False,
+    verify_consumer: Callable[[dict[str, Any], str], str | None] | None = None,
+    verify_no_spawn: Callable[[dict[str, Any]], str | None] | None = None,
+    ttl: float | None = None,
+    now: float | None = None,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`, Round-3 MEDIUM-2).
+
+    * `consumer=<agent_id>`: verifies the created consumer via `verify_consumer(row, consumer)` (matching durable
+      `ade.launch_claim` label), binds `consumers=[consumer]`, clears `launch_claim`, and extends `until` if expired
+      so the caller can let it run or run normal `release` (never silently dropping spend).
+    * `no_spawn=True`: requires `verify_no_spawn(row)` to prove via live/full Paseo census that no agent carries
+      `ade.launch_claim=<claim_token>`, then clears `launch_claim` (so `release --unused` works on unexpired rows, or
+      drops an already-expired no-spawn row outright). Fails closed if verification returns an error.
+    """
+    if not isinstance(holder, str) or not holder.strip():
+        raise ValueError("holder is required for launch recovery")
+    if bool(consumer) == bool(no_spawn):
+        raise ValueError("recover_launch requires exactly one of consumer or no_spawn=True")
+    if ttl is not None and not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
+        raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
+    clean_consumers = _validate_consumers([consumer]) if consumer is not None else []
+    if no_spawn and verify_no_spawn is None:
+        raise ValueError("verify_no_spawn callback is required for no_spawn recovery")
+    path = path or ledger_path()
+    with _locked(path):
+        t = time.time() if now is None else now
+        raw_rows, raw_wm = read_state(path)
+        keep, wm = _prune_for_write(raw_rows, raw_wm, t)
+        idx = next((i for i, x in enumerate(keep) if x["id"] == rid), None)
+        if idx is None:
+            raise Refused(f"frontier reservation {rid!r} was not found in the ledger")
+        row = dict(keep[idx])
+        if row["state"] != "held" or not row.get("launch_claim"):
+            raise Refused(f"frontier reservation {rid!r} has no pending launch claim to recover")
+        if row["holder"] != holder:
+            raise Refused(f"frontier reservation {rid!r} is held by {row['holder']!r}, not {holder!r}")
+        if consumer is not None:
+            if any(c not in clean_consumers for c in row["consumers"]):
+                raise Refused(
+                    f"frontier reservation {rid!r} already has competing consumer(s) {row['consumers']}"
+                )
+            if verify_consumer is not None:
+                err = verify_consumer(dict(row), clean_consumers[0])
+                if err:
+                    raise Refused(err)
+            row["consumers"] = sorted(set(row["consumers"]) | set(clean_consumers))
+            row.pop("launch_claim", None)
+            if row["until"] <= t or ttl is not None:
+                ext = DEFAULT_TTL_S if ttl is None else ttl
+                row["until"] = max(row["until"], t + ext)
+            keep[idx] = row
+            _write_state(path, keep, wm)
+            return row
+        if row["consumers"]:
+            raise Refused(
+                f"frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}; "
+                "cannot recover with --no-spawn"
+            )
+        err = verify_no_spawn(dict(row))
+        if err:
+            raise Refused(err)
+        row.pop("launch_claim", None)
+        if row["until"] <= t:
+            keep.pop(idx)
+            _write_state(path, keep, wm)
+            return {**row, "dropped": True, "recovered": "no_spawn"}
+        keep[idx] = row
+        _write_state(path, keep, wm)
+        return row
+
+
 def release(rid: str, *, unused: bool = False, holder: str | None = None, now: float | None = None,
             reading_at: Reading = None, path: Path | None = None) -> dict[str, Any] | None:
     """The consumer finished: `held` becomes `settling` (the slot frees, the estimate keeps counting until a reading captured
     after now arrives). Releasing a settling row again changes nothing. `unused=True` (the launch never happened, nothing was
-    spent) drops a `held` row outright; a row already released (`settling`: its consumer ran and spent) is left as it is and the
-    result is None, so a mistaken `--unused` cannot hide spend from the estimate. Refuses (`Refused`) while a `launch_claim` is
-    pending so an in-progress or unresolved launch cannot lose coverage. None: no such active reservation."""
+    spent) drops a `held` row outright ONLY when it has NO pending `launch_claim` AND NO bound `consumers` (a bound consumer
+    must use normal settling `release`; Round-3 HIGH-1); a row already released (`settling`: its consumer ran and spent) is
+    left as it is and the result is None, so a mistaken `--unused` cannot hide spend from the estimate. Refuses (`Refused`)
+    while a `launch_claim` is pending or when `unused=True` on a row with bound `consumers`. None: no such active reservation."""
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         if row["state"] == "held" and row.get("launch_claim"):
             raise Refused(
@@ -481,6 +560,11 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
                 "cannot release while launch is in progress or unresolved"
             )
         if unused:
+            if row["state"] == "held" and row["consumers"]:
+                raise Refused(
+                    f"frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}; "
+                    "cannot release with --unused (use normal `release` so the estimate settles)"
+                )
             return None if row["state"] == "held" else row      # a settling row already spent: kept (the caller reports None)
         if row["state"] == "held":
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)

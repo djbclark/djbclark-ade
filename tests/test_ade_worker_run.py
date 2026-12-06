@@ -4287,6 +4287,7 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     res_rc1 = run("--lead", LEAD, "--slice", "rev-rc1", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
     assert res_rc1.returncode == 1
+    assert "route_agent.py recover fr-rc1" in res_rc1.stderr
     assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
     assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
     # Blind retry on the same reservation must be refused
@@ -4306,14 +4307,91 @@ def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on
     assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
 
 
-def test_frontier_launch_refuses_isolated_ledger_without_ade_worker_run_paseo(tmp_path, monkeypatch):
-    """Round-2 MEDIUM-4: isolated ADE_FRONTIER_RESERVATIONS cannot authorize a live Paseo launch when ADE_WORKER_RUN_PASEO is unset."""
+def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_label(tmp_path, monkeypatch):
+    """Round-3 MEDIUM-2: frontier launches stamp --label ade.launch_claim=<token> and refuse user-supplied ade.launch_claim."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
+
+    # Spoofed --label ade.launch_claim=... refused before Paseo call
+    res_spoof = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
+                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier",
+                    "--label", "ade.launch_claim=spoofed", "--no-wait", "Review PR")
+    assert res_spoof.returncode == 1 and "ade.launch_claim" in res_spoof.stderr and calls() == []
+
+    # Normal frontier launch stamps ade.launch_claim=<uuid> onto paseo run argv
+    res_ok = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
+                 "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res_ok.returncode == 0, res_ok.stderr
+    run_calls = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert len(run_calls) == 1
+    assert any(a.startswith("ade.launch_claim=") and len(a) > len("ade.launch_claim=") + 10 for a in run_calls[0])
+
+
+def test_frontier_launch_enforces_full_daemon_isolation_for_isolated_ledger(tmp_path, monkeypatch):
+    """Round-3 MEDIUM-3: isolated ADE_FRONTIER_RESERVATIONS requires BOTH non-installed ADE_WORKER_RUN_PASEO AND non-default PASEO_HOME."""
+    import shutil as _shutil
+
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-iso", pool="codex", state="held", holder=LEAD)
+    saved_paseo = os.environ["ADE_WORKER_RUN_PASEO"]
+    saved_home = os.environ["PASEO_HOME"]
+
+    # 1. ADE_WORKER_RUN_PASEO unset -> refused
     monkeypatch.delenv("ADE_WORKER_RUN_PASEO", raising=False)
     res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
     assert res.returncode == 1 and "isolated ADE_FRONTIER_RESERVATIONS" in res.stderr and calls() == []
+
+    # 2. ADE_WORKER_RUN_PASEO explicitly targeting installed `paseo` -> refused
+    installed_paseo = _shutil.which("paseo") or "paseo"
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", installed_paseo)
+    res2 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res2.returncode == 1 and "installed" in res2.stderr and calls() == []
+
+    # 3. Non-installed ADE_WORKER_RUN_PASEO but PASEO_HOME unset -> refused
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", saved_paseo)
+    monkeypatch.delenv("PASEO_HOME", raising=False)
+    res3 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res3.returncode == 1 and "PASEO_HOME" in res3.stderr and calls() == []
+
+    # 4. Non-installed ADE_WORKER_RUN_PASEO but PASEO_HOME == ~/.paseo -> refused
+    monkeypatch.setenv("PASEO_HOME", str(Path.home() / ".paseo"))
+    res4 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res4.returncode == 1 and "~/.paseo" in res4.stderr and calls() == []
+
+    # 5. Both isolated -> allowed!
+    monkeypatch.setenv("PASEO_HOME", saved_home)
+    res5 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res5.returncode == 0, res5.stderr
+
+
+@pytest.mark.parametrize("env_flags", [
+    ["--env", "CLAUDE_CONFIG_DIR=/tmp/alt-claude"],
+    ["-e", "CODEX_HOME=/tmp/alt-codex"],
+    ["--env", "GEMINI_CLI_HOME=/tmp/alt-gemini"],
+    ["--env", "ANTHROPIC_API_KEY=sk-test"],
+    ["-e", "OPENAI_API_KEY=sk-test"],
+])
+def test_frontier_launch_refuses_account_switching_env_overrides(tmp_path, monkeypatch, env_flags):
+    """Round-3 MEDIUM-4: launch-scoped account-switching --env/-e overrides fail closed on frontier launches."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-env", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", *env_flags, "--no-wait", "Review PR")
+    assert res.returncode == 1 and "account-switching environment override" in res.stderr and calls() == []
+
+
+def test_frontier_launch_allows_benign_env_overrides(tmp_path, monkeypatch):
+    """Round-3 MEDIUM-4 positive control: benign --env overrides still launch cleanly on frontier reservations."""
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-env-ok", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env-ok", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--env", "FOO=bar", "--no-wait", "Review PR")
+    assert res.returncode == 0, res.stderr
 
 
 @pytest.mark.parametrize("extra_flags,rest_args,expect", [

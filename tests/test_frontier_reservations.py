@@ -663,10 +663,16 @@ def test_pruning_invariant_keeps_unreconciled_settling_past_timeout_and_prunes_o
     assert any(x["id"] == row["id"] for x in led.read_rows(path))
     assert led.attach(other["id"], ["c-1"], now=after_timeout + 1, path=path) is not None
     assert led.renew(other["id"], 600, now=after_timeout + 2, path=path) is not None
-    assert led.release(other["id"], unused=True, now=after_timeout + 3, path=path) is not None
+    # Bound consumer cannot use release --unused (Round-3 HIGH-1), and normal release does not prune timed-out row
+    with pytest.raises(led.Refused, match="bound consumer"):
+        led.release(other["id"], unused=True, now=after_timeout + 3, path=path)
+    assert led.release(other["id"], now=after_timeout + 3, path=path) is not None
+    # Unattached row dropped with release --unused still keeps timed-out settling row intact
+    unattached = take(path, pool="antigravity-neon", holder="D", now=after_timeout + 4, reading_at=None)
+    assert led.release(unattached["id"], unused=True, now=after_timeout + 5, path=path) is not None
     assert any(x["id"] == row["id"] for x in led.read_rows(path))
     # release --unused on the timed-out settling row still returns None and keeps it
-    assert led.release(row["id"], unused=True, now=after_timeout + 4, path=path) is None
+    assert led.release(row["id"], unused=True, now=after_timeout + 6, path=path) is None
     assert any(x["id"] == row["id"] for x in led.read_rows(path))
 
     # 3. Reconciled AFTER settle_until -> pruned on the next write
@@ -1293,8 +1299,8 @@ def test_cursor_auto_with_frontier_kind_maps_to_cursor_auto_not_cursor_grok():
     assert r.classify_frontier_consumer("cursor/grok-4", kind="code") == ("non_frontier", None, None)
 
 
-def test_unreserved_consumer_uses_ade_repo_floor_override(cli, monkeypatch):
-    """Bugbot #4816568760: unreserved consumers with ade.repo use repo floor override (tendcf=20%, global=60%)."""
+def test_unreserved_consumer_estimate_is_conservative_against_repo_label(cli, monkeypatch):
+    """Round-3 LOW-7: uncorroborated ade.repo label cannot lower unreserved consumer estimate below global floor."""
     monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
     cli.set_agents([
         {"id": "astra-tendcf", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None,
@@ -1304,7 +1310,16 @@ def test_unreserved_consumer_uses_ade_repo_floor_override(cli, monkeypatch):
     ])
     rows = json.loads(cli("ls", "--pool", "codex", "--json")[1])
     by_id = {x["id"]: x["estimate_pct"] for x in rows}
-    assert by_id == {"astra-tendcf": 20.0, "astra-global": 60.0}
+    assert by_id == {"astra-tendcf": 60.0, "astra-global": 60.0}
+    # If a repo override is HIGHER than global, max(global, repo) charges the higher conservative amount
+    real_default = r.default_frontier_estimate
+    monkeypatch.setattr(r, "default_frontier_estimate", lambda pool, q=None, repo=None: 85.0 if repo == "strict-repo" else real_default(pool, q, repo))
+    cli.set_agents([
+        {"id": "astra-strict", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None,
+         "labels": {"ade.repo": "strict-repo"}},
+    ])
+    rows2 = json.loads(cli("ls", "--pool", "codex", "--json")[1])
+    assert rows2[0]["estimate_pct"] == 85.0
 
 
 def test_claude_frontier_per_wave_uses_subtracted_headroom(cli, monkeypatch):
@@ -1326,3 +1341,177 @@ def test_claude_frontier_per_wave_uses_subtracted_headroom(cli, monkeypatch):
         ])
         rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "8")
         assert rc == 75 and "cap:" in err and "cap 1" in err
+
+
+# -- Round-3 adversary regression tests ---------------------------------------------------------------------------
+
+def test_release_unused_refuses_held_row_with_bound_consumers(cli, path):
+    """Round-3 HIGH-1: release --unused refuses (exit 75) whenever consumers is non-empty; normal release settles."""
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME",
+                     "--consumer", "worker-1", "--json")
+    assert rc == 0
+    rid = json.loads(out)["id"]
+    with pytest.raises(led.Refused, match="bound consumer"):
+        led.release(rid, unused=True, path=path)
+    rc, _, err = cli("release", rid, "--unused")
+    assert rc == 75 and "bound consumer" in err
+    assert led.read_rows(path)[0]["state"] == "held"
+    # Normal settling release still works cleanly
+    rc, out, _ = cli("release", rid, "--json")
+    assert rc == 0 and json.loads(out)["state"] == "settling"
+
+
+def test_recover_launch_handles_verified_consumer_and_verified_no_spawn_even_past_ttl(cli, path, monkeypatch):
+    """Round-3 MEDIUM-2: holder-authorized recover binds verified consumer or clears verified no-spawn, even past TTL."""
+    clock = {"t": T0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+
+    # Case 1: Stuck claim past original TTL where agent DID spawn with matching ade.launch_claim
+    row = led.reserve(pool="codex", holder="LEAD-A", peers=set(), cap=1, estimate_pct=20.0, ttl=60.0, now=T0, path=path)
+    led.claim_launch(row["id"], claim_token="tok-spawn", allowed_holders={"LEAD-A"}, peers={"codex"}, now=T0 + 5, path=path)
+    clock["t"] = T0 + 200.0  # past original until (T0 + 60)
+
+    # Wrong holder refused
+    cli.set_agents([
+        {"id": "agent-spawned", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None,
+         "labels": {"ade.launch_claim": "tok-spawn"}},
+    ])
+    rc, _, err = cli("recover", row["id"], "--holder", "LEAD-B", "--consumer", "agent-spawned")
+    assert rc == 75 and "held by 'LEAD-A'" in err
+
+    # --no-spawn refused when matching agent exists in Paseo (names agent id!)
+    rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--no-spawn")
+    assert rc == 75 and "agent-spawned" in err and "--consumer agent-spawned" in err
+    assert led.read_rows(path)[0]["launch_claim"] == "tok-spawn"
+
+    # --consumer with wrong/mismatched agent refused
+    rc, _, err = cli("recover", row["id"], "--holder", "LEAD-A", "--consumer", "wrong-agent")
+    assert rc == 75 and "not found in Paseo" in err
+
+    # --consumer with verified matching ade.launch_claim succeeds even past original TTL, extends until, clears claim
+    rc, out, err = cli("recover", row["id"], "--holder", "LEAD-A", "--consumer", "agent-spawned", "--json")
+    assert rc == 0, err
+    rec = json.loads(out)
+    assert rec["consumers"] == ["agent-spawned"] and "launch_claim" not in rec and rec["until"] > clock["t"]
+    # Bound row refuses --unused and allows normal settling release
+    assert cli("release", row["id"], "--unused")[0] == 75
+    assert cli("release", row["id"])[0] == 0
+
+    # Case 2: Unexpired stuck claim with verified no-spawn clears launch_claim so release --unused works
+    clock["t"] = T0 + 200.0
+    row2 = led.reserve(pool="claude", holder="LEAD-A", peers=set(), cap=1, estimate_pct=8.0, ttl=600.0, now=clock["t"], path=path)
+    led.claim_launch(row2["id"], claim_token="tok-unexp", allowed_holders={"LEAD-A"}, peers={"claude"}, now=clock["t"] + 1, path=path)
+    # Unreadable census fails closed
+    saved_ls = r.os.environ["ROUTE_AGENT_PASEO_LS_JSON"]
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", "/nonexistent/recover-ls.json")
+    rc, _, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--no-spawn")
+    assert rc == 75 and "census unreadable" in err
+    # Verified absence clears launch_claim -> release --unused succeeds!
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", saved_ls)
+    cli.set_agents([{"id": "unrelated", "provider": "codex/gpt-6.2-sol", "status": "idle", "archivedAt": None, "labels": {}}])
+    rc, out, err = cli("recover", row2["id"], "--holder", "LEAD-A", "--no-spawn", "--json")
+    assert rc == 0, err
+    assert "launch_claim" not in json.loads(out)
+    assert cli("release", row2["id"], "--unused")[0] == 0
+
+    # Case 3: Expired stuck claim with verified no-spawn drops the expired row outright
+    row3 = led.reserve(pool="claude", holder="LEAD-A", peers=set(), cap=1, estimate_pct=8.0, ttl=60.0, now=clock["t"], path=path)
+    led.claim_launch(row3["id"], claim_token="tok-exp-none", allowed_holders={"LEAD-A"}, peers={"claude"}, now=clock["t"] + 1, path=path)
+    clock["t"] += 200.0
+    rc, out, err = cli("recover", row3["id"], "--holder", "LEAD-A", "--no-spawn", "--json")
+    assert rc == 0, err
+    assert json.loads(out).get("dropped") is True
+    assert all(x["id"] != row3["id"] for x in led.read_rows(path))
+
+
+def test_claude_frontier_per_wave_closes_cap_when_adjusted_snapshot_missing_required_fields():
+    """Round-3 MEDIUM-5: never fall back to raw Claude readings when adjusted snapshot lacks plenty_remaining or fable."""
+    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1,
+                "frontier1_window_min_left": 30.0, "frontier1_min_left": 15.0}
+    now_iso = r.ade_gates.iso(r.datetime.now(r.UTC))
+    raw_state = {"checked_at": now_iso, "source": "aiuse", "remaining": 60.0, "fable_left": 50.0,
+                 "windows": {"weekly": 60.0}, "unknown": None, "paseo_unknown": None}
+    with mock.patch.object(r, "claude_quota_state", return_value=raw_state):
+        # 1. Adjusted snapshot with unmeasured window -> plenty_remaining is None -> cap closes to 1
+        q_unmeasured = {"claude": {"remaining": 50.0, "windows": {"5h": None, "weekly": 50.0}, "sublimits": {"fable": 40.0}}}
+        assert r.frontier_per_wave("claude", gate_two, q_unmeasured) == 1
+        # 2. Subtracted snapshot lacking sublimits.fable -> cap closes to 1 (no fallback to raw fable_left=50)
+        q_no_fable = r.subtract_reservations({"claude": {"remaining": 50.0, "windows": {"weekly": 50.0}}},
+                                             [{"pool": "claude", "estimate_pct": 8.0}])
+        assert r.frontier_per_wave("claude", gate_two, q_no_fable) == 1
+        # 3. Snapshot with sublimits={"fable": None} -> cap closes to 1
+        q_null_fable = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0}, "sublimits": {"fable": None}}}
+        assert r.frontier_per_wave("claude", gate_two, q_null_fable) == 1
+        # 4. Snapshot with stale or missing Fable sublimit age -> cap closes to 1
+        q_stale_fable = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
+                                    "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": 2400.0}}}
+        assert r.frontier_per_wave("claude", gate_two, q_stale_fable) == 1
+        q_none_fable_age = {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
+                                       "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": None}}}
+        assert r.frontier_per_wave("claude", gate_two, q_none_fable_age) == 1
+        # 5. Explicit empty quota snapshot -> cap closes to 1
+        assert r.frontier_per_wave("claude", gate_two, {}) == 1
+        # 6. Complete fresh adjusted snapshot above floors -> cap 2 still opens!
+        q_good = r.subtract_reservations(
+            {"claude": {"remaining": 50.0, "windows": {"weekly": 50.0},
+                        "sublimits": {"fable": 40.0}, "sublimit_ages": {"fable": 60.0}}},
+            [{"pool": "claude", "estimate_pct": 8.0}],
+        )
+        assert r.frontier_per_wave("claude", gate_two, q_good) == 2
+
+
+def test_claude_fable_sublimit_capture_age_blocks_reconciliation_and_watermark(path):
+    """Round-3 MEDIUM-6: older, stale, or missing Fable sublimit capture age prevents Claude settling reconciliation and watermark clearance."""
+    # Fresh Claude default row (age 5s) merged with OLDER (pre-release, non-stale) Fable cap row (age 600s)
+    avail_old_fable = [
+        {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 80.0,
+         "binding_window": "weekly", "age_seconds": 5.0},
+        {"provider": "claude", "pool_family": "fable", "usable_now": True, "headroom_percent": 60.0,
+         "age_seconds": 600.0},
+    ]
+    pools_old = r._providers_from_available(avail_old_fable, age=5.0)
+    assert pools_old["claude"]["sublimit_ages"]["fable"] == 600.0
+    now = T0 + 500.0
+    rel_at = T0 + 100.0
+    # Reading capture epoch is now - 600 (< rel_at) -> NOT reconciled!
+    read_old = r.reading_epoch(pools_old, now)
+    assert read_old({"pool": "claude"}) == pytest.approx(now - 600.0)
+    row = led.reserve(pool="claude", holder="A", peers=set(), cap=1, estimate_pct=8.0, now=T0, path=path)
+    rel = led.release(row["id"], now=rel_at, path=path)
+    assert led.reconciled(rel, read_old) is False
+    assert led.stale_watermarks_for({"claude": rel_at}, read_old) == {"claude": rel_at}
+
+    # Stale Fable cap row (> STALE_SOFT -> sublimits["fable"] is None) -> reading_epoch returns None -> NOT reconciled!
+    avail_stale_fable = [
+        {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 80.0,
+         "binding_window": "weekly", "age_seconds": 5.0},
+        {"provider": "claude", "pool_family": "fable", "usable_now": True, "headroom_percent": 60.0,
+         "age_seconds": 3000.0},
+    ]
+    pools_stale = r._providers_from_available(avail_stale_fable, age=5.0)
+    assert pools_stale["claude"]["sublimits"]["fable"] is None
+    assert r.reading_epoch(pools_stale, now)({"pool": "claude"}) is None
+
+    # Fable cap row without own age (age_own=False) -> reading_epoch returns None -> NOT reconciled!
+    avail_no_own_age = [
+        {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 80.0,
+         "binding_window": "weekly", "age_seconds": 5.0},
+        {"provider": "claude", "pool_family": "fable", "usable_now": True, "headroom_percent": 60.0,
+         "age_seconds": 5.0, "age_own": False},
+    ]
+    pools_unknown = r._providers_from_available(avail_no_own_age, age=5.0)
+    assert pools_unknown["claude"]["sublimit_ages"]["fable"] is None
+    assert r.reading_epoch(pools_unknown, now)({"pool": "claude"}) is None
+
+    # Once BOTH default AND fable have fresh post-release capture ages (age 5s), Claude reconciles cleanly!
+    avail_fresh = [
+        {"provider": "claude", "pool_family": "default", "usable_now": True, "headroom_percent": 80.0,
+         "binding_window": "weekly", "age_seconds": 5.0},
+        {"provider": "claude", "pool_family": "fable", "usable_now": True, "headroom_percent": 60.0,
+         "age_seconds": 5.0},
+    ]
+    pools_fresh = r._providers_from_available(avail_fresh, age=5.0)
+    read_fresh = r.reading_epoch(pools_fresh, now)
+    assert led.reconciled(rel, read_fresh) is True
+    assert led.stale_watermarks_for({"claude": rel_at}, read_fresh) == {}
