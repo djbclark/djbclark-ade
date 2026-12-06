@@ -1,7 +1,8 @@
 # Parallel development: hot files, claimed slices, a rebase worker and a ready queue (design, 2026-12-06)
 
-**Status: decided by the operator on 2026-12-06 (via `/steps`, section II). Paper only in this change.** Item 1 (the
-docs/queue.md split) is designed here and built in the follow-up change; items 2, 3 and 4 are designed here and not built. No
+**Status: decided by the operator on 2026-12-06 (via `/steps`, section II). Item 1 is built; items 2, 3 and 4 are paper.**
+Item 1 (the docs/queue.md split: `bin/ade-queue`, `docs/queue.d/`, `build --check` in CI) shipped in the change that added
+`bin/ade_queue.py`; items 2, 3 and 4 are designed here and not built. No
 tool reads or writes a slice `files:` field, a rebase worker or `bin/ade-ready` yet. This document is the contract those builds
 start from. Carried queue item 148 tracks the work.
 
@@ -65,7 +66,7 @@ ralph-orchestrator pilot (`aiuse-juk`) has 5 open sub-items.
 
 | # | Decision | Order |
 |---|---|---|
-| 1 | **Hot-file split.** Design first, then build; start with `docs/queue.md`. | Built first. Design: section III. Build: the follow-up change (`bin/ade-queue`, `docs/queue.d/`). |
+| 1 | **Hot-file split.** Design first, then build; start with `docs/queue.md`. | Built first. Design: section III. Built: `bin/ade-queue`, `docs/queue.d/` (2026-12-06). |
 | 2 | **Slice `files:` / `deps:` fields with overlap refusal** in fan-out, through `ade_claims`. | Design now (section IV); build after item 1. |
 | 3 | **A rebase-and-merge worker for `DIRTY` PRs.** | Design now (section V); build later, after the conflicts are measured again once item 1 has landed. |
 | 4 | **A ready queue: our own `bin/ade-ready`** over queue fragments and `ade_claims`, not beads. | Design now (section VI); build after items 1 and 2. |
@@ -104,8 +105,9 @@ deps: []
 ```
 
 and then the item's text, starting with `**title**`, as it stood after `147. `. `status` must agree with the directory
-(`carried`: `open`, `stale`: `stale`, `closed`: `closed`, `done`: `done`). `files` and `deps` are reserved for item 2 and
-rejected by nothing today; they are read as lists of strings. A fourth optional key, `order` (an integer, default 0), exists
+(`carried`: `open`, `stale`: `stale`, `closed`: `closed`, `done`: `done`). `files` and `deps` are reserved for item 2:
+`validate` checks only their form (a `deps` entry is `<section>:<id>` or `slice:<manifest>/<name>`; a `files` entry is a relative
+path or glob without `..`), nothing yet enforces or reads them. A fourth optional key, `order` (an integer, default 0), exists
 because the old file's order carried meaning (below).
 
 ***c.*** Migrating the file as it stood needs three exceptions, found by adversary rounds on this document: the Carried list
@@ -115,8 +117,8 @@ had two items numbered 65, and Done starts with `0a` before `0`. So: the migrati
 that is already in natural order keeps `order` 0; **every** item outside that run gets its own `order` (negative before the
 run, positive after it, numbered by its old position, so a group never collapses into one value and renders reversed); the
 migration PR must show `bin/ade-queue build` reproducing the old `docs/queue.md` with the same sections, items, bodies and
-order (the build's own test does); the only differences are the generated-file note, one header sentence and the blank line
-that now separates every pair of items. The second Carried 65 (the Gemini 4 trial, the newer one)
+order (the build's test uses a synthetic old file; the real reproduction is repeatable with `bin/ade-queue split --from <old docs/queue.md>`); the only differences are the generated-file note, two header sentences, the blank line
+that now separates every pair of items, and the renumbered second 65 (below). The second Carried 65 (the Gemini 4 trial, the newer one)
 becomes `65a`, an id form Done already had (`0a`), and the first keeps `65` because live documents cite it
 (`docs/central-questions-plan.md`); `ade-queue split --suffix-duplicates` does this and says so.
 
@@ -274,7 +276,7 @@ stands. An expired or released claim already constrains nothing (section 5.b), s
 ***d.*** At review and merge time, advisory first: a PR whose `git diff --name-only` (against its claim's `base_sha`) leaves
 `files` plus `shared` is flagged `slice_out_of_bounds`, a warning in `bin/ade-merge-ready --json` and in `bin/ade-ready`
 (section VI; the claim's `base_sha` is the comparison base). It becomes a refusal only after a month of measured false-positive rate, the same ladder the claim guard used
-("not yet a guard", `docs/git-guard.md`).
+("not yet a guard", the wording of AGENTS.md order 9 for the claim hook).
 
 ***6.*** **What a lead does on a refusal**, in this order: narrow the globs; order the two slices with `deps`; merge them into one
 slice; or, for a topic file hot because one subject is under change (`bin/ade_self_session.py`), accept that one slice owns it
@@ -498,7 +500,7 @@ seed list; the rebase caps (10 hunks, 200 lines are a first guess); whether `ade
 
 ## IX. Open questions for the build PRs
 
-Found by the fourth adversary round on this document (head `dcc4cf81`, all Low) and deliberately deferred: this is a contract
+Found by adversary rounds on this document (rows 1 to 12: the fourth to seventh rounds, all Low; rows 13 to 16: the full-diff pass on head `5f2f97a4`; rows 17 to 21: CodeRabbit threads on that head, deferred with a reason) and deliberately deferred: this is a contract
 for the builds, not their code, and each question is cheaper to settle where the code is. The PR named in the last column must
 answer it in its own description.
 
@@ -516,6 +518,15 @@ answer it in its own description.
 | 10 | **Test list and step 2 list.** Added in IV.7 and the VII table by the fifth round's fix; the build PR confirms each test exists. | item 2 PR |
 | 11 | **Duplicate manifest copies and `ade-pr-open`.** After a self-handoff a lookup by (`manifest`, `slice`) finds the predecessor's copy and the successor's, so "exactly one entry" refuses every later PR. Count matches per file; write the entry in every copy with the same `manifest` id and repository when no copy holds a different `pr`; refuse only when two entries in one file match or the copies disagree. | item 2 PR |
 | 12 | **Which claim `ade-pr-open` reads.** Claims expire after 72 h and a worktree can hold a later claim without `manifest`/`slice` (a re-claim, a rebase worker's). Read the newest claim on the worktree path that carries both fields, whatever its state or expiry; none found means write nothing and say so. | item 2 PR |
+| 13 | **Generated and shared files fit neither `files` nor `shared`.** The generated `docs/queue.md` and the `AGENTS.md` doc table are not additive: two slices that both add a row or an item still conflict. Add a `generated` category, or use the changelog.d model (a lead regenerates); limit the additive seed to new files. | item 1 and 2 PRs |
+| 14 | **`verdict_*` classes are too broad.** They require an exact `Verdict for head <sha>` line and would apply to every PR. Scope them to owner-pushed heads, amend `docs/code-review.md`, and reword "gates unchanged" to "no gate relaxed". | item 5 PR (rebase worker) |
+| 15 | **`bgrun` path in V.3.e and the slice-worker text.** Use the full `~/ops/site-private-djbclark/bin/bgrun`, with `bin/pytest ...` as the test command. | item 5 PR |
+| 16 | **Measure the `AGENTS.md` table share.** Its share of the 26 commits is not measured: `bin/ade-hotfiles` needs a section mode, or the target is per file. | item 2 PR |
+| 17 | **Dependencies checked before a slice starts.** If A's claim expires or is released before A's PR merges, a dependent B whose files do not overlap A's can be created from a base without A's API. Slice creation and launch refuse until each `deps` entry is done (IV.5.c), not only on overlap. | item 2 PR |
+| 18 | **A `merged` claim with uncommitted work.** A worktree whose HEAD equals the merged PR head can still hold uncommitted edits. Keep the claim while the tree is dirty and say how the check is coordinated with the owner. | item 2 PR |
+| 19 | **An old merged PR on a reused branch.** A branch reused after its PR merged can make a new claim at the old head read as merged. Require that the PR merged after the claim was created. | item 2 PR |
+| 20 | **Ready predicate and `shared` paths.** Compare an item's `files` with both `files` and `shared` of every active claim, as IV.4.b does at creation. | item 4 PR |
+| 21 | **An unrelated historical claim.** A reused worktree path can pick up an earlier manifest claim. `ade-pr-open` records a slice only when a claim carrying both `manifest` and `slice` is live for the current worktree; otherwise it leaves the slice unrecorded. | item 2 PR |
 
 ## X. Sources
 
