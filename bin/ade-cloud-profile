@@ -5,8 +5,9 @@ Installs ONLY the cloud-safe ADE subset into a target directory (default
 ~/.local/share/ade-cloud):
   - Required core: AGENTS.md (plus atomic relative symlink CLAUDE.md -> AGENTS.md),
     read-only signing/orchestration policy docs, bin/ade-template-check,
-    bin/ade-cloud-relay and its gh-shim runtime dependencies (libexec/agent-bin/gh,
-    bin/ade-gh-guard, bin/adversary_marker.py), plus the cloud-safe skills allowlist.
+    bin/ade-cloud-relay and its complete gh-shim runtime closure
+    (libexec/agent-bin/gh, bin/ade-gh-guard, bin/adversary_marker.py,
+    claude/hooks/adversary_marker_gate.py), plus the cloud-safe skills allowlist.
   - Optional Phase-0 signing suite (installed when present in --root; required when
     --require-signing is passed): lib/ade-sign/{package.json,index.js,cli.js},
     bin/ade_sign.py, bin/ade-sign-message, bin/ade-verify-message, bin/ade-sign-keys.
@@ -24,7 +25,8 @@ Explicitly REFUSES (exit 2):
     best-effort guard against accidents, not a complete DLP guarantee)
   - Path traversal ('..'), symlinked ancestors (bar exact root-owned macOS /var,
     /tmp, /etc aliases), symlinked source/target subdirectories, or unsafe existing
-    entries in --target (shared preflight across plan, --dry-run, and --yes)
+    entries / file-directory conflicts in --target (shared preflight across plan,
+    --dry-run, and --yes; all reads and writes anchored via dir_fd O_NOFOLLOW)
 
 Usage:
   ade-cloud-profile plan [--root DIR] [--target DIR] [--require-signing] [--json]
@@ -41,7 +43,6 @@ import re
 import secrets
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "bin/ade-cloud-relay",
     "bin/ade-gh-guard",
     "bin/adversary_marker.py",
+    "claude/hooks/adversary_marker_gate.py",
     "libexec/agent-bin/gh",
 )
 
@@ -94,6 +96,9 @@ CLOUD_SAFE_SKILLS: tuple[str, ...] = (
     "session-handoff",
     "steps",
 )
+
+CLOUD_SAFE_SKILLS_SET: frozenset[str] = frozenset(CLOUD_SAFE_SKILLS)
+ALL_KNOWN_FILES: frozenset[str] = frozenset(REQUIRED_FILES) | frozenset(OPTIONAL_SIGNING_FILES)
 
 FORBIDDEN_FLAGS: frozenset[str] = frozenset({
     "--secrets",
@@ -167,7 +172,8 @@ _MACOS_OS_SYMLINKS: dict[str, str] = {
 }
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
-ALLOWED_TOP_DIRS: frozenset[str] = frozenset({"bin", "docs", "lib", "libexec", "skills"})
+ALLOWED_TOP_DIRS: frozenset[str] = frozenset({"bin", "claude", "docs", "lib", "libexec", "skills"})
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 class ProfileRefusal(ValueError):
@@ -231,24 +237,104 @@ def _validate_path_ancestors(path: Path, label: str, *, allow_missing_tail: bool
     return Path(os.path.realpath(abs_p))
 
 
-def _validate_non_symlink_chain(real_base: Path, rel: Path, *, require_file: bool = False) -> Path:
-    """Verify no component under real_base/rel is a symlink."""
-    cur = real_base
-    for part in rel.parts:
-        if part in ("", ".", ".."):
-            raise ProfileRefusal(f"unsafe relative path component in {rel}")
-        cur = cur / part
+def _open_anchor_dir_fd(real_dir: Path, label: str, *, create: bool = False) -> int:
+    """Open real_dir anchored from '/' component-by-component with O_NOFOLLOW|O_DIRECTORY."""
+    if not real_dir.is_absolute() or ".." in real_dir.parts:
+        raise ProfileRefusal(f"unsafe {label} anchor: {real_dir}")
+    try:
+        cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+    except OSError as exc:
+        raise ProfileRefusal(f"cannot open root directory: {exc.strerror}") from exc
+    try:
+        for part in real_dir.parts[1:]:
+            if part in ("", ".", ".."):
+                raise ProfileRefusal(f"unsafe {label} path component: {part!r}")
+            try:
+                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise ProfileRefusal(f"{label} directory missing: {real_dir}") from None
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ProfileRefusal(f"cannot create {label} directory {part}: {exc.strerror}") from exc
+                try:
+                    nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ProfileRefusal(f"cannot open created {label} directory {part}: {exc.strerror}") from exc
+            except OSError as exc:
+                raise ProfileRefusal(f"refusing non-directory or symlink {label} component {part}: {exc.strerror}") from exc
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_sub_dir_fd(base_fd: int, parts: tuple[str, ...], *, create: bool, label: str) -> int:
+    """Walk relative directory components from base_fd using O_NOFOLLOW|O_DIRECTORY."""
+    cur_fd = os.dup(base_fd)
+    try:
+        for part in parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ProfileRefusal(f"unsafe relative path traversal in {label}")
+            try:
+                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise ProfileRefusal(f"missing directory component {part} in {label}") from None
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ProfileRefusal(f"cannot create directory {part} in {label}: {exc.strerror}") from exc
+                try:
+                    nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ProfileRefusal(f"refusing symlink or non-directory {part} in {label}: {exc.strerror}") from exc
+            except OSError as exc:
+                raise ProfileRefusal(f"refusing symlink or non-directory {part} in {label}: {exc.strerror}") from exc
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _read_rel_regular_bytes(base_fd: int, rel_p: Path) -> bytes:
+    """Read a regular non-symlink file strictly relative to base_fd using dir_fd O_NOFOLLOW."""
+    rel_label = rel_p.as_posix()
+    parent_fd = _open_sub_dir_fd(base_fd, rel_p.parent.parts, create=False, label=rel_label)
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            st = os.lstat(cur)
-        except FileNotFoundError as exc:
-            raise ProfileRefusal(f"missing expected path {rel}") from exc
+            fd = os.open(rel_p.name, flags, dir_fd=parent_fd)
         except OSError as exc:
-            raise ProfileRefusal(f"cannot stat {rel}: {exc.strerror}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise ProfileRefusal(f"refusing symlink in profile path: {rel}")
-    if require_file and not stat.S_ISREG(os.lstat(cur).st_mode):
-        raise ProfileRefusal(f"expected regular file at {rel}")
-    return cur
+            raise ProfileRefusal(f"cannot open regular file {rel_label}: {exc.strerror}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ProfileRefusal(f"path is not a regular file: {rel_label}")
+            if st.st_size > MAX_FILE_BYTES:
+                raise ProfileRefusal(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_label}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES:
+                raise ProfileRefusal(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_label}")
+            return data
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _forbidden_path_reason(rel_path: Path) -> str | None:
@@ -264,27 +350,14 @@ def _forbidden_path_reason(rel_path: Path) -> str | None:
     return None
 
 
-def _read_regular_bytes(path: Path, rel_label: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        raise ProfileRefusal(f"cannot open regular file {rel_label}: {exc.strerror}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ProfileRefusal(f"path is not a regular file: {rel_label}")
-        if st.st_size > MAX_FILE_BYTES:
-            raise ProfileRefusal(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_label}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            raise ProfileRefusal(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_label}")
-        return data
-    finally:
-        if fd >= 0:
-            os.close(fd)
+def _is_permitted_manifest_path(rel_path: Path) -> bool:
+    rel_posix = rel_path.as_posix()
+    if rel_posix in ALL_KNOWN_FILES:
+        return True
+    parts = rel_path.parts
+    if len(parts) >= 3 and parts[0] == "skills" and parts[1] in CLOUD_SAFE_SKILLS_SET:
+        return True
+    return False
 
 
 def scan_secret_bytes(data: bytes, rel_label: str) -> str | None:
@@ -299,137 +372,297 @@ def scan_secret_bytes(data: bytes, rel_label: str) -> str | None:
     return None
 
 
-def _raise_walk_error(exc: OSError) -> None:
-    raise ProfileRefusal(f"unreadable directory during profile traversal: {exc.filename}: {exc.strerror}") from exc
+def _walk_fd_tree(
+    dir_fd: int,
+    rel_prefix: Path,
+    *,
+    on_dir,
+    on_file,
+    on_symlink,
+    on_other,
+) -> None:
+    """Recursively walk a directory tree using dir_fd + O_NOFOLLOW|O_DIRECTORY (zero pathname re-resolution)."""
+    try:
+        names = sorted(os.listdir(dir_fd))
+    except OSError as exc:
+        raise ProfileRefusal(f"unreadable directory {rel_prefix.as_posix() or '.'}: {exc.strerror}") from exc
+    for name in names:
+        rel = rel_prefix / name if rel_prefix.parts else Path(name)
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError as exc:
+            raise ProfileRefusal(f"cannot stat {rel.as_posix()}: {exc.strerror}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            link_target = os.readlink(name, dir_fd=dir_fd)
+            on_symlink(rel, link_target)
+        elif stat.S_ISDIR(st.st_mode):
+            descend = on_dir(rel, st)
+            if descend:
+                try:
+                    sub_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ProfileRefusal(f"cannot descend directory {rel.as_posix()}: {exc.strerror}") from exc
+                try:
+                    _walk_fd_tree(
+                        sub_fd,
+                        rel,
+                        on_dir=on_dir,
+                        on_file=on_file,
+                        on_symlink=on_symlink,
+                        on_other=on_other,
+                    )
+                finally:
+                    os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            on_file(dir_fd, name, rel, st)
+        else:
+            on_other(rel, st)
 
 
-def _audit_target_tree(real_target: Path, *, planned_rel_files: set[str] | None = None) -> list[str]:
-    """Audit every entry in an existing target directory; fails closed on forbidden, unsafe, or secret entries."""
+def _planned_dirs_for(rel_files: set[str]) -> set[str]:
+    dirs: set[str] = set()
+    for rel in rel_files:
+        p = Path(rel).parent
+        while p.parts:
+            dirs.add(p.as_posix())
+            p = p.parent
+    return dirs
+
+
+def _audit_target_fd(
+    target_fd: int,
+    *,
+    planned_rel_files: set[str] | None,
+    check_exec_bits: bool,
+) -> list[str]:
+    """Audit every entry under target_fd via descriptor-relative traversal."""
     findings: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(real_target, followlinks=False, onerror=_raise_walk_error):
-        dirnames.sort()
-        filenames.sort()
-        for dn in list(dirnames):
-            dp = Path(dirpath) / dn
-            rel_d = dp.relative_to(real_target)
-            if os.path.islink(dp):
-                findings.append(f"unexpected directory symlink: {rel_d.as_posix()}")
-                dirnames.remove(dn)
-                continue
-            forb = _forbidden_path_reason(rel_d)
-            if forb:
-                findings.append(forb)
-                dirnames.remove(dn)
-                continue
-            if len(rel_d.parts) == 1 and rel_d.parts[0] not in ALLOWED_TOP_DIRS:
-                findings.append(f"unexpected top-level directory: {rel_d.as_posix()}")
-        for fn in filenames:
-            fp = Path(dirpath) / fn
-            rel = fp.relative_to(real_target)
-            rel_posix = rel.as_posix()
-            if os.path.islink(fp):
-                link_target = os.readlink(fp)
-                if rel_posix == "CLAUDE.md" and link_target == "AGENTS.md":
-                    continue
-                findings.append(f"unexpected symlink {rel_posix} -> {link_target}")
-                continue
-            if rel_posix == "CLAUDE.md":
-                findings.append("CLAUDE.md exists as a non-symlink file (cannot safely install CLAUDE.md -> AGENTS.md)")
-                continue
-            forb = _forbidden_path_reason(rel)
-            if forb:
-                findings.append(forb)
-                continue
-            if planned_rel_files is not None and rel_posix not in planned_rel_files:
+    planned_dirs = _planned_dirs_for(planned_rel_files) if planned_rel_files is not None else None
+
+    def on_symlink(rel: Path, link_target: str) -> None:
+        rel_posix = rel.as_posix()
+        if rel_posix == "CLAUDE.md" and link_target == "AGENTS.md":
+            return
+        findings.append(f"unexpected symlink {rel_posix} -> {link_target}")
+
+    def on_dir(rel: Path, _st: os.stat_result) -> bool:
+        rel_posix = rel.as_posix()
+        forb = _forbidden_path_reason(rel)
+        if forb:
+            findings.append(forb)
+            return False
+        if planned_rel_files is not None and rel_posix in planned_rel_files:
+            findings.append(f"directory conflicts with planned file path: {rel_posix}")
+            return False
+        if len(rel.parts) == 1 and rel.parts[0] not in ALLOWED_TOP_DIRS:
+            findings.append(f"unexpected top-level directory: {rel_posix}")
+            return False
+        if len(rel.parts) == 2 and rel.parts[0] == "skills" and rel.parts[1] not in CLOUD_SAFE_SKILLS_SET:
+            findings.append(f"unexpected skill directory: {rel_posix}")
+            return False
+        return True
+
+    def on_file(parent_fd: int, name: str, rel: Path, st: os.stat_result) -> None:
+        rel_posix = rel.as_posix()
+        if rel_posix == "CLAUDE.md":
+            findings.append("CLAUDE.md exists as a non-symlink file (cannot safely install CLAUDE.md -> AGENTS.md)")
+            return
+        forb = _forbidden_path_reason(rel)
+        if forb:
+            findings.append(forb)
+            return
+        if planned_dirs is not None and rel_posix in planned_dirs:
+            findings.append(f"file conflicts with planned directory path: {rel_posix}")
+            return
+        if planned_rel_files is not None:
+            if rel_posix not in planned_rel_files:
                 findings.append(f"unmanaged existing file in target: {rel_posix}")
+                return
+        elif not _is_permitted_manifest_path(rel):
+            findings.append(f"unmanaged file outside cloud-profile manifest: {rel_posix}")
+            return
+        if check_exec_bits and rel_posix in EXECUTABLE_REL_PATHS and (st.st_mode & 0o100) == 0:
+            findings.append(f"required executable missing execute bit: {rel_posix}")
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(name, flags, dir_fd=parent_fd)
             try:
-                data = _read_regular_bytes(fp, rel_posix)
-            except ProfileRefusal as exc:
-                findings.append(str(exc))
-                continue
-            hit = scan_secret_bytes(data, rel_posix)
-            if hit:
-                findings.append(hit)
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    findings.append(f"non-regular file: {rel_posix}")
+                    return
+                if fst.st_size > MAX_FILE_BYTES:
+                    findings.append(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_posix}")
+                    return
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    data = fh.read(MAX_FILE_BYTES + 1)
+                if len(data) > MAX_FILE_BYTES:
+                    findings.append(f"file exceeds {MAX_FILE_BYTES} byte limit: {rel_posix}")
+                    return
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except OSError as exc:
+            findings.append(f"cannot read {rel_posix}: {exc.strerror}")
+            return
+        hit = scan_secret_bytes(data, rel_posix)
+        if hit:
+            findings.append(hit)
+
+    def on_other(rel: Path, _st: os.stat_result) -> None:
+        findings.append(f"non-regular filesystem entry rejected: {rel.as_posix()}")
+
+    _walk_fd_tree(target_fd, Path(), on_dir=on_dir, on_file=on_file, on_symlink=on_symlink, on_other=on_other)
     return findings
 
 
-def collect_plan(root: Path, target: Path, *, require_signing: bool = False) -> dict[str, Any]:
-    """Build deterministic cloud-profile manifest and preflight both --root and existing --target."""
+def collect_and_stage(
+    root: Path,
+    target: Path,
+    *,
+    require_signing: bool = False,
+) -> tuple[dict[str, Any], list[tuple[str, bytes, bool]]]:
+    """Preflight --root and existing --target and stage validated source byte snapshots (shared by plan/dry-run/install)."""
     real_root = _validate_path_ancestors(root, "--root", allow_missing_tail=False)
     real_target = _validate_path_ancestors(target, "--target", allow_missing_tail=True)
 
-    present_files: list[str] = []
-    missing_required: list[str] = []
-    for rel in REQUIRED_FILES:
-        rel_p = Path(rel)
-        forb = _forbidden_path_reason(rel_p)
-        if forb:
-            raise ProfileRefusal(forb)
-        cand = real_root / rel_p
-        if cand.exists() or os.path.islink(cand):
-            _validate_non_symlink_chain(real_root, rel_p, require_file=True)
-            present_files.append(rel)
-        else:
-            missing_required.append(rel)
-    if missing_required:
-        raise ProfileRefusal(f"missing required cloud-profile files in --root: {', '.join(missing_required)}")
+    root_fd = _open_anchor_dir_fd(real_root, "--root", create=False)
+    try:
+        present_files: list[str] = []
+        missing_required: list[str] = []
+        staged: list[tuple[str, bytes, bool]] = []
 
-    present_signing: list[str] = []
-    missing_signing: list[str] = []
-    for rel in OPTIONAL_SIGNING_FILES:
-        rel_p = Path(rel)
-        forb = _forbidden_path_reason(rel_p)
-        if forb:
-            raise ProfileRefusal(forb)
-        cand = real_root / rel_p
-        if cand.exists() or os.path.islink(cand):
-            _validate_non_symlink_chain(real_root, rel_p, require_file=True)
-            present_signing.append(rel)
-        else:
-            missing_signing.append(rel)
-    if require_signing and missing_signing:
-        raise ProfileRefusal(f"--require-signing failed; missing files in --root: {', '.join(missing_signing)}")
+        def _stage_rel(rel: str) -> bool:
+            rel_p = Path(rel)
+            forb = _forbidden_path_reason(rel_p)
+            if forb:
+                raise ProfileRefusal(forb)
+            # Check existence via anchored lstat before reading
+            cur_fd = os.dup(root_fd)
+            try:
+                for part in rel_p.parent.parts:
+                    try:
+                        nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        return False
+                    except OSError as exc:
+                        raise ProfileRefusal(f"refusing unsafe source component {rel}: {exc.strerror}") from exc
+                    os.close(cur_fd)
+                    cur_fd = nxt
+                try:
+                    st = os.lstat(rel_p.name, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ProfileRefusal(f"refusing symlink or non-regular source file: {rel}")
+            finally:
+                os.close(cur_fd)
 
-    present_skills: list[str] = []
-    missing_skills: list[str] = []
-    skill_files: list[str] = []
-    for skill in CLOUD_SAFE_SKILLS:
-        sdir = real_root / "skills" / skill
-        if sdir.exists() or os.path.islink(sdir):
-            _validate_non_symlink_chain(real_root, Path("skills") / skill)
-            present_skills.append(skill)
-            for dirpath, dirnames, filenames in os.walk(sdir, followlinks=False, onerror=_raise_walk_error):
-                dirnames.sort()
-                filenames.sort()
-                for dn in dirnames:
-                    dp = Path(dirpath) / dn
-                    rel_d = dp.relative_to(real_root)
-                    if os.path.islink(dp):
-                        raise ProfileRefusal(f"refusing symlinked subdirectory in source skill: {rel_d.as_posix()}")
-                    forb = _forbidden_path_reason(rel_d)
-                    if forb:
-                        raise ProfileRefusal(forb)
-                for fn in filenames:
-                    full = Path(dirpath) / fn
-                    rel_p = full.relative_to(real_root)
-                    forb = _forbidden_path_reason(rel_p)
-                    if forb:
-                        raise ProfileRefusal(forb)
-                    _validate_non_symlink_chain(real_root, rel_p, require_file=True)
-                    skill_files.append(rel_p.as_posix())
-        else:
-            missing_skills.append(skill)
+            data = _read_rel_regular_bytes(root_fd, rel_p)
+            hit = scan_secret_bytes(data, rel)
+            if hit:
+                raise ProfileRefusal(f"refusing unsafe source file: {hit}")
+            staged.append((rel, data, rel in EXECUTABLE_REL_PATHS))
+            return True
+
+        for rel in REQUIRED_FILES:
+            if _stage_rel(rel):
+                present_files.append(rel)
+            else:
+                missing_required.append(rel)
+        if missing_required:
+            raise ProfileRefusal(f"missing required cloud-profile files in --root: {', '.join(missing_required)}")
+
+        present_signing: list[str] = []
+        missing_signing: list[str] = []
+        for rel in OPTIONAL_SIGNING_FILES:
+            if _stage_rel(rel):
+                present_signing.append(rel)
+            else:
+                missing_signing.append(rel)
+        if require_signing and missing_signing:
+            raise ProfileRefusal(f"--require-signing failed; missing files in --root: {', '.join(missing_signing)}")
+
+        present_skills: list[str] = []
+        missing_skills: list[str] = []
+        skill_files: list[str] = []
+
+        try:
+            skills_root_fd = os.open("skills", _DIR_OPEN_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            skills_root_fd = -1
+        except OSError as exc:
+            raise ProfileRefusal(f"refusing unsafe skills directory in --root: {exc.strerror}") from exc
+
+        try:
+            for skill in CLOUD_SAFE_SKILLS:
+                if skills_root_fd < 0:
+                    missing_skills.append(skill)
+                    continue
+                try:
+                    s_fd = os.open(skill, _DIR_OPEN_FLAGS, dir_fd=skills_root_fd)
+                except FileNotFoundError:
+                    missing_skills.append(skill)
+                    continue
+                except OSError as exc:
+                    raise ProfileRefusal(f"refusing unsafe source skill directory skills/{skill}: {exc.strerror}") from exc
+                present_skills.append(skill)
+                try:
+                    def on_sym(rel: Path, _lt: str) -> None:
+                        raise ProfileRefusal(f"refusing symlink in source skill: {rel.as_posix()}")
+
+                    def on_d(rel: Path, _st: os.stat_result) -> bool:
+                        forb = _forbidden_path_reason(rel)
+                        if forb:
+                            raise ProfileRefusal(forb)
+                        return True
+
+                    def on_f(_pfd: int, _nm: str, rel: Path, _st: os.stat_result) -> None:
+                        rel_posix = rel.as_posix()
+                        forb = _forbidden_path_reason(rel)
+                        if forb:
+                            raise ProfileRefusal(forb)
+                        data = _read_rel_regular_bytes(root_fd, rel)
+                        hit = scan_secret_bytes(data, rel_posix)
+                        if hit:
+                            raise ProfileRefusal(f"refusing unsafe source file: {hit}")
+                        skill_files.append(rel_posix)
+                        staged.append((rel_posix, data, False))
+
+                    def on_o(rel: Path, _st: os.stat_result) -> None:
+                        raise ProfileRefusal(f"refusing non-regular entry in source skill: {rel.as_posix()}")
+
+                    _walk_fd_tree(
+                        s_fd,
+                        Path("skills") / skill,
+                        on_dir=on_d,
+                        on_file=on_f,
+                        on_symlink=on_sym,
+                        on_other=on_o,
+                    )
+                finally:
+                    os.close(s_fd)
+        finally:
+            if skills_root_fd >= 0:
+                os.close(skills_root_fd)
+    finally:
+        os.close(root_fd)
 
     all_files = [*present_files, *present_signing]
     planned_set = set(all_files) | set(skill_files)
 
-    # Preflight existing --target so plan, --dry-run, and --yes share identical safety checks.
+    # Preflight existing --target via dir_fd so plan, --dry-run, and --yes share identical destination safety checks.
     if real_target.exists():
-        target_findings = _audit_target_tree(real_target, planned_rel_files=planned_set)
+        t_fd = _open_anchor_dir_fd(real_target, "--target", create=False)
+        try:
+            target_findings = _audit_target_fd(t_fd, planned_rel_files=planned_set, check_exec_bits=False)
+        finally:
+            os.close(t_fd)
         if target_findings:
             raise ProfileRefusal(f"existing --target failed safety preflight: {'; '.join(target_findings)}")
 
-    return {
+    plan = {
         "profile": "cloud",
         "root": str(real_root),
         "target": str(real_target),
@@ -449,136 +682,129 @@ def collect_plan(root: Path, target: Path, *, require_signing: bool = False) -> 
             "paseo-daemon-pairing",
         ],
     }
+    return plan, staged
 
 
-def _ensure_non_symlink_subdir(real_target: Path, rel_parent: Path) -> Path:
-    cur = real_target
-    for part in rel_parent.parts:
-        if part in ("", "."):
-            continue
-        if part == "..":
-            raise ProfileRefusal(f"unsafe relative target path: {rel_parent}")
-        cur = cur / part
-        if cur.exists() or os.path.islink(cur):
-            st = os.lstat(cur)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise ProfileRefusal(f"refusing symlink or non-directory inside --target: {cur}")
-        else:
-            cur.mkdir(mode=0o755)
-    return cur
-
-
-def _atomic_install_file(real_target: Path, rel: str, data: bytes, *, executable: bool) -> None:
+def _atomic_write_rel_fd(target_fd: int, rel: str, data: bytes, *, executable: bool) -> None:
     rel_p = Path(rel)
-    parent = _ensure_non_symlink_subdir(real_target, rel_p.parent)
-    dest = parent / rel_p.name
-    if dest.exists() or os.path.islink(dest):
-        st = os.lstat(dest)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ProfileRefusal(f"refusing to overwrite non-regular destination: {dest}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(parent))
+    parent_fd = _open_sub_dir_fd(target_fd, rel_p.parent.parts, create=True, label=rel)
     try:
-        os.chmod(fd, 0o755 if executable else 0o644)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, dest)
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
         try:
-            os.unlink(tmp_name)
-        except OSError:
+            st = os.lstat(rel_p.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ProfileRefusal(f"refusing to overwrite non-regular destination: {rel}")
+        except FileNotFoundError:
             pass
-        raise
+
+        tmp_name = f".{rel_p.name}.{secrets.token_hex(6)}.tmp"
+        mode = 0o755 if executable else 0o644
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, flags, mode, dir_fd=parent_fd)
+        try:
+            os.chmod(fd, mode)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, rel_p.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(parent_fd)
 
 
-def _atomic_install_symlink(real_target: Path, link_name: str, target_rel: str) -> None:
-    dest = real_target / link_name
-    if dest.exists() and not os.path.islink(dest):
-        raise ProfileRefusal(f"refusing to replace non-symlink file with symlink: {dest}")
-    tmp_link = real_target / f".{link_name}.{secrets.token_hex(6)}.tmp"
-    os.symlink(target_rel, tmp_link)
+def _atomic_symlink_fd(target_fd: int, link_name: str, link_target: str) -> None:
     try:
-        os.replace(tmp_link, dest)
+        st = os.lstat(link_name, dir_fd=target_fd)
+        if not stat.S_ISLNK(st.st_mode):
+            raise ProfileRefusal(f"refusing to replace non-symlink file with symlink: {link_name}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{link_name}.{secrets.token_hex(6)}.tmp"
+    os.symlink(link_target, tmp_name, dir_fd=target_fd)
+    try:
+        os.replace(tmp_name, link_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
     except Exception:
         try:
-            os.unlink(tmp_link)
+            os.unlink(tmp_name, dir_fd=target_fd)
         except OSError:
             pass
         raise
 
 
 def install_profile(root: Path, target: Path, *, dry_run: bool = True, require_signing: bool = False) -> dict[str, Any]:
-    plan = collect_plan(root, target, require_signing=require_signing)
-    real_root = Path(plan["root"])
-    real_target = Path(plan["target"])
-    all_rel = [*plan["files"], *plan["skill_files"]]
-
-    # Pre-scan 100% of staged files (strict UTF-8 + secret patterns) BEFORE any write.
-    staged: list[tuple[str, bytes, bool]] = []
-    for rel in all_rel:
-        src = real_root / rel
-        data = _read_regular_bytes(src, rel)
-        hit = scan_secret_bytes(data, rel)
-        if hit:
-            raise ProfileRefusal(f"refusing to install unsafe source file: {hit}")
-        staged.append((rel, data, rel in EXECUTABLE_REL_PATHS))
-
+    plan, staged = collect_and_stage(root, target, require_signing=require_signing)
     if dry_run:
-        return {
-            "ok": True,
-            "mode": "dry-run",
-            "written": 0,
-            **plan,
-        }
+        return {"ok": True, "mode": "dry-run", "written": 0, **plan}
 
-    if not real_target.exists():
-        real_target.mkdir(parents=True, mode=0o755, exist_ok=True)
-    # Re-verify target anchor right before writes.
-    real_target = _validate_path_ancestors(real_target, "--target", allow_missing_tail=False)
+    real_target = Path(plan["target"])
+    target_fd = _open_anchor_dir_fd(real_target, "--target", create=True)
+    try:
+        # Re-audit under the opened target_fd immediately before writing.
+        planned_set = {rel for rel, _, _ in staged}
+        target_findings = _audit_target_fd(target_fd, planned_rel_files=planned_set, check_exec_bits=False)
+        if target_findings:
+            raise ProfileRefusal(f"existing --target failed safety preflight: {'; '.join(target_findings)}")
 
-    for rel, data, is_exec in staged:
-        _atomic_install_file(real_target, rel, data, executable=is_exec)
+        for rel, data, is_exec in staged:
+            _atomic_write_rel_fd(target_fd, rel, data, executable=is_exec)
+        _atomic_symlink_fd(target_fd, "CLAUDE.md", "AGENTS.md")
+    finally:
+        os.close(target_fd)
 
-    _atomic_install_symlink(real_target, "CLAUDE.md", "AGENTS.md")
-
-    return {
-        "ok": True,
-        "mode": "applied",
-        "written": len(staged),
-        **plan,
-    }
+    return {"ok": True, "mode": "applied", "written": len(staged), **plan}
 
 
 def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
-    """Audit an installed cloud profile directory (strict UTF-8, manifest, forbidden names/dirs, symlinks)."""
+    """Audit an installed cloud profile directory via dir_fd traversal (manifest, exec bits, UTF-8, secrets)."""
     try:
         real_target = _validate_path_ancestors(target, "--target", allow_missing_tail=False)
+        target_fd = _open_anchor_dir_fd(real_target, "--target", create=False)
     except ProfileRefusal as exc:
         return False, {"ok": False, "profile": "cloud", "target": str(target), "findings": [str(exc)]}
 
     try:
-        findings = _audit_target_tree(real_target, planned_rel_files=None)
-    except ProfileRefusal as exc:
-        return False, {"ok": False, "profile": "cloud", "target": str(real_target), "findings": [str(exc)]}
+        try:
+            findings = _audit_target_fd(target_fd, planned_rel_files=None, check_exec_bits=True)
+        except ProfileRefusal as exc:
+            return False, {"ok": False, "profile": "cloud", "target": str(real_target), "findings": [str(exc)]}
 
-    for req in REQUIRED_FILES:
-        if not (real_target / req).is_file() or os.path.islink(real_target / req):
-            findings.append(f"missing required file: {req}")
-    claude_link = real_target / "CLAUDE.md"
-    if not os.path.islink(claude_link) or os.readlink(claude_link) != "AGENTS.md":
-        findings.append("CLAUDE.md must be a relative symlink to AGENTS.md")
+        for req in REQUIRED_FILES:
+            rel_p = Path(req)
+            try:
+                pfd = _open_sub_dir_fd(target_fd, rel_p.parent.parts, create=False, label=req)
+            except ProfileRefusal:
+                findings.append(f"missing required file: {req}")
+                continue
+            try:
+                st = os.lstat(rel_p.name, dir_fd=pfd)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    findings.append(f"required file is not regular non-symlink: {req}")
+                elif req in EXECUTABLE_REL_PATHS and (st.st_mode & 0o100) == 0:
+                    findings.append(f"required executable missing execute bit: {req}")
+            except FileNotFoundError:
+                findings.append(f"missing required file: {req}")
+            finally:
+                os.close(pfd)
+
+        try:
+            cst = os.lstat("CLAUDE.md", dir_fd=target_fd)
+            if not stat.S_ISLNK(cst.st_mode) or os.readlink("CLAUDE.md", dir_fd=target_fd) != "AGENTS.md":
+                findings.append("CLAUDE.md must be a relative symlink to AGENTS.md")
+        except FileNotFoundError:
+            findings.append("CLAUDE.md must be a relative symlink to AGENTS.md")
+    finally:
+        os.close(target_fd)
 
     ok = len(findings) == 0
-    return ok, {
-        "ok": ok,
-        "profile": "cloud",
-        "target": str(real_target),
-        "findings": findings,
-    }
+    return ok, {"ok": ok, "profile": "cloud", "target": str(real_target), "findings": findings}
 
 
 def _emit(obj: dict[str, Any], as_json: bool) -> None:
@@ -624,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s_plan = sub.add_parser("plan", parents=[shared], help="print-only manifest plan and target preflight", allow_abbrev=False)
+    s_plan = sub.add_parser("plan", parents=[shared], help="print-only manifest plan and full source/target preflight", allow_abbrev=False)
     s_plan.add_argument("--require-signing", action="store_true", help="fail if optional Phase-0 signing files are absent")
 
     s_inst = sub.add_parser("install", parents=[shared], help="install cloud profile (default --dry-run)", allow_abbrev=False)
@@ -641,8 +867,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if a.cmd == "plan":
-            res = {"ok": True, "mode": "plan", **collect_plan(root, target, require_signing=a.require_signing)}
-            _emit(res, a.json)
+            plan, _ = collect_and_stage(root, target, require_signing=a.require_signing)
+            _emit({"ok": True, "mode": "plan", **plan}, a.json)
             return EXIT_OK
         if a.cmd == "install":
             res = install_profile(root, target, dry_run=not a.yes, require_signing=a.require_signing)
