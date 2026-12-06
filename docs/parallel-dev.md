@@ -1,0 +1,375 @@
+# Parallel development: hot files, claimed slices, a rebase worker and a ready queue (design, 2026-12-06)
+
+**Status: decided by the operator on 2026-12-06 (via `/steps`, section II). Paper only in this change.** Item 1 (the
+docs/queue.md split) is designed here and built in the follow-up change; items 2, 3 and 4 are designed here and not built. No
+tool reads or writes a slice `files:` field, a rebase worker or `bin/ade-ready` yet. This document is the contract those builds
+start from. Carried queue item 148 tracks the work.
+
+## I. The problem and the evidence
+
+***1.*** Many agents work in this repository at once, each in its own claimed worktree (AGENTS.md order 9). That removed
+dirty-tree collisions. It did not remove merge conflicts: two worktrees can still edit the same lines of the same file, and
+the second PR to merge goes red with `CONFLICTING`. A conflicted PR stops being mergeable by `bin/ade-merge-ready`
+(class `conflicting`) until somebody rebases it by hand.
+
+***2.*** The numbers, taken on 2026-12-06 (the operator's research pass; re-read at base `6c877841` the same day):
+
+***a.*** Volume: 180 commits in the 7 days to 2026-12-06 (172 when re-counted later that day with `git log --since='7 days ago'
+origin/master`; the window moves).
+
+***b.*** Open pull requests: 13, of which 5 `DIRTY` (#1335, #1308, #1294, #1281, #290) and 3 `BLOCKED`. Re-read with
+`gh pr view` later the same day: 14 open, 7 `CONFLICTING`/`DIRTY` (the five plus #1361 and #1357), 5 `MERGEABLE`/`CLEAN`, 2
+`UNKNOWN` (GitHub had not computed them yet). Only one open PR (#1267) edits `docs/queue.md`; #1281 and #1363 edit `AGENTS.md`.
+
+***c.*** Changes per file over the last 200 commits, `changelog.d/` left out (the per-PR fragments already removed that hot
+spot, `docs/code-review.md` rule 10):
+
+| File | Commits touching it |
+|---|---|
+| `bin/ade_self_session.py` | 31 |
+| `AGENTS.md` | 26 |
+| `docs/self-session.md` | 25 |
+| `docs/queue.md` | 18 (19 when re-counted at `6c877841`) |
+| `tests/test_self_session.py` | 17 (16 re-counted) |
+
+***d.*** Two kinds of hot file sit in that table. A **topic file** (`ade_self_session.py`, its doc and its tests) is hot because
+one subject is under heavy change: that is a scheduling problem, and the answer is exclusive ownership (section IV). A
+**list file** (`AGENTS.md`'s tables, `docs/queue.md`) is hot because every unrelated change adds one line to the same place:
+that is a layout problem, and the answer is one file per entry (section III), the same move `changelog.d/` made.
+
+***3.*** Outside evidence, read on 2026-12-06 (a blog summary of the papers, not the papers; its claims are quoted as claims):
+
+***a.*** [The Multi-Agent Coordination Problem](https://codex.danielvaughan.com/2026/06/06/multi-agent-coordination-problem-concurrent-agents-semantic-conflicts-codex-cli/)
+cites the AgenticFlict dataset (arXiv:2604.03551): a 27.67% conflict rate across 142,000+ AI-written pull requests. Its remedies:
+exclusive file ownership plus stable contracts ("the 27.67% conflict rate drops to near zero ... in files they exclusively
+own": the article's statement, not a measurement it reports), additive-only rules (new code in new files, never appended to
+shared barrel files), and a merge-first cadence (merge the first finished branch at once, then rebase the rest; never let
+branches age past one working session). It also lists what fails: optimistic concurrency, peer negotiation between equal
+agents and long-held locks.
+
+***b.*** [GitHub's merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+tests each PR on the latest base plus the PRs ahead of it, and removes a PR whose checks fail or that "conflicts with the base
+branch". It does not resolve conflicts. [AgentVera's write-up](https://agentvera.dev/en/blog/merge-queue-for-ai-agents/) makes the
+same point for agent branches: test what the base will look like after the branch lands, and hand a conflict to a resolver
+agent that keeps the intent of both sides.
+
+***c.*** Issue trackers for agents: [beads](https://github.com/gastownhall/beads) (`bd`, Dolt; embedded mode is a single writer,
+server mode a shared `dolt sql-server`; installs git hooks unless told not to) and
+[beads_rust](https://github.com/Dicklesworthstone/beads_rust) (`br` 0.7.6, SQLite plus JSONL, no daemon, no hooks, no
+auto-commit, claims inside a `BEGIN IMMEDIATE` transaction). Both offer a "ready" list (open, not blocked, not deferred).
+The sibling project `aiuse` has used `bd` 1.3.4 since October: 76 issues, 13 open, last updated 2026-12-01, `.beads` last
+committed 2026-10-17, its `.beads/hooks` took over `core.hooksPath`, an `AGENTS.md` override was needed, and the
+ralph-orchestrator pilot (`aiuse-juk`) has 5 open sub-items.
+
+## II. The four decisions (operator, 2026-12-06)
+
+| # | Decision | Order |
+|---|---|---|
+| 1 | **Hot-file split.** Design first, then build; start with `docs/queue.md`. | Built first. Design: section III. Build: the follow-up change (`bin/ade-queue`, `docs/queue.d/`). |
+| 2 | **Slice `files:` / `deps:` fields with overlap refusal** in fan-out, through `ade_claims`. | Design now (section IV); build after item 1. |
+| 3 | **A rebase-and-merge worker for `DIRTY` PRs.** | Design now (section V); build later, after the conflicts are measured again once item 1 has landed. |
+| 4 | **A ready queue: our own `bin/ade-ready`** over queue fragments and `ade_claims`, not beads. | Design now (section VI); build after items 1 and 2. |
+
+***1.*** The order is dependency order. Item 4 reads the fragments item 1 creates and the `files:`/`deps:` item 2 adds. Item 3
+is last on purpose: item 1 removes one class of conflict at the source and item 2 removes another, so the rebase worker should
+be sized by what is left. Measure first (section VIII).
+
+***2.*** The verdict on beads, recorded so it is not re-opened by accident: upstream `bd` is ruled out. It would be a fifth
+state store next to the claim registry, the queue, the report files and Paseo's own records; its Dolt server mode is a daemon
+other agents depend on, which is AGENTS.md order 12 territory (shared runtime, proven on a disposable copy, swapped only with
+approval); and its hook takeover of `core.hooksPath` collides with `ade-git-guard`'s ref hooks (`docs/git-guard.md`), which
+refuse that very setting. What we keep from it is the idea: a **ready list computed from dependencies and ownership**.
+
+## III. Item 1: the hot-file split (design; built in the docs/queue.md split)
+
+***1.*** Rule: a file that every change appends to becomes a directory with one file per entry, plus a generator that renders
+the old file so readers and links keep working. `changelog.d/` is the model (one fragment per PR, one writer folds).
+
+***2.*** `docs/queue.md` first because it is both a list file and the input of item 4. Layout:
+
+***a.*** `docs/queue.d/_header.md`: the title and the intro, verbatim. `docs/queue.d/<section>/_section.md`: the `## ` heading
+(and any text under it) of one section. Sections, in render order: `stale`, `carried`, `closed`, `done`.
+
+***b.*** `docs/queue.d/<section>/<ID>-<slug>.md`: one item. Item numbers repeat across sections (Carried 1 and Done 1 are
+different items), so the directory is part of the identity and numbers stay exactly as they were. The file starts with a small
+front matter block:
+
+```
+---
+id: 147
+status: open
+files: []
+deps: []
+---
+```
+
+and then the item's text, starting with `**title**`, as it stood after `147. `. `status` must agree with the directory
+(`carried`: `open`, `stale`: `stale`, `closed`: `closed`, `done`: `done`). `files` and `deps` are reserved for item 2 and
+rejected by nothing today; they are read as lists of strings.
+
+***c.*** `bin/ade-queue build` writes `docs/queue.md` from the fragments, deterministically (Carried newest number first, the
+other sections oldest first, the order the file had); `bin/ade-queue build --check` exits 1 when `docs/queue.md` differs from
+what the fragments render (CI runs it); `bin/ade-queue validate` checks the fragments alone.
+
+***3.*** Not decided here, to be re-measured after the queue split lands: the next list files in line are the AGENTS.md
+"Read before acting" table (26 changes) and `docs/skills.md` (16). The topic files (`ade_self_session.py`, its doc, its tests)
+are item 2's job, not a split's.
+
+## IV. Item 2: slice `files:` / `deps:` and overlap refusal (design)
+
+***1.*** Today a lead cuts slices "that touch disjoint files" (`skills/fan-out/SKILL.md` section 1) by judgment, and nothing
+checks it. The design makes the claim explicit and machine-checked, in the place that already owns "who may write where":
+`bin/ade_claims.py`.
+
+***2.*** **Slice manifest.** A lead that fans out writes one JSON file (stdlib only; `ade-worker-run` and `ade_claims` must not
+need a TOML reader on Apple's Python 3.9) next to its report directory, `~/.local/state/agent-reports/<lead id>/slices.json`:
+
+```
+{"v": 1, "repo": "djbclark-ade",
+ "slices": [
+   {"name": "queue-split", "kind": "code",
+    "files":  ["bin/ade-queue", "bin/ade_queue.py", "tests/test_ade_queue.py", "docs/queue.d/**"],
+    "shared": ["changelog.d/*"],
+    "deps":   [],
+    "check":  "bin/pytest tests/test_ade_queue.py"}
+ ]}
+```
+
+***a.*** `name`: the `--slice` name (`[A-Za-z0-9][A-Za-z0-9._-]*`, as `ade-worker-run` already requires). Unique in the file.
+
+***b.*** `files` (required for a slice that writes): the exclusive write set. Repo-relative POSIX paths or globs: `*` inside one
+path segment, `**` any number of segments, a trailing `/` a whole subtree. A read-only slice writes `"files": []` and never
+conflicts.
+
+***c.*** `shared` (optional): paths the slice will append to without owning them, limited to the repository's additive
+allowlist, `config/ade.toml` `[parallel].additive` (seed: `changelog.d/*`, `docs/queue.d/**`; a file joins it only when
+editing it never collides, that is, when each change is a new file). Anything else a slice touches that is not in `files` is a
+violation (see 6).
+
+***d.*** `deps` (optional): slice names that must be **merged** before this one starts. The dependency is on landing, not on
+finishing: a slice that needs another's API reads it from master.
+
+***3.*** **Claim record.** The registry's claim (schema `v` 1, section "Claim file" of `ade_claims.py`) gains two optional
+lists, `files` and `shared`, written by `ade_claims.py new --files GLOB ... --shared GLOB ...` (and `ade-new-worktree`, which
+takes them from the slice manifest). Optional means additive: a record without them, which is every record written before the
+build, constrains nothing and is constrained by nothing. `_sanitize` forces both to lists of strings on read, like the other
+fields, so a hostile record cannot crash the guard.
+
+***4.*** **The overlap check.** Two glob sets overlap when some path could match both. A full intersection of two globs is
+not needed; a conservative test is, and a false "overlap" is acceptable (the lead narrows a glob) where a false "disjoint" is
+not:
+
+***a.*** Split each pattern into segments. Compare segment by segment while both are literal: a mismatch means disjoint.
+At the first segment where either has a wildcard, `*` or `**`, stop and report overlap when the segments left of that point
+were equal and the wildcard segment could match the other's segment (`fnmatch` of one against the other, in both directions);
+`**` matches everything below. A trailing `/` is `/**`.
+
+***b.*** Two `files` sets overlap when any pattern of one overlaps any pattern of the other. `shared` against `files`
+overlaps (an owner is touching what another appends to); `shared` against `shared` does not.
+
+***c.*** The result names the pair, `slice-a: bin/ade_self_session.py` against `slice-b: bin/ade_*.py`, so the lead sees what
+to change.
+
+***5.*** **Where it runs, in three places, strictest last.**
+
+***a.*** At plan time: `route_agent.py plan` (or a small `bin/ade-slices check slices.json`) checks every pair in the manifest
+and refuses with exit 2 when two slices overlap and neither lists the other in `deps` (directly or through a chain). A pair
+ordered by `deps` is not an overlap: the later slice starts after the earlier one merged.
+
+***b.*** At worktree creation: `ade_claims.py new --files ...` runs the same test against every **other active, unexpired**
+claim of the same `repo_origin` (`normalize_origin`), inside the registry lock that already serializes `create_claim`, so two
+slices cannot both pass and then both claim. A hit raises `FilesClaimed` and exits 5 (3 is "id exists", 4 is "path owned";
+5 is new), naming the claim id, its owner label and the overlapping pair. Expired, released and merged claims constrain nothing
+(the existing rule: expiry is read, not stored), so a slice that merged frees its files with no extra step.
+
+***c.*** At review and merge time, advisory first: a PR whose `git diff --name-only` (against its claim's `base_sha`) leaves
+`files` plus `shared` is flagged `slice_out_of_bounds`, a warning in `bin/ade-merge-ready --json` and in `bin/ade-ready`
+(section VI). It becomes a refusal only after a month of measured false-positive rate, the same ladder the claim guard used
+("not yet a guard", `docs/git-guard.md`).
+
+***6.*** **What a lead does on a refusal**, in this order: narrow the globs; order the two slices with `deps`; merge them into one
+slice; or, for a topic file hot because one subject is under change (`bin/ade_self_session.py`), accept that one slice owns it
+for now. There is no automatic wait and no stealing a claim: a wait is a wait kind (`docs/wait-kinds.md`) and a design of its
+own, and `ade_claims` stays a registry, not a scheduler.
+
+***7.*** **Tests the build owes.** Overlap predicate table tests (literal/literal, glob/literal, `**`, trailing `/`, `shared`
+rules); `new --files` against an active, an expired and a released claim; two concurrent `new` calls, exactly one wins; a legacy
+record without `files` constrains nothing; a hostile record (`files: 3`) is repaired on read; manifest `deps` cycle refused.
+Before building, `tool-find` for an existing glob-overlap helper (`docs/tool-discovery.md`).
+
+***8.*** **A measurement script.** The ranking in section I becomes `bin/ade-hotfiles --since 7d --commits 200` (read-only,
+prints the table), so "measure again" is one command. It is a build task of this item.
+
+## V. Item 3: a rebase-and-merge worker for DIRTY PRs (design)
+
+***1.*** A PR that goes `CONFLICTING` waits for its author; the author may be archived, out of quota or busy. A scripted worker
+makes the rebase cheap, and merge-first cadence (section I.3.a) says to do it at once: after every merge, the next PR in line
+is rebased on the new master, not on a base that has already moved twice.
+
+***2.*** **What it is.** One command, `bin/ade-rebase-worker`, in two halves split at the line the rules draw: a **mechanical
+half** that is a script (select, claim, rebase, mechanical resolvers, verify, push) and a **judgment half** that is a routed
+Paseo worker (a conflict no resolver knows). The merge itself is never the worker's: workers do not wait on CI (rule 20 of
+[dispatch-footer.md](dispatch-footer.md)) and the lead merges when ready (AGENTS.md "Master is PR-only").
+
+***3.*** **Flow**, per PR, one at a time per base branch (a lock under `~/.local/state/djbclark-ade/rebase-worker/`; two rebases
+in flight would each be stale when the other merged):
+
+***a.*** *Select.* From `ade-merge-ready --json`, class `conflicting`, and only a PR that is: same repository (not a fork head),
+authored by `djbclark` and pushed by that account, not a draft, not the child of an open parent (a stacked child is the job of
+`ade-merge-ready stack-rebase`, which this reuses), and not carrying a `rebase=skip` label. Everything else is reported, never
+touched. Dry run by default; `--yes` acts.
+
+***b.*** *Claim.* If the PR's branch has an **active** claim of another owner, skip: its author is still working and the
+claim guard would refuse the push anyway. If the claim is expired or released, create a fresh claimed worktree at the PR head
+with `bin/ade-new-worktree` (AGENTS.md order 9; never the shared checkout).
+
+***c.*** *Rebase.* `git fetch`, `git rebase origin/<base>` (the base from the remote's own HEAD, not typed). On conflicts, apply
+the **mechanical resolvers**, a short allowlist whose result is a pure function of the two sides: a generated file is rebuilt
+(`bin/ade-queue build` for `docs/queue.md`, `bin/changelog-fold` never needed because fragments do not conflict); both sides'
+added rows in an additive table are kept (AGENTS.md "Read before acting"); a conflict in `changelog.d/` fragments of other
+PRs is taken from the base. Any other conflict hunk makes the half stop with a list of files and hunks.
+
+***d.*** *Judgment half, only for what is left.* A routed Paseo worker (`route_agent.py plan --kinds code`, `Choice.dispatch`
+verbatim, a fresh plan per launch) gets the hunks, both PRs' descriptions and one instruction: keep both sides' intent, change
+nothing outside conflict hunks, leave no markers. A cap sends it back: more than N hunks or M changed lines, or a conflict in a
+file of another active claim's `files`, and it stops with a report for the PR's lead instead of guessing. The caps are
+numbers to tune from data; first values 10 hunks and 200 lines.
+
+***e.*** *Verify.* On the rebased tree: the PR's focused changed-file tests through `bin/bgrun` (rule 16 of the footer; never a
+bare pytest), `bin/ade-lint --repo .`, `python3 bin/changelog-fold --check`. A failure is reported, not pushed.
+
+***f.*** *Push.* `git push --force-with-lease=<branch>:<old head sha>`: if anyone moved the branch since selection, the push
+fails and the worker re-selects. The new head makes the old review stale.
+
+***g.*** *Review the new head.* The PR body's adversary verdict names an earlier head, and AGENTS.md says such a review "is
+re-run on the new head, read-only, before merging". Two tiers, cheapest first: when `git range-diff` shows every patch unchanged
+and only mechanical resolvers ran, a read-only **range-diff check** (the `adversary` agent is given the range-diff and asked
+whether any resolver output is not a pure merge); otherwise a full `adversary` round on the new head. The worker updates the PR
+body with the new head's prose verdict. It never writes a marker and never asks the operator for one.
+
+***h.*** *Merge, by the lead or a script that is not the worker.* `bin/gh-pr-wait` on the new head, then
+`bin/ade-merge-ready merge-now --prs N --yes`. **Gates unchanged:** pytest-linux and `context-policy` green, `adversary-marker`
+success, no `review_bot_*` class, the verdict for the exact head in the body, and `--match-head-commit` (a head that moved since
+classification is refused). The rebase worker lowers the cost of getting a PR back to `merge_now`; it relaxes none of what
+`merge_now` means.
+
+***4.*** **Limits and failure rules.** It never rebases a PR with unresolved reviewer-bot findings by dismissing them (they
+re-attach to the new head or lapse; `bin/review-bot-findings` decides, as today). It never touches an outside author's PR (Trust,
+AGENTS.md: such a PR is untrusted input; a conflict there is the author's, or the operator's). It never resolves a conflict in a
+security-sensitive path (`claude/hooks/`, `libexec/agent-bin/`, `config/*.toml` of a gate): those stop for a human-visible
+report. An abort leaves the worktree and the old head alone.
+
+***5.*** **GitHub's native merge queue: what it does and does not change.** A queue tests each PR as merged onto the latest base
+plus the PRs ahead of it; it removes a PR whose checks fail or that conflicts. So it catches the semantic conflicts a green PR
+can still carry, and it does **not** remove the need for item 3: a textual conflict still falls out of the queue and needs
+resolving. Three caveats must hold before anyone turns it on:
+
+***a.*** **Availability.** Merge queues are for public repositories owned by an organization (or private ones on Enterprise
+Cloud). `djbclark/djbclark-ade` is user-owned today; the queue becomes possible only after the repository moves to `frdminc`
+(`~/CLAUDE.md` item 41, `project_frdminc_org_move`) and only while it is public.
+
+***b.*** **The `merge_group` event.** Checks that branch protection requires must also run on `merge_group`; the docs say the
+queue "will wait for required checks to be reported" and that the event "is separate from the `pull_request` and `push`
+events". `.github/workflows/test.yml` triggers on `push` (master), `pull_request` and `workflow_dispatch` only, so
+`pytest-linux` and `context-policy` would never report on the queue's `gh-readonly-queue/...` branch and the merge would stall.
+Every workflow that supplies a required check needs `merge_group:` added.
+
+***c.*** **The marker gate and the merge command.** `adversary-marker` runs as a `workflow_run` of Tests and reads a PR's body,
+comments and head; a queue branch has no PR. Under a queue the check would have to pass on `merge_group` without a PR (the PR
+already passed it when it was queued) and `bin/ade-merge-ready merge-now` would have to enqueue instead of squash-merging
+directly. `gh pr merge` is documented to need no merge strategy on a queue branch and to enable auto-merge when required checks
+have not passed; whether `--match-head-commit` is honoured on that path is **not verified here** and is part of the pilot.
+Pilot in a scratch repository in the `frdminc` organization first (AGENTS.md order 12 spirit: prove it on a disposable copy);
+until then merging stays as it is.
+
+## VI. Item 4: `bin/ade-ready` (design)
+
+***1.*** The question it answers: "which queue item can an agent start now, with nothing it would collide with?". It is the
+useful half of beads' `ready`, computed from stores we already have and run by us.
+
+***2.*** **Inputs** (read-only, no daemon, no new store):
+
+***a.*** the queue fragments, `docs/queue.d/carried/*.md`, parsed by the same code as `bin/ade-queue` (item 1): `id`, `status`,
+`files`, `deps` from the front matter, the title from the first bold span;
+
+***b.*** the claim registry, `ade_claims.list_claims("active")`: which files are being written now, and by whom;
+
+***c.*** optionally the state of an item's dependencies: a `deps` entry names a queue item (`carried:121`) or a slice
+(`slice:queue-split`); an item is done when its fragment moved to `done/` or `closed/`, a slice when its claim is `merged`;
+
+***d.*** optionally open PRs (one `gh` GraphQL call, budgeted under rule 26 of [dispatch-footer.md](dispatch-footer.md)) to show which item a PR already
+carries.
+
+***3.*** **Ready**: `status: open`, every `deps` entry done, and the item's `files` overlap no active claim's `files` (the
+section IV predicate). An item with no `files` is ready only if it also has no `deps` and is marked `kind: docs`
+(a field item 4 adds with the first build); otherwise it is `unscoped` and listed apart, because "ready" without a write set
+is a promise nobody checked.
+
+***4.*** **Outputs.** `bin/ade-ready` prints the table; `--json` prints one object per item:
+
+```
+{"id": 121, "section": "carried", "title": "...", "state": "ready" | "blocked" | "claimed" | "unscoped",
+ "blocked_by": [{"kind": "dep", "ref": "carried:119"}, {"kind": "files", "claim": "<claim id>", "owner": "<label>", "pair": ["a/*", "a/b.py"]}],
+ "files": [...], "pr": 1267 | null}
+```
+
+Exit 0 whether or not anything is ready (it is a report), 2 on an unreadable fragment or registry (fail closed: an unreadable
+claim record is "claimed", never "ready"). A `--claim ID --worktree DIR` step is deliberately absent from the first build: an
+agent starts the item through `ade-new-worktree --files ...`, which runs the same check under the lock, so there is one
+authority and `ade-ready` cannot race it.
+
+***5.*** **Why not beads**, concretely (section II.2 has the verdict): the queue fragments are already the issue store and are
+reviewed like code; `ade_claims` is already the claim registry with expiry and owner rebinding that survives self-handoff;
+a `bd` database would duplicate both, and its hook and daemon models are the two things this repository forbids. The one
+thing we do not have today is the `ready` query, and that is one read-only script.
+
+## VII. Order of work and what each step changes
+
+| Step | Slice | Depends on | Changes |
+|---|---|---|---|
+| 1 | docs/queue.md split (`bin/ade-queue`, `docs/queue.d/`, CI check) | this document | `docs/queue.md` becomes generated; `changelog.d`-style add-a-file for new items |
+| 2 | `bin/ade-hotfiles`; `files:`/`deps:` manifest, `ade_claims new --files`, plan-time check | step 1's front matter | claim schema (additive), `ade-new-worktree`, `route_agent.py plan`, fan-out skill |
+| 3 | measure again: conflicts per merged PR and `CONFLICTING` PRs, before and after steps 1-2 | steps 1-2 for a week | decides whether step 4 is worth building and its caps |
+| 4 | `bin/ade-ready` | steps 1-2 | a read-only command; nothing else |
+| 5 | `bin/ade-rebase-worker` | step 3's numbers | a scheduled or lead-run script; no gate changes |
+| 6 | merge queue pilot | repository on `frdminc`, public | `merge_group` triggers, marker gate under a queue |
+
+***1.*** Each step is its own PR with its own adversary round and CI. Steps 2 and 4 touch live coordination (the claim
+registry), so their builds follow AGENTS.md order 12: tests on a temporary `ADE_STATE_DIR`, never the live registry.
+
+## VIII. Success measures, risks, open points
+
+***1.*** **Measures, re-run weekly with one command** (`bin/ade-hotfiles` plus `gh pr list --json mergeStateStatus`): commits
+per file for the top five (target: `docs/queue.md` and the AGENTS.md table out of the top five); open PRs in `CONFLICTING` at
+any time (target: at most one for more than a day); PRs that needed a manual rebase per week.
+
+***2.*** **Risks.**
+
+***a.*** *Number collisions in the queue split.* Two PRs that each add "the next number" no longer collide in git (the
+fragments have different names), so the duplicate surfaces as a failed `bin/ade-queue validate` on the second PR to be updated,
+not as a conflict. `ade-queue new` picks the next number over the working tree and the fetched default branch, which narrows
+the window and does not close it. This is stated in the build's PR.
+
+***b.*** *Declared files are a promise, not a sandbox.* An agent can touch what it did not declare; the advisory
+`slice_out_of_bounds` flag and the claim guard's existing seatbelt framing apply (`ade_claims.py` header: "a seatbelt, not a
+sandbox").
+
+***c.*** *Over-claiming.* A lead that declares `docs/**` blocks every other docs slice. The overlap report names the pair so the
+glob is narrowed; the 72 h claim expiry bounds a forgotten claim.
+
+***d.*** *The rebase worker's blind spot.* A rebase that merges cleanly can still be semantically wrong (the CodeCRDT 5-10%
+figure in the coordination article). The re-review on the new head and the tests are the net; a queue would add a third.
+
+***3.*** **Open points left for the builds** (each with a reversible default named in its PR): the exact `[parallel].additive`
+seed list; the rebase caps (10 hunks, 200 lines are a first guess); whether `ade-ready` reads PRs by default or only on
+`--prs`; whether `slice_out_of_bounds` should ever block.
+
+## IX. Sources
+
+***1.*** Papers and posts, read 2026-12-06: the coordination article and its AgenticFlict (arXiv:2604.03551), CooperBench
+(arXiv:2601.13295) and CodeCRDT (arXiv:2510.18893) citations (section I.3.a); GitHub's merge-queue page and `gh pr merge`
+manual (section V.5); AgentVera on merge queues for agents; the beads and beads_rust READMEs (section I.3.c).
+
+***2.*** In-repo: `bin/ade_claims.py` (claim schema, `create_claim`, expiry), `bin/ade-merge-ready` (classes, `merge-now`,
+`stack-rebase`), `.github/workflows/test.yml` (triggers), `changelog.d/README.md` and `docs/code-review.md` rule 10 (the
+fragment precedent), `docs/git-guard.md`, `docs/wait-kinds.md`, `skills/fan-out/SKILL.md`.
