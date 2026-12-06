@@ -308,7 +308,7 @@ class Witness:
     def from_json(cls, text: str, max_age_seconds: int) -> "Witness":
         d = json.loads(text)
         return cls(d["fixture_id"], int(d["epoch"]), int(d["receipt_count"]), int(d["min_revision"]),
-                   int(d.get("commit_count", 0)), dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
+                   int(d["commit_count"]), dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
 
     def gate(self, fixture_id: str, epoch: int, receipts: int, revision: int, commits: int, now: dt.datetime) -> Result | None:
         if self.fixture_id != fixture_id:
@@ -498,8 +498,10 @@ class Ledger:
         if bad:
             return bad
         if done.value is not None:  # already receipted: never call the sink again
-            if done.value.get("effect_id") != env.effect_id:
-                return Result(State.CONFLICT, "envelope differs from the receipted effect; sink not called")
+            same = self.reconcile(env)  # answer, effect id and decision revision must match the commit
+            if same.state is not State.ALREADY_COMMITTED or done.value.get("effect_id") != env.effect_id:
+                return same if same.state is not State.ALREADY_COMMITTED else Result(
+                    State.CONFLICT, "envelope differs from the receipted effect; sink not called")
             return Result(State.RECEIPT_RECORDED, "receipt already recorded", done.value["receipt"])
         seen = self.reconcile(env)
         if seen.state in (State.NO_QUORUM, State.QUARANTINED, State.CONFLICT):

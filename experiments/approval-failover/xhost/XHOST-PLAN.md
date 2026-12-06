@@ -18,7 +18,7 @@ authority and not a replacement.
 | `xhost_ledger.py` | The adapter: mutual-TLS etcd client with a pinned leaf certificate per endpoint and a rollback guard; strict envelope parsing against pinned identities; the witness gate; the ledger pipeline (commit, reconcile, execute, record receipt); an idempotent sink double; peer identity pin checks. |
 | `xhost_preflight.py` | Offline manifest check (default); `--render-etcd ROLE` prints the authenticated voter argv for review; owned-process records; `--online` read-only probes behind approval + confirmation. |
 | `manifest.example.json` | Placeholder manifest (`example: true`, private placeholder addresses, no real host). Valid for `plan` only. |
-| `test_xhost.py` | 95 focused synthetic tests (no real host; TLS tests use a throwaway in-process fake gateway on loopback). |
+| `test_xhost.py` | 96 focused synthetic tests (no real host; TLS tests use a throwaway in-process fake gateway on loopback). |
 | `READINESS.md`, `local-results.txt` | Sanitized local results and the unproven list. |
 
 ## II. Role map (three independently stoppable disposable hosts + witness)

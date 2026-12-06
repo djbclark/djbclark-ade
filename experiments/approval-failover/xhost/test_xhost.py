@@ -261,7 +261,7 @@ def envelope(ident="a", answer="allow", epoch=1, **over):
 
 
 def witness(**over):
-    d = {"fixture_id": FID, "epoch": 1, "receipt_count": 0, "min_revision": 1, "issued_at": NOW.isoformat()}
+    d = {"fixture_id": FID, "epoch": 1, "receipt_count": 0, "min_revision": 1, "commit_count": 0, "issued_at": NOW.isoformat()}
     d.update(over)
     return xl.Witness.from_json(json.dumps(d), 300)
 
@@ -771,3 +771,16 @@ def test_shared_identities_across_hosts_are_refused():
     m = good()
     m["peers"]["pins"], m["artifacts"]["etcd"] = [], "x"
     assert {"PEER_PINS", "ARTIFACT"} <= codes(m, "provision")
+
+
+def test_receipted_path_rechecks_the_envelope_and_witness_needs_commit_count(rig):
+    _kv, led, sink, _ = rig
+    led.commit(envelope("a"), "nats")
+    led.execute(envelope("a"), sink)
+    for bad in (envelope("a", "deny"), envelope("a", decision_revision=2), envelope("a", effect_id="effect-zzz")):
+        res = led.execute(bad, sink)
+        assert res.state is xl.State.CONFLICT and res.sink_calls == 0
+    assert sink.count("effect-a") == 1
+    with pytest.raises(KeyError):  # a checkpoint without commit_count must not silently disable the check
+        xl.Witness.from_json(json.dumps({"fixture_id": FID, "epoch": 1, "receipt_count": 0, "min_revision": 1,
+                                         "issued_at": NOW.isoformat()}), 300)

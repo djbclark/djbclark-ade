@@ -7,7 +7,7 @@ Production NATS, Paseo, credentials, routing and live seats were not touched. `m
 ## What passed locally (synthetic, one machine)
 
 Command: `bin/pytest -v experiments/approval-failover/xhost/test_xhost.py` via `bgrun`.
-Result: **95 passed**, 0 skipped. Per-test list: [local-results.txt](local-results.txt).
+Result: **96 passed**, 0 skipped. Per-test list: [local-results.txt](local-results.txt).
 
 - Manifest rules at `plan`/`provision`/`run`: loopback, public, DNS, unspecified, CGNAT, shared address/failure domain (IPv6 spellings normalized), Mac-like host names (including the witness), production ports, port range, shared listeners, public bootstrap, non-fixture NATS subject/stream/production reference, nested or non-normalized store paths, inline secret-shaped keys, missing listener pins, placeholders, approval window (expired, future, reversed, too long), witness not independent, unpinned or identical peers, firewall/Tailscale fault methods.
 - Preflight: offline exit codes; authenticated `etcd` argv rendering (https only, client and peer cert auth); `--online` refused without an approved, unexpired, error-free manifest and a repeated fixture id (no network touched in that test); listener and pin probes via fakes; owned-process records (pid, start time, command, fixture id in the command; reused or foreign pid refused; 0600 files).
