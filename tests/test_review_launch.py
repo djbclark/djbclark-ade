@@ -932,9 +932,11 @@ def test_the_forced_env_is_in_the_check_key_and_the_cached_check_json(world, mon
     fake = str(world.bin / "claude")
     before = mod.check_key(fake, "review")[0]
     assert before and mod.check_key(fake, "review")[0] == before
-    monkeypatch.setattr(mod, "FORCED_ENV", {**mod.FORCED_ENV, "X_EXTRA": "1"})
+    orig_forced = mod.FORCED_ENV
+    monkeypatch.setattr(mod, "FORCED_ENV", {**orig_forced, "X_EXTRA": "1"})
     assert mod.check_key(fake, "review")[0] != before                                # changing the env invalidates the cache
-    monkeypatch.setattr(mod, "FORCED_ENV", mod.FORCED_ENV)
+    monkeypatch.setattr(mod, "FORCED_ENV", orig_forced)
+    assert mod.check_key(fake, "review")[0] == before                                # restored: the next change is independent
     monkeypatch.setattr(mod, "STRIPPED_ENV", (*mod.STRIPPED_ENV, "X_OTHER"))
     assert mod.check_key(fake, "review")[0] != before
 
