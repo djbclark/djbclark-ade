@@ -205,14 +205,33 @@ def decode_strict_utf8(raw_bytes: bytes) -> str:
         raise SignError("version", "invalid UTF-8 byte sequence") from exc
 
 
+_MACOS_OS_SYMLINKS: dict[str, str] = {
+    "/var": "/private/var",
+    "/tmp": "/private/tmp",
+    "/etc": "/private/etc",
+}
+
+
+def _check_dir_stat(st: os.stat_result, *, euid: int, failure_class: str) -> None:
+    if not stat.S_ISDIR(st.st_mode):
+        raise SignError(failure_class, "ancestor path component is not a directory")
+    if st.st_uid not in (0, euid):
+        raise SignError(failure_class, "ancestor directory owner untrusted")
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0 and not (bool(mode & stat.S_ISVTX) and st.st_uid == 0):
+        raise SignError(failure_class, "ancestor directory is group/world writable")
+
+
 def _validate_ancestors(target: Path, *, failure_class: str, allow_missing_tail: bool = False) -> None:
     """Validate every existing ancestor component from root down to target.parent.
 
-    Rejects user-owned intermediate symlinks and non-sticky group/world-writable
-    directories so a protected leaf directory cannot be redirected through an
-    untrusted ancestor. Permits root-owned OS top-level symlinks (e.g. macOS
-    /var -> /private/var and /tmp -> /private/tmp).
+    Rejects '..' path components, user-owned or non-OS intermediate symlinks, and
+    non-sticky group/world-writable directories. On macOS, permits only the exact
+    root-owned OS symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
+    and validates their resolved target chain as well.
     """
+    if ".." in target.parts:
+        raise SignError(failure_class, "parent traversal component '..' rejected")
     euid = os.geteuid()
     abs_path = Path(os.path.abspath(str(target)))
     ancestors = list(reversed(abs_path.parents))
@@ -227,27 +246,30 @@ def _validate_ancestors(target: Path, *, failure_class: str, allow_missing_tail:
             raise SignError(failure_class, "ancestor directory unreadable") from exc
 
         if stat.S_ISLNK(st.st_mode):
-            if st.st_uid != 0:
+            expected_target = _MACOS_OS_SYMLINKS.get(str(anc)) if sys.platform == "darwin" else None
+            if expected_target is None or st.st_uid != 0:
                 raise SignError(failure_class, "untrusted intermediate symlink rejected")
-            try:
-                resolved_st = os.stat(anc)
-            except OSError as exc:
-                raise SignError(failure_class, "dangling intermediate symlink rejected") from exc
-            if resolved_st.st_uid != 0 or not stat.S_ISDIR(resolved_st.st_mode):
-                raise SignError(failure_class, "untrusted intermediate symlink target rejected")
+            resolved = os.path.realpath(anc)
+            if resolved != expected_target:
+                raise SignError(failure_class, "unexpected OS symlink target rejected")
+            resolved_path = Path(resolved)
+            for r_anc in [*reversed(resolved_path.parents), resolved_path]:
+                try:
+                    rst = os.lstat(r_anc)
+                except OSError as exc:
+                    raise SignError(failure_class, "resolved OS symlink target unreadable") from exc
+                if stat.S_ISLNK(rst.st_mode):
+                    raise SignError(failure_class, "chained symlink rejected")
+                _check_dir_stat(rst, euid=euid, failure_class=failure_class)
             continue
 
-        if not stat.S_ISDIR(st.st_mode):
-            raise SignError(failure_class, "ancestor path component is not a directory")
-        if st.st_uid not in (0, euid):
-            raise SignError(failure_class, "ancestor directory owner untrusted")
-        mode = stat.S_IMODE(st.st_mode)
-        if (mode & 0o022) != 0 and not (bool(mode & stat.S_ISVTX) and st.st_uid == 0):
-            raise SignError(failure_class, "ancestor directory is group/world writable")
+        _check_dir_stat(st, euid=euid, failure_class=failure_class)
 
 
 def _ensure_trusted_dir(path: Path, failure_class: str = "key") -> Path:
     """Ensure a non-symlink, owner-only (0700) state directory under trusted ancestors."""
+    if ".." in path.parts:
+        raise SignError(failure_class, "parent traversal component '..' rejected")
     euid = os.geteuid()
     abs_dir = Path(os.path.abspath(str(path)))
     _validate_ancestors(abs_dir, failure_class=failure_class, allow_missing_tail=True)
@@ -309,6 +331,14 @@ def _validate_existing_private_file(path: Path, failure_class: str) -> None:
         raise SignError(failure_class, "state file permissions too broad")
 
 
+def _resolve_trusted_file(path: Path, *, failure_class: str = "key") -> tuple[Path, Path]:
+    """Validate no traversal components and resolve a leaf file inside a trusted 0700 directory."""
+    if ".." in path.parts or not path.name or path.name in (".", ".."):
+        raise SignError(failure_class, "unsafe file path rejected")
+    trusted_dir = _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    return trusted_dir, trusted_dir / path.name
+
+
 def _read_regular_nofollow(
     path: Path,
     *,
@@ -317,11 +347,12 @@ def _read_regular_nofollow(
     require_trusted_ancestors: bool = False,
     failure_class: str = "key",
 ) -> str:
+    open_target = path
     if require_trusted_ancestors:
-        _ensure_trusted_dir(path.parent, failure_class=failure_class)
+        _, open_target = _resolve_trusted_file(path, failure_class=failure_class)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(str(path), flags)
+        fd = os.open(str(open_target), flags)
     except OSError as exc:
         raise SignError(failure_class, "failed to open regular file") from exc
     try:
@@ -342,8 +373,7 @@ def _read_regular_nofollow(
 
 
 def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") -> None:
-    trusted_dir = _ensure_trusted_dir(path.parent, failure_class=failure_class)
-    real_target = trusted_dir / path.name
+    trusted_dir, real_target = _resolve_trusted_file(path, failure_class=failure_class)
     _validate_existing_private_file(real_target, failure_class=failure_class)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{real_target.name}.", dir=str(trusted_dir))
     try:
@@ -366,8 +396,7 @@ def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") 
 
 def _create_exclusive_private(path: Path, text: str, *, failure_class: str = "key") -> None:
     """Create a brand-new 0600 regular file without clobbering any existing entry."""
-    trusted_dir = _ensure_trusted_dir(path.parent, failure_class=failure_class)
-    real_target = trusted_dir / path.name
+    _, real_target = _resolve_trusted_file(path, failure_class=failure_class)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(real_target), flags, 0o600)
@@ -394,8 +423,7 @@ def _create_exclusive_private(path: Path, text: str, *, failure_class: str = "ke
 
 def _prepare_sqlite_file(db_path: Path, *, failure_class: str) -> Path:
     """Validate trusted directory + sidecars and pre-create DB 0600 without mutating process umask."""
-    trusted_dir = _ensure_trusted_dir(db_path.parent, failure_class=failure_class)
-    real_db = trusted_dir / db_path.name
+    _, real_db = _resolve_trusted_file(db_path, failure_class=failure_class)
     for suffix in ("", "-wal", "-shm"):
         _validate_existing_private_file(Path(str(real_db) + suffix), failure_class=failure_class)
     if not real_db.exists():
@@ -433,23 +461,21 @@ def _harden_sqlite_sidecars(real_db: Path, *, failure_class: str) -> None:
 
 @contextlib.contextmanager
 def _acquire_store_locks(static_path: Path, session_db: Path) -> Iterator[None]:
-    """Acquire authoritative per-store flock files in deterministic sorted order.
+    """Acquire authoritative per-store flock files ordered strictly by filesystem (st_dev, st_ino).
 
-    Every writer sharing either static_path or session_db serializes on that exact
-    store's lock file, eliminating lost revocations and cross-store duplicate races.
+    Deduplicates and orders by (st_dev, st_ino) rather than path text so case-insensitive
+    volumes (macOS APFS) cannot deadlock when two callers use different case aliases.
     """
-    static_dir = _ensure_trusted_dir(static_path.parent, failure_class="key")
-    session_dir = _ensure_trusted_dir(session_db.parent, failure_class="key")
-    lock_paths = sorted(
-        {
-            static_dir / f"{static_path.name}.lock",
-            session_dir / f"{session_db.name}.lock",
-        },
-        key=lambda p: str(p),
-    )
-    fds: list[int] = []
+    static_dir, static_target = _resolve_trusted_file(static_path, failure_class="key")
+    session_dir, session_target = _resolve_trusted_file(session_db, failure_class="key")
+    candidates = [
+        static_dir / f"{static_target.name}.lock",
+        session_dir / f"{session_target.name}.lock",
+    ]
+    opened: dict[tuple[int, int], int] = {}
+    locked_fds: list[int] = []
     try:
-        for lp in lock_paths:
+        for lp in candidates:
             _validate_existing_private_file(lp, failure_class="key")
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             try:
@@ -461,18 +487,31 @@ def _acquire_store_locks(static_path: Path, session_db: Path) -> Iterator[None]:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
                     raise SignError("key", "registry lock file unsafe")
-                fcntl.flock(fd, fcntl.LOCK_EX)
             except Exception:
                 os.close(fd)
                 raise
-            fds.append(fd)
+            dev_ino = (st.st_dev, st.st_ino)
+            if dev_ino in opened:
+                os.close(fd)
+            else:
+                opened[dev_ino] = fd
+
+        for dev_ino in sorted(opened.keys()):
+            fd = opened[dev_ino]
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked_fds.append(fd)
         yield
     finally:
-        for fd in reversed(fds):
+        for fd in reversed(locked_fds):
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
+            except OSError:
+                pass
+        for fd in opened.values():
+            try:
                 os.close(fd)
+            except OSError:
+                pass
 
 
 def _safe_meta(val: Any, max_len: int) -> str | None:
@@ -485,8 +524,7 @@ def _safe_meta(val: Any, max_len: int) -> str | None:
 
 def preflight_audit(audit_path: Path) -> Path:
     """Verify the audit log path can be opened safely for append before committing state."""
-    trusted_dir = _ensure_trusted_dir(audit_path.parent, failure_class="audit")
-    real_audit = trusted_dir / audit_path.name
+    _, real_audit = _resolve_trusted_file(audit_path, failure_class="audit")
     _validate_existing_private_file(real_audit, failure_class="audit")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -685,9 +723,18 @@ def format_utc(epoch: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+_HOMEBREW_ROOT = Path("/opt/homebrew")
+
+
+def _is_macos_homebrew_admin_dir(anc: Path, ast: os.stat_result) -> bool:
+    """Narrow exception: macOS Homebrew /opt/homebrew subtree owned by user/root with admin group (gid 80)."""
+    if sys.platform != "darwin" or ast.st_gid != 80:
+        return False
+    return anc == _HOMEBREW_ROOT or _HOMEBREW_ROOT in anc.parents
+
+
 def _is_trusted_executable(candidate: str) -> str | None:
     euid = os.geteuid()
-    egid = os.getegid()
     try:
         real = Path(os.path.realpath(candidate))
         st = os.stat(real)
@@ -701,23 +748,20 @@ def _is_trusted_executable(candidate: str) -> str | None:
         return None
     if st.st_uid not in (0, euid):
         return None
-    # Validate ancestors of the resolved executable: no untrusted symlinks, no world-writable
-    # dirs, and group-writable permitted only for root/self/macOS-Homebrew-admin (gid 80).
+    # Reject all group/world-writable ancestors by default; allow only macOS Homebrew /opt/homebrew admin (gid 80).
     for anc in reversed(real.parents):
         try:
             ast = os.lstat(anc)
         except OSError:
             return None
         if stat.S_ISLNK(ast.st_mode):
-            if ast.st_uid != 0:
-                return None
-            continue
+            return None
         if not stat.S_ISDIR(ast.st_mode) or ast.st_uid not in (0, euid):
             return None
         amode = stat.S_IMODE(ast.st_mode)
         if (amode & 0o002) != 0:
             return None
-        if (amode & 0o020) != 0 and ast.st_gid not in (0, egid, 80):
+        if (amode & 0o020) != 0 and not _is_macos_homebrew_admin_dir(anc, ast):
             return None
     return str(real)
 

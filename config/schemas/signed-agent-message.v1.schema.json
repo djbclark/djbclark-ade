@@ -96,6 +96,8 @@
     },
     "sig": {
       "type": "string",
+      "minLength": 88,
+      "maxLength": 88,
       "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
     }
   }

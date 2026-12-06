@@ -73,17 +73,30 @@ def test_schemas_canonical_signature_regex_and_golden_fixtures() -> None:
     msg_schema = json.loads((SCHEMAS_DIR / "signed-agent-message.v1.schema.json").read_text(encoding="utf-8"))
     appr_schema = json.loads((SCHEMAS_DIR / "operator-approval.v1.schema.json").read_text(encoding="utf-8"))
     expected_sig_pattern = "^[A-Za-z0-9+/]{85}[AQgw]==$"
-    assert msg_schema["properties"]["sig"]["pattern"] == expected_sig_pattern
-    assert appr_schema["properties"]["sig"]["pattern"] == expected_sig_pattern
 
-    # Validate representative canonical vs noncanonical padding bits against the schema regex
-    sig_rx = re.compile(expected_sig_pattern)
-    assert sig_rx.fullmatch("A" * 85 + "A==") is not None
-    assert sig_rx.fullmatch("A" * 85 + "Q==") is not None
-    assert sig_rx.fullmatch("A" * 85 + "g==") is not None
-    assert sig_rx.fullmatch("A" * 85 + "w==") is not None
-    assert sig_rx.fullmatch("A" * 85 + "B==") is None  # non-zero padding bits rejected
-    assert sig_rx.fullmatch("A" * 85 + "A==\n") is None
+    for schema in (msg_schema, appr_schema):
+        sig_prop = schema["properties"]["sig"]
+        assert sig_prop["minLength"] == 88
+        assert sig_prop["maxLength"] == 88
+        assert sig_prop["pattern"] == expected_sig_pattern
+
+        # Validate schema constraints directly (minLength + maxLength + search-based regex)
+        sig_rx = re.compile(sig_prop["pattern"])
+
+        def _schema_accepts(
+            val: str,
+            min_len: int = sig_prop["minLength"],
+            max_len: int = sig_prop["maxLength"],
+            rx: re.Pattern[str] = sig_rx,
+        ) -> bool:
+            return min_len <= len(val) <= max_len and rx.search(val) is not None
+
+        assert _schema_accepts("A" * 85 + "A==")
+        assert _schema_accepts("A" * 85 + "Q==")
+        assert _schema_accepts("A" * 85 + "g==")
+        assert _schema_accepts("A" * 85 + "w==")
+        assert not _schema_accepts("A" * 85 + "B==")  # non-zero padding bits rejected
+        assert not _schema_accepts("A" * 85 + "A==\n")  # trailing LF rejected even by search()!
 
     msg_fix = ade_sign.parse_strict_json((FIXTURES_DIR / "unsigned-message.v1.json").read_text(encoding="utf-8"))
     assert msg_fix["type"] == "ade-agent-message" and msg_fix["v"] == 1 and "sig" not in msg_fix
@@ -352,6 +365,32 @@ def test_intermediate_symlink_no_path_node_and_readonly_sqlite_rollback(
     mid_sym.symlink_to(real_base)
     with pytest.raises(ade_sign.SignError):
         ade_sign._ensure_trusted_dir(mid_sym / "leaf")
+
+    # Parent traversal '..' rejected before resolution (Round-3 MEDIUM-1)
+    with pytest.raises(ade_sign.SignError):
+        ade_sign._ensure_trusted_dir(real_base / "sub" / ".." / "leaf")
+    with pytest.raises(ade_sign.SignError):
+        ade_sign._read_regular_nofollow(real_base / "sub" / ".." / "key.pem", require_trusted_ancestors=True)
+
+    # Group-writable ancestor outside /opt/homebrew rejected for Node executable (Round-3 MEDIUM-3)
+    gw_dir = tmp_path / "gw_node_dir"
+    gw_dir.mkdir(mode=0o775)
+    os.chmod(gw_dir, 0o775)
+    gw_node = gw_dir / "node"
+    gw_node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(gw_node, 0o755)
+    assert ade_sign._is_trusted_executable(str(gw_node)) is None
+
+    # Case-insensitive alias lock ordering by (st_dev, st_ino) cannot deadlock (Round-3 MEDIUM-2)
+    alias_dir = _private_dir(tmp_path, "AliasLock")
+    p_upper = alias_dir / "SIGN-KEYS.toml"
+    p_lower = alias_dir / "sign-keys.toml"
+    s_a = alias_dir / "sessA.sqlite"
+    s_b = alias_dir / "sessB.sqlite"
+    with ade_sign._acquire_store_locks(p_upper, s_a):
+        pass
+    with ade_sign._acquire_store_locks(p_lower, s_b):
+        pass
 
     # Ambient PATH fallback is never used when ADE_SIGN_NODE_BIN is invalid (MEDIUM-3)
     fake_bin_dir = _private_dir(tmp_path, "fakebin")
