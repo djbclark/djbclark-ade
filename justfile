@@ -69,6 +69,25 @@ install *args:
     #!/usr/bin/env bash
     set -euo pipefail
     root="{{ root }}"
+    profile=""
+    want_profile=false
+    passthrough=()
+    for arg in "$@"; do
+      if [[ "$want_profile" == true ]]; then profile="$arg"; want_profile=false; continue; fi
+      case "$arg" in
+        --profile) want_profile=true ;;
+        --profile=*) profile="${arg#--profile=}" ;;
+        *) passthrough+=("$arg") ;;
+      esac
+    done
+    if [[ "$want_profile" == true ]]; then printf '%s\n' "--profile needs a value" >&2; exit 2; fi
+    if [[ -n "$profile" ]]; then
+      if [[ "$profile" == "cloud" ]]; then
+        exec "${root}/bin/ade-cloud-profile" install --root "${root}" ${passthrough[@]+"${passthrough[@]}"}
+      fi
+      printf '%s\n' "unsupported install profile '${profile}' (supported: cloud)" >&2
+      exit 2
+    fi
     live=false
     state_args=()
     want_state=false
