@@ -369,6 +369,8 @@ def _forbidden_path_reason(rel_path: Path) -> str | None:
     name = rel_path.name.lower()
     if name in FORBIDDEN_BASENAMES or name in FORBIDDEN_DIRNAMES:
         return f"forbidden artifact name {rel_path.as_posix()}"
+    if name == ".env" or name.startswith(".env."):
+        return f"forbidden secret environment file {rel_path.as_posix()}"
     for suf in FORBIDDEN_SUFFIXES:
         if name.endswith(suf):
             return f"forbidden artifact suffix {suf} ({rel_path.as_posix()})"

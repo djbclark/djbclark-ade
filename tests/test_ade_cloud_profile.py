@@ -327,6 +327,29 @@ def test_canonical_skill_entrypoints_required_and_forbidden_target_destination_r
         assert r_forb.returncode == 2, f"{bad_target}: {r_forb.stdout}"
         assert not bad_target.exists()
 
+    # Supplemental UTF-8 Markdown inside an allowlisted skill is accepted, while .env/.env.* is refused
+    # in both staging (install) and standalone target auditing (verify).
+    (root / "skills" / "research" / "notes.md").write_text("# supplemental notes\n", encoding="utf-8")
+    t_supp = tmp_path / "supp-target"
+    r_supp = _run("install", "--root", str(root), "--target", str(t_supp), "--yes", "--json")
+    assert r_supp.returncode == 0, r_supp.stderr
+    assert (t_supp / "skills" / "research" / "notes.md").is_file()
+    assert _run("verify", "--target", str(t_supp), "--json").returncode == 0
+
+    for env_name in (".env", ".env.local"):
+        (t_supp / "skills" / "research" / env_name).write_text("DATABASE_PASSWORD=example-passphrase\n", encoding="utf-8")
+        r_ver_env = _run("verify", "--target", str(t_supp), "--json")
+        assert r_ver_env.returncode == 1
+        assert any(".env" in f for f in json.loads(r_ver_env.stdout)["findings"])
+        (t_supp / "skills" / "research" / env_name).unlink()
+
+        (root / "skills" / "research" / env_name).write_text("DATABASE_PASSWORD=example-passphrase\n", encoding="utf-8")
+        t_env = tmp_path / f"env-target-{env_name.replace('.', '_')}"
+        r_inst_env = _run("install", "--root", str(root), "--target", str(t_env), "--yes", "--json")
+        assert r_inst_env.returncode == 2
+        assert not t_env.exists()
+        (root / "skills" / "research" / env_name).unlink()
+
 
 def test_filesystem_io_error_during_apply_returns_structured_json(tmp_path: Path) -> None:
     if os.geteuid() == 0:
