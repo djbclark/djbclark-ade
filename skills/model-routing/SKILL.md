@@ -144,15 +144,21 @@ an archived TUI or infer that a manual Pi smoke test authorizes automatic routin
 Agent-tool sub-agents run with `model: "sonnet"`; Claude code slices use Sonnet.
 D5. **Quota fit uses `[dispatch.estimate_floor]` (and repo overrides for tendcf / nix2cf).** `route_agent.py plan` /
 `pool_fits` refuse a slice that does not fit the **current** remaining reading. A plan alone does not know what a sibling lead
-launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, `docs/gates.md` section D):
-`plan` subtracts the other holders' live reservations from pool headroom and from the per-wave cap; `reserve` takes the slot
-atomically; `release` frees it. Before EVERY frontier launch (cross-family review included):
+launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, updated 2026-12-06
+for Issue #1348; `docs/gates.md` section D):
+`plan` and `adjust` subtract other holders' live reservations, all unreconciled `settling` rows, and any unreserved live Paseo
+frontier consumers from pool headroom and from the per-wave cap (failing closed if the ledger or Paseo census is unreadable, or
+if an unreconciled `settling` row aged past 30 minutes without a post-release pool reading — refresh via `aiuse --available --live`);
+`reserve` takes the slot atomically under the same checks; `release` frees the slot into `settling` until a post-release reading
+arrives. Before EVERY frontier launch (cross-family review included):
 `route_agent.py plan --kinds frontier --holder "$PASEO_AGENT_ID" --repo REPO` (choose from it), then
 `route_agent.py reserve --kinds frontier --pool POOL --holder "$PASEO_AGENT_ID" --repo REPO --slice NAME --ttl 10800`
-(exit 0 prints the reservation id; **75 = refused, hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
-launch, `route_agent.py attach ID --consumer <full agent id>`, and `route_agent.py release ID` only when the consumer has
-finished (`release ID --unused` if the launch never happened; `renew ID --ttl SECONDS` **before** `until` when a run will
-outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). Non-frontier kinds still rely on
+(exit 0 prints the reservation id; **75 = refused — cap, headroom, timed-out unreconciled settling row, or unreadable Paseo census: hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
+launch through `bin/ade-worker-run --reservation ID ...` (required for `--label ade.kind=frontier` and `frontier_models` launches;
+automatically attaches the spawned agent id to the reservation after launch), and archive/close the finished frontier worker when
+running `route_agent.py release ID` (`release ID --unused` if the launch never happened; `renew ID --ttl SECONDS` **before** `until`
+when a run will outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). `route_agent.py ls --pool POOL --json`
+surfaces both active reservations and any unreserved live Paseo frontier consumers (`state: "unreserved"`). Non-frontier kinds still rely on
 re-running `plan` just before each `paseo run` and on not launching more same-pool slices from one snapshot than the floor
 estimate fits in remaining.
 D5b. **A quota window that already reset reads fresh, not as its old reading (2026-11-20).** Never dispatch from memory of a pool's

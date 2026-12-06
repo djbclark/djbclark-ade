@@ -79,6 +79,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import uuid
 from typing import NamedTuple
@@ -1366,6 +1367,129 @@ def validate_flags_only_for_brief_file(rest: list[str]) -> None:
         i += 1
 
 
+def _frontier_modules():
+    """Lazy-import `ade_frontier_reservations` and `route_agent` for frontier launch validation and attach."""
+    import ade_frontier_reservations as led
+    import route_agent as ra
+    return led, ra
+
+
+def _parse_launch_frontier_info(args: list[str]) -> tuple[bool, str, str]:
+    """Extract `(is_frontier_kind, provider_spec, model_spec)` from the `paseo run` flag prefix of `args`."""
+    is_frontier_kind = False
+    provider_spec = ""
+    model_spec = ""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--" or not tok.startswith("-"):
+            break
+        flag, sep, value = tok.partition("=")
+        end = i + 1
+        if flag in VALUE_FLAGS and not sep:
+            if end < len(args):
+                value = args[end]
+                end += 1
+            else:
+                value = ""
+        if flag == "--label" and "=" in value:
+            k, _, v = value.partition("=")
+            if k.strip() == "ade.kind" and v.strip().lower() == "frontier":
+                is_frontier_kind = True
+        elif flag == "--provider" and value:
+            provider_spec = value.strip()
+        elif flag in ("--model", "-m") and value:
+            model_spec = value.strip()
+        i = end
+    return is_frontier_kind, provider_spec, model_spec
+
+
+def validate_frontier_reservation(
+    rest: list[str], reservation_id: str | None, *, lead: str, repo: str | None, slice_name: str,
+) -> str | None:
+    """Enforce `--reservation <ID>` for frontier launches (`--label ade.kind=frontier` or a frontier model).
+
+    Returns the validated reservation id when this launch is bound to one (so post-launch auto-attach runs),
+    or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on missing,
+    unknown, expired, non-held, wrong-pool, or unreadable-ledger reservations.
+    """
+    is_frontier_kind, provider_spec, model_spec = _parse_launch_frontier_info(rest)
+    rid = (reservation_id or "").strip() or None
+    if not is_frontier_kind and not rid and not provider_spec and not model_spec:
+        return None
+    try:
+        led, ra = _frontier_modules()
+    except Exception as exc:  # noqa: BLE001 - fail closed if reservation enforcement modules cannot load
+        if is_frontier_kind or rid:
+            raise Refused(f"cannot load frontier reservation modules, failing closed: {exc}") from exc
+        raise Refused(f"cannot verify whether launch is frontier (module load failed): {exc}") from exc
+    target_pool = ra.frontier_service_for(provider_spec, model_spec, kind="frontier" if is_frontier_kind else None)
+    if not is_frontier_kind and target_pool is None and rid is None:
+        return None
+    pool_hint = target_pool or "<pool>"
+    reserve_cmd = (
+        f"{ROOT / 'bin/route_agent.py'} reserve --kinds frontier --pool {pool_hint} "
+        f"--holder {lead} --repo {repo or '<repo>'} --slice {slice_name} --ttl {int(led.DEFAULT_TTL_S)}"
+    )
+    if is_frontier_kind and target_pool is None:
+        raise Refused(
+            f"frontier launch (--label ade.kind=frontier) with provider {provider_spec or '(none)'!r} "
+            f"cannot be mapped to a frontier pool; pass a frontier --provider and --reservation <ID> "
+            f"after reserving: {reserve_cmd}"
+        )
+    if rid is None:
+        raise Refused(
+            f"frontier launch on pool {target_pool!r} requires --reservation <ID>; "
+            f"reserve a slot first: {reserve_cmd}"
+        )
+    try:
+        rows = led.read_rows()
+    except led.LedgerError as exc:
+        raise Refused(f"frontier reservation ledger unreadable, failing closed: {exc}") from exc
+    row = next((r for r in rows if r["id"] == rid), None)
+    if row is None:
+        raise Refused(f"frontier reservation {rid!r} was not found in the ledger; reserve a slot first: {reserve_cmd}")
+    if row["state"] != "held":
+        raise Refused(
+            f"frontier reservation {rid!r} is in state {row['state']!r}, not 'held'; reserve a new slot: {reserve_cmd}"
+        )
+    now = time.time()
+    if not led.is_held(row, now):
+        raise Refused(f"frontier reservation {rid!r} has expired; reserve a new slot: {reserve_cmd}")
+    check_pool = target_pool
+    if check_pool is None and (provider_spec or model_spec):
+        base_prov, mod = ra._split_provider_model(provider_spec, model_spec)
+        mapped = ra.dispatch_service_name(base_prov, mod) if base_prov else ""
+        if mapped in ra.BY_NAME:
+            check_pool = mapped
+    if check_pool is not None:
+        peers = ra.reservation_peers(check_pool)
+        if row["pool"] not in peers:
+            raise Refused(
+                f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {check_pool!r} "
+                f"(peers: {', '.join(sorted(peers))}); reserve a slot for {check_pool}: {reserve_cmd}"
+            )
+    return rid
+
+
+def attach_frontier_reservation(reservation_id: str, agent_id: str) -> dict[str, object]:
+    """Attach a newly spawned consumer `agent_id` to its validated frontier reservation; never hides a launched worker."""
+    try:
+        led, _ = _frontier_modules()
+        attached = led.attach(reservation_id, [agent_id])
+        if attached is None:
+            msg = f"reservation {reservation_id} was no longer active when attaching consumer {agent_id}"
+            sys.stderr.write(f"ade-worker-run: warning: {msg}\n")
+            return {"reservationId": reservation_id, "reservationAttachError": msg}
+        return {"reservationId": reservation_id, "reservationAttached": True}
+    except Exception as exc:  # noqa: BLE001 - worker already launched; warn loudly and keep agentId in JSON
+        sys.stderr.write(
+            f"ade-worker-run: warning: failed to attach consumer {agent_id} to frontier reservation "
+            f"{reservation_id}: {exc}\n"
+        )
+        return {"reservationId": reservation_id, "reservationAttachError": str(exc)}
+
+
 def launch(opts, rest: list[str]) -> int:
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
@@ -1449,6 +1573,9 @@ def launch(opts, rest: list[str]) -> int:
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
+    frontier_reservation_id = validate_frontier_reservation(
+        rest, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
+    )
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
@@ -1587,6 +1714,9 @@ def launch(opts, rest: list[str]) -> int:
             raise Refused("paseo run printed no agentId; check `paseo ls -g --json` for the new agent") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
             raise Refused("paseo run printed an unusable agentId (expected a UUID)")
+        reservation_out: dict[str, object] = {}
+        if frontier_reservation_id:
+            reservation_out = attach_frontier_reservation(frontier_reservation_id, agent_id)
         try:
             wks = resolve_window_id(win, result, err, agent_id)
             if win is not None and not main_place:  # a launch into an existing window (inherited, legacy, adopted) makes it this lead's own
@@ -1638,7 +1768,7 @@ def launch(opts, rest: list[str]) -> int:
     finally:
         if lock is not None:
             lock.close()
-    out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out}
+    out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
             assign_res = coord_mod.assign_worker(
@@ -1874,6 +2004,9 @@ def main(argv: list[str]) -> int:
         p.add_argument("--brief-file", action="append", default=[], metavar="PATH",
                        help="read the worker brief verbatim from PATH (or '-' for stdin) and append it as the positional "
                        "prompt after `--`, avoiding shell double-quote/backtick expansion (at most once)")
+        p.add_argument("--reservation", metavar="ID",
+                       help="active frontier reservation id from `route_agent.py reserve` (required when launching "
+                       "`--label ade.kind=frontier` or a frontier model; the spawned agent id is attached automatically)")
         opts = p.parse_args(argv)
         if opts.mcp:  # an unknown name or a bad registry is a usage error (exit 2) before anything is launched
             try:

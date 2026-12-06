@@ -54,9 +54,14 @@ os.environ.setdefault("ROUTE_AGENT_CALIBRATED_FLOOR", "off")
 if os.environ.get("ROUTE_AGENT_OMP_READY", "").strip().lower() not in ("0", "1"):
     os.environ["ROUTE_AGENT_OMP_READY"] = "0"
 # route_agent reads Paseo (`paseo provider ls --json`, the registry; `paseo usage ls --json`, the second quota source;
-# 2026-11-07, slim-down E7). Off in tests so the suite never depends on, or spawns, the host's real Paseo daemon;
-# test_route_agent.py turns it on per test against tests/fakes/paseo or a canned ROUTE_AGENT_PASEO_USAGE_JSON.
+# `paseo ls -g --json`, the live frontier census; 2026-11-07 slim-down E7, 2026-12-06 Issue #1348). Off in tests so the
+# suite never depends on, or spawns, the host's real Paseo daemon; default ROUTE_AGENT_PASEO_LS_JSON to an empty array
+# file so offline frontier plan/reserve/ls tests do not fail closed on ROUTE_AGENT_PASEO=off, while tests of fail-closed
+# census explicitly clear or override ROUTE_AGENT_PASEO_LS_JSON.
 os.environ.setdefault("ROUTE_AGENT_PASEO", "off")
+_EMPTY_PASEO_LS = _SCHED_ROOT / "empty-paseo-ls.json"
+_EMPTY_PASEO_LS.write_text("[]\n")
+os.environ.setdefault("ROUTE_AGENT_PASEO_LS_JSON", str(_EMPTY_PASEO_LS))
 # route_agent resolves a model FAMILY in config/ade.toml (`gpt-*-astra`) to the newest id its Paseo provider lists
 # (bin/model_family.py, 2026-11-21). The suite reads a canned catalog of the ids the old pinned config named, never the host's
 # Paseo, and records resolutions into a throwaway state file. tests/test_model_family.py sets its own per test.

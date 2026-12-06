@@ -101,10 +101,20 @@ def test_release_frees_the_slot_but_the_estimate_counts_until_a_newer_reading(pa
     # still counted for headroom: a reading captured BEFORE the release does not reconcile it, unknown capture time does not
     assert [x["state"] for x in led.view(now=T0 + 101, reading_at=T0 + 50, path=path).rows] == ["settling", "held"]
     assert [x["state"] for x in led.view(now=T0 + 101, reading_at=None, path=path).rows] == ["settling", "held"]
-    # a reading captured after the release reconciles it: gone, and the next write prunes it
+    # a reading captured after the release reconciles it: gone from view, and a write past settle_until prunes it
     assert [x["state"] for x in led.view(now=T0 + 101, reading_at=T0 + 100, path=path).rows] == ["held"]
-    # and the settle limit ends it even with no newer reading
-    assert [x["state"] for x in led.view(now=T0 + 100 + led.SETTLE_MAX_S + 1, reading_at=None, path=path).rows] == ["held"]
+    # past SETTLE_MAX_S with NO newer reading: NEVER silently dropped! Still counted in view, and timed out -> reserve fails closed
+    past = T0 + 100 + led.SETTLE_MAX_S + 1
+    assert [x["state"] for x in led.view(now=past, reading_at=None, path=path).rows] == ["settling", "held"]
+    assert led.is_settling_timed_out(rel, past, None) is True
+    assert led.is_settling_timed_out(rel, past, T0 + 50) is True
+    assert led.is_settling_timed_out(rel, past, T0 + 100) is False
+    with pytest.raises(led.Refused, match=rf"timed out.*{row['id']}.*aiuse --available --live"):
+        take(path, holder="C", cap=2, now=past, reading_at=None)
+    # once a verified post-release reading arrives past settle_until, view drops it and the next write prunes it
+    assert [x["state"] for x in led.view(now=past, reading_at=T0 + 100, path=path).rows] == ["held"]
+    take(path, holder="C", cap=2, now=past, reading_at=T0 + 100)
+    assert [x["state"] for x in led.read_rows(path)] == ["held", "held"]
 
 
 def test_release_is_idempotent_unused_drops_and_unknown_is_none(path):
@@ -249,8 +259,15 @@ def cli(closed_gate, path, monkeypatch):
     monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(path))
     monkeypatch.setenv("ADE_ROUTE_ADJUST_DIR", str(path.parent / "adjust"))
     monkeypatch.setenv("PASEO_AGENT_ID", "ME")
-    state = {"quota": IDLE, "age": 30.0}
+    agents_file = path.parent / "paseo-ls.json"
+    agents_file.parent.mkdir(parents=True, exist_ok=True)
+    agents_file.write_text("[]\n")
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", str(agents_file))
+    state = {"quota": IDLE, "age": 30.0, "agents_file": agents_file}
     monkeypatch.setattr(r, "load_snapshot", lambda bypass_memo=False: (state["quota"], state["age"]))
+
+    def set_agents(rows):
+        agents_file.write_text(json.dumps(rows))
 
     def run(*argv):
         out, err = io.StringIO(), io.StringIO()
@@ -261,6 +278,7 @@ def cli(closed_gate, path, monkeypatch):
                 rc = exc.code
         return rc, out.getvalue(), err.getvalue()
     run.state = state
+    run.set_agents = set_agents
     return run
 
 
@@ -625,3 +643,248 @@ def test_cli_reserve_uses_nonzero_default_estimate_on_unfloored_pool(cli, monkey
     assert cli("release", row["id"], "--unused")[0] == 0
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "antigravity-neon", "--estimate", "0", "--json")
     assert rc == 0 and json.loads(out)["estimate_pct"] == 0.0
+
+
+# -- Issue #1348: refreshed reconciliation persistence + fail-closed timeout + unreserved Paseo census --------------
+
+def test_pruning_invariant_keeps_unreconciled_settling_past_timeout_and_prunes_only_when_both(path):
+    """A write prunes a settling row ONLY when BOTH reconciled(row, reading_at) AND settle_until <= now."""
+    row = take(path, pool="codex", holder="A", now=T0)
+    led.release(row["id"], now=T0 + 10, path=path)
+    before_timeout = T0 + 10 + led.SETTLE_MAX_S - 1
+    after_timeout = T0 + 10 + led.SETTLE_MAX_S + 1
+
+    # 1. Reconciled BEFORE settle_until -> still kept on write (not pruned early)
+    take(path, pool="claude", holder="B", now=before_timeout, reading_at=T0 + 50)
+    assert any(x["id"] == row["id"] for x in led.read_rows(path))
+
+    # 2. Unreconciled AFTER settle_until -> NEVER pruned by a write on another pool or release/renew/attach
+    other = take(path, pool="antigravity-neon", holder="C", now=after_timeout, reading_at=None)
+    assert any(x["id"] == row["id"] for x in led.read_rows(path))
+    assert led.attach(other["id"], ["c-1"], now=after_timeout + 1, path=path) is not None
+    assert led.renew(other["id"], 600, now=after_timeout + 2, path=path) is not None
+    assert led.release(other["id"], unused=True, now=after_timeout + 3, path=path) is not None
+    assert any(x["id"] == row["id"] for x in led.read_rows(path))
+    # release --unused on the timed-out settling row still returns None and keeps it
+    assert led.release(row["id"], unused=True, now=after_timeout + 4, path=path) is None
+    assert any(x["id"] == row["id"] for x in led.read_rows(path))
+
+    # 3. Reconciled AFTER settle_until -> pruned on the next write
+    take(path, pool="codex", holder="D", now=after_timeout + 5, reading_at=T0 + 10)
+    assert not any(x["id"] == row["id"] for x in led.read_rows(path))
+
+
+def test_timed_out_unreconciled_settling_blocks_shared_pool_peers_not_other_pools(path):
+    row = take(path, pool="antigravity-neon", holder="A", now=T0)
+    led.release(row["id"], now=T0 + 10, path=path)
+    past = T0 + 10 + led.SETTLE_MAX_S + 1
+    with pytest.raises(led.Refused, match=rf"{row['id']}.*aiuse --available --live"):
+        led.reserve(pool="antigravity-carbon", holder="B", peers={"antigravity-neon"}, cap=1,
+                    estimate_pct=3.0, now=past, reading_at=None, path=path)
+    # Different pool (claude) is not blocked, and does not prune the timed-out antigravity row
+    cl = led.reserve(pool="claude", holder="B", peers=set(), cap=1, estimate_pct=8.0,
+                     now=past, reading_at=None, path=path)
+    assert cl["pool"] == "claude"
+    assert {x["id"] for x in led.read_rows(path)} == {row["id"], cl["id"]}
+
+
+def test_cli_timed_out_unreconciled_settling_fails_closed_in_reserve_plan_adjust_and_recovers_on_fresh_reading(cli, path, monkeypatch):
+    clock = {"t": T0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(led.time, "time", lambda: clock["t"])
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 60.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 60.0, "age_own": True})
+    rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "OTHER", "--estimate", "20", "--json")
+    assert rc == 0
+    rid = json.loads(out)["id"]
+    clock["t"] = T0 + 100
+    assert cli("release", rid)[0] == 0
+
+    # Advance past SETTLE_MAX_S while codex reading is still pre-release (age_s=2000 -> captured before T0+100)
+    clock["t"] = T0 + 100 + led.SETTLE_MAX_S + 5
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 2500.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 5.0, "age_own": True})
+
+    # 1. reserve on codex refuses with exit 75, naming the ID and `aiuse --available --live`
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and rid in err and "aiuse --available --live" in err
+
+    # 2. ls surfaces the timed-out unreconciled settling row clearly
+    rc, out, _ = cli("ls", "--pool", "codex", "--json")
+    assert rc == 0
+    ls_rows = json.loads(out)
+    assert len(ls_rows) == 1 and ls_rows[0]["id"] == rid and ls_rows[0]["timed_out"] is True
+    rc, out_txt, _ = cli("ls", "--pool", "codex")
+    assert rc == 0 and "TIMED OUT unreconciled" in out_txt and "aiuse --available --live" in out_txt
+
+    # 3. plan unroutes codex (picks claude when healthy; when claude is excluded, unroutes frontier with exact reason)
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] == "claude"
+    rc, out, _ = cli("plan", "--kinds", "frontier,code", "--exclude", "claude", "--exclude-pool", "antigravity-neon",
+                     "--exclude-pool", "cursor-grok", "--json")
+    slices = json.loads(out)["slices"]
+    assert slices[0]["service"] is None and rid in slices[0]["why"] and "aiuse --available --live" in slices[0]["why"]
+    assert slices[1]["service"] is not None
+
+    # 4. adjust unroutes codex the same way
+    rc, out, _ = cli("adjust", "--kinds", "frontier", "--exclude", "claude", "--exclude-pool", "antigravity-neon",
+                     "--exclude-pool", "cursor-grok", "--dry-run", "--json")
+    adj_slice = json.loads(out)["slices"][0]
+    assert adj_slice["service"] is None and rid in adj_slice["why"] and "aiuse --available --live" in adj_slice["why"]
+
+    # 5. Once a verified post-release reading of codex arrives (age_s=5 -> captured after T0+100), everything clears & prunes
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 90.0, "age_s": 5.0, "age_own": True},
+                              claude={"remaining": 90.0, "age_s": 5.0, "age_own": True})
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] == "codex"
+    rc, out, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME", "--json")
+    assert rc == 0, err
+    new_id = json.loads(out)["id"]
+    assert [x["id"] for x in led.read_rows(path)] == [new_id]
+
+
+def test_plan_timed_out_settling_blocks_shared_pool_peers(closed_gate):
+    stale = row_for("antigravity-neon", "OTHER", est=3.0, state="settling")
+    stale["settle_until"] = T0 + 1800
+    refusals: list = []
+    q = {**IDLE, "codex": {"remaining": 0.0}, "claude": {"remaining": 0.0},
+         "cursor": {"remaining": 0.0}, "cursor-grok": {"remaining": 0.0}}
+    rows = r.plan(["frontier"], quota=q, reservations=[stale], holder="ME", refusals=refusals, now=T0 + 1801)
+    assert names(rows) == [None]
+    assert stale["id"] in refusals[0] and "antigravity-carbon" in refusals[0] and "aiuse --available --live" in refusals[0]
+
+
+def test_unreserved_live_frontier_consumers_occupy_slot_subtract_headroom_and_surface_in_ls(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    # Live unreserved codex/gpt-6.2-astra (even without ade.kind label) + non-frontier/closed/archived noise
+    cli.set_agents([
+        {"id": "rogue-astra-1", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None, "labels": {}},
+        {"id": "closed-astra", "provider": "codex/gpt-6.2-astra", "status": "closed", "archivedAt": None,
+         "labels": {"ade.kind": "frontier"}},
+        {"id": "err-astra", "provider": "codex/gpt-6.2-astra", "status": "error", "archivedAt": None, "labels": {}},
+        {"id": "arch-astra-ts", "provider": "codex/gpt-6.2-astra", "status": "idle",
+         "archivedAt": "2026-12-06T00:00:00Z", "labels": {}},
+        {"id": "arch-astra-bool", "provider": "codex/gpt-6.2-astra", "status": "idle", "archived": True, "labels": {}},
+        {"id": "sol-judg", "provider": "codex/gpt-6.2-sol", "status": "running", "archivedAt": None,
+         "labels": {"ade.kind": "judgment"}},
+        {"id": "neon-code", "provider": "antigravity/gemini-4-neon", "status": "running", "archivedAt": None,
+         "labels": {"ade.kind": "code"}},
+        {"id": "neon-lead", "provider": "antigravity/gemini-4-neon", "status": "running", "archivedAt": None,
+         "labels": {"ade.interactive": "1"}},
+    ])
+
+    # 1. reserve on codex refuses by cap (1 unreserved >= cap 1) and names rogue-astra-1
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "rogue-astra-1" in err and "unreserved" in err
+
+    # 2. plan and adjust skip codex and pick claude instead
+    rc, out, _ = cli("plan", "--kinds", "frontier", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] == "claude"
+    rc, out, _ = cli("adjust", "--kinds", "frontier", "--dry-run", "--json")
+    assert rc == 0 and json.loads(out)["slices"][0]["service"] == "claude"
+
+    # 3. ls --pool codex --json surfaces the unreserved live consumer (and ignores closed/archived/sol/neon-code/neon-lead)
+    rc, out, _ = cli("ls", "--pool", "codex", "--json")
+    assert rc == 0
+    rows = json.loads(out)
+    assert len(rows) == 1
+    assert rows[0]["id"] == "rogue-astra-1" and rows[0]["state"] == "unreserved" and rows[0]["unreserved"] is True
+    assert rows[0]["pool"] == "codex" and rows[0]["consumers"] == ["rogue-astra-1"] and rows[0]["estimate_pct"] == 60.0
+    rc, txt, _ = cli("ls", "--pool", "codex")
+    assert rc == 0 and "rogue-astra-1" in txt and "unreserved" in txt and "bypassed reserve" in txt
+
+    # 4. ls --pool antigravity-neon shows empty (neon-code and neon-lead are not frontier consumers)
+    assert json.loads(cli("ls", "--pool", "antigravity-neon", "--json")[1]) == []
+
+
+def test_unreserved_frontier_slice_model_blocks_shared_pool_peers_and_covered_consumer_is_not_double_counted(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    # Unreserved antigravity/gemini-4-neon with ade.kind=frontier blocks BOTH antigravity-neon AND antigravity-carbon
+    cli.set_agents([
+        {"id": "rogue-neon-f", "provider": "antigravity/gemini-4-neon", "status": "running", "archivedAt": None,
+         "labels": {"ade.kind": "frontier", "ade.repo": "tendcf", "slice": "rev-neon"}},
+    ])
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "antigravity-carbon", "--holder", "ME")
+    assert rc == 75 and "rogue-neon-f" in err
+    ls_carbon = json.loads(cli("ls", "--pool", "antigravity-carbon", "--json")[1])
+    assert [x["id"] for x in ls_carbon] == ["rogue-neon-f"]
+
+    # When a live frontier agent IS in an active held reservation's consumers list, it is NOT double-counted
+    cli.set_agents([])
+    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
+    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
+            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+        cli.state["quota"] = dict(IDLE, claude={"remaining": 90.0, "sublimits": {"fable": 80.0}, "age_s": 5.0, "age_own": True})
+        rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "A",
+                         "--consumer", "covered-fable-1", "--estimate", "8", "--json")
+        assert rc == 0
+        # Now covered-fable-1 is live in Paseo: cap=2, 1 held + 0 unreserved = 1 < 2 -> second reserve succeeds!
+        cli.set_agents([
+            {"id": "covered-fable-1", "provider": "claude-mcp-graft/claude-fable-5-2", "status": "running",
+             "archivedAt": None, "labels": {"ade.kind": "frontier"}},
+        ])
+        ls_cl = json.loads(cli("ls", "--pool", "claude", "--json")[1])
+        assert [x["state"] for x in ls_cl] == ["held"]
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "B", "--estimate", "8")
+        assert rc == 0, err
+
+        # Cross-pool guard: attaching a codex agent id to a claude reservation must NOT hide it from codex's census
+        cli.set_agents([
+            {"id": "covered-fable-1", "provider": "codex/gpt-6.2-astra", "status": "running", "archivedAt": None, "labels": {}},
+        ])
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "C")
+        assert rc == 75 and "covered-fable-1" in err
+        assert [x["id"] for x in json.loads(cli("ls", "--pool", "codex", "--json")[1])] == ["covered-fable-1"]
+
+
+def test_unreserved_consumer_subtracts_headroom_even_when_slot_cap_has_room(cli, monkeypatch):
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    gate_two = {**r.ade_gates.FRONTIER_DEFAULTS, "frontier1_per_wave": 2, "frontier1_judged": 1}
+    with mock.patch.object(r, "frontier_gate", return_value=gate_two), \
+            mock.patch.object(r.ade_gates, "judged_pool_block", return_value=None):
+        # claude has 25% remaining; 1 unreserved fable subtracts 8% -> 17% left; requesting 20% must fail headroom!
+        cli.state["quota"] = dict(IDLE, claude={"remaining": 25.0, "sublimits": {"fable": 80.0}, "age_s": 5.0, "age_own": True})
+        cli.set_agents([
+            {"id": "unres-fable-1", "provider": "claude/claude-fable-5-2", "status": "running", "archivedAt": None, "labels": {}},
+        ])
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "20")
+        assert rc == 75 and "headroom" in err and "17.0% left" in err
+        # Requesting 15% fits in 17% left and slot cap (1 < 2)
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "claude", "--holder", "ME", "--estimate", "15")
+        assert rc == 0, err
+
+
+@pytest.mark.parametrize("bad_env", [
+    {"ROUTE_AGENT_PASEO_LS_JSON": "", "ROUTE_AGENT_PASEO": "off"},
+    {"ROUTE_AGENT_PASEO_LS_JSON": "/nonexistent/paseo-ls.json"},
+])
+def test_unreadable_paseo_census_fails_closed_everywhere(cli, path, monkeypatch, bad_env):
+    for k, v in bad_env.items():
+        monkeypatch.setenv(k, v)
+    r._reset_paseo_cache()
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+    assert rc == 75 and "census unreadable, failing closed" in err
+    assert not path.exists()
+    rc, out, _ = cli("plan", "--kinds", "frontier,code", "--json")
+    assert rc == 0
+    slices = json.loads(out)["slices"]
+    assert slices[0]["service"] is None and "census unreadable, failing closed" in slices[0]["why"]
+    assert slices[1]["service"] is not None
+    rc, out, _ = cli("adjust", "--kinds", "frontier,code", "--dry-run", "--json")
+    adj = json.loads(out)["slices"]
+    assert adj[0]["service"] is None and "census unreadable, failing closed" in adj[0]["why"]
+    assert adj[1]["service"] is not None
+    rc, _, err = cli("ls", "--pool", "codex")
+    assert rc == 1 and "census unreadable, failing closed" in err
+
+
+def test_malformed_paseo_census_payload_fails_closed(cli, tmp_path, monkeypatch):
+    for name, body in (("not-array.json", '{"id": "x"}'), ("bad-entry.json", '["not-a-dict"]'),
+                       ("missing-id.json", '[{"provider": "codex/gpt-6.2-astra", "status": "running"}]')):
+        p = tmp_path / name
+        p.write_text(body)
+        monkeypatch.setenv("ROUTE_AGENT_PASEO_LS_JSON", str(p))
+        rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--holder", "ME")
+        assert rc == 75 and "census unreadable, failing closed" in err, name
+        rc, _, err = cli("ls", "--json")
+        assert rc == 1 and "census unreadable, failing closed" in err, name
