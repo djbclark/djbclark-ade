@@ -69,19 +69,24 @@ install *args:
     #!/usr/bin/env bash
     set -euo pipefail
     root="{{ root }}"
+    seen_profile=false
     profile=""
     want_profile=false
     passthrough=()
     for arg in "$@"; do
       if [[ "$want_profile" == true ]]; then profile="$arg"; want_profile=false; continue; fi
       case "$arg" in
-        --profile) want_profile=true ;;
-        --profile=*) profile="${arg#--profile=}" ;;
+        --profile)
+          if [[ "$seen_profile" == true ]]; then printf '%s\n' "duplicate --profile flag" >&2; exit 2; fi
+          seen_profile=true; want_profile=true ;;
+        --profile=*)
+          if [[ "$seen_profile" == true ]]; then printf '%s\n' "duplicate --profile flag" >&2; exit 2; fi
+          seen_profile=true; profile="${arg#--profile=}" ;;
         *) passthrough+=("$arg") ;;
       esac
     done
     if [[ "$want_profile" == true ]]; then printf '%s\n' "--profile needs a value" >&2; exit 2; fi
-    if [[ -n "$profile" ]]; then
+    if [[ "$seen_profile" == true ]]; then
       if [[ "$profile" == "cloud" ]]; then
         exec "${root}/bin/ade-cloud-profile" install --root "${root}" ${passthrough[@]+"${passthrough[@]}"}
       fi

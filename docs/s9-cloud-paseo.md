@@ -154,14 +154,11 @@ criteria are what a later build PR must prove; this slice only names them.
 3. Exit: a written pick (or explicit defer) with threat notes tied to
    `docs/threat-model.md` §4.4; no poller or relay process started.
 
-### D4. Phase 3 — Cloud install profile sketch (manifest only)
+### D4. Phase 3 — Cloud install profile (`bin/ade-cloud-profile` + `just install --profile cloud`)
 
-1. Draft the component list for `just install --profile cloud`: AGENTS.md,
-   skills, policy readers, `adversary_marker.py`, review-launch, the
-   item-24 **tool binary with no keys**.
-2. Explicitly exclude: secrets, operator keys, scheduled jobs, Mac-only
-   screen/daemon tools, any path that could approve Mac agents.
-3. Exit: a profile table in-repo; no `just` recipe that applies it.
+1. Implemented `bin/ade-cloud-profile` (`plan`, `install`, `verify`) and `just install --profile cloud` (defaults to `--dry-run`; `--yes` installs into `--target`, default `~/.local/share/ade-cloud`).
+2. Required core manifest: `AGENTS.md` (with atomic relative symlink `CLAUDE.md -> AGENTS.md`), read-only policy docs (`signed-agent-message.md`, `s9-cloud-paseo.md`, `code-review.md`, `dispatch-footer.md`), `bin/ade-template-check`, `bin/ade-cloud-relay` plus its gh-shim dependencies (`libexec/agent-bin/gh`, `bin/ade-gh-guard`, `bin/adversary_marker.py`), and the 11 cloud-safe canonical skills. Optional Phase-0 signing files (`lib/ade-sign/`, `bin/ade_sign.py`, `bin/ade-sign-message`, `bin/ade-verify-message`, `bin/ade-sign-keys`) install automatically when present and are enforced by `--require-signing`.
+3. Shared fail-closed preflight across `plan`, `--dry-run`, and `--yes`: audits existing `--target` before any write, validates ancestor chains without symlink escape, rejects nested source directory symlinks, rejects non-UTF-8 binary content and unreadable trees, scans files against secret patterns (private-key PEM, NATS JWT blocks, 58-char NATS NKey seeds, API tokens), and refuses forbidden flags/basenames/directories (secrets, operator keys, `ade-sign-approval`/`ade-check-approval`, scheduled jobs, system installs, and Paseo daemon pairing).
 
 ### D5. Phase 4 — Daemon pairing experiment (gated, optional)
 
