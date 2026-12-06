@@ -4,4 +4,4 @@
 
 ### Security
 
-- Added NATS NKey seed (`S[UAONCX][A-Z2-7]{54}`) and `-----BEGIN NATS USER JWT-----` secret detection patterns to `bin/ade-template-check`, `bin/ade-cloud-relay`, and `bin/ade_browser_task.py` argv and rendered-body guards (#1359)
+- Added NATS NKey seed (`S[UAONCX][A-Z2-7]{56}`) and `-----BEGIN NATS USER JWT-----` secret detection patterns to `bin/ade-template-check`, `bin/ade-cloud-relay`, and `bin/ade_browser_task.py` argv and rendered-body guards (#1359)

@@ -108,12 +108,12 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     "ping @codex review please",
     "ping -@codex or .@codex",
     "password = hunter2hunter2",
-    "nats seed " + "SU" + "A" * 54,
-    "nats seed " + "SA" + "A" * 54,
-    "nats seed " + "SO" + "A" * 54,
-    "nats seed " + "SN" + "A" * 54,
-    "nats seed " + "SC" + "A" * 54,
-    "nats seed " + "SX" + "A" * 54,
+    "nats seed " + "SU" + "A" * 56,
+    "nats seed " + "SA" + "A" * 56,
+    "nats seed " + "SO" + "A" * 56,
+    "nats seed " + "SN" + "A" * 56,
+    "nats seed " + "SC" + "A" * 56,
+    "nats seed " + "SX" + "A" * 56,
     "-----BEGIN NATS USER JWT-----\nabc\n-----END NATS USER JWT-----",
     "   \n",
 ])
@@ -410,6 +410,6 @@ def test_local_secret_floor_catches_all_nats_nkey_seed_types():
     mod = module_from_spec(spec)
     spec.loader.exec_module(mod)
     for prefix in ("SU", "SA", "SO", "SN", "SC", "SX"):
-        seed = prefix + "A" * 54
+        seed = prefix + "A" * 56
         assert mod.LOCAL_SECRET.search(seed), f"LOCAL_SECRET missed {prefix} seed"
     assert mod.LOCAL_SECRET.search("-----BEGIN NATS USER JWT-----")

@@ -49,13 +49,13 @@ WIDEN_TASK_IDS: frozenset[str] = frozenset(
 SECRET_ARGV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"),
     re.compile(r"-----BEGIN"),
-    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{56}(?![A-Za-z0-9])"),
     re.compile(r"(?i)^--?(?:private[-_]?key|pem|client[-_]?secret|token|password)(=|$)"),
 )
 
 SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN"),
-    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{56}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"),

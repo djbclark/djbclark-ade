@@ -366,7 +366,7 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
         abt.relay_task(rendered, dry_run=True, peer_link_to="../evil")
     for prefix in ("SU", "SA", "SO", "SN", "SC", "SX"):
         with pytest.raises(abt.BrowserTaskError, match="secret material"):
-            abt.refuse_secret_argv(["relay", "issue-access", prefix + "A" * 54])
+            abt.refuse_secret_argv(["relay", "issue-access", prefix + "A" * 56])
 
     # peer-link exit 0 captures exact delivery receipt message_id (<label>-<12 hex>).
     sent_receipt = abt.relay_task(
@@ -468,7 +468,7 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
     assert refused.prompt
 
     # Credential-bearing rendered bodies (NATS seed AND bare Google OAuth ya29. token) refused before any transport write.
-    for leak in ("SN" + "A" * 54, "ya29." + "A" * 32):
+    for leak in ("SN" + "A" * 56, "ya29." + "A" * 32):
         secret_rendered = abt.Rendered(
             task_id="issue-access",
             path=rendered.path,
