@@ -178,11 +178,11 @@ def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: 
                     raise CredsError(f"{label} directory missing: {abs_p}") from None
                 try:
                     os.mkdir(part, mode, dir_fd=cur_fd)
-                    _fsync_dir_fd(cur_fd)
                 except FileExistsError:
                     pass
                 except OSError as exc:
                     raise CredsError(f"cannot create {label} directory {part}: {exc.strerror}", EXIT_FAIL) from exc
+                _fsync_dir_fd(cur_fd)
                 try:
                     nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
                 except OSError as exc:
@@ -201,6 +201,13 @@ def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: 
                         raise CredsError(f"refusing symlinked {label} component: /{part}") from exc
                 else:
                     raise CredsError(f"refusing symlink or non-directory {label} component {part}: {exc.strerror}") from exc
+            else:
+                # Even when a user-owned parent already existed (e.g., created concurrently by another process),
+                # sync its parent entry on create=True write paths so ancestor creation is durable.
+                if create:
+                    cur_st = os.fstat(cur_fd)
+                    if cur_st.st_uid == euid:
+                        _fsync_dir_fd(cur_fd)
             st = os.fstat(nxt)
             if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid):
                 os.close(nxt)
@@ -292,25 +299,32 @@ def _rename_noreplace_dir_fd(parent_fd: int, src_name: str, dst_name: str) -> No
                 raise FileExistsError(err, os.strerror(err), dst_name)
             raise OSError(err, os.strerror(err), dst_name)
         return
-    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+    if sys.platform.startswith("linux"):
         RENAME_NOREPLACE = 1
-        fn = libc.renameat2
-        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        fn.restype = ctypes.c_int
-        rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        if hasattr(libc, "renameat2"):
+            fn = libc.renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        elif hasattr(libc, "syscall"):
+            import platform
+            arch = platform.machine().lower()
+            sys_nr = {"x86_64": 316, "aarch64": 276, "arm64": 276}.get(arch)
+            if sys_nr is None:
+                raise CredsError(f"unsupported Linux arch {arch!r} without renameat2 wrapper", EXIT_FAIL)
+            fn = libc.syscall
+            fn.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_long
+            rc = fn(sys_nr, parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        else:
+            raise CredsError("platform lacks atomic no-replace directory rename primitive", EXIT_FAIL)
         if rc != 0:
             err = ctypes.get_errno()
             if err == errno.EEXIST:
                 raise FileExistsError(err, os.strerror(err), dst_name)
             raise OSError(err, os.strerror(err), dst_name)
         return
-    # Fallback on other POSIX platforms: explicit lstat + rename.
-    try:
-        os.lstat(dst_name, dir_fd=parent_fd)
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_name)
-    except FileNotFoundError:
-        pass
-    os.rename(src_name, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    raise CredsError("platform lacks atomic no-replace directory rename primitive", EXIT_FAIL)
 
 
 def _write_in_dir_fd(
@@ -477,6 +491,7 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
             EXIT_FAIL,
         )
     allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
+    required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
     for acct_pub, acct_val in parsed["accounts"].items():
         if not isinstance(acct_val, dict):
             raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
@@ -489,8 +504,33 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
         extra = set(acct_val) - allowed_acct_keys
         if extra:
             raise CredsError(f"unexpected account state keys {sorted(extra)} for {acct_pub}", EXIT_FAIL)
-        if "pending_revoke" in acct_val and not isinstance(acct_val["pending_revoke"], dict):
-            raise CredsError(f"malformed pending_revoke journal for account {acct_pub}", EXIT_FAIL)
+        last_iat = acct_val.get("last_iat")
+        revs = acct_val.get("revocations")
+        if type(last_iat) is not int or last_iat <= 0 or not isinstance(revs, dict):
+            raise CredsError(f"malformed last_iat/revocations in account state for {acct_pub}", EXIT_FAIL)
+        for r_pub, r_ts in revs.items():
+            if not isinstance(r_pub, str) or type(r_ts) is not int or r_ts <= 0:
+                raise CredsError(f"malformed revocation entry in account state for {acct_pub}", EXIT_FAIL)
+        if "pending_revoke" in acct_val:
+            pend = acct_val["pending_revoke"]
+            if not isinstance(pend, dict) or set(pend) != required_pend_keys:
+                raise CredsError(f"malformed pending_revoke journal keys for account {acct_pub}", EXIT_FAIL)
+            if (
+                not isinstance(pend["user_pub"], str)
+                or not NKEY_PUB_RE.fullmatch(pend["user_pub"])
+                or not pend["user_pub"].startswith("U")
+                or not isinstance(pend["out_jwt_path"], str)
+                or not pend["out_jwt_path"]
+                or not isinstance(pend["jwt"], str)
+                or not pend["jwt"]
+                or type(pend["iat"]) is not int
+                or pend["iat"] <= 0
+                or type(pend["revoked_at"]) is not int
+                or pend["revoked_at"] <= 0
+                or pend["iat"] != last_iat
+                or revs.get(pend["user_pub"]) != pend["revoked_at"]
+            ):
+                raise CredsError(f"inconsistent pending_revoke metadata for account {acct_pub}", EXIT_FAIL)
     return parsed
 
 
@@ -960,51 +1000,76 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 pass
 
         # Reconcile any interrupted write-ahead pending_revoke through full cryptographic and
-        # output-history verification inside the Node bridge (never bypassing operator/output checks).
+        # output-history verification inside the Node bridge (rebasing monotonically if a newer
+        # verified input or existing output supersedes the pending claim).
         out_jwt_abs_str = str(abs_out_parent / a.out_jwt.name)
         if isinstance(auth_account_state, dict) and isinstance(auth_account_state.get("pending_revoke"), dict):
             pend = auth_account_state["pending_revoke"]
-            if pend.get("user_pub") != user_pub:
+            if pend["user_pub"] != user_pub:
                 raise CredsError(
                     "authoritative account state has an unpublished pending revocation for another user; "
                     "re-run revoke for the pending user to finish publishing first",
                     EXIT_FAIL,
                 )
-            if pend.get("out_jwt_path") != out_jwt_abs_str:
+            if pend["out_jwt_path"] != out_jwt_abs_str:
                 raise CredsError(
-                    f"pending revocation is bound to output path {pend.get('out_jwt_path')!r}; "
+                    f"pending revocation is bound to output path {pend['out_jwt_path']!r}; "
                     "re-run with the same --out-jwt path to complete publication",
                     EXIT_FAIL,
                 )
-            pend_jwt = pend.get("jwt")
-            if not isinstance(pend_jwt, str) or not pend_jwt:
-                raise CredsError("corrupt pending_revoke record in state file", EXIT_FAIL)
             vreq: dict[str, Any] = {
                 "account_jwt": acct_jwt,
-                "pending_jwt": pend_jwt,
+                "pending_jwt": pend["jwt"],
                 "user_pub": user_pub,
+                "expected_iat": pend["iat"],
+                "expected_revoked_at": pend["revoked_at"],
+                "min_revocation_epoch": min_rev_epoch,
+                "authoritative_account_state": {
+                    "last_iat": auth_account_state["last_iat"],
+                    "revocations": auth_account_state["revocations"],
+                },
             }
-            if isinstance(pend.get("iat"), int):
-                vreq["expected_iat"] = pend["iat"]
-            if isinstance(pend.get("revoked_at"), int):
-                vreq["expected_revoked_at"] = pend["revoked_at"]
             if expected_account_pub is not None:
                 vreq["expected_account_pub"] = expected_account_pub
             if existing_out_jwt is not None:
                 vreq["existing_out_jwt"] = existing_out_jwt
             if a.operator_pub:
                 vreq["operator_pub"] = a.operator_pub
-            vres, _ = _run_node_bridge("verify-pending-revoke", vreq, signing_seed=op_seed)
+            vres, _ = _run_node_bridge("reconcile-pending-revoke", vreq, signing_seed=op_seed)
+
+            acct_pub_v = vres["account_pub"]
+            final_jwt = vres["account_jwt"]
+            # If rebased onto a verified superseding snapshot, durably persist the rebased journal
+            # BEFORE publishing --out-jwt so the newer baseline can never be forgotten across retries.
+            if vres.get("rebased"):
+                state["accounts"][acct_pub_v] = {
+                    "last_iat": vres["iat"],
+                    "revocations": vres["all_revocations"],
+                    "pending_revoke": {
+                        "user_pub": user_pub,
+                        "out_jwt_path": out_jwt_abs_str,
+                        "jwt": final_jwt,
+                        "iat": vres["iat"],
+                        "revoked_at": vres["revoked_at"],
+                    },
+                }
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    state_path.name,
+                    _prune_and_encode_state(state),
+                    "state file",
+                    mode=0o600,
+                    exclusive=False,
+                )
 
             _write_in_dir_fd(
                 out_dir_fd,
                 a.out_jwt.name,
-                pend_jwt + "\n",
+                final_jwt + "\n",
                 "--out-jwt",
                 mode=0o644,
                 exclusive=False,
             )
-            acct_pub_v = vres["account_pub"]
             state["accounts"][acct_pub_v] = {
                 "last_iat": vres["iat"],
                 "revocations": vres["all_revocations"],
@@ -1026,6 +1091,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 "ok": True,
                 "action": "revoke",
                 "recovered_pending": True,
+                "rebased": bool(vres.get("rebased")),
                 "account_pub": acct_pub_v,
                 "operator_pub": vres["operator_pub"],
                 "revoked_user_pub": user_pub,

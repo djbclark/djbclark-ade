@@ -689,44 +689,69 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
     assert r_wrong_out.returncode == 1
     assert not (tmp_path / "different-out.jwt").exists()
 
-    # Replaying pending_revoke with a NEWER --account-jwt-file (superseding pending_revoke) MUST fail closed!
+    # Replaying pending_revoke with a NEWER --account-jwt-file (carrying another revocation u_iso)
+    # MUST monotonically rebase onto the union of BOTH revocations (u_pr + u_iso) with strictly higher iat,
+    # never dropping u_iso and never forgetting the superseding baseline!
     newer_jwt_out = tmp_path / "newer-account.jwt"
-    # Produce a newer account JWT on an isolated state file by revoking a second user.
     iso_state = tmp_path / "iso-state.json"
     r_m2 = _run(
         "mint", "--session-id", "sess_iso_0001", "--account-pub", init["cloud_account_pub"],
         "--creds-out", str(tmp_path / "iso.creds"), "--seed-file", str(seed_file), "--state-file", str(iso_state),
     )
     assert r_m2.returncode == 0
+    u_iso = json.loads(r_m2.stdout)["user_pub"]
     r_newer = _run(
         "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_iso_0001",
         "--out-jwt", str(newer_jwt_out), "--operator-pub", init["operator_pub"],
         "--seed-file", str(op_seed_file), "--state-file", str(iso_state),
     )
     assert r_newer.returncode == 0
-    # Wait/make sure newer_jwt has strictly higher iat or extra revocation not in saved_jwt:
-    # u_iso is not in saved_jwt's revocations, so pending_revoke omits it -> MUST be refused!
-    r_superseded = _run(
+    r_rebased = _run(
         "revoke", "--account-jwt-file", str(newer_jwt_out), "--session-id", "sess_prev_0001",
         "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
         "--seed-file", str(op_seed_file), "--state-file", str(state_p),
     )
-    assert r_superseded.returncode == 1
-    assert "omits revocations" in json.loads(r_superseded.stdout)["error"] or "superseded" in json.loads(r_superseded.stdout)["error"]
-    assert not rev_out.exists()
-
-    # Replaying pending_revoke with the exact bound target + --out-jwt succeeds after cryptographic verification.
-    r_rec_rev = _run(
-        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_prev_0001",
-        "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
-        "--seed-file", str(op_seed_file), "--state-file", str(state_p),
-    )
-    assert r_rec_rev.returncode == 0, r_rec_rev.stdout
-    assert json.loads(r_rec_rev.stdout).get("recovered_pending") is True
-    assert rev_out.read_text(encoding="utf-8").strip() == saved_jwt
+    assert r_rebased.returncode == 0, r_rebased.stdout
+    reb = json.loads(r_rebased.stdout)
+    assert reb.get("recovered_pending") is True and reb.get("rebased") is True
+    assert reb["revocation_count"] == 2
+    rebased_claims = _decode_jwt_claims(rev_out.read_text(encoding="utf-8"))
+    assert u_pr in rebased_claims["nats"]["revocations"] and u_iso in rebased_claims["nats"]["revocations"]
     final_st = json.loads(state_p.read_text(encoding="utf-8"))
     assert "pending_revoke" not in final_st["accounts"][init["cloud_account_pub"]]
+    assert u_iso in final_st["accounts"][init["cloud_account_pub"]]["revocations"]
     assert final_st["sessions"]["sess_prev_0001"]["revoked"] is True
+
+    # Malformed pending_revoke metadata (missing iat / non-int) fails closed on load.
+    state_bad_pend = tmp_path / "bad_pend.json"
+    state_bad_pend.write_text(
+        json.dumps({
+            "v": 2,
+            "accounts": {
+                init["cloud_account_pub"]: {
+                    "last_iat": rev_meta["iat"],
+                    "revocations": {u_pr: rev_meta["revoked_at"]},
+                    "pending_revoke": {
+                        "user_pub": u_pr,
+                        "out_jwt_path": str(rev_out.resolve()),
+                        "jwt": saved_jwt,
+                        "iat": "not-an-int",
+                        "revoked_at": rev_meta["revoked_at"],
+                    },
+                }
+            },
+            "sessions": {},
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(state_bad_pend, 0o600)
+    r_bad_pend = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--user-pub", u_pr,
+        "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_bad_pend),
+    )
+    assert r_bad_pend.returncode == 1
+    assert "inconsistent pending_revoke" in json.loads(r_bad_pend.stdout)["error"]
 
     # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
     state_r4 = tmp_path / "r4_pending_jwt.json"
