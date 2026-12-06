@@ -253,6 +253,14 @@ def test_real_repo_install_verifies_core_and_installed_gh_shim_enforces_guard(tm
     assert r_pass.returncode == 0, r_pass.stderr
     assert fake_log.read_text(encoding="utf-8").strip() == "pr view 1"
 
+    # Running the installed gh shim must NOT pollute target with __pycache__ bytecode:
+    # both standalone verify and reinstall --dry-run must still succeed cleanly afterward.
+    assert not (target / "claude" / "hooks" / "__pycache__").exists()
+    r_v_after = _run("verify", "--target", str(target), "--json")
+    assert r_v_after.returncode == 0, r_v_after.stdout
+    r_re_dry = _run("install", "--root", str(REPO), "--target", str(target), "--dry-run", "--json")
+    assert r_re_dry.returncode == 0, r_re_dry.stdout
+
 
 def test_just_install_profile_cloud_empty_and_duplicate_selectors(tmp_path: Path) -> None:
     just_bin = subprocess.run(["which", "just"], capture_output=True, text=True, check=False).stdout.strip()

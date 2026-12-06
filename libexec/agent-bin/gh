@@ -106,5 +106,5 @@ if ! command -v "$py" > /dev/null 2>&1 || ! [ -f "$helper" ]; then
   exec "$real" "$@"
 fi
 
-# -I: isolated (no PYTHON* variables, no user site, no cwd or script dir on sys.path)
-ADE_REAL_GH="$real" exec "$py" -I "$helper" "$@"  # named for the helper alone, never for a gh that may run a child
+# -I -B: isolated (no PYTHON* variables, no user site, no cwd/script dir on sys.path, no __pycache__ writes)
+ADE_REAL_GH="$real" exec "$py" -I -B "$helper" "$@"  # named for the helper alone, never for a gh that may run a child

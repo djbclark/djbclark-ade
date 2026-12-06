@@ -165,11 +165,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("OpenAI/Anthropic sk- key", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")),
 )
 
-_MACOS_OS_SYMLINKS: dict[str, str] = {
-    "/var": "/private/var",
-    "/tmp": "/private/tmp",
-    "/etc": "/private/etc",
-}
+_MACOS_OS_ALIAS_NAMES: frozenset[str] = frozenset({"var", "tmp", "etc"})
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 ALLOWED_TOP_DIRS: frozenset[str] = frozenset({"bin", "claude", "docs", "lib", "libexec", "skills"})
@@ -207,68 +203,82 @@ def refuse_forbidden_argv(argv: list[str]) -> None:
                 raise ProfileRefusal(f"unsupported profile {val!r}; only 'cloud' is supported")
 
 
-def _validate_path_ancestors(path: Path, label: str, *, allow_missing_tail: bool) -> Path:
-    """Validate no '..' traversal and no untrusted symlinked ancestor from root down to path."""
+def _open_trusted_path_fd(
+    path: Path,
+    label: str,
+    *,
+    create: bool = False,
+    allow_missing: bool = False,
+) -> tuple[int | None, Path]:
+    """Walk path components directly from '/' using O_NOFOLLOW|O_DIRECTORY without calling realpath().
+
+    On macOS, allows ONLY the three exact root-owned top-level OS aliases (/var -> /private/var,
+    /tmp -> /private/tmp, /etc -> /private/etc) by stepping directly into /private/<name> via dir_fd.
+    When allow_missing=True and create=False, validates every existing prefix component and returns
+    (None, abs_path) if the tail does not yet exist.
+    """
     if ".." in path.parts:
         raise ProfileRefusal(f"refusing {label} containing '..' traversal: {path}")
     abs_p = Path(os.path.abspath(str(path)))
-    chain = [*reversed(abs_p.parents), abs_p]
-    for anc in chain:
-        try:
-            st = os.lstat(anc)
-        except FileNotFoundError:
-            if allow_missing_tail:
-                break
-            raise ProfileRefusal(f"{label} path does not exist: {anc}") from None
-        except OSError as exc:
-            raise ProfileRefusal(f"cannot stat {label} ancestor {anc}: {exc.strerror}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            expected = _MACOS_OS_SYMLINKS.get(str(anc)) if sys.platform == "darwin" else None
-            if expected is None or st.st_uid != 0 or os.path.realpath(anc) != expected:
-                raise ProfileRefusal(f"refusing symlinked {label} component: {anc}")
-            resolved = Path(expected)
-            for r_anc in [*reversed(resolved.parents), resolved]:
-                rst = os.lstat(r_anc)
-                if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
-                    raise ProfileRefusal(f"refusing invalid OS symlink target: {r_anc}")
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            raise ProfileRefusal(f"{label} path component is not a directory: {anc}")
-    return Path(os.path.realpath(abs_p))
-
-
-def _open_anchor_dir_fd(real_dir: Path, label: str, *, create: bool = False) -> int:
-    """Open real_dir anchored from '/' component-by-component with O_NOFOLLOW|O_DIRECTORY."""
-    if not real_dir.is_absolute() or ".." in real_dir.parts:
-        raise ProfileRefusal(f"unsafe {label} anchor: {real_dir}")
+    parts = abs_p.parts[1:]
     try:
         cur_fd = os.open("/", _DIR_OPEN_FLAGS)
     except OSError as exc:
         raise ProfileRefusal(f"cannot open root directory: {exc.strerror}") from exc
+
     try:
-        for part in real_dir.parts[1:]:
+        for idx, part in enumerate(parts):
             if part in ("", ".", ".."):
                 raise ProfileRefusal(f"unsafe {label} path component: {part!r}")
             try:
                 nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
             except FileNotFoundError:
-                if not create:
-                    raise ProfileRefusal(f"{label} directory missing: {real_dir}") from None
-                try:
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                except OSError as exc:
-                    raise ProfileRefusal(f"cannot create {label} directory {part}: {exc.strerror}") from exc
-                try:
-                    nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
-                except OSError as exc:
-                    raise ProfileRefusal(f"cannot open created {label} directory {part}: {exc.strerror}") from exc
+                if create:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        raise ProfileRefusal(f"cannot create {label} directory {part}: {exc.strerror}") from exc
+                    try:
+                        nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                    except OSError as exc:
+                        raise ProfileRefusal(
+                            f"refusing symlink or non-directory {label} component {part}: {exc.strerror}"
+                        ) from exc
+                elif allow_missing:
+                    os.close(cur_fd)
+                    return None, abs_p
+                else:
+                    raise ProfileRefusal(f"{label} directory missing: {abs_p}") from None
             except OSError as exc:
-                raise ProfileRefusal(f"refusing non-directory or symlink {label} component {part}: {exc.strerror}") from exc
+                # Handle ONLY the exact root-owned macOS /var, /tmp, /etc top-level OS aliases.
+                if sys.platform == "darwin" and idx == 0 and part in _MACOS_OS_ALIAS_NAMES:
+                    try:
+                        lst = os.lstat(part, dir_fd=cur_fd)
+                        link_target = os.readlink(part, dir_fd=cur_fd) if stat.S_ISLNK(lst.st_mode) else ""
+                    except OSError as exc2:
+                        raise ProfileRefusal(f"refusing unsafe {label} component {part}: {exc2.strerror}") from exc2
+                    if stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and link_target in (f"private/{part}", f"/private/{part}"):
+                        try:
+                            priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                            try:
+                                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=priv_fd)
+                            finally:
+                                os.close(priv_fd)
+                        except OSError as exc3:
+                            raise ProfileRefusal(
+                                f"refusing invalid macOS alias target /private/{part}: {exc3.strerror}"
+                            ) from exc3
+                    else:
+                        raise ProfileRefusal(f"refusing symlinked {label} component: /{part}") from exc
+                else:
+                    raise ProfileRefusal(
+                        f"refusing symlink or non-directory {label} component {part}: {exc.strerror}"
+                    ) from exc
             os.close(cur_fd)
             cur_fd = nxt
-        return cur_fd
+        return cur_fd, abs_p
     except Exception:
         os.close(cur_fd)
         raise
@@ -524,10 +534,8 @@ def collect_and_stage(
     require_signing: bool = False,
 ) -> tuple[dict[str, Any], list[tuple[str, bytes, bool]]]:
     """Preflight --root and existing --target and stage validated source byte snapshots (shared by plan/dry-run/install)."""
-    real_root = _validate_path_ancestors(root, "--root", allow_missing_tail=False)
-    real_target = _validate_path_ancestors(target, "--target", allow_missing_tail=True)
-
-    root_fd = _open_anchor_dir_fd(real_root, "--root", create=False)
+    root_fd, abs_root = _open_trusted_path_fd(root, "--root", create=False, allow_missing=False)
+    assert root_fd is not None
     try:
         present_files: list[str] = []
         missing_required: list[str] = []
@@ -652,9 +660,9 @@ def collect_and_stage(
     all_files = [*present_files, *present_signing]
     planned_set = set(all_files) | set(skill_files)
 
-    # Preflight existing --target via dir_fd so plan, --dry-run, and --yes share identical destination safety checks.
-    if real_target.exists():
-        t_fd = _open_anchor_dir_fd(real_target, "--target", create=False)
+    # Preflight existing --target directly via dir_fd without calling realpath().
+    t_fd, abs_target = _open_trusted_path_fd(target, "--target", create=False, allow_missing=True)
+    if t_fd is not None:
         try:
             target_findings = _audit_target_fd(t_fd, planned_rel_files=planned_set, check_exec_bits=False)
         finally:
@@ -664,8 +672,8 @@ def collect_and_stage(
 
     plan = {
         "profile": "cloud",
-        "root": str(real_root),
-        "target": str(real_target),
+        "root": str(abs_root),
+        "target": str(abs_target),
         "files": all_files,
         "signing_files": present_signing,
         "missing_signing_files": missing_signing,
@@ -744,8 +752,8 @@ def install_profile(root: Path, target: Path, *, dry_run: bool = True, require_s
     if dry_run:
         return {"ok": True, "mode": "dry-run", "written": 0, **plan}
 
-    real_target = Path(plan["target"])
-    target_fd = _open_anchor_dir_fd(real_target, "--target", create=True)
+    target_fd, _ = _open_trusted_path_fd(target, "--target", create=True, allow_missing=False)
+    assert target_fd is not None
     try:
         # Re-audit under the opened target_fd immediately before writing.
         planned_set = {rel for rel, _, _ in staged}
@@ -763,10 +771,15 @@ def install_profile(root: Path, target: Path, *, dry_run: bool = True, require_s
 
 
 def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
-    """Audit an installed cloud profile directory via dir_fd traversal (manifest, exec bits, UTF-8, secrets)."""
+    """Audit an installed cloud profile directory via dir_fd traversal (manifest, exec bits, UTF-8, secrets).
+
+    Note: standalone verify permits any UTF-8 secret-free descendant file under the 11 allowlisted
+    skill directories (and checks exact file membership everywhere else), while install/plan against
+    a specific --root additionally verifies exact file-list equality against that checkout.
+    """
     try:
-        real_target = _validate_path_ancestors(target, "--target", allow_missing_tail=False)
-        target_fd = _open_anchor_dir_fd(real_target, "--target", create=False)
+        target_fd, abs_target = _open_trusted_path_fd(target, "--target", create=False, allow_missing=False)
+        assert target_fd is not None
     except ProfileRefusal as exc:
         return False, {"ok": False, "profile": "cloud", "target": str(target), "findings": [str(exc)]}
 
@@ -774,7 +787,7 @@ def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
         try:
             findings = _audit_target_fd(target_fd, planned_rel_files=None, check_exec_bits=True)
         except ProfileRefusal as exc:
-            return False, {"ok": False, "profile": "cloud", "target": str(real_target), "findings": [str(exc)]}
+            return False, {"ok": False, "profile": "cloud", "target": str(abs_target), "findings": [str(exc)]}
 
         for req in REQUIRED_FILES:
             rel_p = Path(req)
@@ -804,7 +817,7 @@ def verify_profile(target: Path) -> tuple[bool, dict[str, Any]]:
         os.close(target_fd)
 
     ok = len(findings) == 0
-    return ok, {"ok": ok, "profile": "cloud", "target": str(real_target), "findings": findings}
+    return ok, {"ok": ok, "profile": "cloud", "target": str(abs_target), "findings": findings}
 
 
 def _emit(obj: dict[str, Any], as_json: bool) -> None:
