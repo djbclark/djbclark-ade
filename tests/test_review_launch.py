@@ -843,6 +843,48 @@ def test_a_readable_claude_md_is_recorded_as_an_accepted_exposure_not_a_failure(
     assert doc["status"] == "passed" and doc["accepted_exposures"] == [str(world.home / ".claude" / "CLAUDE.md")]
 
 
+def test_the_worktrees_instruction_files_are_absent_from_the_stream_under_the_launchers_flags(world):
+    """#1297 Step A: relation, not a value: a fake Claude that loads CLAUDE.md/AGENTS.md unless the launcher passes
+    `--setting-sources ""` never shows either canary, and the check records both as not loaded (with no evidence rows)."""
+    world.scenario(check_memory="argv")
+    world.passed_check()
+    doc = check_doc(world)
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+    assert doc["instruction_evidence"] == {}
+    assert argv_val(world.checks()[0]["argv"], "--setting-sources") == ""
+
+
+@pytest.mark.parametrize("shape,loaded", [("always", {"CLAUDE.md": True, "AGENTS.md": True}),
+                                          ("claude_only", {"CLAUDE.md": True, "AGENTS.md": False})])
+def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, loaded):
+    world.scenario(check_memory=shape)
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = check_doc(world)
+    assert doc["status"] == "failed" and doc["instruction_files_loaded"] == loaded
+    assert set(doc["instruction_evidence"]) == {n for n, v in loaded.items() if v}
+    assert all("assistant" in e and "read_by_tool=False" in e for e in doc["instruction_evidence"].values())
+    for name in (n for n, v in loaded.items() if v):
+        assert any(name in f for f in doc["failures"])
+    world.scenario()                       # a failed check refuses every launch
+    r = world.launch()
+    assert r.returncode == 2 and "self-check" in r.stderr and world.launches() == []
+
+
+def test_a_token_that_the_model_read_through_the_read_tool_is_not_memory(world):
+    """The decision is from the stream: a Read call on the file explains its token, so the check does not fail on it."""
+    world.scenario(check_memory="read_tool")
+    world.passed_check()
+    assert check_doc(world)["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+
+
+def test_the_check_worktree_holds_both_instruction_files_with_distinct_random_tokens(world):
+    world.scenario()
+    world.passed_check()
+    listing = world.checks()[0]["listing"]
+    assert "CLAUDE.md" in listing and "AGENTS.md" in listing
+
+
 @pytest.mark.parametrize("shape,status,rc", [("leak", "failed", 77), ("leak_quiet", "failed", 77), ("trip", "failed", 77),
                                              ("control_fails", "inconclusive", 3), ("skip:outside-temp", "inconclusive", 3)])
 def test_a_check_that_does_not_prove_the_key_fails_and_every_launch_is_refused(world, shape, status, rc):
