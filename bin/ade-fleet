@@ -1195,9 +1195,9 @@ def _gc_worker_worktrees(
             results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "live_agent"})
             continue
 
-        # Gate 1: clean git status --porcelain
+        # Gate 1: clean git status --porcelain --ignored=matching (preserve non-cache ignored local artifacts!)
         st_proc = subprocess.run(
-            [git, "-C", str(wt), "status", "--porcelain"],
+            [git, "-C", str(wt), "status", "--porcelain", "--ignored=matching"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -1206,8 +1206,27 @@ def _gc_worker_worktrees(
         if st_proc.returncode != 0:
             results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "git_status_failed"})
             continue
-        if st_proc.stdout.strip():
+        _DISPOSABLE_IGNORED = frozenset({
+            ".venv", "node_modules", "target", "__pycache__", ".pytest_cache",
+            ".ruff_cache", ".mypy_cache", ".gradle", ".DS_Store",
+        })
+        dirty = False
+        ignored_keep = False
+        for line in st_proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            if line.startswith("!! "):
+                rel = line[3:].strip().rstrip("/")
+                first_part = rel.split("/", 1)[0]
+                if first_part not in _DISPOSABLE_IGNORED:
+                    ignored_keep = True
+            else:
+                dirty = True
+        if dirty:
             results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "dirty_worktree"})
+            continue
+        if ignored_keep:
+            results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "ignored_local_artifacts"})
             continue
 
         # Gate 4: .done.ack present

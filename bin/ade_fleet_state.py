@@ -449,7 +449,7 @@ def _resolve_coord_generation(
     *,
     home: Path | None = None,
     environ: dict[str, str] | None = None,
-) -> int | None:
+) -> str | int | None:
     env = os.environ if environ is None else environ
     h = home or Path.home()
     marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(h / ".local/state/ade-coord/enrollment.json"))
@@ -463,6 +463,8 @@ def _resolve_coord_generation(
         try:
             cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
             gen = cfg_data.get("generation")
+            if isinstance(gen, str) and gen.strip():
+                return gen.strip()
             if isinstance(gen, int) and not isinstance(gen, bool):
                 return gen
         except (OSError, ValueError, AttributeError):
