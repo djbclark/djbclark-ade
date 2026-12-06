@@ -142,11 +142,14 @@ class PreExecRefused(Refused):
     """Raised when paseo could not even be exec'd (no child started, so any reserved stub can be cleaned up)."""
 
 
-def child_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in STRIP}
+def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in STRIP}
+    if extra:
+        env.update(extra)
+    return env
 
 
-def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str, str]:
+def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT, *, env_override: dict[str, str] | None = None) -> tuple[int, str, str]:
     """One paseo call, argv list, stdout and stderr read back from files (never a pipe)."""
     paseo_bin = (os.environ.get("ADE_WORKER_RUN_PASEO") or os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
     try:
@@ -160,7 +163,7 @@ def paseo(args: list[str], timeout: int | None = CLI_TIMEOUT) -> tuple[int, str,
         raise PreExecRefused(f"could not allocate output files before starting {paseo_bin}: {exc}") from exc
     with out_ctx as out, err_ctx as err:
         try:
-            rc = subprocess.run([paseo_bin, *args], env=child_env(), stdin=subprocess.DEVNULL, stdout=out,
+            rc = subprocess.run([paseo_bin, *args], env=child_env(env_override), stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=err, timeout=timeout, check=False).returncode
         except FileNotFoundError as cause:
             raise PreExecRefused(f"{paseo_bin} is not on PATH") from cause
@@ -1389,11 +1392,13 @@ def _frontier_modules():
 
 
 def _redact_option_token(tok: str) -> str:
-    """Redact inline option values (`--opt=VALUE`, `-eVALUE`) before formatting parser diagnostics (Round-5 MEDIUM-4)."""
-    if "=" in tok:
-        return f"{tok.split('=', 1)[0]}=<redacted>"
+    """Redact malformed/attached `-e` and inline `=` option values before formatting parser diagnostics (Round-6 LOW-2)."""
+    if any(ch.isspace() for ch in tok):
+        return "<malformed-option>"
     if tok.startswith("-e") and len(tok) > 2:
         return "-e<redacted>"
+    if "=" in tok:
+        return f"{tok.split('=', 1)[0]}=<redacted>"
     return tok
 
 
@@ -2070,7 +2075,15 @@ def launch(opts, rest: list[str]) -> int:
                 raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
         try:
-            rc, out, err = paseo(final_argv, timeout=300)
+            paseo_env_override: dict[str, str] | None = None
+            if frontier_plan is not None:
+                _led, _ = _frontier_modules()
+                if not _led.is_isolated_ledger():
+                    paseo_env_override = {"PASEO_HOME": _led.canonical_production_paseo_home()}
+            if paseo_env_override is not None:
+                rc, out, err = paseo(final_argv, timeout=300, env_override=paseo_env_override)
+            else:
+                rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:

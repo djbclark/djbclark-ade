@@ -1698,6 +1698,9 @@ def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, 
     # Every non-default override fails closed on both _read_live_paseo_rows and _read_all_paseo_rows
     for var, bad_val in (
         ("PASEO_HOME", str(tmp_path / "alt-paseo-home")),
+        ("PASEO_HOME", ""),
+        ("PASEO_HOME", "   "),
+        ("PASEO_HOME", f" {Path.home() / '.paseo'} "),
         ("PASEO_HOST", "http://127.0.0.1:19999"),
         ("PASEO_DAEMON_URL", "http://127.0.0.1:19999"),
         ("PASEO_TARGET", "remote-host"),
@@ -1708,7 +1711,7 @@ def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, 
     ):
         monkeypatch.setenv(var, bad_val)
         err = led.production_daemon_error()
-        assert err is not None and var in err, (var, err)
+        assert err is not None and var in err, (var, bad_val, err)
         rows_live, why_live = r._read_live_paseo_rows()
         rows_all, why_all = r._read_all_paseo_rows()
         assert rows_live is None and var in why_live
@@ -1717,3 +1720,46 @@ def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, 
             monkeypatch.setenv("PASEO_HOME", str(Path.home() / ".paseo"))
         else:
             monkeypatch.delenv(var, raising=False)
+
+
+def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subprocess_env(tmp_path, monkeypatch):
+    """Round-6 MEDIUM-1: no casefold bypass on case-sensitive paths, and production census passes canonical PASEO_HOME."""
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+    for var in (
+        "PASEO_HOME", "PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET",
+        "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN", "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Distinct case-variant path (non-existent, or distinct inode on case-sensitive FS) fails closed (no .casefold())
+    fake_default = tmp_path / "case-check" / ".paseo"
+    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", fake_default)
+    monkeypatch.setenv("PASEO_HOME", str(tmp_path / "case-check" / ".PASEO"))
+    err = led.production_daemon_error()
+    assert err is not None and "PASEO_HOME" in err
+
+    # 2. Same directory (or symlink pointing to it) passes and census forwards canonical PASEO_HOME to subprocess
+    fake_default.mkdir(parents=True)
+    symlink_home = tmp_path / "paseo-link"
+    symlink_home.symlink_to(fake_default)
+    monkeypatch.setenv("PASEO_HOME", str(symlink_home))
+    assert led.production_daemon_error() is None
+
+    seen_envs: list[dict[str, str] | None] = []
+
+    def fake_run(cmd, *, env=None, capture_output=True, timeout=15, check=False):
+        seen_envs.append(env)
+        return mock.Mock(returncode=0, stdout=b"[]", stderr=b"")
+
+    monkeypatch.setattr(r.shutil, "which", lambda _name: "/usr/local/bin/paseo")
+    monkeypatch.setattr(r.subprocess, "run", fake_run)
+    r._PASEO_LS_MEMO.clear()
+    r._PASEO_LIVE_LS_MEMO.clear()
+    rows_live, why_live = r._read_live_paseo_rows(bypass_memo=True)
+    rows_all, why_all = r._read_all_paseo_rows(bypass_memo=True)
+    assert rows_live == [] and why_live == "paseo ls --background -g --json"
+    assert rows_all == [] and why_all == "paseo ls -a -g --json"
+    assert len(seen_envs) == 2
+    expected_home = str(fake_default.resolve())
+    for sub_env in seen_envs:
+        assert sub_env is not None and sub_env["PASEO_HOME"] == expected_home

@@ -4443,16 +4443,64 @@ def test_blank_positional_brief_is_refused_before_claiming_frontier_slot(tmp_pat
 
 
 def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_run(tmp_path, monkeypatch):
-    """Round-5 MEDIUM-3: production ledger refuses non-default PASEO_HOME / PASEO_HOST / ADE_WORKER_RUN_PASEO in ade-worker-run."""
+    """Round-5 MEDIUM-3 & Round-6 MEDIUM-1: production ledger refuses non-default/whitespace PASEO_HOME and pins canonical PASEO_HOME."""
     _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
-    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-prod", "--",
-              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
-    assert res.returncode == 1 and "production frontier ledger" in res.stderr and calls() == []
+    for bad_home in (str(tmp_path / "alt-home"), "", "   ", f" {Path.home() / '.paseo'} "):
+        monkeypatch.setenv("PASEO_HOME", bad_home)
+        res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-prod", "--",
+                  "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+        assert res.returncode == 1 and "production frontier ledger" in res.stderr and calls() == [], (bad_home, res.stderr)
+
+
+def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
+    """Round-6 MEDIUM-1: ade-worker-run explicitly passes canonical PASEO_HOME when launching against production ledger."""
+    ledger_path, _, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-canon", pool="codex", state="held", holder=LEAD)
+    mod = load_script(monkeypatch)
+    led, _ = mod._frontier_modules()
+
+    fake_default = tmp_path / "prod-paseo-home"
+    fake_default.mkdir()
+    alias_home = tmp_path / "prod-paseo-alias"
+    alias_home.symlink_to(fake_default)
+    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", fake_default)
+    monkeypatch.setenv("PASEO_HOME", str(alias_home))
+    for var in ("PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET", "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN",
+                "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    # Keep ledger file in tmp_path while simulating production ledger mode (is_isolated_ledger -> False)
+    monkeypatch.setattr(led, "is_isolated_ledger", lambda: False)
+
+    captured_env_override: list[dict[str, str] | None] = []
+    launched = False
+
+    def fake_paseo(args, timeout=mod.CLI_TIMEOUT, *, env_override=None):
+        nonlocal launched
+        if args and args[0] == "run":
+            launched = True
+            captured_env_override.append(env_override)
+            return 0, json.dumps({"agentId": "12345678-1234-4123-8123-123456789abc", "workspaceId": "wks_abc123"}), ""
+        if args[:2] == ["workspace", "ls"]:
+            rows = [{"workspaceId": "wks_abc123", "name": "new", "cwd": "/repo"}] if launched else []
+            return 0, json.dumps(rows), ""
+        if args[:1] == ["ls"]:
+            return 0, json.dumps([]), ""
+        return 0, json.dumps({}), ""
+
+    monkeypatch.setattr(mod, "paseo", fake_paseo)
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev-canon", "--cwd", "/repo", "--reservation", "fr-canon", "--",
+        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+    ])
+    expected_home = str(fake_default.resolve())
+    assert rc == 0
+    assert captured_env_override == [{"PASEO_HOME": expected_home}]
+    assert mod.child_env({"PASEO_HOME": expected_home})["PASEO_HOME"] == expected_home
 
 
 def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_path, monkeypatch):
-    """Round-5 MEDIUM-4: bare `--env SECRET`, post-brief `--env=TOPSECRET`, and bundled `-eTOPSECRET` never echo secrets."""
+    """Round-5 MEDIUM-4 & Round-6 LOW-2: bare `--env SECRET`, post-brief `--env=TOPSECRET`, attached `-eTOPSECRET=val`, and spaced `-e TOPSECRET=val` never echo secrets."""
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-sec", pool="codex", state="held", holder=LEAD)
 
@@ -4470,11 +4518,33 @@ def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_pat
     assert res2.returncode == 1 and "after a positional brief" in res2.stderr and "--env=<redacted>" in res2.stderr
     assert "TOPSECRET_456" not in res2.stderr and calls() == []
 
-    # 3. Bundled `-eTOPSECRET_789` redacted in parser diagnostic
+    # 3. Bundled `-eTOPSECRET_789` and attached `-eTOPSECRET_789=val` redacted in parser diagnostic
     res3 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
                "--provider", "codex/gpt-6.2-astra", "-eTOPSECRET_789", "--no-wait", "BRIEF")
     assert res3.returncode == 1 and "-e<redacted>" in res3.stderr
     assert "TOPSECRET_789" not in res3.stderr and calls() == []
+
+    res4 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-eTOPSECRET_EQ=val")
+    assert res4.returncode == 1 and "-e<redacted>" in res4.stderr
+    assert "TOPSECRET_EQ" not in res4.stderr and "val" not in res4.stderr and calls() == []
+
+    # 4. Post-brief separate `-e TOPSECRET_SEP=val` and whitespace-containing single token `-e TOPSECRET_SP=val`
+    res5 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-e", "TOPSECRET_SEP=val")
+    assert res5.returncode == 1 and "after a positional brief" in res5.stderr
+    assert "TOPSECRET_SEP" not in res5.stderr and calls() == []
+
+    res6 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-e TOPSECRET_SP=val")
+    assert res6.returncode == 1 and "<malformed-option>" in res6.stderr
+    assert "TOPSECRET_SP" not in res6.stderr and calls() == []
+
+    # 5. Direct unit check on _redact_option_token ordering (Round-6 LOW-2)
+    mod = load_script(monkeypatch)
+    assert mod._redact_option_token("-eMY_SECRET=foo") == "-e<redacted>"
+    assert mod._redact_option_token("-e MY_SECRET=foo") == "<malformed-option>"
+    assert mod._redact_option_token("--env=MY_SECRET") == "--env=<redacted>"
 
 
 @pytest.mark.parametrize("extra_flags,rest_args,expect", [

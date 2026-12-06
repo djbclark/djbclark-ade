@@ -123,21 +123,34 @@ def is_isolated_ledger() -> bool:
         return False
 
 
+def canonical_production_paseo_home() -> str:
+    """Canonical path of the local production Paseo home (`~/.paseo`), passed explicitly to production subprocesses."""
+    return str(DEFAULT_PASEO_HOME.expanduser().resolve())
+
+
 def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
     """Pin the production frontier boundary end-to-end: when using the production ledger (`not is_isolated_ledger()`),
     refuse any non-default Paseo daemon target or binary override so census, admission, launch, and recovery all consult
-    the exact same local production Paseo daemon (`~/.paseo`, Round-5 MEDIUM-3). Returns an error string or None."""
+    the exact same local production Paseo daemon (`~/.paseo`, Round-5 MEDIUM-3 & Round-6 MEDIUM-1). Returns an error
+    string or None."""
     if is_isolated_ledger():
         return None
     env_map = os.environ if env is None else env
-    paseo_home = (env_map.get("PASEO_HOME") or "").strip()
-    if paseo_home:
+    if "PASEO_HOME" in env_map:
+        raw_home = env_map["PASEO_HOME"]
+        if not isinstance(raw_home, str) or not raw_home or raw_home != raw_home.strip():
+            return (
+                "production frontier ledger refuses empty or whitespace-padded PASEO_HOME "
+                "(unset PASEO_HOME or set it to the exact ~/.paseo path)"
+            )
         try:
-            cand_home = Path(paseo_home).expanduser().resolve()
-            default_home = DEFAULT_PASEO_HOME.expanduser().resolve()
+            cand_raw = Path(raw_home).expanduser()
+            default_raw = DEFAULT_PASEO_HOME.expanduser()
+            cand_home = cand_raw.resolve()
+            default_home = default_raw.resolve()
             same = (
-                cand_home.as_posix().casefold() == default_home.as_posix().casefold()
-                or (cand_home.exists() and default_home.exists() and os.path.samefile(cand_home, default_home))
+                cand_home == default_home
+                or (cand_raw.exists() and default_raw.exists() and os.path.samefile(cand_raw, default_raw))
             )
             if not same:
                 return (
@@ -156,7 +169,7 @@ def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None
         "ROUTE_AGENT_PASEO_BIN",
         "ROUTE_AGENT_PASEO_LS_JSON",
     ):
-        if (env_map.get(var) or "").strip():
+        if var in env_map and env_map[var] != "":
             return (
                 f"production frontier ledger refuses {var} override "
                 "(census, admission, launch, and recovery must target the local ~/.paseo production daemon; "

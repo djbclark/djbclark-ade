@@ -2052,7 +2052,7 @@ def _reset_paseo_cache() -> None:
     MODEL_RESOLUTIONS.clear()
 
 
-def _paseo_json(args: list[str]) -> tuple[Any, str]:
+def _paseo_json(args: list[str], *, env_override: dict[str, str] | None = None) -> tuple[Any, str]:
     """`paseo ARGS --json` parsed, or (None, why). Never raises; bounded by ROUTE_AGENT_PASEO_TIMEOUT (default 15 s)."""
     label = "paseo " + " ".join(args) + " --json"
     if not _paseo_wanted():
@@ -2061,8 +2061,9 @@ def _paseo_json(args: list[str]) -> tuple[Any, str]:
     if not exe:
         return None, "paseo not on PATH"
     timeout = _paseo_timeout()
+    sub_env = {**os.environ, **env_override} if env_override else None
     try:
-        proc = subprocess.run([exe, *args, "--json"], capture_output=True, timeout=timeout, check=False)
+        proc = subprocess.run([exe, *args, "--json"], env=sub_env, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return None, f"{label} timed out after {timeout:g}s"
     except OSError as exc:
@@ -2502,11 +2503,13 @@ def _agent_age_floor_s(created: Any) -> float:
 
 def paseo_agent_rows(
     *, include_archived: bool = True, bypass_memo: bool = False, allow_canned: bool = True,
+    pin_production_home: bool = False,
 ) -> tuple[list[Any] | None, str]:
     """`paseo ls [-a] -g --json` rows (`include_archived=True` includes archived agents: a slice that already finished spent
     quota too), memoised for PASEO_MEMO_TTL. ROUTE_AGENT_PASEO_LS_JSON=<path> reads canned output instead when `allow_canned`
     is True (tests; wins over ROUTE_AGENT_PASEO=off). Frontier census sets `allow_canned` only when ADE_FRONTIER_RESERVATIONS
-    is explicitly isolated away from the production ledger."""
+    is explicitly isolated away from the production ledger, and sets `pin_production_home=True` on the production ledger
+    so subprocesses always receive the exact canonical `~/.paseo` path."""
     canned = os.environ.get("ROUTE_AGENT_PASEO_LS_JSON")
     if canned:
         if not allow_canned:
@@ -2523,7 +2526,10 @@ def paseo_agent_rows(
     if not bypass_memo and memo and 0 <= time.monotonic() - memo[0][0] < PASEO_MEMO_TTL:
         return memo[0][1]
     cmd = ["ls", "-a", "-g"] if include_archived else ["ls", "--background", "-g"]
-    data, why = _paseo_json(cmd)
+    if pin_production_home:
+        data, why = _paseo_json(cmd, env_override={"PASEO_HOME": _ledger.canonical_production_paseo_home()})
+    else:
+        data, why = _paseo_json(cmd)
     result: tuple[list[Any] | None, str] = (data, why) if isinstance(data, list) else (
         None, why if data is None else f"{why}: not a JSON array")
     memo[:] = [(time.monotonic(), result)]
@@ -2531,28 +2537,34 @@ def paseo_agent_rows(
 
 
 def _read_live_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
-    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Pins production frontier ledger to the default
-    local `~/.paseo` daemon (Round-5 MEDIUM-3) and refuses ROUTE_AGENT_PASEO_LS_JSON on the production ledger. Falls back
-    to 0-arg call when tests patch `paseo_agent_rows` with a simple callable."""
+    """Read live (non-archived) Paseo agent rows via `paseo_agent_rows`. Pins production frontier ledger to the exact
+    canonical `~/.paseo` daemon (Round-6 MEDIUM-1) and refuses ROUTE_AGENT_PASEO_LS_JSON on the production ledger.
+    Falls back to 0-arg call when tests patch `paseo_agent_rows` with a simple callable."""
     prod_err = _ledger.production_daemon_error()
     if prod_err is not None:
         return None, prod_err
     allow_canned = _ledger.is_isolated_ledger()
     try:
-        return paseo_agent_rows(include_archived=False, bypass_memo=bypass_memo, allow_canned=allow_canned)
+        return paseo_agent_rows(
+            include_archived=False, bypass_memo=bypass_memo, allow_canned=allow_canned,
+            pin_production_home=not allow_canned,
+        )
     except TypeError:
         return paseo_agent_rows()
 
 
 def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None, str]:
     """Read ALL Paseo agent rows (live, background, and archived) for launch recovery verification, pinning the
-    production frontier ledger to the default local `~/.paseo` daemon (Round-5 MEDIUM-3)."""
+    production frontier ledger to the exact canonical `~/.paseo` daemon (Round-6 MEDIUM-1)."""
     prod_err = _ledger.production_daemon_error()
     if prod_err is not None:
         return None, prod_err
     allow_canned = _ledger.is_isolated_ledger()
     try:
-        return paseo_agent_rows(include_archived=True, bypass_memo=bypass_memo, allow_canned=allow_canned)
+        return paseo_agent_rows(
+            include_archived=True, bypass_memo=bypass_memo, allow_canned=allow_canned,
+            pin_production_home=not allow_canned,
+        )
     except TypeError:
         return paseo_agent_rows()
 
