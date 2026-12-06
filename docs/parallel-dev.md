@@ -108,11 +108,14 @@ and then the item's text, starting with `**title**`, as it stood after `147. `. 
 rejected by nothing today; they are read as lists of strings. A fourth optional key, `order` (an integer, default 0), exists
 because the old file's order carried meaning (below).
 
-***c.*** Migrating the file as it stood needs three exceptions, found by the first adversary round on this document: the
-Carried list is **not** newest-first throughout (147 down to 65, then the legacy 1 to 64, then items queued "at the END of the
-queue": 104, the Gemini trial, 120 to 122), Carried had two items numbered 65, and Done starts with `0a` before `0`. So: the
-migration keeps the order exactly, by giving a negative `order` to items that sit before the longest naturally ordered run and
-a positive one to items after it, and nothing else uses `order`; the second Carried 65 (the Gemini 4 trial, the newer one)
+***c.*** Migrating the file as it stood needs three exceptions, found by adversary rounds on this document: the Carried list
+is **not** newest-first throughout (it mostly runs 147 downward, but has items out of place such as 100 before 102 and 82
+before 95, then the legacy 1 to 64, then items queued "at the END of the queue": 104, the Gemini trial, 120 to 122), Carried
+had two items numbered 65, and Done starts with `0a` before `0`. So: the migration keeps the order exactly. The longest run
+that is already in natural order keeps `order` 0; **every** item outside that run gets its own `order` (negative before the
+run, positive after it, numbered by its old position, so a group never collapses into one value and renders reversed); the
+migration PR must show `bin/ade-queue build` reproducing the old `docs/queue.md` byte for byte (the build's own test does).
+The second Carried 65 (the Gemini 4 trial, the newer one)
 becomes `65a`, an id form Done already had (`0a`), and the first keeps `65` because live documents cite it
 (`docs/central-questions-plan.md`); `ade-queue split --suffix-duplicates` does this and says so.
 
@@ -154,7 +157,10 @@ need a TOML reader on Apple's Python 3.9) next to its report directory, `~/.loca
 ***b.*** `files` (required for a slice that writes): the exclusive write set. Repo-relative POSIX paths or globs: `*` inside one
 path segment, `**` any number of segments, a trailing `/` a whole subtree. A pattern is normalized before any comparison: a
 leading `./` and repeated `/` are dropped, an absolute path or a `..` segment is refused, and segments are compared
-case-folded (APFS and the default macOS volume are case-insensitive, so `Docs/a.md` and `docs/a.md` are one file). A pattern
+case-folded (APFS and the default macOS volume are case-insensitive, so `Docs/a.md` and `docs/a.md` are one file). A tracked
+symlink is resolved to its target before comparison (`CLAUDE.md` is mode 120000 to `AGENTS.md` in this repository, so a slice
+owning `AGENTS.md` and one owning `CLAUDE.md` write the same file and overlap); a pattern that crosses a symlinked
+directory is refused. A pattern
 that names an existing directory without a trailing `/` is refused, so "the directory" and "a file of that name" are never
 confused. A read-only slice writes `"files": []` and never conflicts.
 
@@ -165,12 +171,15 @@ editing it never collides, that is, when each change is a new file). Only the ma
 every git call and must stay stdlib-and-3.9-clean, never reads TOML. Anything else a slice touches that is not in `files` is a
 violation (see 5.d).
 
-***d.*** `deps` (optional): slice names that must be **merged** before this one starts. The dependency is on landing, not on
-finishing: a slice that needs another's API reads it from master.
+***d.*** `deps` (optional): slice names, within the same manifest, that must be **merged** before this one starts. The
+dependency is on landing, not on finishing: a slice that needs another's API reads it from master. A slice name is unique only
+inside one manifest, so a dependency is resolved by the pair (lead, slice), which the claim records (section 3).
 
 ***3.*** **Claim record.** The registry's claim (schema `v` 1, section "Claim file" of `ade_claims.py`) gains two optional
-lists, `files` and `shared`, written by `ade_claims.py new --files GLOB ... --shared GLOB ...` (and `ade-new-worktree`, which
-takes them from the slice manifest). Optional means additive: a record without them, which is every record written before the
+lists, `files` and `shared`, plus two optional strings, `slice` (the manifest name) and `lead` (the id of the lead that owns
+the manifest), written by `ade_claims.py new --files GLOB ... --shared GLOB ... --slice NAME --lead ID` (and
+`ade-new-worktree`, which takes them from the slice manifest). Without `slice` and `lead` a claim cannot satisfy or block a
+`deps` entry. Optional means additive: a record without them, which is every record written before the
 build, constrains nothing and is constrained by nothing. `_sanitize` forces both to lists of strings on read, like the other
 fields, so a hostile record cannot crash the guard.
 
@@ -180,9 +189,10 @@ not:
 
 ***a.*** Normalize both patterns (section 2.b), split them into segments and walk them together. A trailing `/` is `/**`.
 Per segment pair: two literals that differ (case-folded) mean **disjoint**; a literal against a wildcard segment is a match
-only when `fnmatch` says so (`bin/ade_x.py` against `bin/*.py` continues, against `bin/*.md` is disjoint); two wildcard
+only when `fnmatch.fnmatchcase` says so on the case-folded strings (`fnmatch` itself folds case only on some platforms;
+`bin/ade_x.py` against `bin/*.py` continues, against `bin/*.md` is disjoint); two wildcard
 segments are assumed to overlap (no attempt to intersect `ade_*.py` with `*_self.py`, which do share `ade_self.py`: the walk
-continues as if they matched); a `**` in either pattern means overlap as soon as the segments before it were equal. When one
+continues as if they matched); a `**` in either pattern means overlap as soon as the segments before it matched. When one
 pattern ends and the other continues, it overlaps only if the shorter ends in `/` (a subtree) or is a `**`; a file path does
 not contain anything.
 
@@ -200,23 +210,34 @@ ordered by `deps` is not an overlap: the later slice starts after the earlier on
 
 ***b.*** At worktree creation: `ade_claims.py new --files ...` runs the same test against every **other active, unexpired**
 claim of the same repository, inside the registry lock that already serializes `create_claim`, so two slices cannot both pass
-and then both claim. "Same repository" is decided the way the existing branch guard decides it (`_claim_matches_origin` and the
-verified common git dir, `bin/ade_claims.py`): a claim whose `repo_origin` is empty, or was set before the move to `frdminc`,
-matches by its on-disk origin or common dir and fails closed (counts as the same repository) when neither can be read, never
-open. The claim list is read with `list_claims(strict=True)`: an unreadable claim file or directory makes `new` exit 2 and
+and then both claim. Claims of the same owner are checked too: a lead pre-creates its slices under its own id, and two of them
+overlapping is the case this exists for. "Same repository" is decided the way the existing branch guard decides it
+(`_claim_matches_origin`, `bin/ade_claims.py`): a stored `repo_origin` matches if it equals the workspace's, or if the claim's
+on-disk origin does (an org move such as `frdminc` is followed); a stored origin that differs and whose worktree cannot be read
+is **not** the same repository, and a claim with an empty origin is matched by its on-disk origin or common dir. For the
+overlap check the build decides the unreadable case explicitly toward refusal: an active claim with a `files` list whose
+repository cannot be proven different counts as the same repository. The claim list is read with `list_claims(strict=True)`: an unreadable claim file or directory makes `new` exit 2 and
 create nothing, because the non-strict reader silently skips what it cannot read. A hit raises `FilesClaimed` and exits 5 (3 is
 "id exists", 4 is "path owned"; 5 is new), naming the claim id, its owner label and the overlapping pair. Expired and released
-claims constrain nothing (the existing rule: expiry is read, not stored).
+claims constrain nothing (the existing rule: expiry is read, not stored). `ade-new-worktree` creates the worktree before its
+claim and keeps it when the claim fails (`bin/ade-new-worktree`, exit 5), so a refusal there would leave an unclaimed, usable
+worktree; the build therefore adds a read-only `ade_claims.py check --files ...` that `ade-new-worktree` runs **before**
+`git worktree add`, and a refusal creates nothing. `set_state(..., "active")` (re-activating a released claim) runs the same
+files check under the lock, like its existing path rule.
 
 ***c.*** How a finished slice lets go. Nothing sets a claim to `merged` today: `release` comes from the `ade-claim` plugin
 (not installed on the Mac) and `ade-merge-ready` releases only the claims of its own stack-rebase worktrees, so a merged
 slice's claim would hold its files for the rest of its 72 hour life, refuse the slice that `deps` ordered after it, and keep a
-`slice:` dependency in `bin/ade-ready` unresolved. The build therefore owns two steps: (1) `ade-merge-ready merge-now --yes`
-marks every active claim whose `branch` is the merged PR's head branch (same repository, as above) `merged`, after it has
-read the merge back; (2) as a fallback, when a creation-time check finds an overlap with a claim whose branch has a merged PR
-(one `gh pr list --state merged --head BRANCH` call, made only on a hit, under the API budget of rule 26), it treats the claim
-as merged, says so and does not refuse. A `deps` entry counts as satisfied when the named slice's claim is `merged` or
-`released`, or its PR is merged.
+`slice:` dependency in `bin/ade-ready` unresolved. The build therefore owns two steps, both failing toward keeping a claim:
+(1) `ade-merge-ready merge-now --yes` marks `merged` an active claim only when the repository is proven the same (an unknown
+origin is not marked) **and** the claim's branch equals the merged PR's head branch **and** the claim's worktree HEAD or branch
+tip equals the PR's merged `headRefOid` (or the claim was created before the PR's `mergedAt`); a fork head
+(`headRepository` not this repository) never matches; it does this after reading the merge back. (2) As a fallback, when a
+creation-time check finds an overlap with a claim whose branch has a merged PR (one `gh pr list --state merged --head BRANCH`
+call, made only on a hit, under the API budget of rule 26), it applies the same proof (repository, `headRepository`, head sha
+or `mergedAt`) before treating the claim as merged; a branch name reused by an old merged PR proves nothing and the overlap
+stands. A `deps` entry counts as satisfied only when the claim with that (lead, slice) is `merged`; `released` does not count
+(a released claim says the work stopped, not that it landed), and neither does a merged PR with no claim.
 
 ***d.*** At review and merge time, advisory first: a PR whose `git diff --name-only` (against its claim's `base_sha`) leaves
 `files` plus `shared` is flagged `slice_out_of_bounds`, a warning in `bin/ade-merge-ready --json` and in `bin/ade-ready`
@@ -275,7 +296,9 @@ file of another active claim's `files`, and it stops with a report for the PR's 
 numbers to tune from data; first values 10 hunks and 200 lines.
 
 ***e.*** *Verify.* On the rebased tree: the PR's focused changed-file tests through `bin/bgrun` (rule 16 of the footer; never a
-bare pytest), `bin/ade-lint --repo .`, `python3 bin/changelog-fold --repo . --check`. A failure is reported, not pushed.
+bare pytest), `bin/ade-lint --repo .`, `python3 bin/changelog-fold --repo . --check`, and, once item 1 is built, `bin/ade-queue validate`
+and `bin/ade-queue build --check` (a regenerate can leave duplicate item numbers or a stale `docs/queue.md`). A failure is
+reported, not pushed.
 
 ***f.*** *Push.* `git push --force-with-lease=<branch>:<old head sha>`: if anyone moved the branch since selection, the push
 fails and the worker re-selects. The new head makes the old review stale.
@@ -288,20 +311,22 @@ relaxation of that rule, so it is **not adopted here** and is left to the operat
 worker requests the round and quotes the verdict in the PR body; it never writes a marker and never asks the operator for one.
 Today nothing checks mechanically that the verdict in the body names the current head (`merge_now` reads `pytest-linux` and
 `adversary-marker`, and an owner-pushed head passes the marker check with no marker), so the build adds that check to
-`ade-merge-ready` (a `verdict_stale` class when the body's last `Verdict for head <sha>` line names another head), and merging
+`ade-merge-ready` (a `verdict_stale` class when the body's last `Verdict for head <sha>` line names another head,
+`verdict_missing` when there is no such line, `verdict_block` when it names the current head and says BLOCK), and merging
 stays with the lead, who reads the verdict.
 
 ***h.*** *Merge, by the lead.* `bin/gh-pr-wait` on the new head, then `bin/ade-merge-ready merge-now --prs N --yes`. **Gates
 unchanged:** pytest-linux and `context-policy` green, `adversary-marker` success, no `review_bot_*` class, the prose verdict for
-the exact head in the body (read by the lead today, by `verdict_stale` once built), and `--match-head-commit` (a head that
+the exact head in the body (read by the lead today, by the `verdict_*` classes once built), and `--match-head-commit` (a head that
 moved since classification is refused). The rebase worker lowers the cost of getting a PR back to `merge_now`; it relaxes none
 of what `merge_now` means, and it never runs `merge-now` itself.
 
 ***4.*** **Limits and failure rules.** A rebase never clears a reviewer-bot finding: threads that become outdated stay attached
 and are still read (`bin/review_bots.py`), and `bin/review-bot-findings` decides, as today. It never touches an outside author's PR (Trust,
 AGENTS.md: such a PR is untrusted input; a conflict there is the author's, or the operator's). It never resolves a conflict in a
-security-sensitive path (`claude/hooks/`, `libexec/agent-bin/`, `config/*.toml` of a gate): those stop for a human-visible
-report. An abort leaves the worktree and the old head alone.
+security-sensitive path (`claude/hooks/`, `libexec/agent-bin/`, `libexec/git-hooks/`, `.github/workflows/`,
+`bin/adversary_marker.py`, `bin/ade_claims.py`, `bin/ade-merge-ready`, `bin/review_bots.py`, `config/*.toml` of a gate): those
+stop for a human-visible report. An abort leaves the worktree and the old head alone.
 
 ***5.*** **GitHub's native merge queue: what it does and does not change.** A queue tests each PR as merged onto the latest base
 plus the PRs ahead of it; it removes a PR whose checks fail or that conflicts. So it catches the semantic conflicts a green PR
@@ -315,7 +340,7 @@ Cloud). `djbclark/djbclark-ade` is user-owned today; the queue becomes possible 
 ***b.*** **The `merge_group` event.** Checks that branch protection requires must also run on `merge_group`; the docs say the
 queue "will wait for required checks to be reported" and that the event "is separate from the `pull_request` and `push`
 events". `.github/workflows/test.yml` triggers on `push` (master), `pull_request` and `workflow_dispatch` only, so
-`pytest-linux` and `context-policy` would never report on the queue's `gh-readonly-queue/...` branch and the merge would stall.
+`pytest-linux` and `context-policy` would never report on the queue's `gh-readonly-queue/...` branch and, in GitHub's words, the merge will fail.
 Every workflow that supplies a required check needs `merge_group:` added.
 
 ***c.*** **The marker gate and the merge command.** `adversary-marker` runs as a `workflow_run` of Tests and reads a PR's body,
