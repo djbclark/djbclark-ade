@@ -940,6 +940,18 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
         assert u_iso in final_cap_st["accounts"][init["cloud_account_pub"]]["revocations"]
         assert not sidecar_path.exists()
 
+        # Post-commit interruption leaving an already-committed sidecar on disk:
+        # ordinary revoke cleans up the redundant sidecar idempotently so future minting is unblocked.
+        sidecar_path.write_text(cap_out.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(sidecar_path, 0o600)
+        r_cleanup = _run(
+            "revoke", "--account-jwt-file", str(cap_out), "--user-pub", u_pr,
+            "--out-jwt", str(cap_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(cap_state),
+        )
+        assert r_cleanup.returncode == 0, r_cleanup.stdout
+        assert not sidecar_path.exists()
+
     # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
     state_r4 = tmp_path / "r4_pending_jwt.json"
     state_r4.write_text(

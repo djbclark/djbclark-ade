@@ -49,6 +49,7 @@ CREDS_CLI_JS = REPO_ROOT / "lib" / "ade-cloud" / "creds-cli.js"
 MIN_NODE_MAJOR = 22
 NODE_TIMEOUT_SEC = 30
 MAX_FILE_BYTES = 512 * 1024
+MAX_JWT_BYTES = 128 * 1024                # per-JWT ceiling (4 JWTs + state <= 1.02 MiB << 4 MiB bridge cap)
 MAX_STATE_BYTES = MAX_FILE_BYTES - 16384  # hard write ceiling strictly below read cap
 PRUNE_EXPIRED_GRACE_SEC = 86400           # prune sessions expired >24h ago while preserving live revocations
 
@@ -469,8 +470,21 @@ def _run_node_bridge(
     return data, secret_data
 
 
+def _is_account_nkey(val: Any) -> bool:
+    return isinstance(val, str) and bool(NKEY_PUB_RE.fullmatch(val)) and val.startswith("A")
+
+
 def _recovery_jwt_name(state_name: str, acct_pub: str) -> str:
+    if not _is_account_nkey(acct_pub):
+        raise CredsError("invalid Account NKey for recovery sidecar name", EXIT_FAIL)
     return f".{state_name}.{acct_pub}.recovery.jwt"
+
+
+def _assert_jwt_size(jwt_str: str, label: str) -> str:
+    body = jwt_str.strip() + "\n"
+    if len(body.encode("utf-8")) > MAX_JWT_BYTES:
+        raise CredsError(f"{label} exceeds {MAX_JWT_BYTES} byte ceiling", EXIT_FAIL)
+    return body
 
 
 def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
@@ -494,6 +508,8 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
     allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
     required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
     for acct_pub, acct_val in parsed["accounts"].items():
+        if not _is_account_nkey(acct_pub):
+            raise CredsError(f"invalid account key in state file: {acct_pub!r}", EXIT_FAIL)
         if not isinstance(acct_val, dict):
             raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
         if "pending_jwt" in acct_val:
@@ -1000,6 +1016,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
 
         # Peek account_pub from input JWT (verified cryptographically inside Node bridge) to look up
         # authoritative per-account revocation history independent of output filename.
+        # Strictly require canonical Account NKey (A...) before using it in any filename lookup.
         in_parts = acct_jwt.strip().split(".")
         auth_account_state = None
         peek_sub = None
@@ -1008,7 +1025,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             try:
                 seg = in_parts[1] + "=" * ((4 - len(in_parts[1]) % 4) % 4)
                 val = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("sub")
-                if isinstance(val, str):
+                if _is_account_nkey(val):
                     peek_sub = val
                     auth_account_state = state["accounts"].get(peek_sub)
             except (ValueError, UnicodeDecodeError):
@@ -1064,6 +1081,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
 
             acct_pub_v = vres["account_pub"]
             final_jwt = vres["account_jwt"]
+            final_jwt_body = _assert_jwt_size(final_jwt, "rebased account JWT")
             rec_name = _recovery_jwt_name(state_path.name, acct_pub_v)
             # If rebased onto a verified superseding snapshot, first durably preserve the signed
             # rebased account JWT in a 0600 sidecar file outside the 512 KiB registry cap so even
@@ -1072,7 +1090,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 _write_in_dir_fd(
                     state_dir_fd,
                     rec_name,
-                    final_jwt + "\n",
+                    final_jwt_body,
                     "recovery sidecar JWT",
                     mode=0o600,
                     exclusive=False,
@@ -1101,7 +1119,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             _write_in_dir_fd(
                 out_dir_fd,
                 a.out_jwt.name,
-                final_jwt + "\n",
+                final_jwt_body,
                 "--out-jwt",
                 mode=0o644,
                 exclusive=False,
@@ -1161,10 +1179,10 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
 
         res, _ = _run_node_bridge("revoke-user", req, signing_seed=op_seed)
 
-        # Write-ahead journal: persist authoritative account history + bound pending_revoke
-        # BEFORE exposing --out-jwt, while keeping session revoked=False (revocation_pending=True)
-        # so reminting remains locked out until --out-jwt is durably published and fsynced.
+        # Write-ahead journal: enforce MAX_JWT_BYTES and MAX_STATE_BYTES BEFORE exposing --out-jwt,
+        # keeping session revoked=False (revocation_pending=True) until --out-jwt is durably published.
         acct_pub = res["account_pub"]
+        acct_jwt_body = _assert_jwt_size(res["account_jwt"], "signed account JWT")
         state["accounts"][acct_pub] = {
             "last_iat": res["iat"],
             "revocations": res["all_revocations"],
@@ -1192,13 +1210,14 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
         _write_in_dir_fd(
             out_dir_fd,
             a.out_jwt.name,
-            res["account_jwt"] + "\n",
+            acct_jwt_body,
             "--out-jwt",
             mode=0o644,
             exclusive=False,
         )
 
-        # Only after --out-jwt is durably written and dir-fsynced: clear pending_revoke and mark revoked=True.
+        # Only after --out-jwt is durably written and dir-fsynced: clear pending_revoke,
+        # mark revoked=True, and idempotently unlink any leftover recovery sidecar.
         state["accounts"][acct_pub].pop("pending_revoke", None)
         for rec in state["sessions"].values():
             if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
@@ -1213,6 +1232,11 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             mode=0o600,
             exclusive=False,
         )
+        try:
+            os.unlink(_recovery_jwt_name(state_path.name, acct_pub), dir_fd=state_dir_fd)
+            _fsync_dir_fd(state_dir_fd)
+        except FileNotFoundError:
+            pass
 
         return {
             "ok": True,
