@@ -225,3 +225,58 @@ def test_attach_cas_retry_does_not_return_stale_success(tmp_path: Path) -> None:
     rows, _ = afr.read_state(mirror, nats_backend=backend)
     assert rows[0]["consumers"] == ["srv_other:agent-winner"]
 
+
+def test_coord_nats_ledger_backend_uses_ade_coord_fleet_state_and_handles_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real CoordNatsLedgerBackend integrates with ade_coord's fleet state commands and FleetConflict."""
+    import ade_coord  # noqa: PLC0415
+
+    assert "fleet state get" in ade_coord.FLEET_RUNTIME_COMMANDS
+    assert "fleet state cas" in ade_coord.FLEET_RUNTIME_COMMANDS
+
+    state: dict[str, Any] = {"seq": 0, "record": None}
+    calls: list[tuple[str, dict[str, Any]]] = []
+    injected_conflict = {"done": False}
+
+    def fake_call(command: str, request: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append((command, copy.deepcopy(request)))
+        if command == "fleet state get":
+            assert request == {"key": "frontier.ledger"}
+            return {"key": "frontier.ledger", "seq": state["seq"], "record": copy.deepcopy(state["record"])}
+        if command == "fleet state cas":
+            assert request["key"] == "frontier.ledger"
+            if not injected_conflict["done"]:
+                injected_conflict["done"] = True
+                state["seq"] += 1
+                raise ade_coord.FleetConflict({"seq": state["seq"], "record": copy.deepcopy(state["record"])})
+            if request["expected_seq"] != state["seq"]:
+                raise ade_coord.FleetConflict({"seq": state["seq"], "record": copy.deepcopy(state["record"])})
+            state["seq"] += 1
+            state["record"] = copy.deepcopy(request["record"])
+            return {"ok": True, "key": "frontier.ledger", "seq": state["seq"]}
+        raise AssertionError(f"unexpected coord command: {command}")
+
+    monkeypatch.setattr(ade_coord, "call", fake_call)
+
+    mirror = tmp_path / "frontier.json"
+    backend = afr.CoordNatsLedgerBackend()
+    row = afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=15.0,
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
+        now=1_700_000_000.0,
+        path=mirror,
+        nats_backend=backend,
+    )
+    assert row["pool"] == "claude"
+    assert state["seq"] == 2
+    assert [c[0] for c in calls] == ["fleet state get", "fleet state cas", "fleet state cas"]
+    rows, _ = afr.read_state(mirror, nats_backend=backend)
+    assert len(rows) == 1 and rows[0]["id"] == row["id"]
+
+
