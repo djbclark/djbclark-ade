@@ -166,7 +166,11 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let bodyH = Double(bodyStack.fittingSize.height)
             let viewH = Double(scrollView.contentView.bounds.height)
             scrollView.autohidesScrollers = !(bodyH > viewH + 0.5)
-            updateScrollClickGrace(now: Date().timeIntervalSince1970)
+            let now = Date().timeIntervalSince1970
+            updateScrollClickGrace(now: now)
+            let bottomY = Int(w.frame.minY.rounded())
+            let liveTargetsEmpty = quitAllTargets(rows).filter { !isRowExcluded($0) }.isEmpty
+            grace.note("bottom", sig: "\(bottomY)|\(liveTargetsEmpty)", now: now)
         }
     }
 
@@ -675,6 +679,7 @@ final class ExceptionsController: NSObject {
     var shippedStack = FlippedStackView()
     var currentList: ExceptionsList?
     var busy = false
+    var listGeneration = 0
     let sheetWidth: CGFloat = 700
     let sheetHeight: CGFloat = 540
     let innerW: CGFloat = 668
@@ -775,10 +780,13 @@ final class ExceptionsController: NSObject {
     }
 
     func reload() {
+        listGeneration += 1
+        let gen = listGeneration
         statusLabel.stringValue = "Loading…"
         DispatchQueue.global().async {
             let list = self.runner.listExceptions()
             DispatchQueue.main.async {
+                guard gen == self.listGeneration else { return }
                 self.currentList = list
                 self.render()
                 self.onChange(list)
@@ -839,15 +847,21 @@ final class ExceptionsController: NSObject {
             guard resp == .OK, let url = panel.url else { return }
             let cleanName = sanitize(url.lastPathComponent, limit: 80)
             if let rawBid = Bundle(url: url)?.bundleIdentifier {
-                let cleanBid = sanitize(rawBid, limit: 200)
-                if !cleanBid.isEmpty {
+                let trimmedBid = rawBid.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanBid = sanitize(trimmedBid, limit: 200)
+                if !trimmedBid.isEmpty && cleanBid == trimmedBid {
                     self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundleId) ?? 0)
                     self.inputField.stringValue = cleanBid
                     self.statusLabel.stringValue = "Picked \(cleanName) (\(cleanBid)). Click Add to save."
                     return
                 }
             }
-            let cleanPath = sanitize(url.path, limit: 512)
+            let rawPath = url.path
+            let cleanPath = sanitize(rawPath, limit: 512)
+            if cleanPath != rawPath {
+                self.statusLabel.stringValue = "Selected app path contains disallowed invisible characters and cannot be saved."
+                return
+            }
             self.kindPopup.selectItem(at: ExceptionKind.allCases.firstIndex(of: .bundlePath) ?? 2)
             self.inputField.stringValue = cleanPath
             self.statusLabel.stringValue = "Picked \(cleanPath). Click Add to save."
@@ -862,6 +876,8 @@ final class ExceptionsController: NSObject {
         guard !val.isEmpty else { statusLabel.stringValue = "Enter a bundle ID, prefix, or .app path first."; return }
         let displayVal = sanitize(val, limit: 120)
         busy = true
+        listGeneration += 1
+        let gen = listGeneration
         statusLabel.stringValue = "Saving…"
         render()
         DispatchQueue.global().async {
@@ -869,7 +885,7 @@ final class ExceptionsController: NSObject {
             let updated = self.runner.listExceptions()
             DispatchQueue.main.async {
                 self.busy = false
-                if let updated = updated { self.currentList = updated; self.onChange(updated) }
+                if gen == self.listGeneration, let updated = updated { self.currentList = updated; self.onChange(updated) }
                 if res.code == 0 {
                     self.inputField.stringValue = ""
                     self.statusLabel.stringValue = res.reason.isEmpty ? "Added \(displayVal)." : "\(displayVal): \(res.reason)."
@@ -885,6 +901,8 @@ final class ExceptionsController: NSObject {
         guard !busy, let list = currentList, sender.tag >= 0 && sender.tag < list.user.count else { return }
         let item = list.user[sender.tag]
         busy = true
+        listGeneration += 1
+        let gen = listGeneration
         statusLabel.stringValue = "Removing…"
         render()
         DispatchQueue.global().async {
@@ -892,7 +910,7 @@ final class ExceptionsController: NSObject {
             let updated = self.runner.listExceptions()
             DispatchQueue.main.async {
                 self.busy = false
-                if let updated = updated { self.currentList = updated; self.onChange(updated) }
+                if gen == self.listGeneration, let updated = updated { self.currentList = updated; self.onChange(updated) }
                 self.statusLabel.stringValue = res.code == 0 ? "Removed \(item.value)." : (res.reason.isEmpty ? "Could not remove exception." : res.reason)
                 self.render()
             }

@@ -73,6 +73,25 @@ def test_unsupported_toml_types_in_existing_overlay_fail_closed_cleanly(tmp_path
     assert local.read_text() == raw
 
 
+def test_load_config_strips_whitespace_in_protected_entries(tmp_path):
+    """CodeRabbit finding (2026-12-06): hand-edited trailing spaces still protect at runtime."""
+    local = tmp_path / "gui-hog.toml"
+    local.write_text('[protected]\nbundle_ids = ["com.example.Spaced "]\n')
+    cfg = gh.load_config(local=local)
+    assert gh.protect_reason("com.example.spaced", "/Applications/X.app", None, ME, ME, cfg) == "cfg:bundle-id"
+
+
+def test_add_refuses_write_that_would_exceed_reader_byte_cap(tmp_path, monkeypatch):
+    """CodeRabbit finding (2026-12-06): never write an overlay larger than LOCAL_CONFIG_MAX_BYTES."""
+    local = tmp_path / "gui-hog.toml"
+    original = '[protected]\nbundle_ids = ["com.example.first"]\n'
+    local.write_text(original)
+    monkeypatch.setattr(gh, "LOCAL_CONFIG_MAX_BYTES", len(original.encode("utf-8")) + 40)
+    code, info = gh.add_exceptions([("bundle_ids", "com.example." + "x" * 60)], local=local)
+    assert code == 1 and "exceed" in info["reason"]
+    assert local.read_text() == original
+
+
 @pytest.mark.parametrize("kind,bad", [
     ("unknown", "com.example.a"),
     ("bundle_ids", ""),

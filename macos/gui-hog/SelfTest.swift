@@ -228,6 +228,8 @@ func runSelfTest() -> Int32 {
     check(!fits.needsScroll && fits.scrollHeight == 300 && fits.totalHeight == 450, "small content fits without scrolling")
     let tall = computeScrollLayout(fixedHeight: 150, bodyHeight: 900, maxWindowHeight: 700)
     check(tall.needsScroll && tall.scrollHeight == 550 && tall.totalHeight == 700, "tall content clamps to maxWindowHeight and enables scroll")
+    let tight = computeScrollLayout(fixedHeight: 220, bodyHeight: 300, maxWindowHeight: 330)
+    check(tight.needsScroll && tight.scrollHeight == 110 && tight.totalHeight == 330, "tight screen budget never overrides maxWindowHeight")
     check(clampScrollOriginY(250, contentHeight: 900, viewportHeight: 550) == 250, "valid scroll origin is preserved")
     check(clampScrollOriginY(800, contentHeight: 900, viewportHeight: 550) == 350, "overshot scroll origin clamps to max scroll")
     check(clampScrollOriginY(-10, contentHeight: 900, viewportHeight: 550) == 0, "negative scroll origin clamps to 0")
@@ -264,6 +266,7 @@ func runSelfTest() -> Int32 {
         var clipped = row; clipped.bundleId = "com.example.truncated…"; clipped.bundlePath = "/Applications/LongName…"
         check(rowExceptionTarget(clipped) == nil, "rowExceptionTarget refuses truncated snapshot values")
         check(resolvedExceptionTarget(clipped, liveBundleId: "com.example.full.identifier", liveBundlePath: "/Applications/Full.app") == ExceptionItem(kind: .bundleId, value: "com.example.full.identifier"), "resolvedExceptionTarget uses live full identity")
+        check(resolvedExceptionTarget(clipped, liveBundleId: nil, liveBundlePath: "/Applications/Foo\u{200B}Bar.app") == nil, "resolvedExceptionTarget refuses live path altered by sanitize")
         var innerPath = row; innerPath.bundleId = ""; innerPath.bundlePath = "/Applications/Mine.app/Contents/Info.plist"
         check(rowExceptionTarget(innerPath) == nil, "rowExceptionTarget rejects inner paths inside .app")
     } else { check(false, "version-1 exceptions JSON parses") }

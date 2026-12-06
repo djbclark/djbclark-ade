@@ -39,11 +39,18 @@ final class Runner {
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
+        // Drain stdout concurrently while the child runs so output larger than the kernel pipe buffer (e.g. a large exceptions list) never deadlocks.
+        var outData = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            outData = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if p.isRunning { p.terminate(); return (-2, "") }   // -2: cut off at the timeout (told apart from "could not start" = nil; no shared state between concurrent calls)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+        _ = readDone.wait(timeout: .now() + 2)
+        return (p.terminationStatus, String(decoding: outData, as: UTF8.self))
     }
 
     /// The Python core's verdict on this row (D4a): 0 allowed, 3 protected or part of a build, 4 identity changed, 5 hosts a build or terminal, 6 gone or ps failed.

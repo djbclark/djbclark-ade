@@ -370,14 +370,17 @@ func rowExceptionTarget(_ r: Row) -> ExceptionItem? {
 
 /// Resolve the full non-truncated exception target using live `NSRunningApplication` identity when available,
 /// falling back to `rowExceptionTarget(r)` only if the snapshot value was not truncated.
+/// Refuses values that change under `sanitize` (invisible/control characters) so we never save a mismatched selector.
 func resolvedExceptionTarget(_ r: Row, liveBundleId: String?, liveBundlePath: String?) -> ExceptionItem? {
     if let rawBid = liveBundleId {
-        let bid = sanitize(rawBid.trimmingCharacters(in: .whitespacesAndNewlines), limit: 200)
-        if !bid.isEmpty && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
+        let trimmed = rawBid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bid = sanitize(trimmed, limit: 200)
+        if !trimmed.isEmpty && bid == trimmed && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
     }
     if let rawBp = liveBundlePath {
-        let bp = sanitize(rawBp.trimmingCharacters(in: .whitespacesAndNewlines), limit: 512)
-        if bp.hasPrefix("/") && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
+        let trimmed = rawBp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bp = sanitize(trimmed, limit: 512)
+        if trimmed.hasPrefix("/") && bp == trimmed && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
             return ExceptionItem(kind: .bundlePath, value: bp)
         }
     }
@@ -427,10 +430,12 @@ struct ScrollLayout: Equatable {
 }
 
 /// Clamp the scrollable body height so the window fits within `maxWindowHeight`, while pinning the header and bottom bar.
+/// Never lets `minScrollHeight` exceed the actual remaining budget (`maxWindowHeight - fixedHeight`).
 func computeScrollLayout(fixedHeight: Double, bodyHeight: Double, maxWindowHeight: Double, minScrollHeight: Double = 120) -> ScrollLayout {
     let fixed = max(0, fixedHeight)
     let body = max(0, bodyHeight)
-    let maxBody = max(minScrollHeight, floor(maxWindowHeight - fixed))
+    let available = max(0, floor(maxWindowHeight - fixed))
+    let maxBody = available
     let needsScroll = body > maxBody + 0.5
     let scrollH = needsScroll ? maxBody : body
     return ScrollLayout(scrollHeight: scrollH, totalHeight: fixed + scrollH, needsScroll: needsScroll)

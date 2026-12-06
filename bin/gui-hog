@@ -165,14 +165,20 @@ def main(argv=None):
             code, info = gui_hog.add_exceptions(entries)
             if code == 0 and info.get("added"):
                 for item in info["added"]:
-                    gui_hog.events_append(STATE_DIR, "exception-add", by=a.by, kind=item["kind"], value=item["value"])
+                    try:
+                        gui_hog.events_append(STATE_DIR, "exception-add", by=a.by, kind=item["kind"], value=item["value"])
+                    except OSError:
+                        pass
             print(json.dumps(info, separators=(",", ":")))
             return code
         if a.exc_cmd == "remove":
             code, info = gui_hog.remove_exceptions(entries)
             if code == 0 and info.get("removed"):
                 for item in info["removed"]:
-                    gui_hog.events_append(STATE_DIR, "exception-remove", by=a.by, kind=item["kind"], value=item["value"])
+                    try:
+                        gui_hog.events_append(STATE_DIR, "exception-remove", by=a.by, kind=item["kind"], value=item["value"])
+                    except OSError:
+                        pass
             print(json.dumps(info, separators=(",", ":")))
             return code
     if a.cmd == "vet":

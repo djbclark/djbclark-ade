@@ -201,11 +201,13 @@ def load_config(path=None, local=None):
     for key in cfg["protected"]:
         add = extra.get(key, []) if isinstance(extra, dict) else []
         if isinstance(add, list):
-            have = {x.casefold() for x in cfg["protected"][key]}
+            have = {x.strip().casefold() for x in cfg["protected"][key] if isinstance(x, str)}
             for x in add:
-                if isinstance(x, str) and x.strip() and x.casefold() not in have:
-                    cfg["protected"][key].append(x)
-                    have.add(x.casefold())
+                if isinstance(x, str) and x.strip():
+                    s = x.strip()
+                    if s.casefold() not in have:
+                        cfg["protected"][key].append(s)
+                        have.add(s.casefold())
     fz = over.get("freeze") if isinstance(over, dict) else None
     if isinstance(fz, dict):   # only the auto-freeze list and the keep-running rules: the overlay cannot touch enabled, max_minutes, passes, the lock timeout
         _merge_freeze(cfg, {k: v for k, v in fz.items() if k in ("auto", "keep_running", "depends")}, overlay=True)
@@ -213,6 +215,7 @@ def load_config(path=None, local=None):
 
 
 PROTECTED_KINDS = ("bundle_ids", "bundle_id_prefixes", "bundle_paths", "exe_paths")
+LOCAL_CONFIG_MAX_BYTES = 256 * 1024
 LOCAL_HEADER = (
     "# User exceptions and overrides for ADE GUI Hog (managed by `gui-hog exceptions` or hand-edited).\n"
     "# Entries under [protected] add to config/gui-hog.toml and are never listed, quit, or frozen.\n"
@@ -362,7 +365,7 @@ def _clean_protected_table(raw):
     return out
 
 
-def _read_local_toml(loc, cap=256 * 1024):
+def _read_local_toml(loc, cap=LOCAL_CONFIG_MAX_BYTES):
     """Read and parse the user overlay TOML safely via O_NOFOLLOW | O_NONBLOCK + S_ISREG + byte cap.
     Returns None when `loc` does not exist; raises OSError/ValueError on symlink, FIFO, oversize, invalid UTF-8, or invalid TOML."""
     import tomllib
@@ -523,7 +526,10 @@ def add_exceptions(entries, *, path=None, local=None):
             if loc.is_symlink():
                 return 1, {"ok": False, "code": 1, "reason": f"local config must not be a symlink: {loc}"}
             try:
-                _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+                text = dumps_toml(over, header=LOCAL_HEADER)
+                if len(text.encode("utf-8")) > LOCAL_CONFIG_MAX_BYTES:
+                    return 1, {"ok": False, "code": 1, "reason": f"local config would exceed {LOCAL_CONFIG_MAX_BYTES} bytes"}
+                _atomic_write_text(loc, text)
             except (TypeError, ValueError, OSError) as exc:
                 return 1, {"ok": False, "code": 1, "reason": f"could not save local config: {exc}"}
         return 0, {"ok": True, "code": 0, "added": added, "already_present": already_present,
@@ -600,7 +606,10 @@ def remove_exceptions(entries, *, path=None, local=None):
             if loc.is_symlink():
                 return 1, {"ok": False, "code": 1, "reason": f"local config must not be a symlink: {loc}"}
             try:
-                _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+                text = dumps_toml(over, header=LOCAL_HEADER)
+                if len(text.encode("utf-8")) > LOCAL_CONFIG_MAX_BYTES:
+                    return 1, {"ok": False, "code": 1, "reason": f"local config would exceed {LOCAL_CONFIG_MAX_BYTES} bytes"}
+                _atomic_write_text(loc, text)
             except (TypeError, ValueError, OSError) as exc:
                 return 1, {"ok": False, "code": 1, "reason": f"could not save local config: {exc}"}
             return 0, {"ok": True, "code": 0, "removed": removed, "local_path": str(loc)}
