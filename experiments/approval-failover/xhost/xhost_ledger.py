@@ -157,9 +157,11 @@ def _b64(v) -> str:
 class EtcdTlsKv:
     """etcd v3 JSON gateway over mutual TLS with a pinned leaf certificate per endpoint.
 
-    Reads are linearizable and may fail over between endpoints. A write fails over only after a
-    definite pre-send failure (connect, handshake, pin); once its bytes were written, any failure is
-    KvUnavailable and the caller reconciles by reading the ID before anything else.
+    Reads are linearizable and may fail over between endpoints. A write fails over to the next
+    endpoint after any failure, including a hung or unanswered request: every write compares the
+    revision (or absence) of a key it also writes, so if the first attempt did apply, the retry's
+    compare fails (False) and the caller reconciles to ALREADY_COMMITTED. If every endpoint fails the
+    caller sees KvUnavailable (outcome unknown) and reconciles by reading the ID.
     """
 
     def __init__(self, endpoints, ca_file, cert_file, key_file, timeout=2.0, guard=None):
@@ -190,7 +192,7 @@ class EtcdTlsKv:
             if r.status != 200 or "error" in body or not isinstance(body.get("header"), dict):
                 raise KvUnavailable(f"{ep.address}:{ep.port} status {r.status}")
             return body
-        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+        except (OSError, ssl.SSLError, http.client.HTTPException, ValueError, AttributeError, KeyError, TypeError) as e:
             raise KvUnavailable(f"{ep.address}:{ep.port}: {type(e).__name__}") from e
         finally:
             c.close()
@@ -206,8 +208,11 @@ class EtcdTlsKv:
             rev = self.guard.observe(d["header"])
             if "kvs" not in d:
                 return Row(None, 0, rev)
-            kv = d["kvs"][0]
-            return Row(json.loads(base64.b64decode(kv["value"])), int(kv["mod_revision"]), rev)
+            try:
+                kv = d["kvs"][0]
+                return Row(json.loads(base64.b64decode(kv["value"])), int(kv["mod_revision"]), rev)
+            except (KeyError, IndexError, TypeError, ValueError) as e:
+                raise KvUnavailable(f"malformed range response: {type(e).__name__}") from e
         raise KvUnavailable(str(last))
 
     def txn(self, compare, puts) -> bool:
@@ -219,10 +224,10 @@ class EtcdTlsKv:
                 comp.append({"key": _b64(c.key), "target": "VERSION", "result": "EQUAL", "version": "0"})
         ops = [{"request_put": {"key": _b64(k), "value": _b64(v)}} for k, v in puts]
         last = None
-        for ep in self.endpoints:  # a definite pre-send failure may fail over; an ambiguous one never does
+        for ep in self.endpoints:  # every write is a CAS on a key it also writes: a retry elsewhere is safe
             try:
                 d = self._post(ep, "/v3/kv/txn", {"compare": comp, "success": ops})
-            except NotSent as e:
+            except KvUnavailable as e:
                 last = e
                 continue
             self.guard.observe(d["header"])
@@ -288,11 +293,14 @@ class Witness:
 
     The checkpoint file is unauthenticated JSON written by the observer; protecting it is the observer
     host's job. It only catches a ledger *behind* the checkpoint, so the observer must advance it on every
-    commit and receipt for a restore to a point after the last checkpoint to be caught."""
+    commit and receipt for a restore to a point after the last checkpoint to be caught. Revisions alone are
+    not enough (`etcdutl snapshot restore --bump-revision` lifts them), so the ledger keeps monotonic
+    commit and receipt counters that the checkpoint carries."""
     fixture_id: str
     epoch: int
     receipt_count: int
     min_revision: int
+    commit_count: int
     issued_at: dt.datetime
     max_age_seconds: int
 
@@ -300,9 +308,9 @@ class Witness:
     def from_json(cls, text: str, max_age_seconds: int) -> "Witness":
         d = json.loads(text)
         return cls(d["fixture_id"], int(d["epoch"]), int(d["receipt_count"]), int(d["min_revision"]),
-                   dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
+                   int(d.get("commit_count", 0)), dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
 
-    def gate(self, fixture_id: str, epoch: int, receipts: int, revision: int, now: dt.datetime) -> Result | None:
+    def gate(self, fixture_id: str, epoch: int, receipts: int, revision: int, commits: int, now: dt.datetime) -> Result | None:
         if self.fixture_id != fixture_id:
             return Result(State.NO_WITNESS, "witness is for another fixture")
         if self.issued_at.tzinfo is None:
@@ -310,9 +318,10 @@ class Witness:
         age = (now - self.issued_at).total_seconds()
         if age > self.max_age_seconds or age < -MAX_CLOCK_SKEW_SECONDS:
             return Result(State.NO_WITNESS, "witness checkpoint is stale or dated in the future")
-        if epoch < self.epoch or receipts < self.receipt_count or revision < self.min_revision:
+        if (epoch < self.epoch or receipts < self.receipt_count or revision < self.min_revision
+                or commits < self.commit_count):
             return Result(State.QUARANTINED,
-                          f"ledger (epoch {epoch}, receipts {receipts}, rev {revision}) is behind the witness; "
+                          f"ledger (epoch {epoch}, receipts {receipts}, commits {commits}, rev {revision}) is behind the witness; "
                           "reconcile explicitly before any authority")
         return None
 
@@ -360,6 +369,7 @@ class Ledger:
         self.clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
         f = pins.fixture_id
         self.k_policy, self.k_count = f"/{f}/policy", f"/{f}/receipt_count"
+        self.k_commits = f"/{f}/commit_count"
         self.item = lambda i: f"/{f}/item/{i}"
         self.effect = lambda i: f"/{f}/item/{i}/effect"
         self.owner = lambda effect_id: f"/{f}/effect_owner/{effect_id}"
@@ -382,17 +392,21 @@ class Ledger:
         cnt, bad = self._read(self.k_count)
         if bad:
             return None, None, bad
+        cmt, bad = self._read(self.k_commits)
+        if bad:
+            return None, None, bad
         if self.witness is None:
-            return pol, cnt, Result(State.NO_WITNESS, "no witness configured")
-        if pol.value is None or cnt.value is None:
-            return pol, cnt, Result(State.REJECTED, "ledger not initialised")
+            return pol, cmt, Result(State.NO_WITNESS, "no witness configured")
+        if pol.value is None or cnt.value is None or cmt.value is None:
+            return pol, cmt, Result(State.REJECTED, "ledger not initialised")
         bad = self.witness.gate(self.pins.fixture_id, pol.value["epoch"], cnt.value["n"],
-                                max(pol.header_revision, cnt.header_revision), self.clock())
-        return pol, cnt, bad
+                                max(pol.header_revision, cnt.header_revision, cmt.header_revision),
+                                cmt.value["n"], self.clock())
+        return pol, cmt, bad
 
     def commit(self, env: Envelope, route: str) -> Result:
         """Authorize one synthetic decision. `route` ("nats"/"peer") is recorded, never authority."""
-        pol, _cnt, bad = self._gate()
+        pol, cmt, bad = self._gate()
         if bad:
             return bad
         item, bad = self._read(self.item(env.id))
@@ -410,6 +424,8 @@ class Ledger:
             return Result(State.CONFLICT, "effect id already belongs to another decision")
         if not pol.value["enabled"] or pol.value["epoch"] != env.epoch or item.value["epoch"] != env.epoch:
             return Result(State.STALE, "owner epoch revoked or changed")
+        if item.value.get("state") != "pending":
+            return Result(State.REJECTED, "decision is not pending")
         if item.value.get("decision_revision") != env.decision_revision:
             return Result(State.STALE, "answer is for another revision of this decision")
         accepted = {"state": "accepted", "answer": env.answer, "epoch": env.epoch, "route": route,
@@ -417,10 +433,12 @@ class Ledger:
                     "provenance": env.provenance, "provenance_verified": False}
         try:
             ok = self.kv.txn([Cmp("mod", self.item(env.id), item.mod_revision), Cmp("mod", self.k_policy, pol.mod_revision),
-                              Cmp("absent", self.effect(env.id)), Cmp("absent", self.owner(env.effect_id))],
+                              Cmp("absent", self.effect(env.id)), Cmp("absent", self.owner(env.effect_id)),
+                              Cmp("mod", self.k_commits, cmt.mod_revision)],
                              [(self.item(env.id), accepted),
                               (self.effect(env.id), {"effect_id": env.effect_id, "answer": env.answer}),
-                              (self.owner(env.effect_id), {"id": env.id})])
+                              (self.owner(env.effect_id), {"id": env.id}),
+                              (self.k_commits, {"n": cmt.value["n"] + 1})])
         except KvUnavailable as e:
             return Result(State.COMMIT_UNKNOWN, f"outcome not observed; retry the same id and reconcile: {e}")
         except RollbackSuspected as e:
@@ -473,9 +491,16 @@ class Ledger:
 
         The effect applied is the one the authority commit stored, never the one in the envelope.
         A decision committed before a later revocation still executes: the commit was the authority."""
-        _pol, _cnt, bad = self._gate()
+        _pol, _cmt, bad = self._gate()
         if bad:
             return bad
+        done, bad = self._read(self.receipt(env.id))
+        if bad:
+            return bad
+        if done.value is not None:  # already receipted: never call the sink again
+            if done.value.get("effect_id") != env.effect_id:
+                return Result(State.CONFLICT, "envelope differs from the receipted effect; sink not called")
+            return Result(State.RECEIPT_RECORDED, "receipt already recorded", done.value["receipt"])
         seen = self.reconcile(env)
         if seen.state in (State.NO_QUORUM, State.QUARANTINED, State.CONFLICT):
             return seen  # unknown or conflicting is never reported as "not committed"

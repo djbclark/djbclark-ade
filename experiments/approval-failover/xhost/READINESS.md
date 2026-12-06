@@ -7,7 +7,7 @@ Production NATS, Paseo, credentials, routing and live seats were not touched. `m
 ## What passed locally (synthetic, one machine)
 
 Command: `bin/pytest -v experiments/approval-failover/xhost/test_xhost.py` via `bgrun`.
-Result: **91 passed**, 0 skipped. Per-test list: [local-results.txt](local-results.txt).
+Result: **95 passed**, 0 skipped. Per-test list: [local-results.txt](local-results.txt).
 
 - Manifest rules at `plan`/`provision`/`run`: loopback, public, DNS, unspecified, CGNAT, shared address/failure domain (IPv6 spellings normalized), Mac-like host names (including the witness), production ports, port range, shared listeners, public bootstrap, non-fixture NATS subject/stream/production reference, nested or non-normalized store paths, inline secret-shaped keys, missing listener pins, placeholders, approval window (expired, future, reversed, too long), witness not independent, unpinned or identical peers, firewall/Tailscale fault methods.
 - Preflight: offline exit codes; authenticated `etcd` argv rendering (https only, client and peer cert auth); `--online` refused without an approved, unexpired, error-free manifest and a repeated fixture id (no network touched in that test); listener and pin probes via fakes; owned-process records (pid, start time, command, fixture id in the command; reused or foreign pid refused; 0600 files).
@@ -22,15 +22,15 @@ findings (effect id taken from the envelope, decision revision unbound, unknown 
 "not committed", unlatched rollback guard, future-dated witness, optional witness fields,
 writes pinned to the first endpoint, unpinned NATS/sink listeners, a vacuous network guard,
 and others). All highs and mediums were fixed or stated as limits below; most lows were
-fixed. Re-review of the fixed tree is quoted in the report that accompanies the branch.
+fixed. A second review of commit c5807541 returned BLOCK on two mediums (no commit counter in the witness, so a bumped-revision restore could replace an un-receipted commit; writes did not fail over past a hung endpoint). Both are fixed in the next commit, along with: only pending items commit, a receipted decision never calls the sink again, malformed gateway responses are unknown rather than crashes, shared certificate pins/identities/peer keys are refused. Still open (documented): the guard's persistence is opt-in and its latch is not multi-process safe; online pin probes present no client certificate; no etcd identity restriction in the rendered argv.
 
 ## Unproven (do not read any of this as a pass)
 
-1. Stock cross-host Hyperswarm discovery over a private network, NAT/WAN traversal, and the interface watcher on real hosts (the sandbox blocked it: `stock-control.txt`).
+1. Stock cross-host Hyperswarm discovery over a private network, NAT/WAN traversal, and the interface watcher on real hosts (the sandbox blocked it: `../stock-control.txt`).
 2. Real network partitions, real link-loss observation, and restore from real VM snapshots or whole-quorum rollback on real disks.
 3. Real etcd behind the TLS client with `--client-cert-auth`, real JetStream with per-fixture credentials, and the real peer fixture in a cross-host mode. Only a modelled gateway was used.
 4. Operator authentication and signer custody: the envelope identity fields are unauthenticated strings; a signed output is recorded as `provenance_verified: false` and is never approval. This canary can only measure delivery and ledger behavior until a signature check against a pinned key exists.
-5. A restore to a point newer than the last witness checkpoint is not detected. Closing that needs the observer to advance the witness on every commit and receipt, a writer that does not exist yet. The checkpoint file is unauthenticated JSON.
+5. A restore to a point newer than the last witness checkpoint is not detected. The ledger keeps monotonic commit and receipt counters and the checkpoint carries them (a restore with a bumped revision is caught while the checkpoint is current), but the observer-side writer that advances the checkpoint on every commit and receipt does not exist yet. The checkpoint file is unauthenticated JSON.
 6. The rendered etcd command restricts membership to certificates from the fixture CA only (use a CA created for this fixture alone); it does not enforce `tls.client_identity`, and one certificate per host serves as both server and client certificate. Verify the etcd 3.7.4 identity-restriction flags and use separate server and client certificates before any run.
 7. Orchestrator for the scenario sequence, remote mTLS sink service for host C, certificate and NATS credential generation, a UDP relay for a peer-link cut, and packet capture: not built (see XHOST-PLAN.md section VIII).
 8. Linux behavior of the process-handle code (`ps` output, pid reuse windows): written for macOS and Linux, exercised only on macOS.

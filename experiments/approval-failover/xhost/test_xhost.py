@@ -271,6 +271,7 @@ def rig(tmp_path):
     kv = FakeKv()
     kv.data[f"/{FID}/policy"] = ({"epoch": 1, "enabled": True}, 1)
     kv.data[f"/{FID}/receipt_count"] = ({"n": 0}, 1)
+    kv.data[f"/{FID}/commit_count"] = ({"n": 0}, 1)
     for i in "abcd":
         kv.data[f"/{FID}/item/{i}"] = ({"state": "pending", "epoch": 1, "decision_revision": 1}, 1)
     led = xl.Ledger(kv, PINS, witness(), clock=lambda: NOW)
@@ -702,20 +703,71 @@ def test_gateway_requires_a_client_certificate(gateway):
         c.getresponse().read()
 
 
-def test_write_fails_over_only_when_nothing_was_sent(gateway):
+def test_write_fails_over_after_a_hung_endpoint_without_double_apply(gateway):
     srv, cert, key, pin = gateway
-    dead = xl.Endpoint("127.0.0.1", 9, pin)
     live = xl.Endpoint("127.0.0.1", srv.server_address[1], pin)
+    dead = xl.Endpoint("127.0.0.1", 9, pin)
     kv = xl.EtcdTlsKv([dead, live], cert, cert, key, timeout=2)
     assert kv.txn([xl.Cmp("absent", "/k")], [("/k", {"n": 1})]) is True  # first endpoint refused the connection
     mute = FakeGateway(cert, key)
-    mute.hangup = True
+    mute.hangup = True  # accepts, reads the request, never answers (an isolated voter with its listener up)
     threading.Thread(target=mute.serve_forever, daemon=True).start()
     try:
-        ambiguous = xl.EtcdTlsKv([xl.Endpoint("127.0.0.1", mute.server_address[1], pin), live], cert, cert, key, timeout=2)
+        hung = xl.EtcdTlsKv([xl.Endpoint("127.0.0.1", mute.server_address[1], pin), live], cert, cert, key, timeout=1)
+        assert hung.txn([xl.Cmp("absent", "/j")], [("/j", {"n": 1})]) is True
+        assert srv.kv["/j"][0] == '{"n": 1}'
+        assert hung.txn([xl.Cmp("absent", "/j")], [("/j", {"n": 2})]) is False  # retry of an applied CAS: compare fails
+        assert srv.kv["/j"][0] == '{"n": 1}'
+        only = xl.EtcdTlsKv([xl.Endpoint("127.0.0.1", mute.server_address[1], pin)], cert, cert, key, timeout=1)
         with pytest.raises(xl.KvUnavailable):
-            ambiguous.txn([xl.Cmp("absent", "/j")], [("/j", {"n": 1})])
-        assert "/j" not in srv.kv  # an ambiguous failure never silently retried elsewhere
+            only.txn([xl.Cmp("absent", "/q")], [("/q", {"n": 1})])
     finally:
         mute.shutdown()
         mute.server_close()
+
+
+def test_bump_revision_restore_is_caught_by_the_commit_counter(rig):
+    kv, led, sink, _ = rig
+    snap = kv.snapshot()
+    assert led.commit(envelope("a", "allow"), "nats").state is xl.State.COMMITTED  # committed, not yet receipted
+    led.witness = witness(commit_count=1, min_revision=kv.rev)  # observer advances on every commit
+    kv.restore(snap)
+    kv.rev += 10**6  # etcdutl snapshot restore --bump-revision: revision checks all pass
+    res = led.commit(envelope("a", "deny", effect_id="effect-a2"), "peer")
+    assert res.state is xl.State.QUARANTINED and f"/{FID}/item/a/effect" not in kv.data
+    assert led.execute(envelope("a", "deny", effect_id="effect-a2"), sink).state is xl.State.QUARANTINED
+    assert sink.count("effect-a2") == 0
+
+
+def test_only_pending_items_can_be_committed(rig):
+    kv, led, _sink, _ = rig
+    kv.data[f"/{FID}/item/a"] = ({"state": "withdrawn", "epoch": 1, "decision_revision": 1}, 1)
+    assert led.commit(envelope("a"), "nats").state is xl.State.REJECTED
+
+
+def test_receipted_decision_never_calls_the_sink_again(rig):
+    _kv, led, sink, tmp = rig
+    led.commit(envelope("a"), "nats")
+    first = led.execute(envelope("a"), sink)
+    (tmp / "sink.db").unlink()  # the sink store is lost: a redelivery must not apply a second effect
+    again = led.execute(envelope("a"), sink)
+    assert again.state is xl.State.RECEIPT_RECORDED and again.receipt == first.receipt and again.sink_calls == 0
+    assert sink.count("effect-a") == 0
+
+
+def test_shared_identities_across_hosts_are_refused():
+    m = good()
+    m["hosts"]["B"]["tls"]["server_cert_sha256"] = m["hosts"]["A"]["tls"]["server_cert_sha256"]
+    assert "SHARED_SERVER_CERT_SHA256" in codes(m, "provision")
+    m = good()
+    m["hosts"]["B"]["tls"]["client_identity"] = "voter-a"
+    assert "SHARED_CLIENT_IDENTITY" in codes(m, "provision")
+    m = good("run")
+    m["peers"]["pins"]["B"]["peer_key"] = m["peers"]["pins"]["A"]["peer_key"]
+    assert "PEER_PIN_SHARED" in codes(m, "run")
+    m = good("run")
+    m["witness"]["checkpoint_file"] = "../../anything"
+    assert "WITNESS_CHECKPOINT" in codes(m, "run")
+    m = good()
+    m["peers"]["pins"], m["artifacts"]["etcd"] = [], "x"
+    assert {"PEER_PINS", "ARTIFACT"} <= codes(m, "provision")

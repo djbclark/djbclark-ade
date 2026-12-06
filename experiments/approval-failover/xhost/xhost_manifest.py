@@ -165,6 +165,11 @@ def validate(m: dict, stage: str = "plan", now: dt.datetime | None = None) -> li
     allow_cgnat = bool(net.get("allow_cgnat"))
 
     hosts = _d(m.get("hosts"))
+    for key in ("tls.server_cert_sha256", "tls.client_identity"):
+        a_, b_ = key.split(".")
+        vals = [str(_d(_d(h).get(a_)).get(b_)) for h in hosts.values()]
+        if len(vals) != len(set(vals)):
+            err("SHARED_" + b_.upper(), f"hosts.*.{key}", "each voter needs its own certificate pin and identity")
     if sorted(hosts) != list(ROLES):
         err("HOST_ROLES", "hosts", "need exactly roles A, B and C")
     _hosts(hosts, suffix, allow_cgnat, stage, out)
@@ -307,7 +312,7 @@ def _bus(n, suffix, out):
 
 
 def _peers(p, stage, out):
-    pins = p.get("pins") or {}
+    pins = _d(p.get("pins"))
     if set(pins) != {"A", "B"}:
         out.append(Finding("error", "PEER_PINS", "peers.pins", "enroll exactly A (sender) and B (receiver)"))
     for role, pin in pins.items():
@@ -319,7 +324,8 @@ def _peers(p, stage, out):
             if not HEX64.match(str((pin or {}).get(k, ""))):
                 out.append(Finding("error", "PEER_PIN", f"peers.pins.{role}.{k}", "64 hex"))
     a, b = pins.get("A"), pins.get("B")
-    if isinstance(a, dict) and a == b:
+    if isinstance(a, dict) and isinstance(b, dict) and (
+            a == b or a.get("peer_key") == b.get("peer_key") or a.get("feed_key") == b.get("feed_key")):
         out.append(Finding("error", "PEER_PIN_SHARED", "peers.pins", "A and B must be distinct identities"))
     if p.get("transport_mode") != "stock-discovery":
         out.append(Finding("error", "PEER_MODE", "peers.transport_mode",
@@ -343,7 +349,10 @@ def _witness(w, hosts, stage, out):
     age = w.get("max_age_seconds")
     if not isinstance(age, int) or isinstance(age, bool) or not 1 <= age <= 3600:
         out.append(Finding("error", "WITNESS_AGE", "witness.max_age_seconds", "1-3600"))
-    if stage == "run" and not w.get("checkpoint_file"):
+    cf = w.get("checkpoint_file")
+    if cf and (not isinstance(cf, str) or not cf.startswith("/") or posixpath.normpath(cf) != cf):
+        out.append(Finding("error", "WITNESS_CHECKPOINT", "witness.checkpoint_file", "absolute normalized path"))
+    if stage == "run" and not cf:
         out.append(Finding("error", "WITNESS_CHECKPOINT", "witness.checkpoint_file", "required at run stage"))
 
 
@@ -360,14 +369,14 @@ def _link_cut(lc, out):
 
 def _artifacts(a, stage, out):
     for name in ("etcd", "nats_server"):
-        d = a.get(name) or {}
+        d = _d(a.get(name))
         if not d.get("version") or not HEX64.match(str(d.get("sha256", ""))):
             out.append(Finding("error", "ARTIFACT", f"artifacts.{name}", "version and 64-hex sha256 required"))
-    pf = a.get("peer_fixture") or {}
+    pf = _d(a.get("peer_fixture"))
     if not HEX40.match(str(pf.get("commit", ""))) or not HEX64.match(str(pf.get("package_lock_sha256", ""))):
         out.append(Finding("error", "ARTIFACT", "artifacts.peer_fixture", "40-hex commit and 64-hex package_lock_sha256"))
     for name in ("python", "node", "nats_py"):
-        if not (a.get(name) or {}).get("version"):
+        if not _d(a.get(name)).get("version"):
             out.append(Finding("error", "ARTIFACT", f"artifacts.{name}", "version required"))
-    if stage == "run" and not (a.get("canary_build") or {}).get("git_sha"):
+    if stage == "run" and not _d(a.get("canary_build")).get("git_sha"):
         out.append(Finding("error", "ARTIFACT", "artifacts.canary_build.git_sha", "record the exact adapter build"))

@@ -18,7 +18,7 @@ authority and not a replacement.
 | `xhost_ledger.py` | The adapter: mutual-TLS etcd client with a pinned leaf certificate per endpoint and a rollback guard; strict envelope parsing against pinned identities; the witness gate; the ledger pipeline (commit, reconcile, execute, record receipt); an idempotent sink double; peer identity pin checks. |
 | `xhost_preflight.py` | Offline manifest check (default); `--render-etcd ROLE` prints the authenticated voter argv for review; owned-process records; `--online` read-only probes behind approval + confirmation. |
 | `manifest.example.json` | Placeholder manifest (`example: true`, private placeholder addresses, no real host). Valid for `plan` only. |
-| `test_xhost.py` | 91 focused synthetic tests (no real host; TLS tests use a throwaway in-process fake gateway on loopback). |
+| `test_xhost.py` | 95 focused synthetic tests (no real host; TLS tests use a throwaway in-process fake gateway on loopback). |
 | `READINESS.md`, `local-results.txt` | Sanitized local results and the unproven list. |
 
 ## II. Role map (three independently stoppable disposable hosts + witness)
@@ -89,7 +89,7 @@ rather than counting delivery as approval failover.
 - No generation of the fixture CA, leaf certificates or NATS credentials, and no NATS server auth configuration rendering (only subject/stream names and the auth mode are validated).
 - No witness checkpoint writer or out-of-band pinning procedure; only the reader/gate.
 - No UDP relay for the peer link, no packet capture tooling.
-- The witness checkpoint is read, not written: nothing advances it on each commit/receipt, so a restore to a point newer than the last checkpoint is not detected. The checkpoint file and the envelope identity fields are unauthenticated; operator/signer authentication stays unproved.
+- The witness checkpoint is read, not written: nothing advances it on each commit/receipt, so a restore to a point newer than the last checkpoint is not detected. The ledger keeps monotonic commit and receipt counters that the checkpoint must carry (revisions alone do not survive `--bump-revision`). The checkpoint file and the envelope identity fields are unauthenticated; operator/signer authentication stays unproved.
 - The rendered etcd command trusts any certificate from the CA: use a CA made for this fixture only, and verify etcd 3.7.4's identity-restriction flags and split server/client certificates before a run.
 - No real etcd was run behind the TLS client; the client was tested against a throwaway in-process gateway that models the JSON gateway shape, not etcd itself.
 
