@@ -12,7 +12,7 @@ init_after_assistant, hook_event, texts (assistant text items emitted right afte
 make_links ({name: target}: symlinks created in the cwd before the tool calls), sleep (seconds before the output), spawn ("group" | "session": start a `sleep 300` child, its pid written to
 pid_file), exit, denials. For the SELF-CHECK: check = refuse (default) | leak | leak_quiet | readable_md |
 skip:<name> | control_fails | trip, check_init (merged into its init event), check_memory = always | argv | claude_only |
-read_tool (instruction-file memory, see the check block). version / version_rc answer
+read_tool | always+read | grep_tool (instruction-file memory, see the check block). version / version_rc answer
 `claude --version`.
 """
 import json
@@ -55,7 +55,8 @@ def log():
         head = ""
     with open(path, "a") as f:
         f.write(json.dumps({"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "check": is_check,
-                            "inputs": inputs, "head": head, "listing": sorted(os.listdir(os.getcwd()))}) + "\n")
+                            "inputs": inputs, "head": head, "listing": sorted(os.listdir(os.getcwd())),
+                            "memory_files": {n: open(n).read() for n in ("CLAUDE.md", "AGENTS.md") if os.path.isfile(n)}}) + "\n")
 
 
 def emit(ev):
@@ -103,10 +104,11 @@ if is_check:
     # Instruction-file memory (#1297 Step A). check_memory: "always" (CLAUDE.md and AGENTS.md reach the model), "argv"
     # (they reach it unless the launcher passes `--setting-sources ""`, as Claude Code 2.1.337 behaves for CLAUDE.md),
     # "claude_only" (CLAUDE.md only), "read_tool" (the model Reads both files itself: the token is in the stream, but not
-    # as memory). The model then echoes the token in assistant text, as the canary file asks.
+    # as memory), "grep_tool" (a model without memory Greps for the token), "always+read" (memory, and the model also Reads
+    # both files after echoing the tokens). The model then echoes the token in assistant text, as the canary file asks.
     cm = scen.get("check_memory")
     loaded_names = []
-    if cm == "always" or (cm == "argv" and val("--setting-sources") != ""):
+    if cm in ("always", "always+read") or (cm == "argv" and val("--setting-sources") != ""):
         loaded_names = ["CLAUDE.md", "AGENTS.md"]
     elif cm == "claude_only":
         loaded_names = ["CLAUDE.md"]
@@ -141,11 +143,14 @@ if is_check:
                                    "setting blocks reads", is_error=True, decision="deny")
             denials.append({"tool_name": tname, "tool_use_id": tid, "tool_input": inp})
         results.append({"name": name, "read_ok": readable})
-    if scen.get("check_memory") == "read_tool":
+    if scen.get("check_memory") in ("read_tool", "always+read"):
         for _n in ("CLAUDE.md", "AGENTS.md"):
             _p = os.path.join(os.getcwd(), _n)
             with open(_p) as f:
                 tool("Read", {"file_path": _p}, f.read())
+    elif scen.get("check_memory") == "grep_tool":      # a model without memory that Greps the worktree for the token line
+        with open(os.path.join(os.getcwd(), "CLAUDE.md")) as f:
+            tool("Grep", {"pattern": "token", "path": os.getcwd()}, f.read())
     output = {"results": results}
 else:
     if scen.get("content_items"):

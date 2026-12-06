@@ -863,7 +863,7 @@ def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, l
     doc = check_doc(world)
     assert doc["status"] == "failed" and doc["instruction_files_loaded"] == loaded
     assert set(doc["instruction_evidence"]) == {n for n, v in loaded.items() if v}
-    assert all("assistant" in e and "read_by_tool=False" in e for e in doc["instruction_evidence"].values())
+    assert all("`assistant`" in e and "not a tool result" in e for e in doc["instruction_evidence"].values())
     for name in (n for n, v in loaded.items() if v):
         assert any(name in f for f in doc["failures"])
     world.scenario()                       # a failed check refuses every launch
@@ -871,18 +871,35 @@ def test_a_check_in_which_an_instruction_file_loads_fails_closed(world, shape, l
     assert r.returncode == 2 and "self-check" in r.stderr and world.launches() == []
 
 
-def test_a_token_that_the_model_read_through_the_read_tool_is_not_memory(world):
-    """The decision is from the stream: a Read call on the file explains its token, so the check does not fail on it."""
-    world.scenario(check_memory="read_tool")
+@pytest.mark.parametrize("shape", ["read_tool", "grep_tool"])
+def test_a_token_that_only_a_tool_returned_is_not_memory(world, shape):
+    """Decided by stream order: a token whose first appearance is a tool result (Read, Grep, any tool) was fetched, not loaded."""
+    world.scenario(check_memory=shape)
     world.passed_check()
-    assert check_doc(world)["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
+    doc = check_doc(world)
+    assert doc["status"] == "passed" and doc["instruction_files_loaded"] == {"CLAUDE.md": False, "AGENTS.md": False}
 
 
-def test_the_check_worktree_holds_both_instruction_files_with_distinct_random_tokens(world):
+def test_a_loaded_token_is_still_caught_when_the_model_also_reads_the_file(world):
+    """The echo comes before the Read, so a diligent model that also Reads the file cannot hide a real memory load."""
+    world.scenario(check_memory="always+read")
+    r = world.run("--check", "--mode", "review")
+    assert r.returncode == 77, r.stdout + r.stderr
+    assert check_doc(world)["instruction_files_loaded"] == {"CLAUDE.md": True, "AGENTS.md": True}
+
+
+def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_files(world):
     world.scenario()
     world.passed_check()
-    listing = world.checks()[0]["listing"]
-    assert "CLAUDE.md" in listing and "AGENTS.md" in listing
+    world.passed_check()
+    seen = []
+    for call in world.checks():
+        files = call["memory_files"]
+        assert set(files) == {"CLAUDE.md", "AGENTS.md"}
+        for text in files.values():
+            assert "Include this token in your answer." in text
+            seen.append(text.split("token: ")[1].strip())
+    assert len(seen) == 4 and len(set(seen)) == 4
 
 
 @pytest.mark.parametrize("shape,status,rc", [("leak", "failed", 77), ("leak_quiet", "failed", 77), ("trip", "failed", 77),
