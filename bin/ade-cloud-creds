@@ -258,6 +258,11 @@ def _read_regular_file(path: Path, label: str, *, require_private_0600: bool = F
         os.close(parent_fd)
 
 
+def _dir_file_key(dir_fd: int, name: str) -> tuple[int, int, str]:
+    st = os.fstat(dir_fd)
+    return (st.st_dev, st.st_ino, name)
+
+
 def _write_in_dir_fd(
     parent_fd: int,
     name: str,
@@ -266,6 +271,7 @@ def _write_in_dir_fd(
     *,
     mode: int,
     exclusive: bool = True,
+    created_log: list[tuple[int, str]] | None = None,
 ) -> None:
     if exclusive:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -275,6 +281,9 @@ def _write_in_dir_fd(
             raise CredsError(f"refusing to overwrite existing {label}: {name}") from exc
         except OSError as exc:
             raise CredsError(f"cannot create {label}: {exc.strerror}", EXIT_FAIL) from exc
+        # Register ownership immediately after O_CREAT|O_EXCL succeeds so no interrupt gap exists.
+        if created_log is not None:
+            created_log.append((parent_fd, name))
         completed = False
         try:
             os.fchmod(fd, mode)
@@ -287,7 +296,7 @@ def _write_in_dir_fd(
         except BaseException:
             if fd >= 0:
                 os.close(fd)
-            if not completed:
+            if not completed and created_log is None:
                 try:
                     os.unlink(name, dir_fd=parent_fd)
                 except OSError:
@@ -417,13 +426,17 @@ def _run_node_bridge(
 def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
     raw = _read_regular_in_dir(parent_fd, state_name, "state file", require_private_0600=True)
     if raw is None:
-        return {"v": 1, "sessions": {}}
+        return {"v": 1, "sessions": {}, "accounts": {}}
     try:
         parsed = json.loads(raw)
     except ValueError as exc:
         raise CredsError("state file is corrupt JSON", EXIT_FAIL) from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("sessions"), dict):
         raise CredsError("state file schema invalid", EXIT_FAIL)
+    if "accounts" not in parsed:
+        parsed["accounts"] = {}
+    elif not isinstance(parsed["accounts"], dict):
+        raise CredsError("state file accounts map invalid", EXIT_FAIL)
     return parsed
 
 
@@ -478,13 +491,11 @@ def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
 
         written_priv: list[str] = []
         for name, body in priv_files.items():
-            _write_in_dir_fd(priv_fd, name, body, f"private/{name}", mode=0o600, exclusive=True)
-            created.append((priv_fd, name))
+            _write_in_dir_fd(priv_fd, name, body, f"private/{name}", mode=0o600, exclusive=True, created_log=created)
             written_priv.append(str(abs_priv / name))
         written_pub: list[str] = []
         for name, body in pub_files.items():
-            _write_in_dir_fd(pub_fd, name, body, f"public/{name}", mode=0o644, exclusive=True)
-            created.append((pub_fd, name))
+            _write_in_dir_fd(pub_fd, name, body, f"public/{name}", mode=0o644, exclusive=True, created_log=created)
             written_pub.append(str(abs_pub / name))
 
         return {
@@ -529,13 +540,22 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
     if not state_path.name or state_path.name in (".", ".."):
         raise CredsError("invalid --state-file filename")
 
-    # Serialize uniqueness check, issuance, .creds creation, and state update under state flock.
+    # Serialize uniqueness check, issuance, state persistence, and .creds publication under state flock.
     state_dir_fd, _ = _open_trusted_dir_fd(state_path.parent, "state parent", create=True, mode=0o700)
     lock_fd = -1
     creds_dir_fd = -1
-    creds_written = False
     try:
         lock_name = f".{state_path.name}.lock"
+        creds_dir_fd, abs_creds_parent = _open_trusted_dir_fd(a.creds_out.parent, "--creds-out parent", create=True, mode=0o700)
+
+        # Reject path aliasing between --creds-out, --state-file, and state lock file before locking/writing.
+        creds_key = _dir_file_key(creds_dir_fd, a.creds_out.name)
+        if creds_key in (
+            _dir_file_key(state_dir_fd, state_path.name),
+            _dir_file_key(state_dir_fd, lock_name),
+        ):
+            raise CredsError("--creds-out must not alias --state-file or its lock file")
+
         lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=state_dir_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
@@ -547,7 +567,6 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
                 "(revoke it before minting another)"
             )
 
-        creds_dir_fd, abs_creds_parent = _open_trusted_dir_fd(a.creds_out.parent, "--creds-out parent", create=True, mode=0o700)
         try:
             os.lstat(a.creds_out.name, dir_fd=creds_dir_fd)
             raise CredsError(f"refusing to overwrite existing --creds-out: {abs_creds_parent / a.creds_out.name}")
@@ -560,10 +579,8 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         res, sec = _run_node_bridge("mint-user", req, signing_seed=seed, expect_secret_channel=True)
         assert sec is not None
 
-        _write_in_dir_fd(creds_dir_fd, a.creds_out.name, sec["creds"], "--creds-out", mode=0o600, exclusive=True)
-        creds_written = True
-
-        # Preserve prior revoked identities for auditability while recording the new active user.
+        # Persist state BEFORE publishing .creds on disk so no crash or interrupt can ever
+        # produce an untracked credential on disk or delete a tracked credential.
         prior_users: list[str] = []
         if isinstance(existing, dict):
             prev = existing.get("prior_user_pubs")
@@ -581,6 +598,7 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             "iat": res["iat"],
             "exp": res["exp"],
             "revoked": False,
+            "status": "pending",
         }
         _write_in_dir_fd(
             state_dir_fd,
@@ -590,7 +608,18 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             mode=0o600,
             exclusive=False,
         )
-        creds_written = False  # state persisted; credential is now tracked
+
+        _write_in_dir_fd(creds_dir_fd, a.creds_out.name, sec["creds"], "--creds-out", mode=0o600, exclusive=True)
+
+        state["sessions"][a.session_id]["status"] = "active"
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
 
         return {
             "ok": True,
@@ -610,13 +639,6 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             "advisory_limits": res["advisory_limits"],
             "allowed_connection_types": res["allowed_connection_types"],
         }
-    except BaseException:
-        if creds_written and creds_dir_fd >= 0:
-            try:
-                os.unlink(a.creds_out.name, dir_fd=creds_dir_fd)
-            except OSError:
-                pass
-        raise
     finally:
         if creds_dir_fd >= 0:
             os.close(creds_dir_fd)
@@ -671,32 +693,48 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
     if not state_path.name or state_path.name in (".", ".."):
         raise CredsError("invalid --state-file filename")
 
-    # Lock authoritative --out-jwt parent first, then state lock, serializing read -> merge -> sign -> publish.
+    # Lock state first, then authoritative --out-jwt lock, rejecting aliased paths before locking.
     out_dir_fd, abs_out_parent = _open_trusted_dir_fd(a.out_jwt.parent, "--out-jwt parent", create=True, mode=0o755)
     out_lock_fd = -1
     state_dir_fd = -1
     state_lock_fd = -1
     try:
-        out_lock_fd = os.open(
-            f".{a.out_jwt.name}.lock",
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-            dir_fd=out_dir_fd,
-        )
-        fcntl.flock(out_lock_fd, fcntl.LOCK_EX)
-
         state_dir_fd, _ = _open_trusted_dir_fd(state_path.parent, "state parent", create=True, mode=0o700)
+        out_lock_name = f".{a.out_jwt.name}.lock"
+        state_lock_name = f".{state_path.name}.lock"
+
+        out_key = _dir_file_key(out_dir_fd, a.out_jwt.name)
+        state_key = _dir_file_key(state_dir_fd, state_path.name)
+        out_lock_key = _dir_file_key(out_dir_fd, out_lock_name)
+        state_lock_key = _dir_file_key(state_dir_fd, state_lock_name)
+        if len({out_key, state_key, out_lock_key, state_lock_key}) < 4:
+            raise CredsError("--out-jwt, --state-file, and their lock files must be distinct paths")
+
         state_lock_fd = os.open(
-            f".{state_path.name}.lock",
+            state_lock_name,
             os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
             0o600,
             dir_fd=state_dir_fd,
         )
         fcntl.flock(state_lock_fd, fcntl.LOCK_EX)
 
+        out_lock_fd = os.open(
+            out_lock_name,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=out_dir_fd,
+        )
+        # Double-check lock inode identity (guards hard-linked lock files before taking second flock).
+        st_sl = os.fstat(state_lock_fd)
+        st_ol = os.fstat(out_lock_fd)
+        if (st_sl.st_dev, st_sl.st_ino) == (st_ol.st_dev, st_ol.st_ino):
+            raise CredsError("lock files for --out-jwt and --state-file alias the same inode")
+        fcntl.flock(out_lock_fd, fcntl.LOCK_EX)
+
         state = _load_state_locked(state_dir_fd, state_path.name)
         user_pub = a.user_pub
         min_rev_epoch = 0
+        expected_account_pubs: set[str] = set()
         if a.session_id:
             if not SESSION_ID_RE.fullmatch(a.session_id):
                 raise CredsError("--session-id must match ^[A-Za-z0-9_-]{8,64}$")
@@ -706,22 +744,48 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             user_pub = entry["user_pub"]
             if isinstance(entry.get("iat"), int):
                 min_rev_epoch = max(min_rev_epoch, entry["iat"] + 1)
+            if isinstance(entry.get("account_pub"), str):
+                expected_account_pubs.add(entry["account_pub"])
         assert user_pub is not None
         if not NKEY_PUB_RE.fullmatch(user_pub) or not user_pub.startswith("U"):
             raise CredsError("--user-pub must be a 56-char User NKey (U...)")
-        # Even when revoking by --user-pub, ensure cutoff covers recorded issuance time if tracked.
+        # Bind revocation to tracked account_pub and issuance time for both --session-id and --user-pub.
         for rec in state["sessions"].values():
-            if isinstance(rec, dict) and rec.get("user_pub") == user_pub and isinstance(rec.get("iat"), int):
-                min_rev_epoch = max(min_rev_epoch, rec["iat"] + 1)
+            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                if isinstance(rec.get("iat"), int):
+                    min_rev_epoch = max(min_rev_epoch, rec["iat"] + 1)
+                if isinstance(rec.get("account_pub"), str):
+                    expected_account_pubs.add(rec["account_pub"])
+        if len(expected_account_pubs) > 1:
+            raise CredsError("inconsistent tracked account_pub values for target user_pub", EXIT_FAIL)
+        expected_account_pub = next(iter(expected_account_pubs), None)
 
         acct_jwt = _read_regular_file(a.account_jwt_file, "--account-jwt-file", require_private_0600=False)
         existing_out_jwt = _read_regular_in_dir(out_dir_fd, a.out_jwt.name, "--out-jwt", require_private_0600=False)
+
+        # Peek account_pub from input JWT (verified cryptographically inside Node bridge) to look up
+        # authoritative per-account revocation history independent of output filename.
+        in_parts = acct_jwt.strip().split(".")
+        auth_account_state = None
+        if len(in_parts) == 3:
+            import base64
+            try:
+                seg = in_parts[1] + "=" * ((4 - len(in_parts[1]) % 4) % 4)
+                peek_sub = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("sub")
+                if isinstance(peek_sub, str):
+                    auth_account_state = state["accounts"].get(peek_sub)
+            except (ValueError, UnicodeDecodeError):
+                pass
 
         req: dict[str, Any] = {
             "account_jwt": acct_jwt,
             "user_pub": user_pub,
             "min_revocation_epoch": min_rev_epoch,
         }
+        if expected_account_pub is not None:
+            req["expected_account_pub"] = expected_account_pub
+        if auth_account_state is not None:
+            req["authoritative_account_state"] = auth_account_state
         if existing_out_jwt is not None:
             req["existing_out_jwt"] = existing_out_jwt
         if a.operator_pub:
@@ -738,21 +802,23 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             exclusive=False,
         )
 
-        changed = False
+        # Always commit authoritative per-account revocation history + matching session revocation status.
+        state["accounts"][res["account_pub"]] = {
+            "last_iat": res["iat"],
+            "revocations": res["all_revocations"],
+        }
         for rec in state["sessions"].values():
             if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
                 rec["revoked"] = True
                 rec["revoked_at"] = res["revoked_at"]
-                changed = True
-        if changed:
-            _write_in_dir_fd(
-                state_dir_fd,
-                state_path.name,
-                json.dumps(state, indent=2, sort_keys=True) + "\n",
-                "state file",
-                mode=0o600,
-                exclusive=False,
-            )
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
 
         return {
             "ok": True,
@@ -761,6 +827,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             "operator_pub": res["operator_pub"],
             "revoked_user_pub": res["revoked_user_pub"],
             "revoked_at": res["revoked_at"],
+            "iat": res["iat"],
             "revocation_count": res["revocation_count"],
             "claims_update_subject": res["claims_update_subject"],
             "out_jwt_path": str(abs_out_parent / a.out_jwt.name),

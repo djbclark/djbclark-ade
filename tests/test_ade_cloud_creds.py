@@ -101,10 +101,24 @@ def test_init_hierarchy_mint_verify_and_revoke_roundtrip(tmp_path: Path) -> None
     assert cloud_limits["consumer"] == 128
     assert cloud_limits["max_ack_pending"] == 1024
 
-    # BRIDGE account exports ade.cloud.out.> and imports CLOUD streams/services.
+    # BRIDGE and CLOUD exports are private (token_req: true) with signed account-bound Activation JWTs on imports.
     bridge_claims = _decode_jwt_claims((ceremony_dir / "public" / "bridge.jwt").read_text(encoding="utf-8"))
+    assert all(e.get("token_req") is True for e in bridge_claims["nats"]["exports"])
+    assert all(e.get("token_req") is True for e in cloud_claims["nats"]["exports"])
     assert any(e["subject"] == "ade.cloud.out.>" for e in bridge_claims["nats"]["exports"])
-    assert any(i["account"] == init["cloud_account_pub"] for i in bridge_claims["nats"]["imports"])
+    for imp in bridge_claims["nats"]["imports"]:
+        assert imp["account"] == init["cloud_account_pub"]
+        act_claims = _decode_jwt_claims(imp["token"])
+        assert act_claims["iss"] == init["cloud_account_pub"]
+        assert act_claims["sub"] == init["bridge_account_pub"]
+        assert act_claims["nats"]["type"] == "activation" and act_claims["nats"]["version"] == 2
+        assert act_claims["nats"]["subject"] == imp["subject"]
+    for imp in cloud_claims["nats"]["imports"]:
+        assert imp["account"] == init["bridge_account_pub"]
+        act_claims = _decode_jwt_claims(imp["token"])
+        assert act_claims["iss"] == init["bridge_account_pub"]
+        assert act_claims["sub"] == init["cloud_account_pub"]
+        assert act_claims["nats"]["type"] == "activation" and act_claims["nats"]["version"] == 2
 
     # SYS and BRIDGE (mac-intake) users are STANDARD-only with explicit non-zero limits and proper issuers.
     sys_raw = (priv_dir / "sys-admin.creds").read_text(encoding="utf-8")
@@ -232,6 +246,26 @@ def test_init_hierarchy_mint_verify_and_revoke_roundtrip(tmp_path: Path) -> None
     )
     assert r_wrong_sess.returncode == 1
 
+    # Revoking against the WRONG account JWT (bridge.jwt instead of cloud.jwt) MUST be refused!
+    bridge_jwt_in = ceremony_dir / "public" / "bridge.jwt"
+    for selector_args in (["--session-id", "sess_run_001"], ["--user-pub", mint["user_pub"]]):
+        r_wrong_acc = _run(
+            "revoke",
+            "--account-jwt-file",
+            str(bridge_jwt_in),
+            *selector_args,
+            "--out-jwt",
+            str(tmp_path / "wrong-acc.jwt"),
+            "--operator-pub",
+            init["operator_pub"],
+            "--seed-file",
+            str(op_seed_file),
+            "--state-file",
+            str(state_file),
+        )
+        assert r_wrong_acc.returncode == 1
+        assert "account" in json.loads(r_wrong_acc.stdout)["error"].lower()
+
     # Revoke by session_id updates CLOUD account JWT revocations with cutoff >= iat + 1 and marks state revoked.
     cloud_jwt_in = ceremony_dir / "public" / "cloud.jwt"
     cloud_jwt_out = tmp_path / "cloud-revoked.jwt"
@@ -261,24 +295,26 @@ def test_init_hierarchy_mint_verify_and_revoke_roundtrip(tmp_path: Path) -> None
     state_data = json.loads(state_file.read_text(encoding="utf-8"))
     assert state_data["sessions"]["sess_run_001"]["revoked"] is True
 
-    # Stale snapshot revocation against existing authoritative cloud_jwt_out MUST be refused (no dropped revocations!).
-    r_stale = _run(
-        "revoke",
-        "--account-jwt-file",
-        str(cloud_jwt_in),
-        "--user-pub",
-        mint["user_pub"],
-        "--out-jwt",
-        str(cloud_jwt_out),
-        "--operator-pub",
-        init["operator_pub"],
-        "--seed-file",
-        str(op_seed_file),
-        "--state-file",
-        str(state_file),
-    )
-    assert r_stale.returncode == 1
-    assert "stale" in json.loads(r_stale.stdout)["error"]
+    # Stale snapshot revocation MUST be refused BOTH for the same output path AND for a fresh distinct output path!
+    for stale_out in (cloud_jwt_out, tmp_path / "fresh-distinct-fork.jwt"):
+        r_stale = _run(
+            "revoke",
+            "--account-jwt-file",
+            str(cloud_jwt_in),
+            "--user-pub",
+            mint["user_pub"],
+            "--out-jwt",
+            str(stale_out),
+            "--operator-pub",
+            init["operator_pub"],
+            "--seed-file",
+            str(op_seed_file),
+            "--state-file",
+            str(state_file),
+        )
+        assert r_stale.returncode == 1
+        assert "stale" in json.loads(r_stale.stdout)["error"]
+    assert not (tmp_path / "fresh-distinct-fork.jwt").exists()
 
 
 def test_policy_refusals_ttl_cap_verify_strictness_and_symlinks(tmp_path: Path) -> None:
@@ -404,11 +440,12 @@ def test_policy_refusals_ttl_cap_verify_strictness_and_symlinks(tmp_path: Path) 
     rev_claims = _decode_jwt_claims(j_auth.read_text(encoding="utf-8"))
     assert u1 in rev_claims["nats"]["revocations"] and u2 in rev_claims["nats"]["revocations"]
 
-    # verify rejects a validly signed JWT carrying dynamic nats.resp or TTL < 60s.
+    # verify rejects validly signed JWTs carrying nats.resp, mixed-case "Resp" (Go JSON case-folding), or TTL < 60s.
     node = _trusted_node()
     if node is not None:
         for desc, extra_nats, ttl_s in (
             ("resp", {"resp": {"max": 1, "ttl": 1000}}, 300),
+            ("mixed_case_Resp", {"Resp": {"max": 1, "ttl": 1000}}, 300),
             ("short_ttl", {}, 30),
         ):
             code = (
@@ -479,3 +516,34 @@ def test_policy_refusals_ttl_cap_verify_strictness_and_symlinks(tmp_path: Path) 
         str(state_file),
     )
     assert r_sym_out.returncode == 2
+
+    # Aliased paths between --creds-out/--state-file (mint) and --out-jwt/--state-file (revoke) refused.
+    alias_path = tmp_path / "aliased.json"
+    r_mint_alias = _run(
+        "mint",
+        "--session-id",
+        "sess_alias_0001",
+        "--creds-out",
+        str(alias_path),
+        "--seed-file",
+        str(seed_file),
+        "--state-file",
+        str(alias_path),
+    )
+    assert r_mint_alias.returncode == 2
+    assert not alias_path.exists()
+
+    r_rev_alias = _run(
+        "revoke",
+        "--account-jwt-file",
+        str(ceremony_dir / "public" / "cloud.jwt"),
+        "--user-pub",
+        u1,
+        "--out-jwt",
+        str(state_file),
+        "--seed-file",
+        str(ceremony_dir / "private" / "operator.nk"),
+        "--state-file",
+        str(state_file),
+    )
+    assert r_rev_alias.returncode == 2
