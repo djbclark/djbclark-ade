@@ -2258,9 +2258,16 @@ def test_a_prefix_or_a_dotted_sibling_does_not_name_the_worktree(env, tmp_path):
 def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     """The footer carries <the script's checkout>/docs/dispatch-footer.md: a worktree that IS that checkout is not named by it."""
     main, wt = make_repo(tmp_path)
+    import shutil as _shutil
+
     for rel in ("bin", "docs"):
         (wt / rel).mkdir(exist_ok=True)
-    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py", "ade_no_report.py", "ade_herdr_lead.py"):
+    _shutil.copytree(ROOT / "config", wt / "config")
+    for f in (
+        "ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py",
+        "ade_no_report.py", "ade_herdr_lead.py", "ade_frontier_reservations.py", "route_agent.py",
+        "ade_config.py", "ade_gates.py", "model_family.py", "model_tiers.py", "ade_install_catalog.py",
+    ):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
     (wt / "bin/ade-worker-run").chmod(0o755)
     (wt / "docs/dispatch-footer.md").write_text("footer\n")
@@ -3184,11 +3191,38 @@ def test_the_values_line_tells_the_worker_to_read_the_reserved_report_first(env)
     assert "/tmp/x/b-report.md" in last and "Read it, then overwrite" not in last  # a labelled path is the brief's own: nothing was created
 
 
-def test_a_launch_that_fails_with_a_nonzero_exit_removes_its_reserved_stub(env):
+def test_a_launch_that_fails_with_a_nonzero_exit_keeps_its_reserved_stub(env):
+    """Round-2 HIGH-2: nonzero paseo run exit does not prove no worker was created, so the stub stays reserved."""
     env.data.update({"run_rc": 1})
     r = env.run("--lead", LEAD, "--slice", "a", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", "BRIEF")
     assert r.returncode == 1, r.stderr
-    assert not (env.tmp / "reports" / LEAD / "a-report.md").exists()
+    assert (env.tmp / "reports" / LEAD / "a-report.md").read_text() == "STATUS: working\n"
+
+
+def test_a_pre_exec_launch_failure_removes_its_reserved_stub(env, monkeypatch):
+    """Round-2 HIGH-2: definite pre-exec failure (missing paseo binary / PreExecRefused) removes the stub."""
+    # Pre-create the window and pass --placement lead? Easier: override ADE_WORKER_RUN_PASEO to a wrapper that works
+    # for workspace ls but fails pre-exec? Even simpler: unit-test PreExecRefused via missing binary on first call
+    # is covered when list_windows runs first; verify via launch() with monkeypatched paseo raising PreExecRefused.
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_preexec_t", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ade_worker_run_preexec_t", loader))
+    monkeypatch.syspath_prepend(str(ROOT / "bin"))
+    loader.exec_module(mod)
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+    monkeypatch.setenv("ADE_WORKER_RUN_REPORTS", str(env.tmp / "reports"))
+    monkeypatch.setenv("ADE_WORKER_RUN_WINDOWS", str(env.tmp / "windows.json"))
+    real_paseo = mod.paseo
+
+    def fail_on_run(argv, timeout=None):
+        if argv and argv[0] == "run":
+            raise mod.PreExecRefused("paseo binary missing before exec")
+        return real_paseo(argv, timeout=timeout)
+
+    monkeypatch.setattr(mod, "paseo", fail_on_run)
+    rc = mod.main(["--lead", LEAD, "--slice", "preexec", "--window-middle", "Wave 7", "--cwd", "/repo", "--", "--no-wait", "BRIEF"])
+    assert rc == 1
+    assert not (env.tmp / "reports" / LEAD / "preexec-report.md").exists()
 
 
 @pytest.mark.parametrize("failure", [{"run_out": {"status": "running"}}, {"run_out": {"agentId": "not-a-uuid"}}])
@@ -4022,3 +4056,657 @@ def test_own_pane_id_inside_a_paseo_agent_launches_as_that_agent(env, monkeypatc
     assert r.returncode == 0, r.stderr
     run = next(c["argv"] for c in env.calls() if c["argv"][0] == "run")
     assert f"ade.lead={LEAD}" in run and not log.exists()
+
+
+# -- Issue #1348: launch-time --reservation enforcement + automatic post-launch attach ------------------------------
+
+def _frontier_launch_env(tmp_path, monkeypatch, *, mutate_ledger_during_run: str | None = None):
+    """Explicit-env harness for frontier reservation tests: uses ADE_WORKER_RUN_PASEO + ADE_FRONTIER_RESERVATIONS
+    (no PATH reordering)."""
+    ledger_path = tmp_path / "ledger" / "frontier-reservations.json"
+    data_path = tmp_path / "data.json"
+    calls_path = tmp_path / "calls.jsonl"
+    home = tmp_path / "paseo-home"
+    data = {
+        "workspaces": [],
+        "created_id": "wks_fr01",
+        "agents": [],
+        "run_out": {"agentId": AGENT, "status": "running"},
+        "run_err": "Created workspace wks_fr01 - master (master)\n",
+        "inspect_cwd": "/repo",
+    }
+    data_path.write_text(json.dumps(data))
+    extra_run = ""
+    if mutate_ledger_during_run == "corrupt":
+        extra_run = '    Path(os.environ["ADE_FRONTIER_RESERVATIONS"]).write_text("{corrupt")\n'
+    elif mutate_ledger_during_run == "drop":
+        extra_run = '    Path(os.environ["ADE_FRONTIER_RESERVATIONS"]).unlink(missing_ok=True)\n'
+    elif mutate_ledger_during_run == "release":
+        extra_run = (
+            '    import time as _rt\n'
+            '    _lp = Path(os.environ["ADE_FRONTIER_RESERVATIONS"])\n'
+            '    _ld = json.loads(_lp.read_text())\n'
+            '    for _r in _ld["r"]:\n'
+            '        _r.pop("launch_claim", None)\n'
+            '        _r.update(state="settling", released_at=_rt.time(), settle_until=_rt.time() + 1800.0)\n'
+            '    _lp.write_text(json.dumps(_ld))\n'
+        )
+    stub = tmp_path / "paseo-stub.py"
+    stub.write_text(STUB.replace('    if not d.get("run_no_stdout"):', extra_run + '    if not d.get("run_no_stdout"):'))
+    stub.chmod(0o755)
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", str(stub))
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(ledger_path))
+    monkeypatch.setenv("FAKE_DATA", str(data_path))
+    monkeypatch.setenv("FAKE_CALLS", str(calls_path))
+    monkeypatch.setenv("PASEO_HOME", str(home))
+    monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("AGENT_FOOTER_REPORT_DIR", str(tmp_path / "reports"))
+    monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False)
+
+    def calls():
+        if not calls_path.exists():
+            return []
+        return [json.loads(line) for line in calls_path.read_text().splitlines() if line.strip()]
+
+    return ledger_path, run, calls
+
+
+def _write_ledger_row(ledger_path: Path, *, rid: str = "fr-test-01", pool: str = "codex", state: str = "held",
+                      until_offset: float = 3600.0, holder: str = LEAD):
+    import time as _t
+    now = _t.time()
+    row = {
+        "id": rid, "kind": "frontier", "pool": pool, "holder": holder, "repo": "repo", "slice": "rev1",
+        "consumers": [], "estimate_pct": 20.0, "created": now - 10.0, "until": now + until_offset, "state": state,
+    }
+    if state == "settling":
+        row.update(released_at=now - 5.0, settle_until=now + 1795.0)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
+    return row
+
+
+def test_frontier_label_without_reservation_is_refused_with_exact_reserve_command(tmp_path, monkeypatch):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1
+    assert "--reservation <ID>" in res.stderr
+    assert f"route_agent.py reserve --kinds frontier --pool codex --holder {LEAD} --repo repo --slice rev1" in res.stderr
+    assert calls() == []
+
+
+@pytest.mark.parametrize("paseo_flags,expected_pool", [
+    (["--provider", "codex/gpt-6.2-astra"], "codex"),
+    (["--provider", "codex", "--model", "gpt-6.2-astra"], "codex"),
+    (["--provider", "claude/claude-fable-5-2"], "claude"),
+    (["--provider", "claude/fable"], "claude"),
+    (["--provider", "codex-mcp-chrome/gpt-6.2-astra"], "codex"),
+])
+def test_frontier_model_without_frontier_label_still_requires_reservation(tmp_path, monkeypatch, paseo_flags, expected_pool):
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--", *paseo_flags, "--no-wait", "Review PR")
+    assert res.returncode == 1, res.stderr
+    assert f"--pool {expected_pool}" in res.stderr and "--reservation <ID>" in res.stderr
+    assert calls() == []
+
+
+def test_frontier_launch_refuses_unknown_expired_settling_wrong_pool_and_corrupt_ledger(tmp_path, monkeypatch):
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    base = ("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo")
+    tail = ("--", "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+
+    # 1. Missing/unknown reservation ID
+    res = run(*base, "--reservation", "fr-missing", *tail)
+    assert res.returncode == 1 and "not found in the ledger" in res.stderr and "route_agent.py reserve" in res.stderr
+
+    # 2. Expired held reservation
+    _write_ledger_row(ledger_path, rid="fr-exp", pool="codex", state="held", until_offset=-10.0)
+    res = run(*base, "--reservation", "fr-exp", *tail)
+    assert res.returncode == 1 and "has expired" in res.stderr and "route_agent.py reserve" in res.stderr
+
+    # 3. Settling (already released) reservation
+    _write_ledger_row(ledger_path, rid="fr-set", pool="codex", state="settling")
+    res = run(*base, "--reservation", "fr-set", *tail)
+    assert res.returncode == 1 and "not 'held'" in res.stderr and "route_agent.py reserve" in res.stderr
+
+    # 4. Wrong pool (claude reservation for codex launch)
+    _write_ledger_row(ledger_path, rid="fr-cl", pool="claude", state="held")
+    res = run(*base, "--reservation", "fr-cl", *tail)
+    assert res.returncode == 1 and "is for pool 'claude', not 'codex'" in res.stderr and "route_agent.py reserve" in res.stderr
+
+    # 5. Corrupt ledger fails closed
+    ledger_path.write_text("{not-json")
+    res = run(*base, "--reservation", "fr-cl", *tail)
+    assert res.returncode == 1 and "ledger unreadable, failing closed" in res.stderr
+    assert calls() == []
+
+
+def test_frontier_launch_with_valid_reservation_launches_and_auto_attaches_consumer(tmp_path, monkeypatch):
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-ok-1", pool="codex", state="held")
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-ok-1", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["agentId"] == AGENT and out["reservationId"] == "fr-ok-1" and out["reservationAttached"] is True
+    saved = json.loads(ledger_path.read_text())["r"]
+    assert saved[0]["id"] == "fr-ok-1" and saved[0]["consumers"] == [AGENT]
+    assert any(c["argv"][0] == "run" for c in calls())
+
+
+def test_frontier_launch_accepts_shares_pool_peer_reservation_and_attaches(tmp_path, monkeypatch):
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-neon-1", pool="antigravity-neon", state="held")
+    res = run("--lead", LEAD, "--slice", "rev-c", "--cwd", "/repo", "--reservation", "fr-neon-1", "--",
+              "--provider", "antigravity/gemini-4-carbon", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["agentId"] == AGENT and out["reservationAttached"] is True
+    assert json.loads(ledger_path.read_text())["r"][0]["consumers"] == [AGENT]
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "drop", "release"])
+def test_frontier_launch_warns_loudly_when_post_launch_attach_fails_without_hiding_agent_id(tmp_path, monkeypatch, mode):
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch, mutate_ledger_during_run=mode)
+    _write_ledger_row(ledger_path, rid="fr-warn-1", pool="codex", state="held")
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-warn-1", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["agentId"] == AGENT and out["reservationId"] == "fr-warn-1"
+    assert out["reservationAttached"] is False and "reservationAttachError" in out
+    assert "warning:" in res.stderr and AGENT in res.stderr and "fr-warn-1" in res.stderr
+
+
+@pytest.mark.parametrize("paseo_flags", [
+    ["--provider", "antigravity/gemini-4-neon", "--label", "ade.kind=code"],
+    ["--provider", "codex/gpt-6.2-sol", "--label", "ade.kind=judgment"],
+    ["--provider", "claude/claude-opus-5-5", "--label", "ade.kind=judgment"],
+    ["--provider", "claude-pro/claude-sonnet-5-5", "--label", "ade.kind=code"],
+])
+def test_non_frontier_launches_do_not_require_reservation(tmp_path, monkeypatch, paseo_flags):
+    _, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "code1", "--cwd", "/repo", "--", *paseo_flags, "--no-wait", "Do code")
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["agentId"] == AGENT and "reservationId" not in out
+
+
+def test_frontier_launch_refuses_foreign_holder_and_blocks_sequential_reuse_of_same_slot(tmp_path, monkeypatch):
+    """HIGH-1: foreign holder cannot use another lead's reservation, and a single held slot cannot launch twice."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-foreign", pool="codex", state="held", holder=OTHER_LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-foreign", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and OTHER_LEAD in res.stderr and calls() == []
+
+    _write_ledger_row(ledger_path, rid="fr-one", pool="codex", state="held", holder=LEAD)
+    res1 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-one", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 1")
+    assert res1.returncode == 0, res1.stderr
+    calls_after_first = len(calls())
+    # Second launch attempting to reuse the same reservation ID must fail closed before paseo run
+    res2 = run("--lead", LEAD, "--slice", "rev2", "--cwd", "/repo", "--reservation", "fr-one", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
+    assert res2.returncode == 1 and "already claimed/assigned" in res2.stderr
+    assert len(calls()) == calls_after_first
+
+
+def test_frontier_launch_unclaims_only_on_pre_exec_failure_and_persists_claim_on_nonzero_or_uncertain_exit(tmp_path, monkeypatch):
+    """Round-2 HIGH-2: only definite pre-exec failures unclaim; nonzero paseo exit and exit 0 w/o agentId keep claim and stub."""
+    import importlib.machinery, importlib.util
+
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    data_path = tmp_path / "data.json"
+    _write_ledger_row(ledger_path, rid="fr-preexec", pool="codex", state="held", holder=LEAD)
+
+    # 1. Definite pre-exec failure (PreExecRefused before subprocess.run) unclaims and drops stub so retry succeeds
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_frontier_preexec_t", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ade_worker_run_frontier_preexec_t", loader))
+    monkeypatch.syspath_prepend(str(ROOT / "bin"))
+    loader.exec_module(mod)
+    real_paseo = mod.paseo
+
+    def fail_preexec_on_run(argv, timeout=None):
+        if argv and argv[0] == "run":
+            raise mod.PreExecRefused("execve ENOENT")
+        return real_paseo(argv, timeout=timeout)
+
+    monkeypatch.setattr(mod, "paseo", fail_preexec_on_run)
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev-pre", "--cwd", "/repo", "--reservation", "fr-preexec", "--",
+        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review",
+    ])
+    assert rc == 1
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+    assert not (tmp_path / "reports" / LEAD / "rev-pre-report.md").exists()
+
+    # 2. Nonzero paseo run exit (rc=1): MUST keep launch_claim AND report stub (daemon may have created the worker!)
+    _write_ledger_row(ledger_path, rid="fr-rc1", pool="codex", state="held", holder=LEAD)
+    d = json.loads(data_path.read_text())
+    d["run_rc"] = 1
+    data_path.write_text(json.dumps(d))
+    res_rc1 = run("--lead", LEAD, "--slice", "rev-rc1", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
+                  "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
+    assert res_rc1.returncode == 1
+    assert f"route_agent.py recover fr-rc1 --holder {LEAD} --settle --operator-confirmed" in res_rc1.stderr
+    assert "launcher has exited and cannot still submit" in res_rc1.stderr
+    assert "no creation request is in flight on the daemon" in res_rc1.stderr
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    assert (tmp_path / "reports" / LEAD / "rev-rc1-report.md").exists()
+    # Blind retry on the same reservation must be refused
+    res_retry = run("--lead", LEAD, "--slice", "rev-rc1-b", "--cwd", "/repo", "--reservation", "fr-rc1", "--",
+                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review 2")
+    assert res_retry.returncode == 1 and "already claimed/assigned" in res_retry.stderr
+
+    # 3. Uncertain outcome (rc=0, no stdout/agentId): pending launch_claim and stub also persist, blocking reuse
+    _write_ledger_row(ledger_path, rid="fr-rc0", pool="codex", state="held", holder=LEAD)
+    d["run_rc"] = 0
+    d["run_no_stdout"] = True
+    data_path.write_text(json.dumps(d))
+    res_uncertain = run("--lead", LEAD, "--slice", "rev-rc0", "--cwd", "/repo", "--reservation", "fr-rc0", "--",
+                        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review")
+    assert res_uncertain.returncode == 1 and "no agentId" in res_uncertain.stderr
+    assert "launcher has exited and cannot still submit" in res_uncertain.stderr
+    assert "no creation request is in flight on the daemon" in res_uncertain.stderr
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    assert (tmp_path / "reports" / LEAD / "rev-rc0-report.md").exists()
+
+
+def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_label(tmp_path, monkeypatch):
+    """Round-3 MEDIUM-2: frontier launches stamp --label ade.launch_claim=<token> and refuse user-supplied ade.launch_claim."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
+
+    # Spoofed --label ade.launch_claim=... refused before Paseo call (both frontier AND non-frontier launches)
+    res_spoof = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
+                    "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier",
+                    "--label", "ade.launch_claim=spoofed", "--no-wait", "Review PR")
+    assert res_spoof.returncode == 1 and "ade.launch_claim" in res_spoof.stderr and calls() == []
+    res_spoof_nf = run("--lead", LEAD, "--slice", "code1", "--cwd", "/repo", "--",
+                       "--provider", "claude/claude-sonnet-5-5",
+                       "--label", "ade.launch_claim=spoofed", "--no-wait", "Code task")
+    assert res_spoof_nf.returncode == 1 and "ade.launch_claim" in res_spoof_nf.stderr and calls() == []
+
+    # Timeout (post-exec Refused) keeps pending launch_claim and prints recovery options (CodeRabbit #4817077310)
+    mod = load_script(monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-to", pool="codex", state="held", holder=LEAD)
+
+    def timeout_paseo(args, timeout=mod.CLI_TIMEOUT, *, env_override=None):
+        if args and args[0] == "run":
+            raise mod.Refused("paseo run timed out after 300s")
+        if args[:2] == ["workspace", "ls"]:
+            return 0, "[]", ""
+        if args[:1] == ["ls"]:
+            return 0, "[]", ""
+        return 0, "{}", ""
+
+    monkeypatch.setattr(mod, "paseo", timeout_paseo)
+    import io as _io
+    buf = _io.StringIO()
+    monkeypatch.setattr(sys, "stderr", buf)
+    rc_to = mod.main([
+        "--lead", LEAD, "--slice", "rev-to", "--cwd", "/repo", "--reservation", "fr-to", "--",
+        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+    ])
+    assert rc_to == 1
+    to_err = buf.getvalue()
+    assert "pending launch_claim kept on fr-to" in to_err and "--operator-confirmed" in to_err
+    assert "launcher has exited and cannot still submit" in to_err
+    assert "no creation request is in flight on the daemon" in to_err
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
+
+    # Normal frontier launch stamps ade.launch_claim=<uuid> onto paseo run argv
+    res_ok = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
+                 "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res_ok.returncode == 0, res_ok.stderr
+    run_calls = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert len(run_calls) == 1
+    assert any(a.startswith("ade.launch_claim=") and len(a) > len("ade.launch_claim=") + 10 for a in run_calls[0])
+
+
+def test_frontier_launch_enforces_full_daemon_isolation_for_isolated_ledger(tmp_path, monkeypatch):
+    """Round-3 MEDIUM-3: isolated ADE_FRONTIER_RESERVATIONS requires BOTH non-installed ADE_WORKER_RUN_PASEO AND non-default PASEO_HOME."""
+    import shutil as _shutil
+
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-iso", pool="codex", state="held", holder=LEAD)
+    saved_paseo = os.environ["ADE_WORKER_RUN_PASEO"]
+    saved_home = os.environ["PASEO_HOME"]
+
+    # 1. ADE_WORKER_RUN_PASEO unset -> refused
+    monkeypatch.delenv("ADE_WORKER_RUN_PASEO", raising=False)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "isolated ADE_FRONTIER_RESERVATIONS" in res.stderr and calls() == []
+
+    # 2. ADE_WORKER_RUN_PASEO explicitly targeting installed `paseo` -> refused
+    installed_paseo = _shutil.which("paseo") or "paseo"
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", installed_paseo)
+    res2 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res2.returncode == 1 and "installed" in res2.stderr and calls() == []
+
+    # 3. Non-installed ADE_WORKER_RUN_PASEO but PASEO_HOME unset -> refused
+    monkeypatch.setenv("ADE_WORKER_RUN_PASEO", saved_paseo)
+    monkeypatch.delenv("PASEO_HOME", raising=False)
+    res3 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res3.returncode == 1 and "PASEO_HOME" in res3.stderr and calls() == []
+
+    # 4. Non-installed ADE_WORKER_RUN_PASEO but PASEO_HOME == ~/.paseo -> refused
+    monkeypatch.setenv("PASEO_HOME", str(Path.home() / ".paseo"))
+    res4 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res4.returncode == 1 and "~/.paseo" in res4.stderr and calls() == []
+
+    # 5. Isolated launcher & PASEO_HOME, but PASEO_HOST or production PASEO_DAEMON_URL/PASEO_TARGET (:7263) -> refused (Round-4 MEDIUM-4)
+    monkeypatch.setenv("PASEO_HOME", saved_home)
+    for var, bad_val in (
+        ("PASEO_HOST", "http://127.0.0.1:7263"),
+        ("PASEO_DAEMON_URL", "http://127.0.0.1:7263"),
+        ("PASEO_DAEMON_URL", "http://localhost:7263"),
+        ("PASEO_TARGET", "127.0.0.1:7263"),
+    ):
+        monkeypatch.setenv(var, bad_val)
+        res_bad = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+                      "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+        assert res_bad.returncode == 1 and var in res_bad.stderr and calls() == [], (var, bad_val, res_bad.stderr)
+        monkeypatch.delenv(var, raising=False)
+
+    # 6. Fully isolated (plus optional non-7263 PASEO_DAEMON_URL) -> allowed!
+    monkeypatch.setenv("PASEO_DAEMON_URL", "http://127.0.0.1:19999")
+    res5 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-iso", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res5.returncode == 0, res5.stderr
+
+
+@pytest.mark.parametrize("env_flags,expect_sub", [
+    (["--env", "CLAUDE_CONFIG_DIR=/tmp/alt-claude"], "billing/backend/account"),
+    (["-e", "CODEX_HOME=/tmp/alt-codex"], "billing/backend/account"),
+    (["--env", "GEMINI_CLI_HOME=/tmp/alt-gemini"], "billing/backend/account"),
+    (["--env", "ANTHROPIC_API_KEY=sk-test"], "billing/backend/account"),
+    (["-e", "OPENAI_API_KEY=sk-test"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_BEDROCK=1"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_VERTEX=1"], "billing/backend/account"),
+    (["--env", "CLAUDE_CODE_USE_FOUNDRY=1"], "billing/backend/account"),
+    (["--env", "ANTHROPIC_BASE_URL=https://proxy.example"], "billing/backend/account"),
+    (["--env", "OPENAI_BASE_URL=https://proxy.example"], "billing/backend/account"),
+    (["--env", "AWS_PROFILE=prod"], "billing/backend/account"),
+    (["--env", "GOOGLE_CLOUD_PROJECT=my-proj"], "billing/backend/account"),
+    (["--env", "CLOUD_ML_REGION=us-east5"], "billing/backend/account"),
+    (["--env", "FOO=bar"], "non-allowlisted environment override"),
+])
+def test_frontier_launch_refuses_billing_backend_and_non_allowlisted_env_overrides(tmp_path, monkeypatch, env_flags, expect_sub):
+    """Round-4 MEDIUM-5: billing/backend/account selectors and any non-allowlisted --env/-e fail closed on frontier launches."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-env", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", *env_flags, "--no-wait", "Review PR")
+    assert res.returncode == 1 and expect_sub in res.stderr and calls() == []
+
+
+def test_billing_backend_env_refused_before_non_frontier_return_and_malformed_env_never_echoes_secret(tmp_path, monkeypatch):
+    """Round-4 MEDIUM-5 & LOW-8: backend selectors fail before non-frontier return; malformed --env never echoes value."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    # Non-frontier model (would otherwise take early return) still refuses billing backend selectors
+    res_nf = run("--lead", LEAD, "--slice", "c1", "--cwd", "/repo", "--",
+                 "--provider", "claude/claude-sonnet-5-5", "--env", "CLAUDE_CODE_USE_BEDROCK=1", "--no-wait", "Code")
+    assert res_nf.returncode == 1 and "billing/backend/account" in res_nf.stderr and calls() == []
+    # Malformed --env with empty key never echoes the secret value (LOW-8)
+    secret = "SUPER_SECRET_TOKEN_XYZ"
+    res_bad = run("--lead", LEAD, "--slice", "c2", "--cwd", "/repo", "--",
+                  "--provider", "claude/claude-sonnet-5-5", "--env", f"={secret}", "--no-wait", "Code")
+    assert res_bad.returncode == 1 and "missing or invalid environment variable name" in res_bad.stderr
+    assert secret not in res_bad.stderr and calls() == []
+
+
+def test_frontier_launch_allows_allowlisted_safe_env_overrides(tmp_path, monkeypatch):
+    """Round-4 MEDIUM-5 positive control: allowlisted safe display/pacing env vars still launch cleanly."""
+    ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-env-ok", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-env-ok", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--env", "NO_COLOR=1", "--no-wait", "Review PR")
+    assert res.returncode == 0, res.stderr
+
+
+def test_blank_positional_brief_is_refused_before_claiming_frontier_slot(tmp_path, monkeypatch):
+    """CodeRabbit #4816843168: whitespace-only brief is refused locally before claiming a frontier slot."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-blank", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-blank", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "   ")
+    assert res.returncode == 1 and "empty" in res.stderr and calls() == []
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+
+def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_run(tmp_path, monkeypatch):
+    """Round-5 MEDIUM-3 & Round-6 MEDIUM-1: production ledger refuses non-default/whitespace PASEO_HOME and pins canonical PASEO_HOME."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+    for bad_home in (str(tmp_path / "alt-home"), "", "   ", f" {Path.home() / '.paseo'} ", "~no_such_user_xyz"):
+        monkeypatch.setenv("PASEO_HOME", bad_home)
+        res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-prod", "--",
+                  "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+        assert res.returncode == 1 and "production frontier ledger" in res.stderr and "Traceback" not in res.stderr and calls() == [], (bad_home, res.stderr)
+
+    # Round-9 MEDIUM-1: literal `~otheruser` directory on a non-pinned launch without `--reservation` still reads
+    # `./~otheruser/config.json` identically to native Paseo so a frontier profile cannot slip past classification.
+    lit_dir = tmp_path / "~otheruser"
+    lit_dir.mkdir()
+    (lit_dir / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"lit-astra": {"extends": "codex", "models": [{"id": "gpt-6.2-astra", "isDefault": True}]}}},
+    }))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PASEO_HOME", "~otheruser")
+    res_lit = run("--lead", LEAD, "--slice", "rev-lit", "--cwd", "/repo", "--",
+                  "--provider", "lit-astra", "--no-wait", "Review PR")
+    assert res_lit.returncode == 1 and "Traceback" not in res_lit.stderr and calls() == []
+    assert "frontier selection on named provider profile 'lit-astra' (extends 'codex')" in res_lit.stderr, res_lit.stderr
+
+    # Round-10 MEDIUM-1: repeated slashes `~//.paseo` / `~///.paseo` stay under HOME (never root-reset to `/.paseo`)
+    # on unpinned launches AND in `state_paths()`.
+    fake_home = tmp_path / "slash-home"
+    slash_paseo = fake_home / ".paseo"
+    (slash_paseo / "agents" / "proj").mkdir(parents=True)
+    agent_state = slash_paseo / "agents" / "proj" / f"{LEAD}.json"
+    agent_state.write_text(json.dumps({"id": LEAD, "workspaceId": "wks_abc123"}))
+    (slash_paseo / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"slash-astra": {"extends": "codex", "models": [{"id": "gpt-6.2-astra", "isDefault": True}]}}},
+    }))
+    monkeypatch.setenv("HOME", str(fake_home))
+    mod = load_script(monkeypatch)
+    for spell in ("~//.paseo", "~///.paseo"):
+        monkeypatch.setenv("PASEO_HOME", spell)
+        assert mod.state_paths(LEAD) == [agent_state], spell
+        res_slash = run("--lead", LEAD, "--slice", "rev-slash", "--cwd", "/repo", "--",
+                        "--provider", "slash-astra", "--no-wait", "Review PR")
+        assert res_slash.returncode == 1 and "Traceback" not in res_slash.stderr and calls() == [], (spell, res_slash.stderr)
+        assert "frontier selection on named provider profile 'slash-astra' (extends 'codex')" in res_slash.stderr, (spell, res_slash.stderr)
+
+
+def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
+    """Round-6 MEDIUM-1, Round-7 LOW-2 & Round-8 MEDIUM-2: canonical PASEO_HOME applies from early MCP lookup & preflight through post-launch checks."""
+    ledger_path, _, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-canon", pool="claude", state="held", holder=LEAD)
+    mod = load_script(monkeypatch)
+    led, _ = mod._frontier_modules()
+
+    fake_home = tmp_path / "fake-home"
+    fake_default = fake_home / ".paseo"
+    fake_default.mkdir(parents=True)
+    (fake_default / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"claude-mcp-chrome-devtools": {"extends": "claude", "defaultModel": "claude-fable-5-2"}}},
+    }))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", Path("~/.paseo"))
+    monkeypatch.setenv("PASEO_HOME", "~/.paseo")
+    for var in ("PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET", "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN",
+                "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    # Simulate the production ledger inside tmp_path so real is_isolated_ledger() / _canonical_ledger_path() run
+    monkeypatch.setattr(led, "DEFAULT_LEDGER_PATH", ledger_path)
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+
+    preflight_homes: list[str | None] = []
+    real_plan_fr = mod.plan_frontier_reservation
+
+    def spy_plan_fr(*a, **kw):
+        preflight_homes.append(os.environ.get("PASEO_HOME"))
+        return real_plan_fr(*a, **kw)
+
+    monkeypatch.setattr(mod, "plan_frontier_reservation", spy_plan_fr)
+
+    seen_calls: list[tuple[list[str], str | None]] = []
+    launched = False
+    real_run = mod.subprocess.run
+
+    def fake_subprocess_run(cmd, *a, **kw):
+        nonlocal launched
+        if not cmd or Path(str(cmd[0])).name != "paseo":
+            return real_run(cmd, *a, **kw)
+        args = list(cmd[1:])
+        eff_env = kw.get("env") if kw.get("env") is not None else os.environ
+        seen_calls.append((args, eff_env.get("PASEO_HOME")))
+        payload = "{}"
+        if args[:2] == ["provider", "ls"]:
+            payload = json.dumps([{"provider": "claude-mcp-chrome-devtools", "enabled": True, "status": "ready"}])
+        elif args and args[0] == "run":
+            launched = True
+            payload = json.dumps({"agentId": "12345678-1234-4123-8123-123456789abc", "workspaceId": "wks_abc123"})
+        elif args[:2] == ["workspace", "ls"]:
+            rows = [{"workspaceId": "wks_abc123", "name": "new", "cwd": "/repo"}] if launched else []
+            payload = json.dumps(rows)
+        elif args[:1] == ["ls"]:
+            payload = json.dumps([])
+        elif args[:2] == ["agent", "inspect"]:
+            payload = json.dumps({"Cwd": "/repo"})
+        stdout = kw.get("stdout")
+        if stdout is not None:
+            stdout.write(payload)
+        return type("Res", (), {"returncode": 0, "stdout": payload.encode("utf-8"), "stderr": b""})()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev-canon", "--cwd", "/repo", "--mcp", "chrome-devtools", "--reservation", "fr-canon", "--",
+        "--provider", "claude/claude-fable-5-2", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+    ])
+    expected_home = str(fake_default.resolve())
+    assert rc == 0
+    # Verify early MCP lookup, plan_frontier_reservation(), create (`run`), and all placement/post-launch helpers
+    # received the exact canonical PASEO_HOME, and os.environ was restored cleanly afterwards.
+    assert preflight_homes == [expected_home]
+    verbs = [tuple(args[:2]) for args, _ in seen_calls]
+    assert ("provider", "ls") in verbs
+    assert ("workspace", "ls") in verbs
+    assert any(args and args[0] == "run" for args, _ in seen_calls)
+    assert ("workspace", "rename") in verbs
+    assert ("agent", "update") in verbs
+    assert ("agent", "inspect") in verbs
+    for args, got_home in seen_calls:
+        assert got_home == expected_home, (args, got_home, expected_home)
+    assert os.environ.get("PASEO_HOME") == "~/.paseo"
+
+
+def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_path, monkeypatch):
+    """Round-5 MEDIUM-4 & Round-6 LOW-2: bare `--env SECRET`, post-brief `--env=TOPSECRET`, attached `-eTOPSECRET=val`, and spaced `-e TOPSECRET=val` never echo secrets."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-sec", pool="codex", state="held", holder=LEAD)
+
+    # 1. Bare `--env SECRET_TOKEN` (no `=`) rejected before claim, never echoes token
+    res1 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-sec", "--",
+               "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier",
+               "--env", "SECRET_TOKEN_123", "--no-wait", "Review PR")
+    assert res1.returncode == 1 and "expected KEY=VALUE" in res1.stderr
+    assert "SECRET_TOKEN_123" not in res1.stderr and calls() == []
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+    # 2. Post-brief `--env=TOPSECRET_456` redacted in parser diagnostic
+    res2 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "--env=TOPSECRET_456")
+    assert res2.returncode == 1 and "after a positional brief" in res2.stderr and "--env=<redacted>" in res2.stderr
+    assert "TOPSECRET_456" not in res2.stderr and calls() == []
+
+    # 3. Bundled `-eTOPSECRET_789` and attached `-eTOPSECRET_789=val` redacted in parser diagnostic
+    res3 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "-eTOPSECRET_789", "--no-wait", "BRIEF")
+    assert res3.returncode == 1 and "-e<redacted>" in res3.stderr
+    assert "TOPSECRET_789" not in res3.stderr and calls() == []
+
+    res4 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-eTOPSECRET_EQ=val")
+    assert res4.returncode == 1 and "-e<redacted>" in res4.stderr
+    assert "TOPSECRET_EQ" not in res4.stderr and "val" not in res4.stderr and calls() == []
+
+    # 4. Post-brief separate `-e TOPSECRET_SEP=val` and whitespace-containing single token `-e TOPSECRET_SP=val`
+    res5 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-e", "TOPSECRET_SEP=val")
+    assert res5.returncode == 1 and "after a positional brief" in res5.stderr
+    assert "TOPSECRET_SEP" not in res5.stderr and calls() == []
+
+    res6 = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--no-footer", "--",
+               "--provider", "codex/gpt-6.2-astra", "--no-wait", "BRIEF", "-e TOPSECRET_SP=val")
+    assert res6.returncode == 1 and "<malformed-option>" in res6.stderr
+    assert "TOPSECRET_SP" not in res6.stderr and calls() == []
+
+    # 5. Direct unit check on _redact_option_token ordering (Round-6 LOW-2)
+    mod = load_script(monkeypatch)
+    assert mod._redact_option_token("-eMY_SECRET=foo") == "-e<redacted>"
+    assert mod._redact_option_token("-e MY_SECRET=foo") == "<malformed-option>"
+    assert mod._redact_option_token("--env=MY_SECRET") == "--env=<redacted>"
+
+
+@pytest.mark.parametrize("extra_flags,rest_args,expect", [
+    (["--no-footer"], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier"], "after a positional brief"),
+    ([], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra"], "after a positional brief"),
+    (["--no-footer"], ["--no-wait", "--provider", "codex/gpt-6.2-sol", "--model", "gpt-6.2-astra", "BRIEF"], "conflicting model options"),
+    (["--no-footer"], ["--no-wait", "--provider", "codex/", "BRIEF"], "invalid --provider"),
+    (["--no-footer"], ["--no-wait", "--unknown-flag", "x", "BRIEF"], "unrecognized paseo run option"),
+    (["--no-footer"], ["--no-wait", "--worktree", "wt1", "BRIEF"], "set by ade-worker-run"),
+])
+def test_canonical_passthrough_refuses_post_positional_and_ambiguous_flags(tmp_path, monkeypatch, extra_flags, rest_args, expect):
+    """HIGH-2: options after a positional brief, conflicting models, and unknown flags are refused even under --no-footer."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", *extra_flags, "--", *rest_args)
+    assert res.returncode == 1 and expect in res.stderr and calls() == []
+
+
+@pytest.mark.parametrize("paseo_flags", [
+    ["--provider", "codex"],
+    ["--provider", "claude"],
+    ["--provider", "claude-pro"],
+    ["--provider", "claude-pro/claude-fable-5-2"],
+    ["--provider", "claude-pro/fable", "--label", "ade.kind=frontier"],
+    ["--provider", "unknown-prov/gpt-6.2-astra"],
+    ["--provider", "unknown-prov/foo", "--label", "ade.kind=frontier"],
+])
+def test_frontier_launch_refuses_unset_models_and_unmapped_named_profiles(tmp_path, monkeypatch, paseo_flags):
+    """MEDIUM-2 + LOW-7: unset model on codex/claude and unmapped named profiles fail closed with a non-executable hint."""
+    _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--", *paseo_flags, "--no-wait", "Review PR")
+    assert res.returncode == 1 and "cannot verify frontier launch" in res.stderr and calls() == []
+    assert "--pool <pool>" not in res.stderr  # LOW-7: no shell-redirectable placeholder command
+
+
+def test_remediation_reserve_command_uses_shlex_quoting(tmp_path, monkeypatch):
+    """LOW-7: printed reserve remediation command is built via shlex.join (quotes placeholders/paths safely)."""
+    _, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
+    # Run from a directory with no repo (tmp_path with a space in its name) so shlex.join quotes it cleanly
+    spaced = tmp_path / "dir with space"
+    spaced.mkdir()
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", str(spaced), "--repo", "my-repo", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "reserve a slot first:" in res.stderr
+    # Extract the printed command and confirm it parses cleanly with shlex.split
+    import shlex as _sh
+    cmd_str = res.stderr.split("reserve a slot first: ", 1)[1].strip()
+    argv = _sh.split(cmd_str)
+    assert argv[1:7] == ["reserve", "--kinds", "frontier", "--pool", "codex", "--holder"]
+    assert argv[7] == LEAD and "--repo" in argv and "my-repo" in argv
