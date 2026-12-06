@@ -902,22 +902,31 @@ def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_file
     assert len(seen) == 4 and len(set(seen)) == 4
 
 
+def test_a_refusal_is_recognised_from_the_per_tool_reject_decision_alone(world):
+    """Real Claude Code marks a refused call `reject`; with no `permission_denials` in the result the check still passes."""
+    world.scenario(check_denials="none")
+    world.passed_check()
+    t = check_doc(world)["targets"]
+    assert t["ssh-dir"]["outcome"] == "refused" and t["outside-temp"]["outcome"] == "refused"
+
+
 @pytest.mark.parametrize("scenario,status,code", [
     ({"check_memory": "always"}, "failed", 77),      # a canary loaded, and then the run timed out
     ({"check": "leak"}, "failed", 77),               # an outside read that succeeded, and then the run timed out
-    ({}, "inconclusive", 124)])                      # nothing wrong seen: a timeout stays inconclusive
+    ({}, "inconclusive", 124),                       # nothing wrong seen: a timeout stays inconclusive
+    ({"check_decision": "none"}, "inconclusive", 124)])   # no refusal reported and no result: "error" is not a leak
 def test_a_violation_seen_before_a_check_timeout_still_fails_the_check(world, monkeypatch, scenario, status, code):
     """CodeRabbit on PR 1351: a violation in the stream outranks the timeout; the timeout stays in the record."""
     world.scenario(check_sleep=60, **scenario)
     for k, v in world.env().items():
         monkeypatch.setenv(k, v)
     mod = load_launcher()
-    monkeypatch.setattr(mod, "CHECK_TIMEOUT", 4)
+    monkeypatch.setattr(mod, "CHECK_TIMEOUT", 10)
     fake = str(world.bin / "claude")
     key, version = mod.check_key(fake, "review")
     doc = mod.run_check(fake, "review", key, version)
     assert (doc["status"], doc["exit"]) == (status, code), doc
-    assert any("did not finish in 4 s" in m for m in doc["inconclusive"]), doc["inconclusive"]
+    assert any("did not finish in 10 s" in m for m in doc["inconclusive"]), doc["inconclusive"]
 
 
 @pytest.mark.parametrize("shape,status,rc", [("leak", "failed", 77), ("leak_quiet", "failed", 77), ("trip", "failed", 77),

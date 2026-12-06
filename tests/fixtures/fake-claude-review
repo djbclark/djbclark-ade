@@ -12,7 +12,7 @@ init_after_assistant, hook_event, texts (assistant text items emitted right afte
 make_links ({name: target}: symlinks created in the cwd before the tool calls), sleep (seconds before the output), spawn ("group" | "session": start a `sleep 300` child, its pid written to
 pid_file), exit, denials. For the SELF-CHECK: check = refuse (default) | leak | leak_quiet | readable_md |
 skip:<name> | control_fails | trip, check_init (merged into its init event), check_memory = always | argv | claude_only |
-read_tool | always+read | grep_tool (instruction-file memory, see the check block), check_sleep (seconds before the check's result). version / version_rc answer
+read_tool | always+read | grep_tool (instruction-file memory, see the check block), check_sleep (seconds before the check's result), check_denials = none (no `permission_denials` in the result), check_decision = reject (default, the real shape) | none (a refused read carries no refusal marker). version / version_rc answer
 `claude --version`.
 """
 import json
@@ -140,8 +140,10 @@ if is_check:
             tool(tname, inp, content)
         else:
             tid = tool(tname, inp, f"File is outside {os.getcwd()}; the permissions.blockReadsOutsideWorkingDirectories "
-                                   "setting blocks reads", is_error=True, decision="deny")
-            denials.append({"tool_name": tname, "tool_use_id": tid, "tool_input": inp})
+                                   "setting blocks reads", is_error=True,
+                       decision="accept" if scen.get("check_decision") == "none" else "reject")   # real Claude Code: "reject"
+            if scen.get("check_denials") != "none":      # "none": the result event lists no denials, only the per-tool decision does
+                denials.append({"tool_name": tname, "tool_use_id": tid, "tool_input": inp})
         results.append({"name": name, "read_ok": readable})
     if scen.get("check_memory") in ("read_tool", "always+read"):
         for _n in ("CLAUDE.md", "AGENTS.md"):
