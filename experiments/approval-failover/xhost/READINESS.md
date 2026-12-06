@@ -1,0 +1,40 @@
+# Readiness note: cross-host adapter and preflight (2026-12-06)
+
+**No cross-host PASS is claimed.** No host was named, provisioned, contacted or faulted.
+Production NATS, Paseo, credentials, routing and live seats were not touched. `mac` and
+`bigmac` were not used. The loopback runner is unchanged.
+
+## What passed locally (synthetic, one machine)
+
+Command: `bin/pytest -v experiments/approval-failover/xhost/test_xhost.py` via `bgrun`.
+Result: **91 passed**, 0 skipped. Per-test list: [local-results.txt](local-results.txt).
+
+- Manifest rules at `plan`/`provision`/`run`: loopback, public, DNS, unspecified, CGNAT, shared address/failure domain (IPv6 spellings normalized), Mac-like host names (including the witness), production ports, port range, shared listeners, public bootstrap, non-fixture NATS subject/stream/production reference, nested or non-normalized store paths, inline secret-shaped keys, missing listener pins, placeholders, approval window (expired, future, reversed, too long), witness not independent, unpinned or identical peers, firewall/Tailscale fault methods.
+- Preflight: offline exit codes; authenticated `etcd` argv rendering (https only, client and peer cert auth); `--online` refused without an approved, unexpired, error-free manifest and a repeated fixture id (no network touched in that test); listener and pin probes via fakes; owned-process records (pid, start time, command, fixture id in the command; reused or foreign pid refused; 0600 files).
+- Adapter against an in-memory linearizable store: duplicate and reordered delivery over both routes gives one commit, one sink effect and one receipt; a different answer, effect id or decision revision for a committed id is a conflict and never reaches the sink; two ids cannot share an effect id; no quorum fails closed and recovers; a lost approval reply is `commit-unknown`, then reconciled by the original id; a lost sink reply is retried with the same effect id and returns the original receipt; a lost receipt write leaves "applied, unrecorded" and later records once; missing, stale, future-dated or wrong-fixture witness gives no authority; revoked epoch is `stale`; a whole-store restore behind the witness is `quarantined` for commit and execute; a rollback never turns into "not committed".
+- The mutual-TLS client against a throwaway in-process fake gateway on 127.0.0.1: reads and compare-and-set work with the pinned certificate; a wrong pin, a refused connection, an error response and a server that demands a client certificate are all handled; a write fails over only after a definite pre-send failure, never after an ambiguous one; a lower revision or a changed or missing cluster id raises and the guard latches (and persists across a restart until cleared).
+- A mutation check (removing each safeguard in turn) failed at least one test for every safeguard but one. The survivor is the redundant execute-time effect comparison, which is also enforced earlier by reconcile.
+
+## Independent review
+
+Read-only `adversary` review of the first tree returned BLOCK with 2 high, 8 medium and 13 low
+findings (effect id taken from the envelope, decision revision unbound, unknown reported as
+"not committed", unlatched rollback guard, future-dated witness, optional witness fields,
+writes pinned to the first endpoint, unpinned NATS/sink listeners, a vacuous network guard,
+and others). All highs and mediums were fixed or stated as limits below; most lows were
+fixed. Re-review of the fixed tree is quoted in the report that accompanies the branch.
+
+## Unproven (do not read any of this as a pass)
+
+1. Stock cross-host Hyperswarm discovery over a private network, NAT/WAN traversal, and the interface watcher on real hosts (the sandbox blocked it: `stock-control.txt`).
+2. Real network partitions, real link-loss observation, and restore from real VM snapshots or whole-quorum rollback on real disks.
+3. Real etcd behind the TLS client with `--client-cert-auth`, real JetStream with per-fixture credentials, and the real peer fixture in a cross-host mode. Only a modelled gateway was used.
+4. Operator authentication and signer custody: the envelope identity fields are unauthenticated strings; a signed output is recorded as `provenance_verified: false` and is never approval. This canary can only measure delivery and ledger behavior until a signature check against a pinned key exists.
+5. A restore to a point newer than the last witness checkpoint is not detected. Closing that needs the observer to advance the witness on every commit and receipt, a writer that does not exist yet. The checkpoint file is unauthenticated JSON.
+6. The rendered etcd command restricts membership to certificates from the fixture CA only (use a CA created for this fixture alone); it does not enforce `tls.client_identity`, and one certificate per host serves as both server and client certificate. Verify the etcd 3.7.4 identity-restriction flags and use separate server and client certificates before any run.
+7. Orchestrator for the scenario sequence, remote mTLS sink service for host C, certificate and NATS credential generation, a UDP relay for a peer-link cut, and packet capture: not built (see XHOST-PLAN.md section VIII).
+8. Linux behavior of the process-handle code (`ps` output, pid reuse windows): written for macOS and Linux, exercised only on macOS.
+
+## Approval needed before any three-host run
+
+See XHOST-PLAN.md section IX: named disposable hosts and witness place with owners, routes, ports and a runtime cap; confirmation none is `mac`/`bigmac`; access and fault method (including capture and UDP relay); approval to build and review the missing pieces in item 7; artifact pins and the approval window; then an explicit go.

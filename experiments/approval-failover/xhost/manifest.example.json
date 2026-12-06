@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "example": true,
+  "fixture_id": "approval-failover-0123456789ab",
+  "approval": {
+    "status": "proposed"
+  },
+  "network": {
+    "public_bootstrap": false,
+    "discovery": "explicit-allowlist",
+    "allow_cgnat": false
+  },
+  "hosts": {
+    "A": {
+      "host_id": "canary-a",
+      "failure_domain": "domain-1",
+      "owner": "TO-BE-NAMED-BY-OPERATOR",
+      "address": "10.255.255.11",
+      "fixture_root": "/var/tmp/approval-failover-0123456789ab",
+      "stores": {
+        "ledger": "/var/tmp/approval-failover-0123456789ab/ledger",
+        "nats": "/var/tmp/approval-failover-0123456789ab/nats",
+        "peer": "/var/tmp/approval-failover-0123456789ab/peer",
+        "sink": "/var/tmp/approval-failover-0123456789ab/sink",
+        "pids": "/var/tmp/approval-failover-0123456789ab/pids",
+        "creds": "/var/tmp/approval-failover-0123456789ab/creds"
+      },
+      "ports": {
+        "ledger_client": 23791,
+        "ledger_peer": 23801,
+        "nats": 24221
+      },
+      "tls": {
+        "server_cert_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+        "client_identity": "voter-a"
+      },
+      "credential_files": {
+        "ca": "/var/tmp/approval-failover-0123456789ab/creds/ca.pem",
+        "client_cert": "/var/tmp/approval-failover-0123456789ab/creds/a.pem",
+        "client_key": "/var/tmp/approval-failover-0123456789ab/creds/a.key"
+      },
+      "listener_pins": {
+        "nats": "0000000000000000000000000000000000000000000000000000000000000004"
+      }
+    },
+    "B": {
+      "host_id": "canary-b",
+      "failure_domain": "domain-2",
+      "owner": "TO-BE-NAMED-BY-OPERATOR",
+      "address": "10.255.255.12",
+      "fixture_root": "/var/tmp/approval-failover-0123456789ab",
+      "stores": {
+        "ledger": "/var/tmp/approval-failover-0123456789ab/ledger",
+        "nats": "/var/tmp/approval-failover-0123456789ab/nats",
+        "peer": "/var/tmp/approval-failover-0123456789ab/peer",
+        "sink": "/var/tmp/approval-failover-0123456789ab/sink",
+        "pids": "/var/tmp/approval-failover-0123456789ab/pids",
+        "creds": "/var/tmp/approval-failover-0123456789ab/creds"
+      },
+      "ports": {
+        "ledger_client": 23791,
+        "ledger_peer": 23801
+      },
+      "tls": {
+        "server_cert_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+        "client_identity": "voter-b"
+      },
+      "credential_files": {
+        "ca": "/var/tmp/approval-failover-0123456789ab/creds/ca.pem",
+        "client_cert": "/var/tmp/approval-failover-0123456789ab/creds/b.pem",
+        "client_key": "/var/tmp/approval-failover-0123456789ab/creds/b.key"
+      },
+      "listener_pins": {}
+    },
+    "C": {
+      "host_id": "canary-c",
+      "failure_domain": "domain-3",
+      "owner": "TO-BE-NAMED-BY-OPERATOR",
+      "address": "10.255.255.13",
+      "fixture_root": "/var/tmp/approval-failover-0123456789ab",
+      "stores": {
+        "ledger": "/var/tmp/approval-failover-0123456789ab/ledger",
+        "nats": "/var/tmp/approval-failover-0123456789ab/nats",
+        "peer": "/var/tmp/approval-failover-0123456789ab/peer",
+        "sink": "/var/tmp/approval-failover-0123456789ab/sink",
+        "pids": "/var/tmp/approval-failover-0123456789ab/pids",
+        "creds": "/var/tmp/approval-failover-0123456789ab/creds"
+      },
+      "ports": {
+        "ledger_client": 23791,
+        "ledger_peer": 23801,
+        "sink": 25001,
+        "bootstrap_udp": 25002
+      },
+      "tls": {
+        "server_cert_sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+        "client_identity": "voter-c"
+      },
+      "credential_files": {
+        "ca": "/var/tmp/approval-failover-0123456789ab/creds/ca.pem",
+        "client_cert": "/var/tmp/approval-failover-0123456789ab/creds/c.pem",
+        "client_key": "/var/tmp/approval-failover-0123456789ab/creds/c.key"
+      },
+      "listener_pins": {
+        "sink": "0000000000000000000000000000000000000000000000000000000000000005"
+      }
+    }
+  },
+  "nats": {
+    "subject": "fixture.approval.0123456789ab",
+    "stream": "FIXTURE_APPROVALS_0123456789ab",
+    "auth": "per-fixture-credentials",
+    "tls_handshake_first": true
+  },
+  "peers": {
+    "transport_mode": "stock-discovery",
+    "pins": {
+      "A": null,
+      "B": null
+    }
+  },
+  "witness": {
+    "host_id": "witness-1",
+    "failure_domain": "domain-4",
+    "in_vm_snapshots": false,
+    "max_age_seconds": 300
+  },
+  "link_cut": {
+    "method": "authenticated-proxy",
+    "scope": "fixture-processes-only",
+    "observation": [
+      "proxy-counters",
+      "packet-capture-fixture-ports"
+    ]
+  },
+  "artifacts": {
+    "etcd": {
+      "version": "3.7.4",
+      "sha256": "a0d47d07d081c12611fe69dc81a16ae8dd758401c0fe3a83d508823a1dac558e"
+    },
+    "nats_server": {
+      "version": "2.15.3",
+      "sha256": "32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
+    },
+    "peer_fixture": {
+      "commit": "64aef9de1e8ecb95379595ed5024977379d8e617",
+      "package_lock_sha256": "96efd1548e37d0674416654a0d0621a5430630de22e06ad83649d6eb37a3195f"
+    },
+    "python": {
+      "version": "3.12.16"
+    },
+    "node": {
+      "version": "24.22.3"
+    },
+    "nats_py": {
+      "version": "2.12.0"
+    }
+  }
+}
