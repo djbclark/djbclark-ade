@@ -2258,9 +2258,16 @@ def test_a_prefix_or_a_dotted_sibling_does_not_name_the_worktree(env, tmp_path):
 def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     """The footer carries <the script's checkout>/docs/dispatch-footer.md: a worktree that IS that checkout is not named by it."""
     main, wt = make_repo(tmp_path)
+    import shutil as _shutil
+
     for rel in ("bin", "docs"):
         (wt / rel).mkdir(exist_ok=True)
-    for f in ("ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py", "ade_no_report.py", "ade_herdr_lead.py"):
+    _shutil.copytree(ROOT / "config", wt / "config")
+    for f in (
+        "ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py",
+        "ade_no_report.py", "ade_herdr_lead.py", "ade_frontier_reservations.py", "route_agent.py",
+        "ade_config.py", "ade_gates.py", "model_family.py", "model_tiers.py", "ade_install_catalog.py",
+    ):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
     (wt / "bin/ade-worker-run").chmod(0o755)
     (wt / "docs/dispatch-footer.md").write_text("footer\n")
