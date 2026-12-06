@@ -326,8 +326,11 @@ def filter_candidate_hosts(
 
         is_local = name == caller_host
         srv_id = hcfg.get("server_id")
-        if not is_local and online_server_ids is not None and srv_id and srv_id not in online_server_ids:
-            reasons.append("peer_offline")
+        if not is_local:
+            if online_server_ids is None:
+                reasons.append("peer_status_unknown")
+            elif srv_id and srv_id not in online_server_ids:
+                reasons.append("peer_offline")
 
         # Phase 1B launch transport gate: Linux-origin (vps-hub) stays local until Phase 2 Core NATS RPC.
         if not is_local:

@@ -6182,12 +6182,18 @@ def main(argv: list[str] | None = None) -> int:
         warn_dispatch(rows)
         # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
         fleet_placements: list[Any] = [None] * len(rows)
+        _fr = None
+        snap = None
         try:
-            import ade_fleet_router as _fr  # noqa: PLC0415
+            import ade_fleet_router as _fr_mod  # noqa: PLC0415
+            _fr = _fr_mod
+            snap = _fr.load_fleet_snapshot()
+        except ImportError:
+            _fr = None
+        if _fr is not None and snap is not None:
             req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
             req_os = getattr(args, "target_os", None)
             req_caps = list(getattr(args, "require_cap", None) or [])
-            snap = _fr.load_fleet_snapshot()
             cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
             repo_cfg = _fr.load_repo_constraints(cwd_repo)
             if not req_os and isinstance(repo_cfg.get("worker_os"), str):
@@ -6198,6 +6204,8 @@ def main(argv: list[str] | None = None) -> int:
             for i, (k, c) in enumerate(rows):
                 if c is None:
                     continue
+                # Without ade-worker-run placement, a bare `paseo run` dispatch stays local so JSON and dispatch agree.
+                effective_req_host = req_host if c.placement is not None else "local"
                 cands = [{
                     "service": c.service.name,
                     "provider": c.service.acp_agent,
@@ -6210,14 +6218,14 @@ def main(argv: list[str] | None = None) -> int:
                         cands.append({
                             "service": alt_svc.name,
                             "provider": alt_svc.acp_agent,
-                            "model": alt_svc.model_for(k),
+                            "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
                             "rank": alt_svc.rank_for(k),
                         })
                 hp = _fr.select_host_for_slice(
                     kind=k,
                     ranked_candidates=cands,
                     snapshot=snap,
-                    requested_host=req_host,
+                    requested_host=effective_req_host,
                     requested_os=req_os,
                     required_caps=req_caps,
                     mcp_profile=getattr(args, "mcp", None),
@@ -6227,13 +6235,15 @@ def main(argv: list[str] | None = None) -> int:
                 if hp.selected_service and hp.selected_service != c.service.name:
                     alt_svc = BY_NAME.get(hp.selected_service)
                     if alt_svc is not None:
+                        prev_svc = c.service.name
                         c.service = alt_svc
-                        c.model = alt_svc.model_for(k)
+                        q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
+                        c.model = suggest_model(alt_svc, k, q_alt or {})
+                        c.remaining = (100.0 - float(q_alt["used_percent"])) if isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)) else None
+                        c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
                 if hp.is_remote and c.placement is not None:
                     from dataclasses import replace as _dc_replace  # noqa: PLC0415
                     c.placement = _dc_replace(c.placement, target_host=hp.target_host)
-        except Exception:  # noqa: BLE001 - fleet router errors must never break local routing
-            pass
         stale = (not quota) or age is None or age > STALE_SOFT
         if args.json:
             print(json.dumps({

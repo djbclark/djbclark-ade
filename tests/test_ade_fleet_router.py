@@ -285,3 +285,52 @@ def test_load_fleet_snapshot_unwraps_coord_daemon_caches(tmp_path: Path) -> None
     )
     assert snap["interactive_host"] == "mac"
     assert snap["beacons"]["vps-hub"]["admit_workers_ok"] is True
+
+
+def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_path: Path, monkeypatch) -> None:
+    """When online_server_ids is None, remote peers are rejected fail-closed; plan CLI emits --target-host."""
+    import io
+    from unittest import mock
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    cands = [{"service": "codex", "provider": "codex", "model": "gpt-6.2-sol", "rank": 1}]
+    hp = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids=None,
+        now_ts=now_ts,
+    )
+    assert hp.target_host == "bigmac"
+    assert "peer_status_unknown" in hp.host_candidates_rejected["vps-hub"]
+    assert "peer_status_unknown" in hp.host_candidates_rejected["mac"]
+
+    # End-to-end route_agent.py plan --json integration with mocked fleet snapshot and online peers.
+    import route_agent as ra  # noqa: PLC0415
+
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: _make_snapshot(interactive_host="bigmac", now_ts=now_ts))
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    # Also test with --local-only vs auto placement!
+    buf = io.StringIO()
+    with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()):
+        rc = ra.main(["plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", "/w", "--json"])
+    assert rc == 0
+    doc = json.loads(buf.getvalue())
+    sl = doc["slices"][0]
+    assert sl["target_host"] in ("vps-hub", "mac")
+    assert f"--target-host {sl['target_host']}" in sl["dispatch"]
+
+    buf_local = io.StringIO()
+    with mock.patch("sys.stdout", buf_local), mock.patch("sys.stderr", io.StringIO()):
+        rc2 = ra.main(["plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", "/w", "--local-only", "--json"])
+    assert rc2 == 0
+    sl2 = json.loads(buf_local.getvalue())["slices"][0]
+    assert sl2["target_host"] == "bigmac"
+    assert "--target-host" not in sl2["dispatch"]
+
