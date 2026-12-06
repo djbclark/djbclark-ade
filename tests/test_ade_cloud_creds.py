@@ -547,3 +547,141 @@ def test_policy_refusals_ttl_cap_verify_strictness_and_symlinks(tmp_path: Path) 
         str(state_file),
     )
     assert r_rev_alias.returncode == 2
+
+    # Case-insensitive path alias (State.json vs state.json) rejected before creating pending state.
+    r_case_alias = _run(
+        "mint",
+        "--session-id",
+        "sess_case_0001",
+        "--creds-out",
+        str(tmp_path / "CaseAlias.json"),
+        "--seed-file",
+        str(seed_file),
+        "--state-file",
+        str(tmp_path / "casealias.json"),
+    )
+    assert r_case_alias.returncode == 2
+    assert not (tmp_path / "casealias.json").exists()
+    assert not (tmp_path / "CaseAlias.json").exists()
+
+
+def test_legacy_state_upgrade_pending_recovery_and_size_bound(tmp_path: Path) -> None:
+    ceremony_dir = tmp_path / "ceremony"
+    r_init = _run("init-hierarchy", "--out-dir", str(ceremony_dir))
+    assert r_init.returncode == 0
+    init = json.loads(r_init.stdout)
+    seed_file = ceremony_dir / "private" / "cloud-signing.nk"
+    op_seed_file = ceremony_dir / "private" / "operator.nk"
+    cloud_jwt_in = ceremony_dir / "public" / "cloud.jwt"
+
+    # 1. Legacy v1 state (no "accounts" key) with an already-revoked session reconstructs baseline
+    #    and rejects a stale pre-revocation snapshot even on a fresh output filename.
+    state_legacy = tmp_path / "legacy.json"
+    c1 = tmp_path / "s1.creds"
+    c2 = tmp_path / "s2.creds"
+    r1 = _run(
+        "mint", "--session-id", "sess_leg_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(c1), "--seed-file", str(seed_file), "--state-file", str(state_legacy),
+    )
+    r2 = _run(
+        "mint", "--session-id", "sess_leg_0002", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(c2), "--seed-file", str(seed_file), "--state-file", str(state_legacy),
+    )
+    assert r1.returncode == 0 and r2.returncode == 0
+    u1 = json.loads(r1.stdout)["user_pub"]
+    st = json.loads(state_legacy.read_text(encoding="utf-8"))
+    st.pop("accounts", None)
+    st["v"] = 1
+    st["sessions"]["sess_leg_0001"]["revoked"] = True
+    st["sessions"]["sess_leg_0001"]["revoked_at"] = st["sessions"]["sess_leg_0001"]["iat"] + 5
+    state_legacy.write_text(json.dumps(st), encoding="utf-8")
+    os.chmod(state_legacy, 0o600)
+
+    r_leg_stale = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_leg_0002",
+        "--out-jwt", str(tmp_path / "fresh-legacy.jwt"), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_legacy),
+    )
+    assert r_leg_stale.returncode == 1
+    assert "stale" in json.loads(r_leg_stale.stdout)["error"]
+    assert not (tmp_path / "fresh-legacy.jwt").exists()
+
+    # Legacy revoked session missing revoked_at fails closed instead of silently dropping history.
+    st["sessions"]["sess_leg_0001"].pop("revoked_at")
+    state_legacy.write_text(json.dumps(st), encoding="utf-8")
+    r_leg_corrupt = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_leg_0002",
+        "--out-jwt", str(tmp_path / "fresh-legacy2.jwt"), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_legacy),
+    )
+    assert r_leg_corrupt.returncode == 1
+    assert "cannot safely recover" in json.loads(r_leg_corrupt.stdout)["error"]
+
+    # 2. Unmaterialized pending mint recovers cleanly on retry without needing operator revocation.
+    state_rec = tmp_path / "rec.json"
+    c_pend = tmp_path / "never_written.creds"
+    state_rec.write_text(
+        json.dumps({
+            "v": 2,
+            "accounts": {},
+            "sessions": {
+                "sess_pend_0001": {
+                    "session_id": "sess_pend_0001",
+                    "user_pub": u1,
+                    "account_pub": init["cloud_account_pub"],
+                    "iat": 1796565600,
+                    "exp": 1796580000,
+                    "creds_path": str(c_pend),
+                    "revoked": False,
+                    "status": "pending",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(state_rec, 0o600)
+    r_retry = _run(
+        "mint", "--session-id", "sess_pend_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(c_pend), "--seed-file", str(seed_file), "--state-file", str(state_rec),
+    )
+    assert r_retry.returncode == 0, r_retry.stdout
+    assert c_pend.is_file()
+
+    # 3. Pending write-ahead revocation reconciles cleanly when re-run for the pending user.
+    rev_out = tmp_path / "recovered-rev.jwt"
+    r_rev_ok = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_pend_0001",
+        "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_rec),
+    )
+    assert r_rev_ok.returncode == 0
+    saved_jwt = rev_out.read_text(encoding="utf-8").strip()
+    rev_out.unlink()
+    st_rec = json.loads(state_rec.read_text(encoding="utf-8"))
+    st_rec["accounts"][init["cloud_account_pub"]]["pending_jwt"] = saved_jwt
+    state_rec.write_text(json.dumps(st_rec), encoding="utf-8")
+    os.chmod(state_rec, 0o600)
+
+    r_rec_rev = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_pend_0001",
+        "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_rec),
+    )
+    assert r_rec_rev.returncode == 0, r_rec_rev.stdout
+    assert json.loads(r_rec_rev.stdout).get("recovered_pending") is True
+    assert rev_out.read_text(encoding="utf-8").strip() == saved_jwt
+    assert "pending_jwt" not in json.loads(state_rec.read_text(encoding="utf-8"))["accounts"][init["cloud_account_pub"]]
+
+    # 4. State capacity cap refuses writes before overflowing the read limit (512 KiB).
+    state_big = tmp_path / "big.json"
+    huge_payload = {"v": 2, "accounts": {}, "sessions": {}, "pad": "x" * (497 * 1024)}
+    state_big.write_text(json.dumps(huge_payload), encoding="utf-8")
+    os.chmod(state_big, 0o600)
+    c_big = tmp_path / "big.creds"
+    r_big = _run(
+        "mint", "--session-id", "sess_big_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(c_big), "--seed-file", str(seed_file), "--state-file", str(state_big),
+    )
+    assert r_big.returncode == 1
+    assert "capacity cap" in json.loads(r_big.stdout)["error"]
+    assert not c_big.exists()

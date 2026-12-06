@@ -46,6 +46,8 @@ CREDS_CLI_JS = REPO_ROOT / "lib" / "ade-cloud" / "creds-cli.js"
 MIN_NODE_MAJOR = 22
 NODE_TIMEOUT_SEC = 30
 MAX_FILE_BYTES = 512 * 1024
+MAX_STATE_BYTES = MAX_FILE_BYTES - 16384  # hard write ceiling strictly below read cap
+PRUNE_EXPIRED_GRACE_SEC = 86400           # prune sessions expired >24h ago while preserving live revocations
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 NKEY_PUB_RE = re.compile(r"^[OAU][A-Z2-7]{55}$")
@@ -259,8 +261,9 @@ def _read_regular_file(path: Path, label: str, *, require_private_0600: bool = F
 
 
 def _dir_file_key(dir_fd: int, name: str) -> tuple[int, int, str]:
+    """Directory+name identity using case-folded basenames to catch macOS case-insensitive aliases."""
     st = os.fstat(dir_fd)
-    return (st.st_dev, st.st_ino, name)
+    return (st.st_dev, st.st_ino, name.casefold())
 
 
 def _write_in_dir_fd(
@@ -426,7 +429,7 @@ def _run_node_bridge(
 def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
     raw = _read_regular_in_dir(parent_fd, state_name, "state file", require_private_0600=True)
     if raw is None:
-        return {"v": 1, "sessions": {}, "accounts": {}}
+        return {"v": 2, "sessions": {}, "accounts": {}}
     try:
         parsed = json.loads(raw)
     except ValueError as exc:
@@ -434,39 +437,76 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
     if not isinstance(parsed, dict) or not isinstance(parsed.get("sessions"), dict):
         raise CredsError("state file schema invalid", EXIT_FAIL)
     if "accounts" not in parsed:
-        parsed["accounts"] = {}
+        # Upgrade legacy v1 state without dropping prior revocations; fail closed if unrecoverable.
+        reconstructed: dict[str, dict[str, Any]] = {}
+        for sid, rec in parsed["sessions"].items():
+            if not isinstance(rec, dict):
+                raise CredsError(f"legacy state session entry malformed: {sid}", EXIT_FAIL)
+            if rec.get("prior_user_pubs"):
+                raise CredsError(
+                    "legacy state file has prior_user_pubs without authoritative accounts history; "
+                    "cannot safely recover revocation baseline",
+                    EXIT_FAIL,
+                )
+            if rec.get("revoked"):
+                acct = rec.get("account_pub")
+                upub = rec.get("user_pub")
+                rts = rec.get("revoked_at")
+                if not (isinstance(acct, str) and isinstance(upub, str) and isinstance(rts, int) and rts > 0):
+                    raise CredsError(
+                        f"legacy state file has revoked session {sid!r} missing account_pub/user_pub/revoked_at; "
+                        "cannot safely recover revocation baseline",
+                        EXIT_FAIL,
+                    )
+                acc_entry = reconstructed.setdefault(acct, {"last_iat": 0, "revocations": {}})
+                acc_entry["revocations"][upub] = max(acc_entry["revocations"].get(upub, 0), rts)
+        parsed["accounts"] = reconstructed
+        parsed["v"] = 2
     elif not isinstance(parsed["accounts"], dict):
         raise CredsError("state file accounts map invalid", EXIT_FAIL)
     return parsed
 
 
+def _prune_and_encode_state(state: dict[str, Any]) -> str:
+    """Prune expired completed sessions while preserving all live revocations, and enforce MAX_STATE_BYTES."""
+    import time
+    cutoff = int(time.time()) - PRUNE_EXPIRED_GRACE_SEC
+    sessions = state.get("sessions")
+    if isinstance(sessions, dict):
+        expired_keys = [
+            sid
+            for sid, rec in sessions.items()
+            if isinstance(rec, dict)
+            and isinstance(rec.get("exp"), int)
+            and rec["exp"] < cutoff
+            and rec.get("status") != "pending"
+        ]
+        for sid in expired_keys:
+            sessions.pop(sid, None)
+    encoded = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_STATE_BYTES:
+        raise CredsError(
+            f"session state exceeds {MAX_STATE_BYTES} byte capacity cap; archive expired revocations before continuing",
+            EXIT_FAIL,
+        )
+    return encoded
+
+
 def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
     out_dir = a.out_dir
-    priv_dir = out_dir / "private"
-    pub_dir = out_dir / "public"
-    priv_names = (
-        "operator.nk",
-        "sys-account.nk",
-        "bridge-account.nk",
-        "cloud-account.nk",
-        "cloud-signing.nk",
-        "sys-admin.creds",
-        "mac-intake.creds",
-    )
-    pub_names = ("operator.jwt", "sys.jwt", "bridge.jwt", "cloud.jwt", "resolver_preload.json")
-
-    priv_fd, abs_priv = _open_trusted_dir_fd(priv_dir, "private dir", create=True, mode=0o700)
+    out_fd, abs_out = _open_trusted_dir_fd(out_dir, "--out-dir", create=True, mode=0o755)
+    stage_name = f".ade-init-{secrets.token_hex(6)}"
+    stage_fd = -1
+    priv_fd = -1
     pub_fd = -1
-    created: list[tuple[int, str]] = []
+    priv_published = False
     try:
-        pub_fd, abs_pub = _open_trusted_dir_fd(pub_dir, "public dir", create=True, mode=0o755)
-        for fd_dir, names, label in ((priv_fd, priv_names, "private"), (pub_fd, pub_names, "public")):
-            for name in names:
-                try:
-                    os.lstat(name, dir_fd=fd_dir)
-                    raise CredsError(f"refusing to overwrite existing hierarchy file: {label}/{name}")
-                except FileNotFoundError:
-                    pass
+        for sub in ("private", "public"):
+            try:
+                os.lstat(sub, dir_fd=out_fd)
+                raise CredsError(f"refusing to overwrite existing hierarchy directory: {abs_out / sub}")
+            except FileNotFoundError:
+                pass
 
         res, sec = _run_node_bridge("init-hierarchy", {}, expect_secret_channel=True)
         assert sec is not None
@@ -489,15 +529,36 @@ def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
             "resolver_preload.json": json.dumps(pub["resolver_preload"], indent=2, sort_keys=True) + "\n",
         }
 
-        written_priv: list[str] = []
-        for name, body in priv_files.items():
-            _write_in_dir_fd(priv_fd, name, body, f"private/{name}", mode=0o600, exclusive=True, created_log=created)
-            written_priv.append(str(abs_priv / name))
-        written_pub: list[str] = []
-        for name, body in pub_files.items():
-            _write_in_dir_fd(pub_fd, name, body, f"public/{name}", mode=0o644, exclusive=True, created_log=created)
-            written_pub.append(str(abs_pub / name))
+        # Stage entire hierarchy inside private temp dir so an interrupt or crash never leaves
+        # a partial private/ or public/ directory blocking retries.
+        os.mkdir(stage_name, 0o700, dir_fd=out_fd)
+        stage_fd = os.open(stage_name, _DIR_OPEN_FLAGS, dir_fd=out_fd)
+        os.mkdir("private", 0o700, dir_fd=stage_fd)
+        os.mkdir("public", 0o755, dir_fd=stage_fd)
+        priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=stage_fd)
+        pub_fd = os.open("public", _DIR_OPEN_FLAGS, dir_fd=stage_fd)
 
+        for name, body in priv_files.items():
+            _write_in_dir_fd(priv_fd, name, body, f"private/{name}", mode=0o600, exclusive=True)
+        for name, body in pub_files.items():
+            _write_in_dir_fd(pub_fd, name, body, f"public/{name}", mode=0o644, exclusive=True)
+
+        os.close(priv_fd)
+        priv_fd = -1
+        os.close(pub_fd)
+        pub_fd = -1
+
+        os.rename("private", "private", src_dir_fd=stage_fd, dst_dir_fd=out_fd)
+        priv_published = True
+        os.rename("public", "public", src_dir_fd=stage_fd, dst_dir_fd=out_fd)
+        priv_published = False  # both directories committed
+
+        os.close(stage_fd)
+        stage_fd = -1
+        os.rmdir(stage_name, dir_fd=out_fd)
+
+        written_priv = [str(abs_out / "private" / name) for name in priv_files]
+        written_pub = [str(abs_out / "public" / name) for name in pub_files]
         return {
             "ok": True,
             "action": "init-hierarchy",
@@ -512,17 +573,50 @@ def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
             "public_files": written_pub,
         }
     except BaseException:
-        # Transactional rollback: remove every file created by this invocation so retry stays clean.
-        for fd_dir, name in reversed(created):
+        if priv_fd >= 0:
+            os.close(priv_fd)
+            priv_fd = -1
+        if pub_fd >= 0:
+            os.close(pub_fd)
+            pub_fd = -1
+        if priv_published and stage_fd >= 0:
             try:
-                os.unlink(name, dir_fd=fd_dir)
+                os.rename("private", "private", src_dir_fd=out_fd, dst_dir_fd=stage_fd)
+            except OSError:
+                pass
+        if stage_fd >= 0:
+            for sub in ("private", "public"):
+                try:
+                    sub_fd = os.open(sub, _DIR_OPEN_FLAGS, dir_fd=stage_fd)
+                except OSError:
+                    continue
+                try:
+                    for entry in os.listdir(sub_fd):
+                        try:
+                            os.unlink(entry, dir_fd=sub_fd)
+                        except OSError:
+                            pass
+                finally:
+                    os.close(sub_fd)
+                try:
+                    os.rmdir(sub, dir_fd=stage_fd)
+                except OSError:
+                    pass
+            os.close(stage_fd)
+            stage_fd = -1
+            try:
+                os.rmdir(stage_name, dir_fd=out_fd)
             except OSError:
                 pass
         raise
     finally:
+        if priv_fd >= 0:
+            os.close(priv_fd)
         if pub_fd >= 0:
             os.close(pub_fd)
-        os.close(priv_fd)
+        if stage_fd >= 0:
+            os.close(stage_fd)
+        os.close(out_fd)
 
 
 def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
@@ -562,10 +656,41 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         state = _load_state_locked(state_dir_fd, state_path.name)
         existing = state["sessions"].get(a.session_id)
         if isinstance(existing, dict) and not existing.get("revoked", False):
-            raise CredsError(
-                f"active credential already exists for session_id {a.session_id!r} "
-                "(revoke it before minting another)"
-            )
+            # Reconcile an interrupted pending mint: if its recorded creds_path was never created
+            # on disk, allow clean recovery without needing an operator-key revocation.
+            if existing.get("status") == "pending" and isinstance(existing.get("creds_path"), str):
+                prev_creds = Path(existing["creds_path"])
+                materialized = True
+                try:
+                    pfd, _ = _open_trusted_dir_fd(prev_creds.parent, "pending creds parent", create=False)
+                    try:
+                        os.lstat(prev_creds.name, dir_fd=pfd)
+                    except FileNotFoundError:
+                        materialized = False
+                    finally:
+                        os.close(pfd)
+                except CredsError as exc:
+                    if "missing:" in str(exc):
+                        materialized = False
+                    else:
+                        raise
+                if not materialized:
+                    existing = None
+                else:
+                    existing["status"] = "active"
+                    _write_in_dir_fd(
+                        state_dir_fd,
+                        state_path.name,
+                        _prune_and_encode_state(state),
+                        "state file",
+                        mode=0o600,
+                        exclusive=False,
+                    )
+            if isinstance(existing, dict) and not existing.get("revoked", False):
+                raise CredsError(
+                    f"active credential already exists for session_id {a.session_id!r} "
+                    "(revoke it before minting another)"
+                )
 
         try:
             os.lstat(a.creds_out.name, dir_fd=creds_dir_fd)
@@ -579,8 +704,8 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         res, sec = _run_node_bridge("mint-user", req, signing_seed=seed, expect_secret_channel=True)
         assert sec is not None
 
-        # Persist state BEFORE publishing .creds on disk so no crash or interrupt can ever
-        # produce an untracked credential on disk or delete a tracked credential.
+        # Persist state BEFORE publishing .creds on disk (enforcing MAX_STATE_BYTES first) so
+        # no crash or interrupt can ever produce an untracked credential or overflow the registry.
         prior_users: list[str] = []
         if isinstance(existing, dict):
             prev = existing.get("prior_user_pubs")
@@ -588,6 +713,7 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
                 prior_users.extend(str(x) for x in prev)
             if isinstance(existing.get("user_pub"), str):
                 prior_users.append(existing["user_pub"])
+        creds_abs_str = str(abs_creds_parent / a.creds_out.name)
         state["sessions"][a.session_id] = {
             "session_id": a.session_id,
             "user_pub": res["user_pub"],
@@ -597,13 +723,15 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
             "jti": res["jti"],
             "iat": res["iat"],
             "exp": res["exp"],
+            "creds_path": creds_abs_str,
             "revoked": False,
             "status": "pending",
         }
+        pending_encoded = _prune_and_encode_state(state)
         _write_in_dir_fd(
             state_dir_fd,
             state_path.name,
-            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            pending_encoded,
             "state file",
             mode=0o600,
             exclusive=False,
@@ -615,7 +743,7 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         _write_in_dir_fd(
             state_dir_fd,
             state_path.name,
-            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            _prune_and_encode_state(state),
             "state file",
             mode=0o600,
             exclusive=False,
@@ -767,15 +895,58 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
         # authoritative per-account revocation history independent of output filename.
         in_parts = acct_jwt.strip().split(".")
         auth_account_state = None
+        peek_sub = None
         if len(in_parts) == 3:
             import base64
             try:
                 seg = in_parts[1] + "=" * ((4 - len(in_parts[1]) % 4) % 4)
-                peek_sub = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("sub")
-                if isinstance(peek_sub, str):
+                val = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8")).get("sub")
+                if isinstance(val, str):
+                    peek_sub = val
                     auth_account_state = state["accounts"].get(peek_sub)
             except (ValueError, UnicodeDecodeError):
                 pass
+
+        # Reconcile any interrupted write-ahead pending_jwt before starting a new revocation.
+        if isinstance(auth_account_state, dict) and isinstance(auth_account_state.get("pending_jwt"), str):
+            pending_revs = auth_account_state.get("revocations") or {}
+            if expected_account_pub is not None and peek_sub != expected_account_pub:
+                raise CredsError("account JWT subject does not match tracked user account", EXIT_FAIL)
+            if user_pub in pending_revs and isinstance(peek_sub, str):
+                _write_in_dir_fd(
+                    out_dir_fd,
+                    a.out_jwt.name,
+                    auth_account_state["pending_jwt"] + "\n",
+                    "--out-jwt",
+                    mode=0o644,
+                    exclusive=False,
+                )
+                auth_account_state.pop("pending_jwt", None)
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    state_path.name,
+                    _prune_and_encode_state(state),
+                    "state file",
+                    mode=0o600,
+                    exclusive=False,
+                )
+                return {
+                    "ok": True,
+                    "action": "revoke",
+                    "recovered_pending": True,
+                    "account_pub": peek_sub,
+                    "revoked_user_pub": user_pub,
+                    "revoked_at": pending_revs[user_pub],
+                    "iat": auth_account_state.get("last_iat"),
+                    "revocation_count": len(pending_revs),
+                    "claims_update_subject": "$SYS.REQ.CLAIMS.UPDATE",
+                    "out_jwt_path": str(abs_out_parent / a.out_jwt.name),
+                }
+            raise CredsError(
+                "authoritative account state has an unpublished pending revocation; "
+                "re-run revoke for the pending user to finish publishing before revoking another",
+                EXIT_FAIL,
+            )
 
         req: dict[str, Any] = {
             "account_jwt": acct_jwt,
@@ -793,6 +964,29 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
 
         res, _ = _run_node_bridge("revoke-user", req, signing_seed=op_seed)
 
+        # Write-ahead commit: persist authoritative per-account revocation history (and pending
+        # public account JWT for crash recovery) BEFORE exposing --out-jwt on disk, enforcing
+        # MAX_STATE_BYTES before either artifact is modified.
+        acct_pub = res["account_pub"]
+        state["accounts"][acct_pub] = {
+            "last_iat": res["iat"],
+            "revocations": res["all_revocations"],
+            "pending_jwt": res["account_jwt"],
+        }
+        for rec in state["sessions"].values():
+            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
+                rec["revoked"] = True
+                rec["revoked_at"] = res["revoked_at"]
+        state_payload_pending = _prune_and_encode_state(state)
+        _write_in_dir_fd(
+            state_dir_fd,
+            state_path.name,
+            state_payload_pending,
+            "state file",
+            mode=0o600,
+            exclusive=False,
+        )
+
         _write_in_dir_fd(
             out_dir_fd,
             a.out_jwt.name,
@@ -802,19 +996,12 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             exclusive=False,
         )
 
-        # Always commit authoritative per-account revocation history + matching session revocation status.
-        state["accounts"][res["account_pub"]] = {
-            "last_iat": res["iat"],
-            "revocations": res["all_revocations"],
-        }
-        for rec in state["sessions"].values():
-            if isinstance(rec, dict) and rec.get("user_pub") == user_pub:
-                rec["revoked"] = True
-                rec["revoked_at"] = res["revoked_at"]
+        # Clear pending_jwt once --out-jwt has been durably published.
+        state["accounts"][acct_pub].pop("pending_jwt", None)
         _write_in_dir_fd(
             state_dir_fd,
             state_path.name,
-            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            _prune_and_encode_state(state),
             "state file",
             mode=0o600,
             exclusive=False,
