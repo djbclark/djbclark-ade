@@ -877,8 +877,9 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
         assert "policy conflict" in json.loads(r_eq.stdout)["error"]
         assert not eq_out.exists()
 
-        # Capacity refusal during rebase drops obsolete pending_revoke and writes cryptographic
-        # superseded_tombstone binding the exact superseding revocations SHA-256 so history cannot regress.
+        # Capacity refusal during rebase preserves the authenticated rebased JWT in a 0600 sidecar
+        # file outside the 512 KiB registry cap so history cannot regress AND recovery succeeds once
+        # space is freed — even when retrying with the OLDER baseline input!
         cap_out = tmp_path / "cap_out.jwt"
         cap_state = tmp_path / "cap_state.json"
         base_cap_obj = {
@@ -899,8 +900,6 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
             "sessions": {},
             "pad": "",
         }
-        # Pad right up to MAX_STATE_BYTES - 40 bytes so adding u_iso + larger rebased JWT overflows cap,
-        # while dropping the multi-KB pending_revoke JWT for the compact tombstone succeeds cleanly.
         base_len = len(json.dumps(base_cap_obj, indent=2, sort_keys=True).encode("utf-8"))
         base_cap_obj["pad"] = "x" * max(0, (512 * 1024 - 16384) - base_len - 40)
         cap_state.write_text(json.dumps(base_cap_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -914,38 +913,32 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
         assert r_cap.returncode == 1
         assert "capacity cap" in json.loads(r_cap.stdout)["error"]
         assert not cap_out.exists()
-        tomb_st = json.loads(cap_state.read_text(encoding="utf-8"))
-        acct_t = tomb_st["accounts"][init["cloud_account_pub"]]
-        assert "pending_revoke" not in acct_t
-        assert "superseded_tombstone" in acct_t
-        assert len(acct_t["superseded_tombstone"]["required_revocations_sha256"]) == 64
+        sidecar_path = tmp_path / f".{cap_state.name}.{init['cloud_account_pub']}.recovery.jwt"
+        assert sidecar_path.is_file() and stat.S_IMODE(sidecar_path.stat().st_mode) == 0o600
 
-        # After freeing pad space, a high-iat claim missing u_iso is STILL rejected by the tombstone digest!
-        tomb_st.pop("pad", None)
-        cap_state.write_text(json.dumps(tomb_st), encoding="utf-8")
+        # Free space in state file, then retry with the OLDER baseline cloud.jwt (which lacks BOTH u_pr and u_iso):
+        # the authenticated recovery sidecar MUST prevent rollback to obsolete pending_revoke, preserve BOTH
+        # u_pr and u_iso plus the newer conn=16 policy, publish cap_out, clear pending_revoke, and unlink sidecar!
+        freed_st = json.loads(cap_state.read_text(encoding="utf-8"))
+        freed_st.pop("pad", None)
+        cap_state.write_text(json.dumps(freed_st), encoding="utf-8")
         os.chmod(cap_state, 0o600)
-        hi_reduced = json.loads(json.dumps(newer_pend_claims))
-        hi_reduced["iat"] = acct_t["superseded_tombstone"]["min_iat"] + 50
-        sign_hi = (
-            "import { encodeJwt } from './lib/ade-cloud/nkeys.js';"
-            f"const c = {json.dumps(hi_reduced)};"
-            "process.stdout.write(encodeJwt(c, process.env.TEST_OP_SEED, 'operator').jwt);"
-        )
-        hi_jwt = subprocess.check_output(
-            [node, "--input-type=module", "-e", sign_hi],
-            cwd=str(REPO),
-            env={**os.environ, "TEST_OP_SEED": op_seed},
-            text=True,
-        )
-        hi_f = tmp_path / "hi_reduced.jwt"
-        hi_f.write_text(hi_jwt + "\n", encoding="utf-8")
-        r_hi_rej = _run(
-            "revoke", "--account-jwt-file", str(hi_f), "--user-pub", u_pr,
+
+        r_recover = _run(
+            "revoke", "--account-jwt-file", str(cloud_jwt_in), "--user-pub", u_pr,
             "--out-jwt", str(cap_out), "--operator-pub", init["operator_pub"],
             "--seed-file", str(op_seed_file), "--state-file", str(cap_state),
         )
-        assert r_hi_rej.returncode == 1
-        assert "superseded_tombstone" in json.loads(r_hi_rej.stdout)["error"]
+        assert r_recover.returncode == 0, r_recover.stdout
+        rec_meta = json.loads(r_recover.stdout)
+        assert rec_meta.get("recovered_pending") is True and rec_meta.get("rebased") is True
+        rec_claims = _decode_jwt_claims(cap_out.read_text(encoding="utf-8"))
+        assert rec_claims["nats"]["limits"]["conn"] == 16
+        assert u_pr in rec_claims["nats"]["revocations"] and u_iso in rec_claims["nats"]["revocations"]
+        final_cap_st = json.loads(cap_state.read_text(encoding="utf-8"))
+        assert "pending_revoke" not in final_cap_st["accounts"][init["cloud_account_pub"]]
+        assert u_iso in final_cap_st["accounts"][init["cloud_account_pub"]]["revocations"]
+        assert not sidecar_path.exists()
 
     # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
     state_r4 = tmp_path / "r4_pending_jwt.json"

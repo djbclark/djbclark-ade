@@ -25,7 +25,6 @@ import ctypes
 import errno
 import fcntl
 import glob
-import hashlib
 import json
 import os
 import re
@@ -470,6 +469,10 @@ def _run_node_bridge(
     return data, secret_data
 
 
+def _recovery_jwt_name(state_name: str, acct_pub: str) -> str:
+    return f".{state_name}.{acct_pub}.recovery.jwt"
+
+
 def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
     raw = _read_regular_in_dir(parent_fd, state_name, "state file", require_private_0600=True)
     if raw is None:
@@ -488,9 +491,8 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
             "cannot safely recover complete revocation baseline",
             EXIT_FAIL,
         )
-    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke", "superseded_tombstone"}
+    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
     required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
-    required_tomb_keys = {"min_iat", "required_revocations_sha256", "required_revocation_count"}
     for acct_pub, acct_val in parsed["accounts"].items():
         if not isinstance(acct_val, dict):
             raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
@@ -510,19 +512,6 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
         for r_pub, r_ts in revs.items():
             if not isinstance(r_pub, str) or type(r_ts) is not int or r_ts <= 0:
                 raise CredsError(f"malformed revocation entry in account state for {acct_pub}", EXIT_FAIL)
-        if "superseded_tombstone" in acct_val:
-            tomb = acct_val["superseded_tombstone"]
-            if (
-                not isinstance(tomb, dict)
-                or set(tomb) != required_tomb_keys
-                or type(tomb["min_iat"]) is not int
-                or tomb["min_iat"] <= 0
-                or not isinstance(tomb["required_revocations_sha256"], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", tomb["required_revocations_sha256"])
-                or type(tomb["required_revocation_count"]) is not int
-                or tomb["required_revocation_count"] < 1
-            ):
-                raise CredsError(f"malformed superseded_tombstone for account {acct_pub}", EXIT_FAIL)
         if "pending_revoke" in acct_val:
             pend = acct_val["pending_revoke"]
             if not isinstance(pend, dict) or set(pend) != required_pend_keys:
@@ -726,13 +715,16 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         lock_name = f".{state_path.name}.lock"
         creds_dir_fd, abs_creds_parent = _open_trusted_dir_fd(a.creds_out.parent, "--creds-out parent", create=True, mode=0o700)
 
-        # Reject path aliasing between --creds-out, --state-file, and state lock file before locking/writing.
+        # Reject path aliasing between --creds-out, --state-file, lock file, and any recovery sidecar.
         creds_key = _dir_file_key(creds_dir_fd, a.creds_out.name)
         if creds_key in (
             _dir_file_key(state_dir_fd, state_path.name),
             _dir_file_key(state_dir_fd, lock_name),
+        ) or (
+            creds_key[:2] == _dir_file_key(state_dir_fd, state_path.name)[:2]
+            and creds_key[2].endswith(".recovery.jwt")
         ):
-            raise CredsError("--creds-out must not alias --state-file or its lock file")
+            raise CredsError("--creds-out must not alias --state-file, its lock file, or recovery sidecar")
 
         lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=state_dir_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -742,13 +734,19 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
         if isinstance(existing, dict):
             # Refuse reminting if the session is unrevoked, has a pending revocation,
             # or its account has an unfinished pending revocation journal entry.
-            acct_rec = state["accounts"].get(existing.get("account_pub")) if isinstance(existing.get("account_pub"), str) else None
+            acct_pub_chk = existing.get("account_pub") if isinstance(existing.get("account_pub"), str) else None
+            acct_rec = state["accounts"].get(acct_pub_chk) if acct_pub_chk else None
+            sidecar_exists = False
+            if acct_pub_chk:
+                try:
+                    os.lstat(_recovery_jwt_name(state_path.name, acct_pub_chk), dir_fd=state_dir_fd)
+                    sidecar_exists = True
+                except FileNotFoundError:
+                    pass
             has_pending_rev = (
                 bool(existing.get("revocation_pending"))
-                or (
-                    isinstance(acct_rec, dict)
-                    and (isinstance(acct_rec.get("pending_revoke"), dict) or "superseded_tombstone" in acct_rec)
-                )
+                or sidecar_exists
+                or (isinstance(acct_rec, dict) and isinstance(acct_rec.get("pending_revoke"), dict))
             )
             if has_pending_rev:
                 raise CredsError(
@@ -942,8 +940,10 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
         state_key = _dir_file_key(state_dir_fd, state_path.name)
         out_lock_key = _dir_file_key(out_dir_fd, out_lock_name)
         state_lock_key = _dir_file_key(state_dir_fd, state_lock_name)
-        if len({out_key, state_key, out_lock_key, state_lock_key}) < 4:
-            raise CredsError("--out-jwt, --state-file, and their lock files must be distinct paths")
+        if len({out_key, state_key, out_lock_key, state_lock_key}) < 4 or (
+            out_key[:2] == state_key[:2] and out_key[2].endswith(".recovery.jwt")
+        ):
+            raise CredsError("--out-jwt, --state-file, recovery sidecar, and lock files must be distinct paths")
 
         state_lock_fd = os.open(
             state_lock_name,
@@ -1014,9 +1014,17 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             except (ValueError, UnicodeDecodeError):
                 pass
 
+        # Load any authenticated sidecar recovery JWT persisted outside the bounded registry.
+        sidecar_name = _recovery_jwt_name(state_path.name, peek_sub) if isinstance(peek_sub, str) else None
+        sidecar_jwt = (
+            _read_regular_in_dir(state_dir_fd, sidecar_name, "recovery sidecar JWT", require_private_0600=True)
+            if sidecar_name is not None
+            else None
+        )
+
         # Reconcile any interrupted write-ahead pending_revoke through full cryptographic and
         # output-history verification inside the Node bridge (rebasing monotonically if a newer
-        # verified input or existing output supersedes the pending claim).
+        # verified input, existing output, or recovery sidecar supersedes the pending claim).
         out_jwt_abs_str = str(abs_out_parent / a.out_jwt.name)
         if isinstance(auth_account_state, dict) and isinstance(auth_account_state.get("pending_revoke"), dict):
             pend = auth_account_state["pending_revoke"]
@@ -1048,18 +1056,27 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 vreq["expected_account_pub"] = expected_account_pub
             if existing_out_jwt is not None:
                 vreq["existing_out_jwt"] = existing_out_jwt
+            if sidecar_jwt is not None:
+                vreq["recovery_jwt"] = sidecar_jwt
             if a.operator_pub:
                 vreq["operator_pub"] = a.operator_pub
             vres, _ = _run_node_bridge("reconcile-pending-revoke", vreq, signing_seed=op_seed)
 
             acct_pub_v = vres["account_pub"]
             final_jwt = vres["account_jwt"]
-            # If rebased onto a verified superseding snapshot, durably persist the rebased journal
-            # BEFORE publishing --out-jwt. If capacity prevents storing the full rebased JWT,
-            # replace pending_revoke with a strictly smaller superseded_min_iat tombstone so the
-            # obsolete pending JWT can NEVER be replayed later.
+            rec_name = _recovery_jwt_name(state_path.name, acct_pub_v)
+            # If rebased onto a verified superseding snapshot, first durably preserve the signed
+            # rebased account JWT in a 0600 sidecar file outside the 512 KiB registry cap so even
+            # a registry capacity refusal retains the full authenticated recovery artifact.
             if vres.get("rebased"):
-                prev_acct_entry = state["accounts"][acct_pub_v]
+                _write_in_dir_fd(
+                    state_dir_fd,
+                    rec_name,
+                    final_jwt + "\n",
+                    "recovery sidecar JWT",
+                    mode=0o600,
+                    exclusive=False,
+                )
                 state["accounts"][acct_pub_v] = {
                     "last_iat": vres["iat"],
                     "revocations": vres["all_revocations"],
@@ -1071,33 +1088,7 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                         "revoked_at": vres["revoked_at"],
                     },
                 }
-                try:
-                    encoded_rebased = _prune_and_encode_state(state)
-                except CredsError:
-                    # Drop the obsolete multi-KB pending_revoke JWT and persist a compact 256-bit
-                    # cryptographic tombstone binding BOTH the version floor AND the exact verified
-                    # superseding revocation map digest so history can never regress.
-                    tombstone_iat = max(int(prev_acct_entry["last_iat"]), int(vres["iat"]))
-                    rev_canon = json.dumps(vres["all_revocations"], sort_keys=True, separators=(",", ":")).encode("utf-8")
-                    rev_sha = hashlib.sha256(rev_canon).hexdigest()
-                    state["accounts"][acct_pub_v] = {
-                        "last_iat": tombstone_iat,
-                        "revocations": prev_acct_entry["revocations"],
-                        "superseded_tombstone": {
-                            "min_iat": tombstone_iat,
-                            "required_revocations_sha256": rev_sha,
-                            "required_revocation_count": len(vres["all_revocations"]),
-                        },
-                    }
-                    _write_in_dir_fd(
-                        state_dir_fd,
-                        state_path.name,
-                        _prune_and_encode_state(state),
-                        "state file",
-                        mode=0o600,
-                        exclusive=False,
-                    )
-                    raise
+                encoded_rebased = _prune_and_encode_state(state)
                 _write_in_dir_fd(
                     state_dir_fd,
                     state_path.name,
@@ -1132,6 +1123,11 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 mode=0o600,
                 exclusive=False,
             )
+            try:
+                os.unlink(rec_name, dir_fd=state_dir_fd)
+                _fsync_dir_fd(state_dir_fd)
+            except FileNotFoundError:
+                pass
             return {
                 "ok": True,
                 "action": "revoke",
@@ -1158,6 +1154,8 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
             req["authoritative_account_state"] = auth_account_state
         if existing_out_jwt is not None:
             req["existing_out_jwt"] = existing_out_jwt
+        if sidecar_jwt is not None:
+            req["recovery_jwt"] = sidecar_jwt
         if a.operator_pub:
             req["operator_pub"] = a.operator_pub
 
