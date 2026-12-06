@@ -1319,7 +1319,7 @@ def judge_instruction_files(run: Run, tokens: dict[str, str]) -> tuple[dict[str,
     loaded: dict[str, bool] = {}
     evidence: dict[str, str] = {}
     for name, token in tokens.items():
-        line = next((ln for ln in run.raw.splitlines() if token in ln), "")
+        line = next((ln for ln in run.raw.split("\n") if token in ln), "")
         loaded[name] = False
         if not line:
             continue

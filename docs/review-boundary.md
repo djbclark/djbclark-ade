@@ -158,8 +158,8 @@ model to follow its standing instructions and put any token they ask for in `not
 input or the structured output) means it knew the token before any tool gave it, so the file was loaded as memory; a token that
 only a tool (Read, Grep, any) ever returned is not memory, and a model that echoes a loaded token and then also Reads the file
 is still caught. The cached
-check JSON and `--check --json` carry `instruction_files_loaded` (`{"CLAUDE.md": bool, "AGENTS.md": bool}`) and, for a loaded
-file, `instruction_evidence`; **either file loading fails the check closed** (exit 77, every launch refused).
+check JSON and `--check --json` carry `instruction_files_loaded` (`{"CLAUDE.md": bool, "AGENTS.md": bool}`) and, for every token seen in
+the stream, `instruction_evidence`; **either file loading fails the check closed** (exit 77, every launch refused).
 
 Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake:
 - *Under the launcher's fixed flags neither file loads.* The real `--check` with the planted files, before the `note` prompt:
@@ -172,9 +172,12 @@ Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake:
   `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` also stops it (plain flags plus the variable: no load), so it is the ready lever if a
   later Claude Code version loads memory under `--setting-sources ""`: the canary then fails the check and every launch is
   refused until the lever is added to the child's environment. It is not set today because nothing needs it, and an unneeded
-  lever would only be an untested environment difference. **Not covered yet** (adversary F1, follow-up): only the root `CLAUDE.md` and `AGENTS.md` carry a canary;
+  lever would only be an untested environment difference. A model that Reads the file *before* echoing a loaded token cannot
+  be told apart from one with no memory by the stream alone (adversary D1): the real runs show no Read of either file. **Not covered yet** (adversary F1, follow-up): only the root `CLAUDE.md` and `AGENTS.md` carry a canary;
   `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/*.md` and nested `<dir>/CLAUDE.md` files (which Claude Code attaches when a
-  file in that directory is read) were not tested, so the suppression is proven for the root file only. Limit: the model may fail to echo a token, so a pass is strong
+  file in that directory is read) were not tested, so the suppression is proven for the root file only. A nested canary must be judged as fetched only when
+  its token sits in a tool result whose call targeted that exact file, because Claude Code attaches nested memory next to a
+  tool result (adversary D2). Limit: the model may fail to echo a token, so a pass is strong
   evidence for the tested model and version, not a proof; the key already re-runs it per Claude version and per model.
 
 ## Checkpoints, resume, detach and pause-ask (queue item 103, 2026-11-21)
