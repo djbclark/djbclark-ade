@@ -163,7 +163,7 @@ def parse_fragment(text: str, where: str) -> tuple[dict[str, str], str]:
     try:
         end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
     except StopIteration:
-        raise QueueError(["%s: front matter is not closed by `---`" % where])
+        raise QueueError(["%s: front matter is not closed by `---`" % where]) from None
     meta: dict[str, str] = {}
     problems: list[str] = []
     for n, line in enumerate(lines[1:end], 2):
@@ -219,6 +219,8 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
     """Return (header, section texts, items by section), validated. Raises QueueError with every problem."""
     qd = queue_dir(repo)
     problems: list[str] = []
+    if qd.is_symlink() or (repo / "docs").is_symlink():
+        raise QueueError(["%s: a symlink (not followed)" % qd])
     if not qd.is_dir():
         raise QueueError(["%s: no such directory" % qd])
     header_path = qd / "_header.md"
@@ -231,8 +233,8 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
     else:
         problems.append("docs/queue.d/_header.md: missing (or a symlink, which is not followed)")
     for entry in sorted(qd.iterdir()):
-        if entry.name.startswith("."):
-            continue                                   # .DS_Store, editor swap files
+        if entry.name.startswith(".") and not entry.name.endswith(".md"):
+            continue                                   # .DS_Store, editor swap files (a hidden .md is still reported)
         if entry.is_symlink():
             problems.append("docs/queue.d/%s: a symlink (not followed; fragments are regular files)" % entry.name)
         elif entry.is_dir():
@@ -263,7 +265,7 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
         seen: dict[str, str] = {}
         for fp in sorted(sdir.iterdir()):
             rel = "docs/queue.d/%s/%s" % (sec, fp.name)
-            if fp.name == "_section.md" or fp.name.startswith("."):
+            if fp.name == "_section.md" or (fp.name.startswith(".") and not fp.name.endswith(".md")):
                 continue
             if fp.is_symlink() or not fp.is_file() or not fp.name.endswith(".md"):
                 problems.append("%s: not a fragment (a regular .md file; symlinks are not followed)" % rel)
@@ -373,6 +375,9 @@ def cmd_build(repo: Path, check: bool) -> int:
     want = render(header, texts, items)
     target = repo / "docs" / "queue.md"
     have: str | None = None
+    if target.is_symlink():
+        print("ade-queue: %s is a symlink; replace it with a regular file (not followed)" % target, file=sys.stderr)
+        return EXIT_USAGE
     if target.exists():
         try:
             have = read_text(target)
@@ -582,11 +587,11 @@ def default_branch_ids(repo: Path, sec: str) -> list[str]:
     """Item ids of `sec` on the already-fetched default branch (no network); [] when git cannot say."""
     try:
         ref = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, timeout=20, check=False)
         if ref.returncode != 0:
             return []
         out = subprocess.run(["git", "-C", str(repo), "ls-tree", "--name-only", "refs/remotes/origin/HEAD",
-                              "docs/queue.d/%s/" % sec], capture_output=True, text=True, timeout=20)
+                              "docs/queue.d/%s/" % sec], capture_output=True, text=True, timeout=20, check=False)
         if out.returncode != 0:
             return []
         ids = []
@@ -604,7 +609,7 @@ def history_ids(repo: Path, sec: str) -> list[str]:
     A number freed by deleting its fragment is never handed out again, so a dependency on it does not re-block."""
     try:
         out = subprocess.run(["git", "-C", str(repo), "log", "--format=", "--name-only", "--", "docs/queue.d/%s/" % sec],
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
     if out.returncode != 0:
@@ -649,21 +654,21 @@ def cmd_new(repo: Path, text: str, slug: str | None, sec: str) -> int:
     return cmd_build(repo, False)
 
 
-def default_repo() -> str:
+def default_repo() -> str | None:
     """The repository of the current directory (so a worktree's own copy is edited, never the shared checkout the script
-    was launched from), else the checkout this script lives in."""
+    was launched from); None when the current directory is in no git repository."""
     try:
-        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=30, check=False)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
-    return str(Path(__file__).resolve().parent.parent)
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ade-queue", description="docs/queue.md rendered from docs/queue.d/ fragments")
-    ap.add_argument("--repo", default=default_repo(), help="repository root (default: the git repository of the current directory, else this script's checkout)")
+    ap.add_argument("--repo", default=default_repo(), help="repository root (default: the git repository of the current directory; the read-only commands (validate, build --check) fall back to this script's checkout, the writing ones refuse)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="write docs/queue.md from the fragments")
     b.add_argument("--check", action="store_true", help="write nothing; exit 1 when docs/queue.md is stale")
@@ -680,6 +685,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code not in (0, None) else EXIT_OK
+    if a.repo is None:
+        if a.cmd in ("split", "new") or (a.cmd == "build" and not a.check):
+            print("ade-queue: the current directory is in no git repository; give --repo (a writing command never falls back "
+                  "to the checkout this script lives in)", file=sys.stderr)
+            return EXIT_USAGE
+        a.repo = str(Path(__file__).resolve().parent.parent)
     repo = Path(a.repo).resolve()
     if not repo.is_dir():
         print("ade-queue: --repo %s is not a directory" % a.repo, file=sys.stderr)

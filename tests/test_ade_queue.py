@@ -484,11 +484,75 @@ def test_the_generated_file_is_not_left_owner_only(tmp_path):
     assert mode & 0o044, oct(mode)                    # mkstemp's 0600 is not kept
 
 
+def _copied_script(tmp_path):
+    """The tool copied outside any repository, so a regression writes into tmp_path, never into the checkout under test."""
+    d = tmp_path / "tool"
+    d.mkdir()
+    for name in ("ade-queue", "ade_queue.py"):
+        (d / name).write_bytes((BIN / name).read_bytes())
+    (d / "ade-queue").chmod(0o755)
+    return d / "ade-queue"
+
+
 def test_the_default_repo_is_the_current_directorys_not_the_script_checkout(tmp_path):
+    script = _copied_script(tmp_path)
     repo = make_repo(tmp_path / "w", SAMPLE)
     _git(repo, "init", "-q", "-b", "main")
-    r = subprocess.run([sys.executable, "-I", str(SCRIPT), "new", "--text", "**From cwd**"], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-I", str(script), "new", "--text", "**From cwd**"], capture_output=True, text=True,
                        timeout=60, cwd=str(repo))
     assert r.returncode == 0, r.stderr
     assert (repo / "docs" / "queue.d" / "carried" / "11-from-cwd.md").is_file()
     assert (repo / "docs" / "queue.md").is_file()
+
+
+def test_a_writing_command_outside_any_git_repository_refuses_without_repo(tmp_path):
+    script = _copied_script(tmp_path)
+    nowhere = tmp_path / "nowhere"
+    nowhere.mkdir()
+    for args in (["new", "--text", "**X**"], ["build"], ["split"]):
+        r = subprocess.run([sys.executable, "-I", str(script)] + args, capture_output=True, text=True, timeout=60,
+                           cwd=str(nowhere), env={"GIT_CEILING_DIRECTORIES": str(tmp_path), "PATH": "/usr/bin:/bin"})
+        assert r.returncode == 2 and "no git repository" in r.stderr, (args, r.returncode, r.stderr)
+    assert not (nowhere / "docs").exists()
+
+
+def test_a_symlinked_section_text_file_is_refused(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    sp = repo / "docs" / "queue.d" / "carried" / "_section.md"
+    real = tmp_path / "real-section.md"
+    real.write_text("## Carried\n", encoding="utf-8")
+    sp.unlink()
+    sp.symlink_to(real)
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and "_section.md" in r.stderr and "missing" in r.stderr
+
+
+def test_an_existing_generated_file_keeps_its_mode(tmp_path):
+    repo = make_repo(tmp_path, SAMPLE)
+    (repo / "docs" / "queue.md").write_text("old\n", encoding="utf-8")
+    (repo / "docs" / "queue.md").chmod(0o640)
+    assert run("build", repo=repo).returncode == 0
+    assert (repo / "docs" / "queue.md").stat().st_mode & 0o777 == 0o640
+
+
+def test_a_symlinked_generated_file_or_queue_dir_is_refused_and_never_read(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET-LINE-1\n", encoding="utf-8")
+    (repo / "docs" / "queue.md").symlink_to(secret)
+    r = run("build", "--check", repo=repo)
+    assert r.returncode == 2 and "symlink" in r.stderr and "SECRET" not in r.stdout + r.stderr
+    assert secret.read_text(encoding="utf-8") == "SECRET-LINE-1\n"
+    (repo / "docs" / "queue.md").unlink()
+    real = tmp_path / "real-qd"
+    (repo / "docs" / "queue.d").rename(real)
+    (repo / "docs" / "queue.d").symlink_to(real)
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and "symlink" in r.stderr
+
+
+def test_a_hidden_md_fragment_is_reported_not_silently_dropped(tmp_path):
+    repo = make_repo(tmp_path, SAMPLE)
+    (repo / "docs" / "queue.d" / "carried" / ".150-x.md").write_text("---\nid: 150\nstatus: open\n---\n**Hidden**\n", encoding="utf-8")
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and ".150-x.md" in r.stderr

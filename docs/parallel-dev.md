@@ -117,7 +117,7 @@ had two items numbered 65, and Done starts with `0a` before `0`. So: the migrati
 that is already in natural order keeps `order` 0; **every** item outside that run gets its own `order` (negative before the
 run, positive after it, numbered by its old position, so a group never collapses into one value and renders reversed); the
 migration PR must show `bin/ade-queue build` reproducing the old `docs/queue.md` with the same sections, items, bodies and
-order (the build's test uses a synthetic old file; the real reproduction is repeatable with `bin/ade-queue split --from <old docs/queue.md>`); the only differences are the generated-file note, one header sentence, the blank line
+order (the build's test uses a synthetic old file; the real reproduction is repeatable with `bin/ade-queue split --from <old docs/queue.md>`); the only differences are the generated-file note, two header sentences, the blank line
 that now separates every pair of items, and the renumbered second 65 (below). The second Carried 65 (the Gemini 4 trial, the newer one)
 becomes `65a`, an id form Done already had (`0a`), and the first keeps `65` because live documents cite it
 (`docs/central-questions-plan.md`); `ade-queue split --suffix-duplicates` does this and says so.
