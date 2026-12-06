@@ -1362,6 +1362,7 @@ class ReplayStore:
         exp_unix: int,
         now_epoch: int,
         skew_sec: int = DEFAULT_SKEW_SEC,
+        extra_sql_hook: Any | None = None,
     ) -> None:
         conn = self._connect()
         try:
@@ -1380,6 +1381,8 @@ class ReplayStore:
                 "DELETE FROM seen_nonces WHERE exp_unix < ? AND recorded_at < ?",
                 (int(now_epoch) - max(int(skew_sec), MAX_SKEW_SEC), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
             )
+            if extra_sql_hook is not None:
+                extra_sql_hook(conn)
             conn.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
             if conn.in_transaction:
@@ -1389,6 +1392,10 @@ class ReplayStore:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise SignError("replay", "replay persist failed") from exc
+        except Exception as exc:  # noqa: BLE001
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise SignError("replay", f"atomic post-verify persist failed: {exc}") from exc
         finally:
             conn.close()
 
@@ -1568,6 +1575,7 @@ def verify_message(
     now_epoch: int | None = None,
     skew_sec: int = DEFAULT_SKEW_SEC,
     include_payload: bool = True,
+    extra_sql_hook: Any | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     audit_path = audit_log or default_audit_log()
@@ -1763,8 +1771,33 @@ def verify_message(
         return fail("key", "signing key expired before commit")
     if exp_unix <= now_commit - skew_sec:
         return fail("expiry", "envelope expired before commit")
+    verified_snapshot: dict[str, Any] = {
+        "type": MSG_TYPE,
+        "v": CONTRACT_VERSION,
+        "from": from_raw,
+        "provenance": rec.provenance,
+        "kind": msg_kind,
+        "to": to_obj,
+        "iat": obj["iat"],
+        "exp": obj["exp"],
+        "nonce": nonce,
+        "payload_hash": payload_hash,
+        "payload": payload,
+        "receiver_scope": replay_scope,
+        "received_at": now_commit,
+    }
+    bound_hook = (lambda conn: extra_sql_hook(conn, verified_snapshot)) if extra_sql_hook is not None else None
     try:
-        store.record_nonce_and_audit(replay_scope, rec.key_id, rec.provenance, nonce, exp_unix, now_commit, skew_sec=skew_sec)
+        store.record_nonce_and_audit(
+            replay_scope,
+            rec.key_id,
+            rec.provenance,
+            nonce,
+            exp_unix,
+            now_commit,
+            skew_sec=skew_sec,
+            extra_sql_hook=bound_hook,
+        )
     except SignError as exc:
         return fail("replay", exc.message)
 

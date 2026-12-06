@@ -1,0 +1,438 @@
+"""ade_cloud_intake: Mac-side verify-before-parse cloud intake diode & payload-free Paseo wake (S9 Phase 2).
+
+Enforces S9 structural defenses #1, #2, and #3 (docs/s9-cloud-paseo.md §C):
+- Proof-of-possession `hello` handshake: verifies domain-separated Ed25519 PoP over
+  (session_id, challenge, public_key_pem) and registers the ephemeral cloud session key
+  first-write-only into ade_sign's session_keys.db (provenance="cloud").
+- Inbound message diode: delegates to ade_cloud_inbox.ingest_signed_envelope() for single-transaction
+  ACID verification + replay commit + inbox persistence BEFORE JetStream ack or lead wake.
+- Payload-free Paseo wake: wakes the target lead ONLY when status=="idle", archivedAt is None,
+  and pendingPermissions==[]; sends a 100% constant template containing ZERO cloud-controlled bytes.
+"""
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import ade_cloud_inbox as inbox  # noqa: E402
+import ade_sign  # noqa: E402
+
+POP_DOMAIN = "ade-cloud-pop-v1\n"
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+LEAD_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+SIG_B64U_RE = re.compile(r"^[A-Za-z0-9_-]{86}$")
+MAX_SESSIONS_BYTES = 512 * 1024
+
+
+class CloudIntakeError(ValueError):
+    pass
+
+
+def default_sessions_file() -> Path:
+    override = os.environ.get("ADE_CLOUD_INTAKE_SESSIONS", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".local" / "state" / "djbclark-ade" / "cloud-intake" / "sessions.json"
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    st = path.stat()
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise CloudIntakeError(f"intake state directory {path} must not be group/world accessible")
+
+
+def _load_sessions_locked(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"v": 1, "sessions": {}}
+    if path.is_symlink():
+        raise CloudIntakeError(f"refusing symlinked sessions file: {path}")
+    st = path.stat()
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise CloudIntakeError(f"sessions file {path} must be mode 0600")
+    if st.st_size > MAX_SESSIONS_BYTES:
+        raise CloudIntakeError("sessions file exceeds 512 KiB limit")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("sessions"), dict):
+        raise CloudIntakeError("corrupt intake sessions file schema")
+    return data
+
+
+def _save_sessions_locked(path: Path, data: dict[str, Any]) -> None:
+    raw = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8")
+    if len(raw) > MAX_SESSIONS_BYTES:
+        raise CloudIntakeError("intake sessions file exceeds capacity cap")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _with_sessions_lock(path: Path, fn: Callable[[dict[str, Any]], Any]) -> Any:
+    _ensure_private_dir(path.parent)
+    lock_path = path.parent / f".{path.name}.lock"
+    if lock_path.is_symlink():
+        raise CloudIntakeError("refusing symlinked lock file")
+    lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        data = _load_sessions_locked(path)
+        result, dirty = fn(data)
+        if dirty:
+            _save_sessions_locked(path, data)
+        return result
+    finally:
+        os.close(lfd)
+
+
+def register_session(
+    *,
+    session_id: str,
+    lead_id: str,
+    ttl_sec: int = 14400,
+    challenge: str | None = None,
+    sessions_file: Path | None = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Pre-register a cloud session with a one-time PoP challenge and bound Paseo lead_id."""
+    if not SESSION_ID_RE.fullmatch(session_id):
+        raise CloudIntakeError("session_id must match ^[A-Za-z0-9_-]{8,64}$")
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise CloudIntakeError("lead_id must be a canonical lowercase Paseo UUID")
+    if ttl_sec < 60 or ttl_sec > 43200:
+        raise CloudIntakeError("ttl_sec must be between 60 and 43200 seconds")
+    chal = challenge or secrets.token_urlsafe(32)
+    if not CHALLENGE_RE.fullmatch(chal):
+        raise CloudIntakeError("challenge must match ^[A-Za-z0-9_-]{32,128}$")
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
+    expires_iso = ade_sign.format_utc(now + ttl_sec)
+    sfile = sessions_file or default_sessions_file()
+
+    def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if session_id in data["sessions"]:
+            raise CloudIntakeError(f"session_id {session_id!r} already registered")
+        rec = {
+            "session_id": session_id,
+            "lead_id": lead_id,
+            "challenge": chal,
+            "created_at": now,
+            "expires_at": now + ttl_sec,
+            "expires": expires_iso,
+            "key_id": None,
+            "public_key_pem": None,
+            "pop_verified_at": None,
+        }
+        data["sessions"][session_id] = rec
+        return {
+            "ok": True,
+            "action": "register-session",
+            "session_id": session_id,
+            "lead_id": lead_id,
+            "challenge": chal,
+            "expires": expires_iso,
+        }, True
+
+    return _with_sessions_lock(sfile, _op)
+
+
+def _verify_ed25519_pop(public_key_pem: str, payload_bytes: bytes, sig_b64u: str) -> bool:
+    """Verify raw Ed25519 signature over POP_DOMAIN + canonical payload via trusted Node 22+."""
+    if not SIG_B64U_RE.fullmatch(sig_b64u):
+        return False
+    node_bin = ade_sign.resolve_trusted_node()
+    script = (
+        "const crypto = require('node:crypto');"
+        "const fs = require('node:fs');"
+        "const req = JSON.parse(fs.readFileSync(0, 'utf8'));"
+        "const ok = crypto.verify(null, Buffer.from(req.msg_b64, 'base64'), "
+        "crypto.createPublicKey(req.pub_pem), Buffer.from(req.sig_b64u, 'base64url'));"
+        "process.stdout.write(JSON.stringify({ ok: Boolean(ok) }));"
+    )
+    req_json = json.dumps({
+        "pub_pem": public_key_pem,
+        "msg_b64": base64.b64encode(payload_bytes).decode("ascii"),
+        "sig_b64u": sig_b64u,
+    })
+    proc = subprocess.run(
+        [node_bin, "-e", script],
+        input=req_json,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    try:
+        return json.loads(proc.stdout).get("ok") is True
+    except ValueError:
+        return False
+
+
+def build_pop_signing_input(session_id: str, challenge: str, public_key_pem: str) -> bytes:
+    """Canonical domain-separated PoP bytes signed by the cloud sandbox's ephemeral Ed25519 key."""
+    canon = ade_sign.canonicalize_jcs({
+        "challenge": challenge,
+        "public_key_pem": public_key_pem.strip() + "\n",
+        "session_id": session_id,
+    })
+    return (POP_DOMAIN + canon).encode("utf-8")
+
+
+def handle_hello(
+    raw_hello_json: str,
+    *,
+    sessions_file: Path | None = None,
+    session_db: Path | None = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Verify a cloud sandbox's proof-of-possession hello and bind its ephemeral key first-write-only."""
+    try:
+        obj = ade_sign.parse_strict_json(raw_hello_json)
+    except ade_sign.SignError as exc:
+        raise CloudIntakeError(f"malformed hello JSON: {exc.message}") from exc
+    if not isinstance(obj, dict):
+        raise CloudIntakeError("hello payload must be a JSON object")
+    allowed_keys = {"v", "type", "session_id", "challenge", "public_key_pem", "pop_sig_b64u"}
+    if set(obj.keys()) != allowed_keys:
+        raise CloudIntakeError("hello payload keys mismatch")
+    if obj.get("v") != 1 or obj.get("type") != "ade.cloud.hello":
+        raise CloudIntakeError("unsupported hello type or version")
+    session_id = obj["session_id"]
+    challenge = obj["challenge"]
+    pub_pem = obj["public_key_pem"]
+    sig_b64u = obj["pop_sig_b64u"]
+    if (
+        not isinstance(session_id, str)
+        or not SESSION_ID_RE.fullmatch(session_id)
+        or not isinstance(challenge, str)
+        or not CHALLENGE_RE.fullmatch(challenge)
+        or not isinstance(pub_pem, str)
+        or not isinstance(sig_b64u, str)
+        or not SIG_B64U_RE.fullmatch(sig_b64u)
+    ):
+        raise CloudIntakeError("invalid hello field format")
+
+    norm_pub = pub_pem.strip() + "\n"
+    if not norm_pub.startswith("-----BEGIN PUBLIC KEY-----\n") or not norm_pub.endswith("-----END PUBLIC KEY-----\n"):
+        raise CloudIntakeError("public_key_pem must be a valid SPKI PEM public key")
+
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
+    sfile = sessions_file or default_sessions_file()
+
+    def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        rec = data["sessions"].get(session_id)
+        if not isinstance(rec, dict):
+            raise CloudIntakeError(f"unknown cloud session_id: {session_id}")
+        if now >= int(rec["expires_at"]):
+            raise CloudIntakeError(f"cloud session {session_id} has expired")
+        if not secrets.compare_digest(str(rec["challenge"]), challenge):
+            raise CloudIntakeError("hello challenge mismatch")
+        if rec.get("key_id") is not None:
+            if rec.get("public_key_pem") == norm_pub:
+                return {
+                    "ok": True,
+                    "action": "hello",
+                    "idempotent": True,
+                    "session_id": session_id,
+                    "key_id": rec["key_id"],
+                    "lead_id": rec["lead_id"],
+                }, False
+            raise CloudIntakeError(f"session {session_id} already bound to a different ephemeral key")
+
+        pop_bytes = build_pop_signing_input(session_id, challenge, norm_pub)
+        if not _verify_ed25519_pop(norm_pub, pop_bytes, sig_b64u):
+            raise CloudIntakeError("Ed25519 proof-of-possession signature verification failed")
+
+        key_id = f"sess-{session_id}"
+        try:
+            ade_sign.add_key(
+                key_id=key_id,
+                owner_type="agent",
+                owner_id=f"cloud:{session_id}",
+                provenance="cloud",
+                public_key=norm_pub,
+                expires=str(rec["expires"]),
+                store="session",
+                session_db=session_db,
+                now_epoch=now,
+            )
+        except ade_sign.SignError as exc:
+            raise CloudIntakeError(f"failed to register session key: {exc.message}") from exc
+
+        rec["key_id"] = key_id
+        rec["public_key_pem"] = norm_pub
+        rec["pop_verified_at"] = now
+        return {
+            "ok": True,
+            "action": "hello",
+            "idempotent": False,
+            "session_id": session_id,
+            "key_id": key_id,
+            "lead_id": rec["lead_id"],
+            "expires": rec["expires"],
+        }, True
+
+    return _with_sessions_lock(sfile, _op)
+
+
+def build_constant_wake_message(inbox_id: str) -> str:
+    """Defense #2: 100% constant-template, payload-free wake containing ZERO cloud-controlled bytes."""
+    if not inbox.INBOX_ID_RE.fullmatch(inbox_id):
+        raise CloudIntakeError(f"invalid inbox_id for wake template: {inbox_id!r}")
+    return (
+        f"New verified cloud inbox message {inbox_id} "
+        "(provenance: cloud, operator_approval: false).\n"
+        f"Read with: bin/ade-cloud-inbox read --id {inbox_id}"
+    )
+
+
+def _default_paseo_status(lead_id: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["paseo", "status", lead_id, "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise CloudIntakeError(f"paseo status failed (exit {proc.returncode})")
+    return json.loads(proc.stdout)
+
+
+def _default_paseo_send(lead_id: str, message: str) -> tuple[bool, str]:
+    proc = subprocess.run(
+        ["paseo", "send", "--no-wait", lead_id, message],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    return proc.returncode == 0, (proc.stdout or proc.stderr or "").strip()[:200]
+
+
+def maybe_wake_lead(
+    lead_id: str,
+    inbox_id: str,
+    *,
+    status_fn: Callable[[str], dict[str, Any]] | None = None,
+    send_fn: Callable[[str, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Send a payload-free wake ONLY when the lead is idle, unarchived, and has no pending permissions."""
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise CloudIntakeError(f"invalid Paseo lead_id: {lead_id!r}")
+    wake_msg = build_constant_wake_message(inbox_id)
+    get_status = status_fn or _default_paseo_status
+    do_send = send_fn or _default_paseo_send
+    try:
+        snap = get_status(lead_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"woke": False, "reason": f"status_unavailable: {exc}"}
+
+    inner = snap.get("snapshot") if isinstance(snap.get("snapshot"), dict) else snap
+    state = str(inner.get("status") or snap.get("status") or "").lower()
+    archived_at = inner.get("archivedAt")
+    pending = inner.get("pendingPermissions")
+    if archived_at is not None:
+        return {"woke": False, "reason": "lead_archived"}
+    if state != "idle":
+        return {"woke": False, "reason": f"lead_not_idle:{state or 'unknown'}"}
+    if not isinstance(pending, list) or len(pending) != 0:
+        return {"woke": False, "reason": "lead_has_pending_permissions"}
+
+    ok, detail = do_send(lead_id, wake_msg)
+    return {"woke": bool(ok), "reason": "sent" if ok else f"send_failed:{detail}"}
+
+
+def handle_inbound_message(
+    raw_envelope_json: str,
+    *,
+    expected_to: str,
+    expected_inbox: str | None = None,
+    session_id: str | None = None,
+    transport: str = "nats-wss",
+    wake_lead: bool = True,
+    sessions_file: Path | None = None,
+    inbox_db: Path | None = None,
+    static_path: Path | None = None,
+    session_db: Path | None = None,
+    audit_log: Path | None = None,
+    now_epoch: int | None = None,
+    status_fn: Callable[[str], dict[str, Any]] | None = None,
+    send_fn: Callable[[str, str], tuple[bool, str]] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify, atomically persist to inbox, and optionally emit a gated payload-free Paseo wake."""
+    target_lead = expected_to
+    if session_id is not None:
+        sfile = sessions_file or default_sessions_file()
+        if sfile.exists():
+            def _lookup(data: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+                return data["sessions"].get(session_id), False
+            rec = _with_sessions_lock(sfile, _lookup)
+            if isinstance(rec, dict) and isinstance(rec.get("lead_id"), str):
+                if rec["lead_id"] != expected_to:
+                    return False, {
+                        "ok": False,
+                        "failure_class": "recipient",
+                        "reason": "expected_to does not match session's bound lead_id",
+                    }
+                target_lead = rec["lead_id"]
+
+    ok, res = inbox.ingest_signed_envelope(
+        raw_envelope_json,
+        expected_to=target_lead,
+        expected_inbox=expected_inbox,
+        transport=transport,
+        session_id=session_id,
+        inbox_db=inbox_db,
+        static_path=static_path,
+        session_db=session_db,
+        audit_log=audit_log,
+        now_epoch=now_epoch,
+    )
+    if not ok:
+        return False, res
+
+    wake_res: dict[str, Any] = {"woke": False, "reason": "disabled"}
+    if wake_lead and LEAD_ID_RE.fullmatch(target_lead):
+        wake_res = maybe_wake_lead(
+            target_lead,
+            res["inbox_id"],
+            status_fn=status_fn,
+            send_fn=send_fn,
+        )
+    res["wake"] = wake_res
+    return True, res
