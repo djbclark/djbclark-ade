@@ -519,3 +519,69 @@ def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: 
     )
     rc_wait = lw._cmd_admit(admit_wait_args)
     assert rc_wait == 75 and poll_seen["n"] >= 1
+
+
+def test_wake_clamp_hard_caps_at_wake_clamp_max_s(tmp_path: Path, monkeypatch) -> None:
+    """Disconnected NATS coord.sock must not extend wake_clamp_until past WAKE_CLAMP_MAX_S (300 s)."""
+    import argparse
+
+    lw = _load_lw()
+    lw_state = tmp_path / "lw-state"
+    lw_state.mkdir(parents=True, exist_ok=True)
+    fstate = tmp_path / "fleet-state"
+    overlay = _write_overlay(tmp_path / "fleet.toml")
+    _write_interactive_state(fstate, "bigmac", nats_seq=2, hlc_ms=1000)
+
+    monkeypatch.setattr(lw, "STATE_DIR", lw_state)
+    monkeypatch.setattr(lw, "HOME", tmp_path)
+    monkeypatch.setenv("LW_STATE_DIR", str(lw_state))
+    monkeypatch.setenv("LW_HOST_NAME", "mac")
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_STATE_DIR", str(fstate))
+    monkeypatch.setattr(lwf, "discover_coord_sock", lambda *_a, **_kw: tmp_path / "fake.sock")
+    monkeypatch.setattr(lwf, "interactive_state_fresh_since", lambda *_a, **_kw: False)
+    monkeypatch.setattr(lw, "ps_table", lambda: {})
+    monkeypatch.setattr(lw, "churn_read", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lw, "fleet_beacon_tick", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lw, "gui_hog_thaw_due", lambda *_a, **_kw: None)
+
+    now_box = {"t": 10000.0}
+    monkeypatch.setattr(lw, "now", lambda: now_box["t"])
+    # Seed pre-sleep sample 200 s earlier -> triggers wake_gap!
+    (lw_state / "state.json").write_text(json.dumps({"t": 9800.0}), encoding="utf-8")
+
+    ns = argparse.Namespace(dry_run=True, verbose=False)
+    lw.cmd_sample(ns)
+    st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
+    assert st["wake_needs_fresh"] is True
+    assert st["wake_clamp_until"] == 10060.0
+
+    # Step in < WAKE_GAP_S increments (normal live sampler, no second sleep):
+    # At +100 s (still < 300 s cap), extends by 60 s.
+    now_box["t"] = 10100.0
+    lw.cmd_sample(ns)
+    st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
+    assert st["wake_needs_fresh"] is True
+    assert st["wake_clamp_until"] == 10160.0
+
+    # At +200 s (still < 300 s cap), extends by 60 s to 10260.0.
+    now_box["t"] = 10200.0
+    lw.cmd_sample(ns)
+    st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
+    assert st["wake_needs_fresh"] is True
+    assert st["wake_clamp_until"] == 10260.0
+
+    # At +280 s (20 s left under 300 s cap), extends only up to wake_at + WAKE_CLAMP_MAX_S = 10300.0.
+    now_box["t"] = 10280.0
+    lw.cmd_sample(ns)
+    st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
+    assert st["wake_needs_fresh"] is True
+    assert st["wake_clamp_until"] == 10300.0
+
+    # At +305 s (>= 300 s cap), releases wake_needs_fresh even with coord.sock present!
+    now_box["t"] = 10305.0
+    lw.cmd_sample(ns)
+    st = json.loads((lw_state / "state.json").read_text(encoding="utf-8"))
+    assert st["wake_needs_fresh"] is False
+    assert st["wake_clamp_until"] == 10300.0
+

@@ -2566,10 +2566,11 @@ def cmd_sample(a):
             if fm.interactive_state_fresh_since(wake_at):
                 st["wake_needs_fresh"] = False
             elif t >= float(st.get("wake_clamp_until", 0.0)):
-                # Only extend clamp past 60 s if NATS coord daemon is actually enrolled/expected;
-                # non-NATS hosts and offline manual switches release after the 60 s floor.
-                if fm.discover_coord_sock() is not None:
-                    st["wake_clamp_until"] = t + fm.WAKE_CLAMP_S
+                # Only extend clamp past 60 s if NATS coord daemon is actually enrolled/expected
+                # AND within WAKE_CLAMP_MAX_S (300 s) of wake_at so an unreachable broker cannot
+                # pin a headless Mac interactive forever.
+                if fm.discover_coord_sock() is not None and (t - wake_at) < fm.WAKE_CLAMP_MAX_S:
+                    st["wake_clamp_until"] = min(t + fm.WAKE_CLAMP_S, wake_at + fm.WAKE_CLAMP_MAX_S)
                 else:
                     st["wake_needs_fresh"] = False
     except Exception:  # noqa: BLE001
