@@ -1809,7 +1809,8 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
     for sub_env in seen_envs:
         assert sub_env is not None and sub_env["PASEO_HOME"] == expected_home
 
-    # 3. Round-8 MEDIUM-2 & Round-9 MEDIUM-1: native Paseo home expansion parity (`~` and `~/...` expand; `~user` stays literal)
+    # 3. Round-8 MEDIUM-2, Round-9 MEDIUM-1 & Round-10 MEDIUM-1: native Paseo home expansion parity
+    #    (`~`, `~/...`, `~//...`, `~///...` all stay under Path.home(); `~user` stays a literal relative path)
     tilde_home = tmp_path / "tilde-home"
     paseo_dir = tilde_home / ".paseo"
     paseo_dir.mkdir(parents=True)
@@ -1817,11 +1818,18 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
         "agents": {"providers": {"custom-astra": {"extends": "codex", "defaultModel": "gpt-6.2-astra"}}},
     }))
     monkeypatch.setenv("HOME", str(tilde_home))
+    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", Path("~/.paseo"))
     assert led.resolve_paseo_home("~") == tilde_home
+    assert led.resolve_paseo_home("~/") == tilde_home
+    assert led.resolve_paseo_home("~//") == tilde_home
     assert led.resolve_paseo_home("~/.paseo") == paseo_dir
-    monkeypatch.setenv("PASEO_HOME", "~/.paseo")
-    provs = r._paseo_config_providers()
-    assert provs.get("custom-astra", {}).get("defaultModel") == "gpt-6.2-astra"
+    assert led.resolve_paseo_home("~//.paseo") == paseo_dir
+    assert led.resolve_paseo_home("~///.paseo") == paseo_dir
+    for spell in ("~/.paseo", "~//.paseo", "~///.paseo"):
+        monkeypatch.setenv("PASEO_HOME", spell)
+        assert led.production_daemon_error() is None, spell
+        provs = r._paseo_config_providers()
+        assert provs.get("custom-astra", {}).get("defaultModel") == "gpt-6.2-astra", spell
 
     # 4a. Literal `~otheruser` directory stays a literal relative path matching native Paseo (never expands another user's home)
     lit_dir = tmp_path / "~otheruser"
@@ -1830,14 +1838,14 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
         "agents": {"providers": {"lit-fable": {"extends": "claude", "defaultModel": "claude-fable-5-2"}}},
     }))
     monkeypatch.chdir(tmp_path)
-    assert led.resolve_paseo_home("~otheruser") == Path("~otheruser")
+    assert led.resolve_paseo_home("~otheruser") == Path(r.os.getcwd()) / "~otheruser"
     monkeypatch.setenv("PASEO_HOME", "~otheruser")
     assert r._paseo_config_providers().get("lit-fable", {}).get("defaultModel") == "claude-fable-5-2"
     err_lit = led.production_daemon_error()
     assert err_lit is not None and "PASEO_HOME" in err_lit
 
     # 4b. Unresolvable `~no_such_user_xyz` never raises RuntimeError and fails closed on production guard
-    assert led.resolve_paseo_home("~no_such_user_xyz") == Path("~no_such_user_xyz")
+    assert led.resolve_paseo_home("~no_such_user_xyz") == Path(r.os.getcwd()) / "~no_such_user_xyz"
     monkeypatch.setenv("PASEO_HOME", "~no_such_user_xyz")
     assert r._paseo_config_providers() == {}
     err_nosuch = led.production_daemon_error()

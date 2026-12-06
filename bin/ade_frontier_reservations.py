@@ -138,15 +138,22 @@ def is_isolated_ledger() -> bool:
 
 
 def resolve_paseo_home(raw: str | Path) -> Path:
-    """Expand `PASEO_HOME` identically to native Paseo (`paseo/packages/server/src/server/paseo-home.ts`):
-    only bare `~` and `~/...` expand to `Path.home()`; any `~user` form stays a literal relative path (never calling
-    `Path.expanduser()`, so `~user` never diverges from Paseo and `~nonexistent` never raises `RuntimeError`; Round-9 MEDIUM-1)."""
+    """Expand and lexically resolve `PASEO_HOME` identically to native Paseo (`paseo/packages/server/src/server/paseo-home.ts`):
+    only bare `~` and `~/...` expand to `Path.home()`; repeated slashes (`~//.paseo`, `~///.paseo`) stay under `Path.home()`
+    (matching Node `path.join`, never Python `Path / '/...'` root-reset); `~user` stays a literal relative path; and lexical
+    normalization matches Node `path.resolve` without following symlinks (Round-9 & Round-10 MEDIUM-1)."""
     text = os.fspath(raw)
     if text == "~":
-        return Path.home()
-    if text.startswith("~/"):
-        return Path.home() / text[2:]
-    return Path(text)
+        expanded = os.fspath(Path.home())
+    elif text.startswith("~/"):
+        expanded = f"{os.fspath(Path.home())}/{text[2:]}"
+    else:
+        expanded = text
+    joined = expanded if expanded.startswith("/") else f"{os.getcwd()}/{expanded}"
+    norm = os.path.normpath(joined)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return Path(norm)
 
 
 def canonical_production_paseo_home() -> str:

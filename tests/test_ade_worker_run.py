@@ -4503,6 +4503,26 @@ def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_ru
     assert res_lit.returncode == 1 and "Traceback" not in res_lit.stderr and calls() == []
     assert "frontier selection on named provider profile 'lit-astra' (extends 'codex')" in res_lit.stderr, res_lit.stderr
 
+    # Round-10 MEDIUM-1: repeated slashes `~//.paseo` / `~///.paseo` stay under HOME (never root-reset to `/.paseo`)
+    # on unpinned launches AND in `state_paths()`.
+    fake_home = tmp_path / "slash-home"
+    slash_paseo = fake_home / ".paseo"
+    (slash_paseo / "agents" / "proj").mkdir(parents=True)
+    agent_state = slash_paseo / "agents" / "proj" / f"{LEAD}.json"
+    agent_state.write_text(json.dumps({"id": LEAD, "workspaceId": "wks_abc123"}))
+    (slash_paseo / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"slash-astra": {"extends": "codex", "models": [{"id": "gpt-6.2-astra", "isDefault": True}]}}},
+    }))
+    monkeypatch.setenv("HOME", str(fake_home))
+    mod = load_script(monkeypatch)
+    for spell in ("~//.paseo", "~///.paseo"):
+        monkeypatch.setenv("PASEO_HOME", spell)
+        assert mod.state_paths(LEAD) == [agent_state], spell
+        res_slash = run("--lead", LEAD, "--slice", "rev-slash", "--cwd", "/repo", "--",
+                        "--provider", "slash-astra", "--no-wait", "Review PR")
+        assert res_slash.returncode == 1 and "Traceback" not in res_slash.stderr and calls() == [], (spell, res_slash.stderr)
+        assert "frontier selection on named provider profile 'slash-astra' (extends 'codex')" in res_slash.stderr, (spell, res_slash.stderr)
+
 
 def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
     """Round-6 MEDIUM-1, Round-7 LOW-2 & Round-8 MEDIUM-2: canonical PASEO_HOME applies from early MCP lookup & preflight through post-launch checks."""
