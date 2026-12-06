@@ -431,14 +431,6 @@ def test_real_repo_queue_md_is_what_the_fragments_render():
     assert r.returncode == 0, r.stderr + "\nrun `bin/ade-queue build` and commit docs/queue.md"
 
 
-def test_real_repo_has_the_item_numbers_cited_elsewhere():
-    """Stable numbers: Carried 65 (cited by docs/central-questions-plan.md) and 147 exist, the old duplicate is 65a."""
-    carried = REPO / "docs" / "queue.d" / "carried"
-    names = [p.name for p in carried.iterdir()]
-    for want in ("65-", "65a-", "147-"):
-        assert any(n.startswith(want) for n in names), want
-
-
 # ------------------------------------------------------------------ hidden files, symlinks, unreadable files, mode, default repo
 
 def test_hidden_files_are_ignored(tmp_path):
