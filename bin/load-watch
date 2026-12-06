@@ -4617,7 +4617,8 @@ def _cmd_admit(a):
     reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)  # records one
 
     ignore_power = bool(getattr(a, "ignore_power", False))
-    is_worker_admit = (a.max_agents is None) or (isinstance(a.max_agents, int) and a.max_agents > 0)
+    raw_max_agents = getattr(a, "max_agents", 0)
+    is_worker_admit = (raw_max_agents is None) or (isinstance(raw_max_agents, int) and raw_max_agents > 0)
 
     def read(polls):
         nonlocal prof, max_per_core, lim, boost, boost_churn, hard_load, reserve_on
