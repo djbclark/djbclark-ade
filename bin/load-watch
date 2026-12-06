@@ -2597,6 +2597,11 @@ def cmd_sample(a):
     if table is None:  # a stall this bad is itself a hot sample: keep the streak going, add no CPU data
         log(f"ps timed out or failed at load {load1:.0f}; sample counted, no CPU data")
         st["streak"] = st.get("streak", 0) + hot
+        if prof.get("active"):
+            try:
+                fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
+            except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+                log(f"fleet beacon error: {e!r}")
         save_state(st)
         return 0
     try:
@@ -2771,7 +2776,7 @@ def cmd_sample(a):
         st.pop("loose_logged", None)
     if prof.get("active"):
         try:
-            fleet_beacon_tick(st, t, load1, ncpu, churn, prof, a.dry_run)
+            fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
         except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
             log(f"fleet beacon error: {e!r}")
     save_state(st)
@@ -3726,11 +3731,12 @@ def _proc_snapshot():
     free_mb = free_kb / 1024
     try:
         prof = resolve_active_profile()
-        host_entry = prof.get("host_entry") or {}
-        slice_name = host_entry.get("cgroup_slice") or "agents.slice"
-        cg = fleet_mod().read_linux_cgroup_memory(slice_name)
-        if cg is not None and cg.get("slice_avail_mb") is not None:
-            free_mb = min(free_mb, float(cg["slice_avail_mb"]))
+        if prof.get("active"):
+            host_entry = prof.get("host_entry") or {}
+            slice_name = host_entry.get("cgroup_slice") or "agents.slice"
+            cg = fleet_mod().read_linux_cgroup_memory(slice_name)
+            if cg is not None and cg.get("slice_avail_mb") is not None:
+                free_mb = min(free_mb, float(cg["slice_avail_mb"]))
     except Exception:  # noqa: BLE001 - cgroup probe must never break Linux /proc readings
         pass
     return {"free_mb": free_mb, "compress": vm["pswpin"] + vm["pswpout"], "pageins": vm["pgmajfault"], "swapins": vm["pswpin"]}
@@ -4611,26 +4617,31 @@ def _cmd_admit(a):
     reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)  # records one
 
     ignore_power = bool(getattr(a, "ignore_power", False))
+    is_worker_admit = (a.max_agents is None) or (isinstance(a.max_agents, int) and a.max_agents > 0)
 
     def read(polls):
         nonlocal prof, max_per_core, lim, boost, boost_churn, hard_load, reserve_on
         if polls > 0:
-            prof, max_per_core, lim, boost, boost_churn = _resolve_limits()
-            if fake and not fake_churn:
-                boost = 0
-            hard_load = max(boost, max_per_core)
-            reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)
+            n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn = _resolve_limits()
+            if (math.isfinite(n_max_per_core) and n_max_per_core > 0
+                    and math.isfinite(n_boost) and n_boost >= 0
+                    and math.isfinite(n_boost_churn) and n_boost_churn > 0):
+                prof, max_per_core, lim, boost, boost_churn = n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn
+                if fake and not fake_churn:
+                    boost = 0
+                hard_load = max(boost, max_per_core)
+                reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)
         ncpu = os.cpu_count() or 1
         power = admit_power(ncpu, fake, fake_churn, fake_mem, ignore_power=ignore_power)
         load1, cores, per_core = admit_reading(fake, polls, power=power)
         m = admit_memory(fake, fake_churn, fake_mem, polls, lim["max_agents"])
         if lim["max_agents"]:
             m["reserved"] = reservations_active() if ADMIT_RESERVE_S > 0 else 0   # counted whenever the cap is evaluated, reserving or not
-        if prof.get("active") and not ignore_power and not (fake or fake_churn or any(fake_mem.values())):
+        if prof.get("active") and power_gate_enabled(ignore_power) and not (fake or fake_churn or any(fake_mem.values())):
             try:
                 fm = fleet_mod()
                 w_ref, b_ref = fm.evaluate_power_gate(prof, fm.read_macos_power())
-                pow_ref = w_ref if lim["max_agents"] else b_ref
+                pow_ref = w_ref if is_worker_admit else b_ref
                 if pow_ref:
                     m.setdefault("extra", []).extend(pow_ref)
             except Exception:  # noqa: BLE001

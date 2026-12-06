@@ -201,7 +201,16 @@ def _unwrap_interactive_record(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw.get("record"), dict):
         rec = dict(raw["record"])
         if "seq" in raw and isinstance(raw["seq"], int) and not isinstance(raw["seq"], bool):
-            rec["nats_seq"] = max(int(rec.get("nats_seq", 0) or 0), raw["seq"])
+            raw_ns = rec.get("nats_seq", 0)
+            if isinstance(raw_ns, bool):
+                return None
+            try:
+                inner_seq = int(raw_ns or 0)
+            except (TypeError, ValueError):
+                return None
+            if inner_seq < 0:
+                return None
+            rec["nats_seq"] = max(inner_seq, raw["seq"])
         return rec
     return raw
 
@@ -706,7 +715,9 @@ def read_provider_catalog_cached(
                 thinking: set[str] = set()
                 if isinstance(models_raw, list):
                     for m in models_raw:
-                        if isinstance(m, dict) and isinstance(m.get("id"), str):
+                        if isinstance(m, str) and m:
+                            model_ids.append(m)
+                        elif isinstance(m, dict) and isinstance(m.get("id"), str):
                             model_ids.append(m["id"])
                             for opt in (m.get("thinkingOptionIds") or m.get("thinkingOptions") or []):
                                 if isinstance(opt, str):
@@ -914,8 +925,11 @@ def build_beacon(
     w_pow_ref, b_pow_ref = evaluate_power_gate(profile, power)
     worker_refused = list(refused_common) + list(w_pow_ref)
     max_agents = int(profile.get("max_agents", 20))
-    if max_agents > 0 and running_agents is not None and (running_agents + reserved_agents) >= max_agents:
-        worker_refused.append("agents")
+    if max_agents > 0:
+        if running_agents is None:
+            worker_refused.append("agents_unreadable")
+        elif (running_agents + reserved_agents) >= max_agents:
+            worker_refused.append("agents")
 
     build_refused = list(refused_common) + list(b_pow_ref)
     all_refused = sorted(set(worker_refused + build_refused))

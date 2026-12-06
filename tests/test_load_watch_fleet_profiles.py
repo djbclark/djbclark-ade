@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -286,10 +287,12 @@ def test_load_watch_admit_cli_respects_interactive_boost_cap(tmp_path: Path) -> 
     fstate = tmp_path / "fleet-state"
     lw_state = tmp_path / "lw-state"
     _write_interactive_state(fstate, "bigmac")
-    # Seed calm.json > 600 s ago so calm boost would have raised limit to 5.0 before HIGH-3 fix!
+    # Seed calm.json > 600 s ago with real calm_note() keys so calm boost would have raised limit to 5.0 before HIGH-3 fix!
     lw_state.mkdir(parents=True, exist_ok=True)
-    now_t = 1796565600.0
-    (lw_state / "calm.json").write_text(json.dumps({"since": now_t - 900.0, "t": now_t - 5.0}), encoding="utf-8")
+    now_t = time.time()
+    (lw_state / "calm.json").write_text(
+        json.dumps({"calm_since": now_t - 900.0, "last_t": now_t - 5.0}), encoding="utf-8"
+    )
 
     env = {
         **os.environ,
@@ -481,7 +484,8 @@ def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: 
     monkeypatch.setenv("LW_HOST_NAME", "mac")
     monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
     monkeypatch.setenv("ADE_FLEET_STATE_DIR", str(fstate))
-    monkeypatch.setattr(lw, "admit_reading", lambda _f, _p: (1.0, 8, 0.125))
+    monkeypatch.setattr(lw, "admit_power", lambda ncpu, *_a, **_kw: lw.power_healthy_default(ncpu))
+    monkeypatch.setattr(lw, "admit_reading", lambda _f, _p, **_kw: (1.0, 8, 0.125))
     monkeypatch.setattr(lw, "admit_memory", lambda *_a, **_kw: {
         "churn": 0.0, "free_mb": 8000.0, "pageins_s": 0.0, "swapins_s": 0.0, "agents": None, "reserved": 0, "failed": [],
     })
@@ -500,7 +504,7 @@ def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: 
     loads = [(48.0, 8, 6.0), (24.0, 8, 3.0), (24.0, 8, 3.0)]
     poll_seen = {"n": 0}
 
-    def fake_reading(_f, polls):
+    def fake_reading(_f, polls, **_kw):
         poll_seen["n"] = polls
         if polls >= 1:
             _write_interactive_state(fstate, "mac", nats_seq=7, hlc_ms=3000)
