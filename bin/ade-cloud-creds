@@ -21,6 +21,7 @@ Exit codes: 0 ok; 1 verification/crypto/I/O failure; 2 usage or policy refusal.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import fcntl
 import glob
@@ -177,6 +178,7 @@ def _open_trusted_dir_fd(path: Path, label: str, *, create: bool = False, mode: 
                     raise CredsError(f"{label} directory missing: {abs_p}") from None
                 try:
                     os.mkdir(part, mode, dir_fd=cur_fd)
+                    _fsync_dir_fd(cur_fd)
                 except FileExistsError:
                     pass
                 except OSError as exc:
@@ -269,12 +271,46 @@ def _dir_file_key(dir_fd: int, name: str) -> tuple[int, int, str]:
 
 
 def _fsync_dir_fd(dir_fd: int) -> None:
-    """Persist directory entry mutations (link/rename/unlink) durably to disk."""
+    """Persist directory entry mutations (mkdir/link/rename/unlink) durably; never swallow errors."""
+    os.fsync(dir_fd)
+
+
+def _rename_noreplace_dir_fd(parent_fd: int, src_name: str, dst_name: str) -> None:
+    """Atomically rename directory without replacing an existing destination (including an empty dir)."""
+    src_b = os.fsencode(src_name)
+    dst_b = os.fsencode(dst_name)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        RENAME_EXCL = 0x00000004
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_EXCL)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), dst_name)
+            raise OSError(err, os.strerror(err), dst_name)
+        return
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        RENAME_NOREPLACE = 1
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(parent_fd, src_b, parent_fd, dst_b, RENAME_NOREPLACE)
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                raise FileExistsError(err, os.strerror(err), dst_name)
+            raise OSError(err, os.strerror(err), dst_name)
+        return
+    # Fallback on other POSIX platforms: explicit lstat + rename.
     try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EROFS):
-            raise
+        os.lstat(dst_name, dir_fd=parent_fd)
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_name)
+    except FileNotFoundError:
+        pass
+    os.rename(src_name, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
 
 
 def _write_in_dir_fd(
@@ -432,14 +468,29 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
         raise CredsError("state file is corrupt JSON", EXIT_FAIL) from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("sessions"), dict):
         raise CredsError("state file schema invalid", EXIT_FAIL)
-    # Fail closed on legacy v1 registries lacking authoritative per-account revocation history
-    # (legacy v1 did not persist untracked --user-pub revocations or account last_iat).
+    # Fail closed on legacy registries lacking authoritative per-account revocation history
+    # or containing unresolved legacy pending_jwt journals.
     if parsed.get("v") != 2 or not isinstance(parsed.get("accounts"), dict):
         raise CredsError(
             "unsupported legacy state file without v2 authoritative accounts history; "
             "cannot safely recover complete revocation baseline",
             EXIT_FAIL,
         )
+    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke"}
+    for acct_pub, acct_val in parsed["accounts"].items():
+        if not isinstance(acct_val, dict):
+            raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
+        if "pending_jwt" in acct_val:
+            raise CredsError(
+                f"unsupported unresolved legacy pending_jwt journal for account {acct_pub}; "
+                "refusing mutation until reconciled",
+                EXIT_FAIL,
+            )
+        extra = set(acct_val) - allowed_acct_keys
+        if extra:
+            raise CredsError(f"unexpected account state keys {sorted(extra)} for {acct_pub}", EXIT_FAIL)
+        if "pending_revoke" in acct_val and not isinstance(acct_val["pending_revoke"], dict):
+            raise CredsError(f"malformed pending_revoke journal for account {acct_pub}", EXIT_FAIL)
     return parsed
 
 
@@ -530,11 +581,9 @@ def cmd_init_hierarchy(a: argparse.Namespace) -> dict[str, Any]:
         stage_fd = -1
 
         try:
-            os.lstat(out_dir.name, dir_fd=parent_fd)
-            raise CredsError(f"refusing to overwrite existing --out-dir: {abs_out}")
-        except FileNotFoundError:
-            pass
-        os.rename(stage_name, out_dir.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            _rename_noreplace_dir_fd(parent_fd, stage_name, out_dir.name)
+        except FileExistsError as exc:
+            raise CredsError(f"refusing to overwrite existing --out-dir: {abs_out}") from exc
         _fsync_dir_fd(parent_fd)
 
         written_priv = [str(abs_out / "private" / name) for name in priv_files]
@@ -669,6 +718,7 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
                                 "session_id": a.session_id,
                                 "account_pub": existing["account_pub"],
                                 "jwt_or_creds": raw_prev,
+                                "require_matching_seed": True,
                             }
                             if isinstance(existing.get("issuer_pub"), str):
                                 ver_req["signing_pub"] = existing["issuer_pub"]
@@ -934,6 +984,10 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 "pending_jwt": pend_jwt,
                 "user_pub": user_pub,
             }
+            if isinstance(pend.get("iat"), int):
+                vreq["expected_iat"] = pend["iat"]
+            if isinstance(pend.get("revoked_at"), int):
+                vreq["expected_revoked_at"] = pend["revoked_at"]
             if expected_account_pub is not None:
                 vreq["expected_account_pub"] = expected_account_pub
             if existing_out_jwt is not None:

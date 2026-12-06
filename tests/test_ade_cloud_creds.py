@@ -689,6 +689,32 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
     assert r_wrong_out.returncode == 1
     assert not (tmp_path / "different-out.jwt").exists()
 
+    # Replaying pending_revoke with a NEWER --account-jwt-file (superseding pending_revoke) MUST fail closed!
+    newer_jwt_out = tmp_path / "newer-account.jwt"
+    # Produce a newer account JWT on an isolated state file by revoking a second user.
+    iso_state = tmp_path / "iso-state.json"
+    r_m2 = _run(
+        "mint", "--session-id", "sess_iso_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(tmp_path / "iso.creds"), "--seed-file", str(seed_file), "--state-file", str(iso_state),
+    )
+    assert r_m2.returncode == 0
+    r_newer = _run(
+        "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_iso_0001",
+        "--out-jwt", str(newer_jwt_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(iso_state),
+    )
+    assert r_newer.returncode == 0
+    # Wait/make sure newer_jwt has strictly higher iat or extra revocation not in saved_jwt:
+    # u_iso is not in saved_jwt's revocations, so pending_revoke omits it -> MUST be refused!
+    r_superseded = _run(
+        "revoke", "--account-jwt-file", str(newer_jwt_out), "--session-id", "sess_prev_0001",
+        "--out-jwt", str(rev_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(state_p),
+    )
+    assert r_superseded.returncode == 1
+    assert "omits revocations" in json.loads(r_superseded.stdout)["error"] or "superseded" in json.loads(r_superseded.stdout)["error"]
+    assert not rev_out.exists()
+
     # Replaying pending_revoke with the exact bound target + --out-jwt succeeds after cryptographic verification.
     r_rec_rev = _run(
         "revoke", "--account-jwt-file", str(cloud_jwt_in), "--session-id", "sess_prev_0001",
@@ -701,6 +727,69 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
     final_st = json.loads(state_p.read_text(encoding="utf-8"))
     assert "pending_revoke" not in final_st["accounts"][init["cloud_account_pub"]]
     assert final_st["sessions"]["sess_prev_0001"]["revoked"] is True
+
+    # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
+    state_r4 = tmp_path / "r4_pending_jwt.json"
+    state_r4.write_text(
+        json.dumps({
+            "v": 2,
+            "accounts": {
+                init["cloud_account_pub"]: {
+                    "last_iat": rev_meta["iat"],
+                    "revocations": {u_pr: rev_meta["revoked_at"]},
+                    "pending_jwt": saved_jwt,
+                }
+            },
+            "sessions": {
+                "sess_prev_0001": {
+                    "session_id": "sess_prev_0001",
+                    "user_pub": u_pr,
+                    "account_pub": init["cloud_account_pub"],
+                    "revoked": True,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(state_r4, 0o600)
+    r_r4_blocked = _run(
+        "mint", "--session-id", "sess_prev_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(tmp_path / "r4_blocked.creds"), "--seed-file", str(seed_file), "--state-file", str(state_r4),
+    )
+    assert r_r4_blocked.returncode == 1
+    assert "pending_jwt" in json.loads(r_r4_blocked.stdout)["error"]
+    assert not (tmp_path / "r4_blocked.creds").exists()
+
+    # Pending mint file containing ONLY a bare JWT (missing matching seed) is NOT promoted to active.
+    state_seedless = tmp_path / "seedless.json"
+    jwt_only_file = tmp_path / "jwt_only.creds"
+    r_seed_mint = _run(
+        "mint", "--session-id", "sess_seed_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(tmp_path / "full_real.creds"), "--seed-file", str(seed_file), "--state-file", str(state_seedless),
+    )
+    assert r_seed_mint.returncode == 0
+    full_lines = (tmp_path / "full_real.creds").read_text(encoding="utf-8").splitlines()
+    bare_jwt = [ln.strip() for ln in full_lines if ln.count(".") == 2][0]
+    jwt_only_file.write_text(bare_jwt + "\n", encoding="utf-8")
+    os.chmod(jwt_only_file, 0o600)
+    st_sl = json.loads(state_seedless.read_text(encoding="utf-8"))
+    st_sl["sessions"]["sess_seed_0001"]["status"] = "pending"
+    st_sl["sessions"]["sess_seed_0001"]["creds_path"] = str(jwt_only_file)
+    state_seedless.write_text(json.dumps(st_sl), encoding="utf-8")
+    os.chmod(state_seedless, 0o600)
+    r_no_prom = _run(
+        "mint", "--session-id", "sess_seed_0001", "--account-pub", init["cloud_account_pub"],
+        "--creds-out", str(tmp_path / "seedless_retry.creds"), "--seed-file", str(seed_file), "--state-file", str(state_seedless),
+    )
+    assert r_no_prom.returncode == 2
+    assert json.loads(state_seedless.read_text(encoding="utf-8"))["sessions"]["sess_seed_0001"]["status"] == "pending"
+
+    # Existing empty --out-dir is refused by init-hierarchy (atomic no-clobber).
+    empty_dir = tmp_path / "already_empty"
+    empty_dir.mkdir()
+    r_empty = _run("init-hierarchy", "--out-dir", str(empty_dir))
+    assert r_empty.returncode == 2
+    assert not (empty_dir / "private").exists()
 
     # 4. State capacity cap refuses writes before overflowing the read limit (512 KiB).
     state_big = tmp_path / "big.json"
