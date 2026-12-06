@@ -24,7 +24,7 @@ CLI = REPO / "bin" / "ade-claude-account"
 
 
 def _toml(tmp_path: Path, **over: str) -> Path:
-    f = {"id": "pro", "email": "Pro@Example.org", "config_dir": "~/.claude-accounts/pro", "paseo_provider": "claude-pro",
+    f = {"id": "pro", "email": "Pro@Example.org", "config_dir": "~/.claude-accounts/pro", "paseo_provider": "claude-mit",
          "label": "Claude (Pro)", "plan": "Pro"}
     f.update(over)
     path = tmp_path / "accounts.toml"
@@ -43,7 +43,7 @@ def _runner(exists: bool, seen: list[list[str]] | None = None):
 def test_default_config_loads_and_is_not_the_default_login():
     accounts = A.load_accounts(A.DEFAULT_CONFIG, home=Path("/h"))
     assert [a.id for a in accounts] == ["pro"]
-    assert accounts[0].email == "djbclark@mit.edu" and accounts[0].paseo_provider == "claude-pro"
+    assert accounts[0].email == "djbclark@mit.edu" and accounts[0].paseo_provider == "claude-mit"
     assert accounts[0].config_dir == "/h/.claude-accounts/pro"
 
 
@@ -169,7 +169,7 @@ def test_cli_provider_and_login_print_without_writing(tmp_path):
     cfg = _toml(tmp_path)
     r = _cli("provider", "pro", "--config", str(cfg), home=tmp_path)
     assert r.returncode == 0
-    entry = json.loads(r.stdout)["agents"]["providers"]["claude-pro"]
+    entry = json.loads(r.stdout)["agents"]["providers"]["claude-mit"]
     assert entry["extends"] == "claude" and entry["env"]["CLAUDE_CONFIG_DIR"].endswith("/.claude-accounts/pro")
     r = _cli("login", "pro", "--config", str(cfg), home=tmp_path)
     assert r.returncode == 0 and r.stdout.split()[:2] == ["env", f"CLAUDE_CONFIG_DIR={entry['env']['CLAUDE_CONFIG_DIR']}"]
@@ -404,7 +404,7 @@ def test_guard_refuses_a_firmlink_or_hardlink_style_alias_of_the_default_login(t
             A.load_accounts(_toml(tmp_path, config_dir=raw), home=real_home)
     # a sibling of ~/.claude under HOME is still a legitimate profile location
     (acct,) = A.load_accounts(_toml(tmp_path, config_dir=str(alias / ".claude-accounts" / "pro")), home=real_home)
-    assert acct.paseo_provider == "claude-pro"
+    assert acct.paseo_provider == "claude-mit"
 
 
 def test_guard_inode_check_catches_an_alias_that_realpath_cannot_resolve(tmp_path, monkeypatch):
