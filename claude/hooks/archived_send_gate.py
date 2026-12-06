@@ -31,7 +31,8 @@ BIN = Path(__file__).resolve().parent.parent.parent / "bin"
 VALUE_FLAGS = {"--prompt", "--prompt-file", "--image", "--behavior", "-o", "--format"}  # the value options of `paseo send`; Paseo's
 # program options (-o/--format, --json, -q, --no-headers, --no-color, --host, --home) are accepted before AND after the verb, and `agent`
 # takes them before its own `send` too (adversary r1 on #696)
-OTHER_DAEMON = {"--host", "--home"}  # an explicit daemon selector: not judged (it may name the local daemon or another; the ledger is not consulted)
+OTHER_DAEMON = {"--home"}  # an isolated local daemon home: not judged
+HOST_FLAG = "--host"  # remote daemon selector: judged against the target remote daemon (CRITICAL-3, ls-02)
 SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "\n"}
 MCP_ID_KEYS = ("agentId", "agent_id", "id", "target")
 ALLOW_VAR = "ADE_ALLOW_ARCHIVED_SEND"
@@ -250,13 +251,15 @@ def mask_literals(text: str) -> str:
 
 
 class Hit(tuple):
-    """`(target, allow)`, the pair every caller unpacks, with the ADE_ALLOW_REPLACED_SEND value riding along as `.replaced`
-    (an attribute, so a Hit still compares equal to its two-element tuple)."""
+    """`(target, allow)`, the pair every caller unpacks, with `ADE_ALLOW_REPLACED_SEND` as `.replaced`
+    and an optional `--host` selector as `.host` (an attribute, so a Hit still compares equal to its 2-tuple)."""
     replaced: str | None
+    host: str | None
 
-    def __new__(cls, target: str, allow: str | None, replaced: str | None = None):
+    def __new__(cls, target: str, allow: str | None, replaced: str | None = None, host: str | None = None):
         self = super().__new__(cls, (target, allow))
         self.replaced = replaced
+        self.host = host
         return self
 
 
@@ -297,7 +300,7 @@ def _one(words: list[str], depth: int) -> list[tuple[str, str | None]]:
     for i, w in enumerate(words):
         if Path(w).name != "paseo":
             continue
-        kind, j = locate_send(words[i + 1:])
+        kind, j, host = locate_send_host(words[i + 1:])
         if kind == "other":
             return found
         if kind != "send":
@@ -306,7 +309,7 @@ def _one(words: list[str], depth: int) -> list[tuple[str, str | None]]:
         if target:  # an override counts only as an assignment before the command, never as a word of the message
             allow = next((x.split("=", 1)[1] for x in words[:i] if x.startswith(ALLOW_VAR + "=")), None)
             replaced = next((x.split("=", 1)[1] for x in words[:i] if x.startswith(REPLACED_VAR + "=")), None)
-            found.append(Hit(target, allow, replaced))
+            found.append(Hit(target, allow, replaced, host))
         break
     return found
 
@@ -317,7 +320,19 @@ def _takes_value(word: str) -> bool:
 
 
 def _daemon_option(word: str) -> bool:
-    return word in OTHER_DAEMON or word.startswith(("--host=", "--home="))
+    return word in OTHER_DAEMON or word.startswith("--home=")
+
+
+def _host_option(args: list[str], idx: int) -> tuple[str | None, int]:
+    """If args[idx] is `--host VAL` or `--host=VAL`, return (VAL, next_idx); else (None, idx)."""
+    w = args[idx]
+    if w == HOST_FLAG:
+        if idx + 1 < len(args):
+            return args[idx + 1], idx + 2
+        return "", idx + 1
+    if w.startswith(HOST_FLAG + "="):
+        return w.split("=", 1)[1], idx + 1
+    return None, idx
 
 
 REDIRECT = re.compile(r"&?[<>]+[&|]?")  # `>`, `>>`, `<<<`, `>&`, `&>`, `>|`: the lexer splits them from their operand
@@ -333,11 +348,11 @@ def _after_redirect(args: list[str], j: int, shell: bool = True) -> int | None:
     return k + 2 if REDIRECT.fullmatch(args[k]) else None
 
 
-def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool]:
-    """(index of the agent word, whether a daemon selector was seen) in the arguments after `send`. Value options are skipped with
-    their values; the first word after `--` is the agent when none came before it and the rest is message text. The whole option
-    list is read, so `send A --host X` is seen too (an option word after the agent is still an option to Paseo)."""
-    target, j = None, 0
+def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None]:
+    """(index of the agent word, whether --home was seen, optional --host value) in the arguments after `send`.
+    Value options are skipped with their values; the first word after `--` is the agent when none came before it and
+    the rest is message text."""
+    target, j, host = None, 0, None
     while j < len(args):
         a = args[j]
         after = _after_redirect(args, j, shell)  # `paseo send A >--home=x.log`, `xargs paseo send <<< "A B"`, `paseo send 2>x A`
@@ -345,7 +360,12 @@ def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool]:
             j = after
             continue
         if _daemon_option(a):
-            return None, True
+            return None, True, None
+        hval, nxt = _host_option(args, j)
+        if hval is not None:
+            host = hval
+            j = nxt
+            continue
         if a == "--":
             k = j + 1  # the shell still takes redirects after `--` (`paseo send -- 2>x A`): the first word that is none is the agent
             while target is None and k < len(args):
@@ -360,24 +380,28 @@ def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool]:
             if (not a.startswith("-") or a == "-") and target is None:  # a lone `-` is an operand for Commander
                 target = j
             j += 1
-    return target, False
+    return target, False, host
 
 
 def _target_index(args: list[str]) -> int | None:
-    """Where the agent word of `paseo send` arguments is; None when a daemon selector is present or nothing is found."""
-    target, other = _scan(args)
+    """Where the agent word of `paseo send` arguments is; None when --home is present or nothing is found."""
+    target, other, _host = _scan(args)
     return None if other else target
 
 
-def locate_send(args: list[str], shell: bool = True) -> tuple[str, int | None]:
-    """Classify the arguments that follow the word `paseo`: ("send", index of the agent word or None), ("other", None) for an
-    explicit daemon selector, ("none", None) for anything else. Global options may stand before `agent`, between `agent` and
-    `send`, and after `send`: `paseo -o json send A`, `paseo agent --json send A`, `paseo agent -q send A`."""
-    i, agent = 0, False
+def locate_send_host(args: list[str], shell: bool = True) -> tuple[str, int | None, str | None]:
+    """Classify the arguments that follow `paseo`: ("send", target_idx, host_or_None), ("other", None, None) for --home,
+    or ("none", None, None). Captures `--host` before `agent`, between `agent` and `send`, or after `send`."""
+    i, agent, host = 0, False, None
     while i < len(args):
         a = args[i]
         if _daemon_option(a):
-            return "other", None
+            return "other", None, None
+        hval, nxt = _host_option(args, i)
+        if hval is not None:
+            host = hval
+            i = nxt
+            continue
         if a == "send":
             break
         if a == "agent" and not agent:
@@ -386,13 +410,21 @@ def locate_send(args: list[str], shell: bool = True) -> tuple[str, int | None]:
         elif a.startswith("-"):
             i += 2 if (_takes_value(a) or a == "--format") else 1
         else:
-            return "none", None
+            return "none", None, None
     else:
-        return "none", None
-    j, other = _scan(args[i + 1:], shell)
+        return "none", None, None
+    j, other, post_host = _scan(args[i + 1:], shell)
     if other:
-        return "other", None
-    return "send", None if j is None else i + 1 + j
+        return "other", None, None
+    eff_host = post_host if post_host is not None else host
+    return "send", None if j is None else i + 1 + j, eff_host
+
+
+def locate_send(args: list[str], shell: bool = True) -> tuple[str, int | None]:
+    """Classify the arguments that follow the word `paseo`: ("send", index of the agent word or None), ("other", None) for
+    `--home`, ("none", None) for anything else."""
+    kind, idx, _host = locate_send_host(args, shell)
+    return kind, idx
 
 
 def _target(args: list[str]) -> str | None:
@@ -426,7 +458,8 @@ def backstop_targets(command: str, found: list[tuple[str, str | None]]) -> list[
     return out
 
 
-def judge(target: str, allow: str | None, backstop: bool = False, replaced: str | None = None) -> str | None:
+def judge(target: str, allow: str | None, backstop: bool = False, replaced: str | None = None,
+          remote_host: str | None = None) -> str | None:
     """A denial reason, or None to allow. `backstop`: the id was only found written in a command the parser could not follow,
     so the reason says that (the command may already send to the successor, and `Re-send to X` would loop)."""
     if not target or any(c in target for c in SHELL_BUILT):
@@ -444,7 +477,7 @@ def judge(target: str, allow: str | None, backstop: bool = False, replaced: str 
         ("PASEO_HOME", os.environ.get("PASEO_HOME")),
         ("PASEO_PASSWORD", os.environ.get("PASEO_PASSWORD")),
     ) if v}
-    d = guard.guard(target, env=env, source="hook-precheck")
+    d = guard.guard(target, env=env, source="hook-precheck", remote_host=remote_host)
     if d.action not in (guard.REDIRECT, guard.REFUSE):
         return None
     me = (os.environ.get("PASEO_AGENT_ID") or "").strip()
@@ -482,7 +515,7 @@ def main() -> int:
             ident = next((tin[k] for k in MCP_ID_KEYS if isinstance(tin.get(k), str)), "")
             found = [(ident, None)] if ident else []  # another host's agent id is unknown here: decide() passes it
         for hit, back in [(h, False) for h in found] + [(h, True) for h in extra]:
-            reason = judge(hit[0], hit[1], back, getattr(hit, "replaced", None))
+            reason = judge(hit[0], hit[1], back, getattr(hit, "replaced", None), getattr(hit, "host", None))
             if reason:
                 deny(reason)
                 return 0
