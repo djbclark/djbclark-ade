@@ -411,6 +411,25 @@ def _assert_no_unmigrated_local_rows(canon: Path) -> None:
         )
 
 
+def _assert_no_active_nats_mirror(canon: Path) -> None:
+    """Fail closed in local mode if a sibling `.nats-mirror.json` exists, preventing split-brain admission
+    after NATS mode has been activated on this host."""
+    if canon.name.endswith(".nats-mirror.json"):
+        return
+    mirror = canon.with_name(f"{canon.name}.nats-mirror.json")
+    try:
+        st = os.lstat(mirror)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LedgerError(f"cannot inspect NATS frontier mirror {mirror}: {exc.__class__.__name__}") from exc
+    if st is not None:
+        raise LedgerError(
+            f"refusing local frontier ledger mode while NATS mirror {mirror} exists; "
+            "set ADE_FLEET_FRONTIER_NATS=1 (or remove the stale mirror after draining fleet state)"
+        )
+
+
 def _write_nats_mirror(canon: Path, rows: list[dict[str, Any]], wm: dict[str, float]) -> None:
     mirror = nats_mirror_path(canon)
     with contextlib.suppress(LedgerError):
@@ -429,6 +448,7 @@ def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[l
             return [], {}
         rows, wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
         return rows, wm
+    _assert_no_active_nats_mirror(canon)
     try:
         fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -491,6 +511,7 @@ def _run_atomic_tx(
     backend = _resolve_nats_backend(path, nats_backend)
     canon = _canonical_ledger_path(path)
     if backend is None:
+        _assert_no_active_nats_mirror(canon)
         with _locked(canon):
             raw_rows, raw_wm = read_state(canon)
             new_rows, new_wm, result, should_write = tx_fn(raw_rows, raw_wm)
@@ -794,8 +815,8 @@ def verify_remote_claim(
     proves `(id == rid, state == 'held', until > now, launch_claim == claim_token, target_server_id == local_server_id)`."""
     if not claim_token or not target_server_id:
         raise ValueError("claim_token and target_server_id are required")
-    t = time.time() if now is None else now
     rows, _wm = read_state(path, nats_backend=nats_backend)
+    t = time.time() if now is None else now
     row = next((x for x in rows if x["id"] == rid), None)
     if row is None:
         raise Refused(f"remote frontier reservation {rid!r} was not found in the shared ledger")

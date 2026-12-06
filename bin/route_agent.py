@@ -5830,6 +5830,11 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                         f"consumer {cid!r} must be host-qualified as {target_srv}:<agent_id> "
                         f"for cross-host reservation targeting {target_srv!r}"
                     )
+                if not target_srv and cid_srv:
+                    return (
+                        f"consumer {cid!r} carries server prefix {cid_srv!r} on a local reservation "
+                        "without target_server_id"
+                    )
                 hit = next((x for x in (rows_all or []) if x.get("id") == bare_cid), None)
                 if hit is None:
                     return f"consumer {cid!r} was not found in Paseo; cannot verify recovery for {row['id']}"

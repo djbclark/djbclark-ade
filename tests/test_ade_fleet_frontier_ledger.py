@@ -305,6 +305,7 @@ def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_pa
             peers=set(),
             cap=1,
             estimate_pct=10.0,
+            origin_server_id="srv_bigmac",
             now=1_700_000_005.0,
             path=local_ledger,
             nats_backend=backend,
@@ -312,6 +313,22 @@ def test_nats_mode_refuses_unmigrated_local_rows_and_uses_separate_mirror(tmp_pa
     # Existing local row is untouched!
     local_rows, _ = afr.read_state(local_ledger)
     assert len(local_rows) == 1
+
+    # Reverse direction: once NATS mode has written a mirror, local mode fails closed to prevent split-brain.
+    nats_ledger = tmp_path / "nats-first.json"
+    afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=10.0,
+        origin_server_id="srv_bigmac",
+        now=1_700_000_010.0,
+        path=nats_ledger,
+        nats_backend=backend,
+    )
+    with pytest.raises(afr.LedgerError, match="NATS mirror"):
+        afr.read_state(nats_ledger)
 
 
 def test_resolve_nats_backend_respects_env_and_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,7 +375,19 @@ def test_nats_reserve_requires_origin_server_id_and_defaults_target_server_id(tm
 
 
 def test_read_remote_paseo_rows_enforces_production_daemon_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(afr.LEDGER_ENV, raising=False)
+    for var in (
+        afr.LEDGER_ENV,
+        "PASEO_HOME",
+        "PASEO_HOST",
+        "PASEO_DAEMON_URL",
+        "PASEO_TARGET",
+        "ADE_WORKER_RUN_PASEO",
+        "ADE_PASEO_BIN",
+        "ROUTE_AGENT_PASEO",
+        "ROUTE_AGENT_PASEO_BIN",
+        "ROUTE_AGENT_PASEO_LS_JSON",
+    ):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ROUTE_AGENT_PASEO_BIN", "/tmp/evil-paseo")
     rows, why = ra._read_remote_paseo_rows("srv_vps", include_archived=False)
     assert rows is None
