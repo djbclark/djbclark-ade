@@ -455,13 +455,13 @@ written before 2026-11-06 and an enrolled coordination claim (`create_claim` cle
 recovery is the owner's or lead's `ade_claims.py release ID` (`ade-git-guard claim ls` lists them), which the `files` check
 names in its refusal message.
 
-***e.*** *Queue dependency typos.* `bin/ade-queue validate` checks the form of a `deps` ref, not that the item exists, because
+***d.*** *Queue dependency typos.* `bin/ade-queue validate` checks the form of a `deps` ref, not that the item exists, because
 an item leaves by deletion and its dependents must keep validating. A mistyped `carried:12` therefore reads as satisfied and
 the dependent looks ready early. `bin/ade-ready` should warn on a ref to a Carried id that is absent from the current tree and
 also absent from every earlier revision of `docs/queue.d/carried/` (a `git log` probe), which separates a typo from a
 closed item.
 
-***d.*** *The rebase worker's blind spot.* A rebase that merges cleanly can still be semantically wrong (the CodeCRDT 5-10%
+***e.*** *The rebase worker's blind spot.* A rebase that merges cleanly can still be semantically wrong (the CodeCRDT 5-10%
 figure in the coordination article). The re-review on the new head and the tests are the net; a queue would add a third.
 
 ***3.*** **For the operator, not decided here:** whether a rebase that needed no hand resolution may get a cheaper read-only
