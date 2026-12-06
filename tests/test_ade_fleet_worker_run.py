@@ -619,4 +619,140 @@ def test_enrolled_remote_launch_spawns_sync_watcher_with_24h_timeout_and_preserv
     assert "--notify-lead" in spawned[0]
 
 
+def test_remote_ssh_timeout_unclaims_pre_spawn_and_preserves_post_spawn(tmp_path: Path, monkeypatch) -> None:
+    """Pre-spawn SSH TimeoutExpired releases launch_claim; post-spawn TimeoutExpired keeps it with recovery hint."""
+    import types  # noqa: PLC0415
+    import pytest  # noqa: PLC0415
+
+    repo, _origin, _fork, _sha = _init_repo_with_remotes(tmp_path)
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "bigmac")
+    monkeypatch.setenv("ADE_FLEET_NO_SPAWN_SYNC", "1")
+
+    events: list[str] = []
+
+    class FakeLed:
+        def claim_launch(self, rid, **kw):
+            events.append(f"claim:{rid}")
+            return {"id": rid, "holder": "11111111-1111-4111-8111-111111111111"}
+
+        def unclaim_launch(self, rid, **kw):
+            events.append(f"unclaim:{rid}")
+            return True
+
+    plan = types.SimpleNamespace(
+        reservation_id="fr-99",
+        allowed_holders={"11111111-1111-4111-8111-111111111111"},
+        peers=set(),
+    )
+
+    # Case 1: Pre-spawn worktree provisioning timeout -> MUST unclaim!
+    def ssh_pre_timeout(_target: str, argv: list[str], **_kw):
+        prog = Path(argv[0]).name
+        if prog == "load-watch" and "admit" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true, "reservation": "lw-1"}\n', stderr=b"")
+        if prog == "load-watch" and "release" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        if prog == "ade-remote-worktree":
+            raise subprocess.TimeoutExpired(argv, 120.0)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(fwr, "_ssh_run", ssh_pre_timeout)
+    with pytest.raises(RuntimeError, match="SSH error"):
+        fwr.launch_remote(
+            target_host="vps-hub",
+            force_remote=False,
+            lead="11111111-1111-4111-8111-111111111111",
+            slice_name="s1",
+            repo="demo-repo",
+            cwd=str(repo),
+            worktree=None,
+            primary_checkout=str(repo),
+            placement="worker",
+            window_middle=None,
+            no_footer=False,
+            mcp_list=[],
+            paseo_flags=["--provider", "claude", "--no-wait"],
+            brief=f"Check {repo}",
+            labelled_paths=set(),
+            report_patterns=(),
+            done_patterns=(),
+            local_report_info=None,
+            report_generated=False,
+            reserve_local_stub_fn=lambda _info: None,
+            is_nats_enrolled=False,
+            reservation_id="fr-99",
+            frontier_plan=plan,
+            frontier_modules_fn=lambda: (FakeLed(), None),
+            frontier_recover_hint_fn=lambda rid, h: f"recover {rid} --holder {h}",
+            paseo_json_fn=lambda _a: {"serverId": "srv_bigmac"},
+        )
+    assert events == ["claim:fr-99", "unclaim:fr-99"]
+
+    # Case 2: Post-spawn ade-worker-run timeout -> MUST NOT unclaim, MUST include recovery hint!
+    events.clear()
+
+    def ssh_post_timeout(_target: str, argv: list[str], **_kw):
+        prog = Path(argv[0]).name
+        if prog == "load-watch" and "admit" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true, "reservation": "lw-2"}\n', stderr=b"")
+        if prog == "load-watch" and "release" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        if prog == "ade-remote-worktree":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"ok": True, "repo_path": "/r/demo", "worktree_path": "/r/demo-wt", "branch": "b1"}).encode(),
+                stderr=b"",
+            )
+        if prog == "ade-worker-run":
+            raise subprocess.TimeoutExpired(argv, 330.0)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(fwr, "_ssh_run", ssh_post_timeout)
+    with pytest.raises(RuntimeError, match="recover fr-99 --holder"):
+        fwr.launch_remote(
+            target_host="vps-hub",
+            force_remote=False,
+            lead="11111111-1111-4111-8111-111111111111",
+            slice_name="s1",
+            repo="demo-repo",
+            cwd=str(repo),
+            worktree=None,
+            primary_checkout=str(repo),
+            placement="worker",
+            window_middle=None,
+            no_footer=False,
+            mcp_list=[],
+            paseo_flags=["--provider", "claude", "--no-wait"],
+            brief=f"Check {repo}",
+            labelled_paths=set(),
+            report_patterns=(),
+            done_patterns=(),
+            local_report_info=None,
+            report_generated=False,
+            reserve_local_stub_fn=lambda _info: None,
+            is_nats_enrolled=False,
+            reservation_id="fr-99",
+            frontier_plan=plan,
+            frontier_modules_fn=lambda: (FakeLed(), None),
+            frontier_recover_hint_fn=lambda rid, h: f"recover {rid} --holder {h}",
+            paseo_json_fn=lambda _a: {"serverId": "srv_bigmac"},
+        )
+    assert events == ["claim:fr-99"]
+
+    # Boundary-safe path rewrite must not corrupt sibling directories like /x/repo-other-wt.
+    rewritten = fwr.rewrite_brief_for_remote(
+        "Edit /x/repo/a.py and do not touch /x/repo-other-wt/b.py",
+        local_paths_to_replace=["/x/repo"],
+        remote_worktree="/remote/wt",
+        caller_os="macos",
+        target_os="macos",
+    )
+    assert "/remote/wt/a.py" in rewritten
+    assert "/x/repo-other-wt/b.py" in rewritten
+
+
+
 

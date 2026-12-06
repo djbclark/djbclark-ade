@@ -161,7 +161,8 @@ def rewrite_brief_for_remote(
     unique = sorted({p.rstrip("/") for p in local_paths_to_replace if p and p != "/"}, key=len, reverse=True)
     for lp in unique:
         if lp and lp in out:
-            out = out.replace(lp, remote_worktree)
+            pat = re.compile(rf"(?<![A-Za-z0-9._/-]){re.escape(lp)}(?=/|\s|$|[`'\"(),:;\]}}])")
+            out = pat.sub(lambda _m, rep=remote_worktree: rep, out)
     notes: list[str] = []
     if remote_worktree not in out:
         notes.append(f"Remote worktree on target host: {remote_worktree}")
@@ -546,15 +547,18 @@ def launch_remote(
             raise RuntimeError("frontier_modules_fn required for remote frontier launch")
         led, _ = frontier_modules_fn()
         token = str(uuid.uuid4())
-        claimed = led.claim_launch(
-            frontier_plan.reservation_id,
-            claim_token=token,
-            holder=None,
-            allowed_holders=frontier_plan.allowed_holders,
-            peers=frontier_plan.peers,
-            origin_server_id=local_server_id,
-            target_server_id=target_server_id,
-        )
+        try:
+            claimed = led.claim_launch(
+                frontier_plan.reservation_id,
+                claim_token=token,
+                holder=None,
+                allowed_holders=frontier_plan.allowed_holders,
+                peers=frontier_plan.peers,
+                origin_server_id=local_server_id,
+                target_server_id=target_server_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - turn Refused/LedgerError into clean Refused via RuntimeError
+            raise RuntimeError(f"could not claim frontier reservation {frontier_plan.reservation_id!r}: {exc}") from exc
         frontier_claim_token = token
         frontier_holder = str(claimed["holder"])
 
@@ -566,7 +570,11 @@ def launch_remote(
                 sys.stderr.write(f"ade-worker-run: warning: could not release frontier launch claim: {exc}\n")
 
     # 4. Target-side admission + slot reservation (released in finally).
-    admit_rc, admit_res_id, admit_err = _admit_remote(ssh_target)
+    try:
+        admit_rc, admit_res_id, admit_err = _admit_remote(ssh_target)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _release_pre_spawn_claim()
+        raise RuntimeError(f"target host {target_host} admission SSH error: {exc}") from exc
     if admit_rc != 0:
         _release_pre_spawn_claim()
         if admit_rc == 75:
@@ -595,7 +603,11 @@ def launch_remote(
                 "--push-remote-url",
                 git_meta["push_remote_url"],
             ]
-        wt_r = _ssh_run(ssh_target, wt_argv, timeout=120.0)
+        try:
+            wt_r = _ssh_run(ssh_target, wt_argv, timeout=120.0)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            _release_pre_spawn_claim()
+            raise RuntimeError(f"remote worktree provisioning SSH error on {target_host}: {exc}") from exc
         wt_out = (wt_r.stdout or b"").decode("utf-8", errors="replace").strip()
         wt_err = (wt_r.stderr or b"").decode("utf-8", errors="replace").strip()
         if wt_r.returncode != 0:
@@ -663,17 +675,32 @@ def launch_remote(
         remote_argv += ["--", *paseo_flags]
 
         # Once target ade-worker-run is invoked, do NOT auto-unclaim on uncertain error (PR #1350 invariant).
-        run_r = _ssh_run(ssh_target, remote_argv, input_bytes=remote_brief.encode("utf-8"), timeout=330.0)
+        recover_suffix = ""
+        if frontier_plan is not None and frontier_recover_hint_fn is not None:
+            recover_suffix = f" ({frontier_recover_hint_fn(frontier_plan.reservation_id, frontier_holder)})"
+        try:
+            run_r = _ssh_run(ssh_target, remote_argv, input_bytes=remote_brief.encode("utf-8"), timeout=330.0)
+        except subprocess.TimeoutExpired as exc:
+            partial_out = (exc.output or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.output, bytes) else str(exc.output or "").strip()
+            partial_err = (exc.stderr or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.stderr, bytes) else str(exc.stderr or "").strip()
+            detail = (partial_out or partial_err)[:300]
+            raise RuntimeError(
+                f"remote ade-worker-run on {target_host} timed out after 330s (worker may already have launched; "
+                f"check `paseo ls` on {target_host})"
+                + (f": {detail}" if detail else "")
+                + recover_suffix
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"remote ade-worker-run SSH error on {target_host} (worker launch state uncertain): {exc}{recover_suffix}"
+            ) from exc
         run_out = (run_r.stdout or b"").decode("utf-8", errors="replace").strip()
         run_err = (run_r.stderr or b"").decode("utf-8", errors="replace").strip()
         if run_err:
             sys.stderr.write(run_err + ("\n" if not run_err.endswith("\n") else ""))
         if run_r.returncode != 0:
-            recover = ""
-            if frontier_plan is not None and frontier_recover_hint_fn is not None:
-                recover = f" ({frontier_recover_hint_fn(frontier_plan.reservation_id, frontier_holder)})"
             raise RuntimeError(
-                f"remote ade-worker-run on {target_host} failed (rc {run_r.returncode}): {(run_out or run_err)[:300]}{recover}"
+                f"remote ade-worker-run on {target_host} failed (rc {run_r.returncode}): {(run_out or run_err)[:300]}{recover_suffix}"
             )
         try:
             # Target stdout is one JSON line (possibly preceded by harmless ssh banner; take last JSON line).
