@@ -215,6 +215,11 @@ jobs:
       - name: Roster generation succeeds (stored rows are published separately)
         run: python3 bin/ade-roster > /dev/null
 
+      # docs/queue.md is generated from docs/queue.d/ (docs/parallel-dev.md section III). This runs here, not only in
+      # pytest-linux, because a docs-only diff short-circuits that job.
+      - name: Queue fragments are valid and docs/queue.md is what they render
+        run: python3 bin/ade-queue build --check
+
       # S6 (2026-11-12): the hardening policy is valid on every change, and the
       # observe-only drift report is printed for the operator. Read-only: no
       # gh calls, no renewal, no canary (the corpus is never committed).
