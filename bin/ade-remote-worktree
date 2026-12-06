@@ -70,8 +70,10 @@ def _git(repo: Path | None, args: list[str], *, timeout: float = 60.0) -> subpro
 def _remote_branch_exists(repo: Path, remotes: list[str], branch: str) -> bool:
     ref = f"refs/heads/{branch}"
     for rname in remotes:
-        r = _git(repo, ["ls-remote", "--heads", rname, ref], timeout=30.0)
-        if r.returncode == 0 and r.stdout.strip():
+        r = _git(repo, ["ls-remote", "--heads", "--", rname, ref], timeout=30.0)
+        if r.returncode != 0:
+            raise RuntimeError(f"git ls-remote failed for remote {rname!r} (failing closed): {(r.stderr or r.stdout).strip()}")
+        if r.stdout.strip():
             return True
     return False
 

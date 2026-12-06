@@ -293,3 +293,26 @@ sys.exit(r.returncode)
     )
     assert bad.returncode == 2
 
+    # Sidecar pointing local_report_path outside sidecar's own directory must be refused (exit 2).
+    outside_sidecar = local_dir / "escape.done.remote.json"
+    outside_sidecar.write_text(
+        json.dumps(
+            {
+                "transport": "local",
+                "remote_report_path": str(r_rep),
+                "remote_done_path": str(r_done),
+                "local_report_path": str(tmp_path / "outside.md"),
+                "local_done_path": str(local_dir / "escape.done"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    esc = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(outside_sidecar), "--once"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert esc.returncode == 2
+    assert not (tmp_path / "outside.md").exists()
+

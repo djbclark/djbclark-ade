@@ -228,8 +228,10 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
    (so `timeout 30`, `env -u X`, `nohup`, `sudo`, `xargs`, `{ }`, `if` need no special case), re-parses `bash|sh|zsh -c STRING`,
    skips heredoc bodies and `echo`/`printf` text, reads the target after `--` or after the value options (`--prompt`,
    `--prompt-file`, `--image`, `--behavior`, `-o`, `--format`; a short cluster ending in `o`, `-qo json`, takes a value), accepts the
-   global options before `agent`, between `agent` and `send` and after `send`, and judges the MCP tool's `agentId`. A send with an
-   explicit daemon selector (`--host`, `--home`, anywhere in option position, the local home included) is not judged; an MCP `send_agent_prompt` is always judged (a remote agent's id is unknown here, so it passes). The hook is inert until `~/.claude/hooks/archived_send_gate.py` is linked
+   global options before `agent`, between `agent` and `send` and after `send`, and judges the MCP tool's `agentId`. An explicit
+   `--home` daemon selector is not judged; an explicit `--host` selector IS judged fail-closed against the remote daemon (`_guard_remote`
+   in `bin/ade_send_guard.py`, inspecting `Archived` on the target daemon and refusing with exit 4 when archived or unreachable unless
+   explicitly allowed for an own worker or `ADE_ALLOW_ARCHIVED_SEND`). An MCP `send_agent_prompt` is always judged (a remote agent's id is unknown here, so it passes). The hook is inert until `~/.claude/hooks/archived_send_gate.py` is linked
    (`[ -f ... ] || exit 0`) and `~/.claude/settings.json` is re-rendered from the template. A
    `redirect` or `refuse` is **denied** with the successor named; the hook never rewrites the target. A target built by the shell
    (`$VAR`, a substitution, a glob) is not judged, nor a send inside a heredoc fed to a shell (`bash <<EOF`). Any error or missing module allows the call.
@@ -248,7 +250,8 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
    to the helper alone and removed before the helper execs the real paseo), runs the helper only when a `send` word is on the command line (every other call is one `exec`),
    and the helper parses `paseo [global opts] [agent [global opts]] send [opts] TARGET` with the hook's own parser
    (`archived_send_gate.locate_send`, imported, not copied; global options `--json`, `-o/--format X`, `-qo X`, `-q`, `--no-headers`,
-   `--no-color` may stand before `agent`, after it and after `send`; an explicit `--host`/`--home` is not judged). Then: `pass` execs the real paseo with the argv as
+   `--no-color` may stand before `agent`, after it and after `send`; `--home` is not judged, while `--host` is judged fail-closed
+   against the target daemon). Then: `pass` execs the real paseo with the argv as
    given; `redirect` rewrites only the target word to the successor (the shim owns the argv, so unlike the hook it can), prints
    `ade-paseo-guard: X was replaced by Y; sending to Y` and execs; `refuse` prints the reason and what only the operator can do (`ADE_ALLOW_ARCHIVED_SEND`, `ADE_ALLOW_REPLACED_SEND`; an own archived worker needs neither) and exits 4
    without sending (also a redirect that would be a send to the caller itself, `PASEO_AGENT_ID`: a successor's goodbye to its predecessor

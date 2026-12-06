@@ -26,6 +26,8 @@ MAX_REPORT_BYTES = 8 * 1024 * 1024  # 8 MiB hard cap (§V.B.5)
 
 
 def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
+    if dest.is_symlink():
+        raise RuntimeError(f"refusing to overwrite symlink destination: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
     tmp = Path(tmp_name)
@@ -45,7 +47,20 @@ def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def load_sidecar(sidecar_path: Path) -> dict[str, Any]:
-    raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(sidecar_path), flags)
+    except OSError as exc:
+        raise ValueError(f"cannot safely open sidecar (symlink/missing refused): {exc}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("sidecar must be a regular file")
+        if st.st_uid != os.getuid():
+            raise ValueError("sidecar must be owned by current user")
+        if st.st_mode & 0o022:
+            raise ValueError("sidecar must not be group- or world-writable")
+        raw = json.loads(fh.read())
     if not isinstance(raw, dict):
         raise ValueError("sidecar must be a JSON object")
     required = ("remote_report_path", "remote_done_path", "local_report_path", "local_done_path")
@@ -53,6 +68,13 @@ def load_sidecar(sidecar_path: Path) -> dict[str, Any]:
         v = raw.get(k)
         if not isinstance(v, str) or not v.startswith("/") or ".." in Path(v).parts:
             raise ValueError(f"invalid sidecar path {k!r}: {v!r}")
+    # Contain local writes strictly to the sidecar's own directory so a sidecar can never redirect
+    # local_report_path or local_done_path to overwrite arbitrary files elsewhere on disk.
+    sidecar_dir = sidecar_path.parent.resolve()
+    for lk in ("local_report_path", "local_done_path"):
+        lp = Path(raw[lk])
+        if lp.is_symlink() or lp.parent.resolve() != sidecar_dir:
+            raise ValueError(f"sidecar {lk} must reside in the same directory as the sidecar ({sidecar_dir})")
     if raw.get("transport") != "local":
         host = raw.get("ssh_target") or raw.get("host")
         if not isinstance(host, str) or not host or host.startswith("-"):
