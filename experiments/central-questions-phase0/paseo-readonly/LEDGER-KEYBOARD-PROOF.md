@@ -50,3 +50,11 @@ and a distinct operator principal with access only to this scoped feed.
 Recheck both on reconnect and revocation. Do not grant daemon management to
 view questions, infer operator identity from the client, or add an answer
 route to this fixture.
+
+### Disposable-build acceptance cases (planned, not run)
+
+The [pinned reload contract](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/public-docs/plugins/hooks.md#L601-L617) permits a new plugin handler during a running turn without reopening the provider. Record the handler generation and committed provider launch separately in the test harness.
+
+1. With one synthetic Pi turn in flight and one verified synthetic row, reload only the plugin. Require either a row still bound to the independently verified original launch, or an unknown view while that binding is unverified. A refresh callback, a new plugin instance, or a matching agent ID is not evidence of a fresh launch.
+2. Reopen Pi while retaining the stable agent ID. Require a new independently attested launch before any new row is visible. The earlier view and draft must not attach to the replacement occurrence, even if its label is identical.
+3. Reconnect with the same SDK `clientId` but without renewed independent viewer authentication. Require no rows, count, or draft. The [SDK documents](https://paseo.sh/docs/sdk/reference) that ID for logs and subscriptions; it is not an operator grant. With fresh scoped authentication, require a new complete snapshot before paint.
