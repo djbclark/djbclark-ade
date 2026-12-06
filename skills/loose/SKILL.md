@@ -116,6 +116,7 @@ Work the list; each line is a command, not a memory.
    owner, repo, agent, model = sys.argv[1:5]          # operator-chosen, as data
    target = sys.argv[5] if len(sys.argv) == 6 else "issue"
    if target not in ("issue", "discussion"): fail("invalid target")
+   if agent != "claude": fail("reader failed")        # only the Claude CLI text-only reader is supported
    GH_BIN = os.environ.get("ADE_GH_BIN", "gh")
    CLAUDE_BIN = os.environ.get("ADE_CLAUDE_BIN", "claude")
    SECTIONS = {
@@ -154,39 +155,61 @@ Work the list; each line is a command, not a memory.
        cmd = [GH_BIN, "api", ep(p)] + (["-H", "Accept: application/vnd.github.raw"] if raw_accept else [])
        try:
            with open(out, "wb") as o:
-               return subprocess.run(cmd, stdout=o, stderr=subprocess.DEVNULL, timeout=120).returncode
+               rc = subprocess.run(cmd, stdout=o, stderr=subprocess.DEVNULL, timeout=120).returncode
        except (OSError, subprocess.SubprocessError): fail("fetch failed")
+       if rc == 0: return "ok"
+       try:
+           with open(out, "rb") as f: err_obj = json.loads(f.read(8192))
+       except (OSError, ValueError): err_obj = None
+       if isinstance(err_obj, dict) and (str(err_obj.get("status", "")) == "404" or err_obj.get("message") == "Not Found"):
+           return "not_found"
+       fail("fetch failed")                           # fail closed on rate-limit/5xx/auth/network errors
    def ids(v, m): return isinstance(v, list) and len(v) <= len(m) and all(isinstance(x, str) and x in m for x in v) and len(set(v)) == len(v)
    def num(v): return v is None or (type(v) is int and 1 <= v <= 65536)
    with tempfile.TemporaryDirectory() as d:           # private 0700, removed on exit
        raw, prompt, reply, err = (os.path.join(d, n) for n in ("raw", "prompt", "reply", "err"))
-       paths = ["CONTRIBUTING.md", ".github/CONTRIBUTING.md", "AGENTS.md"]
-       for idx, tdir in enumerate((".github/ISSUE_TEMPLATE", ".github/DISCUSSION_TEMPLATE")):
-           lst = os.path.join(d, "lst_%d" % idx)
-           if api(tdir, lst, raw_accept=False) == 0:
-               try:
-                   with open(lst, "rb") as f: ents = json.load(f)
-               except ValueError: fail("listing rejected")
-               if isinstance(ents, list):
-                   paths += [
-                       tdir + "/" + e["name"] for e in ents
-                       if isinstance(e, dict) and e.get("type") == "file"
-                       and isinstance(e.get("name"), str)
-                       and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", e["name"])
-                       and ".." not in e["name"]
-                   ]
+       sources = [
+           ("CONTRIBUTING.md", b"\n=== CONTRIBUTING ===\n", False),
+           (".github/CONTRIBUTING.md", b"\n=== CONTRIBUTING ===\n", False),
+           ("AGENTS.md", b"\n=== CONTRIBUTING ===\n", False),
+       ]
+       tdir, tlabel = (
+           (".github/DISCUSSION_TEMPLATE", b"\n=== DISCUSSION_TEMPLATE ===\n")
+           if target == "discussion"
+           else (".github/ISSUE_TEMPLATE", b"\n=== ISSUE_TEMPLATE ===\n")
+       )
+       lst = os.path.join(d, "lst")
+       if api(tdir, lst, raw_accept=False) == "ok":
+           try:
+               with open(lst, "rb") as f: ents = json.load(f)
+           except ValueError: fail("listing rejected")
+           if isinstance(ents, list):
+               sources += [
+                   (tdir + "/" + e["name"], tlabel, True) for e in ents
+                   if isinstance(e, dict) and e.get("type") == "file"
+                   and isinstance(e.get("name"), str)
+                   and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", e["name"])
+                   and ".." not in e["name"]
+               ]
        fetched = 0
-       for idx, p in enumerate(paths):
+       for idx, (p, label, required) in enumerate(sources):
            part = os.path.join(d, "part_%d" % idx)
-           if api(p, part, raw_accept=True) == 0:     # discard non-zero fetches completely
+           st = api(p, part, raw_accept=True)
+           if st == "ok":                             # discard genuine 404s; fail closed on listed templates
                with open(raw, "ab") as r, open(part, "rb") as f:
-                   r.write(b"\n=== FILE ===\n" + f.read())
+                   r.write(label + f.read())
                fetched += 1
-       if not fetched: fail("fetch failed")
+           elif required:
+               fail("fetch failed")
+       if not fetched:                                # every optional source genuinely 404'd
+           cat = "discussion" if target == "discussion" else "other"
+           print("reader: none (no upstream files) | target: %s | status: no_template" % target)
+           print("category:", cat, "| max_body_chars:", None, "| requires_repro:", False, "| requires_search_evidence:", False)
+           print("sections:", [])
+           print("questions:", [])
+           raise SystemExit(0)
        with open(prompt, "wb") as p, open(raw, "rb") as r:
            p.write(TRUSTED + b"\n--- UNTRUSTED DATA ---\n" + r.read())
-       if agent != "claude":
-           fail("reader failed")   # only the Claude CLI text-only reader is supported
        settings = json.dumps({"disableAllHooks": True, "hooks": {}})
        valid_obj, last_err = None, "reader failed"
        for _ in range(3):                             # initial + up to 2 retries
