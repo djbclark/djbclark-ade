@@ -473,7 +473,7 @@ def test_non_enrolled_remote_launch_fails_closed_when_sync_watcher_missing(
 
     monkeypatch.setattr(fwr, "_ssh_run", fail_ssh)
     with pytest.raises(RuntimeError, match="ade-remote-sync"):
-        fwr.dispatch_remote(
+        fwr.launch_remote(
             target_host="vps-hub",
             force_remote=False,
             lead="11111111-1111-4111-8111-111111111111",
@@ -494,7 +494,7 @@ def test_non_enrolled_remote_launch_fails_closed_when_sync_watcher_missing(
             local_report_info={"report": str(tmp_path / "r.md"), "done": str(tmp_path / "r.done")},
             report_generated=True,
             reserve_local_stub_fn=lambda _info: None,
-            is_nats_enrolled=False,
+            is_nats_enrolled=True,
             reservation_id=None,
             frontier_plan=None,
             frontier_modules_fn=None,
@@ -502,5 +502,121 @@ def test_non_enrolled_remote_launch_fails_closed_when_sync_watcher_missing(
             paseo_json_fn=None,
         )
     assert ssh_called["n"] == 0
+
+
+def test_invalid_lead_host_and_server_id_rejected(tmp_path: Path) -> None:
+    lead_id = "11111111-1111-4111-8111-111111111111"
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(BIN / "ade-worker-run"),
+            "--lead",
+            lead_id,
+            "--on-behalf-of-lead",
+            "--lead-host",
+            "bad host\ninjected",
+            "--slice",
+            "s1",
+            "--",
+            "--provider",
+            "codex",
+            "--no-wait",
+            "Check repo",
+        ],
+        env={**os.environ, "PASEO_AGENT_ID": lead_id},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 1
+    assert "--lead-host" in r.stderr
+
+
+def test_enrolled_remote_launch_spawns_sync_watcher_with_24h_timeout_and_preserves_mcp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Enrolled remote launches still spawn ade-remote-sync with --timeout 86400 and never double-apply --mcp."""
+    repo, _origin, _fork, _sha = _init_repo_with_remotes(tmp_path)
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "bigmac")
+    monkeypatch.delenv("ADE_FLEET_NO_SPAWN_SYNC", raising=False)
+
+    ssh_calls: list[list[str]] = []
+
+    def fake_ssh(_target: str, argv: list[str], **_kw):
+        ssh_calls.append(list(argv))
+        prog = Path(argv[0]).name
+        if prog == "load-watch" and "admit" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true, "reservation": "lw-1"}\n', stderr=b"")
+        if prog == "load-watch" and "release" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        if prog == "ade-remote-worktree":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"ok": True, "repo_path": "/r/demo", "worktree_path": "/r/demo-wt", "branch": "b1"}).encode(),
+                stderr=b"",
+            )
+        if prog == "ade-worker-run":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "agentId": "22222222-2222-4222-8222-222222222222",
+                    "workspaceId": "wks_rem",
+                    "reportPath": "/r/rep.md",
+                    "donePath": "/r/rep.done",
+                }).encode(),
+                stderr=b"",
+            )
+        raise AssertionError(f"unexpected ssh argv: {argv}")
+
+    spawned: list[list[str]] = []
+
+    def fake_popen(argv, **_kw):
+        spawned.append(list(argv))
+        return None
+
+    monkeypatch.setattr(fwr, "_ssh_run", fake_ssh)
+    monkeypatch.setattr(fwr.subprocess, "Popen", fake_popen)
+    local_rep = tmp_path / "local-rep.md"
+    local_done = tmp_path / "local-rep.done"
+    rc, out = fwr.launch_remote(
+        target_host="vps-hub",
+        force_remote=False,
+        lead="11111111-1111-4111-8111-111111111111",
+        slice_name="s1",
+        repo="demo-repo",
+        cwd=str(repo),
+        worktree=None,
+        primary_checkout=str(repo),
+        placement="worker",
+        window_middle=None,
+        no_footer=False,
+        mcp_list=["firecrawl"],
+        paseo_flags=["--provider", "claude", "--no-wait"],
+        brief=f"Check {repo}",
+        labelled_paths=set(),
+        report_patterns=(),
+        done_patterns=(),
+        local_report_info={"report": str(local_rep), "done": str(local_done)},
+        report_generated=True,
+        reserve_local_stub_fn=lambda _info: None,
+        is_nats_enrolled=True,
+        reservation_id=None,
+        frontier_plan=None,
+        frontier_modules_fn=None,
+        frontier_recover_hint_fn=None,
+        paseo_json_fn=None,
+    )
+    assert rc == 0 and out is not None
+    remote_run_argv = next(a for a in ssh_calls if Path(a[0]).name == "ade-worker-run")
+    assert "--defer-wake-to-sync" in remote_run_argv
+    assert "--mcp" in remote_run_argv and "firecrawl" in remote_run_argv
+    assert "--provider" in remote_run_argv and "claude" in remote_run_argv
+    assert len(spawned) == 1
+    assert "--timeout" in spawned[0] and "86400" in spawned[0]
+    assert "--notify-lead" in spawned[0]
+
 
 

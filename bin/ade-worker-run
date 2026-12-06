@@ -2000,17 +2000,23 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if brief_index(rest) != len(rest) - 1:
             raise Refused("cannot place --brief-file after the given `--` flags: end `--` with flags only")
     paseo_env_stack.enter_context(_with_paseo_env_override(_early_production_paseo_env(opts)))
-    try:
-        rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
-    except mcpod.McpError as e:
-        raise Refused(str(e)) from e
+    target_host = (getattr(opts, "target_host", None) or "").strip() or None
+    mcp_applied = False
+    if not target_host:
+        try:
+            rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
+            mcp_applied = True
+        except mcpod.McpError as e:
+            raise Refused(str(e)) from e
     canonical_options, _ = parse_canonical_rest(rest, require_brief=True)
     bi = brief_index(rest)  # before the footer line: the footer names paths of its own
     brief = rest[bi] if bi is not None else ""  # no identifiable brief names no worktree (a moved launch is then refused)
     remote_claim_token = (getattr(opts, "remote_frontier_claim_token", None) or "").strip() or None
     lead_host = (getattr(opts, "lead_host", None) or "").strip() or None
     lead_server_id = (getattr(opts, "lead_server_id", None) or "").strip() or None
-    target_host = (getattr(opts, "target_host", None) or "").strip() or None
+    for flag_name, flag_val in (("--lead-host", lead_host), ("--lead-server-id", lead_server_id)):
+        if flag_val is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", flag_val):
+            raise Refused(f"{flag_name} must contain only [A-Za-z0-9._-]: {flag_val!r}")
     if remote_claim_token:
         if not opts.on_behalf_of_lead or not lead_server_id:
             raise Refused("--remote-frontier-claim-token requires both --on-behalf-of-lead and --lead-server-id")
@@ -2088,7 +2094,20 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if rem_rc == 0 and rem_out is not None:
             print(json.dumps(rem_out))
             return 0
-        # rem_rc == -1: auto-pinned to local; fall through seamlessly into local launch.
+        # rem_rc == -1: auto-pinned to local; apply deferred --mcp resolution locally before falling through.
+        if not mcp_applied and opts.mcp:
+            try:
+                rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
+                mcp_applied = True
+            except mcpod.McpError as e:
+                raise Refused(str(e)) from e
+            canonical_options, _ = parse_canonical_rest(rest, require_brief=True)
+            bi = brief_index(rest)
+            brief = rest[bi] if bi is not None else ""
+            frontier_plan = plan_frontier_reservation(
+                canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
+                remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim,
+            )
 
     def drop_stub() -> None:
         """Remove the stub this launch created, only when it is still that file and still exactly `STATUS: working`: a brief's own

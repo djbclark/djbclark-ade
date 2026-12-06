@@ -516,14 +516,20 @@ def launch_remote(
 
     sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
     need_sync_watcher = (
-        (not is_nats_enrolled)
-        and bool(local_report_info)
+        bool(local_report_info)
         and os.environ.get("ADE_FLEET_NO_SPAWN_SYNC", "").strip() != "1"
     )
     if need_sync_watcher and not sync_bin.exists():
         raise RuntimeError(
-            f"remote launch for non-enrolled lead requires {sync_bin} to sync report/done back; refusing to launch"
+            f"remote launch requires {sync_bin} to sync report/done back before waking lead; refusing to launch"
         )
+    raw_sync_to = os.environ.get("ADE_FLEET_SYNC_TIMEOUT_S", "86400").strip()
+    try:
+        sync_timeout_s = float(raw_sync_to) if raw_sync_to else 86400.0
+    except ValueError:
+        sync_timeout_s = 86400.0
+    if not (sync_timeout_s > 0):
+        sync_timeout_s = 86400.0
 
     local_server_id = _resolve_local_server_id(fleet_cfg, paseo_json_fn)
     if frontier_plan is not None and (not local_server_id or not target_server_id):
@@ -692,35 +698,45 @@ def launch_remote(
         out["remoteDonePath"] = remote_done
 
     if local_report_info and remote_rep and remote_done:
-        if report_generated:
-            reserve_local_stub_fn(local_report_info)
         local_rep = local_report_info["report"]
         local_done = local_report_info["done"]
         sidecar_path = Path(f"{local_done}.remote.json")
-        sidecar_data = {
-            "host": target_host,
-            "ssh_target": ssh_target,
-            "server_id": target_server_id,
-            "agent_id": res.get("agentId"),
-            "workspace_id": res.get("workspaceId"),
-            "lead_id": lead,
-            "slice": slice_name,
-            "remote_worktree": remote_wt,
-            "remote_report_path": remote_rep,
-            "remote_done_path": remote_done,
-            "local_report_path": local_rep,
-            "local_done_path": local_done,
-        }
-        _atomic_write_json(sidecar_path, sidecar_data, mode=0o600)
-        out["reportPath"] = local_rep
-        out["donePath"] = local_done
-        out["remoteSidecar"] = str(sidecar_path)
-        sys.stderr.write(
-            f"ade-worker-run: remote worker on {target_host}; local report mirror {local_rep} "
-            f"(sidecar {sidecar_path})\n"
-        )
-        # Spawn detached ade-remote-sync watcher for non-enrolled leads so report materializes before wake.
-        if need_sync_watcher:
+        sidecar_ok = False
+        try:
+            if report_generated:
+                reserve_local_stub_fn(local_report_info)
+            sidecar_data = {
+                "host": target_host,
+                "ssh_target": ssh_target,
+                "server_id": target_server_id,
+                "agent_id": res.get("agentId"),
+                "workspace_id": res.get("workspaceId"),
+                "lead_id": lead,
+                "slice": slice_name,
+                "remote_worktree": remote_wt,
+                "remote_report_path": remote_rep,
+                "remote_done_path": remote_done,
+                "local_report_path": local_rep,
+                "local_done_path": local_done,
+            }
+            _atomic_write_json(sidecar_path, sidecar_data, mode=0o600)
+            sidecar_ok = True
+            out["reportPath"] = local_rep
+            out["donePath"] = local_done
+            out["remoteSidecar"] = str(sidecar_path)
+            sys.stderr.write(
+                f"ade-worker-run: remote worker on {target_host}; local report mirror {local_rep} "
+                f"(sidecar {sidecar_path})\n"
+            )
+        except Exception as exc:  # noqa: BLE001 - never hide a launched remote worker on local mirror failure
+            out["localMirrorWarning"] = str(exc)
+            sys.stderr.write(
+                f"ade-worker-run: warning: remote worker {res.get('agentId')} launched on {target_host}, "
+                f"but local mirror/sidecar setup failed: {exc}\n"
+            )
+        # Always spawn detached ade-remote-sync watcher (for both enrolled and non-enrolled leads) with 24 h timeout
+        # so remote report & done marker materialize locally before waking the lead.
+        if need_sync_watcher and sidecar_ok:
             try:
                 subprocess.Popen(
                     [
@@ -731,6 +747,8 @@ def launch_remote(
                         "--expect-local-done",
                         local_done,
                         "--watch",
+                        "--timeout",
+                        f"{sync_timeout_s:g}",
                         "--notify-lead",
                     ],
                     stdin=subprocess.DEVNULL,
