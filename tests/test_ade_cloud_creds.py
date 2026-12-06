@@ -1403,6 +1403,83 @@ def test_overflow_seal_blocks_rollback_and_mint(tmp_path: Path) -> None:
         assert v1_out.exists() and not v1_seal.exists()
         assert _decode_jwt_claims(v1_out.read_text(encoding="utf-8"))["nats"]["revocations"][u_cmp] > v1["sealIat"]
 
+    # Interrupted 9-field v1 migration recovery: when the bridge returns migrated_v2_seal and Python
+    # persists both the upgraded v2 seal and pending_revoke before crashing (before --out-jwt exists),
+    # a subsequent retry recovers cleanly and unlinks the seal.
+    r_mig_bridge = subprocess.run(
+        [node, str(BRIDGE_JS), "revoke-user"],
+        input=json.dumps({
+            "account_jwt": v1["freshJwt"],
+            "user_pub": u_cmp,
+            "operator_pub": init["operator_pub"],
+            "overflow_seal": v1["seal9"],
+            "max_jwt_bytes": 128 * 1024,
+        }),
+        capture_output=True, text=True, check=True, timeout=30,
+        env={**os.environ, "ADE_CLOUD_SIGNING_SEED": op_seed_file.read_text(encoding="utf-8").strip()},
+    )
+    mig_res = json.loads(r_mig_bridge.stdout)
+    assert mig_res["ok"] is True and mig_res.get("migrated_v2_seal")
+    intr_st = tmp_path / "v1_interrupted.json"
+    intr_out = tmp_path / "v1_interrupted_out.jwt"
+    intr_seal = intr_st.parent / f".{intr_st.name}.{init['cloud_account_pub']}.overflow-seal.json"
+    intr_seal.write_text(mig_res["migrated_v2_seal"] + "\n", encoding="utf-8")
+    os.chmod(intr_seal, 0o600)
+    intr_st.write_text(json.dumps({
+        "v": 2,
+        "accounts": {
+            init["cloud_account_pub"]: {
+                "last_iat": mig_res["iat"],
+                "revocations": mig_res["all_revocations"],
+                "pending_revoke": {
+                    "user_pub": u_cmp,
+                    "out_jwt_path": str(intr_out.resolve()),
+                    "jwt": mig_res["account_jwt"],
+                    "iat": mig_res["iat"],
+                    "revoked_at": mig_res["revoked_at"],
+                },
+            }
+        },
+        "sessions": {},
+    }), encoding="utf-8")
+    os.chmod(intr_st, 0o600)
+    r_intr = _run(
+        "revoke", "--account-jwt-file", str(v1_fresh_p), "--user-pub", u_cmp,
+        "--out-jwt", str(intr_out), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(intr_st),
+    )
+    assert r_intr.returncode == 0, f"stdout={r_intr.stdout} stderr={r_intr.stderr}"
+    assert intr_out.exists() and not intr_seal.exists()
+
+    # Account JWT with non-integer (e.g. string) iat is rejected at verifyJwt before freshness/signing.
+    bad_iat_builder = """
+    import fs from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    const { fromSeed } = await import(pathToFileURL(process.env.NKEYS_JS).href);
+    const baseJwt = fs.readFileSync(process.env.CLOUD_JWT, 'utf8').trim();
+    const op = fromSeed(fs.readFileSync(process.env.OP_SEED_FILE, 'utf8').trim(), 'operator');
+    const [seg0, seg1] = baseJwt.split('.');
+    const claims = JSON.parse(Buffer.from(seg1, 'base64url').toString('utf8'));
+    claims.iat = 'not-a-timestamp';
+    const newSeg1 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+    const sig = op.sign(Buffer.from(`${seg0}.${newSeg1}`, 'ascii')).toString('base64url');
+    process.stdout.write(`${seg0}.${newSeg1}.${sig}`);
+    """
+    bad_iat_jwt = subprocess.run(
+        [node, "--input-type=module", "-e", bad_iat_builder],
+        capture_output=True, text=True, check=True, timeout=30,
+        env={**os.environ, "NKEYS_JS": str(nkeys_js), "CLOUD_JWT": str(cloud_jwt_path), "OP_SEED_FILE": str(op_seed_file)},
+    ).stdout.strip()
+    bad_iat_file = tmp_path / "bad_iat.jwt"
+    bad_iat_file.write_text(bad_iat_jwt + "\n", encoding="utf-8")
+    r_bad_iat = _run(
+        "revoke", "--account-jwt-file", str(bad_iat_file), "--user-pub", u_cmp,
+        "--out-jwt", str(tmp_path / "bad_iat_out.jwt"), "--operator-pub", init["operator_pub"],
+        "--seed-file", str(op_seed_file), "--state-file", str(tmp_path / "bad_iat_st.json"),
+    )
+    assert r_bad_iat.returncode == 1
+    assert "positive safe integer" in json.loads(r_bad_iat.stdout)["error"]
+
     # Bridge stdin cap error reports the configured 4 MiB byte limit (not hardcoded 1 MiB).
     r_stdin = subprocess.run(
         [node, str(BRIDGE_JS), "verify-user"],
