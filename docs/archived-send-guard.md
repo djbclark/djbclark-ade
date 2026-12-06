@@ -64,8 +64,10 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
 - **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
   concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a
-  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), Paseo unreachable, a stale or ambiguous router
-  answer, a failed launch or an unreadable succession ledger (exit `1`) all open nothing and leave the record as it was.
+  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), and pre-launch failures — Paseo unreachable, a
+  stale or ambiguous router answer, or an unreadable succession ledger (exit `1`) — open nothing and leave the record as it
+  was. A launch failure after `paseo run` starts (timeout, missing `agentId`, or a record-write error; also exit `1`) may have
+  created a lead: inspect `paseo ls -g --json` and record any created lead with `ade-lead-of set REPO <id>` before retrying.
 - **Same death test as `finish`** (round 4): before opening, `ensure` walks every handoff hop from the dead lead (any status,
   any age: `archive-unknown`, `started`, an old `acknowledged`; the shared `walk_handoff_successors`, which `assess_repo_lead`
   also uses) and counts every live top-level agent of the repo with no lead label (`live_rivals_in_repo`). A live successor

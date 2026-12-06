@@ -834,3 +834,100 @@ def test_help_says_exit_4_differs_per_subcommand(capsys):
         lead_of.main(["--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "MEANS OPPOSITE THINGS" in out and "HEALTHY" in out and "UNHEALTHY" in out
+
+
+# --- review-bot triage fixes -------------------------------------------------------------------------------------------------
+
+
+def test_ensure_reuses_single_list_agents_call(world):
+    """A single `list_agents()` snapshot is reused across discovery and rival checks (a flaky second call cannot hide candidates)."""
+    calls = []
+    px = Paseo({A: {"Archived": True}, C: {"Archived": False, "Status": "idle", "Labels": {"ade.repo": "secretspec-all", "ade.box": "LEAD"}}})
+    record(world)
+    orig = px.list_agents
+
+    def once():
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("second list_agents call failed")
+        return orig()
+
+    px.list_agents = once
+    out = px.ensure(world)
+    assert out["status"] == "candidate" and C in out["message"] and px.launches == [] and len(calls) == 1
+
+
+def test_ensure_checks_live_candidates_before_replacing_closed_lead(world):
+    """When the recorded lead is closed (Archived: false), a live labeled candidate stops `ensure` from opening a second lead."""
+    px = Paseo({
+        A: {"Archived": False, "Status": "closed", "Labels": {"ade.repo": "secretspec-all", "ade.box": "LEAD"}},
+        C: {"Archived": False, "Status": "idle", "Labels": {"ade.repo": "secretspec-all", "ade.box": "LEAD"}},
+    })
+    record(world)
+    out = px.ensure(world, dry_run=True)
+    assert out["status"] == "candidate" and C in out["message"] and px.launches == []
+
+
+def test_ensure_refuses_to_overwrite_record_for_another_paseo_home(world, tmp_path):
+    px = Paseo({A: {"Archived": False, "Status": "idle"}})
+    record(world)
+    other_home = tmp_path / "other-paseo-home"
+    other_home.mkdir()
+    with pytest.raises(lead_of.EnsureError, match="another Paseo home.*--repo-leads-dir"):
+        lead_of.ensure_repo_lead(
+            "secretspec-all",
+            inspect=px.inspect,
+            list_agents=px.list_agents,
+            list_workspaces=lambda: [],
+            plan=px.plan,
+            launch=px.launch,
+            cwd=str(world["checkout"]),
+            state_dir=world["state"],
+            repo_leads_dir=world["rdir"],
+            home=other_home,
+            ws_state_dir=world["ws"],
+            env=world["env"],
+        )
+    assert px.launches == [] and recorded(world) == A
+
+
+def test_ensure_checks_recorded_id_authority_after_succession(world, monkeypatch):
+    """Record names A -> completed handoff to archived B; broker holds A (remote owner) with no mapping for B or lead_<repo>."""
+    px = Paseo({A: {"Archived": True}, B: {"Archived": True}})
+    record(world, lead=A)
+    write_link(world["state"], world["home"], A, B, status="archived")
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    out = px.ensure(world)
+    assert out["status"] == "enrolled" and OWNER_REMOTE in out["message"] and px.launches == []
+
+
+def test_ensure_handles_draining_and_retired_coordination_errors_cleanly(world, monkeypatch, capsys):
+    """Draining role raises ROLE_NOT_ACTIVE in active-only `effective_lead`; `ensure` falls back to `message_owner` (exit 4) or EnsureError (exit 1)."""
+    class CoordinationError(ValueError):
+        pass
+
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    monkeypatch.setattr(lead_of.succ, "effective_lead", lambda *a, **k: (_ for _ in ()).throw(CoordinationError("ROLE_NOT_ACTIVE")))
+    _coord_fake(monkeypatch, {A: OWNER_REMOTE})
+    base = _cli_world(monkeypatch, world, px)
+    rc = lead_of.main([*base, "ensure", "secretspec-all", "--cwd", str(world["checkout"]), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == lead_of.EXIT_LIVE and payload["status"] == "enrolled" and px.launches == []
+
+    _coord_fake(monkeypatch, error=CoordinationError("ROLE_RETIRED"))
+    rc2 = lead_of.main([*base, "ensure", "secretspec-all", "--cwd", str(world["checkout"])])
+    assert rc2 == lead_of.EXIT_NOT_FOUND and "ROLE_RETIRED" in capsys.readouterr().err and px.launches == []
+
+
+def test_cli_list_check_follows_succession_before_advertising_ensure(world, monkeypatch, capsys):
+    """Record names archived A with completed handoff to live C: `list --check` reports live effective lead and omits `ensure`."""
+    px = Paseo({A: {"Archived": True}, C: {"Archived": False, "Status": "idle"}})
+    record(world, lead=A)
+    write_link(world["state"], world["home"], A, C, status="archived")
+    base = _cli_world(monkeypatch, world, px)
+    rc = lead_of.main([*base, "list", "--check", "--json"])
+    rows = json.loads(capsys.readouterr().out)
+    assert rc == lead_of.EXIT_OK and len(rows) == 1
+    assert rows[0]["lead"] == A and rows[0]["effective_lead"] == C
+    assert rows[0]["state"] == "live" and "ensure_command" not in rows[0]

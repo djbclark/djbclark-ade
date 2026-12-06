@@ -196,3 +196,21 @@ def test_a_malformed_broker_owner_id_is_refused_never_redirected(monkeypatch, tm
         assert d.action == guard.REFUSE and d.target == target and "malformed" in d.reason
         assert bad == "" or bad not in d.reason  # the untrusted text is never echoed
     assert seen == []  # and never handed to paseo, not even to inspect
+
+
+def test_an_unreadable_handoff_file_refuses_the_enrolled_override(monkeypatch, tmp_path):
+    """A malformed handoff-<owner>.json on disk is not treated as absent: the archived-owner override fails closed."""
+    wire(monkeypatch, {OWNER: {"Archived": True}})
+    (tmp_path / f"handoff-{OWNER}.json").write_text("{not valid json")
+    d = guard.guard(OWNER, paseo="/nonexistent/paseo", env={guard.ALLOW_ENV: OWNER}, state_dir=tmp_path, log_path=tmp_path / "log.jsonl")
+    assert d.action == guard.REFUSE and "successor" in d.reason
+
+
+def test_archived_enrolled_refusal_appends_dead_lead_recovery_guidance(monkeypatch, tmp_path):
+    """An archived enrolled repo lead refusal preserves the override text and appends `ade-lead-of ensure REPO`."""
+    wire(monkeypatch, {OWNER: {"Archived": True, "Status": "closed", "Labels": {"ade.repo": "secretspec-all"}}})
+    monkeypatch.setattr(guard.lead_of, "_coord", lambda: type("C", (), {"message_owner": staticmethod(lambda _k: None)})())
+    d = run(OWNER, {}, tmp_path)
+    assert d.action == guard.REFUSE
+    assert f"{guard.ALLOW_ENV}=<its full id>" in d.reason
+    assert "ade-lead-of ensure secretspec-all" in d.reason

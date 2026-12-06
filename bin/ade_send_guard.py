@@ -462,7 +462,12 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             if record.get("Archived") is not False:
                 if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too ...
                     try:  # ... but never beats a local succession (decide(): a handed-off agent is never resumed)
-                        replaced = _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), kw.get("state_dir"), kw.get("home")) != enrolled
+                        sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+                        hpath = sdir / f"handoff-{enrolled}.json"
+                        if os.path.lexists(hpath) and succ._read_record(hpath) is None:
+                            replaced = True
+                        else:
+                            replaced = _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), kw.get("state_dir"), kw.get("home")) != enrolled
                     except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
                         replaced = True
                     if not replaced:
@@ -471,7 +476,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                                     "replaced it (or its succession ledger cannot be read): it is never resumed; send to its successor")
                 return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
                                 "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)")
+                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)" + _dead_lead_note(enrolled, paseo, env, kw))
             return Decision(REDIRECT if enrolled != target else PASS, enrolled, "authoritative stable role owner")
     except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
