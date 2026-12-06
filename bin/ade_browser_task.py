@@ -13,6 +13,7 @@ completion.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -166,6 +167,9 @@ class RelayResult:
     transport: str | None = None
     peer_link: str | None = None
     message_id: str | None = None
+    signed: bool = False
+    sign_key_id: str | None = None
+    sign_nonce: str | None = None
 
 
 def repo_root_from_here() -> Path:
@@ -471,6 +475,69 @@ def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
     return None
 
 
+SIGNED_FENCE_TAG = "ade-signed-message-v1"
+
+
+def _sign_peer_link_body(
+    rendered: Rendered,
+    *,
+    sender_role: str,
+    target_role: str,
+    sign_key_id: str | None,
+    sign_to: str | None,
+    sign_key_env: str | None,
+    sign_key_file: Path | None,
+    sign_static_keys: Path | None,
+    sign_session_keys: Path | None,
+    sign_exp_seconds: int | None,
+) -> tuple[str, str, str]:
+    """Sign rendered browser task with item-24 envelope; returns (body_with_fence, key_id, nonce)."""
+    if not sign_key_id:
+        raise BrowserTaskError("--signed requires --sign-key-id KEY_ID")
+    if sign_key_env and sign_key_file:
+        raise BrowserTaskError("pass at most one of --sign-key-env or --sign-key-file")
+    if SIGNED_FENCE_TAG in rendered.text:
+        raise BrowserTaskError(f"rendered prompt must not contain {SIGNED_FENCE_TAG!r}")
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import ade_sign  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        raise BrowserTaskError(f"item-24 signing module ade_sign.py unavailable: {exc}") from exc
+    to_id = sign_to or f"peer-link:{target_role}"
+    fields = {
+        "to": {"id": to_id},
+        "kind": "live",
+        "payload": {
+            "task_id": rendered.task_id,
+            "url": rendered.url,
+            "sender_role": sender_role,
+            "target_role": target_role,
+            "vars": dict(rendered.vars_used),
+            "prompt": rendered.text,
+        },
+    }
+    try:
+        env = ade_sign.sign_message(
+            json.dumps(fields, ensure_ascii=True, sort_keys=True),
+            key_id=sign_key_id,
+            exp_seconds=sign_exp_seconds,
+            kind="live",
+            private_key_env=sign_key_env,
+            private_key_file=sign_key_file,
+            static_path=sign_static_keys,
+            session_db=sign_session_keys,
+        )
+    except ade_sign.SignError as exc:
+        raise BrowserTaskError(f"item-24 signing failed ({exc.failure_class}): {exc.message}") from exc
+    env_json = json.dumps(env, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", env_json)), default=0)
+    fence = "`" * max(3, longest + 1)
+    body = f"{rendered.text.rstrip()}\n\n{fence}{SIGNED_FENCE_TAG}\n{env_json}\n{fence}\n"
+    return body, sign_key_id, str(env.get("nonce") or "")
+
+
 def _relay_via_peer_link(
     rendered: Rendered,
     *,
@@ -481,18 +548,27 @@ def _relay_via_peer_link(
     target_role: str,
     publish: bool,
     runner: Runner | None,
+    body_text: str | None = None,
+    signed: bool = False,
+    sign_key_id: str | None = None,
+    sign_nonce: str | None = None,
 ) -> RelayResult:
+    payload_text = rendered.text if body_text is None else body_text
     refuse_secret_body(rendered.text)
     if dry_run:
         return RelayResult(
             status="dry-run",
             task_id=rendered.task_id,
             detail=(
-                f"would relay via peer-link ({sender_role} -> {target_role}, comm={comm}); no send"
+                f"would relay via peer-link ({sender_role} -> {target_role}, comm={comm}"
+                f"{', signed=' + str(sign_key_id) if signed else ''}); no send"
             ),
-            prompt=rendered.text,
+            prompt=payload_text,
             transport="peer-link",
             peer_link=pl_bin,
+            signed=signed,
+            sign_key_id=sign_key_id,
+            sign_nonce=sign_nonce,
         )
     run = runner or _default_runner
     tmp_dir = Path(tempfile.mkdtemp(prefix="ade-browser-task-"))
@@ -504,7 +580,7 @@ def _relay_via_peer_link(
             os.chmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fd = -1
-                fh.write(rendered.text)
+                fh.write(payload_text)
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -537,6 +613,9 @@ def _relay_via_peer_link(
                 prompt=None,
                 transport="peer-link",
                 peer_link=pl_bin,
+                signed=signed,
+                sign_key_id=sign_key_id,
+                sign_nonce=sign_nonce,
             )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -553,6 +632,9 @@ def _relay_via_peer_link(
             transport="peer-link",
             peer_link=pl_bin,
             message_id=msg_id,
+            signed=signed,
+            sign_key_id=sign_key_id,
+            sign_nonce=sign_nonce,
         )
     err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
     if msg_id is not None or proc.returncode == 1:
@@ -569,15 +651,21 @@ def _relay_via_peer_link(
             transport="peer-link",
             peer_link=pl_bin,
             message_id=msg_id,
+            signed=signed,
+            sign_key_id=sign_key_id,
+            sign_nonce=sign_nonce,
         )
     if proc.returncode == 2 and _PEER_LINK_PRE_DELIVERY_RE.search(proc.stderr or ""):
         return RelayResult(
             status="unsent",
             task_id=rendered.task_id,
             detail=f"peer-link refused request before delivery ({err}); prompt unsent",
-            prompt=rendered.text,
+            prompt=payload_text,
             transport="peer-link",
             peer_link=pl_bin,
+            signed=signed,
+            sign_key_id=sign_key_id,
+            sign_nonce=sign_nonce,
         )
     return RelayResult(
         status="unknown",
@@ -590,6 +678,9 @@ def _relay_via_peer_link(
         transport="peer-link",
         peer_link=pl_bin,
         message_id=msg_id,
+        signed=signed,
+        sign_key_id=sign_key_id,
+        sign_nonce=sign_nonce,
     )
 
 
@@ -605,6 +696,14 @@ def relay_task(
     peer_link_from: str = "claude",
     peer_link_to: str = "coding",
     publish: bool = False,
+    signed: bool = False,
+    sign_key_id: str | None = None,
+    sign_to: str | None = None,
+    sign_key_env: str | None = None,
+    sign_key_file: Path | None = None,
+    sign_static_keys: Path | None = None,
+    sign_session_keys: Path | None = None,
+    sign_exp_seconds: int | None = None,
 ) -> RelayResult:
     """Relay a rendered prompt via ``peer-link`` (when configured) or ``coding-bot ask``.
 
@@ -612,10 +711,17 @@ def relay_task(
       comm dir (``peer_link_comm`` or ``$PEER_LINK_COMM``); fails closed to ``unsent`` otherwise.
     - ``via="auto"`` prefers ``peer-link`` when both binary and comm dir are configured, else
       falls back to ``coding-bot ask``, else ``unsent`` with the prompt for operator paste.
+    - ``signed=True`` attaches an item-24 Ed25519 signed envelope (``ade-signed-message-v1``)
+      for ``peer-link`` delivery; fails closed if ``via="coding-bot"`` or signing fails.
     - ``dry_run``: print-only; status ``dry-run`` (never invokes a subprocess).
     """
     if via not in RELAY_VIAS:
         raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {via!r}")
+    sign_opts = (sign_key_id, sign_to, sign_key_env, sign_key_file, sign_static_keys, sign_session_keys, sign_exp_seconds)
+    if not signed and any(x is not None for x in sign_opts):
+        raise BrowserTaskError("signing options (--sign-*) require --signed")
+    if signed and via == "coding-bot":
+        raise BrowserTaskError("--signed is supported only for peer-link transport (not --via coding-bot)")
     refuse_secret_body(rendered.text)
     sender_role = validate_role(peer_link_from, kind="peer-link-from")
     target_role = validate_role(peer_link_to, kind="peer-link-to")
@@ -625,6 +731,22 @@ def relay_task(
         comm = peer_link_comm if peer_link_comm is not None else os.environ.get("PEER_LINK_COMM")
         comm = comm.strip() if isinstance(comm, str) else ""
         if pl_bin and comm:
+            body_text = rendered.text
+            used_key_id = None
+            used_nonce = None
+            if signed:
+                body_text, used_key_id, used_nonce = _sign_peer_link_body(
+                    rendered,
+                    sender_role=sender_role,
+                    target_role=target_role,
+                    sign_key_id=sign_key_id,
+                    sign_to=sign_to,
+                    sign_key_env=sign_key_env,
+                    sign_key_file=sign_key_file,
+                    sign_static_keys=sign_static_keys,
+                    sign_session_keys=sign_session_keys,
+                    sign_exp_seconds=sign_exp_seconds,
+                )
             return _relay_via_peer_link(
                 rendered,
                 dry_run=dry_run,
@@ -634,8 +756,12 @@ def relay_task(
                 target_role=target_role,
                 publish=publish,
                 runner=runner,
+                body_text=body_text,
+                signed=signed,
+                sign_key_id=used_key_id,
+                sign_nonce=used_nonce,
             )
-        if via == "peer-link":
+        if via == "peer-link" or signed:
             missing = "peer-link binary on PATH" if not pl_bin else "--peer-link-comm / PEER_LINK_COMM"
             return RelayResult(
                 status="unsent",
@@ -728,6 +854,12 @@ def relay_payload(result: RelayResult) -> dict[str, Any]:
         out["peer_link"] = result.peer_link
     if result.message_id is not None:
         out["message_id"] = result.message_id
+    if result.signed:
+        out["signed"] = True
+        if result.sign_key_id is not None:
+            out["sign_key_id"] = result.sign_key_id
+        if result.sign_nonce is not None:
+            out["sign_nonce"] = result.sign_nonce
     if result.prompt is not None:
         out["prompt"] = result.prompt
     return out

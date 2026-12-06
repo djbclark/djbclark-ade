@@ -486,3 +486,85 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
                 publish=True,
                 runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
             )
+
+
+def test_peer_link_signed_relay_roundtrip_and_refusals(tmp_path: Path) -> None:
+    import ade_sign  # noqa: PLC0415
+
+    try:
+        ade_sign.resolve_trusted_node()
+    except ade_sign.SignError:
+        pytest.skip("trusted node >= 22 not found")
+
+    rendered = abt.render_task(REPO, "issue-access", owner="djbclark", repo="demo")
+    comm = tmp_path / "comm"
+    comm.mkdir()
+
+    kp = ade_sign.generate_keypair()
+    static_keys = tmp_path / "keys.toml"
+    priv_file = tmp_path / "bt.pem"
+    priv_file.write_text(kp["private_key_pem"], encoding="utf-8")
+    os.chmod(priv_file, 0o600)
+    ade_sign.add_key(
+        key_id="bt-sender-k1",
+        owner_type="agent",
+        owner_id="claude-lead",
+        provenance="mac-local",
+        public_key=kp["public_key_pem"],
+        expires="2099-01-01T00:00:00Z",
+        store="static",
+        static_path=static_keys,
+    )
+
+    # Signing options without --signed or with --via coding-bot fail closed.
+    with pytest.raises(abt.BrowserTaskError, match="--signed"):
+        abt.relay_task(rendered, dry_run=True, sign_key_id="bt-sender-k1")
+    with pytest.raises(abt.BrowserTaskError, match="peer-link"):
+        abt.relay_task(
+            rendered, dry_run=True, via="coding-bot", signed=True,
+            sign_key_id="bt-sender-k1", sign_key_file=priv_file, sign_static_keys=static_keys,
+        )
+
+    # Signed peer-link send embeds a verifiable item-24 envelope without leaking the private key.
+    captured: list[str] = []
+
+    def fake_runner(argv: list[str], *, input_text: str | None = None):
+        body = Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8")
+        captured.append(body)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="delivered to coding's mailbox: claude-112233445566.md (id claude-112233445566)\n", stderr=""
+        )
+
+    res = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        signed=True,
+        sign_key_id="bt-sender-k1",
+        sign_key_file=priv_file,
+        sign_static_keys=static_keys,
+        runner=fake_runner,
+    )
+    assert res.status == "sent"
+    assert res.signed is True
+    assert res.sign_key_id == "bt-sender-k1"
+    assert res.sign_nonce
+    assert len(captured) == 1
+    assert "BEGIN PRIVATE KEY" not in captured[0]
+    assert "```ade-signed-message-v1\n" in captured[0]
+
+    # Verify the embedded envelope directly via ade_sign.verify_message.
+    raw_env = captured[0].split("```ade-signed-message-v1\n", 1)[1].split("\n```", 1)[0].strip()
+    ok, verified = ade_sign.verify_message(
+        raw_env,
+        expected_to="peer-link:coding",
+        static_path=static_keys,
+        replay_db=tmp_path / "bt-replay.db",
+        audit_log=tmp_path / "bt-audit.jsonl",
+        include_payload=True,
+    )
+    assert ok is True, verified
+    assert verified["payload"]["task_id"] == "issue-access"
+    assert verified["payload"]["target_role"] == "coding"

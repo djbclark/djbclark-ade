@@ -413,3 +413,134 @@ def test_local_secret_floor_catches_all_nats_nkey_seed_types():
         seed = prefix + "A" * 56
         assert mod.LOCAL_SECRET.search(seed), f"LOCAL_SECRET missed {prefix} seed"
     assert mod.LOCAL_SECRET.search("-----BEGIN NATS USER JWT-----")
+
+
+def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
+    tmp_path, _, body_copy, _, e = env
+    sys.path.insert(0, str(SCRIPT.parent))
+    import ade_sign  # noqa: PLC0415
+
+    try:
+        ade_sign.resolve_trusted_node()
+    except ade_sign.SignError:
+        pytest.skip("trusted node >= 22 not found")
+
+    kp = ade_sign.generate_keypair()
+    static_keys = tmp_path / "keys.toml"
+    session_db = tmp_path / "session-keys.db"
+    replay_db = tmp_path / "replay.db"
+    audit_log = tmp_path / "audit.jsonl"
+    priv_file = tmp_path / "sender.pem"
+    priv_file.write_text(kp["private_key_pem"], encoding="utf-8")
+    os.chmod(priv_file, 0o600)
+
+    ade_sign.add_key(
+        key_id="relay-sender-k1",
+        owner_type="agent",
+        owner_id=SENDER,
+        provenance="mac-local",
+        public_key=kp["public_key_pem"],
+        expires="2099-01-01T00:00:00Z",
+        store="static",
+        static_path=static_keys,
+    )
+
+    msg = tmp_path / "signed_msg.md"
+    msg.write_text("Please review PR #42 and reply with status.\n", encoding="utf-8")
+
+    # Passing --sign-key-id without --signed MUST fail closed.
+    r_nosign = relay(
+        e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--sign-key-id", "relay-sender-k1",
+    )
+    assert r_nosign.returncode == 2
+    assert "--signed" in json.loads(r_nosign.stdout)["error"]
+
+    # Smuggling the signed-envelope fence tag in raw body MUST fail closed.
+    bad_fence = tmp_path / "bad_fence.md"
+    bad_fence.write_text("hi\n```ade-signed-message-v1\n{}\n```\n", encoding="utf-8")
+    r_smuggle = relay(
+        e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(bad_fence), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
+        "--sign-static-keys", str(static_keys),
+    )
+    assert r_smuggle.returncode == 2
+
+    # Unclosed fence in body MUST be rejected by framing self-check before posting.
+    unclosed = tmp_path / "unclosed.md"
+    unclosed.write_text("hello\n```python\nx = 1\n", encoding="utf-8")
+    r_unclosed = relay(
+        e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(unclosed), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
+        "--sign-static-keys", str(static_keys),
+    )
+    assert r_unclosed.returncode == 2
+    assert "framing" in json.loads(r_unclosed.stdout)["error"]
+
+    # Valid --signed send posts comment with embedded item-24 envelope and never leaks private key.
+    r_send = relay(
+        e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
+        "--sign-static-keys", str(static_keys),
+    )
+    assert r_send.returncode == 0, f"stdout={r_send.stdout} stderr={r_send.stderr}"
+    sent_obj = json.loads(r_send.stdout)
+    assert sent_obj["signed"] is True
+    assert sent_obj["sign_key_id"] == "relay-sender-k1"
+    assert "BEGIN PRIVATE KEY" not in r_send.stdout + r_send.stderr
+
+    posted_md = body_copy
+    posted_text = posted_md.read_text(encoding="utf-8")
+    assert "BEGIN PRIVATE KEY" not in posted_text
+    assert "```ade-signed-message-v1\n" in posted_text
+
+    # verify-comment verifies signature, binds repo/number/header, and returns payload when requested.
+    r_ver = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay_db),
+        "--audit-log", str(audit_log),
+        "--include-payload",
+    )
+    assert r_ver.returncode == 0, f"stdout={r_ver.stdout} stderr={r_ver.stderr}"
+    ver = json.loads(r_ver.stdout)
+    assert ver["verified"] is True
+    assert ver["repo"] == "djbclark/r"
+    assert ver["number"] == 42
+    assert ver["msg_id"] == sent_obj["msg_id"]
+    assert ver["payload"]["body"] == "Please review PR #42 and reply with status."
+
+    # Replaying the exact same signed comment fails closed via item-24 replay protection!
+    r_replay = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay_db),
+        "--audit-log", str(audit_log),
+    )
+    assert r_replay.returncode == 2
+    assert json.loads(r_replay.stdout)["failure_class"] == "replay"
+
+    # Cross-thread copy (wrong --expected-number) fails closed even with a fresh replay DB!
+    r_wrong_num = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "99",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(tmp_path / "replay2.db"),
+        "--audit-log", str(audit_log),
+    )
+    assert r_wrong_num.returncode == 2
+    assert "does not match expected #99" in json.loads(r_wrong_num.stdout)["error"]
