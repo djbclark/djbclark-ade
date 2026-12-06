@@ -1,22 +1,25 @@
 """Item-24 signed agent-message and operator-approval core (Phase 0).
 
 Implements docs/signed-agent-message.md:
-- RFC 8785 JCS restricted to the I-JSON (RFC 7493) integer-only profile
+- Strict UTF-8 (no BOM, no replacement) + RFC 8785 JCS integer-only profile
 - Domain-separated Ed25519 signing/verification via Node 22+ lib/ade-sign/cli.js
-- Split key registry: static TOML (~/.config/djbclark-ade/sign-keys.toml) +
-  dynamic SQLite session registry (~/.local/state/djbclark-ade/sign-keys/session-keys.sqlite)
-- Shared host-local SQLite WAL replay + spent-approval store
-- Payload-free verification audit log (~/.local/state/djbclark-ade/sign-audit/verify.jsonl)
+- Split key registry serialized by flock: static TOML (~/.config/djbclark-ade/sign-keys.toml)
+  + dynamic SQLite session registry (~/.local/state/djbclark-ade/sign-keys/session-keys.sqlite)
+- Shared host-local SQLite WAL replay + single-use spent-approval store
+- Fail-closed payload-free verification audit log (~/.local/state/djbclark-ade/sign-audit/verify.jsonl)
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -24,6 +27,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,12 +50,13 @@ DEFAULT_SKEW_SEC = 60
 MIN_REPLAY_RETENTION_SEC = 90000  # 25 hours
 NODE_TIMEOUT_SEC = 30
 
-KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
-ISO_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-ID_STR_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
-ACTION_TYPE_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+KEY_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+NONCE_RE = re.compile(r"[A-Za-z0-9._:-]{8,128}")
+ISO_UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+ID_STR_RE = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
+ACTION_TYPE_RE = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
+SIG_B64_RE = re.compile(r"[A-Za-z0-9+/]{86}==")
 
 # (default_ttl_sec, max_ttl_sec) per (provenance, kind)
 TTL_LIMITS: dict[tuple[str, str], tuple[int, int]] = {
@@ -116,6 +121,12 @@ APPROVAL_KEYS = frozenset(
     }
 )
 
+TRUSTED_NODE_PATHS = (
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+)
+
 
 class SignError(Exception):
     def __init__(self, failure_class: str, message: str) -> None:
@@ -138,7 +149,7 @@ class KeyRecord:
 
 
 # ---------------------------------------------------------------------------
-# Paths & secure file helpers
+# Paths, strict UTF-8, & fail-closed filesystem helpers
 # ---------------------------------------------------------------------------
 
 
@@ -156,6 +167,14 @@ def default_session_keys_db() -> Path:
     return Path.home() / ".local" / "state" / "djbclark-ade" / "sign-keys" / "session-keys.sqlite"
 
 
+def default_registry_lock_path(session_db: Path | None = None) -> Path:
+    env = os.environ.get("ADE_SIGN_KEYS_LOCK", "").strip()
+    if env:
+        return Path(env)
+    base = (session_db or default_session_keys_db()).parent
+    return base / "registry.lock"
+
+
 def default_replay_db() -> Path:
     env = os.environ.get("ADE_SIGN_REPLAY_DB", "").strip()
     if env:
@@ -170,36 +189,82 @@ def default_audit_log() -> Path:
     return Path.home() / ".local" / "state" / "djbclark-ade" / "sign-audit" / "verify.jsonl"
 
 
-def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+def decode_strict_utf8(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raise SignError("version", "UTF-8 BOM rejected")
     try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+        return raw_bytes.decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise SignError("version", "invalid UTF-8 byte sequence") from exc
 
 
-def _read_regular_nofollow(path: Path, *, require_private_mode: bool = False) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _ensure_trusted_dir(path: Path, failure_class: str = "key") -> None:
+    """Ensure a non-symlink, owner-only (0700) state directory exists, failing closed."""
+    euid = os.geteuid()
+    try:
+        if not path.exists() and not path.is_symlink():
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(path, 0o700)
+        st = os.lstat(path)
+    except OSError as exc:
+        raise SignError(failure_class, "state directory unavailable") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SignError(failure_class, "state directory must be a non-symlink directory")
+    if st.st_uid != euid:
+        raise SignError(failure_class, "state directory owner mismatch")
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise SignError(failure_class, "state directory permissions too broad")
+
+
+def _validate_existing_private_file(path: Path, failure_class: str) -> None:
+    """Verify an existing file is a non-symlink regular file owned by euid with 0600-subset mode."""
+    euid = os.geteuid()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SignError(failure_class, "state file stat failed") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SignError(failure_class, "state file must be a regular non-symlink file")
+    if st.st_uid != euid:
+        raise SignError(failure_class, "state file owner mismatch")
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise SignError(failure_class, "state file permissions too broad")
+
+
+def _read_regular_nofollow(
+    path: Path,
+    *,
+    require_private_mode: bool = False,
+    require_owner: bool = False,
+    failure_class: str = "key",
+) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        raise SignError("key", f"cannot open {path}: {exc}") from exc
+        raise SignError(failure_class, "failed to open regular file") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise SignError("key", f"not a regular file: {path}")
+            raise SignError(failure_class, "path is not a regular file")
+        if require_owner and st.st_uid != os.geteuid():
+            raise SignError(failure_class, "file owner mismatch")
         if require_private_mode and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-            raise SignError("key", f"private key file {path} must not be group/world readable")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raise SignError(failure_class, "file permissions too broad")
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            return fh.read()
+            data = fh.read()
+        return decode_strict_utf8(data)
     finally:
         if fd >= 0:
             os.close(fd)
 
 
-def _atomic_write_private(path: Path, text: str) -> None:
-    _ensure_private_dir(path.parent)
+def _atomic_write_private(path: Path, text: str, *, failure_class: str = "key") -> None:
+    _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    _validate_existing_private_file(path, failure_class=failure_class)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         os.chmod(fd, 0o600)
@@ -219,50 +284,125 @@ def _atomic_write_private(path: Path, text: str) -> None:
         raise
 
 
-def _append_audit(
+def _create_exclusive_private(path: Path, text: str, *, failure_class: str = "key") -> None:
+    """Create a brand-new 0600 regular file without clobbering any existing entry."""
+    _ensure_trusted_dir(path.parent, failure_class=failure_class)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError as exc:
+        raise SignError(failure_class, "refusing to overwrite existing file") from exc
+    except OSError as exc:
+        raise SignError(failure_class, "failed to create private file") from exc
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_sqlite_path(db_path: Path, *, failure_class: str) -> None:
+    _ensure_trusted_dir(db_path.parent, failure_class=failure_class)
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(db_path) + suffix)
+        _validate_existing_private_file(candidate, failure_class=failure_class)
+
+
+@contextlib.contextmanager
+def _registry_lock(lock_path: Path) -> Iterator[None]:
+    _ensure_trusted_dir(lock_path.parent, failure_class="key")
+    _validate_existing_private_file(lock_path, failure_class="key")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise SignError("key", "registry lock unavailable") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise SignError("key", "registry lock file unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _safe_meta(val: Any, max_len: int) -> str | None:
+    if not isinstance(val, str) or len(val) > max_len:
+        return None
+    if not KEY_ID_RE.fullmatch(val):
+        return None
+    return val
+
+
+def append_audit(
     audit_path: Path,
     *,
     op: str,
     ok: bool,
     failure_class: str | None,
-    key_id: str | None,
-    provenance: str | None,
-    nonce: str | None,
+    claimed_key_id: str | None = None,
+    claimed_provenance: str | None = None,
+    verified_key_id: str | None = None,
+    verified_provenance: str | None = None,
+    nonce: str | None = None,
     receiver_scope: str | None = None,
 ) -> None:
-    """Write strictly payload-free metadata to the verification audit log."""
+    """Write strictly payload-free metadata to the protected verification audit log.
+
+    Fails closed (raises SignError('audit', ...)) when the audit log cannot be safely written.
+    """
+    _ensure_trusted_dir(audit_path.parent, failure_class="audit")
+    _validate_existing_private_file(audit_path, failure_class="audit")
+    row = {
+        "ts": format_utc(int(dt.datetime.now(dt.timezone.utc).timestamp())),
+        "op": op,
+        "ok": ok,
+        "failure_class": failure_class,
+        "claimed_key_id": _safe_meta(claimed_key_id, 128),
+        "claimed_provenance": claimed_provenance if claimed_provenance in ALLOWED_PROVENANCE else None,
+        "verified_key_id": _safe_meta(verified_key_id, 128),
+        "verified_provenance": verified_provenance if verified_provenance in ALLOWED_PROVENANCE else None,
+        "nonce": _safe_meta(nonce, 128),
+        "receiver_scope": _safe_meta(receiver_scope, 128),
+    }
+    payload = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        _ensure_private_dir(audit_path.parent)
-        row = {
-            "ts": format_utc(int(dt.datetime.now(dt.timezone.utc).timestamp())),
-            "op": op,
-            "ok": ok,
-            "failure_class": failure_class,
-            "key_id": _safe_meta(key_id, 128),
-            "provenance": provenance if provenance in ALLOWED_PROVENANCE else None,
-            "nonce": _safe_meta(nonce, 128),
-            "receiver_scope": _safe_meta(receiver_scope, 128),
-        }
-        line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(audit_path), flags, 0o600)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
-    except OSError:
-        # Audit write errors are surfaced separately if needed, never leaking payload.
-        pass
-
-
-def _safe_meta(val: Any, max_len: int) -> str | None:
-    if not isinstance(val, str):
-        return None
-    if len(val) > max_len:
-        return None
-    if not KEY_ID_RE.match(val):
-        return None
-    return val
+    except OSError as exc:
+        raise SignError("audit", "audit log unavailable") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise SignError("audit", "audit log file unsafe")
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise SignError("audit", "short write to audit log")
+            written += n
+        os.fsync(fd)
+    except SignError:
+        raise
+    except OSError as exc:
+        raise SignError("audit", "audit log write failed") from exc
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +419,7 @@ def _check_no_lone_surrogates(s: str) -> None:
 
 def _check_depth(val: Any, depth: int = 0) -> None:
     if depth > MAX_DEPTH:
-        raise SignError("version", f"nesting depth exceeds {MAX_DEPTH}")
+        raise SignError("version", "nesting depth exceeded")
     if isinstance(val, dict):
         for k, v in val.items():
             _check_no_lone_surrogates(k)
@@ -294,9 +434,11 @@ def _check_depth(val: Any, depth: int = 0) -> None:
 def parse_strict_json(raw: str) -> Any:
     if not isinstance(raw, str):
         raise SignError("version", "input must be a string")
+    if raw.startswith("\ufeff"):
+        raise SignError("version", "UTF-8 BOM rejected")
 
-    def reject_float(tok: str) -> Any:
-        raise SignError("version", f"non-integer number rejected by JCS profile: {tok}")
+    def reject_float(_tok: str) -> Any:
+        raise SignError("version", "non-integer number rejected by JCS profile")
 
     def parse_safe_int(tok: str) -> int:
         if tok == "-0":
@@ -306,14 +448,14 @@ def parse_strict_json(raw: str) -> Any:
             raise SignError("version", "integer outside IEEE-754 safe integer range")
         return val
 
-    def reject_constant(tok: str) -> Any:
-        raise SignError("version", f"non-JSON constant rejected: {tok}")
+    def reject_constant(_tok: str) -> Any:
+        raise SignError("version", "non-JSON constant rejected")
 
     def no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
             if k in out:
-                raise SignError("version", f"duplicate object key: {k}")
+                raise SignError("version", "duplicate object key rejected")
             out[k] = v
         return out
 
@@ -328,7 +470,7 @@ def parse_strict_json(raw: str) -> Any:
     except SignError:
         raise
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-        raise SignError("version", f"invalid JSON: {exc}") from exc
+        raise SignError("version", "invalid JSON input") from exc
 
     _check_depth(val)
     return val
@@ -336,7 +478,7 @@ def parse_strict_json(raw: str) -> Any:
 
 def canonicalize_jcs(value: Any, depth: int = 0) -> str:
     if depth > MAX_DEPTH:
-        raise SignError("version", f"nesting depth exceeds {MAX_DEPTH}")
+        raise SignError("version", "nesting depth exceeded")
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -362,7 +504,7 @@ def canonicalize_jcs(value: Any, depth: int = 0) -> str:
                 f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_jcs(value[k], depth + 1)}"
             )
         return "{" + ",".join(items) + "}"
-    raise SignError("version", f"unsupported JSON type: {type(value).__name__}")
+    raise SignError("version", "unsupported JSON value type")
 
 
 def sha256_digest(canonical: str) -> str:
@@ -375,12 +517,12 @@ def sha256_digest(canonical: str) -> str:
 
 
 def parse_utc(ts: Any) -> int:
-    if not isinstance(ts, str) or not ISO_UTC_RE.match(ts):
+    if not isinstance(ts, str) or not ISO_UTC_RE.fullmatch(ts):
         raise SignError("expiry", "timestamp must be UTC ISO-8601 YYYY-MM-DDTHH:MM:SSZ")
     try:
         parsed = dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     except ValueError as exc:
-        raise SignError("expiry", f"invalid timestamp: {exc}") from exc
+        raise SignError("expiry", "invalid UTC timestamp") from exc
     return int(parsed.timestamp())
 
 
@@ -389,8 +531,45 @@ def format_utc(epoch: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Node Ed25519 bridge
+# Trusted Node Ed25519 bridge
 # ---------------------------------------------------------------------------
+
+
+def _is_trusted_executable(candidate: str) -> str | None:
+    try:
+        real = os.path.realpath(candidate)
+        st = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if not os.access(real, os.X_OK):
+        return None
+    # Reject world-writable executables; require root or current-user ownership
+    if (stat.S_IMODE(st.st_mode) & 0o002) != 0:
+        return None
+    if st.st_uid not in (0, os.geteuid()):
+        return None
+    return real
+
+
+def resolve_trusted_node() -> str:
+    explicit = os.environ.get("ADE_SIGN_NODE_BIN", "").strip()
+    if explicit:
+        resolved = _is_trusted_executable(explicit)
+        if resolved is None:
+            raise SignError("signature", "ADE_SIGN_NODE_BIN is not a trusted executable")
+        return resolved
+    for path in TRUSTED_NODE_PATHS:
+        resolved = _is_trusted_executable(path)
+        if resolved is not None:
+            return resolved
+    found = shutil.which("node")
+    if found:
+        resolved = _is_trusted_executable(found)
+        if resolved is not None:
+            return resolved
+    raise SignError("signature", "no trusted node executable found")
 
 
 def _run_node_core(
@@ -400,73 +579,72 @@ def _run_node_core(
     private_key_pem: str | None = None,
 ) -> dict[str, Any]:
     if not SIGN_CLI_JS.is_file():
-        raise SignError("key", f"signing core missing: {SIGN_CLI_JS}")
+        raise SignError("key", "signing core script missing")
+    node_bin = resolve_trusted_node()
     env = {
-        "PATH": os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", ""),
     }
     if private_key_pem is not None:
+        if op != "sign":
+            raise SignError("key", "private key only permitted for sign operation")
         env["ADE_SIGN_PRIVATE_KEY_PEM"] = private_key_pem
     try:
         proc = subprocess.run(
-            ["node", str(SIGN_CLI_JS), op],
-            input=stdin_text,
+            [node_bin, str(SIGN_CLI_JS), op],
+            input=stdin_text.encode("utf-8"),
             capture_output=True,
-            text=True,
             timeout=NODE_TIMEOUT_SEC,
             env=env,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SignError("signature", f"node signing core failed: {exc}") from exc
-    out = proc.stdout.strip()
-    if not out:
-        raise SignError("signature", f"node signing core returned empty output (rc={proc.returncode})")
+        raise SignError("signature", "node signing core execution failed") from exc
+    raw_out = proc.stdout.strip()
+    if not raw_out:
+        raise SignError("signature", "node signing core returned empty output")
     try:
-        data = json.loads(out)
-    except json.JSONDecodeError as exc:
-        raise SignError("signature", f"node signing core returned non-JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise SignError("signature", "node signing core returned malformed payload")
-    if proc.returncode != 0 or not data.get("ok"):
-        code = str(data.get("error_code") or "signature")
-        err = str(data.get("error") or f"rc={proc.returncode}")
-        raise SignError(code, err)
+        text_out = decode_strict_utf8(raw_out)
+        data = json.loads(text_out)
+    except (SignError, json.JSONDecodeError) as exc:
+        raise SignError("signature", "node signing core returned malformed JSON") from exc
+    if not isinstance(data, dict) or type(data.get("ok")) is not bool:
+        raise SignError("signature", "node signing core returned malformed envelope")
+    if proc.returncode != 0 or data["ok"] is not True:
+        raw_code = data.get("error_code")
+        code = raw_code if isinstance(raw_code, str) and KEY_ID_RE.fullmatch(raw_code) else "signature"
+        err = data.get("error")
+        msg = err if isinstance(err, str) and len(err) <= 200 else "cryptographic core rejected input"
+        raise SignError(code, msg)
     return data
 
 
 def generate_keypair() -> dict[str, str]:
     res = _run_node_core("keygen")
+    for field in ("public_key_pem", "private_key_pem", "public_key_b64"):
+        if not isinstance(res.get(field), str) or not res[field]:
+            raise SignError("key", "keygen returned malformed output")
     return {
-        "public_key_pem": str(res["public_key_pem"]),
-        "private_key_pem": str(res["private_key_pem"]),
-        "public_key_b64": str(res["public_key_b64"]),
+        "public_key_pem": res["public_key_pem"],
+        "private_key_pem": res["private_key_pem"],
+        "public_key_b64": res["public_key_b64"],
     }
 
 
-def _validate_public_key(pub_text: str) -> str:
-    trimmed = pub_text.strip()
-    if not trimmed:
+def _normalize_public_key_pem(pub_text: str) -> str:
+    if not isinstance(pub_text, str) or not pub_text.strip():
         raise SignError("key", "public key is empty")
-    if "PRIVATE KEY" in trimmed:
+    if "PRIVATE KEY" in pub_text:
         raise SignError("key", "private key material refused in public key registry")
-    # Probe Node crypto key loader via a dummy verify call with an empty sig
-    dummy = json.dumps(
-        {
-            "type": MSG_TYPE,
-            "v": 1,
-            "alg": "ed25519",
-            "sig": "A" * 86 + "==",
-        },
-        separators=(",", ":"),
-    )
-    req = json.dumps({"raw_object": dummy, "public_key": trimmed})
-    _run_node_core("verify", req)
-    return trimmed
+    req = canonicalize_jcs({"public_key": pub_text.strip()})
+    res = _run_node_core("normalize-pubkey", req)
+    canonical_pem = res.get("public_key_pem")
+    if not isinstance(canonical_pem, str) or not canonical_pem.startswith("-----BEGIN PUBLIC KEY-----"):
+        raise SignError("key", "invalid SPKI PEM public key")
+    return canonical_pem
 
 
 # ---------------------------------------------------------------------------
-# Split Key Registry (Static TOML + Dynamic SQLite)
+# Split Key Registry (Static TOML + Dynamic SQLite, flock-serialized)
 # ---------------------------------------------------------------------------
 
 
@@ -481,14 +659,14 @@ def _validate_key_fields(
     revoked: bool,
     source: str,
 ) -> None:
-    if not KEY_ID_RE.match(key_id):
-        raise SignError("key", f"invalid key_id: {key_id!r}")
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise SignError("key", "invalid key_id")
     if owner_type not in ALLOWED_OWNER_TYPES:
-        raise SignError("key", f"invalid owner_type: {owner_type!r}")
-    if not ID_STR_RE.match(owner_id):
-        raise SignError("key", f"invalid owner_id: {owner_id!r}")
+        raise SignError("key", "invalid owner_type")
+    if not isinstance(owner_id, str) or not ID_STR_RE.fullmatch(owner_id):
+        raise SignError("key", "invalid owner_id")
     if provenance not in ALLOWED_PROVENANCE:
-        raise SignError("key", f"invalid provenance: {provenance!r}")
+        raise SignError("key", "invalid provenance")
     if source == "session" and (provenance == "operator" or owner_type == "operator"):
         raise SignError("key", "operator keys are forbidden in dynamic session-keys registry")
     if provenance == "operator" and owner_type != "operator":
@@ -499,40 +677,49 @@ def _validate_key_fields(
     e_ts = parse_utc(expires)
     if e_ts <= c_ts:
         raise SignError("key", "key expires must be after created")
-    if not isinstance(revoked, bool):
+    if type(revoked) is not bool:
         raise SignError("key", "revoked must be boolean")
 
 
+def _toml_quote(val: str) -> str:
+    """Serialize a TOML basic string safely, escaping control characters and DEL (0x7f)."""
+    encoded = json.dumps(val, ensure_ascii=False)
+    return encoded.replace("\x7f", "\\u007f")
+
+
 def load_static_registry(path: Path) -> dict[str, KeyRecord]:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return {}
-    raw = _read_regular_nofollow(path)
+    _ensure_trusted_dir(path.parent, failure_class="key")
+    raw = _read_regular_nofollow(path, require_private_mode=True, require_owner=True, failure_class="key")
     try:
         doc = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as exc:
-        raise SignError("key", f"malformed static key registry {path}: {exc}") from exc
+        raise SignError("key", "malformed static key registry") from exc
     keys_table = doc.get("keys", {})
     if not isinstance(keys_table, dict):
         raise SignError("key", "static key registry [keys] must be a table")
     out: dict[str, KeyRecord] = {}
     for key_id, entry in keys_table.items():
         if not isinstance(entry, dict):
-            raise SignError("key", f"malformed entry for {key_id}")
+            raise SignError("key", "malformed static key entry")
+        rev_raw = entry.get("revoked", False)
+        if type(rev_raw) is not bool:
+            raise SignError("key", "revoked must be boolean")
+        pub_raw = entry.get("public_key", "")
+        if not isinstance(pub_raw, str) or not pub_raw.strip() or "PRIVATE KEY" in pub_raw:
+            raise SignError("key", "invalid public_key in static registry")
         rec = KeyRecord(
             key_id=str(key_id),
-            public_key=str(entry.get("public_key", "")).strip(),
+            public_key=pub_raw.strip() + "\n",
             owner_type=str(entry.get("owner_type", "")),
             owner_id=str(entry.get("owner_id", "")),
             provenance=str(entry.get("provenance", "")),
             created=str(entry.get("created", "")),
             expires=str(entry.get("expires", "")),
-            revoked=bool(entry.get("revoked", False))
-            if isinstance(entry.get("revoked", False), bool)
-            else "invalid",  # type: ignore[arg-type]
+            revoked=rev_raw,
             source="static",
         )
-        if not rec.public_key or "PRIVATE KEY" in rec.public_key:
-            raise SignError("key", f"invalid public_key for {key_id}")
         _validate_key_fields(
             key_id=rec.key_id,
             owner_type=rec.owner_type,
@@ -547,10 +734,6 @@ def load_static_registry(path: Path) -> dict[str, KeyRecord]:
     return out
 
 
-def _toml_quote(val: str) -> str:
-    return json.dumps(val, ensure_ascii=False)
-
-
 def save_static_registry(path: Path, records: dict[str, KeyRecord]) -> None:
     lines = ["# ADE item-24 static public-key registry (no private keys)\n"]
     for key_id in sorted(records.keys()):
@@ -563,55 +746,68 @@ def save_static_registry(path: Path, records: dict[str, KeyRecord]) -> None:
         lines.append(f"created = {_toml_quote(r.created)}\n")
         lines.append(f"expires = {_toml_quote(r.expires)}\n")
         lines.append(f"revoked = {'true' if r.revoked else 'false'}\n")
-    _atomic_write_private(path, "".join(lines))
+    _atomic_write_private(path, "".join(lines), failure_class="key")
 
 
 def _open_session_keys_db(db_path: Path) -> sqlite3.Connection:
-    _ensure_private_dir(db_path.parent)
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    _validate_sqlite_path(db_path, failure_class="key")
+    prev_umask = os.umask(0o077)
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    except sqlite3.Error as exc:
+        raise SignError("key", "session key store unavailable") from exc
+    finally:
+        os.umask(prev_umask)
     try:
         os.chmod(db_path, 0o600)
-    except OSError:
-        pass
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=FULL")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS session_keys (
-            key_id TEXT PRIMARY KEY,
-            public_key TEXT NOT NULL,
-            owner_type TEXT NOT NULL CHECK (owner_type = 'agent'),
-            owner_id TEXT NOT NULL,
-            provenance TEXT NOT NULL CHECK (provenance IN ('cloud', 'mac-local', 'relay')),
-            created TEXT NOT NULL,
-            expires TEXT NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_keys (
+                key_id TEXT PRIMARY KEY,
+                public_key TEXT NOT NULL,
+                owner_type TEXT NOT NULL CHECK (owner_type = 'agent'),
+                owner_id TEXT NOT NULL,
+                provenance TEXT NOT NULL CHECK (provenance IN ('cloud', 'mac-local', 'relay')),
+                created TEXT NOT NULL,
+                expires TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
+            )
+            """
         )
-        """
-    )
-    return conn
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(db_path) + suffix)
+            if p.exists():
+                os.chmod(p, 0o600)
+        return conn
+    except (OSError, sqlite3.Error) as exc:
+        conn.close()
+        raise SignError("key", "session key store initialization failed") from exc
 
 
 def load_session_registry(db_path: Path) -> dict[str, KeyRecord]:
-    if not db_path.exists():
+    if not db_path.exists() and not db_path.is_symlink():
         return {}
+    conn = _open_session_keys_db(db_path)
     try:
-        conn = _open_session_keys_db(db_path)
-        try:
-            rows = conn.execute(
-                "SELECT key_id, public_key, owner_type, owner_id, provenance, created, expires, revoked "
-                "FROM session_keys"
-            ).fetchall()
-        finally:
-            conn.close()
+        rows = conn.execute(
+            "SELECT key_id, public_key, owner_type, owner_id, provenance, created, expires, revoked "
+            "FROM session_keys"
+        ).fetchall()
     except sqlite3.Error as exc:
-        raise SignError("key", f"session key store unreadable: {exc}") from exc
+        raise SignError("key", "session key store unreadable") from exc
+    finally:
+        conn.close()
 
     out: dict[str, KeyRecord] = {}
     for row in rows:
+        pub_raw = str(row[1]).strip()
+        if not pub_raw or "PRIVATE KEY" in pub_raw:
+            raise SignError("key", "invalid session public_key")
         rec = KeyRecord(
             key_id=str(row[0]),
-            public_key=str(row[1]).strip(),
+            public_key=pub_raw + "\n",
             owner_type=str(row[2]),
             owner_id=str(row[3]),
             provenance=str(row[4]),
@@ -620,8 +816,6 @@ def load_session_registry(db_path: Path) -> dict[str, KeyRecord]:
             revoked=bool(row[7]),
             source="session",
         )
-        if not rec.public_key or "PRIVATE KEY" in rec.public_key:
-            raise SignError("key", f"invalid session public_key for {rec.key_id}")
         _validate_key_fields(
             key_id=rec.key_id,
             owner_type=rec.owner_type,
@@ -647,11 +841,12 @@ def add_key(
     store: str = "static",
     static_path: Path | None = None,
     session_db: Path | None = None,
+    lock_path: Path | None = None,
     now_epoch: int | None = None,
 ) -> KeyRecord:
     if store not in ("static", "session"):
-        raise SignError("key", f"invalid store: {store}")
-    pub_clean = _validate_public_key(public_key)
+        raise SignError("key", "invalid key store")
+    pub_canonical = _normalize_public_key_pem(public_key)
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     created = format_utc(now)
     _validate_key_fields(
@@ -666,28 +861,29 @@ def add_key(
     )
     sp = static_path or default_static_keys_path()
     sdb = session_db or default_session_keys_db()
+    lp = lock_path or default_registry_lock_path(sdb)
 
-    static_map = load_static_registry(sp)
-    session_map = load_session_registry(sdb)
-    if key_id in static_map or key_id in session_map:
-        raise SignError("key", f"key_id already registered: {key_id}")
+    with _registry_lock(lp):
+        static_map = load_static_registry(sp)
+        session_map = load_session_registry(sdb)
+        if key_id in static_map or key_id in session_map:
+            raise SignError("key", "key_id already registered")
 
-    rec = KeyRecord(
-        key_id=key_id,
-        public_key=pub_clean,
-        owner_type=owner_type,
-        owner_id=owner_id,
-        provenance=provenance,
-        created=created,
-        expires=expires,
-        revoked=False,
-        source=store,
-    )
-    if store == "static":
-        static_map[key_id] = rec
-        save_static_registry(sp, static_map)
-    else:
-        try:
+        rec = KeyRecord(
+            key_id=key_id,
+            public_key=pub_canonical,
+            owner_type=owner_type,
+            owner_id=owner_id,
+            provenance=provenance,
+            created=created,
+            expires=expires,
+            revoked=False,
+            source=store,
+        )
+        if store == "static":
+            static_map[key_id] = rec
+            save_static_registry(sp, static_map)
+        else:
             conn = _open_session_keys_db(sdb)
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -706,14 +902,12 @@ def add_key(
                     ),
                 )
                 conn.execute("COMMIT")
-            except Exception:
+            except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
-                raise
+                raise SignError("key", "failed to insert session key") from exc
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
-            raise SignError("key", f"failed to insert session key: {exc}") from exc
-    return rec
+        return rec
 
 
 def revoke_key(
@@ -721,56 +915,59 @@ def revoke_key(
     *,
     static_path: Path | None = None,
     session_db: Path | None = None,
+    lock_path: Path | None = None,
 ) -> KeyRecord:
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise SignError("key", "invalid key_id")
     sp = static_path or default_static_keys_path()
     sdb = session_db or default_session_keys_db()
-    static_map = load_static_registry(sp)
-    session_map = load_session_registry(sdb)
-    if key_id in static_map and key_id in session_map:
-        raise SignError("key", f"conflicting key_id in both static and session stores: {key_id}")
-    if key_id in static_map:
-        old = static_map[key_id]
-        updated = KeyRecord(
-            key_id=old.key_id,
-            public_key=old.public_key,
-            owner_type=old.owner_type,
-            owner_id=old.owner_id,
-            provenance=old.provenance,
-            created=old.created,
-            expires=old.expires,
-            revoked=True,
-            source="static",
-        )
-        static_map[key_id] = updated
-        save_static_registry(sp, static_map)
-        return updated
-    if key_id in session_map:
-        old = session_map[key_id]
-        try:
+    lp = lock_path or default_registry_lock_path(sdb)
+
+    with _registry_lock(lp):
+        static_map = load_static_registry(sp)
+        session_map = load_session_registry(sdb)
+        if key_id in static_map and key_id in session_map:
+            raise SignError("key", "conflicting key_id across static and session stores")
+        if key_id in static_map:
+            old = static_map[key_id]
+            updated = KeyRecord(
+                key_id=old.key_id,
+                public_key=old.public_key,
+                owner_type=old.owner_type,
+                owner_id=old.owner_id,
+                provenance=old.provenance,
+                created=old.created,
+                expires=old.expires,
+                revoked=True,
+                source="static",
+            )
+            static_map[key_id] = updated
+            save_static_registry(sp, static_map)
+            return updated
+        if key_id in session_map:
+            old = session_map[key_id]
             conn = _open_session_keys_db(sdb)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("UPDATE session_keys SET revoked = 1 WHERE key_id = ?", (key_id,))
                 conn.execute("COMMIT")
-            except Exception:
+            except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
-                raise
+                raise SignError("key", "failed to revoke session key") from exc
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
-            raise SignError("key", f"failed to revoke session key: {exc}") from exc
-        return KeyRecord(
-            key_id=old.key_id,
-            public_key=old.public_key,
-            owner_type=old.owner_type,
-            owner_id=old.owner_id,
-            provenance=old.provenance,
-            created=old.created,
-            expires=old.expires,
-            revoked=True,
-            source="session",
-        )
-    raise SignError("key", f"unknown key_id: {key_id}")
+            return KeyRecord(
+                key_id=old.key_id,
+                public_key=old.public_key,
+                owner_type=old.owner_type,
+                owner_id=old.owner_id,
+                provenance=old.provenance,
+                created=old.created,
+                expires=old.expires,
+                revoked=True,
+                source="session",
+            )
+        raise SignError("key", "unknown key_id")
 
 
 def lookup_key(
@@ -780,24 +977,26 @@ def lookup_key(
     session_db: Path | None = None,
     static_only: bool = False,
 ) -> KeyRecord:
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise SignError("key", "invalid key_id")
     sp = static_path or default_static_keys_path()
     sdb = session_db or default_session_keys_db()
     static_map = load_static_registry(sp)
     if static_only:
         rec = static_map.get(key_id)
         if rec is None:
-            raise SignError("key", f"unknown static key_id: {key_id}")
+            raise SignError("key", "unknown static key_id")
         return rec
     session_map = load_session_registry(sdb)
     in_static = key_id in static_map
     in_session = key_id in session_map
     if in_static and in_session:
-        raise SignError("key", f"ambiguous key_id in both static and session stores: {key_id}")
+        raise SignError("key", "ambiguous key_id across static and session stores")
     if in_static:
         return static_map[key_id]
     if in_session:
         return session_map[key_id]
-    raise SignError("key", f"unknown key_id: {key_id}")
+    raise SignError("key", "unknown key_id")
 
 
 def list_keys(
@@ -809,9 +1008,8 @@ def list_keys(
     sdb = session_db or default_session_keys_db()
     static_map = load_static_registry(sp)
     session_map = load_session_registry(sdb)
-    overlap = set(static_map.keys()) & set(session_map.keys())
-    if overlap:
-        raise SignError("key", f"conflicting key_ids across stores: {sorted(overlap)}")
+    if set(static_map.keys()) & set(session_map.keys()):
+        raise SignError("key", "conflicting key_ids across static and session stores")
     merged = list(static_map.values()) + list(session_map.values())
     merged.sort(key=lambda r: (r.source, r.key_id))
     return [
@@ -839,13 +1037,16 @@ class ReplayStore:
         self.db_path = db_path
 
     def _connect(self) -> sqlite3.Connection:
+        _validate_sqlite_path(self.db_path, failure_class="replay")
+        prev_umask = os.umask(0o077)
         try:
-            _ensure_private_dir(self.db_path.parent)
             conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
-            try:
-                os.chmod(self.db_path, 0o600)
-            except OSError:
-                pass
+        except sqlite3.Error as exc:
+            raise SignError("replay", "replay store unavailable") from exc
+        finally:
+            os.umask(prev_umask)
+        try:
+            os.chmod(self.db_path, 0o600)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute(
@@ -872,25 +1073,27 @@ class ReplayStore:
                 )
                 """
             )
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(self.db_path) + suffix)
+                if p.exists():
+                    os.chmod(p, 0o600)
             return conn
-        except sqlite3.Error as exc:
-            raise SignError("replay", f"replay store unavailable: {exc}") from exc
+        except (OSError, sqlite3.Error) as exc:
+            conn.close()
+            raise SignError("replay", "replay store initialization failed") from exc
 
     def has_nonce(self, receiver_scope: str, key_id: str, nonce: str) -> bool:
+        conn = self._connect()
         try:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT 1 FROM seen_nonces WHERE receiver_scope = ? AND key_id = ? AND nonce = ?",
-                    (receiver_scope, key_id, nonce),
-                ).fetchone()
-                return row is not None
-            finally:
-                conn.close()
-        except SignError:
-            raise
+            row = conn.execute(
+                "SELECT 1 FROM seen_nonces WHERE receiver_scope = ? AND key_id = ? AND nonce = ?",
+                (receiver_scope, key_id, nonce),
+            ).fetchone()
+            return row is not None
         except sqlite3.Error as exc:
-            raise SignError("replay", f"replay lookup failed: {exc}") from exc
+            raise SignError("replay", "replay lookup failed") from exc
+        finally:
+            conn.close()
 
     def record_nonce(
         self,
@@ -901,49 +1104,40 @@ class ReplayStore:
         now_epoch: int,
         skew_sec: int = DEFAULT_SKEW_SEC,
     ) -> None:
+        conn = self._connect()
         try:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO seen_nonces (receiver_scope, key_id, nonce, exp_unix, recorded_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (receiver_scope, key_id, nonce, int(exp_unix), int(now_epoch)),
-                )
-                # Retention >= max(exp + skew, recorded_at + 25h)
-                conn.execute(
-                    "DELETE FROM seen_nonces WHERE exp_unix < ? AND recorded_at < ?",
-                    (int(now_epoch) - int(skew_sec), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
-                )
-                conn.execute("COMMIT")
-            except sqlite3.IntegrityError as exc:
-                conn.execute("ROLLBACK")
-                raise SignError("replay", "duplicate (key_id, nonce) replay detected") from exc
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        except SignError:
-            raise
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO seen_nonces (receiver_scope, key_id, nonce, exp_unix, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (receiver_scope, key_id, nonce, int(exp_unix), int(now_epoch)),
+            )
+            conn.execute(
+                "DELETE FROM seen_nonces WHERE exp_unix < ? AND recorded_at < ?",
+                (int(now_epoch) - int(skew_sec), int(now_epoch) - MIN_REPLAY_RETENTION_SEC),
+            )
+            conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            conn.execute("ROLLBACK")
+            raise SignError("replay", "duplicate (key_id, nonce) replay detected") from exc
         except sqlite3.Error as exc:
-            raise SignError("replay", f"replay persist failed: {exc}") from exc
+            conn.execute("ROLLBACK")
+            raise SignError("replay", "replay persist failed") from exc
+        finally:
+            conn.close()
 
     def has_spent_approval(self, key_id: str, nonce: str) -> bool:
+        conn = self._connect()
         try:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT 1 FROM spent_approvals WHERE key_id = ? AND nonce = ?",
-                    (key_id, nonce),
-                ).fetchone()
-                return row is not None
-            finally:
-                conn.close()
-        except SignError:
-            raise
+            row = conn.execute(
+                "SELECT 1 FROM spent_approvals WHERE key_id = ? AND nonce = ?",
+                (key_id, nonce),
+            ).fetchone()
+            return row is not None
         except sqlite3.Error as exc:
-            raise SignError("replay", f"spent-approval lookup failed: {exc}") from exc
+            raise SignError("replay", "spent-approval lookup failed") from exc
+        finally:
+            conn.close()
 
     def spend_approval(
         self,
@@ -953,28 +1147,23 @@ class ReplayStore:
         exp_unix: int,
         now_epoch: int,
     ) -> None:
+        conn = self._connect()
         try:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO spent_approvals (key_id, nonce, action_digest, exp_unix, spent_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (key_id, nonce, action_digest, int(exp_unix), int(now_epoch)),
-                )
-                conn.execute("COMMIT")
-            except sqlite3.IntegrityError as exc:
-                conn.execute("ROLLBACK")
-                raise SignError("replay", "operator approval already spent") from exc
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-        except SignError:
-            raise
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO spent_approvals (key_id, nonce, action_digest, exp_unix, spent_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (key_id, nonce, action_digest, int(exp_unix), int(now_epoch)),
+            )
+            conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            conn.execute("ROLLBACK")
+            raise SignError("replay", "operator approval already spent") from exc
         except sqlite3.Error as exc:
-            raise SignError("replay", f"spent-approval persist failed: {exc}") from exc
+            conn.execute("ROLLBACK")
+            raise SignError("replay", "spent-approval persist failed") from exc
+        finally:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -988,14 +1177,16 @@ def _load_private_key(
     private_key_file: Path | None = None,
 ) -> str:
     if private_key_file is not None:
-        pem = _read_regular_nofollow(private_key_file, require_private_mode=True).strip()
+        pem = _read_regular_nofollow(
+            private_key_file, require_private_mode=True, require_owner=True, failure_class="key"
+        ).strip()
         if not pem:
-            raise SignError("key", f"empty private key file: {private_key_file}")
+            raise SignError("key", "empty private key file")
         return pem
     env_name = private_key_env or "ADE_SIGN_PRIVATE_KEY_PEM"
     pem = os.environ.get(env_name, "").strip()
     if not pem:
-        raise SignError("key", f"private key not available in environment variable {env_name}")
+        raise SignError("key", "private key not available in environment")
     return pem
 
 
@@ -1014,19 +1205,19 @@ def sign_message(
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     rec = lookup_key(key_id, static_path=static_path, session_db=session_db)
     if rec.revoked:
-        raise SignError("key", f"cannot sign with revoked key_id: {key_id}")
+        raise SignError("key", "cannot sign with revoked key")
     if parse_utc(rec.expires) <= now:
-        raise SignError("key", f"cannot sign with expired key_id: {key_id}")
+        raise SignError("key", "cannot sign with expired key")
 
     fields = parse_strict_json(raw_fields_json)
     if not isinstance(fields, dict):
         raise SignError("version", "input JSON must be an object")
     to_obj = fields.get("to")
-    if not isinstance(to_obj, dict) or not isinstance(to_obj.get("id"), str) or not ID_STR_RE.match(to_obj["id"]):
+    if not isinstance(to_obj, dict) or not isinstance(to_obj.get("id"), str) or not ID_STR_RE.fullmatch(to_obj["id"]):
         raise SignError("version", "to.id must be a non-empty string")
     if set(to_obj.keys()) - {"id", "inbox"}:
         raise SignError("version", "unexpected field in to")
-    if "inbox" in to_obj and (not isinstance(to_obj["inbox"], str) or not ID_STR_RE.match(to_obj["inbox"])):
+    if "inbox" in to_obj and (not isinstance(to_obj["inbox"], str) or not ID_STR_RE.fullmatch(to_obj["inbox"])):
         raise SignError("version", "to.inbox must be a non-empty string")
 
     if "payload" not in fields:
@@ -1037,15 +1228,15 @@ def sign_message(
 
     msg_kind = kind or fields.get("kind") or "live"
     if msg_kind not in ALLOWED_KINDS:
-        raise SignError("version", f"invalid message kind: {msg_kind!r}")
+        raise SignError("version", "invalid message kind")
 
     default_ttl, max_ttl = TTL_LIMITS[(rec.provenance, msg_kind)]
     ttl = default_ttl if exp_seconds is None else int(exp_seconds)
     if ttl <= 0 or ttl > max_ttl:
-        raise SignError("expiry", f"exp seconds {ttl} outside (0, {max_ttl}] for {rec.provenance}/{msg_kind}")
+        raise SignError("expiry", "validity window out of allowed range")
 
     nonce = fields.get("nonce") or f"msg-{uuid.uuid4().hex}"
-    if not isinstance(nonce, str) or not NONCE_RE.match(nonce):
+    if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
         raise SignError("version", "invalid nonce")
 
     payload_canon = canonicalize_jcs(payload)
@@ -1068,18 +1259,24 @@ def sign_message(
         "payload": payload,
     }
     priv_pem = _load_private_key(private_key_env=private_key_env, private_key_file=private_key_file)
-    req = json.dumps({"raw_object": canonicalize_jcs(unsigned)})
+    req = canonicalize_jcs({"raw_object": canonicalize_jcs(unsigned)})
     res = _run_node_core("sign", req, private_key_pem=priv_pem)
-    signed = res["signed"]
+    signed = res.get("signed")
     if not isinstance(signed, dict):
         raise SignError("signature", "signing core returned invalid envelope")
     return signed
 
 
+def _derive_replay_scope(expected_to: str) -> str:
+    """Stable transport-neutral replay scope derived from the trusted receiving identity."""
+    return "to:" + hashlib.sha256(expected_to.encode("utf-8")).hexdigest()[:32]
+
+
 def verify_message(
     raw_envelope_json: str,
     *,
-    receiver_scope: str = "default",
+    expected_to: str,
+    expected_inbox: str | None = None,
     static_path: Path | None = None,
     session_db: Path | None = None,
     replay_db: Path | None = None,
@@ -1090,34 +1287,65 @@ def verify_message(
 ) -> tuple[bool, dict[str, Any]]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     audit_path = audit_log or default_audit_log()
-    key_id_meta: str | None = None
-    prov_meta: str | None = None
+    claimed_key_id: str | None = None
+    claimed_prov: str | None = None
     nonce_meta: str | None = None
 
-    def fail(fclass: str, reason: str) -> tuple[bool, dict[str, Any]]:
-        _append_audit(
-            audit_path,
-            op="verify-message",
-            ok=False,
-            failure_class=fclass,
-            key_id=key_id_meta,
-            provenance=prov_meta,
-            nonce=nonce_meta,
-            receiver_scope=receiver_scope,
+    if not isinstance(expected_to, str) or not ID_STR_RE.fullmatch(expected_to):
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "recipient",
+                "reason": "expected_to receiver identity is required",
+                "claimed_key_id": None,
+                "claimed_provenance": None,
+                "nonce": None,
+            },
         )
+    if expected_inbox is not None and (not isinstance(expected_inbox, str) or not ID_STR_RE.fullmatch(expected_inbox)):
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "recipient",
+                "reason": "invalid expected_inbox",
+                "claimed_key_id": None,
+                "claimed_provenance": None,
+                "nonce": None,
+            },
+        )
+
+    replay_scope = _derive_replay_scope(expected_to)
+
+    def fail(fclass: str, reason: str) -> tuple[bool, dict[str, Any]]:
+        try:
+            append_audit(
+                audit_path,
+                op="verify-message",
+                ok=False,
+                failure_class=fclass,
+                claimed_key_id=claimed_key_id,
+                claimed_provenance=claimed_prov,
+                nonce=nonce_meta,
+                receiver_scope=replay_scope,
+            )
+        except SignError:
+            fclass = "audit"
+            reason = "audit log unavailable"
         return (
             False,
             {
                 "ok": False,
                 "failure_class": fclass,
                 "reason": reason,
-                "key_id": _safe_meta(key_id_meta, 128),
-                "provenance": prov_meta if prov_meta in ALLOWED_PROVENANCE else None,
+                "claimed_key_id": _safe_meta(claimed_key_id, 128),
+                "claimed_provenance": claimed_prov if claimed_prov in ALLOWED_PROVENANCE else None,
                 "nonce": _safe_meta(nonce_meta, 128),
             },
         )
 
-    # Step 1: Envelope parses; type & major version supported
+    # Step 1: Envelope parses strictly; type, major version, and schema fields match
     try:
         obj = parse_strict_json(raw_envelope_json)
     except SignError as exc:
@@ -1127,59 +1355,54 @@ def verify_message(
 
     from_raw = obj.get("from")
     if isinstance(from_raw, dict) and isinstance(from_raw.get("key_id"), str):
-        key_id_meta = from_raw["key_id"]
+        claimed_key_id = from_raw["key_id"]
     if isinstance(obj.get("provenance"), str):
-        prov_meta = obj["provenance"]
+        claimed_prov = obj["provenance"]
     if isinstance(obj.get("nonce"), str):
         nonce_meta = obj["nonce"]
 
     if obj.get("type") != MSG_TYPE:
-        return fail("version", f"unsupported message type: {obj.get('type')!r}")
+        return fail("version", "unsupported message type")
     if type(obj.get("v")) is not int or obj["v"] != CONTRACT_VERSION:
-        return fail("version", f"unsupported contract version: {obj.get('v')!r}")
-    missing = MSG_REQUIRED_KEYS - set(obj.keys())
-    if missing:
-        return fail("version", f"missing required fields: {sorted(missing)}")
-    extra = set(obj.keys()) - MSG_ALLOWED_KEYS
-    if extra:
-        return fail("version", f"unexpected fields: {sorted(extra)}")
+        return fail("version", "unsupported contract version")
+    if (MSG_REQUIRED_KEYS - set(obj.keys())) or (set(obj.keys()) - MSG_ALLOWED_KEYS):
+        return fail("version", "envelope fields do not match v1 schema")
 
-    # Validate structural shapes before touching crypto
     if not isinstance(from_raw, dict) or set(from_raw.keys()) != {"type", "id", "key_id"}:
-        return fail("version", "from must contain exactly type, id, key_id")
+        return fail("version", "malformed from object")
     if from_raw["type"] not in ALLOWED_OWNER_TYPES:
         return fail("version", "invalid from.type")
-    if not isinstance(from_raw["id"], str) or not ID_STR_RE.match(from_raw["id"]):
+    if not isinstance(from_raw["id"], str) or not ID_STR_RE.fullmatch(from_raw["id"]):
         return fail("version", "invalid from.id")
-    if not isinstance(from_raw["key_id"], str) or not KEY_ID_RE.match(from_raw["key_id"]):
+    if not isinstance(from_raw["key_id"], str) or not KEY_ID_RE.fullmatch(from_raw["key_id"]):
         return fail("version", "invalid from.key_id")
 
     to_obj = obj.get("to")
-    if not isinstance(to_obj, dict) or not isinstance(to_obj.get("id"), str) or not ID_STR_RE.match(to_obj["id"]):
+    if not isinstance(to_obj, dict) or not isinstance(to_obj.get("id"), str) or not ID_STR_RE.fullmatch(to_obj["id"]):
         return fail("version", "invalid to.id")
     if set(to_obj.keys()) - {"id", "inbox"}:
         return fail("version", "unexpected field in to")
-    if "inbox" in to_obj and (not isinstance(to_obj["inbox"], str) or not ID_STR_RE.match(to_obj["inbox"])):
+    if "inbox" in to_obj and (not isinstance(to_obj["inbox"], str) or not ID_STR_RE.fullmatch(to_obj["inbox"])):
         return fail("version", "invalid to.inbox")
 
     nonce = obj.get("nonce")
-    if not isinstance(nonce, str) or not NONCE_RE.match(nonce):
+    if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
         return fail("version", "invalid nonce")
     msg_kind = obj.get("kind", "live")
     if msg_kind not in ALLOWED_KINDS:
-        return fail("version", f"invalid kind: {msg_kind!r}")
+        return fail("version", "invalid kind")
     payload_hash = obj.get("payload_hash")
-    if not isinstance(payload_hash, str) or not DIGEST_RE.match(payload_hash):
+    if not isinstance(payload_hash, str) or not DIGEST_RE.fullmatch(payload_hash):
         return fail("version", "invalid payload_hash format")
     payload = obj.get("payload")
     if not isinstance(payload, (dict, str)):
         return fail("version", "payload must be an object or string")
-    if not isinstance(obj.get("sig"), str) or not obj["sig"].strip():
-        return fail("version", "sig must be a non-empty string")
+    if not isinstance(obj.get("sig"), str) or not SIG_B64_RE.fullmatch(obj["sig"]):
+        return fail("version", "invalid signature encoding")
 
     # Step 2: Algorithm allow-list
     if obj.get("alg") not in ALLOWED_ALGS:
-        return fail("alg", f"disallowed algorithm: {obj.get('alg')!r}")
+        return fail("alg", "disallowed signature algorithm")
 
     # Step 3: Key exists, unexpired, unrevoked
     try:
@@ -1187,19 +1410,25 @@ def verify_message(
     except SignError as exc:
         return fail("key", exc.message)
     if rec.revoked:
-        return fail("key", f"key revoked: {rec.key_id}")
+        return fail("key", "signing key revoked")
     try:
         key_exp = parse_utc(rec.expires)
     except SignError as exc:
         return fail("key", exc.message)
     if key_exp <= now:
-        return fail("key", f"key expired: {rec.key_id}")
+        return fail("key", "signing key expired")
 
-    # Step 3b (FM-5 fix): Provenance & sender identity must match registry record
+    # Step 3b: Provenance & sender identity match registered key record
     if obj.get("provenance") != rec.provenance:
         return fail("provenance", "envelope provenance does not match registered key provenance")
     if from_raw["type"] != rec.owner_type or from_raw["id"] != rec.owner_id:
         return fail("provenance", "envelope sender identity does not match registered key owner")
+
+    # Step 3c: Receiving endpoint binding (prevents cross-recipient misdelivery/replay)
+    if to_obj["id"] != expected_to:
+        return fail("recipient", "envelope recipient does not match expected receiver")
+    if expected_inbox is not None and to_obj.get("inbox") != expected_inbox:
+        return fail("recipient", "envelope inbox does not match expected inbox")
 
     # Step 4: Expiry & validity window checks
     try:
@@ -1211,16 +1440,16 @@ def verify_message(
         return fail("expiry", "exp must be strictly after iat")
     _, max_window = TTL_LIMITS[(rec.provenance, msg_kind)]
     if (exp_unix - iat_unix) > max_window:
-        return fail("expiry", f"validity window {exp_unix - iat_unix}s exceeds {max_window}s max")
+        return fail("expiry", "validity window exceeds maximum for provenance/kind")
     if iat_unix > now + skew_sec:
         return fail("expiry", "iat is in the future beyond clock skew")
     if exp_unix <= now - skew_sec:
         return fail("expiry", "envelope is expired")
 
-    # Step 5: Replay pre-check (before payload hashing/decoding)
+    # Step 5: Replay pre-check (transport-neutral receiver scope)
     store = ReplayStore(replay_db or default_replay_db())
     try:
-        if store.has_nonce(receiver_scope, rec.key_id, nonce):
+        if store.has_nonce(replay_scope, rec.key_id, nonce):
             return fail("replay", "nonce already seen")
     except SignError as exc:
         return fail("replay", exc.message)
@@ -1233,32 +1462,47 @@ def verify_message(
     if not hmac.compare_digest(computed_hash, payload_hash):
         return fail("hash", "payload_hash mismatch")
 
-    # Step 7: Ed25519 signature verification (domain-separated)
+    # Step 7: Ed25519 signature verification (domain-separated; strict bool check)
     try:
-        req = json.dumps({"raw_object": canonicalize_jcs(obj), "public_key": rec.public_key})
+        req = canonicalize_jcs({"raw_object": canonicalize_jcs(obj), "public_key": rec.public_key})
         res = _run_node_core("verify", req)
-        verified = bool(res.get("verified"))
+        verified = res.get("verified")
     except SignError as exc:
         return fail("signature", exc.message)
-    if not verified:
+    if type(verified) is not bool or verified is not True:
         return fail("signature", "Ed25519 signature verification failed")
 
-    # Step 8: Durable replay commit (atomic BEGIN IMMEDIATE; closes race & nonce-poisoning)
+    # Step 8: Durable replay commit (atomic BEGIN IMMEDIATE)
     try:
-        store.record_nonce(receiver_scope, rec.key_id, nonce, exp_unix, now, skew_sec=skew_sec)
+        store.record_nonce(replay_scope, rec.key_id, nonce, exp_unix, now, skew_sec=skew_sec)
     except SignError as exc:
         return fail("replay", exc.message)
 
-    _append_audit(
-        audit_path,
-        op="verify-message",
-        ok=True,
-        failure_class=None,
-        key_id=rec.key_id,
-        provenance=rec.provenance,
-        nonce=nonce,
-        receiver_scope=receiver_scope,
-    )
+    # Step 9: Fail-closed audit record (audit availability gates acceptance)
+    try:
+        append_audit(
+            audit_path,
+            op="verify-message",
+            ok=True,
+            failure_class=None,
+            verified_key_id=rec.key_id,
+            verified_provenance=rec.provenance,
+            nonce=nonce,
+            receiver_scope=replay_scope,
+        )
+    except SignError:
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "audit",
+                "reason": "audit log unavailable",
+                "claimed_key_id": rec.key_id,
+                "claimed_provenance": rec.provenance,
+                "nonce": nonce,
+            },
+        )
+
     out: dict[str, Any] = {
         "ok": True,
         "type": MSG_TYPE,
@@ -1295,26 +1539,25 @@ def sign_approval(
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
-    # Operator-only static registry guard
     rec = lookup_key(key_id, static_path=static_path, static_only=True)
     if rec.provenance != "operator" or rec.owner_type != "operator":
-        raise SignError("provenance", f"key_id {key_id} is not an operator key")
+        raise SignError("provenance", "key is not an operator key")
     if rec.revoked:
-        raise SignError("key", f"operator key revoked: {key_id}")
+        raise SignError("key", "operator key revoked")
     if parse_utc(rec.expires) <= now:
-        raise SignError("key", f"operator key expired: {key_id}")
+        raise SignError("key", "operator key expired")
 
     ttl = int(exp_seconds)
     if ttl <= 0 or ttl > APPROVAL_MAX_TTL_SEC:
-        raise SignError("expiry", f"approval exp seconds {ttl} outside (0, {APPROVAL_MAX_TTL_SEC}]")
+        raise SignError("expiry", "approval validity window out of allowed range")
 
     action_obj = parse_strict_json(raw_action_json)
     if not isinstance(action_obj, dict):
         raise SignError("version", "canonical action request must be a JSON object")
-    atype = action_type or action_obj.get("action_type")
-    if not isinstance(atype, str) or not ACTION_TYPE_RE.match(atype):
-        raise SignError("version", "action_type is required and must be a valid identifier")
-    if "action_type" in action_obj and action_obj["action_type"] != atype:
+    req_atype = action_obj.get("action_type")
+    if not isinstance(req_atype, str) or not ACTION_TYPE_RE.fullmatch(req_atype):
+        raise SignError("version", "canonical action request must include valid action_type")
+    if action_type is not None and action_type != req_atype:
         raise SignError("version", "action_type flag disagrees with action request")
 
     action_digest = sha256_digest(canonicalize_jcs(action_obj))
@@ -1323,7 +1566,7 @@ def sign_approval(
         "v": CONTRACT_VERSION,
         "alg": "ed25519",
         "key_id": rec.key_id,
-        "action_type": atype,
+        "action_type": req_atype,
         "action_digest": action_digest,
         "iat": format_utc(now),
         "exp": format_utc(now + ttl),
@@ -1333,9 +1576,9 @@ def sign_approval(
         private_key_env=private_key_env or "ADE_OPERATOR_APPROVAL_PRIVATE_KEY_PEM",
         private_key_file=private_key_file,
     )
-    req = json.dumps({"raw_object": canonicalize_jcs(unsigned)})
+    req = canonicalize_jcs({"raw_object": canonicalize_jcs(unsigned)})
     res = _run_node_core("sign", req, private_key_pem=priv_pem)
-    signed = res["signed"]
+    signed = res.get("signed")
     if not isinstance(signed, dict):
         raise SignError("signature", "signing core returned invalid approval")
     return signed
@@ -1345,6 +1588,7 @@ def check_approval(
     raw_assertion_json: str,
     raw_action_json: str,
     *,
+    expected_action_type: str,
     static_path: Path | None = None,
     replay_db: Path | None = None,
     audit_log: Path | None = None,
@@ -1353,29 +1597,36 @@ def check_approval(
 ) -> tuple[bool, dict[str, Any]]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     audit_path = audit_log or default_audit_log()
-    key_id_meta: str | None = None
+    claimed_key_id: str | None = None
     nonce_meta: str | None = None
 
     def fail(fclass: str, reason: str) -> tuple[bool, dict[str, Any]]:
-        _append_audit(
-            audit_path,
-            op="check-approval",
-            ok=False,
-            failure_class=fclass,
-            key_id=key_id_meta,
-            provenance="operator",
-            nonce=nonce_meta,
-        )
+        try:
+            append_audit(
+                audit_path,
+                op="check-approval",
+                ok=False,
+                failure_class=fclass,
+                claimed_key_id=claimed_key_id,
+                claimed_provenance="operator",
+                nonce=nonce_meta,
+            )
+        except SignError:
+            fclass = "audit"
+            reason = "audit log unavailable"
         return (
             False,
             {
                 "ok": False,
                 "failure_class": fclass,
                 "reason": reason,
-                "key_id": _safe_meta(key_id_meta, 128),
+                "claimed_key_id": _safe_meta(claimed_key_id, 128),
                 "nonce": _safe_meta(nonce_meta, 128),
             },
         )
+
+    if not isinstance(expected_action_type, str) or not ACTION_TYPE_RE.fullmatch(expected_action_type):
+        return fail("version", "expected_action_type is required")
 
     try:
         obj = parse_strict_json(raw_assertion_json)
@@ -1385,30 +1636,30 @@ def check_approval(
         return fail("version", "approval assertion must be a JSON object")
 
     if isinstance(obj.get("key_id"), str):
-        key_id_meta = obj["key_id"]
+        claimed_key_id = obj["key_id"]
     if isinstance(obj.get("nonce"), str):
         nonce_meta = obj["nonce"]
 
     if obj.get("type") != APPROVAL_TYPE:
-        return fail("version", f"unsupported approval type: {obj.get('type')!r}")
+        return fail("version", "unsupported approval type")
     if type(obj.get("v")) is not int or obj["v"] != CONTRACT_VERSION:
-        return fail("version", f"unsupported approval version: {obj.get('v')!r}")
+        return fail("version", "unsupported approval version")
     if set(obj.keys()) != APPROVAL_KEYS:
         return fail("version", "approval fields do not match v1 schema")
-    if not isinstance(obj["key_id"], str) or not KEY_ID_RE.match(obj["key_id"]):
+    if not isinstance(obj["key_id"], str) or not KEY_ID_RE.fullmatch(obj["key_id"]):
         return fail("version", "invalid key_id")
-    if not isinstance(obj["action_type"], str) or not ACTION_TYPE_RE.match(obj["action_type"]):
+    if not isinstance(obj["action_type"], str) or not ACTION_TYPE_RE.fullmatch(obj["action_type"]):
         return fail("version", "invalid action_type")
-    if not isinstance(obj["action_digest"], str) or not DIGEST_RE.match(obj["action_digest"]):
+    if not isinstance(obj["action_digest"], str) or not DIGEST_RE.fullmatch(obj["action_digest"]):
         return fail("version", "invalid action_digest")
-    if not isinstance(obj["nonce"], str) or not NONCE_RE.match(obj["nonce"]):
+    if not isinstance(obj["nonce"], str) or not NONCE_RE.fullmatch(obj["nonce"]):
         return fail("version", "invalid nonce")
-    if not isinstance(obj["sig"], str) or not obj["sig"].strip():
-        return fail("version", "invalid sig")
+    if not isinstance(obj["sig"], str) or not SIG_B64_RE.fullmatch(obj["sig"]):
+        return fail("version", "invalid signature encoding")
 
     # Step 2: alg
     if obj.get("alg") not in ALLOWED_ALGS:
-        return fail("alg", f"disallowed algorithm: {obj.get('alg')!r}")
+        return fail("alg", "disallowed signature algorithm")
 
     # Step 3 & 3b: Operator-only static key lookup
     try:
@@ -1418,13 +1669,13 @@ def check_approval(
     if rec.provenance != "operator" or rec.owner_type != "operator":
         return fail("provenance", "approval key is not an operator key")
     if rec.revoked:
-        return fail("key", f"operator key revoked: {rec.key_id}")
+        return fail("key", "operator key revoked")
     try:
         key_exp = parse_utc(rec.expires)
     except SignError as exc:
         return fail("key", exc.message)
     if key_exp <= now:
-        return fail("key", f"operator key expired: {rec.key_id}")
+        return fail("key", "operator key expired")
 
     # Step 4: Expiry (short window: <= 900s)
     try:
@@ -1435,7 +1686,7 @@ def check_approval(
     if exp_unix <= iat_unix:
         return fail("expiry", "exp must be strictly after iat")
     if (exp_unix - iat_unix) > APPROVAL_MAX_TTL_SEC:
-        return fail("expiry", f"approval window exceeds {APPROVAL_MAX_TTL_SEC}s max")
+        return fail("expiry", "approval validity window exceeds maximum")
     if iat_unix > now + skew_sec:
         return fail("expiry", "iat is in the future beyond clock skew")
     if exp_unix <= now - skew_sec:
@@ -1449,13 +1700,16 @@ def check_approval(
     except SignError as exc:
         return fail("replay", exc.message)
 
-    # Step 6: Action request canonical digest binding
+    # Step 6: Mandatory operation discriminator + canonical action request digest binding
+    if obj["action_type"] != expected_action_type:
+        return fail("hash", "assertion action_type does not match expected operation")
     try:
         action_obj = parse_strict_json(raw_action_json)
         if not isinstance(action_obj, dict):
             return fail("hash", "canonical action request must be a JSON object")
-        if "action_type" in action_obj and action_obj["action_type"] != obj["action_type"]:
-            return fail("hash", "action_type mismatch between assertion and request")
+        req_atype = action_obj.get("action_type")
+        if not isinstance(req_atype, str) or req_atype != expected_action_type:
+            return fail("hash", "action request action_type missing or mismatched")
         computed = sha256_digest(canonicalize_jcs(action_obj))
     except SignError as exc:
         return fail("hash", exc.message)
@@ -1464,12 +1718,12 @@ def check_approval(
 
     # Step 7: Domain-separated Ed25519 signature verification
     try:
-        req = json.dumps({"raw_object": canonicalize_jcs(obj), "public_key": rec.public_key})
+        req = canonicalize_jcs({"raw_object": canonicalize_jcs(obj), "public_key": rec.public_key})
         res = _run_node_core("verify", req)
-        verified = bool(res.get("verified"))
+        verified = res.get("verified")
     except SignError as exc:
         return fail("signature", exc.message)
-    if not verified:
+    if type(verified) is not bool or verified is not True:
         return fail("signature", "Ed25519 signature verification failed")
 
     # Step 8: Atomic single-use consumption
@@ -1478,15 +1732,29 @@ def check_approval(
     except SignError as exc:
         return fail("replay", exc.message)
 
-    _append_audit(
-        audit_path,
-        op="check-approval",
-        ok=True,
-        failure_class=None,
-        key_id=rec.key_id,
-        provenance="operator",
-        nonce=obj["nonce"],
-    )
+    # Step 9: Fail-closed audit record
+    try:
+        append_audit(
+            audit_path,
+            op="check-approval",
+            ok=True,
+            failure_class=None,
+            verified_key_id=rec.key_id,
+            verified_provenance="operator",
+            nonce=obj["nonce"],
+        )
+    except SignError:
+        return (
+            False,
+            {
+                "ok": False,
+                "failure_class": "audit",
+                "reason": "audit log unavailable",
+                "claimed_key_id": rec.key_id,
+                "nonce": obj["nonce"],
+            },
+        )
+
     return (
         True,
         {

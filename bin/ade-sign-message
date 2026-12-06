@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """ade-sign-message — sign an item-24 agent message envelope (docs/signed-agent-message.md).
 
-Reads envelope fields JSON (`{"to": {"id": "..."}, "payload": ...}`) from stdin and writes
-a signed v1 envelope JSON object to stdout. Refuses to run when --key-id is not registered
+Reads strict UTF-8 envelope fields JSON (`{"to": {"id": "..."}, "payload": ...}`) from stdin and
+writes a signed v1 envelope JSON object to stdout. Refuses to run when --key-id is not registered
 or when no private key is supplied via environment (sudo-secretspec run) or a 0600 key file.
 """
 
@@ -33,8 +33,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to 0600 non-symlink Ed25519 PKCS8 PEM (e.g. cloud ephemeral key in /dev/shm)",
     )
     a = p.parse_args(argv)
-    raw = sys.stdin.read()
     try:
+        raw = ade_sign.decode_strict_utf8(sys.stdin.buffer.read())
         signed = ade_sign.sign_message(
             raw,
             key_id=a.key_id,

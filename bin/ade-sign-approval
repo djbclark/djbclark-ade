@@ -2,7 +2,7 @@
 """ade-sign-approval — operator-only signing of an item-24 high-impact approval assertion.
 
 Requires a static operator key registered in sign-keys.toml (provenance='operator') and
-reads the canonical action request JSON from --action-file.
+reads the canonical action request JSON (which MUST include action_type) from --action-file.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="ade-sign-approval", description=__doc__)
     p.add_argument("--key-id", required=True, help="Registered static operator key_id")
     p.add_argument("--action-file", type=Path, required=True, help="Path to canonical action request JSON")
-    p.add_argument("--action-type", default=None, help="Action type (defaults to action_request.action_type)")
+    p.add_argument("--action-type", default=None, help="Optional assertion check against action_request.action_type")
     p.add_argument(
         "--exp",
         type=int,
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = p.parse_args(argv)
     try:
-        raw_action = ade_sign._read_regular_nofollow(a.action_file)
+        raw_action = ade_sign._read_regular_nofollow(a.action_file, failure_class="version")
         signed = ade_sign.sign_approval(
             raw_action,
             key_id=a.key_id,

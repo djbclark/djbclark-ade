@@ -135,15 +135,22 @@ message**, writes a payload-free audit line to
    `from.type == key_record.owner_type`, and `from.id == key_record.owner_id`.
    (Closes the paper-draft gap where a valid cloud key could otherwise claim
    `"provenance": "operator"`.)
-5. **`expiry`:** `iat`/`exp` pass UTC format, `exp > iat`, provenance/kind
+5. **`recipient` (Step 3c):** `to.id == expected_to` and (when supplied)
+   `to.inbox == expected_inbox`. Replay scope is derived from the stable
+   `expected_to` identity shared across transports.
+6. **`expiry`:** `iat`/`exp` pass UTC format, `exp > iat`, provenance/kind
    ceiling, future-skew, and expiry checks (§E1).
-6. **`replay` (pre-check):** `(receiver_scope, key_id, nonce)` not yet in
+7. **`replay` (pre-check):** `(replay_scope, key_id, nonce)` not yet in
    `seen_nonces`.
-7. **`hash`:** constant-time comparison of `sha256(canonicalize(payload))`
+8. **`hash`:** constant-time comparison of `sha256(canonicalize(payload))`
    against `payload_hash`.
-8. **`signature`:** Ed25519 verify over `ADE-MSG-V1\x00 || canonicalize(envelope - sig)`.
-9. **`replay` (commit):** atomic `BEGIN IMMEDIATE` insert into `seen_nonces`.
-10. Only now: payload is returned as **untrusted data** with
+9. **`signature`:** Ed25519 verify over `ADE-MSG-V1\x00 || canonicalize(envelope - sig)`
+   (strict boolean result from trusted Node runtime `ADE_SIGN_NODE_BIN`).
+10. **`replay` (commit):** atomic `BEGIN IMMEDIATE` insert into `seen_nonces`.
+11. **`audit`:** fail-closed write + `fsync` of a payload-free metadata line
+    (separating `claimed_*` from `verified_*` fields); audit availability gates
+    acceptance.
+12. Only now: payload is returned as **untrusted data** with
     `operator_approval: false` and verified `provenance`.
 
 ## G. Operator approval tokens (separate mechanism)
@@ -169,20 +176,22 @@ shell strings:
 | CLI | Interface | Notes |
 |---|---|---|
 | `bin/ade-sign-message` | `--key-id K [--exp S] [--kind live\|report] [--private-key-env VAR \| --private-key-file PATH]` (fields JSON on stdin) | Reads private key from `sudo-secretspec`-injected env or `0600` non-symlink file; refuses unregistered/revoked/expired keys. Installable with no keys (`--profile cloud`). |
-| `bin/ade-verify-message` | `[--receiver-scope SCOPE] [--skew S] [--no-payload]` (envelope on stdin) | Exit `0` → verified metadata (+ payload unless `--no-payload`); exit `1` → payload-free failure metadata (`version`\|`alg`\|`key`\|`provenance`\|`expiry`\|`replay`\|`hash`\|`signature`). |
-| `bin/ade-sign-approval` | `--key-id K --action-file PATH [--action-type T] [--exp S]` | Static operator key only; `exp <= 900 s`. |
-| `bin/ade-check-approval` | `[--assertion-file A --action-file R]` or stdin `{"assertion":…,"action_request":…}` | Exit `0` only on operator key, digest match, unexpired, unspent; consumes nonce atomically. |
-| `bin/ade-sign-keys` | `list` \| `add --key-id --from-id --provenance --pubkey-file --expires [--store static\|session] [--confirm]` \| `revoke --key-id [--confirm]` \| `keygen --private-out --public-out` | Static mutations require `--confirm`; rejects private keys in `add`; `keygen` writes `0600` files without printing private key bytes. |
+| `bin/ade-verify-message` | `--expected-to ID [--expected-inbox INBOX] [--skew S] [--no-payload]` (strict UTF-8 envelope on stdin) | Exit `0` → verified metadata (+ payload unless `--no-payload`); exit `1` → fixed-reason, payload-free failure metadata (`version`\|`alg`\|`key`\|`provenance`\|`recipient`\|`expiry`\|`replay`\|`hash`\|`signature`\|`audit`). |
+| `bin/ade-sign-approval` | `--key-id K --action-file PATH [--action-type T] [--exp S]` | Static operator key only; canonical action request must carry `action_type`; `exp <= 900 s`. |
+| `bin/ade-check-approval` | `--expected-action-type TYPE [--assertion-file A --action-file R]` or stdin `{"assertion":…,"action_request":…}` | Exit `0` only on operator key, expected operation & digest match, unexpired, unspent, and audited; consumes nonce atomically. |
+| `bin/ade-sign-keys` | `list` \| `add --key-id --from-id --provenance --pubkey-file --expires [--store static\|session] [--confirm]` \| `revoke --key-id [--confirm]` \| `keygen --private-out --public-out` | `flock`-serialized across static/session stores; static mutations require `--confirm`; accepts canonical SPKI PEM only and rejects private keys; `keygen` is no-clobber (`O_EXCL`). |
 
 ## I. Resolved design decisions (2026-12-06)
 
 1. **Canonicalization:** RFC 8785 JCS restricted to the I-JSON integer-only
    profile with UTF-16 code-unit key sort (§C1), zero external npm/PyPI deps.
 2. **Key registry & cloud bootstrap:** Split static TOML (`sign-keys.toml`) +
-   dynamic SQLite (`session-keys.sqlite`, operator keys hard-refused). Cloud
-   sandboxes generate their own Ed25519 keypair in `/dev/shm/ade-cloud/` and
-   prove possession via `HMAC-SHA256(launch_nonce, pubkey)` on first `hello`
-   (Phase 2).
+   dynamic SQLite (`session-keys.sqlite`, operator keys hard-refused),
+   serialized under `registry.lock`. Cloud sandboxes generate their own
+   Ed25519 keypair in `/dev/shm/ade-cloud/` and authenticate enrollment in
+   Phase 2 with **both** the session launch credential **and** a
+   domain-separated Ed25519 proof-of-possession signature over
+   `(session_id, challenge, pubkey)`.
 3. **Expiry defaults per provenance:** Short for `operator` (`5 m` / `15 m`)
    and `cloud/live` (`10 m` / `1 h`); durable `12 h` / `24 h` for
    `cloud/report` so overnight reports survive laptop sleep (§E1).

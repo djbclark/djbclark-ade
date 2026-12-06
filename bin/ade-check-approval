@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """ade-check-approval — verify and durably consume an item-24 operator approval assertion.
 
+Requires --expected-action-type matching both the assertion and the canonical action request.
 Reads `{"assertion": ..., "action_request": ...}` from stdin (or --assertion-file / --action-file).
-Exit 0 only on exact action_digest match, valid static operator key, unexpired, and unspent.
+Exit 0 only on exact action_digest & action_type match, static operator key, unexpired, unspent,
+and audited.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -16,42 +17,65 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_sign
 
 
+def _early_fail(failure_class: str, reason: str, exit_code: int = 1) -> int:
+    try:
+        ade_sign.append_audit(
+            ade_sign.default_audit_log(),
+            op="check-approval",
+            ok=False,
+            failure_class=failure_class,
+        )
+    except ade_sign.SignError:
+        return ade_sign.emit_json({"ok": False, "failure_class": "audit", "reason": "audit log unavailable"}, 1)
+    return ade_sign.emit_json(
+        {
+            "ok": False,
+            "failure_class": failure_class,
+            "reason": reason,
+            "claimed_key_id": None,
+            "nonce": None,
+        },
+        exit_code,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="ade-check-approval", description=__doc__)
+    p.add_argument(
+        "--expected-action-type",
+        required=True,
+        help="Trusted executor operation name (must match assertion and action_request action_type)",
+    )
     p.add_argument("--assertion-file", type=Path, default=None, help="Path to signed approval assertion JSON")
     p.add_argument("--action-file", type=Path, default=None, help="Path to canonical action request JSON")
     p.add_argument("--skew", type=int, default=ade_sign.DEFAULT_SKEW_SEC, help="Clock skew tolerance in seconds")
     a = p.parse_args(argv)
     try:
         if a.assertion_file and a.action_file:
-            raw_assertion = ade_sign._read_regular_nofollow(a.assertion_file)
-            raw_action = ade_sign._read_regular_nofollow(a.action_file)
+            raw_assertion = ade_sign._read_regular_nofollow(a.assertion_file, failure_class="version")
+            raw_action = ade_sign._read_regular_nofollow(a.action_file, failure_class="version")
         elif a.assertion_file or a.action_file:
-            return ade_sign.emit_json(
-                {
-                    "ok": False,
-                    "failure_class": "version",
-                    "reason": "pass both --assertion-file and --action-file, or neither (stdin JSON)",
-                },
-                2,
+            return _early_fail(
+                "version",
+                "pass both --assertion-file and --action-file, or neither (stdin JSON)",
+                exit_code=2,
             )
         else:
-            bundle = ade_sign.parse_strict_json(sys.stdin.read())
-            if not isinstance(bundle, dict) or "assertion" not in bundle or "action_request" not in bundle:
-                return ade_sign.emit_json(
-                    {
-                        "ok": False,
-                        "failure_class": "version",
-                        "reason": "stdin must be JSON with assertion and action_request keys",
-                    },
-                    1,
-                )
-            raw_assertion = json.dumps(bundle["assertion"], ensure_ascii=False, separators=(",", ":"))
-            raw_action = json.dumps(bundle["action_request"], ensure_ascii=False, separators=(",", ":"))
+            raw_stdin = ade_sign.decode_strict_utf8(sys.stdin.buffer.read())
+            bundle = ade_sign.parse_strict_json(raw_stdin)
+            if not isinstance(bundle, dict) or set(bundle.keys()) != {"assertion", "action_request"}:
+                return _early_fail("version", "stdin must be JSON with assertion and action_request keys", exit_code=1)
+            raw_assertion = ade_sign.canonicalize_jcs(bundle["assertion"])
+            raw_action = ade_sign.canonicalize_jcs(bundle["action_request"])
     except ade_sign.SignError as exc:
-        return ade_sign.emit_json({"ok": False, "failure_class": exc.failure_class, "reason": exc.message}, 1)
+        return _early_fail(exc.failure_class, exc.message, exit_code=1)
 
-    ok, result = ade_sign.check_approval(raw_assertion, raw_action, skew_sec=a.skew)
+    ok, result = ade_sign.check_approval(
+        raw_assertion,
+        raw_action,
+        expected_action_type=a.expected_action_type,
+        skew_sec=a.skew,
+    )
     return ade_sign.emit_json(result, 0 if ok else 1)
 
 

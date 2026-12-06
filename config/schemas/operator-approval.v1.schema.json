@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/djbclark/djbclark-ade/config/schemas/operator-approval.v1.schema.json",
   "title": "ADE Item-24 Operator Approval Assertion (v1)",
+  "description": "Structural schema for v1 operator approval assertions. Strict RFC 8785 integer-only lexeme rules, static operator-key enforcement, expected action_type binding, single-use SQLite consumption, and Ed25519 verification are enforced by bin/ade-check-approval.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -21,6 +22,7 @@
       "const": "ade-operator-approval"
     },
     "v": {
+      "type": "integer",
       "const": 1
     },
     "alg": {
@@ -32,8 +34,7 @@
     },
     "action_type": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 128
+      "pattern": "^[A-Za-z0-9._:/-]{1,128}$"
     },
     "action_digest": {
       "type": "string",
@@ -53,8 +54,7 @@
     },
     "sig": {
       "type": "string",
-      "minLength": 86,
-      "maxLength": 88
+      "pattern": "^[A-Za-z0-9+/]{86}==$"
     }
   }
 }

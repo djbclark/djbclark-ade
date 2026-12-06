@@ -3,14 +3,15 @@
 
 Subcommands:
   list    List all registered public keys (static TOML + dynamic session SQLite)
-  add     Register a public key (static store requires --confirm; operator keys forbidden in session store)
+  add     Register a canonical SPKI PEM public key (static store requires --confirm)
   revoke  Revoke a key_id explicitly (static store requires --confirm)
-  keygen  Generate a local Ed25519 keypair to 0600 private and public files (never prints private key)
+  keygen  Generate a local Ed25519 keypair to 0600 private and public files (no-clobber)
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -24,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("list", help="List registered public keys")
 
-    s_add = sub.add_parser("add", help="Register a public key")
+    s_add = sub.add_parser("add", help="Register a canonical SPKI PEM public key")
     s_add.add_argument("--key-id", required=True)
     s_add.add_argument("--from-id", required=True, help="Owner sender id")
     s_add.add_argument("--owner-type", choices=ade_sign.ALLOWED_OWNER_TYPES, default=None)
@@ -38,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     s_rev.add_argument("--key-id", required=True)
     s_rev.add_argument("--confirm", action="store_true", help="Operator confirmation required for static store revokes")
 
-    s_kg = sub.add_parser("keygen", help="Generate an Ed25519 keypair locally to files")
+    s_kg = sub.add_parser("keygen", help="Generate an Ed25519 keypair locally to no-clobber files")
     s_kg.add_argument("--private-out", type=Path, required=True, help="Destination 0600 private PEM path")
     s_kg.add_argument("--public-out", type=Path, required=True, help="Destination public PEM path")
 
@@ -58,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
                     2,
                 )
             owner_type = a.owner_type or ("operator" if a.provenance == "operator" else "agent")
-            pubkey_text = ade_sign._read_regular_nofollow(a.pubkey_file)
+            pubkey_text = ade_sign._read_regular_nofollow(a.pubkey_file, failure_class="key")
             rec = ade_sign.add_key(
                 key_id=a.key_id,
                 owner_type=owner_type,
@@ -97,17 +98,27 @@ def main(argv: list[str] | None = None) -> int:
                     2,
                 )
             rec = ade_sign.revoke_key(a.key_id)
-            return ade_sign.emit_json({"ok": True, "key_id": rec.key_id, "revoked": rec.revoked, "source": rec.source}, 0)
+            return ade_sign.emit_json(
+                {"ok": True, "key_id": rec.key_id, "revoked": rec.revoked, "source": rec.source},
+                0,
+            )
 
         if a.cmd == "keygen":
-            if a.private_out.exists() or a.public_out.exists():
+            if a.private_out.resolve() == a.public_out.resolve():
                 return ade_sign.emit_json(
-                    {"ok": False, "failure_class": "key", "reason": "refusing to overwrite existing key file"},
+                    {"ok": False, "failure_class": "key", "reason": "private and public destinations must differ"},
                     2,
                 )
             kp = ade_sign.generate_keypair()
-            ade_sign._atomic_write_private(a.private_out, kp["private_key_pem"])
-            ade_sign._atomic_write_private(a.public_out, kp["public_key_pem"])
+            ade_sign._create_exclusive_private(a.private_out, kp["private_key_pem"], failure_class="key")
+            try:
+                ade_sign._create_exclusive_private(a.public_out, kp["public_key_pem"], failure_class="key")
+            except Exception:
+                try:
+                    os.unlink(a.private_out)
+                except OSError:
+                    pass
+                raise
             return ade_sign.emit_json(
                 {
                     "ok": True,
