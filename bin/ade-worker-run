@@ -1899,7 +1899,30 @@ def attach_frontier_reservation(reservation_id: str, agent_id: str, *, claim_tok
         return {"reservationId": reservation_id, "reservationAttached": False, "reservationAttachError": str(exc)}
 
 
+def _early_production_paseo_env(opts) -> dict[str, str] | None:
+    """When targeting the production frontier ledger, pin the verified canonical `PASEO_HOME` BEFORE MCP provider lookup
+    and `plan_frontier_reservation()` so config reads, holder lineage checks, placement, create, and post-launch checks
+    all run against one canonical Paseo home (Round-8 MEDIUM-2)."""
+    try:
+        led, _ = _frontier_modules()
+    except Exception:  # noqa: BLE001 - plan_frontier_reservation() still fails closed if frontier modules cannot load
+        return None
+    if led.is_isolated_ledger():
+        return None
+    prod_err = led.production_daemon_error()
+    if prod_err is None:
+        return {"PASEO_HOME": led.canonical_production_paseo_home()}
+    if (getattr(opts, "reservation", None) or "").strip():
+        raise Refused(prod_err)
+    return None
+
+
 def launch(opts, rest: list[str]) -> int:
+    with contextlib.ExitStack() as paseo_env_stack:
+        return _launch(opts, rest, paseo_env_stack)
+
+
+def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int:
     lead, name = opts.lead, opts.slice
     check_names(lead, name)
     check_caller(lead, opts.on_behalf_of_lead)
@@ -1937,6 +1960,7 @@ def launch(opts, rest: list[str]) -> int:
         rest = [*rest, brief_text]
         if brief_index(rest) != len(rest) - 1:
             raise Refused("cannot place --brief-file after the given `--` flags: end `--` with flags only")
+    paseo_env_stack.enter_context(_with_paseo_env_override(_early_production_paseo_env(opts)))
     try:
         rest = mcpod.apply(rest, list(opts.mcp or []), lambda: paseo_json(["provider", "ls", "--json"]))
     except mcpod.McpError as e:
@@ -1984,20 +2008,13 @@ def launch(opts, rest: list[str]) -> int:
     frontier_plan = plan_frontier_reservation(
         canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
     )
-    paseo_env_override: dict[str, str] | None = None
-    if frontier_plan is not None:
-        _led, _ = _frontier_modules()
-        if not _led.is_isolated_ledger():
-            paseo_env_override = {"PASEO_HOME": _led.canonical_production_paseo_home()}
     worktree = opts.worktree or (cwd if opts.cwd and wsn.linked_worktree(cwd) else None)  # named in the tab, never used as a path
     raw_claim_path = (os.path.realpath(check_path_text("--worktree", os.path.expanduser(opts.worktree)))
                       if opts.worktree else (cwd if opts.cwd and wsn.linked_worktree(cwd) else None))
     claim_path = claim_root_for(raw_claim_path) if raw_claim_path else None
-    paseo_env_stack = contextlib.ExitStack()
     lock = None
     claim_out: dict[str, object] = {}
     try:
-        paseo_env_stack.enter_context(_with_paseo_env_override(paseo_env_override))
         rest = preflight_mode(rest)
         rest = inject_pi_goal_pacing_defaults(rest)
         lock = lock_for(lead)  # held to the end: launches, claim handovers, and archive-window of one lead serialize
@@ -2222,7 +2239,6 @@ def launch(opts, rest: list[str]) -> int:
     finally:
         if lock is not None:
             lock.close()
-        paseo_env_stack.close()
     out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
     if lead_role and coord_mod is not None and coord_msg_id:
         try:

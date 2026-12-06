@@ -3212,7 +3212,8 @@ def _paseo_config_providers() -> dict[str, dict[str, Any]]:
 
     if os.environ.get("ROUTE_AGENT_PASEO_LS_JSON") and not os.environ.get("PASEO_HOME"):
         return {}
-    cfg_path = Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo") / "config.json"
+    raw_home = os.environ.get("PASEO_HOME")
+    cfg_path = (Path(raw_home).expanduser() if raw_home else Path.home() / ".paseo") / "config.json"
     if not cfg_path.is_file() or cfg_path.is_symlink():
         return {}
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)

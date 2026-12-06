@@ -1808,3 +1808,15 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
     expected_home = str(fake_default.resolve())
     for sub_env in seen_envs:
         assert sub_env is not None and sub_env["PASEO_HOME"] == expected_home
+
+    # 3. Round-8 MEDIUM-2: _paseo_config_providers() expands tilde in PASEO_HOME (~/.paseo)
+    tilde_home = tmp_path / "tilde-home"
+    paseo_dir = tilde_home / ".paseo"
+    paseo_dir.mkdir(parents=True)
+    (paseo_dir / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"custom-astra": {"extends": "codex", "defaultModel": "gpt-6.2-astra"}}},
+    }))
+    monkeypatch.setenv("HOME", str(tilde_home))
+    monkeypatch.setenv("PASEO_HOME", "~/.paseo")
+    provs = r._paseo_config_providers()
+    assert provs.get("custom-astra", {}).get("defaultModel") == "gpt-6.2-astra"

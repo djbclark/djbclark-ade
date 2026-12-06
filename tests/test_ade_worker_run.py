@@ -4491,24 +4491,37 @@ def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_ru
 
 
 def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
-    """Round-6 MEDIUM-1 & Round-7 LOW-2: ade-worker-run propagates canonical PASEO_HOME to ALL paseo calls in launch()."""
+    """Round-6 MEDIUM-1, Round-7 LOW-2 & Round-8 MEDIUM-2: canonical PASEO_HOME applies from early MCP lookup & preflight through post-launch checks."""
     ledger_path, _, _ = _frontier_launch_env(tmp_path, monkeypatch)
-    _write_ledger_row(ledger_path, rid="fr-canon", pool="codex", state="held", holder=LEAD)
+    _write_ledger_row(ledger_path, rid="fr-canon", pool="claude", state="held", holder=LEAD)
     mod = load_script(monkeypatch)
     led, _ = mod._frontier_modules()
 
-    fake_default = tmp_path / "prod-paseo-home"
-    fake_default.mkdir()
-    alias_home = tmp_path / "prod-paseo-alias"
-    alias_home.symlink_to(fake_default)
-    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", fake_default)
-    monkeypatch.setenv("PASEO_HOME", str(alias_home))
+    fake_home = tmp_path / "fake-home"
+    fake_default = fake_home / ".paseo"
+    fake_default.mkdir(parents=True)
+    (fake_default / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"claude-mcp-chrome-devtools": {"extends": "claude", "defaultModel": "claude-fable-5-2"}}},
+    }))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setattr(led, "DEFAULT_PASEO_HOME", Path("~/.paseo"))
+    monkeypatch.setenv("PASEO_HOME", "~/.paseo")
     for var in ("PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET", "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN",
                 "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON"):
         monkeypatch.delenv(var, raising=False)
     # Simulate the production ledger inside tmp_path so real is_isolated_ledger() / _canonical_ledger_path() run
     monkeypatch.setattr(led, "DEFAULT_LEDGER_PATH", ledger_path)
     monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
+
+    preflight_homes: list[str | None] = []
+    real_plan_fr = mod.plan_frontier_reservation
+
+    def spy_plan_fr(*a, **kw):
+        preflight_homes.append(os.environ.get("PASEO_HOME"))
+        return real_plan_fr(*a, **kw)
+
+    monkeypatch.setattr(mod, "plan_frontier_reservation", spy_plan_fr)
 
     seen_calls: list[tuple[list[str], str | None]] = []
     launched = False
@@ -4522,7 +4535,9 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
         env = kw.get("env") or {}
         seen_calls.append((args, env.get("PASEO_HOME")))
         payload = "{}"
-        if args and args[0] == "run":
+        if args[:2] == ["provider", "ls"]:
+            payload = json.dumps([{"provider": "claude-mcp-chrome-devtools", "enabled": True, "status": "ready"}])
+        elif args and args[0] == "run":
             launched = True
             payload = json.dumps({"agentId": "12345678-1234-4123-8123-123456789abc", "workspaceId": "wks_abc123"})
         elif args[:2] == ["workspace", "ls"]:
@@ -4539,14 +4554,16 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
 
     monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
     rc = mod.main([
-        "--lead", LEAD, "--slice", "rev-canon", "--cwd", "/repo", "--reservation", "fr-canon", "--",
-        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+        "--lead", LEAD, "--slice", "rev-canon", "--cwd", "/repo", "--mcp", "chrome-devtools", "--reservation", "fr-canon", "--",
+        "--provider", "claude/claude-fable-5-2", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
     ])
     expected_home = str(fake_default.resolve())
     assert rc == 0
-    # Verify BOTH create (`run`) AND non-create helpers (`workspace ls`, `workspace rename`, `agent update`, `agent inspect`)
+    # Verify early MCP lookup, plan_frontier_reservation(), create (`run`), and all placement/post-launch helpers
     # received the exact canonical PASEO_HOME, and os.environ was restored cleanly afterwards.
+    assert preflight_homes == [expected_home]
     verbs = [tuple(args[:2]) for args, _ in seen_calls]
+    assert ("provider", "ls") in verbs
     assert ("workspace", "ls") in verbs
     assert any(args and args[0] == "run" for args, _ in seen_calls)
     assert ("workspace", "rename") in verbs
@@ -4554,7 +4571,7 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
     assert ("agent", "inspect") in verbs
     for args, got_home in seen_calls:
         assert got_home == expected_home, (args, got_home, expected_home)
-    assert os.environ.get("PASEO_HOME") == str(alias_home)
+    assert os.environ.get("PASEO_HOME") == "~/.paseo"
 
 
 def test_malformed_bare_env_and_post_brief_inline_env_never_leak_secrets(tmp_path, monkeypatch):
