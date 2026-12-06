@@ -335,3 +335,43 @@ test("the real terminal entry point reuses the card/list renderer and never trea
   assert.doesNotMatch(frames[8], /Draft \(local only\): "x"/);
   assert.match(frames[9], /Draft \(local only\): "x"/);
 });
+
+test("an open local draft does not gate another producer's ledger progress", t => {
+  const r = rig(t);
+  assert(r.ui.refresh());
+  assert(r.ui.beginDraft());
+  assert(r.host.raise(1, "priority"), "independent ledger write records while the viewer edits elsewhere");
+  assert(r.host.withdraw(1, 0), "independent withdrawal also records");
+  assert(r.ui.completeDraft("scope A unsent draft"));
+  assert.match(r.output(), /Draft \(local only\): "scope A unsent draft"/);
+
+  assert(r.ui.switchScope());
+  r.ui.toggleList();
+  assert.match(r.output(), /Sample Docs[\s\S]*1\. Scope decision[\s\S]*2\. Priority decision/);
+  assert.doesNotMatch(r.output(), /Clarification|scope A unsent draft/);
+
+  assert(r.ui.switchScope());
+  assert.match(r.output(), /Scope decision[\s\S]*Draft \(local only\): "scope A unsent draft"/);
+  assert.equal(r.ui.panel().kind, "card", "draft has not resolved the question");
+});
+
+test("a disconnected viewer does not gate enqueue and cannot hydrate from stale tickets", t => {
+  const r = rig(t);
+  assert(r.ui.refresh());
+  r.save("local before disconnect");
+  const stale = exists(r.host.followingTickets()).at(-1);
+  assert(stale);
+  r.ui.disconnect();
+  assert(r.host.withdraw(0, 0));
+  assert(r.host.raise(0, "clarification"));
+  assert(!r.host.deliver(stale));
+  assert.equal(r.ui.panel().kind, "unknown");
+  assert.doesNotMatch(r.output(), /Clarification|local before disconnect|No questions in/);
+
+  assert(r.ui.refresh());
+  r.ui.toggleList();
+  assert.match(r.output(), /1\. Priority decision[\s\S]*2\. Clarification/);
+  assert.doesNotMatch(r.output(), /Scope decision|local before disconnect/);
+  assert(r.ui.select(2));
+  assert.match(r.output(), /Clarification[\s\S]*Draft \(local only\): empty/);
+});

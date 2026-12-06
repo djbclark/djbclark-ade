@@ -18,3 +18,35 @@ Use **p/n** for previous/next, **l** and a number for the scoped list, **s** to 
 - A tiny fixture policy separately represents the two pre-enrolled local test viewers. Each connection needs an explicitly fresh one-use ledger admission for the selected scope and exact live producer generation. Draft identity is stable across a new connection to the same binding, not across viewer/owner/launch/writer/context/occurrence changes. The renderer's local memory stages and commits drafts only after a final current-view check; there is no draft transmission, SQLite write, attachment, or approval route from keyboard input. The storage disappears on exit; history previously copied or printed cannot be recalled.
 - The test for two scopes shows that a loss in one does not suppress the other when deliberately switched and freshly authorized. This is a single local SQLite fixture and one visible scope at a time, **not** multi-host failover, a production registry, agent-workflow scheduling, or action authorization.
 - A real canary still needs an independently authenticated operator presence and committed Pi launch identity in the installed Paseo transport, verified scope/owner provenance and complete recovery/rewind fencing. The current public team fork and pinned upstream lack these SDK attestations. This proof uses local object identity and a single monotonic clock; it is not a transport/auth deployment, does not import native permissions, and does not change the operator's current questions workflow.
+
+## Non-blocking local regression
+
+The focused keyboard suite also checks that an open draft does not gate another
+scope's writes or withdrawals, and that the ledger continues to record changes
+when no viewer is connected. The viewer must reconnect and resnapshot before
+seeing those changes; an old marker does not restore the view. A local draft
+neither resolves the question nor becomes an accepted answer. These checks use
+the existing synthetic ledger and do not establish that a live provider will
+continue executing its own work or that a real operator has authenticated.
+
+## Fork source check for the next pilot
+
+The [reviewed Fork 10 source](https://github.com/frdminc/paseo/tree/b0d57412df6123bbdc563ecf25fb623b40dca02f)
+includes the public 0.19.2 fork candidate and its later packaging-only change.
+This is not a check of the installed fleet. In that source:
+
+- The [agent tool context](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/packages/plugin/src/server/agent-tools.ts#L5-L9)
+  and [dispatch](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/packages/server/src/server/agent/agent-manager.ts#L1489-L1516)
+  do not give the plugin an attestation of the calling, committed Pi launch.
+- [Direct session admission](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/packages/server/src/server/session-admission-auth.ts#L11-L31)
+  yields an owner principal, and the [generic subscription dispatch](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/packages/server/src/server/session.ts#L3207-L3215)
+  does not deliver an independently verified operator principal to the plugin.
+  [Generic plugin RPC](https://github.com/frdminc/paseo/blob/b0d57412df6123bbdc563ecf25fb623b40dca02f/packages/server/src/server/authorization/operation-permissions.ts#L160-L161)
+  is not a read-only viewer grant.
+
+The live pilot remains on hold. Before a real seat is involved, prove these
+two contracts on a disposable build: a producer tied to one committed launch,
+and a distinct operator principal with access only to this scoped feed.
+Recheck both on reconnect and revocation. Do not grant daemon management to
+view questions, infer operator identity from the client, or add an answer
+route to this fixture.
