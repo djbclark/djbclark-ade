@@ -75,10 +75,12 @@ def ledger_path() -> Path:
 
 
 def _canonical_ledger_path(path: Path | None = None) -> Path:
-    """Resolve the single canonical non-symlink ledger path `(parent.resolve() / name)` for read, flock, and replace.
+    """Resolve the single canonical non-symlink, non-hardlinked ledger path `(parent.resolve() / name)` for read, flock,
+    and replace.
 
-    Refuses any symlink leaf path (`LedgerError`) so a symlink alias can never split the lock and atomic replace from the
-    canonical ledger file (Round-4 HIGH-2)."""
+    Refuses any symlink leaf path, any hardlinked ledger file (`st_nlink > 1`), and any alternate/case-variant file inside
+    the production state directory (`DEFAULT_LEDGER_PATH.parent`) when selected via `ADE_FRONTIER_RESERVATIONS`, so
+    production claims and locks never split across two files or two locks (Round-4 HIGH-2, CodeRabbit #4817077285/#4817077291)."""
     raw = ledger_path() if path is None else Path(path).expanduser()
     try:
         if raw.is_symlink():
@@ -86,6 +88,18 @@ def _canonical_ledger_path(path: Path | None = None) -> Path:
         canon = raw.parent.resolve() / raw.name
         if canon.is_symlink():
             raise LedgerError(f"refusing symlink frontier ledger path: {canon}")
+        if canon.exists() and canon.stat().st_nlink > 1:
+            raise LedgerError(f"refusing hardlinked frontier ledger path: {canon}")
+        if path is None:
+            default_raw = DEFAULT_LEDGER_PATH.expanduser()
+            default_canon = default_raw.parent.resolve() / default_raw.name
+            if not is_isolated_ledger() and canon != default_canon:
+                raise LedgerError(
+                    f"refusing alternate frontier ledger path {canon} in production state directory "
+                    f"(unset {LEDGER_ENV} or use exact {default_canon} for production, or use an isolated directory for tests)"
+                )
+    except LedgerError:
+        raise
     except OSError as exc:
         raise LedgerError(f"cannot resolve frontier ledger path {raw}: {exc.__class__.__name__}") from exc
     return canon

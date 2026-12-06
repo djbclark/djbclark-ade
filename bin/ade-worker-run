@@ -1720,7 +1720,7 @@ def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allow
                     f"refusing non-allowlisted environment override {env_key!r} ({flag}) on frontier launch "
                     "(only safe non-billing display/pacing env vars are permitted on frontier launches)"
                 )
-        elif strict_allowlist and flag == "--label":
+        elif flag == "--label":
             key = (val or "").split("=", 1)[0].strip().lower()
             if key == "ade.launch_claim":
                 raise Refused("--label ade.launch_claim is reserved for ade-worker-run frontier launch tracking")
@@ -2088,6 +2088,19 @@ def launch(opts, rest: list[str]) -> int:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:
                 release_frontier_claim(frontier_plan, frontier_claim_token)
+            raise
+        except Refused as exc:
+            # Post-exec Refused (e.g. `paseo run` subprocess timeout): keep pending launch_claim and print recovery options.
+            if frontier_plan is not None:
+                settle_cmd = shlex.join([
+                    "route_agent.py", "recover", frontier_plan.reservation_id,
+                    "--holder", frontier_holder, "--settle", "--operator-confirmed",
+                ])
+                raise Refused(
+                    f"{exc} (pending launch_claim kept on {frontier_plan.reservation_id}; inspect `paseo ls -a -g --json`, "
+                    f"then bind the spawned agent id via `route_agent.py recover` with --consumer, or ONLY after confirming "
+                    f"neither this launcher nor a daemon launch request is still in flight settle via `{settle_cmd}`)"
+                ) from exc
             raise
         if err:
             sys.stderr.write(err)

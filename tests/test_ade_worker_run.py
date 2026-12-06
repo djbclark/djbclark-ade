@@ -4312,11 +4312,41 @@ def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_lab
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
 
-    # Spoofed --label ade.launch_claim=... refused before Paseo call
+    # Spoofed --label ade.launch_claim=... refused before Paseo call (both frontier AND non-frontier launches)
     res_spoof = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
                     "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier",
                     "--label", "ade.launch_claim=spoofed", "--no-wait", "Review PR")
     assert res_spoof.returncode == 1 and "ade.launch_claim" in res_spoof.stderr and calls() == []
+    res_spoof_nf = run("--lead", LEAD, "--slice", "code1", "--cwd", "/repo", "--",
+                       "--provider", "claude/claude-sonnet-5-5",
+                       "--label", "ade.launch_claim=spoofed", "--no-wait", "Code task")
+    assert res_spoof_nf.returncode == 1 and "ade.launch_claim" in res_spoof_nf.stderr and calls() == []
+
+    # Timeout (post-exec Refused) keeps pending launch_claim and prints recovery options (CodeRabbit #4817077310)
+    mod = load_script(monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-to", pool="codex", state="held", holder=LEAD)
+
+    def timeout_paseo(args, timeout=mod.CLI_TIMEOUT, *, env_override=None):
+        if args and args[0] == "run":
+            raise mod.Refused("paseo run timed out after 300s")
+        if args[:2] == ["workspace", "ls"]:
+            return 0, "[]", ""
+        if args[:1] == ["ls"]:
+            return 0, "[]", ""
+        return 0, "{}", ""
+
+    monkeypatch.setattr(mod, "paseo", timeout_paseo)
+    import io as _io
+    buf = _io.StringIO()
+    monkeypatch.setattr(sys, "stderr", buf)
+    rc_to = mod.main([
+        "--lead", LEAD, "--slice", "rev-to", "--cwd", "/repo", "--reservation", "fr-to", "--",
+        "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+    ])
+    assert rc_to == 1
+    assert "pending launch_claim kept on fr-to" in buf.getvalue() and "--operator-confirmed" in buf.getvalue()
+    assert json.loads(ledger_path.read_text())["r"][0].get("launch_claim")
+    _write_ledger_row(ledger_path, rid="fr-lbl", pool="codex", state="held", holder=LEAD)
 
     # Normal frontier launch stamps ade.launch_claim=<uuid> onto paseo run argv
     res_ok = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-lbl", "--",
@@ -4469,8 +4499,9 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
     for var in ("PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET", "ADE_WORKER_RUN_PASEO", "ADE_PASEO_BIN",
                 "ROUTE_AGENT_PASEO", "ROUTE_AGENT_PASEO_BIN", "ROUTE_AGENT_PASEO_LS_JSON"):
         monkeypatch.delenv(var, raising=False)
-    # Keep ledger file in tmp_path while simulating production ledger mode (is_isolated_ledger -> False)
-    monkeypatch.setattr(led, "is_isolated_ledger", lambda: False)
+    # Simulate the production ledger inside tmp_path so real is_isolated_ledger() / _canonical_ledger_path() run
+    monkeypatch.setattr(led, "DEFAULT_LEDGER_PATH", ledger_path)
+    monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
 
     captured_env_override: list[dict[str, str] | None] = []
     launched = False

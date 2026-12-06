@@ -1918,7 +1918,13 @@ def _aged_copy(result: tuple[dict[str, Any] | None, str],
     if payload is None:
         return result
     out = copy.deepcopy(payload)
-    holders = [out] + [row for row in out.get("available", []) if isinstance(row, dict)]
+    avail_rows = [row for row in out.get("available", []) if isinstance(row, dict)]
+    sublimit_rows = [
+        cap for row in avail_rows
+        for cap in (row.get("model_sublimits") or [])
+        if isinstance(cap, dict)
+    ]
+    holders = [out] + avail_rows + sublimit_rows
     for holder in holders:
         age = _clean_age(holder.get("age_seconds"))
         if age is not None:
@@ -5786,11 +5792,18 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         reading_at = reading_epoch(quota, loaded_at)
         now = time.time()
         if cmd == "ls":
+            v_pre = _ledger.view(now=now, reading_at=reading_at)
+            if v_pre.error:
+                print(f"route_agent ls: {v_pre.error}", file=sys.stderr)
+                return 1
+            live_rows, why = _read_live_paseo_rows()
+            # Re-evaluate active reservations against a post-census clock so holds that expired during `paseo ls`
+            # cannot hide a live unreserved consumer (matches `_ledger_for_plan`).
+            now = time.time()
             v = _ledger.view(now=now, reading_at=reading_at)
             if v.error:
                 print(f"route_agent ls: {v.error}", file=sys.stderr)
                 return 1
-            live_rows, why = _read_live_paseo_rows()
             unres, census_err = unreserved_frontier_consumers(
                 live_rows, v.rows, quota=quota, pool=args.pool, why=why,
             )

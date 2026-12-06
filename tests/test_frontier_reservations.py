@@ -1677,9 +1677,40 @@ def test_case_variant_and_same_directory_ledger_paths_are_never_isolated(tmp_pat
         assert led.is_isolated_ledger() is False, bad_path
         rows, why = r._read_live_paseo_rows()
         assert rows is None and "production frontier ledger" in why, (bad_path, why)
+        with pytest.raises(led.LedgerError, match="alternate frontier ledger path"):
+            led.read_state()
+    # Hardlinked ledger file fails closed with LedgerError (never splits lock/replace)
+    iso_dir = tmp_path / "isolated"
+    iso_dir.mkdir()
+    real_iso = iso_dir / "frontier-reservations.json"
+    take(real_iso, pool="codex", holder="A", now=T0)
+    hardlink = tmp_path / "hardlinked-ledger.json"
+    r.os.link(real_iso, hardlink)
+    with pytest.raises(led.LedgerError, match="hardlinked"):
+        led.read_state(hardlink)
+    hardlink.unlink()
     # Distinct temp directory IS isolated
-    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(tmp_path / "isolated" / "frontier-reservations.json"))
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(iso_dir / "frontier-reservations.json"))
     assert led.is_isolated_ledger() is True
+
+
+def test_aged_copy_advances_nested_model_sublimits_age():
+    """CodeRabbit #4817077315: _aged_copy advances nested model_sublimits[*].age_seconds on memo hits."""
+    payload = {
+        "age_seconds": 10.0,
+        "available": [{
+            "provider": "claude",
+            "pool_family": "default",
+            "age_seconds": 10.0,
+            "model_sublimits": [{"pool_family": "fable", "age_seconds": 25.0, "headroom_percent": 60.0}],
+        }],
+    }
+    aged, _ = r._aged_copy((payload, "aiuse"), 40.0)
+    assert aged["age_seconds"] == pytest.approx(50.0)
+    assert aged["available"][0]["age_seconds"] == pytest.approx(50.0)
+    assert aged["available"][0]["model_sublimits"][0]["age_seconds"] == pytest.approx(65.0)
+    # Cached source object must remain unmutated
+    assert payload["available"][0]["model_sublimits"][0]["age_seconds"] == 25.0
 
 
 def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, monkeypatch):
