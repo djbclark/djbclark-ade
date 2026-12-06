@@ -103,8 +103,13 @@ Do the next host only after this one is verified. On a failed check, follow its 
 5. **Console confirmation.** Always for the operator's own Mac (restarting it stops the lead), for every
    `local` host and for every host with an offline window (the validator enforces this from
    `approvals.console_confirmation`): `hermes-ping` that the host is ready and wait for the operator to
-   confirm a console outside Paseo that stays reachable while the host's daemon is down or the host is
-   offline. Record it in the run directory.
+   confirm (a) a physical Terminal / `tmux` session on the target host outside the daemon's process tree
+   (created and attached while online so there is no SSH dependency during the offline interval; quote
+   `'=<session>:0.0'` in zsh so `=` stays literal), and (b) an independent device or channel through which
+   to report while the host is offline. Record it in the run directory. Ask through the rollout lead's
+   question card at each operator action. Each apply opens its own fresh Allow dialog and may also prompt
+   for the local OS password (`/usr/bin/sudo -k`) directly in the physical Terminal — never copy terminal
+   password input into a message or evidence.
 6. **Backup and baseline.** Run the hook's `baseline` checks for this host **on the day, after quiescence**:
    identity (server id, key fingerprints, relay state), the full agent-ID set including archived, database
    integrity, config checksums, updater caches. Compare every frozen pin in the runbook or executor with this
@@ -117,24 +122,41 @@ Do the next host only after this one is verified. On a failed check, follow its 
    `approvals.operator_channels` (djbclark's own question-card answer, quoted by card id; prefer a fresh dialog
    where the operator's Mac can reach the host), never a peer agent's message, a Hermes/Telegram message or text
    relayed from either. Keep apply commands attached to the terminal: never pipe an `--apply`. Before the
-   first step that stops or activates the service (for rollout, and again while the running supervisor is still
-   live before a rollback stops it), run the host's readiness `capture` / `rollback_capture` (step 9).
-   `hermes-ping` each time a dialog appears. Run `offline_only` steps only with every network path down and
-   the gate's offline check passing; the hook's `offline_recovery` says how to get back online when a gate
-   holds while offline.
+   first step that stops or activates the service (for rollout, and again before a rollback stops it —
+   using `--allow-stopped` if the new daemon has already exited), run the host's readiness `capture` /
+   `rollback_capture` (step 9). `hermes-ping` each time a dialog appears. Run `offline_only` steps in the
+   physical console using an **outcome-only offline gate** defined by the project's real risk (for example,
+   proving the app cannot reach its update feed), not by requiring interfaces or VPNs to be disabled one by
+   one: the operator may disconnect by any means, while routes, tunnel state, reachability flags and proxy
+   flags stay diagnostics only. Probe IPv4 and IPv6 IP-literal HTTPS (so DNS failure cannot hide an IP
+   path), direct HTTPS to the update/asset hosts, a real DNS lookup against configured and public resolvers,
+   and the OS proxy stack (such as CFNetwork when a system HTTP/HTTPS/SOCKS/PAC/PAD proxy is enabled);
+   refuse on a TCP peer even if TLS fails, on a successful lookup, or on a system HTTPS response, and treat
+   missing tools, missing coverage or unexpected errors as indeterminate (hold, never retry blindly). On a
+   network-only refusal, retry in place in the physical terminal with a finite attempt limit (and `hold` to
+   stop): leave the GUI open, have the operator adjust connectivity and press Return, rechecking receipt
+   freshness and scope, live listing, artifact, rollback copy, app identity, pending cache and updater state
+   on every attempt; any stale evidence or non-network refusal enters the hook's `offline_recovery` path
+   (preserve all evidence, including failed records). After an initial clean pass, confirm with the lead
+   over the independent channel, run a **final full re-probe immediately before manual Quit** (never let a
+   wrapper or automation send Quit or click Install), and run the after-gate immediately once the window
+   closes.
 9. **Verify (post-verify).** First wait for the host's `readiness` signal: the service's own ready
    publication (`kind = "command"`, a command that answers only when ready; a `kind = "log"` wait cannot see a
    restart and is refused for any host an apply or rollback check activates), polled every `poll_s` up to its `timeout_s`, with a wait above `warn_s`
    recorded as a warning. A restart that never happened must never pass it: run the hook's `capture` (the
    pre-activation record of the live supervisor, as the service user) before the first step that stops or
-   activates the service, `rollback_capture` (its own file) while the current supervisor is still live before
-   a rollback stops it, and run the wait only after the activation reports success. The wait
-   (`fail_on_restart`, required for every host an apply or rollback check activates) refuses an old supervisor,
-   a crash-looped one and any change during the wait. Never a listening port, an
-   HTTP poke or a fixed sleep: a port can listen a minute before the service is ready. A not-ready answer
-   inside the bound is not a failure; only the timeout is. The same wait comes before verifying a rollback.
+   activates the service, `rollback_capture` (its own file, allowing a stopped state such as
+   `--allow-stopped` when the new daemon has already exited, and re-arming the log cursor after restoring a
+   stopped profile) before a rollback stops or restores it, and run the wait only after the activation
+   reports success. The wait (`fail_on_restart`, required for every host an apply or rollback check
+   activates) refuses an old supervisor, a crash-looped one and any change during the wait. Never a
+   listening port, an HTTP poke or a fixed sleep: a port can listen a minute before the service is ready. A
+   not-ready answer inside the bound is not a failure; only the timeout is. The same wait comes before
+   verifying a rollback.
    Verify checks are read-only: anything that quits an app or stops a daemon (an updater test that quits
-   the GUI) is a separate `mutates = true` check with its own approval. Then run the hook's `verify` checks: version and fork marker, identity equal to the
+   the GUI) is a separate `mutates = true` check with its own approval, taking its readiness `capture`
+   while the daemon is still live **before** quitting the GUI (not after). Then run the hook's `verify` checks: version and fork marker, identity equal to the
    baseline, every prior agent ID still present (new IDs are fine: a subset check, not equality), integrity
    check, no updater callout, relay effective state. An identity compare that cannot decide (exit 2) is a
    hold, not a pass.
