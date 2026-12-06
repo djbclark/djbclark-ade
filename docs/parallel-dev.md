@@ -114,8 +114,9 @@ before 95, then the legacy 1 to 64, then items queued "at the END of the queue":
 had two items numbered 65, and Done starts with `0a` before `0`. So: the migration keeps the order exactly. The longest run
 that is already in natural order keeps `order` 0; **every** item outside that run gets its own `order` (negative before the
 run, positive after it, numbered by its old position, so a group never collapses into one value and renders reversed); the
-migration PR must show `bin/ade-queue build` reproducing the old `docs/queue.md` byte for byte (the build's own test does).
-The second Carried 65 (the Gemini 4 trial, the newer one)
+migration PR must show `bin/ade-queue build` reproducing the old `docs/queue.md` with the same sections, items, bodies and
+order (the build's own test does); the only differences are the generated-file note, one header sentence and the blank line
+that now separates every pair of items. The second Carried 65 (the Gemini 4 trial, the newer one)
 becomes `65a`, an id form Done already had (`0a`), and the first keeps `65` because live documents cite it
 (`docs/central-questions-plan.md`); `ade-queue split --suffix-duplicates` does this and says so.
 
@@ -139,10 +140,13 @@ checks it. The design makes the claim explicit and machine-checked, in the place
 `bin/ade_claims.py`.
 
 ***2.*** **Slice manifest.** A lead that fans out writes one JSON file (stdlib only; `ade-worker-run` and `ade_claims` must not
-need a TOML reader on Apple's Python 3.9) next to its report directory, `~/.local/state/agent-reports/<lead id>/slices.json`:
+need a TOML reader on Apple's Python 3.9) next to its report directory, `~/.local/state/agent-reports/<lead id>/slices.json`,
+carrying a stable `manifest` id that the lead chooses once (`[A-Za-z0-9][A-Za-z0-9._-]*`, for example `parallel-dev-2026-12`).
+The path follows the lead's agent id and so changes at every self-handoff; the manifest id does not, and a successor lead
+adopts its predecessor's file by copying it under its own id with `manifest` unchanged:
 
 ```
-{"v": 1, "repo": "djbclark-ade",
+{"v": 1, "repo": "djbclark-ade", "manifest": "parallel-dev-2026-12",
  "slices": [
    {"name": "queue-split", "kind": "code",
     "files":  ["bin/ade-queue", "bin/ade_queue.py", "tests/test_ade_queue.py", "docs/queue.d/**"],
@@ -159,8 +163,9 @@ path segment, `**` any number of segments, a trailing `/` a whole subtree. A pat
 leading `./` and repeated `/` are dropped, an absolute path or a `..` segment is refused, and segments are compared
 case-folded (APFS and the default macOS volume are case-insensitive, so `Docs/a.md` and `docs/a.md` are one file). A tracked
 symlink is resolved to its target before comparison (`CLAUDE.md` is mode 120000 to `AGENTS.md` in this repository, so a slice
-owning `AGENTS.md` and one owning `CLAUDE.md` write the same file and overlap); a pattern that crosses a symlinked
-directory is refused. A pattern
+owning `AGENTS.md` and one owning `CLAUDE.md` write the same file and overlap). For a glob, every pattern is matched against
+the tracked mode-120000 entries (`git ls-files -s`) and each matched link's target joins the pattern set, so `C*.md` also
+covers `AGENTS.md`; a pattern that crosses a symlinked directory is refused. A pattern
 that names an existing directory without a trailing `/` is refused, so "the directory" and "a file of that name" are never
 confused. A read-only slice writes `"files": []` and never conflicts.
 
@@ -173,14 +178,15 @@ violation (see 5.d).
 
 ***d.*** `deps` (optional): slice names, within the same manifest, that must be **merged** before this one starts. The
 dependency is on landing, not on finishing: a slice that needs another's API reads it from master. A slice name is unique only
-inside one manifest, so a dependency is resolved by the pair (lead, slice), which the claim records (section 3).
+inside one manifest, so a dependency is resolved by the pair (manifest, slice), which the claim records (section 3), and is
+written `slice:<manifest>/<name>` wherever it leaves the manifest (a queue fragment's `deps`, section VI).
 
 ***3.*** **Claim record.** The registry's claim (schema `v` 1, section "Claim file" of `ade_claims.py`) gains two optional
-lists, `files` and `shared`, plus two optional strings, `slice` (the manifest name) and `lead` (the id of the lead that owns
-the manifest), written by `ade_claims.py new --files GLOB ... --shared GLOB ... --slice NAME --lead ID` (and
-`ade-new-worktree`, which takes them from the slice manifest). Without `slice` and `lead` a claim cannot satisfy or block a
-`deps` entry. Optional means additive: a record without them, which is every record written before the
-build, constrains nothing and is constrained by nothing. `_sanitize` forces both to lists of strings on read, like the other
+lists, `files` and `shared`, plus two optional strings, `manifest` (the stable manifest id) and `slice` (the slice name), written by
+`ade_claims.py new --files GLOB ... --shared GLOB ... --manifest ID --slice NAME` (and `ade-new-worktree`, which takes them
+from the slice manifest). The claim's owner still follows the lead through `successor-of` and `delegate`; `manifest` does not
+change. Without `manifest` and `slice` a claim cannot satisfy or block a `deps` entry. Optional means additive: a record without them, which is every record written before the
+build, constrains nothing and is constrained by nothing. `_sanitize` forces `files` and `shared` to lists of strings and `manifest` and `slice` to strings on read, like the other
 fields, so a hostile record cannot crash the guard.
 
 ***4.*** **The overlap check.** Two glob sets overlap when some path could match both. A full intersection of two globs is
@@ -211,18 +217,24 @@ ordered by `deps` is not an overlap: the later slice starts after the earlier on
 ***b.*** At worktree creation: `ade_claims.py new --files ...` runs the same test against every **other active, unexpired**
 claim of the same repository, inside the registry lock that already serializes `create_claim`, so two slices cannot both pass
 and then both claim. Claims of the same owner are checked too: a lead pre-creates its slices under its own id, and two of them
-overlapping is the case this exists for. "Same repository" is decided the way the existing branch guard decides it
+overlapping is the case this exists for. The one exception is the record `create_claim` (same owner, same path) or
+`set_state` is about to release under the same lock: it is left out, so an owner re-claiming its own worktree is not refused
+by its own old record. "Same repository" is decided the way the existing branch guard decides it
 (`_claim_matches_origin`, `bin/ade_claims.py`): a stored `repo_origin` matches if it equals the workspace's, or if the claim's
 on-disk origin does (an org move such as `frdminc` is followed); a stored origin that differs and whose worktree cannot be read
 is **not** the same repository, and a claim with an empty origin is matched by its on-disk origin or common dir. For the
-overlap check the build decides the unreadable case explicitly toward refusal: an active claim with a `files` list whose
-repository cannot be proven different counts as the same repository. The claim list is read with `list_claims(strict=True)`: an unreadable claim file or directory makes `new` exit 2 and
+overlap check the build decides the unreadable case explicitly toward refusal: an active claim with a `files` list counts as
+the same repository unless it is proven different. Proof is a readable on-disk origin that differs, or a stored origin whose
+repository name (not only its owner) differs from the workspace's; an owner change alone (`djbclark` to `frdminc`) is not
+proof. The claim list is read with `list_claims(strict=True)`: an unreadable claim file or directory makes `new` exit 2 and
 create nothing, because the non-strict reader silently skips what it cannot read. A hit raises `FilesClaimed` and exits 5 (3 is
 "id exists", 4 is "path owned"; 5 is new), naming the claim id, its owner label and the overlapping pair. Expired and released
 claims constrain nothing (the existing rule: expiry is read, not stored). `ade-new-worktree` creates the worktree before its
 claim and keeps it when the claim fails (`bin/ade-new-worktree`, exit 5), so a refusal there would leave an unclaimed, usable
 worktree; the build therefore adds a read-only `ade_claims.py check --files ...` that `ade-new-worktree` runs **before**
-`git worktree add`, and a refusal creates nothing. `set_state(..., "active")` (re-activating a released claim) runs the same
+`git worktree add`, and a refusal creates nothing. The pre-check is not the lock: a conflicting claim can land between it
+and `new`, in which case `new` exits with `FilesClaimed` and `ade-new-worktree` removes the empty worktree and branch it has
+just made itself (and only those), so even that refusal leaves nothing behind. `set_state(..., "active")` (re-activating a released claim) runs the same
 files check under the lock, like its existing path rule.
 
 ***c.*** How a finished slice lets go. Nothing sets a claim to `merged` today: `release` comes from the `ade-claim` plugin
@@ -231,12 +243,14 @@ slice's claim would hold its files for the rest of its 72 hour life, refuse the 
 `slice:` dependency in `bin/ade-ready` unresolved. The build therefore owns two steps, both failing toward keeping a claim:
 (1) `ade-merge-ready merge-now --yes` marks `merged` an active claim only when the repository is proven the same (an unknown
 origin is not marked) **and** the claim's branch equals the merged PR's head branch **and** the claim's worktree HEAD or branch
-tip equals the PR's merged `headRefOid` (or the claim was created before the PR's `mergedAt`); a fork head
+tip equals the PR's merged `headRefOid` or is an ancestor of it (the `mergedAt` time is accepted instead only when the
+worktree and branch tip cannot be read at all, because the worktree was removed after the merge; commits pushed after a
+squash merge therefore keep the claim); a fork head
 (`headRepository` not this repository) never matches; it does this after reading the merge back. (2) As a fallback, when a
 creation-time check finds an overlap with a claim whose branch has a merged PR (one `gh pr list --state merged --head BRANCH`
 call, made only on a hit, under the API budget of rule 26), it applies the same proof (repository, `headRepository`, head sha
-or `mergedAt`) before treating the claim as merged; a branch name reused by an old merged PR proves nothing and the overlap
-stands. A `deps` entry counts as satisfied only when the claim with that (lead, slice) is `merged`; `released` does not count
+or, for a removed worktree, `mergedAt`) before treating the claim as merged; a branch name reused by an old merged PR proves nothing and the overlap
+stands. A `deps` entry counts as satisfied only when the claim with that (manifest, slice) is `merged`; `released` does not count
 (a released claim says the work stopped, not that it landed), and neither does a merged PR with no claim.
 
 ***d.*** At review and merge time, advisory first: a PR whose `git diff --name-only` (against its claim's `base_sha`) leaves
@@ -369,11 +383,13 @@ useful half of beads' `ready`, computed from stores we already have and run by u
 ***b.*** the claim registry, `ade_claims.list_claims("active")`: which files are being written now, and by whom;
 
 ***c.*** optionally the state of an item's dependencies: a `deps` entry names a queue item (`carried:121`) or a slice
-(`slice:queue-split`); an item ref is blocked while a fragment `<section>/<id>-*` still exists in the named section and
-satisfied when it does not: the reader never looks in `done/` or `closed/` for it, because numbers repeat across sections (a
-Done 1 never satisfies a dependency on Carried 1). `bin/ade-queue validate` accepts a ref only to an id that exists in some
-section, so a typo is refused and a moved prerequisite does not invalidate its dependents. A slice ref is satisfied when the
-claim with that (lead, slice) is `merged`;
+(`slice:<manifest>/<name>`, for example `slice:parallel-dev-2026-12/queue-split`). An item leaves the queue by deleting its
+fragment (the history keeps it), not by moving it: numbers are per section (Done has its own 0 to 52, Carried runs to 148), so a
+moved fragment would need a new number and a ref to the old one would stop resolving. An item ref is therefore **blocked while
+a fragment `<section>/<id>-*` exists in the named section and satisfied when it does not**; the reader never looks in
+`done/` or `closed/` for it (a Done 1 never satisfies a dependency on Carried 1). `bin/ade-queue validate` checks only the form
+of a ref, so a prerequisite's deletion does not invalidate its dependents, and a mistyped id reads as already satisfied (a
+known weakness, listed in section VIII). A slice ref is satisfied when the claim with that (manifest, slice) is `merged`;
 
 ***d.*** optionally open PRs (one `gh` GraphQL call, budgeted under rule 26 of [dispatch-footer.md](dispatch-footer.md)) to show which item a PR already
 carries.
@@ -407,10 +423,10 @@ thing we do not have today is the `ready` query, and that is one read-only scrip
 | Step | Slice | Depends on | Changes |
 |---|---|---|---|
 | 1 | docs/queue.md split (`bin/ade-queue`, `docs/queue.d/`, CI check) | this document | `docs/queue.md` becomes generated; `changelog.d`-style add-a-file for new items |
-| 2 | `bin/ade-hotfiles`; `files:`/`deps:` manifest, `ade_claims new --files`, plan-time check | step 1's front matter | claim schema (additive), `ade-new-worktree`, `route_agent.py plan`, fan-out skill |
+| 2 | `bin/ade-hotfiles`; `files:`/`deps:` manifest, `ade_claims new --files`, `ade_claims check`, `set_state` files check, plan-time check; `ade-merge-ready merge-now` marks claims `merged` | step 1's front matter | claim schema (additive: `files`, `shared`, `manifest`, `slice`), `ade-new-worktree` (pre-check, cleanup on refusal), `ade-merge-ready` (claim marking), `route_agent.py plan`, fan-out skill |
 | 3 | measure again: conflicts per merged PR and `CONFLICTING` PRs, before and after steps 1-2 | steps 1-2 for a week | decides whether step 5 is worth building, and its caps |
 | 4 | `bin/ade-ready` | steps 1-2 | a read-only command; nothing else |
-| 5 | `bin/ade-rebase-worker` | step 3's numbers | a scheduled or lead-run script; no gate changes |
+| 5 | `bin/ade-rebase-worker` | step 3's numbers | a scheduled or lead-run script; the `verdict_stale`, `verdict_missing` and `verdict_block` classes (V.3.g) are added to `ade-merge-ready` in this step and do change what reaches `merge_now`, by design |
 | 6 | merge queue pilot | repository on `frdminc`, public | `merge_group` triggers, marker gate under a queue |
 
 ***1.*** Each step is its own PR with its own adversary round and CI. Steps 2 and 4 touch live coordination (the claim
@@ -438,6 +454,12 @@ glob is narrowed. The 72 h expiry bounds a forgotten claim only for claims that 
 written before 2026-11-06 and an enrolled coordination claim (`create_claim` clears `expires_at` for it) never expire. Their
 recovery is the owner's or lead's `ade_claims.py release ID` (`ade-git-guard claim ls` lists them), which the `files` check
 names in its refusal message.
+
+***e.*** *Queue dependency typos.* `bin/ade-queue validate` checks the form of a `deps` ref, not that the item exists, because
+an item leaves by deletion and its dependents must keep validating. A mistyped `carried:12` therefore reads as satisfied and
+the dependent looks ready early. `bin/ade-ready` should warn on a ref to a Carried id that is absent from the current tree and
+also absent from every earlier revision of `docs/queue.d/carried/` (a `git log` probe), which separates a typo from a
+closed item.
 
 ***d.*** *The rebase worker's blind spot.* A rebase that merges cleanly can still be semantically wrong (the CodeCRDT 5-10%
 figure in the coordination article). The re-review on the new head and the tests are the net; a queue would add a third.
