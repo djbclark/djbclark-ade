@@ -2,18 +2,20 @@
 """jules-cloud: launch and interact with Google Jules cloud sessions from the terminal (2026-12-06).
 
 Google Jules runs asynchronous coding tasks in isolated GCP Linux VMs under the Google AI Ultra
-daily task quota (docs/s9-cloud-paseo.md §D, row 4). Rules it enforces:
+daily task quota (docs/s9-cloud-paseo.md). Rules it enforces:
 
 1. The API key is JULES_API_KEY from sudo-secretspec. When it is not in the environment the script
    re-executes itself under `sudo-secretspec run` with proxies, CA-bundle, and PYTHON* variables
-   stripped so the value never touches a file, argument, log, or proxy MITM.
+   stripped. Even when JULES_API_KEY is already set in the environment, requests disable all
+   proxies (including macOS system proxies via ProxyHandler({})) and refuse ambient SSL_CERT_*
+   CA overrides so a proxy or custom CA cannot intercept the key.
 2. A cloud agent never opens a pull request automatically: `automationMode` is never set to
    `AUTO_CREATE_PR`. The lead runs the cross-family adversary review and opens the PR (home rule 28).
 3. Output is JSON on stdout so a caller can read `name`, `id`, state, and activities cleanly.
 
 Usage:
-  jules-cloud launch --repo OWNER/REPO|URL --ref BRANCH (--prompt TEXT | --prompt-file F)
-                     [--title T] [--plan] [--dry-run]
+  jules-cloud launch (--source SOURCE_NAME | --repo OWNER/REPO|URL) --ref BRANCH
+                     (--prompt TEXT | --prompt-file F) [--title T] [--plan] [--dry-run]
   jules-cloud status SESSION_ID
   jules-cloud activities SESSION_ID [--page-size N] [--page-token T]
   jules-cloud followup SESSION_ID (--prompt TEXT | --prompt-file F) [--dry-run]
@@ -44,9 +46,18 @@ DEFAULT_API = "https://jules.googleapis.com"
 KEY_NAME = "JULES_API_KEY"
 REASON = "jules cloud agents"
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+SOURCE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
-BRANCH_RE = re.compile(r"^[^\x00-\x1f\x7f\s~^:?*\[\\]{1,255}$")
+BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f\s~^:?*\[\\]")
+_SECRET_RE = re.compile(
+    r"(?i:(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,})"
+    r"|(?i:(?:authorization|x-goog-api-key|api[_-]?key|token|secret)\s*[:=]\s*[\"']?[^\s\"',;}]{4,})"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+)
+MAX_SOURCE_PAGES = 20
 
 
 def reexec_with_key(argv: list[str]) -> None:
@@ -62,6 +73,17 @@ def reexec_env(env) -> dict:
     drop = ("SSL_CERT_", "PYTHON")
     kept = {k: v for k, v in env.items() if not k.startswith(drop) and not k.lower().endswith("_proxy")}
     return {**kept, "JULES_CLOUD_NO_REEXEC": "1"}
+
+
+def check_transport_env(env: dict | None = None) -> None:
+    """Refuse ambient CA overrides or proxy env vars when sending requests with JULES_API_KEY."""
+    env = os.environ if env is None else env
+    bad_ca = sorted(k for k in env if k.startswith("SSL_CERT_"))
+    if bad_ca:
+        sys.exit(f"jules-cloud: refusing to send API key with {', '.join(bad_ca)} set")
+    bad_proxy = sorted(k for k in env if k.lower().endswith("_proxy") and env.get(k))
+    if bad_proxy:
+        sys.exit(f"jules-cloud: refusing to send API key with {', '.join(bad_proxy)} set")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -92,6 +114,28 @@ def api_base(env: dict | None = None) -> str:
     return base
 
 
+def _sanitize_error_detail(raw: bytes, key: str = "") -> str:
+    """Return a bounded, secret-scrubbed summary of an HTTP error body."""
+    text = raw.decode(errors="replace")
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        parts: list[str] = []
+        err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+        for field in ("code", "status", "message"):
+            val = err_obj.get(field)
+            if isinstance(val, (str, int)):
+                parts.append(str(val))
+        text = ": ".join(parts) if parts else "(JSON error response)"
+    if key:
+        text = text.replace(key, "[REDACTED]")
+    text = _SECRET_RE.sub("[REDACTED]", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return text[:400] if text else "(empty error body)"
+
+
 def validate_session_id(value: str) -> str:
     """Accept `SESSION_ID` or `sessions/SESSION_ID` and return the bare validated ID."""
     if not isinstance(value, str):
@@ -102,12 +146,25 @@ def validate_session_id(value: str) -> str:
     return raw
 
 
-def parse_github_source(repo: str) -> str:
-    """Convert `owner/repo` or `https://github.com/owner/repo[.git]` into `sources/github/owner/repo`."""
+def validate_source_name(value: str) -> str:
+    """Validate a verbatim Jules source resource name (e.g. `sources/github-owner-repo`)."""
+    raw = (value or "").strip()
+    if not raw.startswith("sources/"):
+        sys.exit("jules-cloud: --source must start with 'sources/' (copy from `jules-cloud sources`)")
+    rest = raw[len("sources/"):]
+    segs = rest.split("/")
+    if not rest or len(segs) > 4:
+        sys.exit("jules-cloud: invalid --source resource name")
+    for seg in segs:
+        if not SOURCE_SEG_RE.fullmatch(seg) or seg in (".", ".."):
+            sys.exit("jules-cloud: invalid --source resource name")
+    return raw
+
+
+def parse_github_owner_repo(repo: str) -> tuple[str, str]:
+    """Parse `owner/repo` or `https://github.com/owner/repo[.git]` into `(owner, repo)`."""
     raw = (repo or "").strip()
-    if raw.startswith("sources/github/"):
-        raw = raw[len("sources/github/"):]
-    elif "://" in raw:
+    if "://" in raw:
         u = urllib.parse.urlsplit(raw)
         if u.scheme != "https" or (u.hostname or "").lower() != "github.com" or u.username or u.password or u.query or u.fragment:
             sys.exit("jules-cloud: --repo must be owner/repo or https://github.com/owner/repo")
@@ -120,12 +177,47 @@ def parse_github_source(repo: str) -> str:
         name = name[:-4]
     if not OWNER_RE.fullmatch(owner) or not REPO_RE.fullmatch(name) or name in (".", ".."):
         sys.exit("jules-cloud: invalid GitHub owner/repo")
-    return f"sources/github/{owner}/{name}"
+    return owner, name
+
+
+def default_github_source_name(repo: str) -> str:
+    """Documented Jules GitHub source resource name format (`sources/github-OWNER-REPO`)."""
+    owner, name = parse_github_owner_repo(repo)
+    return f"sources/github-{owner}-{name}"
+
+
+def resolve_github_source(repo: str) -> str:
+    """Resolve `owner/repo` against `GET /v1alpha/sources` so Jules's exact resource name is used."""
+    owner, name = parse_github_owner_repo(repo)
+    want = (owner.lower(), name.lower())
+    page_token: str | None = None
+    for _ in range(MAX_SOURCE_PAGES):
+        data = request("GET", _paged_path("/v1alpha/sources", 100, page_token))
+        for item in data.get("sources") or []:
+            if not isinstance(item, dict):
+                continue
+            gh = item.get("githubRepo")
+            if isinstance(gh, dict):
+                got = (str(gh.get("owner") or "").lower(), str(gh.get("repo") or "").lower())
+                if got == want and isinstance(item.get("name"), str):
+                    return validate_source_name(item["name"])
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    sys.exit(f"jules-cloud: repo {owner}/{name} not found in connected Jules sources (run `jules-cloud sources` or pass --source)")
 
 
 def validate_branch(ref: str) -> str:
-    if not isinstance(ref, str) or not BRANCH_RE.fullmatch(ref) or ".." in ref or ref.startswith("/") or ref.endswith("/"):
+    """Validate a Git branch name per `git check-ref-format --branch` rules."""
+    if not isinstance(ref, str) or not ref or len(ref) > 255:
         sys.exit("jules-cloud: invalid --ref branch name")
+    if ref == "@" or ref.startswith("-") or ref.startswith("/") or ref.endswith("/") or ref.endswith("."):
+        sys.exit("jules-cloud: invalid --ref branch name")
+    if "//" in ref or ".." in ref or "@{" in ref or BRANCH_FORBIDDEN_RE.search(ref):
+        sys.exit("jules-cloud: invalid --ref branch name")
+    for comp in ref.split("/"):
+        if not comp or comp.startswith(".") or comp.endswith(".lock"):
+            sys.exit("jules-cloud: invalid --ref branch name")
     return ref
 
 
@@ -142,9 +234,14 @@ def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
     return text
 
 
-def launch_body(a: argparse.Namespace) -> dict:
+def launch_body(a: argparse.Namespace, *, resolved_source: str | None = None) -> dict:
     text = _read_prompt(a.prompt, a.prompt_file)
-    source = parse_github_source(a.repo)
+    if resolved_source is not None:
+        source = validate_source_name(resolved_source)
+    elif getattr(a, "source", None):
+        source = validate_source_name(a.source)
+    else:
+        source = default_github_source_name(a.repo)
     branch = validate_branch(a.ref)
     body: dict = {
         "prompt": text,
@@ -162,6 +259,7 @@ def launch_body(a: argparse.Namespace) -> dict:
 
 
 def request(method: str, path: str, body: dict | None = None, key: str | None = None) -> dict:
+    check_transport_env()
     key = key or os.environ.get(KEY_NAME, "")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(api_base() + path, data=data, method=method)
@@ -170,10 +268,12 @@ def request(method: str, path: str, body: dict | None = None, key: str | None = 
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as resp:
+        # ProxyHandler({}) explicitly disables both env and macOS system proxies.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        with opener.open(req, timeout=60) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:2000]
+        detail = _sanitize_error_detail(e.read(), key)
         sys.exit(f"jules-cloud: {method} {path} -> HTTP {e.code}: {detail}")
     return json.loads(raw) if raw else {}
 
@@ -187,11 +287,18 @@ def _paged_path(base_path: str, page_size: int, page_token: str | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    p = argparse.ArgumentParser(prog="jules-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        prog="jules-cloud",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("launch", help="POST /v1alpha/sessions: create a Jules cloud session (auto-PR off)")
-    s.add_argument("--repo", required=True, help="GitHub repo (owner/repo or https://github.com/owner/repo)")
+    s = sub.add_parser("launch", help="POST /v1alpha/sessions: create a Jules cloud session (auto-PR off)", allow_abbrev=False)
+    src = s.add_mutually_exclusive_group(required=True)
+    src.add_argument("--source", help="verbatim Jules source resource name from `jules-cloud sources` (e.g. sources/github-owner-repo)")
+    src.add_argument("--repo", help="GitHub repo (owner/repo or https://github.com/owner/repo); resolved via sources.list")
     s.add_argument("--ref", required=True, help="starting branch")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--prompt")
@@ -200,30 +307,30 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--plan", action="store_true", help="set requirePlanApproval=true")
     s.add_argument("--dry-run", action="store_true", help="print the request body and exit")
 
-    s = sub.add_parser("status", help="GET /v1alpha/sessions/{id}")
+    s = sub.add_parser("status", help="GET /v1alpha/sessions/{id}", allow_abbrev=False)
     s.add_argument("session_id")
 
-    s = sub.add_parser("activities", help="GET /v1alpha/sessions/{id}/activities")
+    s = sub.add_parser("activities", help="GET /v1alpha/sessions/{id}/activities", allow_abbrev=False)
     s.add_argument("session_id")
     s.add_argument("--page-size", type=int, default=30)
     s.add_argument("--page-token")
 
-    s = sub.add_parser("followup", help="POST /v1alpha/sessions/{id}:sendMessage")
+    s = sub.add_parser("followup", help="POST /v1alpha/sessions/{id}:sendMessage", allow_abbrev=False)
     s.add_argument("session_id")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--prompt")
     g.add_argument("--prompt-file")
     s.add_argument("--dry-run", action="store_true", help="print the request body and exit")
 
-    s = sub.add_parser("approve-plan", help="POST /v1alpha/sessions/{id}:approvePlan")
+    s = sub.add_parser("approve-plan", help="POST /v1alpha/sessions/{id}:approvePlan", allow_abbrev=False)
     s.add_argument("session_id")
     s.add_argument("--dry-run", action="store_true", help="print the request target and exit")
 
-    s = sub.add_parser("list", help="GET /v1alpha/sessions")
+    s = sub.add_parser("list", help="GET /v1alpha/sessions", allow_abbrev=False)
     s.add_argument("--page-size", type=int, default=20)
     s.add_argument("--page-token")
 
-    s = sub.add_parser("sources", help="GET /v1alpha/sources")
+    s = sub.add_parser("sources", help="GET /v1alpha/sources", allow_abbrev=False)
     s.add_argument("--page-size", type=int, default=20)
     s.add_argument("--page-token")
 
@@ -243,9 +350,11 @@ def main(argv: list[str] | None = None) -> int:
     api_base()  # reject bad JULES_CLOUD_API before fetching the key
     if not os.environ.get(KEY_NAME):
         reexec_with_key(argv)
+    check_transport_env()
 
     if a.cmd == "launch":
-        out = request("POST", "/v1alpha/sessions", launch_body(a))
+        resolved = validate_source_name(a.source) if a.source else resolve_github_source(a.repo)
+        out = request("POST", "/v1alpha/sessions", launch_body(a, resolved_source=resolved))
     elif a.cmd == "status":
         out = request("GET", f"/v1alpha/sessions/{sid}")
     elif a.cmd == "activities":

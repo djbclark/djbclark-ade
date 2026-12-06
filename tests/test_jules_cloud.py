@@ -19,6 +19,8 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -39,6 +41,7 @@ def load() -> types.ModuleType:
 def ns(**kw: Any) -> argparse.Namespace:
     base: dict[str, Any] = {
         "repo": "djbclark/djbclark-ade",
+        "source": None,
         "ref": "master",
         "prompt": "do the thing",
         "prompt_file": None,
@@ -62,14 +65,14 @@ class Base(unittest.TestCase):
 
 
 class LaunchBodyAndParsingTests(Base):
-    def test_launch_body_never_sets_auto_create_pr(self) -> None:
+    def test_launch_body_uses_documented_hyphen_source_and_never_sets_auto_create_pr(self) -> None:
         for plan in (False, True):
             body = self.jc.launch_body(ns(plan=plan, title="t"))
             self.assertNotIn("automationMode", body)
             self.assertEqual(
                 body["sourceContext"],
                 {
-                    "source": "sources/github/djbclark/djbclark-ade",
+                    "source": "sources/github-djbclark-djbclark-ade",
                     "githubRepoContext": {"startingBranch": "master"},
                 },
             )
@@ -78,18 +81,20 @@ class LaunchBodyAndParsingTests(Base):
             else:
                 self.assertNotIn("requirePlanApproval", body)
 
-    def test_parse_github_source_variants(self) -> None:
-        self.assertEqual(self.jc.parse_github_source("frdminc/peer-link"), "sources/github/frdminc/peer-link")
+    def test_launch_body_preserves_verbatim_source_name(self) -> None:
+        for src in ("sources/github-frdminc-peer-link", "sources/github/frdminc/peer-link", "sources/custom-123"):
+            with self.subTest(src=src):
+                body = self.jc.launch_body(ns(repo=None, source=src))
+                self.assertEqual(body["sourceContext"]["source"], src)
+
+    def test_default_github_source_name_variants(self) -> None:
+        self.assertEqual(self.jc.default_github_source_name("frdminc/peer-link"), "sources/github-frdminc-peer-link")
         self.assertEqual(
-            self.jc.parse_github_source("https://github.com/frdminc/peer-link.git"),
-            "sources/github/frdminc/peer-link",
-        )
-        self.assertEqual(
-            self.jc.parse_github_source("sources/github/frdminc/peer-link"),
-            "sources/github/frdminc/peer-link",
+            self.jc.default_github_source_name("https://github.com/frdminc/peer-link.git"),
+            "sources/github-frdminc-peer-link",
         )
 
-    def test_parse_github_source_rejects_bad_urls(self) -> None:
+    def test_parse_github_owner_repo_rejects_bad_urls(self) -> None:
         for bad in (
             "http://github.com/o/r",
             "https://evil.example/o/r",
@@ -100,7 +105,36 @@ class LaunchBodyAndParsingTests(Base):
             "o/..",
         ):
             with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
-                _ = self.jc.parse_github_source(bad)
+                _ = self.jc.parse_github_owner_repo(bad)
+            self.assertNotIn(cm.exception.code, (0, None))
+
+    def test_validate_source_name_rejects_bad_names(self) -> None:
+        for bad in ("github-o-r", "sources/", "sources/../evil", "sources/a?b=1", "sources/a/b/c/d/e"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
+                _ = self.jc.validate_source_name(bad)
+            self.assertNotIn(cm.exception.code, (0, None))
+
+    def test_validate_branch_enforces_git_ref_format(self) -> None:
+        for good in ("main", "master", "feat/s9-phase1.v1", "release/2026.12"):
+            with self.subTest(good=good):
+                self.assertEqual(self.jc.validate_branch(good), good)
+        for bad in (
+            "",
+            "@",
+            "-leading-dash",
+            "/leading-slash",
+            "trailing-slash/",
+            "feature//name",
+            "feature/.hidden",
+            "feature/test.lock",
+            "feature/trailing.",
+            "a..b",
+            "a@{b}",
+            "has space",
+            "bad~ref",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
+                _ = self.jc.validate_branch(bad)
             self.assertNotIn(cm.exception.code, (0, None))
 
     def test_title_truncated_to_100_chars(self) -> None:
@@ -135,6 +169,18 @@ class SecurityAndRequestTests(Base):
         clean = self.jc.reexec_env(dirty)
         self.assertEqual(clean, {"PATH": "/usr/bin", "JULES_CLOUD_NO_REEXEC": "1"})
 
+    def test_direct_launch_refuses_ambient_ssl_cert_or_proxy(self) -> None:
+        for bad_env in (
+            {"JULES_API_KEY": FAKE_KEY, "SSL_CERT_FILE": "/tmp/evil.pem"},
+            {"JULES_API_KEY": FAKE_KEY, "SSL_CERT_DIR": "/tmp/evil"},
+            {"JULES_API_KEY": FAKE_KEY, "HTTPS_PROXY": "http://127.0.0.1:8080"},
+        ):
+            with self.subTest(bad_env=bad_env), patch.dict(os.environ, bad_env, clear=True), \
+                    patch("urllib.request.build_opener", side_effect=AssertionError("must not open")), \
+                    self.assertRaises(SystemExit) as cm:
+                _ = self.jc.request("GET", "/v1alpha/sessions")
+            self.assertNotIn(cm.exception.code, (0, None))
+
     def test_api_base_rejects_override_without_leaking_userinfo(self) -> None:
         with self.assertRaises(SystemExit) as cm:
             _ = self.jc.api_base({"JULES_CLOUD_API": "https://secretuser:secretpass@evil.example/path?k=secret"})
@@ -144,17 +190,38 @@ class SecurityAndRequestTests(Base):
         self.assertNotIn("secretpass", msg)
         self.assertNotIn("k=secret", msg)
 
-    def test_header_is_unredirected_x_goog_api_key(self) -> None:
+    def test_header_is_unredirected_and_proxies_explicitly_disabled(self) -> None:
         with patch.dict(os.environ, {}, clear=True), patch("urllib.request.build_opener") as build_opener:
             urlopen = build_opener.return_value.open
             urlopen.return_value = fake_response(b'{"sessions": []}')
             out = self.jc.request("GET", "/v1alpha/sessions", key=FAKE_KEY)
         self.assertEqual(out, {"sessions": []})
-        self.assertIn(self.jc._NoRedirect, build_opener.call_args.args)
+        handlers = build_opener.call_args.args
+        self.assertIn(self.jc._NoRedirect, handlers)
+        proxy_handlers = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {})
         req = urlopen.call_args.args[0]
         self.assertEqual(req.get_header("X-goog-api-key"), FAKE_KEY)
         self.assertNotIn("X-goog-api-key", req.headers)
         self.assertIn("X-goog-api-key", req.unredirected_hdrs)
+
+    def test_http_error_sanitizes_echoed_key_and_drops_extra_fields(self) -> None:
+        payload = json.dumps({
+            "error": {"code": 403, "status": "PERMISSION_DENIED", "message": f"denied for {FAKE_KEY}"},
+            "privateEcho": "should-never-appear-on-stderr",
+        }).encode()
+        err = urllib.error.HTTPError("https://jules.googleapis.com", 403, "Forbidden", {}, io.BytesIO(payload))  # type: ignore[arg-type]
+        with patch.dict(os.environ, {}, clear=True), patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = err
+            with self.assertRaises(SystemExit) as cm:
+                _ = self.jc.request("GET", "/v1alpha/sessions", key=FAKE_KEY)
+        msg = str(cm.exception.code)
+        self.assertIn("HTTP 403", msg)
+        self.assertIn("PERMISSION_DENIED", msg)
+        self.assertNotIn(FAKE_KEY, msg)
+        self.assertNotIn("should-never-appear-on-stderr", msg)
+        self.assertIn("[REDACTED]", msg)
 
     def test_redirect_is_never_followed(self) -> None:
         hits: list[str] = []
@@ -174,7 +241,9 @@ class SecurityAndRequestTests(Base):
         t.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}"
-            with patch.object(self.jc, "api_base", return_value=url), self.assertRaises(SystemExit) as cm:
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                self.jc, "api_base", return_value=url
+            ), self.assertRaises(SystemExit) as cm:
                 _ = self.jc.request("GET", "/v1alpha/sessions", key=FAKE_KEY)
             self.assertIn("HTTP 302", str(cm.exception.code))
             self.assertEqual(hits, ["/v1alpha/sessions"])
@@ -199,12 +268,54 @@ class CLITests(Base):
                 ["launch", "--repo", "djbclark/djbclark-ade", "--ref", "master", "--prompt", "hi", "--dry-run"],
                 env={},
             )
+            rc1b, out1b = self.run_main(
+                ["launch", "--source", "sources/github-djbclark-djbclark-ade", "--ref", "master", "--prompt", "hi", "--dry-run"],
+                env={},
+            )
             rc2, out2 = self.run_main(["followup", "sessions/s-1", "--prompt", "next", "--dry-run"], env={})
             rc3, out3 = self.run_main(["approve-plan", "s-1", "--dry-run"], env={})
-        self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+        self.assertEqual((rc1, rc1b, rc2, rc3), (0, 0, 0, 0))
+        self.assertEqual(json.loads(out1)["sourceContext"]["source"], "sources/github-djbclark-djbclark-ade")
+        self.assertEqual(json.loads(out1b)["sourceContext"]["source"], "sources/github-djbclark-djbclark-ade")
         self.assertNotIn("automationMode", json.loads(out1))
         self.assertEqual(json.loads(out2)["path"], "/v1alpha/sessions/s-1:sendMessage")
         self.assertEqual(json.loads(out3)["path"], "/v1alpha/sessions/s-1:approvePlan")
+
+    def test_launch_with_repo_resolves_against_sources_list(self) -> None:
+        responses = [
+            {
+                "sources": [
+                    {
+                        "name": "sources/github-djbclark-djbclark-ade",
+                        "githubRepo": {"owner": "djbclark", "repo": "djbclark-ade"},
+                    }
+                ]
+            },
+            {"name": "sessions/s-99"},
+        ]
+        with patch.object(self.jc, "request", side_effect=responses) as req:
+            rc, out = self.run_main(
+                ["launch", "--repo", "djbclark/djbclark-ade", "--ref", "master", "--prompt", "go"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(req.call_args_list[0].args, ("GET", "/v1alpha/sources?pageSize=100"))
+        self.assertEqual(req.call_args_list[1].args[0:2], ("POST", "/v1alpha/sessions"))
+        self.assertEqual(
+            req.call_args_list[1].args[2]["sourceContext"]["source"],
+            "sources/github-djbclark-djbclark-ade",
+        )
+        self.assertEqual(json.loads(out), {"name": "sessions/s-99"})
+
+    def test_launch_with_verbatim_source_skips_sources_list(self) -> None:
+        with patch.object(self.jc, "request", return_value={"name": "sessions/s-100"}) as req:
+            rc, out = self.run_main(
+                ["launch", "--source", "sources/github-djbclark-djbclark-ade", "--ref", "master", "--prompt", "go"]
+            )
+        self.assertEqual(rc, 0)
+        req.assert_called_once()
+        self.assertEqual(req.call_args.args[0:2], ("POST", "/v1alpha/sessions"))
+        self.assertEqual(req.call_args.args[2]["sourceContext"]["source"], "sources/github-djbclark-djbclark-ade")
+        self.assertEqual(json.loads(out), {"name": "sessions/s-100"})
 
     def test_all_live_verbs_call_expected_endpoints(self) -> None:
         cases = [

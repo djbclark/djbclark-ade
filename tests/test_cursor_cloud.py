@@ -496,6 +496,19 @@ class CliTests(Base):
         self.assertNotIn(cm.exception.code, (0, None))
         self.assertIn("--yes", str(cm.exception.code))
 
+    def test_delete_rejects_abbreviated_yes_flag(self) -> None:
+        with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            _ = self.run_main(["delete", "bc-123", "--y"], env={"CURSOR_API_KEY": FAKE_KEY})
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_http_error_redacts_echoed_key_and_bearer(self) -> None:
+        raw = json.dumps({"error": {"code": 401, "message": f"bad key {FAKE_KEY} Bearer secret-tok-12345"}, "echo": FAKE_KEY}).encode()
+        detail = self.cc._sanitize_error_detail(raw, FAKE_KEY)
+        self.assertNotIn(FAKE_KEY, detail)
+        self.assertNotIn("secret-tok-12345", detail)
+        self.assertIn("[REDACTED]", detail)
+
     def test_delete_dry_run_without_yes(self) -> None:
         with patch.object(self.cc, "request", side_effect=AssertionError("must not call API")):
             rc, out = self.run_main(["delete", "bc-123", "--dry-run"], env={})
