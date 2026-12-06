@@ -212,7 +212,7 @@ def cmd_interactive_show(args: argparse.Namespace) -> int:
     print(f"interactive_host: {interactive_host} (source: {eff['source']})")
     if rec is not None:
         print(
-            f"order_tuple:      ({rec['nats_seq']}, {rec['hlc_ms']}, {rec['writer_host']})"
+            f"order_tuple:      ({rec['hlc_ms']}, {rec['nats_seq']}, {rec['writer_host']})"
         )
         print(f"previous_host:    {rec['previous_host']}")
         print(f"updated_at:       {rec['updated_at']}")
@@ -405,9 +405,26 @@ def cmd_interactive_set(args: argparse.Namespace) -> int:
             break
         except fleet_state.FleetStateConflictError as exc:
             if attempt == 1:
-                nats_result = {"ok": False, "conflict": True, "reason": str(exc)}
-                break
-            refreshed = fleet_state.read_effective_interactive_state(config=config, coord_client=client)
+                conflict_payload = {
+                    "ok": False,
+                    "error": "cas_conflict",
+                    "detail": str(exc),
+                    "nats": {"ok": False, "conflict": True, "reason": str(exc)},
+                }
+                if args.json:
+                    print(json.dumps(conflict_payload, indent=2))
+                else:
+                    print(
+                        f"ade-fleet: aborted interactive set after concurrent NATS CAS conflict ({exc}); "
+                        "local mirror and peers were not modified",
+                        file=sys.stderr,
+                    )
+                return 1
+            try:
+                refreshed = fleet_state.read_effective_interactive_state(config=config, coord_client=client)
+            except fleet_state.FleetStateError as r_exc:
+                print(f"ade-fleet: failed to refresh interactive state after conflict: {r_exc}", file=sys.stderr)
+                return 1
             r_cur = refreshed["record"]
             r_hlc = r_cur["hlc_ms"] if r_cur is not None else prev_hlc
             expected_seq = (
@@ -481,7 +498,7 @@ def cmd_interactive_set(args: argparse.Namespace) -> int:
     print(
         f"interactive_host set to {candidate['interactive_host']} "
         f"(was {candidate['previous_host']}); "
-        f"tuple=({candidate['nats_seq']}, {candidate['hlc_ms']}, {candidate['writer_host']})"
+        f"tuple=({candidate['hlc_ms']}, {candidate['nats_seq']}, {candidate['writer_host']})"
     )
     if nats_result.get("ok"):
         print(f"  nats: ok (seq={nats_result['nats_seq']})")
@@ -977,8 +994,6 @@ def _gc_build_shadows(
                             "reason": "expired",
                             "age_days": age_days,
                         })
-                        with contextlib.suppress(OSError):
-                            lock_path.unlink()
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
@@ -1046,7 +1061,7 @@ def _has_done_ack_for_worktree(wt_real: str, reports_dir: Path) -> bool:
                         sample = fh.read(32768).decode("utf-8", "replace")
                 except OSError:
                     continue
-                if wt_real in sample:
+                if re.search(rf"(?<![/\w.-]){re.escape(wt_real)}(?![/\w.-])", sample):
                     return True
     return False
 
@@ -1213,8 +1228,16 @@ def _gc_worker_worktrees(
             results.append({"kind": "worktree", "path": str(wt), "action": "skipped", "reason": "head_unreadable"})
             continue
         remote = _resolve_worktree_remote(wt)
+        if not remote or remote.startswith("-") or any(c.isspace() for c in remote):
+            results.append({
+                "kind": "worktree",
+                "path": str(wt),
+                "action": "skipped",
+                "reason": "invalid_remote_name",
+            })
+            continue
         ls_proc = subprocess.run(
-            [git, "-C", str(wt), "ls-remote", remote],
+            [git, "-C", str(wt), "ls-remote", "--", remote],
             capture_output=True,
             text=True,
             timeout=15,

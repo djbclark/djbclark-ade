@@ -483,3 +483,68 @@ def test_check_repo_exit_codes(tmp_path: Path):
     r_bad = _run_cli(["check-repo", "--repo", str(repo), "--json"], env=env)
     assert r_bad.returncode == 1
     assert json.loads(r_bad.stdout)["ok"] is False
+
+
+def test_interactive_set_aborts_on_double_cas_conflict_without_local_or_ssh_write(tmp_path: Path):
+    import socket
+    import tempfile
+    import threading
+
+    env = _make_env(tmp_path)
+    state_dir = Path(env["ADE_FLEET_STATE_DIR"])
+    with tempfile.TemporaryDirectory(prefix="af-", dir="/tmp") as sdir:
+        sock_path = Path(sdir) / "c.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def _serve() -> None:
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    data = conn.recv(65536).decode("utf-8").strip()
+                    if not data:
+                        continue
+                    req = json.loads(data)
+                    if req.get("command") == "fleet state get":
+                        resp = {
+                            "ok": True,
+                            "result": {
+                                "seq": 5,
+                                "record": {
+                                    "schema_version": 1,
+                                    "interactive_host": "bigmac",
+                                    "previous_host": "none",
+                                    "nats_seq": 5,
+                                    "hlc_ms": 1000,
+                                    "writer_host": "bigmac",
+                                    "updated_at": "2026-12-06T14:00:00Z",
+                                    "updated_by": "djbclark@bigmac",
+                                    "reason": "init",
+                                },
+                            },
+                        }
+                    else:
+                        resp = {"ok": False, "error": {"code": "CAS_CONFLICT"}}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            env["ADE_FLEET_COORD_SOCK"] = str(sock_path)
+            r = _run_cli(["interactive", "set", "mac", "--no-thaw", "--json"], env=env)
+        finally:
+            stop.set()
+            t.join(timeout=2)
+    assert r.returncode == 1
+    out = json.loads(r.stdout)
+    assert out["ok"] is False and out["error"] == "cas_conflict"
+    assert not (state_dir / "interactive-host.json").exists()

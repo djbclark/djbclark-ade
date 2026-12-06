@@ -10,7 +10,7 @@ description: >-
 # fleet-host: switch interactive host and inspect fleet status
 
 Canonical copy: `~/src/djbclark-ade/skills/fleet-host/` (edit it there, never through a TUI path; linked into every TUI via `skill-everywhere`).
-Design and invariants: `docs/fleet-load-distribution.md` (§III, §IV.B–D).
+Design and invariants: fleet load-distribution design (PR #1363, §III and §IV.B–D).
 
 ## Hard boundary — manual operator switch only
 
@@ -29,7 +29,7 @@ Design and invariants: `docs/fleet-load-distribution.md` (§III, §IV.B–D).
    ```
 
 3. Report concisely to the operator:
-   - The new `interactive_host`, `previous_host`, and total-order tuple `(nats_seq, hlc_ms, writer_host)`.
+   - The new `interactive_host`, `previous_host`, and total-order tuple `(hlc_ms, nats_seq, writer_host)`.
    - Per-host sync verification (`nats` status and every `ssh_sync` peer's `ok` / error result).
    - Whether `gui-hog thaw --all` ran cleanly on the outgoing Mac (if switching away from a Mac).
    - Any read-only `warnings` about active agents or build slots already running on the newly interactive host (confirming they were left running).

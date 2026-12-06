@@ -3,7 +3,7 @@
 Manages the local mirror at ``~/.local/state/djbclark-ade/fleet/interactive-host.json``
 (mode ``0600``, atomic temp-beside + ``os.replace``, ``0700`` parent directory,
 overridable via ``ADE_FLEET_STATE_DIR``), enforces strict total-order conflict
-resolution by ``(nats_seq, hlc_ms, writer_host)``, provides an optional
+resolution by ``(hlc_ms, nats_seq, writer_host)``, provides an optional
 ``coord.sock`` NATS adapter with graceful degradation when NATS is unavailable,
 and validates host health beacons against staleness and clock-skew bounds.
 """
@@ -344,7 +344,7 @@ def apply_mirror(
 ) -> dict[str, Any]:
     """Validate and atomically apply a candidate interactive-host mirror record.
 
-    Refuses older or equal ``(nats_seq, hlc_ms, writer_host)`` records unless
+    Refuses older or equal ``(hlc_ms, nats_seq, writer_host)`` records unless
     ``force=True``. Validates ``interactive_host`` against ``config`` candidates
     (or ``"none"``).
     """
