@@ -2578,16 +2578,21 @@ def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None
 
 def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -> tuple[list[Any] | None, str]:
     """Read Paseo agent rows from a specific `server_id` (local if matching local daemon, else paired peer via
-    `paseo host ls --json`). Fails closed (`(None, reason)`) whenever `server_id` is offline, unpaired, or unreadable
-    (CRITICAL-2 / docs/fleet-load-distribution.md §VIII)."""
-    st_data, st_why = _paseo_json(["status"])
+    `paseo host ls --json`). Pins production frontier ledger calls to the exact canonical `~/.paseo` daemon
+    (Round-6 MEDIUM-1 / Round-9 MEDIUM-1) and fails closed (`(None, reason)`) whenever `server_id` is offline,
+    unpaired, or unreadable (CRITICAL-2 / docs/fleet-load-distribution.md §VIII)."""
+    prod_err = _ledger.production_daemon_error()
+    if prod_err is not None:
+        return None, prod_err
+    pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+    st_data, st_why = _paseo_json(["status"], env_override=pin_env)
     if isinstance(st_data, dict) and st_data.get("serverId") == server_id:
         return (
             _read_all_paseo_rows(bypass_memo=True)
             if include_archived
             else _read_live_paseo_rows(bypass_memo=True)
         )
-    hosts_data, hosts_why = _paseo_json(["host", "ls"])
+    hosts_data, hosts_why = _paseo_json(["host", "ls"], env_override=pin_env)
     if not isinstance(hosts_data, list):
         return None, f"cannot list paired Paseo hosts to verify target_server_id {server_id!r} ({hosts_why})"
     peer = next((h for h in hosts_data if isinstance(h, dict) and h.get("serverId") == server_id), None)
@@ -2599,7 +2604,7 @@ def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -
     if not isinstance(target_url, str) or not target_url:
         return None, f"target_server_id {server_id!r} has no targetDescription endpoint (failing closed)"
     cmd = ["--host", target_url, "ls", "-a", "-g"] if include_archived else ["--host", target_url, "ls", "--background", "-g"]
-    rows, why = _paseo_json(cmd)
+    rows, why = _paseo_json(cmd, env_override=pin_env)
     if not isinstance(rows, list):
         return None, f"remote Paseo census on {server_id!r} failed ({why}; failing closed)"
     tagged: list[Any] = []
@@ -5920,11 +5925,26 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return f"headroom: the requested estimate of {estimate:g}% does not fit {svc.name}: {short}"
             return None
 
+        origin_srv = getattr(args, "origin_server_id", None)
+        target_srv = getattr(args, "target_server_id", None)
+        if _ledger._resolve_nats_backend(None, None) is not None and not origin_srv:
+            prod_err = _ledger.production_daemon_error()
+            if prod_err is not None:
+                raise _ledger.Refused(prod_err)
+            pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+            st_data, st_why = _paseo_json(["status"], env_override=pin_env)
+            if not isinstance(st_data, dict) or not isinstance(st_data.get("serverId"), str) or not st_data["serverId"].strip():
+                raise _ledger.Refused(
+                    f"shared NATS frontier ledger requires local Paseo serverId (paseo status failed: {st_why})"
+                )
+            origin_srv = st_data["serverId"].strip()
+            if not target_srv:
+                target_srv = origin_srv
         row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota), cap=cap,
                               estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
                               consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at,
-                              origin_server_id=getattr(args, "origin_server_id", None),
-                              target_server_id=getattr(args, "target_server_id", None))
+                              origin_server_id=origin_srv,
+                              target_server_id=target_srv)
     except _ledger.Refused as exc:
         print(f"route_agent {cmd}: refused: {exc.reason}", file=sys.stderr)
         return 75

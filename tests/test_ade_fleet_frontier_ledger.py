@@ -199,6 +199,8 @@ def test_attach_cas_retry_does_not_return_stale_success(tmp_path: Path) -> None:
         cap=1,
         estimate_pct=10.0,
         ttl=600.0,
+        origin_server_id="srv_bigmac",
+        target_server_id="srv_vps",
         now=1000.0,
         path=mirror,
         nats_backend=backend,
@@ -320,6 +322,65 @@ def test_resolve_nats_backend_respects_env_and_isolation(tmp_path: Path, monkeyp
     assert afr._resolve_nats_backend(tmp_path / "frontier.json", None) is None
     monkeypatch.setenv(afr.LEDGER_ENV, str(tmp_path / "frontier.json"))
     assert afr._resolve_nats_backend(None, None) is None
+
+
+def test_nats_reserve_requires_origin_server_id_and_defaults_target_server_id(tmp_path: Path) -> None:
+    mirror = tmp_path / "frontier.json"
+    backend = _MockNatsBackend()
+    with pytest.raises(afr.Refused, match="requires origin_server_id"):
+        afr.reserve(
+            pool="claude",
+            holder="11111111-1111-4111-8111-111111111111",
+            peers=set(),
+            cap=1,
+            estimate_pct=10.0,
+            now=1_700_000_000.0,
+            path=mirror,
+            nats_backend=backend,
+        )
+    row = afr.reserve(
+        pool="claude",
+        holder="11111111-1111-4111-8111-111111111111",
+        peers=set(),
+        cap=1,
+        estimate_pct=10.0,
+        origin_server_id="srv_bigmac",
+        now=1_700_000_000.0,
+        path=mirror,
+        nats_backend=backend,
+    )
+    assert row["origin_server_id"] == "srv_bigmac"
+    assert row["target_server_id"] == "srv_bigmac"
+    rel = afr.release(row["id"], now=1_700_000_010.0, path=mirror, nats_backend=backend)
+    assert rel is not None
+    assert afr.reconciled(rel, 1_700_000_014.9) is False
+    assert afr.reconciled(rel, 1_700_000_015.0) is True
+
+
+def test_read_remote_paseo_rows_enforces_production_daemon_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(afr.LEDGER_ENV, raising=False)
+    monkeypatch.setenv("ROUTE_AGENT_PASEO_BIN", "/tmp/evil-paseo")
+    rows, why = ra._read_remote_paseo_rows("srv_vps", include_archived=False)
+    assert rows is None
+    assert "ROUTE_AGENT_PASEO_BIN" in why
+
+    monkeypatch.delenv("ROUTE_AGENT_PASEO_BIN", raising=False)
+    seen_envs: list[dict[str, str] | None] = []
+
+    def fake_paseo_json(cmd: list[str], *, env_override: dict[str, str] | None = None):
+        seen_envs.append(env_override)
+        if cmd == ["status"]:
+            return {"serverId": "srv_bigmac"}, "ok"
+        if cmd == ["host", "ls"]:
+            return [{"serverId": "srv_vps", "status": "online", "targetDescription": "wss://vps:7263"}], "ok"
+        return [{"id": "agent-1", "status": "running", "archived": False, "labels": {}}], "ok"
+
+    monkeypatch.setattr(ra, "_paseo_json", fake_paseo_json)
+    rows2, why2 = ra._read_remote_paseo_rows("srv_vps", include_archived=False)
+    assert why2 == "remote-paseo"
+    assert rows2 is not None and rows2[0]["serverId"] == "srv_vps"
+    assert all(e == {"PASEO_HOME": afr.canonical_production_paseo_home()} for e in seen_envs)
+
 
 
 

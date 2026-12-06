@@ -665,9 +665,16 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
         raise ValueError("estimate_pct must be a finite percentage in [0, 100]")
     if not _valid_optional_server_id(origin_server_id) or not _valid_optional_server_id(target_server_id):
         raise ValueError("origin_server_id and target_server_id must be non-empty strings without ':'")
+    backend = _resolve_nats_backend(path, nats_backend)
+    if backend is not None and not origin_server_id:
+        raise Refused(
+            "shared NATS frontier ledger requires origin_server_id so cross-host recovery and clock-skew "
+            "reconciliation always identify the owning host"
+        )
+    eff_target_server_id = target_server_id or (origin_server_id if backend is not None else None)
     clean_consumers = _validate_consumers(consumers)
     names = set(peers) | {pool}
-    wm_margin = CLOCK_SKEW_MARGIN_S if (origin_server_id or target_server_id or _resolve_nats_backend(path, nats_backend) is not None) else 0.0
+    wm_margin = CLOCK_SKEW_MARGIN_S if (origin_server_id or eff_target_server_id or backend is not None) else 0.0
 
     def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
@@ -723,8 +730,8 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
         }
         if origin_server_id:
             row["origin_server_id"] = origin_server_id
-        if target_server_id:
-            row["target_server_id"] = target_server_id
+        if eff_target_server_id:
+            row["target_server_id"] = eff_target_server_id
         return keep + [row], wm, row, True
 
     return _run_atomic_tx(path, nats_backend, tx)
