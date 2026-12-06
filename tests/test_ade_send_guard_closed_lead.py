@@ -206,6 +206,35 @@ def test_an_unreadable_handoff_file_refuses_the_enrolled_override(monkeypatch, t
     assert d.action == guard.REFUSE and "successor" in d.reason
 
 
+def test_a_completed_local_handoff_refuses_override_even_when_current_role_returns_owner(monkeypatch, tmp_path):
+    """Real-file regression: when `current_role(OWNER) == OWNER`, a completed local `handoff-<OWNER>.json` still blocks override,
+    and `ADE_SELF_SESSION_STATE`/`PASEO_HOME` from `env` are honoured consistently."""
+    import json
+
+    home = tmp_path / "paseo-home"
+    state = tmp_path / "state"
+    home.mkdir()
+    state.mkdir()
+    (state / f"handoff-{OWNER}.json").write_text(json.dumps({
+        "kind": "handoff",
+        "predecessor": OWNER,
+        "successor": OTHER,
+        "status": "archived",
+        "ack": {"agent_id": OTHER},
+        "home": str(home),
+    }))
+    wire(monkeypatch, {OWNER: {"Archived": True}, OTHER: {"Archived": False}})
+    # `effective_lead()` short-circuits when `current_role(OWNER) == OWNER`; `guard()` must still check `succ.chain()`.
+    monkeypatch.setattr(
+        guard.succ,
+        "_coord",
+        lambda: type("C", (), {"current_role": staticmethod(lambda ident: OWNER if ident == OWNER else None)})(),
+    )
+    env = {guard.ALLOW_ENV: OWNER, "ADE_SELF_SESSION_STATE": str(state), "PASEO_HOME": str(home)}
+    d = guard.guard(OWNER, paseo="/nonexistent/paseo", env=env, log_path=tmp_path / "log.jsonl")
+    assert d.action == guard.REFUSE and "successor" in d.reason
+
+
 def test_archived_enrolled_refusal_appends_dead_lead_recovery_guidance(monkeypatch, tmp_path):
     """An archived enrolled repo lead refusal preserves the override text and appends `ade-lead-of ensure REPO`."""
     wire(monkeypatch, {OWNER: {"Archived": True, "Status": "closed", "Labels": {"ade.repo": "secretspec-all"}}})

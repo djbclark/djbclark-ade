@@ -463,11 +463,17 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                 if enrolled == target and allow == enrolled:  # the operator's per-id override reaches the enrolled path too ...
                     try:  # ... but never beats a local succession (decide(): a handed-off agent is never resumed)
                         sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+                        phome = Path(kw["home"]) if kw.get("home") is not None else succ.default_home(env)
                         hpath = sdir / f"handoff-{enrolled}.json"
                         if os.path.lexists(hpath) and succ._read_record(hpath) is None:
                             replaced = True
                         else:
-                            replaced = _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), kw.get("state_dir"), kw.get("home")) != enrolled
+                            # Check local completed succession via `succ.chain` directly: `_follow` calls `effective_lead`, which
+                            # short-circuits when `current_role(enrolled) == enrolled` and would miss a completed local handoff.
+                            replaced = (
+                                succ.chain(enrolled, sdir, phome)[-1] != enrolled
+                                or _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), sdir, phome) != enrolled
+                            )
                     except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
                         replaced = True
                     if not replaced:
