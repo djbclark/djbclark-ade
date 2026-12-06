@@ -50,6 +50,8 @@ DEFAULT_TTL_S = 3 * 3600.0                        # one cross-family review fits
 MAX_TTL_S = 24 * 3600.0
 SETTLE_MAX_S = 30 * 60.0                          # aiuse refreshes every 15 min; past two cycles unreconciled -> fail admission closed
 LOCK_WAIT_S = 20.0                                # > default ROUTE_AGENT_PASEO_TIMEOUT (15 s) so a slow census inside _locked does not time out concurrent ledger ops
+CLOCK_SKEW_MARGIN_S = 5.0                         # cross-host reconciliation clock-skew margin (docs/fleet-load-distribution.md §VIII)
+NATS_CAS_MAX_RETRIES = 8                          # CAS retry bound on concurrent cross-host ledger updates
 STATES = ("held", "settling")
 MAX_EPOCH = 1e11                                  # year 5138: anything past it is corrupt, not a timestamp
 Reading = float | Callable[[dict[str, Any]], float | None] | None
@@ -228,6 +230,36 @@ def _valid_launch_claim(val: Any) -> bool:
     return val is None or (isinstance(val, str) and bool(val))
 
 
+def qualify_consumer(agent_id: str, server_id: str | None = None) -> str:
+    """Return host-qualified `<server_id>:<agent_id>` when `server_id` is provided and not already qualified."""
+    aid = agent_id.strip()
+    if not aid:
+        raise ValueError("consumer id must be a non-empty string")
+    if server_id and ":" not in aid:
+        sid = server_id.strip()
+        if not sid or ":" in sid:
+            raise ValueError(f"invalid server_id: {server_id!r}")
+        return f"{sid}:{aid}"
+    return aid
+
+
+def parse_consumer(cid: str) -> tuple[str | None, str]:
+    """Split `<server_id>:<agent_id>` into `(server_id, agent_id)`, or `(None, cid)` for legacy local ids."""
+    if ":" in cid:
+        sid, aid = cid.split(":", 1)
+        if sid and aid:
+            return sid, aid
+    return None, cid
+
+
+def _is_cross_host_row(row: dict[str, Any]) -> bool:
+    return bool(row.get("target_server_id") or row.get("origin_server_id"))
+
+
+def _valid_optional_server_id(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and bool(val.strip()) and ":" not in val)
+
+
 def _valid_row(x: Any) -> bool:
     return (isinstance(x, dict)
             and all(isinstance(x.get(k), str) and x[k] for k in ("id", "pool", "holder", "kind"))
@@ -237,6 +269,8 @@ def _valid_row(x: Any) -> bool:
             and isinstance(x.get("consumers"), list) and all(isinstance(c, str) and c for c in x["consumers"])
             and all(isinstance(x.get(k, ""), str) for k in ("repo", "slice"))
             and _valid_launch_claim(x.get("launch_claim"))
+            and _valid_optional_server_id(x.get("origin_server_id"))
+            and _valid_optional_server_id(x.get("target_server_id"))
             and (x["state"] == "held" or (_epoch(x.get("released_at")) and _epoch(x.get("settle_until")))))
 
 
@@ -253,9 +287,168 @@ def _valid_watermarks(x: Any) -> dict[str, float] | None:
     return out
 
 
-def read_state(path: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    """`(rows, reconciled_watermarks)` from the ledger. Missing file: `([], {})`. Unparsable/invalid/symlink: LedgerError."""
+def _parse_ledger_payload(data: Any, label: str) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("r"), list):
+        raise LedgerError(f"{label} has no schema {SCHEMA} reservation list")
+    bad = [i for i, x in enumerate(data["r"]) if not _valid_row(x)]
+    if bad:
+        raise LedgerError(f"{label} row(s) {bad} fail the schema")
+    ids = [x["id"] for x in data["r"]]
+    if len(set(ids)) != len(ids):
+        raise LedgerError(f"{label} repeats a reservation id")
+    if "reconciled_at" in data:
+        if data["reconciled_at"] is None:
+            raise LedgerError(f"{label} has an invalid reconciled_at watermark table")
+        watermarks = _valid_watermarks(data["reconciled_at"])
+    else:
+        watermarks = {}
+    if watermarks is None:
+        raise LedgerError(f"{label} has an invalid reconciled_at watermark table")
+    return data["r"], watermarks
+
+
+class NatsCasConflict(Exception):
+    """Raised by a NatsLedgerBackend on JetStream expected-sequence mismatch."""
+
+    def __init__(self, current: dict[str, Any] | None = None) -> None:
+        super().__init__("CAS_CONFLICT")
+        self.current = current or {}
+
+
+class CoordNatsLedgerBackend:
+    """Default shared NATS CAS backend backed by `bin/ade_coord.py` (`ade.fleet.v1.frontier.ledger`)."""
+
+    KEY = "frontier.ledger"
+
+    def _coord(self):
+        import sys
+        bdir = str(Path(__file__).resolve().parent)
+        if bdir not in sys.path:
+            sys.path.insert(0, bdir)
+        import ade_coord  # noqa: PLC0415
+        return ade_coord
+
+    def get(self) -> tuple[int, dict[str, Any] | None]:
+        coord = self._coord()
+        try:
+            res = coord.call("fleet state get", {"key": self.KEY})
+        except Exception as exc:  # noqa: BLE001 - fail closed on NATS/daemon error
+            raise LedgerError(f"shared NATS frontier ledger get failed (failing closed): {exc}") from exc
+        if not isinstance(res, dict):
+            raise LedgerError("shared NATS frontier ledger returned non-object response")
+        seq = res.get("seq", 0)
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise LedgerError(f"shared NATS frontier ledger returned invalid seq: {seq!r}")
+        rec = res.get("record")
+        if rec is not None and not isinstance(rec, dict):
+            raise LedgerError("shared NATS frontier ledger returned invalid record")
+        return seq, rec
+
+    def cas(self, expected_seq: int, record: dict[str, Any]) -> int:
+        coord = self._coord()
+        try:
+            res = coord.call("fleet state cas", {"key": self.KEY, "expected_seq": expected_seq, "record": record})
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ == "FleetConflict":
+                raise NatsCasConflict(getattr(exc, "current", None)) from exc
+            raise LedgerError(f"shared NATS frontier ledger CAS failed (failing closed): {exc}") from exc
+        if not isinstance(res, dict) or not isinstance(res.get("seq"), int):
+            raise LedgerError("shared NATS frontier ledger CAS returned invalid response")
+        return int(res["seq"])
+
+
+def _resolve_nats_backend(path: Path | None, nats_backend: Any) -> Any:
+    """Return active NATS backend when explicitly supplied or enabled via `ADE_FLEET_FRONTIER_NATS=1`."""
+    if nats_backend is not None:
+        return nats_backend
+    if path is not None or is_isolated_ledger():
+        return None
+    flag = (os.environ.get("ADE_FLEET_FRONTIER_NATS") or "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return CoordNatsLedgerBackend()
+    return None
+
+
+def _build_payload(rows: list[dict[str, Any]], watermarks: dict[str, float] | None = None) -> dict[str, Any]:
+    if not all(_valid_row(x) for x in rows):
+        raise ValueError("refusing to write invalid reservation row")
+    payload: dict[str, Any] = {"schema": SCHEMA, "r": rows}
+    if watermarks:
+        clean_wm = _valid_watermarks(watermarks)
+        if clean_wm is None:
+            raise ValueError("refusing to write invalid reconciled_at watermarks")
+        payload["reconciled_at"] = clean_wm
+    return payload
+
+
+def nats_mirror_path(path: Path | None = None) -> Path:
+    """Separate read-only mirror file beside the canonical ledger so NATS mode never overwrites local-only rows."""
     canon = _canonical_ledger_path(path)
+    return canon.with_name(f"{canon.name}.nats-mirror.json")
+
+
+def _assert_no_unmigrated_local_rows(canon: Path) -> None:
+    """Fail closed if a local production ledger still holds rows/watermarks when NATS mode is enabled."""
+    try:
+        fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LedgerError(f"cannot inspect local frontier ledger {canon} before NATS access: {exc.__class__.__name__}") from exc
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        data = json.loads(text)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise LedgerError(
+            f"local frontier ledger {canon} is unreadable ({exc}); inspect/drain it before enabling ADE_FLEET_FRONTIER_NATS=1"
+        ) from exc
+    local_rows, local_wm = _parse_ledger_payload(data, str(canon))
+    if local_rows or local_wm:
+        raise LedgerError(
+            f"refusing NATS frontier mode while local ledger {canon} still has {len(local_rows)} row(s) "
+            f"and {len(local_wm)} watermark(s); drain local reservations before enabling ADE_FLEET_FRONTIER_NATS=1"
+        )
+
+
+def _assert_no_active_nats_mirror(canon: Path) -> None:
+    """Fail closed in local mode if a sibling `.nats-mirror.json` exists, preventing split-brain admission
+    after NATS mode has been activated on this host."""
+    if canon.name.endswith(".nats-mirror.json"):
+        return
+    mirror = canon.with_name(f"{canon.name}.nats-mirror.json")
+    try:
+        st = os.lstat(mirror)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LedgerError(f"cannot inspect NATS frontier mirror {mirror}: {exc.__class__.__name__}") from exc
+    if st is not None:
+        raise LedgerError(
+            f"refusing local frontier ledger mode while NATS mirror {mirror} exists; "
+            "set ADE_FLEET_FRONTIER_NATS=1 (or remove the stale mirror after draining fleet state)"
+        )
+
+
+def _write_nats_mirror(canon: Path, rows: list[dict[str, Any]], wm: dict[str, float]) -> None:
+    mirror = nats_mirror_path(canon)
+    with contextlib.suppress(LedgerError):
+        with _locked(mirror):
+            _write_state(mirror, rows, wm)
+
+
+def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """`(rows, reconciled_watermarks)` from the ledger (or shared NATS CAS backend). Fail-closed on error."""
+    backend = _resolve_nats_backend(path, nats_backend)
+    canon = _canonical_ledger_path(path)
+    if backend is not None:
+        _assert_no_unmigrated_local_rows(canon)
+        _seq, rec = backend.get()
+        if rec is None:
+            return [], {}
+        rows, wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
+        return rows, wm
+    _assert_no_active_nats_mirror(canon)
     try:
         fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -267,28 +460,11 @@ def read_state(path: Path | None = None) -> tuple[list[dict[str, Any]], dict[str
             text = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise LedgerError(f"cannot read {canon}: {exc.__class__.__name__}") from exc
-    path = canon
     try:
         data = json.loads(text)
     except (ValueError, RecursionError) as exc:
-        raise LedgerError(f"{path} is not valid JSON ({exc}); move it aside after checking who holds what") from exc
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("r"), list):
-        raise LedgerError(f"{path} has no schema {SCHEMA} reservation list")
-    bad = [i for i, x in enumerate(data["r"]) if not _valid_row(x)]
-    if bad:
-        raise LedgerError(f"{path} row(s) {bad} fail the schema")
-    ids = [x["id"] for x in data["r"]]
-    if len(set(ids)) != len(ids):
-        raise LedgerError(f"{path} repeats a reservation id")
-    if "reconciled_at" in data:
-        if data["reconciled_at"] is None:
-            raise LedgerError(f"{path} has an invalid reconciled_at watermark table")
-        watermarks = _valid_watermarks(data["reconciled_at"])
-    else:
-        watermarks = {}
-    if watermarks is None:
-        raise LedgerError(f"{path} has an invalid reconciled_at watermark table")
-    return data["r"], watermarks
+        raise LedgerError(f"{canon} is not valid JSON ({exc}); move it aside after checking who holds what") from exc
+    return _parse_ledger_payload(data, str(canon))
 
 
 def read_rows(path: Path | None = None) -> list[dict[str, Any]]:
@@ -305,17 +481,12 @@ def _validate_consumers(consumers: list[str] | None) -> list[str]:
 
 def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, float] | None = None) -> None:
     canon = _canonical_ledger_path(path)
-    if not all(_valid_row(x) for x in rows):
-        raise ValueError("refusing to write invalid reservation row")
-    payload: dict[str, Any] = {"schema": SCHEMA, "r": rows}
-    if watermarks:
-        clean_wm = _valid_watermarks(watermarks)
-        if clean_wm is None:
-            raise ValueError("refusing to write invalid reconciled_at watermarks")
-        payload["reconciled_at"] = clean_wm
+    payload = _build_payload(rows, watermarks)
     tmp = canon.with_name(f"{canon.name}.tmp{os.getpid()}")
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        canon.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=1, sort_keys=True))
             fh.flush()
             os.fsync(fh.fileno())
@@ -326,6 +497,52 @@ def _write_state(path: Path, rows: list[dict[str, Any]], watermarks: dict[str, f
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise LedgerError(f"cannot write {canon}: {exc.__class__.__name__}") from exc
+
+
+def _run_atomic_tx(
+    path: Path | None,
+    nats_backend: Any,
+    tx_fn: Callable[[list[dict[str, Any]], dict[str, float]], tuple[list[dict[str, Any]], dict[str, float], Any, bool]],
+) -> Any:
+    """Run a read-modify-write transaction under local flock OR shared NATS CAS retries.
+
+    `tx_fn(raw_rows, raw_wm)` returns `(new_rows, new_wm, result, should_write)`.
+    """
+    backend = _resolve_nats_backend(path, nats_backend)
+    canon = _canonical_ledger_path(path)
+    if backend is None:
+        _assert_no_active_nats_mirror(canon)
+        with _locked(canon):
+            raw_rows, raw_wm = read_state(canon)
+            new_rows, new_wm, result, should_write = tx_fn(raw_rows, raw_wm)
+            if should_write:
+                _write_state(canon, new_rows, new_wm)
+            return result
+
+    _assert_no_unmigrated_local_rows(canon)
+    seq, rec = backend.get()
+    for _attempt in range(NATS_CAS_MAX_RETRIES):
+        if rec is None:
+            raw_rows, raw_wm = [], {}
+        else:
+            raw_rows, raw_wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
+        new_rows, new_wm, result, should_write = tx_fn(raw_rows, raw_wm)
+        if not should_write:
+            return result
+        payload = _build_payload(new_rows, new_wm)
+        try:
+            backend.cas(seq, payload)
+        except NatsCasConflict as conflict:
+            cur = conflict.current
+            if isinstance(cur, dict) and isinstance(cur.get("seq"), int):
+                seq = int(cur["seq"])
+                rec = cur.get("record")
+            else:
+                seq, rec = backend.get()
+            continue
+        _write_nats_mirror(canon, new_rows, new_wm)
+        return result
+    raise LedgerError(f"shared NATS frontier ledger CAS failed after {NATS_CAS_MAX_RETRIES} concurrent retries")
 
 
 def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -369,12 +586,14 @@ def is_held(row: dict[str, Any], now: float) -> bool:
     return row["state"] == "held" and (row["until"] > now or bool(row.get("launch_claim")))
 
 
-def reconciled(row: dict[str, Any], reading_at: Reading) -> bool:
-    """Was a quota reading of this row's pool captured after the row's release? (None or a None result: unknown, so no.)"""
+def reconciled(row: dict[str, Any], reading_at: Reading, *, clock_skew_margin_s: float = 0.0) -> bool:
+    """Was a quota reading of this row's pool captured after the row's release? (None or a None result: unknown, so no.)
+    Cross-host rows automatically add CLOCK_SKEW_MARGIN_S (+5.0 s) to guard cross-host clock drift."""
     if row.get("state") != "settling":
         return False
     at = reading_at(row) if callable(reading_at) else reading_at
-    return at is not None and at >= row["released_at"]
+    margin = max(CLOCK_SKEW_MARGIN_S, clock_skew_margin_s) if _is_cross_host_row(row) else clock_skew_margin_s
+    return at is not None and at >= (row["released_at"] + margin)
 
 
 def is_settling(row: dict[str, Any], now: float, reading_at: Reading) -> bool:
@@ -420,7 +639,11 @@ def _prune_for_write(
 
 
 def stale_watermarks_for(
-    watermarks: dict[str, float], reading_at: Reading, pools: set[str] | frozenset[str] | None = None,
+    watermarks: dict[str, float],
+    reading_at: Reading,
+    pools: set[str] | frozenset[str] | None = None,
+    *,
+    clock_skew_margin_s: float = 0.0,
 ) -> dict[str, float]:
     """Pools whose pruned-release reconciliation watermark is NOT covered by `reading_at` (None or older)."""
     stale: dict[str, float] = {}
@@ -428,7 +651,7 @@ def stale_watermarks_for(
         if pools is not None and p not in pools:
             continue
         at = reading_at({"pool": p}) if callable(reading_at) else reading_at
-        if at is None or at < ts:
+        if at is None or at < (ts + clock_skew_margin_s):
             stale[p] = ts
     return stale
 
@@ -448,16 +671,9 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             kind: str = "frontier", admit: Callable[[list[dict[str, Any]]], str | None] | None = None,
             unreserved: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
             now: float | None = None, reading_at: Reading = None,
-            path: Path | None = None) -> dict[str, Any]:
-    """Atomically take one frontier slot on `pool`. Under the lock: re-read, prune (dropping expired holds and only settling rows
-    that are BOTH reconciled AND past `settle_until`, advancing `reconciled_at` watermarks for pruned releases), fail closed if
-    any pruned-release watermark on `pool`/peers is not covered by `reading_at` or if any unreconciled settling row on `pool`/peers
-    has timed out past `SETTLE_MAX_S`, query `unreserved(keep)` (live Paseo consumers bypassing reserve), refuse when `cap` (or
-    more) held reservations + unreserved consumers already sit on `pool` or one of its shared-quota `peers` (`Refused("cap ...")`;
-    `cap` may be a callable of the counted rows + unreserved consumers, evaluated inside the lock), refuse when `admit(rows)`
-    returns a reason, re-check the settlement deadline against a fresh post-census clock right before committing, else record
-    the row and return it. LedgerError: unreadable, unlockable or unwritable ledger, nothing recorded."""
-    path = _canonical_ledger_path(path)
+            origin_server_id: str | None = None, target_server_id: str | None = None,
+            path: Path | None = None, nats_backend: Any = None) -> dict[str, Any]:
+    """Atomically take one frontier slot on `pool` (local flock or shared NATS CAS)."""
     if not holder or not pool:
         raise ValueError("pool and holder are required")
     if not isinstance(kind, str) or not kind:
@@ -466,13 +682,23 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
     if not (math.isfinite(estimate_pct) and 0 <= estimate_pct <= 100):
         raise ValueError("estimate_pct must be a finite percentage in [0, 100]")
+    if not _valid_optional_server_id(origin_server_id) or not _valid_optional_server_id(target_server_id):
+        raise ValueError("origin_server_id and target_server_id must be non-empty strings without ':'")
+    backend = _resolve_nats_backend(path, nats_backend)
+    if backend is not None and not origin_server_id:
+        raise Refused(
+            "shared NATS frontier ledger requires origin_server_id so cross-host recovery and clock-skew "
+            "reconciliation always identify the owning host"
+        )
+    eff_target_server_id = target_server_id or (origin_server_id if backend is not None else None)
     clean_consumers = _validate_consumers(consumers)
     names = set(peers) | {pool}
-    with _locked(path):
+    wm_margin = CLOCK_SKEW_MARGIN_S if (origin_server_id or eff_target_server_id or backend is not None) else 0.0
+
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
-        raw_rows, raw_wm = read_state(path)
         keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
-        stale_wm = stale_watermarks_for(wm, reading_at, names)
+        stale_wm = stale_watermarks_for(wm, reading_at, names, clock_skew_margin_s=wm_margin)
         if stale_wm:
             ps = ", ".join(sorted(stale_wm))
             raise Refused(
@@ -508,7 +734,6 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
             why = admit(effective)
             if why:
                 raise Refused(why)
-        # Re-check settlement deadlines against a fresh post-census/post-admit clock before committing.
         t_commit = time.time() if now is None else now
         stale_post = [x for x in counted if is_settling_timed_out(x, t_commit, reading_at) and x["pool"] in names]
         if stale_post:
@@ -517,29 +742,34 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
                 f"unreconciled settling reservation(s) timed out past {int(SETTLE_MAX_S)}s on {pool}: {ids}; "
                 "refresh quota via `aiuse --available --live` so a post-release reading reconciles them"
             )
-        row = {"id": new_id(t_commit), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
-               "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t_commit,
-               "until": t_commit + ttl, "state": "held"}
-        _write_state(path, keep + [row], wm)
-        return row
+        row: dict[str, Any] = {
+            "id": new_id(t_commit), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
+            "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t_commit,
+            "until": t_commit + ttl, "state": "held",
+        }
+        if origin_server_id:
+            row["origin_server_id"] = origin_server_id
+        if eff_target_server_id:
+            row["target_server_id"] = eff_target_server_id
+        return keep + [row], wm, row, True
+
+    return _run_atomic_tx(path, nats_backend, tx)
 
 
 def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
                  allowed_holders: set[str] | frozenset[str] | None = None,
                  peers: set[str] | frozenset[str] | None = None,
-                 now: float | None = None, path: Path | None = None) -> dict[str, Any]:
-    """Atomically bind a single owner-authorized launch to active `held` reservation `rid` under the ledger lock.
-
-    Refuses (`Refused`) when `rid` is missing, non-held, expired, held by an unauthorized lead, on a different pool,
-    or already claimed/assigned to a launch or consumer. Persists `launch_claim=claim_token` so concurrent or sequential
-    launches cannot reuse one reservation slot."""
+                 origin_server_id: str | None = None, target_server_id: str | None = None,
+                 now: float | None = None, path: Path | None = None, nats_backend: Any = None) -> dict[str, Any]:
+    """Atomically bind a single owner-authorized launch to active `held` reservation `rid` under local flock or NATS CAS."""
     if not isinstance(claim_token, str) or not claim_token:
         raise ValueError("claim_token must be a non-empty string")
-    path = _canonical_ledger_path(path)
+    if not _valid_optional_server_id(origin_server_id) or not _valid_optional_server_id(target_server_id):
+        raise ValueError("origin_server_id and target_server_id must be non-empty strings without ':'")
     owners = set(allowed_holders) if allowed_holders is not None else ({holder} if holder else None)
-    with _locked(path):
+
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
-        raw_rows, raw_wm = read_state(path)
         keep, wm = _prune_for_write(raw_rows, raw_wm, t)
         idx = next((i for i, x in enumerate(keep) if x["id"] == rid), None)
         if idx is None:
@@ -562,17 +792,54 @@ def claim_launch(rid: str, *, claim_token: str, holder: str | None = None,
         if peers is not None and row["pool"] not in peers:
             raise Refused(f"frontier reservation {rid!r} is for pool {row['pool']!r}, not {sorted(peers)}")
         row["launch_claim"] = claim_token
+        if origin_server_id:
+            row["origin_server_id"] = origin_server_id
+        if target_server_id:
+            row["target_server_id"] = target_server_id
         keep[idx] = row
-        _write_state(path, keep, wm)
-        return row
+        return keep, wm, row, True
+
+    return _run_atomic_tx(path, nats_backend, tx)
 
 
-def unclaim_launch(rid: str, *, claim_token: str, now: float | None = None, path: Path | None = None) -> bool:
+def verify_remote_claim(
+    rid: str,
+    *,
+    claim_token: str,
+    target_server_id: str,
+    now: float | None = None,
+    path: Path | None = None,
+    nats_backend: Any = None,
+) -> dict[str, Any]:
+    """Target-side verification for `--remote-frontier-claim-token` (CRITICAL-2, §VIII):
+    proves `(id == rid, state == 'held', until > now, launch_claim == claim_token, target_server_id == local_server_id)`."""
+    if not claim_token or not target_server_id:
+        raise ValueError("claim_token and target_server_id are required")
+    rows, _wm = read_state(path, nats_backend=nats_backend)
+    t = time.time() if now is None else now
+    row = next((x for x in rows if x["id"] == rid), None)
+    if row is None:
+        raise Refused(f"remote frontier reservation {rid!r} was not found in the shared ledger")
+    if row["state"] != "held":
+        raise Refused(f"remote frontier reservation {rid!r} is in state {row['state']!r}, not 'held'")
+    if row["until"] <= t:
+        raise Refused(f"remote frontier reservation {rid!r} has expired")
+    if row.get("launch_claim") != claim_token:
+        raise Refused(f"remote frontier reservation {rid!r} launch_claim token mismatch")
+    if row.get("target_server_id") != target_server_id:
+        raise Refused(
+            f"remote frontier reservation {rid!r} targets {row.get('target_server_id')!r}, not local {target_server_id!r}"
+        )
+    if row["consumers"]:
+        raise Refused(f"remote frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}")
+    return dict(row)
+
+
+def unclaim_launch(rid: str, *, claim_token: str, now: float | None = None, path: Path | None = None,
+                   nats_backend: Any = None) -> bool:
     """Release a pending `launch_claim` ONLY after a definite pre-spawn launch failure (never on uncertain outcome)."""
-    path = _canonical_ledger_path(path)
-    with _locked(path):
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
-        raw_rows, raw_wm = read_state(path)
         keep, wm = _prune_for_write(raw_rows, raw_wm, t)
         changed = False
         for i, x in enumerate(keep):
@@ -582,20 +849,17 @@ def unclaim_launch(rid: str, *, claim_token: str, now: float | None = None, path
                 keep[i] = updated
                 changed = True
                 break
-        if changed:
-            _write_state(path, keep, wm)
-        return changed
+        return keep, wm, changed, changed
+
+    return bool(_run_atomic_tx(path, nats_backend, tx))
 
 
 def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | None], *, now: float | None,
-            holder: str | None, path: Path | None, reading_at: Reading = None) -> dict[str, Any] | None:
-    """Apply `fn(row, now)` to the active row `rid` under the lock (its result replaces the row; None drops it). Returns the
-    resulting row (or the dropped one), None when `rid` is not kept (never recorded or expired/pruned) or `holder` is given and
-    is not the row's holder (the optional guard against freeing someone else's slot with a pasted id)."""
-    path = _canonical_ledger_path(path)
-    with _locked(path):
+            holder: str | None, path: Path | None, reading_at: Reading = None,
+            nats_backend: Any = None) -> dict[str, Any] | None:
+    """Apply `fn(row, now)` to the active row `rid` under local flock or NATS CAS."""
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
-        raw_rows, raw_wm = read_state(path)
         keep, wm = _prune_for_write(raw_rows, raw_wm, t, reading_at)
         out: list[dict[str, Any]] = []
         hit: dict[str, Any] | None = None
@@ -608,8 +872,9 @@ def _mutate(rid: str, fn: Callable[[dict[str, Any], float], dict[str, Any] | Non
                     hit = x
             else:
                 out.append(x)
-        _write_state(path, out, wm)
-        return hit
+        return out, wm, hit, True
+
+    return _run_atomic_tx(path, nats_backend, tx)
 
 
 def recover_launch(
@@ -624,19 +889,9 @@ def recover_launch(
     ttl: float | None = None,
     now: float | None = None,
     path: Path | None = None,
+    nats_backend: Any = None,
 ) -> dict[str, Any]:
-    """Holder-authorized recovery for a stuck pending `launch_claim` (even past original `until`; Round-5 HIGH-1 & Round-4 MEDIUM-3).
-
-    * `consumer=<agent_id>`: requires `verify_consumer(row, consumer)` to prove the agent matches `ade.launch_claim`,
-      samples `t_commit` AFTER verification completes, binds `consumers=[consumer]`, clears `launch_claim`, and sets
-      `until = max(row["until"], t_commit + (ttl or DEFAULT_TTL_S))` so the recovered hold is never committed already expired.
-    * `settle=True`: requires BOTH `operator_confirmed=True` (explicit operator attestation that the launcher has exited
-      and cannot still submit, and no creation request is in flight on the daemon, because Paseo CLI lacks a server-side
-      create receipt) AND `verify_no_live_claim(row)` proving via live Paseo
-      census that no LIVE agent carries `ade.launch_claim=<claim_token>`, samples `t_commit` AFTER verification completes,
-      clears `launch_claim`, and transitions the row to `settling` (`released_at = t_commit`, `settle_until = t_commit + SETTLE_MAX_S`)
-      so the estimate stays charged until a verified post-release quota reading arrives (NEVER dropped without settling!).
-    """
+    """Holder-authorized recovery for a stuck pending `launch_claim` (local flock or shared NATS CAS)."""
     if not isinstance(holder, str) or not holder.strip():
         raise ValueError("holder is required for launch recovery")
     if bool(consumer) == bool(settle):
@@ -657,10 +912,9 @@ def recover_launch(
             )
         if verify_no_live_claim is None:
             raise ValueError("verify_no_live_claim callback is required for settle recovery")
-    path = _canonical_ledger_path(path)
-    with _locked(path):
+
+    def tx(raw_rows: list[dict[str, Any]], raw_wm: dict[str, float]):
         t = time.time() if now is None else now
-        raw_rows, raw_wm = read_state(path)
         keep, wm = _prune_for_write(raw_rows, raw_wm, t)
         idx = next((i for i, x in enumerate(keep) if x["id"] == rid), None)
         if idx is None:
@@ -684,8 +938,7 @@ def recover_launch(
             row.pop("launch_claim", None)
             row["until"] = max(row["until"], t_commit + ext)
             keep[idx] = row
-            _write_state(path, keep, wm)
-            return row
+            return keep, wm, row, True
         if row["consumers"]:
             raise Refused(
                 f"frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}; "
@@ -698,18 +951,14 @@ def recover_launch(
         row.pop("launch_claim", None)
         row.update(state="settling", released_at=t_commit, settle_until=t_commit + SETTLE_MAX_S)
         keep[idx] = row
-        _write_state(path, keep, wm)
-        return row
+        return keep, wm, row, True
+
+    return _run_atomic_tx(path, nats_backend, tx)
 
 
 def release(rid: str, *, unused: bool = False, holder: str | None = None, now: float | None = None,
-            reading_at: Reading = None, path: Path | None = None) -> dict[str, Any] | None:
-    """The consumer finished: `held` becomes `settling` (the slot frees, the estimate keeps counting until a reading captured
-    after now arrives). Releasing a settling row again changes nothing. `unused=True` (the launch never happened, nothing was
-    spent) drops a `held` row outright ONLY when it has NO pending `launch_claim` AND NO bound `consumers` (a bound consumer
-    must use normal settling `release`; Round-3 HIGH-1); a row already released (`settling`: its consumer ran and spent) is
-    left as it is and the result is None, so a mistaken `--unused` cannot hide spend from the estimate. Refuses (`Refused`)
-    while a `launch_claim` is pending or when `unused=True` on a row with bound `consumers`. None: no such active reservation."""
+            reading_at: Reading = None, path: Path | None = None, nats_backend: Any = None) -> dict[str, Any] | None:
+    """The consumer finished: `held` becomes `settling`."""
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
         if row["state"] == "held" and row.get("launch_claim"):
             raise Refused(
@@ -722,16 +971,16 @@ def release(rid: str, *, unused: bool = False, holder: str | None = None, now: f
                     f"frontier reservation {rid!r} already has bound consumer(s) {row['consumers']}; "
                     "cannot release with --unused (use normal `release` so the estimate settles)"
                 )
-            return None if row["state"] == "held" else row      # a settling row already spent: kept (the caller reports None)
+            return None if row["state"] == "held" else row
         if row["state"] == "held":
             row.update(state="settling", released_at=t, settle_until=t + SETTLE_MAX_S)
         return row
-    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
+    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at, nats_backend=nats_backend)
     return None if unused and got is not None and got["state"] != "held" else got
 
 
 def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None = None,
-          reading_at: Reading = None, path: Path | None = None) -> dict[str, Any] | None:
+          reading_at: Reading = None, path: Path | None = None, nats_backend: Any = None) -> dict[str, Any] | None:
     """Push a held row's `until` to now + ttl (never shortening it). None: not an active held reservation."""
     if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_S):
         raise ValueError(f"ttl must be in (0, {MAX_TTL_S:g}] seconds")
@@ -739,27 +988,20 @@ def renew(rid: str, ttl: float, *, holder: str | None = None, now: float | None 
         if row["state"] == "held":
             row["until"] = max(row["until"], t + ttl)
         return row
-    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
+    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at, nats_backend=nats_backend)
     return got if got is not None and got["state"] == "held" else None
 
 
 def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_token: str | None = None,
+           expected_target_server_id: str | None = None,
            now: float | None = None, reading_at: Reading = None,
-           path: Path | None = None) -> dict[str, Any] | None:
-    """Record the consumer agent id(s) on an active `held` reservation once they exist.
-
-    Requires `state == "held"` and an unexpired TTL (`until > now`; a released `settling` or expired row is refused so
-    post-release/post-expiry attachment cannot report covered).
-    * Tokenless attach (`claim_token is None`) is refused whenever `row.get("launch_claim")` is set, preventing manual
-      attach from racing or competing with a pending automatic launch claim.
-    * Token-authenticated attach (`claim_token is not None`, from `claim_launch`) requires `row["launch_claim"] == claim_token`,
-      requires no competing consumers already bound to the row, binds the authenticated consumer(s), and clears `launch_claim`
-      atomically under the ledger lock.
-    Returns None when refused or not found."""
+           path: Path | None = None, nats_backend: Any = None) -> dict[str, Any] | None:
+    """Record the consumer agent id(s) on an active `held` reservation once they exist."""
     clean_consumers = _validate_consumers(consumers)
     attached_ok = {"ok": False}
 
     def fn(row: dict[str, Any], t: float) -> dict[str, Any] | None:
+        attached_ok["ok"] = False
         if row["state"] != "held" or row["until"] <= t:
             return row
         pending = row.get("launch_claim")
@@ -769,6 +1011,8 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
         else:
             if pending != claim_token:
                 return row
+            if expected_target_server_id is not None and row.get("target_server_id") != expected_target_server_id:
+                return row
             if any(c not in clean_consumers for c in row["consumers"]):
                 return row
             row.pop("launch_claim", None)
@@ -776,7 +1020,7 @@ def attach(rid: str, consumers: list[str], *, holder: str | None = None, claim_t
         attached_ok["ok"] = True
         return row
 
-    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at)
+    got = _mutate(rid, fn, now=now, holder=holder, path=path, reading_at=reading_at, nats_backend=nats_backend)
     return got if attached_ok["ok"] else None
 
 
@@ -788,12 +1032,14 @@ class View:
     stale_watermarks: dict[str, float] = field(default_factory=dict)
 
 
-def view(*, now: float | None = None, reading_at: Reading = None, path: Path | None = None) -> View:
-    """An unlocked read (writers replace the file atomically, so a reader sees one whole version). Never raises."""
+def view(*, now: float | None = None, reading_at: Reading = None, path: Path | None = None,
+         nats_backend: Any = None) -> View:
+    """An unlocked read (local atomic file or shared NATS CAS backend). Never raises."""
     t = time.time() if now is None else now
     try:
-        rows, wm = read_state(path)
-        return View(active(rows, t, reading_at), None, stale_watermarks_for(wm, reading_at))
+        rows, wm = read_state(path, nats_backend=nats_backend)
+        wm_margin = CLOCK_SKEW_MARGIN_S if (_resolve_nats_backend(path, nats_backend) is not None or any(_is_cross_host_row(r) for r in rows)) else 0.0
+        return View(active(rows, t, reading_at), None, stale_watermarks_for(wm, reading_at, clock_skew_margin_s=wm_margin))
     except LedgerError as exc:
         return View([], str(exc))
 
