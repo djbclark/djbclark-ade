@@ -206,22 +206,34 @@ class SecurityAndRequestTests(Base):
         self.assertNotIn("X-goog-api-key", req.headers)
         self.assertIn("X-goog-api-key", req.unredirected_hdrs)
 
-    def test_http_error_sanitizes_echoed_key_and_drops_extra_fields(self) -> None:
-        payload = json.dumps({
-            "error": {"code": 403, "status": "PERMISSION_DENIED", "message": f"denied for {FAKE_KEY}"},
+    def test_http_error_omits_free_text_and_json_prose_but_keeps_allowlisted_status(self) -> None:
+        json_payload = json.dumps({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": f"denied for {FAKE_KEY} with private prompt fragment",
+            },
             "privateEcho": "should-never-appear-on-stderr",
         }).encode()
-        err = urllib.error.HTTPError("https://jules.googleapis.com", 403, "Forbidden", {}, io.BytesIO(payload))  # type: ignore[arg-type]
+        err_json = urllib.error.HTTPError("https://jules.googleapis.com", 403, "Forbidden", {}, io.BytesIO(json_payload))  # type: ignore[arg-type]
         with patch.dict(os.environ, {}, clear=True), patch("urllib.request.build_opener") as build_opener:
-            build_opener.return_value.open.side_effect = err
+            build_opener.return_value.open.side_effect = err_json
             with self.assertRaises(SystemExit) as cm:
                 _ = self.jc.request("GET", "/v1alpha/sessions", key=FAKE_KEY)
         msg = str(cm.exception.code)
-        self.assertIn("HTTP 403", msg)
-        self.assertIn("PERMISSION_DENIED", msg)
+        self.assertEqual(msg, "jules-cloud: GET /v1alpha/sessions -> HTTP 403 (PERMISSION_DENIED)")
         self.assertNotIn(FAKE_KEY, msg)
+        self.assertNotIn("private prompt fragment", msg)
         self.assertNotIn("should-never-appear-on-stderr", msg)
-        self.assertIn("[REDACTED]", msg)
+
+        err_text = urllib.error.HTTPError(
+            "https://jules.googleapis.com", 500, "Error", {}, io.BytesIO(b"raw upstream secret prose")
+        )  # type: ignore[arg-type]
+        with patch.dict(os.environ, {}, clear=True), patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = err_text
+            with self.assertRaises(SystemExit) as cm2:
+                _ = self.jc.request("GET", "/v1alpha/sessions", key=FAKE_KEY)
+        self.assertEqual(str(cm2.exception.code), "jules-cloud: GET /v1alpha/sessions -> HTTP 500")
 
     def test_redirect_is_never_followed(self) -> None:
         hits: list[str] = []
