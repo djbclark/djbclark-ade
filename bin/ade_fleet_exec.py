@@ -214,6 +214,7 @@ def screen_worktree_for_sync(
 
     gitlinks: set[str] = set()
     index_symlinks: list[tuple[str, str]] = []
+    staged_blobs: dict[str, str] = {}
     for entry in stage_r.stdout.split("\0"):
         if not entry or "\t" not in entry:
             continue
@@ -226,11 +227,13 @@ def screen_worktree_for_sync(
             gitlinks.add(rel)
         elif mode == "120000":
             index_symlinks.append((rel, blob_sha))
+        else:
+            staged_blobs[rel] = blob_sha
 
-    # Reject dirty submodules in Phase 1 (clean fallback to local bgrun).
-    for gl in gitlinks:
-        if gl in changed_set:
-            return {"ok": False, "reason": f"dirty_submodule:{gl}"}
+    # Reject any submodule gitlinks in Phase 1 (shadow clones do not hydrate submodules; fall back to local bgrun).
+    if gitlinks:
+        first_gl = sorted(gitlinks)[0]
+        return {"ok": False, "reason": f"submodule_unsupported:{first_gl}"}
 
     # Screen ALL tracked/staged symlinks in the index (HIGH-1: catches mode 120000 symlink to ~/.ssh).
     for rel, blob_sha in index_symlinks:
@@ -241,9 +244,29 @@ def screen_worktree_for_sync(
         if err:
             return {"ok": False, "reason": err}
 
+    # Check staged index blob sizes independently of working-tree sizes (prevents stage-large-then-delete bypass).
+    total_bytes = 0
+    staged_blob_shas = [(rel, staged_blobs[rel]) for rel in staged_files if rel in staged_blobs]
+    if staged_blob_shas:
+        shas_in = "\n".join(sha for _, sha in staged_blob_shas) + "\n"
+        sz_r = _git(root, ["cat-file", "--batch-check=%(objecttype) %(objectsize)"], input_data=shas_in, check=False)
+        if sz_r.returncode != 0:
+            return {"ok": False, "reason": "staged_blob_size_check_failed"}
+        lines = sz_r.stdout.splitlines()
+        if len(lines) != len(staged_blob_shas):
+            return {"ok": False, "reason": "staged_blob_size_count_mismatch"}
+        for (rel, _sha), ln in zip(staged_blob_shas, lines, strict=True):
+            parts = ln.split()
+            if len(parts) >= 2 and parts[0] == "blob":
+                bsz = int(parts[1])
+                if bsz > max_file_bytes:
+                    return {"ok": False, "reason": f"staged_file_too_large:{rel} ({bsz} > {max_file_bytes})"}
+                total_bytes += bsz
+                if total_bytes > max_total_bytes:
+                    return {"ok": False, "reason": f"payload_too_large:({total_bytes} > {max_total_bytes})"}
+
     # Screen union of staged, unstaged, and untracked paths (lexical, symlink, realpath, size caps).
     union_paths = sorted(changed_set | set(untracked_files))
-    total_bytes = 0
     safe_untracked: list[str] = []
     for rel in union_paths:
         if rel.startswith("/") or ".." in Path(rel).parts or ".git" in Path(rel).parts:
@@ -390,12 +413,14 @@ def extract_safe_untracked_tar(shadow_dir: Path, tar_bytes: bytes) -> list[str]:
     extracted: list[str] = []
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
         for member in tf.getmembers():
-            name = member.name.lstrip("./")
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
             if not name or name.startswith("/") or ".." in Path(name).parts or ".git" in Path(name).parts:
                 raise FleetExecError("UNSAFE_TAR", f"unsafe tar entry {member.name!r}", EX_SECURITY)
             if not member.isreg():
                 raise FleetExecError("UNSAFE_TAR", f"refusing non-regular tar entry {member.name!r}", EX_SECURITY)
-            pat = _matches_secret_pattern(name)
+            pat = _matches_secret_pattern(name, allow_safe_template=True)
             if pat:
                 raise FleetExecError("SECRET_TAR", f"secret pattern {pat} matched tar entry {name!r}", EX_SECURITY)
             dest = (root / name).resolve()

@@ -275,3 +275,41 @@ def test_screen_allows_regular_env_example_and_blocks_deleted_unpushed_secret(tm
     hist = afe.screen_unpushed_commits(repo, base_sha)
     assert hist["ok"] is False
     assert "unpushed_secret_path" in hist["reason"]
+
+
+def test_dotfile_tar_extraction_and_staged_blob_size_cap_and_submodules(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    # 1. Leading dot files (.env.example, .config/build.json) MUST keep their leading dot on extraction!
+    (repo / ".env.example").write_text("SAMPLE=1\n", encoding="utf-8")
+    (repo / ".config").mkdir()
+    (repo / ".config" / "build.json").write_text("{}\n", encoding="utf-8")
+    tar_bytes = afe.build_untracked_tar_bytes(repo, [".env.example", ".config/build.json"])
+    dest = tmp_path / "extracted"
+    dest.mkdir()
+    names = afe.extract_safe_untracked_tar(dest, tar_bytes)
+    assert sorted(names) == [".config/build.json", ".env.example"]
+    assert (dest / ".env.example").exists() and not (dest / "env.example").exists()
+    assert (dest / ".config" / "build.json").exists() and not (dest / "config" / "build.json").exists()
+
+    # 2. Staged large blob then deleted in working tree MUST still trip max_file_bytes!
+    big = repo / "big.bin"
+    big.write_bytes(b"x" * 2048)
+    subprocess.run(["git", "-C", str(repo), "add", "big.bin"], check=True)
+    big.unlink()
+    res_big = afe.screen_worktree_for_sync(repo, max_file_bytes=512)
+    assert res_big["ok"] is False
+    assert "staged_file_too_large" in res_big["reason"]
+    subprocess.run(["git", "-C", str(repo), "reset", "-q", "HEAD", "big.bin"], check=True)
+
+    # 3. Clean submodule gitlink (mode 160000) is rejected in Phase 1 so build falls back locally.
+    sub = tmp_path / "sub"
+    sub_sha = _init_repo(sub)
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},vendor/sub"],
+        check=True,
+    )
+    res_sub = afe.screen_worktree_for_sync(repo)
+    assert res_sub["ok"] is False
+    assert "submodule_unsupported" in res_sub["reason"]
