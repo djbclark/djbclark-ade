@@ -2059,7 +2059,7 @@ def parse_recommended_cores(text, ncpu):
         mask = int(s, 0)
     except ValueError:
         return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
-    if mask <= 0:
+    if mask <= 0 or mask > full_mask:
         return {"recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False}
     rec_cores = bin(mask).count("1")
     cores_withheld = 0 < rec_cores < ncpu
@@ -2078,10 +2078,36 @@ def effective_core_count(ncpu, power=None):
 
 def _run_power_cmd(argv, timeout=POWER_PROBE_TIMEOUT_S):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
+
+
+@contextlib.contextmanager
+def _power_state_lock():
+    """Best-effort exclusive flock on STATE_DIR/power.lock; fails open cleanly if STATE_DIR is unwritable."""
+    lock = None
+    try:
+        import fcntl
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE_DIR / "power.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock is not None:
+            try:
+                lock.close()
+            except OSError:
+                pass
+            lock = None
+    try:
+        yield
+    finally:
+        if lock is not None:
+            try:
+                lock.close()
+            except OSError:
+                pass
 
 
 def _power_state_load():
@@ -2093,46 +2119,73 @@ def _power_state_load():
 
 
 def _power_state_save(data):
+    tmp = STATE_DIR / f"power.json.tmp{os.getpid()}"
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_DIR / f"power.json.tmp{os.getpid()}"
         tmp.write_text(json.dumps(data))
         tmp.replace(STATE_DIR / "power.json")
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def track_falling_on_ac(has_battery, source, battery_pct, battery_state, t=None, persist=True):
-    """Track battery falling while on AC power.
+    """Track battery falling while on AC power using a rolling 60-minute baseline.
     Returns (falling_on_ac: bool, ac_peak_pct: int|None).
     Resets when battery rises or source leaves AC."""
     t = now() if t is None else t
-    if not has_battery:
+    with _power_state_lock():
+        if not has_battery:
+            if persist:
+                _power_state_save({"ac_samples": [], "last_pct": None, "last_t": t, "last_source": source})
+            return False, None
+        if source != "ac":
+            if persist:
+                _power_state_save({"ac_samples": [], "last_pct": battery_pct, "last_t": t, "last_source": source})
+            return False, None
+        discharging_on_ac = battery_state == "discharging"
+        prev = _power_state_load()
+        last_pct = prev.get("last_pct") if isinstance(prev.get("last_pct"), int) and not isinstance(prev.get("last_pct"), bool) else None
+        last_source = prev.get("last_source")
+        raw_samples = prev.get("ac_samples")
+        samples = []
+        if last_source == "ac":
+            if isinstance(raw_samples, list):
+                for item in raw_samples:
+                    if (isinstance(item, list) and len(item) == 2 and _num(item[0])
+                            and isinstance(item[1], int) and not isinstance(item[1], bool)
+                            and 0 <= t - item[0] <= POWER_AC_FALL_WINDOW_S):
+                        samples.append([float(item[0]), item[1]])
+            else:
+                peak_pct = prev.get("ac_peak_pct") if isinstance(prev.get("ac_peak_pct"), int) and not isinstance(prev.get("ac_peak_pct"), bool) else None
+                peak_t = prev.get("ac_peak_t") if _num(prev.get("ac_peak_t")) else None
+                if peak_pct is not None and peak_t is not None and 0 <= t - peak_t <= POWER_AC_FALL_WINDOW_S:
+                    samples.append([float(peak_t), peak_pct])
+        dropped = False
+        peak_pct = None
+        if battery_pct is not None:
+            if last_source == "ac" and last_pct is not None and battery_pct > last_pct:
+                samples = [[float(t), battery_pct]]
+            else:
+                if samples and samples[-1][1] == battery_pct:
+                    samples[-1][0] = float(t)
+                else:
+                    samples.append([float(t), battery_pct])
+                if len(samples) > 200:
+                    samples = samples[-200:]
+                peak_pct = max(p for _, p in samples)
+                if peak_pct - battery_pct >= POWER_AC_FALL_DROP_PCT:
+                    dropped = True
         if persist:
-            _power_state_save({"ac_peak_pct": None, "ac_peak_t": None, "last_pct": None, "last_t": t, "last_source": source})
-        return False, None
-    if source != "ac":
-        if persist:
-            _power_state_save({"ac_peak_pct": None, "ac_peak_t": None, "last_pct": battery_pct, "last_t": t, "last_source": source})
-        return False, None
-    discharging_on_ac = battery_state == "discharging"
-    prev = _power_state_load()
-    peak_pct = prev.get("ac_peak_pct") if isinstance(prev.get("ac_peak_pct"), int) and not isinstance(prev.get("ac_peak_pct"), bool) else None
-    peak_t = prev.get("ac_peak_t") if _num(prev.get("ac_peak_t")) else None
-    last_pct = prev.get("last_pct") if isinstance(prev.get("last_pct"), int) and not isinstance(prev.get("last_pct"), bool) else None
-    last_source = prev.get("last_source")
-    dropped = False
-    if battery_pct is not None:
-        if last_source == "ac" and peak_pct is not None and peak_t is not None and 0 <= t - peak_t <= POWER_AC_FALL_WINDOW_S:
-            if battery_pct > peak_pct or (last_pct is not None and battery_pct > last_pct):
-                peak_pct, peak_t = battery_pct, t
-            elif peak_pct - battery_pct >= POWER_AC_FALL_DROP_PCT:
-                dropped = True
-        else:
-            peak_pct, peak_t = battery_pct, t
-    if persist:
-        _power_state_save({"ac_peak_pct": peak_pct, "ac_peak_t": peak_t, "last_pct": battery_pct, "last_t": t, "last_source": "ac"})
-    return (discharging_on_ac or dropped), (peak_pct if dropped else None)
+            _power_state_save({
+                "ac_samples": samples,
+                "last_pct": battery_pct,
+                "last_t": t,
+                "last_source": "ac",
+            })
+        return (discharging_on_ac or dropped), (peak_pct if dropped else None)
 
 
 def evaluate_power(info, ncpu, *, min_ac_watts=None, min_batt_pct=None, gate_enabled=True):
@@ -2248,9 +2301,12 @@ def power_probe(ncpu=None, *, t=None, persist=True, ignore_power=False):
     rec = parse_recommended_cores(cores_out, ncpu) if cores_out is not None else {
         "recommended_mask": None, "recommended_cores": None, "full_mask": full_mask, "cores_withheld": False
     }
-    falling, ac_peak_pct = track_falling_on_ac(
-        batt["has_battery"], batt["source"], batt["battery_pct"], batt["battery_state"], t=t, persist=persist
-    )
+    if batt_out is None or (batt["source"] is None and not batt["has_battery"]):
+        falling, ac_peak_pct = False, None
+    else:
+        falling, ac_peak_pct = track_falling_on_ac(
+            batt["has_battery"], batt["source"], batt["battery_pct"], batt["battery_state"], t=t, persist=persist
+        )
     info = {
         "platform_supported": True,
         "ac_attached": ac["ac_attached"],

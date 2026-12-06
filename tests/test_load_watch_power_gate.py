@@ -13,6 +13,13 @@ import pytest
 LW = Path(__file__).resolve().parent.parent / "bin" / "load-watch"
 
 
+@pytest.fixture(autouse=True)
+def _scrub_power_env(monkeypatch):
+    for var in ("LOAD_WATCH_POWER_GATE", "LOAD_WATCH_MIN_AC_WATTS", "LOAD_WATCH_MIN_BATT_PCT",
+                "LW_MIN_AC_WATTS", "LW_MIN_BATT_PCT"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def load_module(**env):
     saved = {k: os.environ.pop(k) for k in [k for k in os.environ if k.startswith(("LW_", "LOAD_WATCH_"))]}
     os.environ.update(env)
@@ -126,6 +133,8 @@ def test_parse_pmset_batt_states_and_desktop():
     ("683\n", 10, 683, 6, True),    # 0b1010101011 -> 6 cores
     ("751\n", 10, 751, 8, True),    # 0b1011101111 -> 8 cores
     ("0x223\n", 10, 547, 4, True),
+    ("1023\n", 3, None, None, False),     # mask > full_mask (7) rejected (e.g. PYTHON_CPU_COUNT=3 under bgrun)
+    ("2047\n", 10, None, None, False),    # mask > full_mask (1023) rejected
     ("0\n", 10, None, None, False),
     ("-1\n", 10, None, None, False),
     ("not-an-int\n", 10, None, None, False),
@@ -173,6 +182,55 @@ def test_track_falling_on_ac_drop_rise_and_unplug(tmp_path, monkeypatch):
     # Unplugged -> not falling_on_ac and peak cleared
     falling, peak = lw.track_falling_on_ac(True, "battery", 75, "discharging", t=1320.0)
     assert falling is False and peak is None
+
+
+def test_track_falling_on_ac_rolling_baseline_after_flat_hour(tmp_path, monkeypatch):
+    """Codex P2 regression: flat 80% across >60 min then 2% drop in 200s still flags falling_on_ac."""
+    lw = load_module()
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+
+    assert lw.track_falling_on_ac(True, "ac", 80, "not_charging", t=1000.0) == (False, None)
+    assert lw.track_falling_on_ac(True, "ac", 80, "not_charging", t=4500.0) == (False, None)
+    assert lw.track_falling_on_ac(True, "ac", 79, "not_charging", t=4610.0) == (False, None)
+    assert lw.track_falling_on_ac(True, "ac", 78, "not_charging", t=4700.0) == (True, 80)
+
+
+def test_transient_pmset_batt_failure_preserves_power_state(tmp_path, monkeypatch):
+    """Adversary M1 regression: transient pmset -g batt timeout/error must not wipe saved AC history."""
+    lw = load_module()
+    monkeypatch.setattr(lw, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(lw.sys, "platform", "darwin")
+
+    batt_80 = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; not charging; present: true\n"
+    batt_78 = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t78%; not charging; present: true\n"
+
+    # 1. Establish 80% on AC
+    _mock_probe_outputs(lw, monkeypatch, HEALTHY_AC, batt_80, FULL_MASK)
+    p1 = lw.power_probe(10, t=1000.0)
+    assert p1["falling_on_ac"] is False
+
+    # 2. Transient pmset -g batt timeout (returns None) must NOT wipe power.json
+    def fail_batt(argv, **kw):
+        if argv == [lw.PMSET_BIN, "-g", "batt"]:
+            raise subprocess.TimeoutExpired(argv, 2.0)
+        if argv == [lw.PMSET_BIN, "-g", "ac"]:
+            return SimpleNamespace(returncode=0, stdout=HEALTHY_AC, stderr="")
+        return SimpleNamespace(returncode=0, stdout=FULL_MASK, stderr="")
+
+    monkeypatch.setattr(lw.subprocess, "run", fail_batt)
+    p2 = lw.power_probe(10, t=1060.0)
+    assert p2["falling_on_ac"] is False
+
+    # 3. Also unparseable pmset -g batt output must NOT wipe power.json
+    _mock_probe_outputs(lw, monkeypatch, HEALTHY_AC, "unexpected garbage", FULL_MASK)
+    p3 = lw.power_probe(10, t=1080.0)
+    assert p3["falling_on_ac"] is False
+
+    # 4. Next valid reading at 78% still sees the 80% peak and flags falling_on_ac!
+    _mock_probe_outputs(lw, monkeypatch, HEALTHY_AC, batt_78, FULL_MASK)
+    p4 = lw.power_probe(10, t=1120.0)
+    assert p4["falling_on_ac"] is True
+    assert "falling_on_ac" in p4["reasons"]
 
 
 # ---- 5. load / recommended_cores normalization ----
