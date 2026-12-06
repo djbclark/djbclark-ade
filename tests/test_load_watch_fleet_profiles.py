@@ -341,3 +341,140 @@ else:
     assert lw._resolve_paseo_host_for_server_id(str(fake_paseo), "srv_local") == ""
     assert lw._resolve_paseo_host_for_server_id(str(fake_paseo), "srv_remote") == "wss://remote.example:7263"
     assert lw._resolve_paseo_host_for_server_id(str(fake_paseo), "srv_unknown") == "__MISSING__"
+
+    # Transient probe failure must return __TRANSIENT__ (never skip paseo_send retries).
+    flaky_paseo = tmp_path / "flaky-paseo"
+    flaky_paseo.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+    os.chmod(flaky_paseo, 0o755)
+    assert lw._resolve_paseo_host_for_server_id(str(flaky_paseo), "srv_local") == "__TRANSIENT__"
+
+
+def test_hlc_first_offline_override_and_daemon_cache_envelope(tmp_path: Path) -> None:
+    fstate = tmp_path / "fleet-state"
+    cdir = tmp_path / "coord-state"
+    cdir.mkdir(parents=True, exist_ok=True)
+    # Online daemon cache envelope {key, seq, record} at older hlc_ms=1000
+    (cdir / "fleet_interactive_cache.json").write_text(
+        json.dumps({
+            "key": "interactive",
+            "seq": 12,
+            "record": {"interactive_host": "bigmac", "nats_seq": 12, "hlc_ms": 1000, "writer_host": "bigmac"},
+        }),
+        encoding="utf-8",
+    )
+    # Newer offline manual switch (nats_seq=0, hlc_ms=2000) MUST supersede older online record!
+    _write_interactive_state(fstate, "mac", nats_seq=0, hlc_ms=2000, writer="mac")
+    got = lwf.read_interactive_state(fleet_state_dir=fstate, coord_state_dir=cdir)
+    assert got is not None and got["interactive_host"] == "mac"
+
+    # Re-anchored online record with same hlc_ms=2000 and nats_seq=13 beats uncommitted nats_seq=0
+    (cdir / "fleet_interactive_cache.json").write_text(
+        json.dumps({
+            "key": "interactive",
+            "seq": 13,
+            "record": {"interactive_host": "bigmac", "nats_seq": 13, "hlc_ms": 2000, "writer_host": "bigmac"},
+        }),
+        encoding="utf-8",
+    )
+    got2 = lwf.read_interactive_state(fleet_state_dir=fstate, coord_state_dir=cdir)
+    assert got2 is not None and got2["interactive_host"] == "bigmac" and got2["nats_seq"] == 13
+
+
+def test_beacon_includes_generation_and_refuses_pageins_and_swapins(tmp_path: Path, monkeypatch) -> None:
+    overlay = _write_overlay(tmp_path / "fleet.toml")
+    fstate = tmp_path / "fleet-state"
+    _write_interactive_state(fstate, "bigmac", nats_seq=5, hlc_ms=5000)
+    prof = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, ram_mb=16384.0)
+
+    beacon = lwf.build_beacon(
+        profile=prof,
+        load1=4.0,
+        cores=8,
+        mem_total_mb=16384.0,
+        mem_avail_mb=6000.0,
+        churn_pages_s=0.0,
+        pageins_s=5500.0,
+        swapins_s=450.0,
+        running_agents=1,
+        reserved_agents=0,
+        active_frontier_agents=[],
+        catalog={},
+        cgroup_mem=None,
+        power={"on_ac_power": True, "battery_pct": 100},
+        now_ts=1796565600.0,
+        home=tmp_path,
+    )
+    assert beacon["admit_workers_ok"] is False
+    assert beacon["admit_builds_ok"] is False
+    assert "pageins" in beacon["refused_reasons"]
+    assert "swapins" in beacon["refused_reasons"]
+
+    # Verify generation from ADE_COORD_CONFIG is sent over coord.sock
+    coord_cfg = tmp_path / "coord-config.json"
+    coord_cfg.write_text(json.dumps({"generation": 7, "state_dir": str(tmp_path)}), encoding="utf-8")
+    monkeypatch.setenv("ADE_COORD_CONFIG", str(coord_cfg))
+
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="lw-", dir="/tmp") as sdir:
+        sock_path = Path(sdir) / "c.sock"
+        received: list[dict] = []
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        def _serve() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(65536).decode("utf-8")
+                received.append(json.loads(data.strip()))
+                conn.sendall((json.dumps({"ok": True, "result": {"seq": 43}}) + "\n").encode("utf-8"))
+            srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        ok, reason = lwf.publish_beacon_via_coord_sock("mac", beacon, sock_path=sock_path)
+        t.join(timeout=3)
+        assert ok is True and reason == "ok"
+        assert received and received[0]["input"]["generation"] == 7
+
+
+def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: Path) -> None:
+    overlay = _write_overlay(tmp_path / "fleet.toml")
+    fstate = tmp_path / "fleet-state"
+    # Start with mac interactive
+    _write_interactive_state(fstate, "mac", nats_seq=5, hlc_ms=1000)
+
+    lw = _load_lw()
+    prof_int = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, ram_mb=16384.0)
+    assert prof_int["interactive"] is True
+    # Flip mac to headless -> build power gate refuses headless Mac on battery without --max-agents
+    _write_interactive_state(fstate, "bigmac", nats_seq=6, hlc_ms=2000)
+    prof_hl = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, ram_mb=16384.0)
+    assert prof_hl["interactive"] is False
+    w_ref, b_ref = lwf.evaluate_power_gate(prof_hl, {"on_ac_power": False, "battery_pct": 80})
+    assert w_ref == [] and b_ref == ["on_battery"]
+
+    # Verify fleet_beacon_tick computes real pageins_s / swapins_s deltas across ticks
+    st: dict = {}
+    snaps = iter([
+        {"free_mb": 8000.0, "compress": 0, "pageins": 1000, "swapins": 10},
+        {"free_mb": 8000.0, "compress": 0, "pageins": 110000, "swapins": 10010},
+    ])
+    orig_vm = lw.vm_snapshot
+    orig_write = lwf.write_and_publish_beacon
+    captured: list[dict] = []
+    try:
+        lw.vm_snapshot = lambda: next(snaps)
+        lwf.write_and_publish_beacon = lambda _sd, b, **kw: captured.append(b) or (True, "ok")
+        lw.fleet_beacon_tick(st, 1000.0, 2.0, 8, 0.0, prof_hl, True)
+        lw.fleet_beacon_tick(st, 1020.0, 2.0, 8, 0.0, prof_hl, True)
+    finally:
+        lw.vm_snapshot = orig_vm
+        lwf.write_and_publish_beacon = orig_write
+    assert len(captured) == 2
+    assert captured[0]["pageins_s"] is None
+    assert captured[1]["pageins_s"] == 5450.0
+    assert captured[1]["swapins_s"] == 500.0
+    assert "pageins" in captured[1]["refused_reasons"]
+    assert "swapins" in captured[1]["refused_reasons"]
+    assert captured[1]["admit_workers_ok"] is False

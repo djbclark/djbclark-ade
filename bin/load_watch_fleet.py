@@ -17,7 +17,6 @@ import re
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -177,16 +176,33 @@ def atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
 
 
 def state_order_key(rec: dict[str, Any] | None) -> tuple[int, int, str]:
-    """Total-order tuple (nats_seq, hlc_ms, writer_host) for interactive-host state."""
+    """Total-order HLC-first tuple (hlc_ms, nats_seq, writer_host) for interactive-host state.
+
+    Ordering by hlc_ms first ensures an offline manual switch (nats_seq=0, advanced hlc_ms)
+    supersedes an older online record; when re-anchored online with the same hlc_ms, nats_seq > 0
+    strictly dominates the uncommitted nats_seq == 0 copy.
+    """
     if not isinstance(rec, dict):
         return (-1, -1, "")
     try:
-        nats_seq = int(rec.get("nats_seq", 0))
         hlc_ms = int(rec.get("hlc_ms", 0))
+        nats_seq = int(rec.get("nats_seq", 0))
     except (TypeError, ValueError):
         return (-1, -1, "")
     writer = str(rec.get("writer_host") or "")
-    return (nats_seq, hlc_ms, writer)
+    return (hlc_ms, nats_seq, writer)
+
+
+def _unwrap_interactive_record(raw: Any) -> dict[str, Any] | None:
+    """Normalize either a flat interactive-host record or a CoordDaemon {key, seq, record} cache envelope."""
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("record"), dict):
+        rec = dict(raw["record"])
+        if "seq" in raw and isinstance(raw["seq"], int) and not isinstance(raw["seq"], bool):
+            rec["nats_seq"] = max(int(rec.get("nats_seq", 0) or 0), raw["seq"])
+        return rec
+    return raw
 
 
 def _valid_interactive_record(rec: Any) -> bool:
@@ -205,13 +221,13 @@ def read_interactive_state(
     """Read local interactive-host.json and optional NATS cache, picking the newer total-order tuple."""
     sdir = _default_fleet_state_dir() if fleet_state_dir is None else fleet_state_dir
     candidates: list[dict[str, Any]] = []
-    local_rec = _load_json_safe(sdir / "interactive-host.json")
+    local_rec = _unwrap_interactive_record(_load_json_safe(sdir / "interactive-host.json"))
     if _valid_interactive_record(local_rec):
         assert local_rec is not None
         candidates.append(local_rec)
     cdir = coord_state_dir if coord_state_dir is not None else _discover_coord_state_dir()
     if cdir is not None:
-        cache_rec = _load_json_safe(cdir / "fleet_interactive_cache.json")
+        cache_rec = _unwrap_interactive_record(_load_json_safe(cdir / "fleet_interactive_cache.json"))
         if _valid_interactive_record(cache_rec):
             assert cache_rec is not None
             candidates.append(cache_rec)
@@ -633,10 +649,7 @@ def read_provider_catalog_cached(
     return result
 
 
-def _discover_coord_state_dir() -> Path | None:
-    env_sock = os.environ.get("LW_COORD_SOCK", "").strip()
-    if env_sock:
-        return Path(env_sock).expanduser().parent
+def _discover_coord_config() -> dict[str, Any] | None:
     cfg_path_env = os.environ.get("ADE_COORD_CONFIG", "").strip()
     cfg_path: Path | None = Path(cfg_path_env).expanduser() if cfg_path_env else None
     if cfg_path is None:
@@ -648,8 +661,25 @@ def _discover_coord_state_dir() -> Path | None:
     if cfg_path is None:
         return None
     cdata = _load_json_safe(cfg_path)
+    return cdata if isinstance(cdata, dict) else None
+
+
+def _discover_coord_state_dir() -> Path | None:
+    env_sock = os.environ.get("LW_COORD_SOCK", "").strip()
+    if env_sock:
+        return Path(env_sock).expanduser().parent
+    cdata = _discover_coord_config()
     if isinstance(cdata, dict) and isinstance(cdata.get("state_dir"), str) and cdata["state_dir"]:
         return Path(cdata["state_dir"]).expanduser()
+    return None
+
+
+def _discover_coord_generation() -> int | None:
+    cdata = _discover_coord_config()
+    if isinstance(cdata, dict):
+        gen = cdata.get("generation")
+        if isinstance(gen, int) and not isinstance(gen, bool):
+            return gen
     return None
 
 
@@ -676,13 +706,18 @@ def publish_beacon_via_coord_sock(
     beacon: dict[str, Any],
     *,
     sock_path: Path | None = None,
+    generation: int | None = None,
     timeout_s: float = COORD_SOCK_TIMEOUT_S,
 ) -> tuple[bool, str]:
     """Publish health beacon strictly via persistent CoordDaemon Unix socket (never spawns sudo-secretspec)."""
     target = discover_coord_sock() if sock_path is None else sock_path
     if target is None:
         return False, "coord_sock_absent"
-    envelope = json.dumps({"command": "fleet health publish", "input": {"host": host, "beacon": beacon}}) + "\n"
+    gen = _discover_coord_generation() if generation is None else generation
+    req_input: dict[str, Any] = {"host": host, "beacon": beacon}
+    if gen is not None:
+        req_input["generation"] = gen
+    envelope = json.dumps({"command": "fleet health publish", "input": req_input}) + "\n"
     raw = envelope.encode("utf-8")
     if len(raw) > MAX_BEACON_BYTES:
         return False, "beacon_too_large"
@@ -778,6 +813,8 @@ def build_beacon(
         refused_common.append("free_mem")
     if churn_pages_s is not None and churn_pages_s > float(profile.get("max_compressor_s", 30000.0)):
         refused_common.append("compressor")
+    if pageins_s is not None and pageins_s > float(profile.get("max_pageins_s", 4000.0)):
+        refused_common.append("pageins")
     if swapins_s is not None and swapins_s > float(profile.get("max_swapins_s", 300.0)):
         refused_common.append("swapins")
 
@@ -854,6 +891,7 @@ def write_and_publish_beacon(
     *,
     dry_run: bool = False,
     sock_path: Path | None = None,
+    generation: int | None = None,
     log_fn: Any = None,
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
@@ -862,7 +900,7 @@ def write_and_publish_beacon(
     if dry_run:
         return True, "dry_run"
     atomic_write_json(state_dir / "beacon.json", beacon, mode=0o600)
-    ok, reason = publish_beacon_via_coord_sock(str(beacon["host"]), beacon, sock_path=sock_path)
+    ok, reason = publish_beacon_via_coord_sock(str(beacon["host"]), beacon, sock_path=sock_path, generation=generation)
     if not ok and reason != "coord_sock_absent" and log_fn is not None:
         t = time.time() if now_ts is None else now_ts
         last_warn = float((state or {}).get("coord_beacon_warn_t", 0.0))
