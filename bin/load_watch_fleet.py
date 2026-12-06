@@ -765,10 +765,12 @@ def _discover_coord_state_dir() -> Path | None:
     return None
 
 
-def _discover_coord_generation() -> int | None:
+def _discover_coord_generation() -> str | int | None:
     cdata = _discover_coord_config()
     if isinstance(cdata, dict):
         gen = cdata.get("generation")
+        if isinstance(gen, str) and gen.strip():
+            return gen.strip()
         if isinstance(gen, int) and not isinstance(gen, bool):
             return gen
     return None
@@ -797,7 +799,7 @@ def publish_beacon_via_coord_sock(
     beacon: dict[str, Any],
     *,
     sock_path: Path | None = None,
-    generation: int | None = None,
+    generation: str | int | None = None,
     timeout_s: float = COORD_SOCK_TIMEOUT_S,
 ) -> tuple[bool, str]:
     """Publish health beacon strictly via persistent CoordDaemon Unix socket (never spawns sudo-secretspec)."""
@@ -982,7 +984,7 @@ def write_and_publish_beacon(
     *,
     dry_run: bool = False,
     sock_path: Path | None = None,
-    generation: int | None = None,
+    generation: str | int | None = None,
     log_fn: Any = None,
     state: dict[str, Any] | None = None,
     now_ts: float | None = None,
