@@ -902,6 +902,43 @@ def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_file
     assert len(seen) == 4 and len(set(seen)) == 4
 
 
+MEMORY_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+
+def test_child_env_forces_the_memory_suppression_variables_over_a_hostile_caller(monkeypatch):
+    mod = load_launcher()
+    for k in MEMORY_ENV:
+        monkeypatch.setenv(k, "0")
+    env = mod.child_env()
+    assert {k: env[k] for k in MEMORY_ENV} == MEMORY_ENV
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
+    assert mod.child_env()["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"        # forced when the caller sets nothing too
+
+
+def test_child_env_drops_the_extra_directories_memory_variable_and_keeps_the_rest(monkeypatch):
+    mod = load_launcher()
+    monkeypatch.setenv("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")
+    monkeypatch.setenv("KEEP_ME", "1")
+    env = mod.child_env()
+    assert "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" not in env and env["KEEP_ME"] == "1"
+
+
+def test_the_forced_env_is_in_the_check_key_and_the_cached_check_json(world, monkeypatch):
+    world.passed_check()
+    doc = check_doc(world)
+    assert doc["env"] == MEMORY_ENV and doc["env_stripped"] == ["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"]
+    assert world.checks()[0]["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"      # the fake saw it in the child's environment
+    mod = load_launcher()
+    fake = str(world.bin / "claude")
+    before = mod.check_key(fake, "review")[0]
+    assert before and mod.check_key(fake, "review")[0] == before
+    monkeypatch.setattr(mod, "FORCED_ENV", {**mod.FORCED_ENV, "X_EXTRA": "1"})
+    assert mod.check_key(fake, "review")[0] != before                                # changing the env invalidates the cache
+    monkeypatch.setattr(mod, "FORCED_ENV", mod.FORCED_ENV)
+    monkeypatch.setattr(mod, "STRIPPED_ENV", (*mod.STRIPPED_ENV, "X_OTHER"))
+    assert mod.check_key(fake, "review")[0] != before
+
+
 def test_a_refusal_is_recognised_from_the_per_tool_reject_decision_alone(world):
     """Real Claude Code marks a refused call `reject`; with no `permission_denials` in the result the check still passes."""
     world.scenario(check_denials="none")

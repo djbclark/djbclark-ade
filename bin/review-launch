@@ -51,7 +51,8 @@ THE LAUNCH (every flag is fixed; nothing is passed through):
   but does not parse (or whose rendered JSON, without tomllib, is missing or bad) refuses every launch and
   check (exit 2). The environment drops every variable whose name says token,
   secret, password, credential or api key, and every GH_* and GITHUB_* one (the removed Codex local review's SECRET_ENV_RE);
-  HOME, PATH and CLAUDE_CONFIG_DIR stay (OAuth needs HOME). The prompt is argv (after `--`), never a file in
+  HOME, PATH and CLAUDE_CONFIG_DIR stay (OAuth needs HOME). It also forces CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 and drops CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD (FORCED_ENV; in the self-check key). The prompt is argv (after `--`), never a file in
   the worktree.
 
 THE WORKTREE MAY HOLD NO SYMLINK THAT LEAVES IT (2026-11-07): before the self-check and the launch, every symlink in
@@ -322,8 +323,17 @@ def build_argv(binary: str, mode: str, schema: dict, prompt: str, model: str | N
 INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md")
 
 
+# Defence in depth for #1297 Step A (operator ruling after the frontier consult): the check shows the launcher's flags already keep
+# the worktree's CLAUDE.md out of memory, and these make that independent of the flag. Forced over any caller value; recorded in
+# the self-check key and the cached check JSON as "env".
+FORCED_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+STRIPPED_ENV = ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",)   # would load CLAUDE.md of extra directories
+
+
 def child_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if not SECRET_ENV_RE.search(k)}
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV_RE.search(k) and k not in STRIPPED_ENV}
+    env.update(FORCED_ENV)
+    return env
 
 
 def bypass_env() -> list[str]:
@@ -1344,7 +1354,7 @@ def check_key(binary: str, mode: str, model: str | None = None) -> tuple[str | N
     version = v.stdout.strip()
     me = hashlib.sha256(HERE.read_bytes()).hexdigest()
     blob = json.dumps({"claude_version": version, "settings": settings_json(mode), "argv": fixed_argv(mode), "launcher": me,
-                       "model": model or ""}, sort_keys=True)
+                       "model": model or "", "env": FORCED_ENV, "env_stripped": list(STRIPPED_ENV)}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest(), version
 
 
@@ -1399,7 +1409,8 @@ def run_check(binary: str, mode: str, key: str, version: str, model: str | None 
         status, code = "passed", EXIT_OK
     doc = {"schema": SCHEMA_VERSION, "key": key, "mode": mode, "claude_version": version, "status": status,
            "exit": code, "checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-           "settings": json.loads(settings_json(mode)), "argv": fixed_argv(mode), "launcher": str(HERE),
+           "settings": json.loads(settings_json(mode)), "argv": fixed_argv(mode), "env": FORCED_ENV,
+           "env_stripped": list(STRIPPED_ENV), "launcher": str(HERE),
            "model_report": ((run.result or {}).get("structured_output") or {}).get("results")
            if isinstance((run.result or {}).get("structured_output"), dict) else None,
            **judged}

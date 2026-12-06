@@ -169,11 +169,14 @@ Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake:
   (`AGENTS.md` is never read natively by Claude Code, so it stays `false` there too). A plainer probe agreed: plain flags
   loaded `CLAUDE.md`, the launcher's flags loaded nothing (7 stream events against 21).
 - *So `--setting-sources ""` already stops the root `CLAUDE.md` here*, although it is documented as the settings-files switch.
-  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` also stops it (plain flags plus the variable: no load), so it is the ready lever if a
-  later Claude Code version loads memory under `--setting-sources ""`: the canary then fails the check and every launch is
-  refused until the lever is added to the child's environment. It is not set today because nothing needs it, and an unneeded
-  lever would only be an untested environment difference. A model that Reads the file *before* echoing a loaded token cannot
-  be told apart from one with no memory by the stream alone (adversary D1): the real runs show no Read of either file. **Not covered yet** (adversary F1, follow-up): only the root `CLAUDE.md` and `AGENTS.md` carry a canary;
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` also stops it (plain flags plus the variable: no load). **Defence in depth (operator ruling
+  after a frontier consult, round 3):** the launcher therefore also forces, in the child's environment over any caller value,
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and drops
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` (`FORCED_ENV`, `STRIPPED_ENV`, `child_env()`). Both are part of the self-check
+  key and are saved in the check JSON as `env` and `env_stripped`, so changing them re-runs the check. The canary still guards
+  the flags: it now proves the combination (real `--check` with the hardening: both false, (i)-(vi) refused, control read,
+  login works), and a Claude version that loads memory despite both fails the check and refuses every launch. A model that Reads the file *before* echoing a loaded token cannot
+  be told apart from one with no memory by the stream alone (adversary D1): the real runs show no Read of either file. **Not covered yet** (adversary F1; Step A2, tracked in #1353): only the root `CLAUDE.md` and `AGENTS.md` carry a canary;
   `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/*.md` and nested `<dir>/CLAUDE.md` files (which Claude Code attaches when a
   file in that directory is read) were not tested, so the suppression is proven for the root file only. A nested canary must be judged as fetched only when
   its token sits in a tool result whose call targeted that exact file, because Claude Code attaches nested memory next to a
