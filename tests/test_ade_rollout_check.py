@@ -444,6 +444,25 @@ def test_the_wait_must_read_the_file_its_capture_wrote(tmp_path, old, new, expec
     assert any(expected in e for e in errors), (new, errors)
 
 
+def test_norm_target_keeps_braced_and_bare_variable_prefixes_distinct(tmp_path):
+    assert rc._norm_target("${NAME}x/before.json") != rc._norm_target("$NAMEx/before.json")
+    assert rc._norm_target("$RUN/./before.json") == rc._norm_target("${RUN}/sub/../before.json")
+    text = WITH_SERVICE.replace(
+        """capture = 'demo-wait --capture > "$RUN/before.json"', """
+        """rollback_capture = 'demo-wait --capture > "$RUN/rollback-before.json"', """
+        """rollback_run = 'demo-wait --before "$RUN/rollback-before.json"'""",
+        """capture = 'demo-wait --capture > "${NAME}x/before.json"', """
+        """rollback_capture = 'demo-wait --capture > "$NAMEx/before.json"', """
+        """rollback_run = 'demo-wait --before "$NAMEx/before.json"'""",
+        1,
+    ).replace(
+        """run = 'demo-wait --unit vps --before "$RUN/before.json"'""",
+        """run = 'demo-wait --unit vps --before "${NAME}x/before.json"'""",
+        1,
+    )
+    assert errors_for(tmp_path, text) == []
+
+
 def test_every_activated_host_needs_restart_evidence_not_only_service_hosts(tmp_path):
     plain = MINIMAL.replace(BIGMAC_READY, 'readiness = { kind = "command", run = "demo status --ready", '
                                           'timeout_s = 120 }')

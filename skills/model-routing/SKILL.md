@@ -110,10 +110,10 @@ retired: `plan` leaves them queued.
 D1. Pass all `plan --kinds` values as one comma-separated argument, for example `--kinds code,judgment`. `route` takes one `--kind`; neither command takes `--task`.
 
 **Plan a wave with the router, re-plan at every slice boundary:** `bin/route_agent.py plan --kinds code,code,bulk
-[--repo NAME] [--lead ID --slice A --slice B … --cwd DIR [--window-middle WORK]]` (`--window-middle` is optional since 2026-11-14: only the `(<work>)` text of the lead's WORKER box when the launch opens it) prints, for every pool, an `ade-worker-run --lead … --slice … --cwd … -- --provider …`
+[--repo NAME] [--lead ID --slice A --slice B … --cwd DIR [--window-middle WORK] [--reservation ID]]` (`--window-middle` is optional since 2026-11-14: only the `(<work>)` text of the lead's WORKER box when the launch opens it) prints, for every pool, an `ade-worker-run --lead … --slice … --cwd … [--reservation …] -- --provider …`
 line (rd-01, 2026-11-14: a bare `paseo run` has no workspace and Paseo ignores `--cwd`, getpaseo/paseo#9699), or `cursor-cloud launch …` for
-the Cursor Cloud row. `--lead` defaults to `$PASEO_AGENT_ID`, `--slice` is once per kind, `--cwd` is the WORKER box's directory (the repo checkout); an input left out keeps `<lead>` / `<slice>`
-in the line (quoted, so a shell passes it on and `ade-worker-run` refuses it) and is named in each slice's `dispatch_warnings` (JSON) and on stderr; fix a missing lead or slice before launching (a missing `--cwd` is advisory: only a lead's first launch takes the current directory). `route --kind K` prints the bare `paseo run` template
+the Cursor Cloud row. `--lead` defaults to `$PASEO_AGENT_ID`, `--slice` is once per kind, `--cwd` is the WORKER box's directory (the repo checkout); an input left out keeps `<lead>` / `<slice>` (and `<reservation>` before `--` for `frontier` slices until bound)
+in the line (quoted, so a shell passes it on and `ade-worker-run` refuses it) and is named in each slice's `dispatch_warnings` (JSON) and on stderr; fix a missing lead, slice, or frontier reservation before launching (a missing `--cwd` is advisory: only a lead's first launch takes the current directory). `route --kind K` prints the bare `paseo run` template
 (PR Radar's adapter reads it). It spreads
 the wave over pools by `max_parallel`, and keeps a slice queued rather than buy a much weaker pool into code or judgment
 (`quality_max_rank_gap`). `route` and `plan` pass over a pool with no model profile for the kind (no `models[kind]`: its line would carry a `--provider` placeholder that `dispatch_warnings` blocks) and name it under `skipped`; the placeholder and its warning are emitted only when no pool that can take the kind has a profile, and a profiled pool with no headroom queues the slice instead. `route --kind K [--json]` picks one; `show` prints each pool's headroom, pace, expected waste
@@ -144,15 +144,21 @@ an archived TUI or infer that a manual Pi smoke test authorizes automatic routin
 Agent-tool sub-agents run with `model: "sonnet"`; Claude code slices use Sonnet.
 D5. **Quota fit uses `[dispatch.estimate_floor]` (and repo overrides for tendcf / nix2cf).** `route_agent.py plan` /
 `pool_fits` refuse a slice that does not fit the **current** remaining reading. A plan alone does not know what a sibling lead
-launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, `docs/gates.md` section D):
-`plan` subtracts the other holders' live reservations from pool headroom and from the per-wave cap; `reserve` takes the slot
-atomically; `release` frees it. Before EVERY frontier launch (cross-family review included):
+launched a minute ago, so a **frontier** slot is taken from the machine-wide reservation ledger (2026-12-05, updated 2026-12-06
+for Issue #1348; `docs/gates.md` section D):
+`plan` and `adjust` subtract other holders' `held` reservations (plus any pending-launch-claim rows), all unreconciled
+`settling` rows, and any unreserved live Paseo frontier consumers from pool headroom, and count only `held` reservations
+and unreserved live Paseo frontier consumers against the per-wave cap (failing closed if the ledger or Paseo census is unreadable, or
+if an unreconciled `settling` row aged past 30 minutes without a post-release pool reading — refresh via `aiuse --available --live`);
+`reserve` takes the slot atomically under the same checks; `release` frees the slot into `settling` until a post-release reading
+arrives. Before EVERY frontier launch (cross-family review included):
 `route_agent.py plan --kinds frontier --holder "$PASEO_AGENT_ID" --repo REPO` (choose from it), then
 `route_agent.py reserve --kinds frontier --pool POOL --holder "$PASEO_AGENT_ID" --repo REPO --slice NAME --ttl 10800`
-(exit 0 prints the reservation id; **75 = refused, hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
-launch, `route_agent.py attach ID --consumer <full agent id>`, and `route_agent.py release ID` only when the consumer has
-finished (`release ID --unused` if the launch never happened; `renew ID --ttl SECONDS` **before** `until` when a run will
-outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). Non-frontier kinds still rely on
+(exit 0 prints the reservation id; **75 = refused — cap, headroom, timed-out unreconciled settling row, stale reconciliation watermark, or unreadable Paseo census: hold the launch**; **1 = ledger unreadable, fail closed, hold it**),
+take the planned `Choice.dispatch` and replace `--reservation '<reservation>'` with `--reservation ID` **before** `--` (keeping the planned `--provider`/`--thinking`/`--mode`/`--label ade.kind=frontier` after `--`; or pass `--reservation ID` to single-frontier `plan`/`adjust`). `bin/ade-worker-run` atomically claims the slot for one owner-authorized launch under the ledger lock (stamping `--label ade.launch_claim=<token>`, rejecting foreign holders, concurrent/sequential reuse, non-canonical post-positional flags, malformed `--env`/`-e` without `KEY=VALUE`, billing/backend/account `--env`/`-e` overrides and non-allowlisted frontier `--env`/`-e` keys, and unresolved frontier-capable providers/profiles) and automatically attaches the spawned agent id to the held reservation after `paseo run` returns (emitting `reservationAttached: false` + `reservationAttachError` if the held claim could not be attached while preserving `agentId`; in that case the pending `launch_claim` stays charged until resolved with `route_agent.py recover ID --holder <RECORDED_HOLDER> --consumer AGENT_ID`, after which normal `release ID` works once the worker finishes). Definite pre-exec failures (before `paseo` starts) release the claim so the launch can be retried after fixing the cause. Because Paseo CLI lacks a server-side create receipt, an ambiguous post-exec failure (nonzero `paseo run` exit, timeout, or missing `agentId`) keeps both slot and headroom charged fail-closed on the pending `launch_claim` until either the created agent appears and is bound via `route_agent.py recover ID --holder <RECORDED_HOLDER> --consumer AGENT_ID` (verified `ade.launch_claim` label) or the operator confirms neither the launcher process nor a daemon creation request is still in flight and runs `route_agent.py recover ID --holder <RECORDED_HOLDER> --settle --operator-confirmed` (verifies no live agent carries `ade.launch_claim` and transitions the row to `settling` so its estimate stays charged until reconciled — never dropping without settling). Archive/close the finished frontier worker when
+running `route_agent.py release ID` (`release ID --unused` only when neither claimed nor bound to a consumer; `renew ID --ttl SECONDS` **before** `until`
+when a run will outlast its TTL, and treat a failed renewal — exit 66 — as a lost hold). `route_agent.py ls --pool POOL --json`
+surfaces both active reservations and any unreserved live Paseo frontier consumers (`state: "unreserved"`). Non-frontier kinds still rely on
 re-running `plan` just before each `paseo run` and on not launching more same-pool slices from one snapshot than the floor
 estimate fits in remaining.
 D5b. **A quota window that already reset reads fresh, not as its old reading (2026-11-20).** Never dispatch from memory of a pool's
