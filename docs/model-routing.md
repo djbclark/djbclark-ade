@@ -308,7 +308,7 @@ Any forecast deficit above `conserve_deficit_percent` signals `conserve`.
 `surplus_horizon_hours`, every window forecastable, and no projected negative remainder in any window
 (even a deficit smaller than the conservation alert threshold).
 Missing pace alone does not invalidate a fresh quota measurement. These linear
-forecasts assume steady spending and do not reserve in-flight sibling usage.
+forecasts assume steady spending and do not reserve in-flight sibling usage; frontier slots alone are reserved, through the machine-wide ledger of `docs/gates.md` section D (2026-12-05).
 
 Offline replay uses `--aiuse-json PATH --paseo-json PATH --now ISO-TIME`; the
 sanitized fixtures under `tests/fixtures/quota-signals/` document both inputs.
