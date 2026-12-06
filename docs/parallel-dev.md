@@ -240,13 +240,19 @@ files check under the lock, like its existing path rule.
 
 ***c.*** Two separate questions, answered from two sources.
 
-**Is a slice done (for `deps`)?** From its PR, not from a claim: the manifest entry of a slice records its `branch` (written
-when the worktree is created, by `ade-new-worktree` from the manifest), and the slice is done when the pull request whose head
-branch is that branch, in this repository and not from a fork (`headRepository`), is merged (`gh pr list --state merged --head
-BRANCH`, one call per unresolved dependency, under the API budget of rule 26). `ade-merge-ready merge-now --yes` also writes
-`merged: {pr, sha}` into the matching manifest entry after it reads the merge back, so most lookups need no `gh` call. A claim
-that expired, was released, or was made by a rebase worker on a different branch changes nothing: the PR is the fact. For a
-queue item, "done" is the fragment rule of section VI.2.c.
+**Is a slice done (for `deps`)?** From its pull request, identified by number and never by branch name (branch names are
+reused: three head names were used by two to five merged PRs each among this repository's last 1000, so a name match fails
+open). The manifest entry of a slice records `pr: N` once that PR is opened (`bin/ade-pr-open` writes it into the entry whose
+`branch` matches the PR's head branch; the lead may write it by hand). The slice is done only when `gh pr view N` reads state
+`MERGED`, `baseRefName` equal to the repository's default branch (read from the remote's own HEAD, not typed), and
+`headRepository` this repository (not a fork); one call per unresolved dependency, under the API budget of rule 26.
+**No `pr` recorded means not done** (fail closed): a slice started without `ade-new-worktree` or whose PR was never recorded
+stays blocked, and `bin/ade-ready` reports it as `unrecorded` so the gap is visible and the lead can record the number. An entry
+may instead carry `status: done`, a manual override the lead writes when it has verified the landing another way.
+`ade-merge-ready merge-now --yes` may cache `merged: {pr, sha}` in the entry after reading the merge back; the cache is only
+trusted when its `pr` equals the entry's `pr`. A claim that expired, was released or was made by a rebase worker changes
+nothing: the PR is the fact. For a queue item, "done" is the fragment rule of section VI.2.c, where a fragment whose `status` is
+`done` (it sits under `done/`) is the manual override.
 
 **Does a claim still hold its files?** Nothing sets a claim to `merged` today: `release` comes from the `ade-claim` plugin
 (not installed on the Mac) and `ade-merge-ready` releases only the claims of its own stack-rebase worktrees, so a merged
@@ -277,6 +283,9 @@ own, and `ade_claims` stays a registry, not a scheduler.
 ***7.*** **Tests the build owes.** Overlap predicate table tests (literal/literal, glob/literal, `**`, trailing `/`, `shared`
 rules); `new --files` against an active, an expired and a released claim; two concurrent `new` calls, exactly one wins; a legacy
 record without `files` constrains nothing; a hostile record (`files: 3`) is repaired on read; manifest `deps` cycle refused.
+For the done rule (5.c): a slice whose claim expired before its PR merged is done; an entry with no `pr` is not done and is
+listed `unrecorded`; a branch name reused by an older merged PR does not make a new slice done; a PR merged into a non-default
+base is not done; a `pr` from a fork head is not done; `status: done` overrides; a `merged` cache for another `pr` is ignored.
 Before building, `tool-find` for an existing glob-overlap helper (`docs/tool-discovery.md`).
 
 ***8.*** **A measurement script.** The ranking in section I becomes `bin/ade-hotfiles --since 7d --commits 200` (read-only,
@@ -402,8 +411,8 @@ a fragment `<section>/<id>-*` exists in the named section and satisfied when it 
 `done/` or `closed/` for it (a Done 1 never satisfies a dependency on Carried 1). `bin/ade-queue validate` checks only the form
 of a ref, so a prerequisite's deletion does not invalidate its dependents, and a mistyped id reads as already satisfied (a
 known weakness, listed in section VIII). A slice ref is satisfied when the slice's PR is merged (section IV.5.c): the reader
-finds the manifest by its `manifest` id among `~/.local/state/agent-reports/*/slices.json` and reads the entry's `merged`
-record or its branch;
+finds the manifest by its `manifest` id among `~/.local/state/agent-reports/*/slices.json` and reads the entry's `pr` (or
+its `status: done` override); no `pr`, not done;
 
 ***d.*** optionally open PRs (one `gh` GraphQL call, budgeted under rule 26 of [dispatch-footer.md](dispatch-footer.md)) to show which item a PR already
 carries.
@@ -437,7 +446,7 @@ thing we do not have today is the `ready` query, and that is one read-only scrip
 | Step | Slice | Depends on | Changes |
 |---|---|---|---|
 | 1 | docs/queue.md split (`bin/ade-queue`, `docs/queue.d/`, CI check) | this document | `docs/queue.md` becomes generated; `changelog.d`-style add-a-file for new items |
-| 2 | `bin/ade-hotfiles`; `files:`/`deps:` manifest, `ade_claims new --files`, `ade_claims check`, `set_state` files check, plan-time check; `ade-merge-ready merge-now` marks claims `merged` | step 1's front matter | claim schema (additive: `files`, `shared`, `manifest`, `slice`), `ade-new-worktree` (pre-check, cleanup on refusal), `ade-merge-ready` (claim marking), `route_agent.py plan`, fan-out skill |
+| 2 | `bin/ade-hotfiles`; `files:`/`deps:` manifest, `ade_claims new --files`, `ade_claims check`, `set_state` files check, plan-time check; `ade-merge-ready merge-now` marks claims `merged` and may cache `merged: {pr, sha}`; `ade-new-worktree` writes `branch` and `bin/ade-pr-open` writes `pr` into the manifest entry | step 1's front matter | claim schema (additive: `files`, `shared`, `manifest`, `slice`), the manifest file (`branch`, `pr`, `merged`, `status`), `ade-new-worktree` (pre-check, cleanup on refusal), `bin/ade-pr-open`, `ade-merge-ready` (claim marking), `route_agent.py plan`, fan-out skill |
 | 3 | measure again: conflicts per merged PR and `CONFLICTING` PRs, before and after steps 1-2 | steps 1-2 for a week | decides whether step 5 is worth building, and its caps |
 | 4 | `bin/ade-ready` | steps 1-2 | a read-only command; nothing else |
 | 5 | `bin/ade-rebase-worker` | step 3's numbers | a scheduled or lead-run script; the `verdict_stale`, `verdict_missing` and `verdict_block` classes (V.3.g) are added to `ade-merge-ready` in this step and do change what reaches `merge_now`, by design |
@@ -501,6 +510,9 @@ answer it in its own description.
 | 5 | **Cleanup reverses a documented rule.** `ade-new-worktree` keeps a worktree whose claim fails (its docstring); section IV.5.b makes it remove one after a `FilesClaimed` refusal. Name the reversal, limit it to that case (a claim timeout keeps the worktree, since `new` may have written), and give the cleaned-up refusal its own exit code (exit 2 meaning "refused, nothing left"). | item 2 PR |
 | 6 | **Item 148 wording.** Carried 148 placed `bin/ade-ready` after the re-measurement and the rebase worker; this document builds it after items 1 and 2. | settled here: 148 reworded in this PR |
 | 7 | **Release command syntax.** The CLI form is `release --id ID`. | settled here: section VIII.2.c |
+| 8 | **Which copy of a manifest.** A successor lead copies the manifest under its own agent id with `manifest` unchanged, so several copies share one id and a writer (`ade-new-worktree`, `ade-pr-open`, `merge-now`) can update one and the reader find another. The reader should merge every copy with that id and repository; writers take a lock beside the file and replace it atomically (temp file plus rename); `merge-now` writes every copy holding the entry. | item 2 PR |
+| 9 | **A slice started outside `ade-new-worktree`.** `ade_claims.py new --manifest --slice` or a Paseo `--new-workspace worktree` records no `branch`, so `ade-pr-open` cannot find the entry to write `pr` into. Either require `ade-new-worktree` for every slice of a manifest, or let `ade_claims new --manifest --slice` record the branch too; until then `bin/ade-ready` lists the entry as `unrecorded`. | item 2 PR (and item 4 for the report) |
+| 10 | **Test list and step 2 list.** Added in IV.7 and the VII table by the fifth round's fix; the build PR confirms each test exists. | item 2 PR |
 
 ## X. Sources
 
