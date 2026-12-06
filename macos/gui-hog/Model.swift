@@ -278,6 +278,144 @@ func logArgv(_ event: String, _ r: Row?) -> [String] {
     ["log", "--event=" + event, "--by", "dialog"] + (r.map { ["--app=" + $0.name, "--bundle-id=" + $0.bundleId] } ?? [])
 }
 
+// MARK: exceptions (user overlay + built-in protected list)
+
+enum ExceptionKind: String, CaseIterable {
+    case bundleId = "bundle_ids"
+    case bundleIdPrefix = "bundle_id_prefixes"
+    case bundlePath = "bundle_paths"
+    case exePath = "exe_paths"
+
+    var flag: String {
+        switch self {
+        case .bundleId: return "--bundle-id"
+        case .bundleIdPrefix: return "--bundle-id-prefix"
+        case .bundlePath: return "--bundle-path"
+        case .exePath: return "--exe-path"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .bundleId: return "Bundle ID"
+        case .bundleIdPrefix: return "Bundle ID prefix"
+        case .bundlePath: return "App path"
+        case .exePath: return "Executable path"
+        }
+    }
+}
+
+struct ExceptionItem: Equatable {
+    var kind: ExceptionKind
+    var value: String
+}
+
+struct ExceptionsList: Equatable {
+    var localPath: String
+    var shippedPath: String
+    var localError: String?
+    var user: [ExceptionItem]
+    var shipped: [ExceptionItem]
+    var hardBundleIds: [String]
+    var hardPathPrefixes: [String]
+}
+
+private func parseExceptionItems(_ dict: [String: Any]?) -> [ExceptionItem] {
+    guard let dict = dict else { return [] }
+    var out: [ExceptionItem] = []
+    for kind in ExceptionKind.allCases {
+        for raw in (dict[kind.rawValue] as? [Any] ?? []).prefix(500) {
+            if let s = raw as? String {
+                let clean = sanitize(s, limit: 200)
+                if !clean.isEmpty { out.append(ExceptionItem(kind: kind, value: clean)) }
+            }
+        }
+    }
+    return out
+}
+
+func parseExceptions(_ data: Data) -> ExceptionsList? {
+    guard let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], int(top["v"]) == 1 else { return nil }
+    let localPath = sanitize(top["local_path"] as? String ?? "", limit: 240)
+    let shippedPath = sanitize(top["shipped_path"] as? String ?? "", limit: 240)
+    let localError = (top["local_error"] as? String).map { sanitize($0, limit: 200) }
+    let hard = top["hard"] as? [String: Any] ?? [:]
+    let hardIds = (hard["bundle_ids"] as? [Any] ?? []).compactMap { $0 as? String }.map { sanitize($0, limit: 120) }
+    let hardPaths = (hard["path_prefixes"] as? [Any] ?? []).compactMap { $0 as? String }.map { sanitize($0, limit: 120) }
+    return ExceptionsList(localPath: localPath, shippedPath: shippedPath, localError: localError,
+                          user: parseExceptionItems(top["user"] as? [String: Any]),
+                          shipped: parseExceptionItems(top["shipped"] as? [String: Any]),
+                          hardBundleIds: hardIds, hardPathPrefixes: hardPaths)
+}
+
+func exceptionsListArgv() -> [String] { ["exceptions", "list", "--json"] }
+func exceptionsAddArgv(kind: ExceptionKind, value: String, by: String = "dialog") -> [String] {
+    ["exceptions", "add", "\(kind.flag)=\(value)", "--by", by]
+}
+func exceptionsRemoveArgv(kind: ExceptionKind, value: String, by: String = "dialog") -> [String] {
+    ["exceptions", "remove", "\(kind.flag)=\(value)", "--by", by]
+}
+
+/// Prefer excluding by bundle id; fall back to bundle path only when it names a `.app` bundle.
+func rowExceptionTarget(_ r: Row) -> ExceptionItem? {
+    let bid = r.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !bid.isEmpty { return ExceptionItem(kind: .bundleId, value: bid) }
+    let bp = r.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if bp.hasPrefix("/") && bp.lowercased().contains(".app") { return ExceptionItem(kind: .bundlePath, value: bp) }
+    return nil
+}
+
+/// True when `r` matches any item in `items` (case-insensitive bundle id, prefix, or path component prefix).
+func rowMatchesExceptionItems(_ r: Row, _ items: [ExceptionItem]) -> Bool {
+    let bid = r.bundleId.lowercased()
+    let bp = r.bundlePath.lowercased()
+    for item in items {
+        let v = item.value.lowercased()
+        switch item.kind {
+        case .bundleId:
+            if !bid.isEmpty && bid == v { return true }
+        case .bundleIdPrefix:
+            if !bid.isEmpty && !v.isEmpty && bid.hasPrefix(v) { return true }
+        case .bundlePath:
+            if !bp.isEmpty && (bp == v || bp.hasPrefix(v + "/")) { return true }
+        case .exePath:
+            continue
+        }
+    }
+    return false
+}
+
+// MARK: scroll layout and window height clamping
+
+struct ScrollLayout: Equatable {
+    var scrollHeight: Double
+    var totalHeight: Double
+    var needsScroll: Bool
+}
+
+/// Clamp the scrollable body height so the window fits within `maxWindowHeight`, while pinning the header and bottom bar.
+func computeScrollLayout(fixedHeight: Double, bodyHeight: Double, maxWindowHeight: Double, minScrollHeight: Double = 120) -> ScrollLayout {
+    let fixed = max(0, fixedHeight)
+    let body = max(0, bodyHeight)
+    let maxBody = max(minScrollHeight, floor(maxWindowHeight - fixed))
+    let needsScroll = body > maxBody + 0.5
+    let scrollH = needsScroll ? maxBody : body
+    return ScrollLayout(scrollHeight: scrollH, totalHeight: fixed + scrollH, needsScroll: needsScroll)
+}
+
+func clampScrollOriginY(_ savedY: Double, contentHeight: Double, viewportHeight: Double) -> Double {
+    let maxY = max(0, contentHeight - viewportHeight)
+    return min(max(0, savedY), maxY)
+}
+
+/// Keep the window's top pinned where possible, but never let its bottom slip under `visibleMinY` (the Dock) or its top above `visibleMaxY` (the menu bar).
+func clampedWindowOriginY(topY: Double, windowHeight: Double, visibleMinY: Double, visibleMaxY: Double) -> Double {
+    var y = topY - windowHeight
+    if y < visibleMinY { y = visibleMinY }
+    if y + windowHeight > visibleMaxY { y = max(visibleMinY, visibleMaxY - windowHeight) }
+    return y
+}
+
 // MARK: a stable window (adversary round 1, finding 1)
 
 /// The rows the window shows: the order they were first seen in, never re-sorted, so a Quit button never moves under the pointer. A row's numbers are
@@ -350,7 +488,7 @@ func buttonRefusesFocus(_ a: BottomAction?) -> Bool { a != .wait }
 
 // MARK: the bottom row (E3, B4)
 
-enum BottomAction { case wait, ignore, quitAll }
+enum BottomAction { case wait, ignore, quitAll, exceptions }
 
 struct ButtonSpec {
     let title: String
@@ -358,17 +496,19 @@ struct ButtonSpec {
     let keyEquivalent: String
 }
 
-/// Wait first (leftmost, and the initial first responder), then Ignore, then Quit All. NO button has a key equivalent.
+/// Wait first (leftmost, and the initial first responder), then Ignore, then Quit All, then Exceptions. NO button has a key equivalent.
 let bottomButtons: [ButtonSpec] = [
     ButtonSpec(title: "Wait", action: .wait, keyEquivalent: ""),
     ButtonSpec(title: "Ignore 1 h", action: .ignore, keyEquivalent: ""),
     ButtonSpec(title: "Quit All…", action: .quitAll, keyEquivalent: ""),
+    ButtonSpec(title: "Exceptions…", action: .exceptions, keyEquivalent: ""),
 ]
 
 enum Effect: Equatable {
     case close(Int32)            // leave with this exit code (D5)
     case run([String])           // a `bin/gui-hog` call
     case confirmQuitAll          // a confirm sheet; Cancel is its default
+    case openExceptions          // manage excluded/protected app exceptions
 }
 
 /// What a bottom button does. Wait closes with exit code 0 and runs nothing: no argv, no signal, no quit.
@@ -377,6 +517,7 @@ func effects(for a: BottomAction) -> [Effect] {
     case .wait: return [.close(0)]
     case .ignore: return [.run(snoozeArgv()), .close(3)]
     case .quitAll: return [.confirmQuitAll]
+    case .exceptions: return [.openExceptions]
     }
 }
 

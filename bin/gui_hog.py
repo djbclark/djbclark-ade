@@ -192,7 +192,7 @@ def load_config(path=None, local=None):
             _merge_freeze(cfg, vals)
         elif sec in cfg and isinstance(vals, dict):
             cfg[sec].update(vals)
-    loc = local if local is not None else LOCAL_CONFIG
+    loc = local_config_path(local)
     try:
         over = _read_toml(loc) if loc.exists() else {}
     except Exception:  # noqa: BLE001 - the overlay is optional
@@ -201,11 +201,334 @@ def load_config(path=None, local=None):
     for key in cfg["protected"]:
         add = extra.get(key, []) if isinstance(extra, dict) else []
         if isinstance(add, list):
-            cfg["protected"][key] = list(cfg["protected"][key]) + [x for x in add if isinstance(x, str)]
+            have = {x.casefold() for x in cfg["protected"][key]}
+            for x in add:
+                if isinstance(x, str) and x.strip() and x.casefold() not in have:
+                    cfg["protected"][key].append(x)
+                    have.add(x.casefold())
     fz = over.get("freeze") if isinstance(over, dict) else None
     if isinstance(fz, dict):   # only the auto-freeze list and the keep-running rules: the overlay cannot touch enabled, max_minutes, passes, the lock timeout
         _merge_freeze(cfg, {k: v for k, v in fz.items() if k in ("auto", "keep_running", "depends")}, overlay=True)
     return cfg
+
+
+PROTECTED_KINDS = ("bundle_ids", "bundle_id_prefixes", "bundle_paths", "exe_paths")
+LOCAL_HEADER = (
+    "# User exceptions and overrides for ADE GUI Hog (managed by `gui-hog exceptions` or hand-edited).\n"
+    "# Entries under [protected] add to config/gui-hog.toml and are never listed, quit, or frozen.\n"
+)
+
+
+def local_config_path(local=None):
+    """User overlay TOML path: explicit argument, else LW_GUI_HOG_LOCAL env var, else LOCAL_CONFIG."""
+    if local is not None:
+        return Path(local)
+    env = os.environ.get("LW_GUI_HOG_LOCAL")
+    return Path(env) if env else LOCAL_CONFIG
+
+
+def _toml_key(k):
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+
+
+def _toml_scalar(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not _fin(v):
+            raise ValueError("non-finite float in TOML")
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    raise TypeError(f"unsupported TOML value: {type(v).__name__}")
+
+
+def _toml_list(items):
+    if not items:
+        return "[]"
+    if all(isinstance(x, str) for x in items) and (len(items) > 2 or sum(len(x) for x in items) > 60):
+        return "[\n" + "".join(f"  {json.dumps(x)},\n" for x in items) + "]"
+    parts = [_toml_list(x) if isinstance(x, list) else _toml_scalar(x) for x in items]
+    return "[" + ", ".join(parts) + "]"
+
+
+def dumps_toml(data, header=""):
+    """Serialize a plain dict (config/overlay subset: dicts, lists, bool/int/float/str) to TOML and verify round-trip with tomllib."""
+    import tomllib
+    if not isinstance(data, dict):
+        raise TypeError("TOML root must be a table")
+    lines = []
+    if header:
+        lines.append(header.rstrip("\n") + "\n")
+
+    def emit_table(tbl, prefix):
+        scalars = [(k, v) for k, v in tbl.items() if not isinstance(v, dict)]
+        subtables = [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
+        if prefix and (scalars or not subtables):
+            lines.append("[" + ".".join(_toml_key(p) for p in prefix) + "]")
+        for k, v in scalars:
+            if isinstance(v, list):
+                lines.append(f"{_toml_key(k)} = {_toml_list(v)}")
+            else:
+                lines.append(f"{_toml_key(k)} = {_toml_scalar(v)}")
+        if prefix and scalars:
+            lines.append("")
+        order = sorted(subtables, key=lambda kv: (0 if (not prefix and kv[0] == "protected") else 1, kv[0]))
+        for k, v in order:
+            emit_table(v, prefix + (k,))
+
+    emit_table(data, ())
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    if tomllib.loads(text) != data:
+        raise ValueError("TOML serialization round-trip mismatch")
+    return text
+
+
+def validate_exception(kind, value):
+    """Validate one (kind, value) protected exception entry; returns normalized string or raises ValueError."""
+    if kind not in PROTECTED_KINDS:
+        raise ValueError(f"unknown exception kind: {kind}")
+    if not isinstance(value, str):
+        raise ValueError("exception value must be a string")
+    v = value.strip()
+    if not v or len(v) > 512:
+        raise ValueError("exception value must be 1..512 characters")
+    if any(unicodedata.category(ch) in _DROP_CATEGORIES or ch in _FILLERS or _smuggler(ch) for ch in v):
+        raise ValueError("exception value contains disallowed control or invisible characters")
+    if kind in ("bundle_ids", "bundle_id_prefixes"):
+        if len(v) > 200 or any(ch.isspace() or ch == "/" for ch in v):
+            raise ValueError("bundle id / prefix must not contain whitespace or '/'")
+        return v
+    # bundle_paths / exe_paths: reject relative paths, `..`, and overly broad roots like / or /Applications
+    expanded = os.path.expanduser(v) if v.startswith("~") else v
+    p = Path(expanded)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ValueError("path exception must be an absolute path without '..'")
+    if kind == "bundle_paths":
+        if not any(part.casefold().endswith(".app") and len(part) > 4 for part in p.parts):
+            raise ValueError("bundle path must name a .app bundle (e.g. /Applications/Example.app)")
+        return v
+    # exe_paths: must have at least 3 components (e.g. /Applications/Foo.app/... or /opt/bin/foo) and not be an existing directory
+    if len(p.parts) < 3 or p.is_dir():
+        raise ValueError("executable path must name a specific file, not a top-level directory")
+    return v
+
+
+def _clean_protected_table(raw):
+    pr = raw.get("protected", {}) if isinstance(raw, dict) else {}
+    out = {}
+    for k in PROTECTED_KINDS:
+        vals = pr.get(k, []) if isinstance(pr, dict) else []
+        seen, items = set(), []
+        if isinstance(vals, list):
+            for x in vals:
+                if isinstance(x, str) and x.strip():
+                    s = x.strip()
+                    if s.casefold() not in seen:
+                        items.append(s)
+                        seen.add(s.casefold())
+        out[k] = items
+    return out
+
+
+def read_exceptions(path=None, local=None):
+    """Return user overlay, shipped config/gui-hog.toml, and hard-floor protection lists."""
+    ship = Path(path) if path is not None else DEFAULT_CONFIG
+    loc = local_config_path(local)
+    ship_raw = _read_toml(ship) if ship.exists() else {}
+    loc_err = None
+    loc_raw = {}
+    if loc.exists() or loc.is_symlink():
+        try:
+            if loc.is_symlink():
+                raise ValueError("local config must not be a symlink")
+            loc_raw = _read_toml(loc)
+        except Exception as exc:  # noqa: BLE001
+            loc_err = str(exc)
+    return {
+        "v": 1,
+        "local_path": str(loc),
+        "shipped_path": str(ship),
+        "local_error": loc_err,
+        "user": _clean_protected_table(loc_raw),
+        "shipped": _clean_protected_table(ship_raw),
+        "hard": {
+            "bundle_ids": sorted(HARD_BUNDLE_IDS),
+            "path_prefixes": list(HARD_PATH_PREFIXES),
+            "exe_names": sorted(HARD_EXE_NAMES),
+        },
+    }
+
+
+def _open_local_lock(loc):
+    """Ensure loc.parent exists safely (no symlink on parent or loc), return open flock fd."""
+    parent = loc.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if parent.is_symlink() or not parent.is_dir():
+        raise OSError(f"config directory is not a plain directory: {parent}")
+    if loc.is_symlink():
+        raise OSError(f"local config must not be a symlink: {loc}")
+    if loc.exists() and not loc.is_file():
+        raise OSError(f"local config is not a regular file: {loc}")
+    lock_path = parent / (".%s.lock" % loc.name)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _atomic_write_text(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _matches_hard(kind, value):
+    v = value.casefold()
+    if kind == "bundle_ids":
+        return v in HARD_BUNDLE_IDS
+    if kind == "bundle_paths":
+        real = _real(os.path.expanduser(value) if value.startswith("~") else value)
+        return any(_under(real, p) for p in HARD_PATH_PREFIXES)
+    if kind == "exe_paths":
+        real = _real(os.path.expanduser(value) if value.startswith("~") else value)
+        return any(_under(real, p) for p in HARD_PATH_PREFIXES) or os.path.basename(real).casefold() in HARD_EXE_NAMES
+    return False
+
+
+def _matches_shipped(kind, value, shipped_tbl):
+    v = value.casefold()
+    if kind in ("bundle_paths", "exe_paths"):
+        target = _real(os.path.expanduser(value) if value.startswith("~") else value).casefold()
+        return any(x.casefold() == v or _real(os.path.expanduser(x) if x.startswith("~") else x).casefold() == target for x in shipped_tbl.get(kind, []))
+    return any(x.casefold() == v for x in shipped_tbl.get(kind, []))
+
+
+def add_exceptions(entries, *, path=None, local=None):
+    """Add [(kind, value), ...] to `[protected]` in the user overlay TOML atomically. Preserves all other sections.
+    Refuses to overwrite a malformed existing overlay (fail closed). Returns (code, info_dict)."""
+    if not entries:
+        return 2, {"ok": False, "code": 2, "reason": "no exception specified"}
+    norm = []
+    for kind, val in entries:
+        try:
+            norm.append((kind, validate_exception(kind, val)))
+        except ValueError as exc:
+            return 2, {"ok": False, "code": 2, "reason": str(exc)}
+    ship = Path(path) if path is not None else DEFAULT_CONFIG
+    ship_tbl = _clean_protected_table(_read_toml(ship) if ship.exists() else {})
+    loc = local_config_path(local)
+    try:
+        lock_fd = _open_local_lock(loc)
+    except OSError as exc:
+        return 1, {"ok": False, "code": 1, "reason": str(exc)}
+    try:
+        over = {}
+        if loc.exists():
+            try:
+                over = _read_toml(loc)
+            except Exception as exc:  # noqa: BLE001 - fail closed: never clobber a broken hand-edited overlay
+                return 1, {"ok": False, "code": 1, "reason": f"existing local config is invalid TOML ({exc}); fix it before editing"}
+        if not isinstance(over, dict):
+            return 1, {"ok": False, "code": 1, "reason": "existing local config root is not a table"}
+        pr = over.setdefault("protected", {})
+        if not isinstance(pr, dict):
+            return 1, {"ok": False, "code": 1, "reason": "existing [protected] in local config is not a table"}
+        added, already_present, already_shipped = [], [], []
+        for kind, val in norm:
+            cur = pr.get(kind, [])
+            if not isinstance(cur, list):
+                return 1, {"ok": False, "code": 1, "reason": f"existing [protected].{kind} is not a list"}
+            have = {x.casefold() for x in cur if isinstance(x, str)}
+            if val.casefold() in have:
+                already_present.append({"kind": kind, "value": val})
+                continue
+            if _matches_hard(kind, val) or _matches_shipped(kind, val, ship_tbl):
+                already_shipped.append({"kind": kind, "value": val})
+                continue
+            cur.append(val)
+            pr[kind] = cur
+            added.append({"kind": kind, "value": val})
+        if added:
+            _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+        return 0, {"ok": True, "code": 0, "added": added, "already_present": already_present,
+                   "already_shipped": already_shipped, "local_path": str(loc)}
+    finally:
+        os.close(lock_fd)
+
+
+def remove_exceptions(entries, *, path=None, local=None):
+    """Remove [(kind, value), ...] from `[protected]` in the user overlay TOML atomically.
+    Cannot remove built-in `config/gui-hog.toml` or hard-floor entries (exit 3). Returns (code, info_dict)."""
+    if not entries:
+        return 2, {"ok": False, "code": 2, "reason": "no exception specified"}
+    norm = []
+    for kind, val in entries:
+        if kind not in PROTECTED_KINDS or not isinstance(val, str) or not val.strip():
+            return 2, {"ok": False, "code": 2, "reason": f"invalid exception: {kind}={val!r}"}
+        norm.append((kind, val.strip()))
+    ship = Path(path) if path is not None else DEFAULT_CONFIG
+    ship_tbl = _clean_protected_table(_read_toml(ship) if ship.exists() else {})
+    loc = local_config_path(local)
+    if not loc.exists() and not loc.is_symlink():
+        for kind, val in norm:
+            if _matches_hard(kind, val):
+                return 3, {"ok": False, "code": 3, "reason": "hard-floor protected entry (cannot be removed)"}
+            if _matches_shipped(kind, val, ship_tbl):
+                return 3, {"ok": False, "code": 3, "reason": "built-in protected entry in config/gui-hog.toml (cannot be removed via overlay)"}
+        return 1, {"ok": False, "code": 1, "reason": "not found in user exceptions"}
+    try:
+        lock_fd = _open_local_lock(loc)
+    except OSError as exc:
+        return 1, {"ok": False, "code": 1, "reason": str(exc)}
+    try:
+        try:
+            over = _read_toml(loc)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return 1, {"ok": False, "code": 1, "reason": f"existing local config is invalid TOML ({exc}); fix it before editing"}
+        pr = over.get("protected") if isinstance(over, dict) else None
+        removed, not_found = [], []
+        for kind, val in norm:
+            cur = pr.get(kind) if isinstance(pr, dict) else None
+            if isinstance(cur, list):
+                kept = [x for x in cur if not (isinstance(x, str) and x.strip().casefold() == val.casefold())]
+                if len(kept) != len(cur):
+                    if kept:
+                        pr[kind] = kept
+                    else:
+                        pr.pop(kind, None)
+                    removed.append({"kind": kind, "value": val})
+                    continue
+            not_found.append((kind, val))
+        if isinstance(pr, dict) and not pr:
+            over.pop("protected", None)
+        if removed:
+            _atomic_write_text(loc, dumps_toml(over, header=LOCAL_HEADER))
+            return 0, {"ok": True, "code": 0, "removed": removed, "local_path": str(loc)}
+        for kind, val in not_found:
+            if _matches_hard(kind, val):
+                return 3, {"ok": False, "code": 3, "reason": "hard-floor protected entry (cannot be removed)"}
+            if _matches_shipped(kind, val, ship_tbl):
+                return 3, {"ok": False, "code": 3, "reason": "built-in protected entry in config/gui-hog.toml (cannot be removed via overlay)"}
+        return 1, {"ok": False, "code": 1, "reason": "not found in user exceptions"}
+    finally:
+        os.close(lock_fd)
 
 
 def _under(path, prefix):
@@ -600,7 +923,8 @@ def read_holds(state_dir, now, sweep=True, start_of=None, cap=HOLD_AGE_CAP_S, ch
 #       bundle path="/Applications/Ghostty.app"
 #       executable path="/Applications/Ghostty.app/Contents/MacOS/ghostty"
 #       pid = 52564 token=[sess=... uid:502,502,502 ...] type="Foreground" flavor=3 ...
-_HEAD = re.compile(r'^\s*\d+\)\s+"(.*)"\s+ASN:\S*:?\s*$')
+# `lsappinfo list` appends status tags such as `(in front)` to the frontmost app's header line.
+_HEAD = re.compile(r'^\s*\d+\)\s+"(.*)"\s+ASN:\S*:?(?:\s+\([^)]*\))*\s*$')
 
 
 def parse_lsappinfo(text):

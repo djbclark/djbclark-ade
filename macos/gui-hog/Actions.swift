@@ -20,6 +20,9 @@ struct VetResult {
 
 final class Runner {
     let cfg: Config
+    private var demoUserExceptions: [ExceptionItem] = [
+        ExceptionItem(kind: .bundleId, value: "com.example.demo.excluded"),
+    ]
     init(_ cfg: Config) { self.cfg = cfg }
 
     /// Run `python3 bin/gui-hog ARGS` and wait (at most `timeout` s). Returns the exit status and stdout, or nil when it cannot be started.
@@ -80,6 +83,59 @@ final class Runner {
     }
 
     func log(_ event: String, _ r: Row?) { if !cfg.demo { _ = gui(logArgv(event, r), timeout: 5) } }
+
+    /// List user, built-in, and hard-floor protected exceptions (`gui-hog exceptions list --json`).
+    func listExceptions() -> ExceptionsList? {
+        if cfg.demo {
+            return ExceptionsList(localPath: "~/.config/load-watch/gui-hog.toml (demo)", shippedPath: "config/gui-hog.toml (demo)",
+                                  localError: nil, user: demoUserExceptions,
+                                  shipped: [ExceptionItem(kind: .bundleIdPrefix, value: "org.pqrs.Karabiner"),
+                                            ExceptionItem(kind: .bundleId, value: "sh.paseo.desktop")],
+                                  hardBundleIds: ["com.apple.dock", "com.apple.finder"], hardPathPrefixes: ["/System", "/usr"])
+        }
+        guard let res = gui(exceptionsListArgv(), timeout: 10), res.status == 0, let data = res.out.data(using: .utf8) else { return nil }
+        return parseExceptions(data)
+    }
+
+    /// Add one user exception to `~/.config/load-watch/gui-hog.toml`.
+    func addException(kind: ExceptionKind, value: String) -> VetResult {
+        if cfg.demo {
+            let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.isEmpty { return VetResult(code: 2, reason: "value is empty") }
+            if !demoUserExceptions.contains(where: { $0.kind == kind && $0.value.lowercased() == v.lowercased() }) {
+                demoUserExceptions.append(ExceptionItem(kind: kind, value: v))
+            }
+            return VetResult(code: 0, reason: "")
+        }
+        guard let res = gui(exceptionsAddArgv(kind: kind, value: value), timeout: 10) else { return VetResult(code: 1, reason: "could not run gui-hog") }
+        var reason = ""
+        if let d = res.out.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            reason = sanitize(o["reason"] as? String ?? "", limit: 120)
+            if res.status == 0 && reason.isEmpty {
+                let added = (o["added"] as? [Any]) ?? []
+                let present = (o["already_present"] as? [Any]) ?? []
+                let shipped = (o["already_shipped"] as? [Any]) ?? []
+                if added.isEmpty && !shipped.isEmpty { reason = "already built-in" }
+                else if added.isEmpty && !present.isEmpty { reason = "already in exceptions" }
+            }
+        }
+        return VetResult(code: res.status, reason: reason)
+    }
+
+    /// Remove one user exception from `~/.config/load-watch/gui-hog.toml`.
+    func removeException(kind: ExceptionKind, value: String) -> VetResult {
+        if cfg.demo {
+            let before = demoUserExceptions.count
+            demoUserExceptions.removeAll { $0.kind == kind && $0.value.lowercased() == value.lowercased() }
+            return demoUserExceptions.count < before ? VetResult(code: 0, reason: "") : VetResult(code: 1, reason: "not found in demo exceptions")
+        }
+        guard let res = gui(exceptionsRemoveArgv(kind: kind, value: value), timeout: 10) else { return VetResult(code: 1, reason: "could not run gui-hog") }
+        var reason = ""
+        if let d = res.out.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            reason = sanitize(o["reason"] as? String ?? "", limit: 120)
+        }
+        return VetResult(code: res.status, reason: reason)
+    }
 }
 
 /// Reads the live process for a row: pid, kernel start time, bundle id and launch date. Main thread only (NSRunningApplication).
