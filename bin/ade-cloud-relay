@@ -96,7 +96,7 @@ LOCAL_SECRET = re.compile(
     r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?<![\w.])\d{8,10}:[A-Za-z0-9_-]{30,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|Bearer\s+[A-Za-z0-9._~+/=-]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|-----BEGIN NATS USER JWT-----|://[^/\s:@]+:[^/\s@]+@"
-    r"|(?<![A-Za-z0-9])S[UAO][A-Z2-7]{54}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"
     r"|(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,}))"
 )
 

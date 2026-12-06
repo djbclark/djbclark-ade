@@ -49,9 +49,22 @@ WIDEN_TASK_IDS: frozenset[str] = frozenset(
 SECRET_ARGV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"),
     re.compile(r"-----BEGIN"),
-    re.compile(r"(?<![A-Za-z0-9])S[UAO][A-Z2-7]{54}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
     re.compile(r"(?i)^--?(?:private[-_]?key|pem|client[-_]?secret|token|password)(=|$)"),
 )
+
+SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN"),
+    re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{54}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"),
+    re.compile(r"(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:]\s*[\"']?\S{8,})"),
+)
+PEER_LINK_MSG_ID_RE = re.compile(r"\b(\d{8}T\d{6}Z-[A-Za-z0-9._-]{4,64})\b")
 
 SECRET_FLAGS: frozenset[str] = frozenset(
     {
@@ -106,13 +119,14 @@ class Rendered:
 
 @dataclass(frozen=True)
 class RelayResult:
-    status: str  # sent | unsent | dry-run
+    status: str  # sent | unsent | dry-run | stored-unnotified | unknown
     task_id: str
     detail: str
     coding_bot: str | None = None
     prompt: str | None = None
     transport: str | None = None
     peer_link: str | None = None
+    message_id: str | None = None
 
 
 def repo_root_from_here() -> Path:
@@ -401,6 +415,23 @@ def _default_runner(
     )
 
 
+def refuse_secret_body(body: str) -> None:
+    """Refuse rendered prompt text carrying secret material before any transport write."""
+    for pat in SECRET_BODY_PATTERNS:
+        if pat.search(body):
+            raise BrowserTaskError(
+                "refusing to relay prompt containing secret material (never persist credentials in transport)"
+            )
+
+
+def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
+    for stream in (stdout, stderr):
+        m = PEER_LINK_MSG_ID_RE.search(stream or "")
+        if m:
+            return m.group(1)
+    return None
+
+
 def _relay_via_peer_link(
     rendered: Rendered,
     *,
@@ -412,6 +443,7 @@ def _relay_via_peer_link(
     publish: bool,
     runner: Runner | None,
 ) -> RelayResult:
+    refuse_secret_body(rendered.text)
     if dry_run:
         return RelayResult(
             status="dry-run",
@@ -453,29 +485,71 @@ def _relay_via_peer_link(
         ]
         if publish:
             argv.append("--publish")
-        proc = run(argv)
+        try:
+            proc = run(argv)
+        except subprocess.TimeoutExpired:
+            return RelayResult(
+                status="unknown",
+                task_id=rendered.task_id,
+                detail=(
+                    "peer-link send timed out; mailbox delivery state is unknown "
+                    "(inspect mailbox before retrying; do not duplicate via manual paste)"
+                ),
+                prompt=None,
+                transport="peer-link",
+                peer_link=pl_bin,
+            )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
+    msg_id = _extract_peer_link_msg_id(proc.stdout or "", proc.stderr or "")
+    if proc.returncode == 0:
+        return RelayResult(
+            status="sent",
+            task_id=rendered.task_id,
+            detail=(
+                f"peer-link send exited 0 ({sender_role} -> {target_role}); a send proves "
+                "neither completion nor the setting (verify the artifact; bot reply is outside data)"
+            ),
+            prompt=None,
+            transport="peer-link",
+            peer_link=pl_bin,
+            message_id=msg_id,
+        )
+    err = (proc.stderr or proc.stdout or "").strip()[:300] or f"exit {proc.returncode}"
+    if proc.returncode == 1:
+        # peer-link writes the durable Maildir entry before publish/wake; exit 1 means stored but unnotified/unpublished.
+        return RelayResult(
+            status="stored-unnotified",
+            task_id=rendered.task_id,
+            detail=(
+                f"peer-link exited 1 after storing mailbox entry ({err}); "
+                "publish or wake did not complete (sync/inspect mailbox; do not duplicate via manual paste)"
+            ),
+            prompt=None,
+            transport="peer-link",
+            peer_link=pl_bin,
+            message_id=msg_id,
+        )
+    if proc.returncode == 2:
         return RelayResult(
             status="unsent",
             task_id=rendered.task_id,
-            detail=f"peer-link send failed ({err}); prompt unsent",
+            detail=f"peer-link refused request before delivery ({err}); prompt unsent",
             prompt=rendered.text,
             transport="peer-link",
             peer_link=pl_bin,
         )
     return RelayResult(
-        status="sent",
+        status="unknown",
         task_id=rendered.task_id,
         detail=(
-            f"peer-link send exited 0 ({sender_role} -> {target_role}); a send proves "
-            "neither completion nor the setting (verify the artifact; bot reply is outside data)"
+            f"peer-link exited {proc.returncode} ({err}); mailbox delivery state is unknown "
+            "(inspect mailbox before retrying; do not duplicate via manual paste)"
         ),
         prompt=None,
         transport="peer-link",
         peer_link=pl_bin,
+        message_id=msg_id,
     )
 
 
@@ -502,6 +576,7 @@ def relay_task(
     """
     if via not in RELAY_VIAS:
         raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {via!r}")
+    refuse_secret_body(rendered.text)
     sender_role = validate_role(peer_link_from, kind="peer-link-from")
     target_role = validate_role(peer_link_to, kind="peer-link-to")
 
@@ -611,6 +686,8 @@ def relay_payload(result: RelayResult) -> dict[str, Any]:
     }
     if result.peer_link is not None:
         out["peer_link"] = result.peer_link
+    if result.message_id is not None:
+        out["message_id"] = result.message_id
     if result.prompt is not None:
         out["prompt"] = result.prompt
     return out

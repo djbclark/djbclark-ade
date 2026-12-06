@@ -49,8 +49,12 @@ ade-browser-task poll NAME [--interval-seconds N] [--max-wait-seconds N]
   `peer-link send --file <tmp>` when `peer-link` is on PATH and a comm dir is
   configured (`--peer-link-comm` or `$PEER_LINK_COMM`; roles default to
   `claude -> coding`), otherwise falls back under `--via auto` to
-  `coding-bot ask -` when on PATH; missing transport/comm or failed send →
-  status `unsent` plus the prompt for operator paste. Status `sent` means only
+  `coding-bot ask -` when on PATH; credential-bearing rendered prompts are
+  refused before any transport write. Confirmed pre-delivery failures (missing
+  transport/comm or `peer-link` exit 2) return `unsent` with the prompt for
+  operator paste; `peer-link` exit 1 returns `stored-unnotified` (with retained
+  `message_id` and no paste prompt) because the mailbox entry is already durable,
+  and timeouts or other nonzero exits return `unknown`. Status `sent` means only
   that the transport exited 0.
 
 Just recipes: `just browser-task-list`, `browser-task-render task=<id>`,

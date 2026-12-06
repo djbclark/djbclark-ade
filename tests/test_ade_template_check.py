@@ -592,9 +592,11 @@ class DiffTest(unittest.TestCase):
         self.assertIn("0 only in template, 0 only in live, 0 differ", out)
 
     def test_flags_nats_nkey_seed_and_user_jwt(self):
-        fake_seed = "SU" + "A" * 54
-        hits_seed = atc.scan(f'seed = "{fake_seed}"\n')
-        self.assertTrue(any("NATS NKey seed" in label for _, label in hits_seed), hits_seed)
+        for prefix in ("SU", "SA", "SO", "SN", "SC", "SX"):
+            with self.subTest(prefix=prefix):
+                fake_seed = prefix + "A" * 54
+                hits_seed = atc.scan(f'seed = "{fake_seed}"\n')
+                self.assertTrue(any("NATS NKey seed" in label for _, label in hits_seed), hits_seed)
         hits_jwt = atc.scan("-----BEGIN NATS USER JWT-----\neyJ\n-----END NATS USER JWT-----\n")
         self.assertTrue(any("NATS user JWT block" in label for _, label in hits_jwt), hits_jwt)
 

@@ -361,8 +361,71 @@ def test_relay_peer_link_dry_run_send_and_fail_closed(tmp_path):
     assert unsent.transport == "peer-link"
     assert unsent.prompt
 
-    # Bad role name and NATS seed in argv both refused.
+    # Bad role name and NATS seeds (all 6 upstream prefixes) in argv refused.
     with pytest.raises(abt.BrowserTaskError, match="role"):
         abt.relay_task(rendered, dry_run=True, peer_link_to="../evil")
+    for prefix in ("SU", "SA", "SO", "SN", "SC", "SX"):
+        with pytest.raises(abt.BrowserTaskError, match="secret material"):
+            abt.refuse_secret_argv(["relay", "issue-access", prefix + "A" * 54])
+
+    # peer-link exit 1 (durable mail stored, publish/wake failed): stored-unnotified, retains message_id, no paste prompt.
+    stored = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        publish=True,
+        runner=lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 1, stdout="wrote 20261206T160000Z-abc12345\n", stderr="git push failed"
+        ),
+    )
+    assert stored.status == "stored-unnotified"
+    assert stored.message_id == "20261206T160000Z-abc12345"
+    assert stored.prompt is None
+
+    # peer-link timeout: unknown delivery state, no paste prompt.
+    def timeout_runner(argv: list[str], **kw):
+        raise subprocess.TimeoutExpired(argv, 120)
+
+    timed = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        runner=timeout_runner,
+    )
+    assert timed.status == "unknown"
+    assert timed.prompt is None
+
+    # peer-link exit 2 (confirmed pre-delivery refusal): unsent with prompt.
+    refused = abt.relay_task(
+        rendered,
+        dry_run=False,
+        via="peer-link",
+        peer_link="/fake/peer-link",
+        peer_link_comm=str(comm),
+        runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr="bad comm"),
+    )
+    assert refused.status == "unsent"
+    assert refused.prompt
+
+    # Credential-bearing rendered body is refused BEFORE any transport write or subprocess call.
+    secret_rendered = abt.Rendered(
+        task_id="issue-access",
+        path=rendered.path,
+        text="Please configure seed " + "SN" + "A" * 54 + "\n",
+        url=rendered.url,
+        vars_used=rendered.vars_used,
+    )
     with pytest.raises(abt.BrowserTaskError, match="secret material"):
-        abt.refuse_secret_argv(["relay", "issue-access", "SU" + "A" * 54])
+        abt.relay_task(
+            secret_rendered,
+            dry_run=False,
+            via="peer-link",
+            peer_link="/fake/peer-link",
+            peer_link_comm=str(comm),
+            publish=True,
+            runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not run")),
+        )
