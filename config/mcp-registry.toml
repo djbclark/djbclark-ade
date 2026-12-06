@@ -152,12 +152,13 @@ transport = "stdio"
 command = "/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp"
 args = []
 owner = "app:ExtraBar.app"
-state = "external-app"
+state = "per-session"
 auth = { kind = "none", keys = [], store = "none" }
 capabilities = ["macos-menubar"]
-expected = { claude = "user", codex = "user", cursor-agent = "user" }
+expected = { claude = "on-demand", codex = "on-demand", cursor-agent = "on-demand" }
+on_demand = "ade-worker-run --mcp extrabar (or claude --mcp-config '{\"mcpServers\":{\"extrabar\":{\"type\":\"stdio\",\"command\":\"/Applications/ExtraBar.app/Contents/Helpers/extrabar-mcp\",\"args\":[]}}}')"
 doc = "docs/mcp-on-demand.md#21-todays-inventory"
-notes = "Thin stdio helper for ExtraBar.app menu-bar control."
+notes = "Thin stdio helper for ExtraBar.app menu-bar control. On demand only since 2026-12-05: one process per client session (26 alive, about 3 load per core) and 0 calls in 30 days. The ExtraBar.app Claude desktop extension is an app setting, not wired here."
 
 [server.measured]
 footprint_mb = 5
