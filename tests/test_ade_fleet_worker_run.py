@@ -142,7 +142,7 @@ import json, sys
 with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(["load-watch", *sys.argv[1:]]) + "\\n")
 if sys.argv[1] == "admit":
-    print(json.dumps({{"ok": True, "reservation_id": "res-remote-42"}}))
+    print(json.dumps({{"ok": True, "reservation": "res-remote-42"}}))
 elif sys.argv[1] == "release":
     print(json.dumps({{"ok": True}}))
 """,

@@ -435,8 +435,10 @@ def _admit_remote(ssh_target: str) -> tuple[int, str | None, str]:
     res_id: str | None = None
     try:
         doc = json.loads(out)
-        if isinstance(doc, dict) and isinstance(doc.get("reservation_id"), str):
-            res_id = doc["reservation_id"]
+        if isinstance(doc, dict):
+            raw_res = doc.get("reservation") or doc.get("reservation_id")
+            if isinstance(raw_res, str) and raw_res:
+                res_id = raw_res
     except ValueError:
         pass
     return 0, res_id, ""
