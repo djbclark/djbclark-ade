@@ -223,12 +223,19 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
         raise QueueError(["%s: no such directory" % qd])
     header_path = qd / "_header.md"
     header = ""
-    if header_path.is_file():
-        header = read_text(header_path).strip("\n")
+    if header_path.is_file() and not header_path.is_symlink():
+        try:
+            header = read_text(header_path).strip("\n")
+        except (OSError, UnicodeDecodeError) as e:
+            problems.append("docs/queue.d/_header.md: unreadable (%s)" % e)
     else:
-        problems.append("docs/queue.d/_header.md: missing")
+        problems.append("docs/queue.d/_header.md: missing (or a symlink, which is not followed)")
     for entry in sorted(qd.iterdir()):
-        if entry.is_dir():
+        if entry.name.startswith("."):
+            continue                                   # .DS_Store, editor swap files
+        if entry.is_symlink():
+            problems.append("docs/queue.d/%s: a symlink (not followed; fragments are regular files)" % entry.name)
+        elif entry.is_dir():
             if entry.name not in SECTIONS:
                 problems.append("docs/queue.d/%s: not a section directory (one of %s)" % (entry.name, ", ".join(SECTIONS)))
         elif entry.name not in ("_header.md", "README.md"):
@@ -242,8 +249,12 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
             problems.append("docs/queue.d/%s: missing section directory" % sec)
             continue
         sp = sdir / "_section.md"
-        if sp.is_file():
-            texts[sec] = read_text(sp).strip("\n")
+        if sp.is_file() and not sp.is_symlink():
+            try:
+                texts[sec] = read_text(sp).strip("\n")
+            except (OSError, UnicodeDecodeError) as e:
+                problems.append("docs/queue.d/%s/_section.md: unreadable (%s)" % (sec, e))
+                texts[sec] = ""
             first = texts[sec].split("\n", 1)[0]
             if not first.startswith("## ") or not first[3:].lower().startswith(HEADING_PREFIX[sec]):
                 problems.append("docs/queue.d/%s/_section.md: first line must be the `## ` heading of section %s" % (sec, sec))
@@ -252,10 +263,10 @@ def load(repo: Path) -> tuple[str, dict[str, str], dict[str, list[Item]]]:
         seen: dict[str, str] = {}
         for fp in sorted(sdir.iterdir()):
             rel = "docs/queue.d/%s/%s" % (sec, fp.name)
-            if fp.name == "_section.md":
+            if fp.name == "_section.md" or fp.name.startswith("."):
                 continue
-            if not fp.is_file() or not fp.name.endswith(".md"):
-                problems.append("%s: not a fragment (.md file)" % rel)
+            if fp.is_symlink() or not fp.is_file() or not fp.name.endswith(".md"):
+                problems.append("%s: not a fragment (a regular .md file; symlinks are not followed)" % rel)
                 continue
             try:
                 text = read_text(fp)
@@ -337,6 +348,11 @@ def atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        try:
+            mode = path.stat().st_mode & 0o777
+        except OSError:
+            mode = 0o644                               # mkstemp makes 0600; a generated doc is world-readable like its siblings
+        os.chmod(tmp, mode)
         os.replace(tmp, str(path))
     except BaseException:
         try:
@@ -633,9 +649,21 @@ def cmd_new(repo: Path, text: str, slug: str | None, sec: str) -> int:
     return cmd_build(repo, False)
 
 
+def default_repo() -> str:
+    """The repository of the current directory (so a worktree's own copy is edited, never the shared checkout the script
+    was launched from), else the checkout this script lives in."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return str(Path(__file__).resolve().parent.parent)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ade-queue", description="docs/queue.md rendered from docs/queue.d/ fragments")
-    ap.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help="repository root (default: this checkout)")
+    ap.add_argument("--repo", default=default_repo(), help="repository root (default: the git repository of the current directory, else this script's checkout)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="write docs/queue.md from the fragments")
     b.add_argument("--check", action="store_true", help="write nothing; exit 1 when docs/queue.md is stale")

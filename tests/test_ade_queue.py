@@ -280,6 +280,9 @@ def test_split_then_build_keeps_every_item_and_the_exact_order(tmp_path):
     for sec in q.SECTIONS:
         assert i0[sec] == i1[sec], sec          # same items, same bodies, same order
     assert ("65a", "**Sixty five** two.") in i1["carried"]
+    assert ("11", "**Next**: text\n   with a continuation line.") in i1["carried"]      # literal, not parser against parser
+    frags = sorted((tmp_path / "docs" / "queue.d" / "carried").glob("11-*.md"))
+    assert len(frags) == 1 and frags[0].read_text(encoding="utf-8").endswith("**Next**: text\n   with a continuation line.\n")
     assert [i for i, _ in i1["done"]][:2] == ["0a", "0"]      # a leading exception kept via a negative order
     carried = [i for i, _ in i1["carried"]]
     assert carried == ["12", "11", "10", "3", "4", "65", "65a", "9"]
@@ -353,16 +356,21 @@ def _git(repo, *args):
 
 
 def test_new_counts_numbers_already_on_the_fetched_default_branch(tmp_path):
-    """A number taken by a PR that merged (and is only on origin/HEAD here) is not handed out again."""
+    """A number taken by a PR that merged is not handed out again, even though it is only on origin/HEAD (never in this
+    branch's tree or history)."""
     repo = make_repo(tmp_path / "w", SAMPLE)
     _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "elsewhere")
     other = repo / "docs" / "queue.d" / "carried" / "15-merged-elsewhere.md"
     other.write_text("---\nid: 15\nstatus: open\n---\n**Merged elsewhere**\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "x")
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-    other.unlink()
+    _git(repo, "checkout", "-q", "main")            # this branch never held 15
+    assert not other.exists()
     assert run("new", "--text", "**Mine**", repo=repo).returncode == 0
     assert (repo / "docs" / "queue.d" / "carried" / "16-mine.md").is_file()
 
@@ -429,3 +437,58 @@ def test_real_repo_has_the_item_numbers_cited_elsewhere():
     names = [p.name for p in carried.iterdir()]
     for want in ("65-", "65a-", "147-"):
         assert any(n.startswith(want) for n in names), want
+
+
+# ------------------------------------------------------------------ hidden files, symlinks, unreadable files, mode, default repo
+
+def test_hidden_files_are_ignored(tmp_path):
+    repo = make_repo(tmp_path, SAMPLE)
+    (repo / "docs" / "queue.d" / ".DS_Store").write_bytes(b"\x00\x01")
+    (repo / "docs" / "queue.d" / "carried" / ".2-two.md.swp").write_bytes(b"\x00\x01")
+    assert run("validate", repo=repo).returncode == 0
+    assert run("build", repo=repo).returncode == 0
+
+
+def test_a_symlinked_fragment_is_refused_not_followed(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nid: 999\nstatus: open\n---\n**Outside the tree**\n", encoding="utf-8")
+    (repo / "docs" / "queue.d" / "carried" / "999-outside.md").symlink_to(outside)
+    r = run("build", repo=repo)
+    assert r.returncode == 1 and "symlink" in r.stderr
+    assert not (repo / "docs" / "queue.md").exists()
+
+
+def test_a_symlinked_section_directory_is_refused(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    real = tmp_path / "elsewhere"
+    (repo / "docs" / "queue.d" / "stale").rename(real)
+    (repo / "docs" / "queue.d" / "stale").symlink_to(real)
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and "symlink" in r.stderr
+
+
+def test_an_unreadable_header_or_section_file_is_a_problem_not_a_traceback(tmp_path):
+    repo = make_repo(tmp_path, SAMPLE)
+    (repo / "docs" / "queue.d" / "_header.md").write_bytes(b"\xff\xfe not utf-8")
+    (repo / "docs" / "queue.d" / "closed" / "_section.md").write_bytes(b"\xff\xfe")
+    r = run("validate", repo=repo)
+    assert r.returncode == 1 and "Traceback" not in r.stderr
+    assert "_header.md: unreadable" in r.stderr and "closed/_section.md: unreadable" in r.stderr
+
+
+def test_the_generated_file_is_not_left_owner_only(tmp_path):
+    repo = make_repo(tmp_path, SAMPLE)
+    assert run("build", repo=repo).returncode == 0
+    mode = (repo / "docs" / "queue.md").stat().st_mode & 0o777
+    assert mode & 0o044, oct(mode)                    # mkstemp's 0600 is not kept
+
+
+def test_the_default_repo_is_the_current_directorys_not_the_script_checkout(tmp_path):
+    repo = make_repo(tmp_path / "w", SAMPLE)
+    _git(repo, "init", "-q", "-b", "main")
+    r = subprocess.run([sys.executable, "-I", str(SCRIPT), "new", "--text", "**From cwd**"], capture_output=True, text=True,
+                       timeout=60, cwd=str(repo))
+    assert r.returncode == 0, r.stderr
+    assert (repo / "docs" / "queue.d" / "carried" / "11-from-cwd.md").is_file()
+    assert (repo / "docs" / "queue.md").is_file()
