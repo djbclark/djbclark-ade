@@ -1921,7 +1921,8 @@ def _aged_copy(result: tuple[dict[str, Any] | None, str],
     avail_rows = [row for row in out.get("available", []) if isinstance(row, dict)]
     sublimit_rows = [
         cap for row in avail_rows
-        for cap in (row.get("model_sublimits") or [])
+        if isinstance(row.get("model_sublimits"), list)
+        for cap in row["model_sublimits"]
         if isinstance(cap, dict)
     ]
     holders = [out] + avail_rows + sublimit_rows

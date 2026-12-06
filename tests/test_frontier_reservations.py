@@ -1720,6 +1720,11 @@ def test_aged_copy_advances_nested_model_sublimits_age():
     assert aged["available"][0]["model_sublimits"][0]["age_seconds"] == pytest.approx(65.0)
     # Cached source object must remain unmutated
     assert payload["available"][0]["model_sublimits"][0]["age_seconds"] == 25.0
+    # Non-list malformed model_sublimits (e.g. int) must not crash _aged_copy (CodeRabbit #4817147679)
+    malformed = {"age_seconds": 10.0, "available": [{"provider": "claude", "age_seconds": 10.0, "model_sublimits": 7}]}
+    aged_bad, _ = r._aged_copy((malformed, "aiuse"), 5.0)
+    assert aged_bad["available"][0]["age_seconds"] == pytest.approx(15.0)
+    assert aged_bad["available"][0]["model_sublimits"] == 7
 
 
 def test_production_ledger_pins_local_default_paseo_daemon_end_to_end(tmp_path, monkeypatch):
