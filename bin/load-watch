@@ -1261,11 +1261,29 @@ def paseo_send(w, text):
     global _paseo_down
     cli = w.get("paseo_cli") or paseo_cli()
     env = paseo_env(w.get("paseo_home"))
-    argv = [cli, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
     retries = 0 if _paseo_down else SEND_RETRIES
     started = time.monotonic()
     status = "failed"
+    resolved_host = None
     for attempt in range(retries + 1):
+        host_args = []
+        if w.get("server_id"):
+            if resolved_host is None:
+                rem = max(1.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
+                target_host = _resolve_paseo_host_for_server_id(cli, str(w["server_id"]), env=env, timeout=min(5.0, rem))
+                if target_host == "__MISSING__":
+                    log(f"paseo_send: watcher server_id {w['server_id']!r} not found in local daemon or paired hosts")
+                    return "failed"
+                if target_host == "__TRANSIENT__":
+                    if attempt >= retries or time.monotonic() - started + SEND_RETRY_PAUSE_S >= SEND_RETRY_BUDGET_S:
+                        _paseo_down = True
+                        break
+                    time.sleep(SEND_RETRY_PAUSE_S)
+                    continue
+                resolved_host = target_host
+            if resolved_host:
+                host_args = ["--host", resolved_host]
+        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
             r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
@@ -1401,6 +1419,8 @@ def cmd_watcher(a):
         return 2
     new = {"channel": "paseo", "target": target, "name": a.name, "cwd": a.cwd or os.getcwd(), "chain": a.chain,
            "since": stamp(), "paseo_cli": paseo_cli(), "paseo_home": os.environ.get("PASEO_HOME")}
+    if getattr(a, "server_id", None):
+        new["server_id"] = a.server_id
     save_watcher(new)
     print(f"load watcher: {new['channel']} {target}")
     if w and w["target"] != target:
@@ -2360,6 +2380,164 @@ def format_power_status(power, ncpu):
     return line
 
 
+def _resolve_paseo_host_for_server_id(cli, server_id, env=None, timeout=5.0):
+    """Resolve a paired Paseo host URL for `server_id`.
+
+    Returns "" if local daemon, URL if paired remote, "__MISSING__" if both probes succeeded without a match,
+    or "__TRANSIENT__" if a probe failed transiently so `paseo_send` can retry.
+    """
+    status_ok = False
+    hosts_ok = False
+    per_to = max(1.0, float(timeout))
+    try:
+        st_r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
+        if st_r.returncode == 0:
+            st_d = json.loads(st_r.stdout or "{}")
+            if isinstance(st_d, dict):
+                status_ok = True
+                if st_d.get("serverId") == server_id:
+                    return ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        hl_r = subprocess.run([cli, "host", "ls", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
+        if hl_r.returncode == 0:
+            rows = json.loads(hl_r.stdout or "[]")
+            if isinstance(rows, list):
+                hosts_ok = True
+                for row in rows:
+                    if isinstance(row, dict) and row.get("serverId") == server_id:
+                        td = row.get("targetDescription")
+                        if isinstance(td, str) and td:
+                            return td
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "__MISSING__" if (status_ok and hosts_ok) else "__TRANSIENT__"
+
+
+def fleet_mod():
+    """bin/load_watch_fleet.py, imported lazily so a broken module never stops sampling or admit."""
+    d = str(Path(__file__).resolve().parent)
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import load_watch_fleet
+    return load_watch_fleet
+
+
+def resolve_active_profile(st=None, now_ts=None):
+    """Resolve dynamic interactive/headless profile, falling back cleanly to legacy module constants when unconfigured."""
+    fallback = {
+        "active": False,
+        "load_per_core": LOAD_PER_CORE,
+        "admit_per_core": ADMIT_PER_CORE,
+        "boost_per_core": ADMIT_BOOST_PER_CORE,
+        "max_compressor_s": ADMIT_CHURN_PAGES_S,
+        "min_free_mb": ADMIT_MIN_FREE_MB,
+        "max_swapins_s": ADMIT_SWAPINS_S,
+        "max_agents": ADMIT_MAX_AGENTS,
+        "gui_hog": os.environ.get("LW_GUI_HOG", "").strip() != "0",
+    }
+    try:
+        fm = fleet_mod()
+        wake_until = float((st or {}).get("wake_clamp_until", 0.0))
+        return fm.resolve_profile(
+            now_ts=now_ts,
+            wake_clamp_until=wake_until,
+            ram_mb=physical_ram_mb(),
+            fallback_defaults=fallback,
+        )
+    except Exception:  # noqa: BLE001 - fleet profile helper must never crash load-watch
+        return fallback
+
+
+def _list_live_agents_for_fleet():
+    """Single Paseo agent listing reused for both `running_agents` and `active_frontier_agents`."""
+    try:
+        if _paseo_use_daemon():
+            rows = paseo_client.PaseoClient(timeout=5).list_agents(
+                include_background=True, include_archived=False, cli_rows=True, use_cache=True
+            )
+        else:
+            r = subprocess.run([paseo_cli(), *PASEO_LS], capture_output=True, text=True, timeout=5, env=paseo_env(), check=False)
+            rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except Exception:  # noqa: BLE001
+        return None, []
+    if not isinstance(rows, list):
+        return None, []
+    running = 0
+    frontier = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") not in LIVE_AGENT_STATUSES:
+            continue
+        running += 1
+        labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
+        if labels.get("ade.kind") == "frontier" or labels.get("ade.launch_claim"):
+            frontier.append({
+                "agent_id": row.get("id"),
+                "provider": row.get("provider"),
+                "launch_claim": labels.get("ade.launch_claim"),
+            })
+    return running, frontier
+
+
+def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
+    """Write beacon.json (0600) and publish via persistent coord.sock IPC (never blocks sampling)."""
+    if not prof.get("active"):
+        return
+    fm = fleet_mod()
+    host_entry = prof.get("host_entry") or {}
+    slice_name = host_entry.get("cgroup_slice") or "agents.slice"
+    cgroup_mem = fm.read_linux_cgroup_memory(slice_name)
+    power = fm.read_macos_power()
+    mem_avail = None
+    pageins_s = None
+    swapins_s = None
+    try:
+        snap = vm_snapshot()
+        if snap:
+            mem_avail = snap.get("free_mb")
+            prev_t = st.get("fleet_vm_prev_t")
+            prev_pi = st.get("fleet_pagein_prev")
+            prev_si = st.get("fleet_swapin_prev")
+            cur_pi = snap.get("pageins")
+            cur_si = snap.get("swapins")
+            st["fleet_vm_prev_t"] = t
+            st["fleet_pagein_prev"] = cur_pi
+            st["fleet_swapin_prev"] = cur_si
+            if _num(prev_t) and 0 < t - prev_t < MAX_GAP_S:
+                dt = t - prev_t
+                if _num(prev_pi) and _num(cur_pi) and cur_pi >= prev_pi:
+                    pageins_s = (cur_pi - prev_pi) / dt
+                if _num(prev_si) and _num(cur_si) and cur_si >= prev_si:
+                    swapins_s = (cur_si - prev_si) / dt
+    except ReadFailed:
+        mem_avail = None
+    running, frontier_agents = _list_live_agents_for_fleet()
+    reserved = reservations_active() if ADMIT_RESERVE_S > 0 else 0
+    catalog = fm.read_provider_catalog_cached(
+        STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t, non_blocking=True
+    )
+    beacon = fm.build_beacon(
+        profile=prof,
+        load1=load1,
+        cores=ncpu,
+        mem_total_mb=physical_ram_mb(),
+        mem_avail_mb=mem_avail,
+        churn_pages_s=churn,
+        pageins_s=pageins_s,
+        swapins_s=swapins_s,
+        running_agents=running,
+        reserved_agents=reserved,
+        active_frontier_agents=frontier_agents,
+        catalog=catalog,
+        cgroup_mem=cgroup_mem,
+        power=power,
+        now_ts=t,
+        home=HOME,
+    )
+    fm.write_and_publish_beacon(STATE_DIR, beacon, dry_run=dry, log_fn=log, state=st, now_ts=t)
+
+
 def cmd_sample(a):
     st = load_state()
     t = now()
@@ -2372,11 +2550,33 @@ def cmd_sample(a):
         log(f"power probe error: {e!r}")
     eff_cores = effective_core_count(ncpu, power)
     power_starved = isinstance(power, dict) and bool(power.get("power_starved")) and bool(power.get("gate_enabled", True))
-    hot = load1 / eff_cores >= LOAD_PER_CORE
-    gap = t - st.get("t", 0)
+    prev_t = st.get("t", 0)
+    gap = t - prev_t
     st["t"] = t
     if power is not None:
         st["power"] = power_public_dict(power)
+    try:
+        fm = fleet_mod()
+        if prev_t == 0 or gap >= fm.WAKE_GAP_S:
+            st["wake_at"] = t
+            st["wake_clamp_until"] = max(float(st.get("wake_clamp_until", 0.0)), t + fm.WAKE_CLAMP_S)
+            st["wake_needs_fresh"] = True
+        if st.get("wake_needs_fresh"):
+            wake_at = float(st.get("wake_at", 0.0))
+            if fm.interactive_state_fresh_since(wake_at):
+                st["wake_needs_fresh"] = False
+            elif t >= float(st.get("wake_clamp_until", 0.0)):
+                # Only extend clamp past 60 s if NATS coord daemon is actually enrolled/expected
+                # AND within WAKE_CLAMP_MAX_S (300 s) of wake_at so an unreachable broker cannot
+                # pin a headless Mac interactive forever.
+                if fm.discover_coord_sock() is not None and (t - wake_at) < fm.WAKE_CLAMP_MAX_S:
+                    st["wake_clamp_until"] = min(t + fm.WAKE_CLAMP_S, wake_at + fm.WAKE_CLAMP_MAX_S)
+                else:
+                    st["wake_needs_fresh"] = False
+    except Exception:  # noqa: BLE001
+        pass
+    prof = resolve_active_profile(st=st, now_ts=t)
+    hot = load1 / eff_cores >= prof["load_per_core"]
     churn = None
     try:  # a churn problem must never stop load sampling
         churn = churn_read(st, t)
@@ -2397,6 +2597,11 @@ def cmd_sample(a):
     if table is None:  # a stall this bad is itself a hot sample: keep the streak going, add no CPU data
         log(f"ps timed out or failed at load {load1:.0f}; sample counted, no CPU data")
         st["streak"] = st.get("streak", 0) + hot
+        if prof.get("active"):
+            try:
+                fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
+            except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+                log(f"fleet beacon error: {e!r}")
         save_state(st)
         return 0
     try:
@@ -2441,7 +2646,7 @@ def cmd_sample(a):
     st["load1"] = load1
     st["cooldown"] = prune_cooldowns(st.get("cooldown", {}), t)
     try:  # the GUI-hog window and dry-run trigger (docs/gui-hog-dialog.md, PR 3a): never stops load sampling
-        gui_hog_tick(st, t, table, load1, a.dry_run)
+        gui_hog_tick(st, t, table, load1, a.dry_run, enabled=prof["gui_hog"])
     except Exception as e:  # noqa: BLE001
         log(f"gui-hog error: {e!r}")
     try:
@@ -2569,6 +2774,11 @@ def cmd_sample(a):
                 operator_notice(st, t, key, msg)
     elif not hot:
         st.pop("loose_logged", None)
+    if prof.get("active"):
+        try:
+            fleet_beacon_tick(st, t, load1, eff_cores, churn, prof, a.dry_run)
+        except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+            log(f"fleet beacon error: {e!r}")
     save_state(st)
     return 0
 
@@ -2601,10 +2811,10 @@ def gui_hog_thaw_due(dry, t):
             log("gui-hog: menu-bar item started")
 
 
-def gui_hog_tick(st, t, table, load1, dry):
+def gui_hog_tick(st, t, table, load1, dry, enabled=True):
     """Every sample, whatever the load (C3): the per-app 5-minute window, then the decision (K1); a `show` is logged to gui-hog/dry-run.jsonl and, in a GUI
-    session with a fresh bundle, starts the dialog detached (3b, C5: never waited on, never built here). LW_GUI_HOG=0: off."""
-    if os.environ.get("LW_GUI_HOG", "").strip() == "0":
+    session with a fresh bundle, starts the dialog detached (3b, C5: never waited on, never built here). LW_GUI_HOG=0 or headless profile: off."""
+    if not enabled or os.environ.get("LW_GUI_HOG", "").strip() == "0":
         st.pop("apps", None)
         st.pop("app_meta", None)
         return
@@ -3518,7 +3728,18 @@ def _proc_snapshot():
     free_kb = mem.get("MemAvailable", mem.get("MemFree"))
     if free_kb is None or not all(k in vm for k in ("pswpin", "pswpout", "pgmajfault")):
         raise ReadFailed("/proc counters missing")
-    return {"free_mb": free_kb / 1024, "compress": vm["pswpin"] + vm["pswpout"], "pageins": vm["pgmajfault"], "swapins": vm["pswpin"]}
+    free_mb = free_kb / 1024
+    try:
+        prof = resolve_active_profile()
+        if prof.get("active"):
+            host_entry = prof.get("host_entry") or {}
+            slice_name = host_entry.get("cgroup_slice") or "agents.slice"
+            cg = fleet_mod().read_linux_cgroup_memory(slice_name)
+            if cg is not None and cg.get("slice_avail_mb") is not None:
+                free_mb = min(free_mb, float(cg["slice_avail_mb"]))
+    except Exception:  # noqa: BLE001 - cgroup probe must never break Linux /proc readings
+        pass
+    return {"free_mb": free_mb, "compress": vm["pswpin"] + vm["pswpout"], "pageins": vm["pgmajfault"], "swapins": vm["pswpin"]}
 
 
 def vm_snapshot():
@@ -4343,11 +4564,32 @@ def cmd_admit(a):
 
 
 def _cmd_admit(a):
-    lim = {"churn": getattr(a, "max_mem_churn", ADMIT_CHURN_PAGES_S), "min_free_mb": getattr(a, "min_free_mb", ADMIT_MIN_FREE_MB),
-           "max_pageins": getattr(a, "max_pageins", ADMIT_PAGEINS_S), "max_swapins": getattr(a, "max_swapins", ADMIT_SWAPINS_S),
-           "swapins_corroborated": ADMIT_SWAPINS_CORROBORATED_S, "max_agents": getattr(a, "max_agents", 0)}
-    if (not (math.isfinite(a.wait) and math.isfinite(a.max_per_core) and all(math.isfinite(v) for v in lim.values()))
-            or a.wait < 0 or a.max_per_core <= 0 or lim["churn"] <= 0 or lim["max_pageins"] <= 0 or lim["max_swapins"] <= 0
+    raw_churn = getattr(a, "max_mem_churn", None)
+    raw_free = getattr(a, "min_free_mb", None)
+    raw_swap = getattr(a, "max_swapins", None)
+    raw_agents_arg = getattr(a, "max_agents", 0)
+    raw_boost = getattr(a, "boost_per_core", None)
+    raw_boost_churn = getattr(a, "boost_max_churn", None)
+
+    def _resolve_limits():
+        p = resolve_active_profile(st=load_state())
+        mpc = p["admit_per_core"] if a.max_per_core is None else a.max_per_core
+        ma = p["max_agents"] if raw_agents_arg is None else raw_agents_arg
+        lmap = {
+            "churn": p["max_compressor_s"] if raw_churn is None else raw_churn,
+            "min_free_mb": p["min_free_mb"] if raw_free is None else raw_free,
+            "max_pageins": getattr(a, "max_pageins", ADMIT_PAGEINS_S),
+            "max_swapins": p["max_swapins_s"] if raw_swap is None else raw_swap,
+            "swapins_corroborated": ADMIT_SWAPINS_CORROBORATED_S,
+            "max_agents": ma,
+        }
+        bst = p["boost_per_core"] if raw_boost is None else raw_boost
+        bst_c = p["max_compressor_s"] if raw_boost_churn is None else raw_boost_churn
+        return p, mpc, lmap, bst, bst_c
+
+    prof, max_per_core, lim, boost, boost_churn = _resolve_limits()
+    if (not (math.isfinite(a.wait) and math.isfinite(max_per_core) and all(math.isfinite(v) for v in lim.values()))
+            or a.wait < 0 or max_per_core <= 0 or lim["churn"] <= 0 or lim["max_pageins"] <= 0 or lim["max_swapins"] <= 0
             or lim["min_free_mb"] < 0 or lim["max_agents"] < 0):
         print("load-watch admit: --wait must be a finite number, 0 or more, --max-per-core, --max-mem-churn, "
               "--max-pageins and --max-swapins finite and above 0, --min-free-mb and --max-agents 0 or more", file=sys.stderr)
@@ -4364,36 +4606,57 @@ def _cmd_admit(a):
               "LW_ADMIT_POLL_S or LW_ADMIT_STAGGER_S (finite, stagger 0 <= min <= max <= 60)", file=sys.stderr)
         return 2
     poll = max(1.0, poll)  # never a busy loop on a machine that is already hot
-    boost = getattr(a, "boost_per_core", ADMIT_BOOST_PER_CORE)
-    boost_churn = getattr(a, "boost_max_churn", ADMIT_BOOST_CHURN_PAGES_S)
     if not (math.isfinite(boost) and math.isfinite(boost_churn)) or boost < 0 or boost_churn <= 0:
         print("load-watch admit: --boost-per-core and --boost-max-churn must be finite (0 turns the boost off)",
               file=sys.stderr)
         return 2
-    hard_load = max(boost, a.max_per_core)  # the boost line: above it the starvation valve never lets a caller through
+    hard_load = max(boost, max_per_core)  # the boost line: above it the starvation valve never lets a caller through
     if fake and not fake_churn:
         boost = 0  # a faked load with no faked churn reads churn 0 (not a measurement): never boosts
     measured = not fake or bool(fake_churn) or any(fake_mem.values())  # a defaulted fake reading is not an observation
     reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)  # records one
 
     ignore_power = bool(getattr(a, "ignore_power", False))
+    raw_max_agents = getattr(a, "max_agents", 0)
+    is_worker_admit = (raw_max_agents is None) or (isinstance(raw_max_agents, int) and raw_max_agents > 0)
 
     def read(polls):
+        nonlocal prof, max_per_core, lim, boost, boost_churn, hard_load, reserve_on
+        if polls > 0:
+            n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn = _resolve_limits()
+            if (math.isfinite(n_max_per_core) and n_max_per_core > 0
+                    and math.isfinite(n_boost) and n_boost >= 0
+                    and math.isfinite(n_boost_churn) and n_boost_churn > 0):
+                prof, max_per_core, lim, boost, boost_churn = n_prof, n_max_per_core, n_lim, n_boost, n_boost_churn
+                if fake and not fake_churn:
+                    boost = 0
+                hard_load = max(boost, max_per_core)
+                reserve_on = bool(lim["max_agents"]) and ADMIT_RESERVE_S > 0 and not getattr(a, "no_reserve", False)
         ncpu = os.cpu_count() or 1
         power = admit_power(ncpu, fake, fake_churn, fake_mem, ignore_power=ignore_power)
         load1, cores, per_core = admit_reading(fake, polls, power=power)
         m = admit_memory(fake, fake_churn, fake_mem, polls, lim["max_agents"])
         if lim["max_agents"]:
             m["reserved"] = reservations_active() if ADMIT_RESERVE_S > 0 else 0   # counted whenever the cap is evaluated, reserving or not
+        if prof.get("active") and power_gate_enabled(ignore_power) and not (fake or fake_churn or any(fake_mem.values())):
+            try:
+                fm = fleet_mod()
+                w_ref, b_ref = fm.evaluate_power_gate(prof, fm.read_macos_power())
+                pow_ref = w_ref if is_worker_admit else b_ref
+                if pow_ref:
+                    m.setdefault("extra", []).extend(pow_ref)
+            except Exception:  # noqa: BLE001
+                pass
         calm_for = None
         if measured:  # every real reading feeds the shared clock, boost or not (a hot one must reset it for everyone)
             t = now()
-            # judged with the module defaults only: one caller's loose flags must not start the shared calm clock for others
-            since = calm_note(t, memory_calm(m["churn"], m["free_mb"], m["pageins_s"]))
-            if boost and boost > a.max_per_core:
+            # judged with the active profile defaults only: one caller's loose flags must not start the shared calm clock for others
+            since = calm_note(t, memory_calm(m["churn"], m["free_mb"], m["pageins_s"],
+                                             boost_churn=prof["max_compressor_s"], min_free=prof["min_free_mb"]))
+            if boost and boost > max_per_core:
                 calm_for = (t - since) if since is not None else None
         # the boost needs an unbroken calm run of at least ADMIT_BOOST_CALM_S (churn None: no boost either)
-        limit = admit_limit(a.max_per_core, m["churn"] if calm_for is not None and calm_for >= ADMIT_BOOST_CALM_S else None,
+        limit = admit_limit(max_per_core, m["churn"] if calm_for is not None and calm_for >= ADMIT_BOOST_CALM_S else None,
                             boost, boost_churn)
         return load1, cores, per_core, m, limit, calm_for, power
 
@@ -4488,6 +4751,9 @@ def _cmd_admit(a):
         dl_beat()
         nap(max(0.0, min(poll, a.wait - waited)))
     rec = admit_record(load1, cores, per_core, limit, waited, m, lim, calm_for, overrode=forced, refused_since=used_since, power=power)
+    if prof.get("active"):
+        rec["profile"] = prof["profile"]
+        rec["interactive"] = bool(prof["interactive"])
     print(json.dumps(rec) if a.json else admit_line(rec), flush=True)
     admit_log(rec, lim, caller, a.wait)
     return 0 if rec["status"] == "ok" else EX_TEMPFAIL
@@ -4574,37 +4840,36 @@ def main(supervise=False):
     p = sub.add_parser("release")
     p.add_argument("id", metavar="RESERVATION", help="the `reservation` id an `admit --max-agents --json` printed")
     p = sub.add_parser("admit")
-    p.add_argument("--max-per-core", type=float, default=ADMIT_PER_CORE, metavar="N",
-                   help=f"admit when 1-minute load per core is at most N (default {ADMIT_PER_CORE:g}; env LW_ADMIT_PER_CORE, 0.01 or more)")
-    p.add_argument("--max-mem-churn", type=float, default=ADMIT_CHURN_PAGES_S, metavar="N",
+    p.add_argument("--max-per-core", type=float, default=None, metavar="N",
+                   help=f"admit when 1-minute load per core is at most N (default {ADMIT_PER_CORE:g} or active fleet profile; env LW_ADMIT_PER_CORE, 0.01 or more)")
+    p.add_argument("--max-mem-churn", type=float, default=None, metavar="N",
                    help=f"and compressor churn (pages compressed + decompressed per second, sampled over ~{ADMIT_MEM_WINDOW_S:g} s) "
-                        f"is at most N (default {ADMIT_CHURN_PAGES_S:g}, env LW_MAX_COMPRESSOR_S; 20000 from 2026-11-01 to 2026-11-13, 60000 before)")
-    p.add_argument("--min-free-mb", type=float, default=ADMIT_MIN_FREE_MB, metavar="N",
-                   help=f"and available memory (free + file-backed + purgeable pages on macOS, MemAvailable on Linux) is at least N MB (default {ADMIT_MIN_FREE_MB:g} here: "
-                        f"35 MB per GiB of RAM above 4 GiB, clamped to 300..1000, 1000 when the RAM cannot be read; env LW_MIN_FREE_MB)")
+                        f"is at most N (default {ADMIT_CHURN_PAGES_S:g} or active fleet profile, env LW_MAX_COMPRESSOR_S)")
+    p.add_argument("--min-free-mb", type=float, default=None, metavar="N",
+                   help=f"and available memory (free + file-backed + purgeable pages on macOS, MemAvailable / cgroup slice on Linux) is at least N MB (default {ADMIT_MIN_FREE_MB:g} or active fleet profile; env LW_MIN_FREE_MB)")
     p.add_argument("--max-pageins", type=float, default=ADMIT_PAGEINS_S, metavar="N",
                    help=f"and pageins per second are at most N (default {ADMIT_PAGEINS_S:g}, env LW_MAX_PAGEINS_S). A lower line, "
                         f"{ADMIT_PAGEINS_CORROBORATED_S:g}/s (env LW_MAX_PAGEINS_CORROBORATED_S), also refuses, but only when free memory "
                         f"is below the floor, compressor churn is above its admit limit, or swap-ins are above "
                         f"{ADMIT_SWAPINS_CORROBORATED_S:g}/s (env LW_SWAPINS_CORROBORATED_S)")
-    p.add_argument("--max-swapins", type=float, default=ADMIT_SWAPINS_S, metavar="N",
-                   help=f"and swap-ins per second (vm_stat Swapins, /proc/vmstat pswpin) are at most N (default {ADMIT_SWAPINS_S:g}, env "
+    p.add_argument("--max-swapins", type=float, default=None, metavar="N",
+                   help=f"and swap-ins per second (vm_stat Swapins, /proc/vmstat pswpin) are at most N (default {ADMIT_SWAPINS_S:g} or active fleet profile, env "
                         f"LW_MAX_SWAPINS_S; a host that cannot read the counter has this gate off). Swap-ins above "
                         f"{ADMIT_SWAPINS_CORROBORATED_S:g}/s (env LW_SWAPINS_CORROBORATED_S) also corroborate the lower pageins line")
-    p.add_argument("--max-agents", type=int, nargs="?", const=ADMIT_MAX_AGENTS, default=0, metavar="N",
+    p.add_argument("--max-agents", type=int, nargs="?", const=None, default=0, metavar="N",
                    help=f"and fewer than N live Paseo agents (`paseo ls -g --background --json`, status running or "
                         f"initializing) are alive machine-wide. OFF unless given (0 = off), because only a caller that "
                         f"STARTS agents may be gated by it; `bg` test runs must never be. "
-                        f"Bare `--max-agents` means {ADMIT_MAX_AGENTS} (env LW_MAX_AGENTS; 0 there = off)")
+                        f"Bare `--max-agents` means {ADMIT_MAX_AGENTS} or active fleet profile (env LW_MAX_AGENTS; 0 there = off)")
     p.add_argument("--no-reserve", action="store_true",
                    help=f"with --max-agents, do not record a reservation for an admission (a pure check); otherwise an "
                         f"admission counts as one agent for LW_RESERVE_S ({ADMIT_RESERVE_S:g}) seconds, so concurrent "
                         f"dispatchers cannot all be admitted under the cap")
-    p.add_argument("--boost-per-core", type=float, default=ADMIT_BOOST_PER_CORE, metavar="N",
+    p.add_argument("--boost-per-core", type=float, default=None, metavar="N",
                    help=f"while churn is at most --boost-max-churn, admit up to N per core instead "
-                        f"(default {ADMIT_BOOST_PER_CORE:g}; 0 turns the boost off)")
-    p.add_argument("--boost-max-churn", type=float, default=ADMIT_BOOST_CHURN_PAGES_S, metavar="N",
-                   help=f"the churn (pages/s) up to which the boost applies (default {ADMIT_BOOST_CHURN_PAGES_S:g})")
+                        f"(default {ADMIT_BOOST_PER_CORE:g} or active fleet profile; 0 turns the boost off)")
+    p.add_argument("--boost-max-churn", type=float, default=None, metavar="N",
+                   help=f"the churn (pages/s) up to which the boost applies (default {ADMIT_BOOST_CHURN_PAGES_S:g} or active fleet profile)")
     p.add_argument("--wait", type=float, default=0, metavar="SECONDS",
                    help="poll every 15 s for up to SECONDS before giving up with exit 75 (0: a pure check)")
     p.add_argument("--refused-since", default=None, metavar="EPOCH",
@@ -4624,6 +4889,7 @@ def main(supervise=False):
     p.add_argument("op", choices=["set", "show", "clear", "test"])
     p.add_argument("target", nargs="?", help="clear: only if it is this target; test: the text to send")
     p.add_argument("--paseo", metavar="AGENT_ID", help="set: a Paseo agent (default: $PASEO_AGENT_ID)")
+    p.add_argument("--server-id", metavar="SERVER_ID", help="set: Paseo serverId hosting the watcher (for cross-host delivery)")
     p.add_argument("--name", help="set: a label for the session")
     p.add_argument("--cwd", help="set: the session's directory (default: the current one)")
     p.add_argument("--chain", help="set: its session-handoff chain, for /baton")
