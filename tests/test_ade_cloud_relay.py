@@ -108,6 +108,13 @@ def test_send_issue_uses_issue_comment_and_paseo_env_sender(env):
     "ping @codex review please",
     "ping -@codex or .@codex",
     "password = hunter2hunter2",
+    "nats seed " + "SU" + "A" * 56,
+    "nats seed " + "SA" + "A" * 56,
+    "nats seed " + "SO" + "A" * 56,
+    "nats seed " + "SN" + "A" * 56,
+    "nats seed " + "SC" + "A" * 56,
+    "nats seed " + "SX" + "A" * 56,
+    "-----BEGIN NATS USER JWT-----\nabc\n-----END NATS USER JWT-----",
     "   \n",
 ])
 def test_send_refuses_unsafe_bodies_and_posts_nothing(env, text):
@@ -393,3 +400,16 @@ def test_wait_ack_fence_indentation_follows_commonmark(env):
     comments.write_text("")
     add_comment(comments, 505, f"- ```\n  x\n  ```\n{ack}")
     assert wait() == 0
+
+
+def test_local_secret_floor_catches_all_nats_nkey_seed_types():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    spec = spec_from_loader("ade_cloud_relay_floor", SourceFileLoader("ade_cloud_relay_floor", str(SCRIPT)))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for prefix in ("SU", "SA", "SO", "SN", "SC", "SX"):
+        seed = prefix + "A" * 56
+        assert mod.LOCAL_SECRET.search(seed), f"LOCAL_SECRET missed {prefix} seed"
+    assert mod.LOCAL_SECRET.search("-----BEGIN NATS USER JWT-----")

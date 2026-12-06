@@ -1,11 +1,11 @@
 # Rollout lessons
 
 Where each rule in [../SKILL.md](../SKILL.md) and each validator check in `bin/ade_rollout_check.py`
-comes from. Sources: the Paseo fork 10 cutover kit (runbook revisions 31-36, 2026-12-05) and its adversary
+comes from. Sources: the Paseo fork 10 cutover kit (runbook revisions 31-42, 2026-12-05/06) and its adversary
 reviews, and the Paseo 0.17.1 / 0.17.3 cutovers (2026-11-22/23). Add a lesson here when it is generic;
 project-specific ones go to the project's own `lessons` file (hook field).
 
-## A. Fork 10, revisions 31-36
+## A. Fork 10, revisions 31-42
 
 1. **Receipt expiry and offline recovery (rev 32, MEDIUM).** The quiet receipt was valid for 15 minutes,
    the runbook never said so, and the steps after it (drain, identity, baseline, network teardown, quit,
@@ -39,9 +39,10 @@ project-specific ones go to the project's own `lessons` file (hook field).
    `before-quit` handler installs an already-downloaded update when automatic updates are enabled
    (`installUpdateOnQuit` re-checks the feed first). Quitting the old app online could therefore install the
    cached vendor 0.19.2 over the fork before its updater-disable marker existed. **Rule:** a step whose side
-   effects need the network to go wrong is `offline_only`: every link down, no default route, no proxy,
-   failed canaries, then quit, then an after-gate that checks the app identity, the untouched cache and an
-   inactive updater. Leave the updater cache in place and pin its hashes.
+   effects need the network to go wrong is `offline_only`: prove the app cannot reach its update feed with
+   outcome-based probes (revised in rev 42; see item 10 below), then quit manually, then run an after-gate
+   that checks the app identity, the untouched cache and an inactive updater. Leave the updater cache in
+   place and pin its hashes.
 6. **Pins drift on the day-of baseline (rev 33 III.7, rev 35 II, rev 36 III.2).** The `mac` host's updater
    cache changed from 0.19.1 to 0.19.2 files between the frozen pins and the day of the cutover, and its
    rollback-copy path differed from the shared pin. Both failed closed, but only because the executor
@@ -78,6 +79,56 @@ project-specific ones go to the project's own `lessons` file (hook field).
    happened (or a crash loop before the wait) passed. Hence `readiness.fail_on_restart = true` plus the hook's
    `capture`, `rollback_capture` and `rollback_run` for every host an apply or rollback check activates. Quitting a Mac GUI
    also stops its daemon (C7), so a verify step never quits it: that is a mutating check with its own dialog.
+
+9. **Physical Mac console, `tmux` target, and fresh Allow + `sudo -k` password prompts (live Mac cutover,
+   rev 41/42).** SSH can prepare and observe a Terminal while online, but cannot be a dependency during an
+   offline interval. Create and attach a `tmux` session in a physical Terminal outside the daemon's process
+   tree before disconnecting, and confirm an independent device/channel for reporting while offline. Quote
+   `'=<session>:0.0'` when targeting the pane from zsh so `=` stays literal. Each apply step opens its own
+   fresh Allow dialog (`sudo-ask --no-window -k`) and may follow it with a local OS `Password:` prompt from
+   `/usr/bin/sudo -k` in the physical Terminal. **Rule:** ask through the rollout lead's question card at
+   each operator action, verify receipts from the executor's exit and logged measured result, never copy
+   terminal password input into a message or evidence, and never let automation or a retry wrapper send Quit
+   or click Install.
+
+10. **Disabling Wi-Fi left default routes and reachability flags while probes failed — outcome-only offline
+    gate and retry in place (live Mac cutover, rev 41/42).** Turning off Wi-Fi left IPv4 and IPv6
+    default-route lookups succeeding and `scutil --nwi` reporting reachable-with-transient-connection flags
+    while a VPN interface remained present, even though both HTTPS probes failed with DNS resolution errors
+    (`curl` rc 6). The first failed before-check also wrote an `ok: false` record with no valid main-log
+    cursor, so `window-facts` printed an unknown row until a fresh pass. **Rule:** define offline checks by
+    the project's real risk (the app cannot fetch or confirm an update), not by requiring interfaces or VPNs
+    to be disabled one by one; the operator may disconnect by any means, and routes, tunnel state,
+    reachability flags and proxy flags are diagnostics only (report the relevant interface when exposed).
+    Probe IPv4 and IPv6 IP-literal TLS/HTTPS (so a DNS failure cannot hide an IP path), direct HTTPS to the
+    actual update and asset hosts, a real DNS lookup against configured and public resolvers, and the OS
+    proxy stack (CFNetwork/`nscurl` on macOS) whenever an HTTP, HTTPS, SOCKS or PAC/PAD proxy is enabled.
+    Refuse on a TCP peer even after TLS fails, on a successful lookup, or on a system HTTPS response; treat
+    missing commands, missing proxy/DNS coverage, proxy timeouts/TLS errors and unexpected errors as
+    indeterminate (hold; note a resolving local cache can conservatively hold, and fixed probes cannot prove
+    every path is down, nor can a single ICMP failure establish offline status). Keep retry in the physical
+    terminal with a finite attempt limit (and `hold` to stop): on a network-only refusal, leave the GUI open
+    and recheck receipt freshness/scope, live listing, artifact, rollback copy, app identity, pending cache
+    and updater state on every attempt; stale evidence or any non-network refusal enters the documented
+    hold/recovery path. Preserve all evidence (including `ok: false` records). After an initial clean pass,
+    confirm with the lead over the independent channel, run a **final full re-probe immediately before manual
+    Quit** to narrow the interval in which a link could return, and run the after-gate immediately once the
+    window closes. Hold on uncertain evidence.
+
+11. **macOS two-phase readiness helper and stopped-daemon rollback path (rev 41/42 `mac_wait_ready.py`).**
+    macOS has no systemd `NRestarts` counter, and a rollback may begin after the new daemon has already
+    crashed or exited. **Rule:** `mac_wait_ready.py` mirrors the Linux two-phase contract: `--capture`
+    records the live supervisor PID, start time, child worker, observed worker restarts from retained
+    `daemon.log`, and the `daemon.log` device/inode/offset cursor before the offline window; `--before FILE`
+    polls every 5 s (warn > 120 s, timeout 300 s) for a new supervisor PID and start time, a single stable
+    child worker, 0 restarts during startup, `"Worker ready"` in `daemon.log` (following retained rotations
+    up to 32 MiB), and published `listen` and `serverId` in `paseo.pid` (verifying elapsed time <= 300 s).
+    Separate capture files are used for activation and rollback. For rollback, `--capture --allow-stopped`
+    records `supervisor: null` when no supervisor or worker is running so a stopped daemon does not block
+    rollback capture, and restoring the stopped snapshot replaces `daemon.log` so rollback launch re-arms
+    the log cursor while preserving the pre-rollback supervisor identity check. Likewise, a mutating online
+    quit-smoke check must run `--capture` while the daemon is still live **before** quitting the GUI, not
+    after.
 
 ## B. Smaller fork 10 findings worth keeping
 
