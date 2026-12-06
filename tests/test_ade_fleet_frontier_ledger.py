@@ -382,5 +382,41 @@ def test_read_remote_paseo_rows_enforces_production_daemon_pin(monkeypatch: pyte
     assert all(e == {"PASEO_HOME": afr.canonical_production_paseo_home()} for e in seen_envs)
 
 
+def test_unreserved_frontier_consumers_matches_local_row_without_server_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local `paseo ls` rows lack `serverId`; resolve local serverId lazily to match `<local_sid>:<aid>` only."""
+    aid = "44444444-4444-4444-8444-444444444444"
+    monkeypatch.setattr(ra, "_local_paseo_server_id", lambda: "srv_bigmac")
+    local_paseo_rows = [{
+        "id": aid,
+        "provider": "claude",
+        "model": "claude-opus-5-5-20261101",
+        "status": "running",
+        "archived": False,
+        "labels": {"ade.kind": "frontier"},
+    }]
+    # Matches local host-qualified consumer without double-counting:
+    matched_held = [{
+        "id": "fr-local",
+        "kind": "frontier",
+        "pool": "claude",
+        "holder": "11111111-1111-4111-8111-111111111111",
+        "state": "held",
+        "consumers": [f"srv_bigmac:{aid}"],
+        "target_server_id": "srv_bigmac",
+    }]
+    unres, err = ra.unreserved_frontier_consumers(local_paseo_rows, matched_held)
+    assert err is None
+    assert unres == []
+
+    # Does NOT match a different host's qualified consumer id:
+    other_host_held = [{**matched_held[0], "consumers": [f"srv_vps:{aid}"], "target_server_id": "srv_vps"}]
+    unres2, err2 = ra.unreserved_frontier_consumers(local_paseo_rows, other_host_held)
+    assert err2 is None
+    assert len(unres2 or []) == 1
+
+
+
 
 

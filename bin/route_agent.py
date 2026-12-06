@@ -2576,6 +2576,23 @@ def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None
         return paseo_agent_rows()
 
 
+def _tag_paseo_rows(rows: list[Any], server_id: str) -> list[Any]:
+    return [
+        {**item, "serverId": item.get("serverId") or server_id} if isinstance(item, dict) else item
+        for item in rows
+    ]
+
+
+def _local_paseo_server_id() -> str | None:
+    if _ledger.production_daemon_error() is not None:
+        return None
+    pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+    st_data, _ = _paseo_json(["status"], env_override=pin_env)
+    if isinstance(st_data, dict) and isinstance(st_data.get("serverId"), str) and st_data["serverId"].strip():
+        return st_data["serverId"].strip()
+    return None
+
+
 def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -> tuple[list[Any] | None, str]:
     """Read Paseo agent rows from a specific `server_id` (local if matching local daemon, else paired peer via
     `paseo host ls --json`). Pins production frontier ledger calls to the exact canonical `~/.paseo` daemon
@@ -2587,11 +2604,14 @@ def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -
     pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
     st_data, st_why = _paseo_json(["status"], env_override=pin_env)
     if isinstance(st_data, dict) and st_data.get("serverId") == server_id:
-        return (
+        local_rows, local_why = (
             _read_all_paseo_rows(bypass_memo=True)
             if include_archived
             else _read_live_paseo_rows(bypass_memo=True)
         )
+        if local_rows is None:
+            return None, local_why
+        return _tag_paseo_rows(local_rows, server_id), local_why
     hosts_data, hosts_why = _paseo_json(["host", "ls"], env_override=pin_env)
     if not isinstance(hosts_data, list):
         return None, f"cannot list paired Paseo hosts to verify target_server_id {server_id!r} ({hosts_why})"
@@ -2607,13 +2627,7 @@ def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -
     rows, why = _paseo_json(cmd, env_override=pin_env)
     if not isinstance(rows, list):
         return None, f"remote Paseo census on {server_id!r} failed ({why}; failing closed)"
-    tagged: list[Any] = []
-    for item in rows:
-        if isinstance(item, dict):
-            tagged.append({**item, "serverId": item.get("serverId") or server_id})
-        else:
-            tagged.append(item)
-    return tagged, "remote-paseo"
+    return _tag_paseo_rows(rows, server_id), "remote-paseo"
 
 
 def _validate_archived_and_status(row: dict[str, Any]) -> tuple[bool, str | None]:
@@ -3598,9 +3612,17 @@ def unreserved_frontier_consumers(
     live_frontier.sort(key=lambda t: t[0])
     used_slots: set[int] = set()
     pool_filter = reservation_peers(pool, quota) if pool else None
+    has_qualified_held = any(":" in c for _, cids in held_slots for c in cids)
+    resolved_local_sid: str | None = None
+    local_sid_checked = False
     out: list[dict[str, Any]] = []
     for aid, svc_name, item, labels, model in live_frontier:
-        row_srv = item.get("serverId") if isinstance(item.get("serverId"), str) else None
+        row_srv = item.get("serverId") if isinstance(item.get("serverId"), str) and item.get("serverId") else None
+        if row_srv is None and has_qualified_held:
+            if not local_sid_checked:
+                resolved_local_sid = _local_paseo_server_id()
+                local_sid_checked = True
+            row_srv = resolved_local_sid
 
         def _matches_consumer(cids: set[str], _aid: str = aid, _srv: str | None = row_srv) -> bool:
             if _aid in cids:

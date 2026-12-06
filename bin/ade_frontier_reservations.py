@@ -428,8 +428,6 @@ def read_state(path: Path | None = None, *, nats_backend: Any = None) -> tuple[l
         if rec is None:
             return [], {}
         rows, wm = _parse_ledger_payload(rec, "nats:ade.fleet.v1.frontier.ledger")
-        # Best-effort atomic mirror (0600) in a separate sibling file so local-mode ledgers are never clobbered.
-        _write_nats_mirror(canon, rows, wm)
         return rows, wm
     try:
         fd = os.open(canon, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
