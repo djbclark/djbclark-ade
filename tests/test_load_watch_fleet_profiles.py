@@ -438,39 +438,35 @@ def test_beacon_includes_generation_and_refuses_pageins_and_swapins(tmp_path: Pa
         assert received and received[0]["input"]["generation"] == 7
 
 
-def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: Path) -> None:
+def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: Path, monkeypatch) -> None:
     overlay = _write_overlay(tmp_path / "fleet.toml")
     fstate = tmp_path / "fleet-state"
-    # Start with mac interactive
-    _write_interactive_state(fstate, "mac", nats_seq=5, hlc_ms=1000)
+    lw_state = tmp_path / "lw-state"
+    lw_state.mkdir(parents=True, exist_ok=True)
+    # Start with mac headless (interactive_host = bigmac)
+    _write_interactive_state(fstate, "bigmac", nats_seq=6, hlc_ms=2000)
 
     lw = _load_lw()
-    prof_int = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, ram_mb=16384.0)
-    assert prof_int["interactive"] is True
-    # Flip mac to headless -> build power gate refuses headless Mac on battery without --max-agents
-    _write_interactive_state(fstate, "bigmac", nats_seq=6, hlc_ms=2000)
     prof_hl = lwf.resolve_profile(host_name="mac", overlay_path=overlay, fleet_state_dir=fstate, ram_mb=16384.0)
     assert prof_hl["interactive"] is False
-    w_ref, b_ref = lwf.evaluate_power_gate(prof_hl, {"on_ac_power": False, "battery_pct": 80})
-    assert w_ref == [] and b_ref == ["on_battery"]
 
-    # Verify fleet_beacon_tick computes real pageins_s / swapins_s deltas across ticks
+    # 1. Hermetic fleet_beacon_tick test: zero real paseo/pmset/cgroup/STATE_DIR side effects!
+    monkeypatch.setattr(lw, "STATE_DIR", lw_state)
+    monkeypatch.setattr(lw, "HOME", tmp_path)
+    monkeypatch.setattr(lw, "_list_live_agents_for_fleet", lambda: (1, []))
+    monkeypatch.setattr(lwf, "read_macos_power", lambda: {"on_ac_power": True, "battery_pct": 100})
+    monkeypatch.setattr(lwf, "read_linux_cgroup_memory", lambda _s="agents.slice": None)
+    monkeypatch.setattr(lwf, "read_provider_catalog_cached", lambda *_a, **_kw: {"providers_available": ["codex"], "provider_catalogs": {}})
     st: dict = {}
     snaps = iter([
         {"free_mb": 8000.0, "compress": 0, "pageins": 1000, "swapins": 10},
         {"free_mb": 8000.0, "compress": 0, "pageins": 110000, "swapins": 10010},
     ])
-    orig_vm = lw.vm_snapshot
-    orig_write = lwf.write_and_publish_beacon
     captured: list[dict] = []
-    try:
-        lw.vm_snapshot = lambda: next(snaps)
-        lwf.write_and_publish_beacon = lambda _sd, b, **kw: captured.append(b) or (True, "ok")
-        lw.fleet_beacon_tick(st, 1000.0, 2.0, 8, 0.0, prof_hl, True)
-        lw.fleet_beacon_tick(st, 1020.0, 2.0, 8, 0.0, prof_hl, True)
-    finally:
-        lw.vm_snapshot = orig_vm
-        lwf.write_and_publish_beacon = orig_write
+    monkeypatch.setattr(lw, "vm_snapshot", lambda: next(snaps))
+    monkeypatch.setattr(lwf, "write_and_publish_beacon", lambda _sd, b, **kw: captured.append(b) or (True, "ok"))
+    lw.fleet_beacon_tick(st, 1000.0, 2.0, 8, 0.0, prof_hl, True)
+    lw.fleet_beacon_tick(st, 1020.0, 2.0, 8, 0.0, prof_hl, True)
     assert len(captured) == 2
     assert captured[0]["pageins_s"] is None
     assert captured[1]["pageins_s"] == 5450.0
@@ -478,3 +474,48 @@ def test_admit_refreshes_profile_during_wait_and_enforces_build_power(tmp_path: 
     assert "pageins" in captured[1]["refused_reasons"]
     assert "swapins" in captured[1]["refused_reasons"]
     assert captured[1]["admit_workers_ok"] is False
+
+    # 2. Real admit test: headless Mac on battery refuses build admit (no --max-agents) with `on_battery`!
+    import argparse
+    monkeypatch.setenv("LW_STATE_DIR", str(lw_state))
+    monkeypatch.setenv("LW_HOST_NAME", "mac")
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_STATE_DIR", str(fstate))
+    monkeypatch.setattr(lw, "admit_reading", lambda _f, _p: (1.0, 8, 0.125))
+    monkeypatch.setattr(lw, "admit_memory", lambda *_a, **_kw: {
+        "churn": 0.0, "free_mb": 8000.0, "pageins_s": 0.0, "swapins_s": 0.0, "agents": None, "reserved": 0, "failed": [],
+    })
+    monkeypatch.setattr(lwf, "read_macos_power", lambda: {"on_ac_power": False, "battery_pct": 80})
+    admit_args = argparse.Namespace(
+        wait=0.0, max_per_core=None, max_mem_churn=None, min_free_mb=None,
+        max_pageins=4000.0, max_swapins=None, max_agents=0, boost_per_core=None,
+        boost_max_churn=None, no_reserve=True, supervise=False, refused_since=None, json=True,
+    )
+    rc_batt = lw._cmd_admit(admit_args)
+    assert rc_batt == 75
+
+    # 3. Real admit --wait test: starts headless (refused at 6.0/core), flips to interactive mid-wait ->
+    # next poll at 3.0/core is STILL refused because interactive limit is 2.5/core!
+    monkeypatch.setattr(lwf, "read_macos_power", lambda: {"on_ac_power": True, "battery_pct": 100})
+    loads = [(48.0, 8, 6.0), (24.0, 8, 3.0), (24.0, 8, 3.0)]
+    poll_seen = {"n": 0}
+
+    def fake_reading(_f, polls):
+        poll_seen["n"] = polls
+        if polls >= 1:
+            _write_interactive_state(fstate, "mac", nats_seq=7, hlc_ms=3000)
+        return loads[min(polls, len(loads) - 1)]
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(lw, "admit_reading", fake_reading)
+    monkeypatch.setattr(lw, "mono", lambda: clock["t"])
+    monkeypatch.setattr(lw, "nap", lambda s: clock.__setitem__("t", clock["t"] + max(s, 1.0)))
+    monkeypatch.setenv("LW_ADMIT_POLL_S", "1")
+    monkeypatch.setenv("LW_ADMIT_STAGGER_S", "0,0")
+    admit_wait_args = argparse.Namespace(
+        wait=2.0, max_per_core=None, max_mem_churn=None, min_free_mb=None,
+        max_pageins=4000.0, max_swapins=None, max_agents=0, boost_per_core=None,
+        boost_max_churn=None, no_reserve=True, supervise=False, refused_since=None, json=True,
+    )
+    rc_wait = lw._cmd_admit(admit_wait_args)
+    assert rc_wait == 75 and poll_seen["n"] >= 1

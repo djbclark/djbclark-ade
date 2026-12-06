@@ -1264,20 +1264,25 @@ def paseo_send(w, text):
     retries = 0 if _paseo_down else SEND_RETRIES
     started = time.monotonic()
     status = "failed"
+    resolved_host = None
     for attempt in range(retries + 1):
         host_args = []
         if w.get("server_id"):
-            target_host = _resolve_paseo_host_for_server_id(cli, str(w["server_id"]), env=env)
-            if target_host == "__MISSING__":
-                return "failed"
-            if target_host == "__TRANSIENT__":
-                if attempt >= retries or time.monotonic() - started + SEND_RETRY_PAUSE_S >= SEND_RETRY_BUDGET_S:
-                    _paseo_down = True
-                    break
-                time.sleep(SEND_RETRY_PAUSE_S)
-                continue
-            if target_host:
-                host_args = ["--host", target_host]
+            if resolved_host is None:
+                rem = max(1.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
+                target_host = _resolve_paseo_host_for_server_id(cli, str(w["server_id"]), env=env, timeout=min(5.0, rem))
+                if target_host == "__MISSING__":
+                    log(f"paseo_send: watcher server_id {w['server_id']!r} not found in local daemon or paired hosts")
+                    return "failed"
+                if target_host == "__TRANSIENT__":
+                    if attempt >= retries or time.monotonic() - started + SEND_RETRY_PAUSE_S >= SEND_RETRY_BUDGET_S:
+                        _paseo_down = True
+                        break
+                    time.sleep(SEND_RETRY_PAUSE_S)
+                    continue
+                resolved_host = target_host
+            if resolved_host:
+                host_args = ["--host", resolved_host]
         argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
@@ -2375,7 +2380,7 @@ def format_power_status(power, ncpu):
     return line
 
 
-def _resolve_paseo_host_for_server_id(cli, server_id, env=None):
+def _resolve_paseo_host_for_server_id(cli, server_id, env=None, timeout=5.0):
     """Resolve a paired Paseo host URL for `server_id`.
 
     Returns "" if local daemon, URL if paired remote, "__MISSING__" if both probes succeeded without a match,
@@ -2383,8 +2388,9 @@ def _resolve_paseo_host_for_server_id(cli, server_id, env=None):
     """
     status_ok = False
     hosts_ok = False
+    per_to = max(1.0, float(timeout))
     try:
-        st_r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=5, env=env, check=False)
+        st_r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
         if st_r.returncode == 0:
             st_d = json.loads(st_r.stdout or "{}")
             if isinstance(st_d, dict):
@@ -2394,7 +2400,7 @@ def _resolve_paseo_host_for_server_id(cli, server_id, env=None):
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     try:
-        hl_r = subprocess.run([cli, "host", "ls", "--json"], capture_output=True, text=True, timeout=5, env=env, check=False)
+        hl_r = subprocess.run([cli, "host", "ls", "--json"], capture_output=True, text=True, timeout=per_to, env=env, check=False)
         if hl_r.returncode == 0:
             rows = json.loads(hl_r.stdout or "[]")
             if isinstance(rows, list):
@@ -2444,36 +2450,40 @@ def resolve_active_profile(st=None, now_ts=None):
         return fallback
 
 
-def _active_frontier_agents():
-    """Best-effort compact list of live frontier agents on this daemon for cross-host census."""
-    out = []
+def _list_live_agents_for_fleet():
+    """Single Paseo agent listing reused for both `running_agents` and `active_frontier_agents`."""
     try:
         if _paseo_use_daemon():
-            rows = paseo_client.PaseoClient(timeout=10).list_agents(
+            rows = paseo_client.PaseoClient(timeout=5).list_agents(
                 include_background=True, include_archived=False, cli_rows=True, use_cache=True
             )
         else:
-            r = subprocess.run([paseo_cli(), *PASEO_LS], capture_output=True, text=True, timeout=10, env=paseo_env(), check=False)
-            rows = json.loads(r.stdout) if r.returncode == 0 else []
+            r = subprocess.run([paseo_cli(), *PASEO_LS], capture_output=True, text=True, timeout=5, env=paseo_env(), check=False)
+            rows = json.loads(r.stdout) if r.returncode == 0 else None
     except Exception:  # noqa: BLE001
-        return out
+        return None, []
     if not isinstance(rows, list):
-        return out
+        return None, []
+    running = 0
+    frontier = []
     for row in rows:
         if not isinstance(row, dict) or row.get("status") not in LIVE_AGENT_STATUSES:
             continue
+        running += 1
         labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
         if labels.get("ade.kind") == "frontier" or labels.get("ade.launch_claim"):
-            out.append({
+            frontier.append({
                 "agent_id": row.get("id"),
                 "provider": row.get("provider"),
                 "launch_claim": labels.get("ade.launch_claim"),
             })
-    return out
+    return running, frontier
 
 
 def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
-    """Write beacon.json (0600) and publish via persistent coord.sock IPC (never spawns sudo-secretspec)."""
+    """Write beacon.json (0600) and publish via persistent coord.sock IPC (never blocks sampling)."""
+    if not prof.get("active"):
+        return
     fm = fleet_mod()
     host_entry = prof.get("host_entry") or {}
     slice_name = host_entry.get("cgroup_slice") or "agents.slice"
@@ -2502,13 +2512,11 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
                     swapins_s = (cur_si - prev_si) / dt
     except ReadFailed:
         mem_avail = None
-    running = None
-    try:
-        running = count_agents()
-    except ReadFailed:
-        running = None
+    running, frontier_agents = _list_live_agents_for_fleet()
     reserved = reservations_active() if ADMIT_RESERVE_S > 0 else 0
-    catalog = fm.read_provider_catalog_cached(STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t)
+    catalog = fm.read_provider_catalog_cached(
+        STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t, non_blocking=True
+    )
     beacon = fm.build_beacon(
         profile=prof,
         load1=load1,
@@ -2520,7 +2528,7 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
         swapins_s=swapins_s,
         running_agents=running,
         reserved_agents=reserved,
-        active_frontier_agents=_active_frontier_agents(),
+        active_frontier_agents=frontier_agents,
         catalog=catalog,
         cgroup_mem=cgroup_mem,
         power=power,
@@ -2550,15 +2558,20 @@ def cmd_sample(a):
     try:
         fm = fleet_mod()
         if prev_t == 0 or gap >= fm.WAKE_GAP_S:
+            st["wake_at"] = t
             st["wake_clamp_until"] = max(float(st.get("wake_clamp_until", 0.0)), t + fm.WAKE_CLAMP_S)
             st["wake_needs_fresh"] = True
         if st.get("wake_needs_fresh"):
-            istate = fm.read_interactive_state()
-            if istate is not None and int(istate.get("nats_seq", 0)) > 0:
+            wake_at = float(st.get("wake_at", 0.0))
+            if fm.interactive_state_fresh_since(wake_at):
                 st["wake_needs_fresh"] = False
             elif t >= float(st.get("wake_clamp_until", 0.0)):
-                # Keep wake clamp active until fresh online state is confirmed.
-                st["wake_clamp_until"] = t + fm.WAKE_CLAMP_S
+                # Only extend clamp past 60 s if NATS coord daemon is actually enrolled/expected;
+                # non-NATS hosts and offline manual switches release after the 60 s floor.
+                if fm.discover_coord_sock() is not None:
+                    st["wake_clamp_until"] = t + fm.WAKE_CLAMP_S
+                else:
+                    st["wake_needs_fresh"] = False
     except Exception:  # noqa: BLE001
         pass
     prof = resolve_active_profile(st=st, now_ts=t)
@@ -2755,10 +2768,11 @@ def cmd_sample(a):
                 operator_notice(st, t, key, msg)
     elif not hot:
         st.pop("loose_logged", None)
-    try:
-        fleet_beacon_tick(st, t, load1, ncpu, churn, prof, a.dry_run)
-    except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
-        log(f"fleet beacon error: {e!r}")
+    if prof.get("active"):
+        try:
+            fleet_beacon_tick(st, t, load1, ncpu, churn, prof, a.dry_run)
+        except Exception as e:  # noqa: BLE001 - beacon write must never stop load sampling
+            log(f"fleet beacon error: {e!r}")
     save_state(st)
     return 0
 

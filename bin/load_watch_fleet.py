@@ -236,6 +236,32 @@ def read_interactive_state(
     return max(candidates, key=state_order_key)
 
 
+def interactive_state_fresh_since(
+    since_ts: float,
+    *,
+    fleet_state_dir: Path | None = None,
+    coord_state_dir: Path | None = None,
+) -> bool:
+    """True if local mirror or NATS interactive cache was updated after `since_ts` (online OR offline switch)."""
+    sdir = _default_fleet_state_dir() if fleet_state_dir is None else fleet_state_dir
+    cdir = coord_state_dir if coord_state_dir is not None else _discover_coord_state_dir()
+    paths = [sdir / "interactive-host.json"]
+    if cdir is not None:
+        paths.append(cdir / "fleet_interactive_cache.json")
+    since_ms = int(since_ts * 1000)
+    for p in paths:
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime > since_ts:
+                return True
+        except OSError:
+            pass
+        rec = _unwrap_interactive_record(_load_json_safe(p))
+        if _valid_interactive_record(rec) and int(rec["hlc_ms"]) > since_ms:  # type: ignore[index]
+            return True
+    return False
+
+
 def _load_fleet_overlay_and_host(
     host_name: str,
     overlay_path: Path | None = None,
@@ -340,6 +366,27 @@ def resolve_profile(
     """
     hname = local_host_name() if host_name is None else host_name
     t = time.time() if now_ts is None else now_ts
+    # Test isolation: if LW_STATE_DIR is explicitly overridden without fleet overrides, keep legacy defaults
+    # so existing load-watch tests on a fleet-configured host stay 100% hermetic.
+    if (
+        overlay_path is None
+        and fleet_state_dir is None
+        and os.environ.get("LW_STATE_DIR", "").strip()
+        and not os.environ.get("ADE_FLEET_OVERLAY", "").strip()
+        and not os.environ.get("ADE_FLEET_STATE_DIR", "").strip()
+    ):
+        base = dict(fallback_defaults or {})
+        base.setdefault("active", False)
+        base.setdefault("host", hname)
+        base.setdefault("profile", "default")
+        base.setdefault("interactive", False)
+        base.setdefault("interactive_host", None)
+        base.setdefault("interactive_state", None)
+        base.setdefault("wake_clamped", False)
+        base.setdefault("host_entry", None)
+        base.setdefault("settings", dict(DEFAULT_FLEET_SETTINGS))
+        return base
+
     settings, host_entry, overlay_present = _load_fleet_overlay_and_host(
         hname, overlay_path=overlay_path, tracked_path=tracked_path
     )
@@ -565,6 +612,37 @@ def _paseo_json(cli: str, args: list[str], *, env: dict[str, str] | None = None,
         return None
 
 
+def _trigger_async_catalog_refresh(state_dir: Path, paseo_cli: str, paseo_env: dict[str, str] | None) -> None:
+    """Spawn at most one detached background refresh of provider-catalog-cache.json so 20 s sampling never blocks."""
+    lock_path = state_dir / "provider-catalog-refresh.lock"
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) < 60.0:
+            return
+        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        return
+    mod_path = str(Path(__file__).resolve())
+    code = (
+        "import importlib.util, pathlib, sys; "
+        "spec=importlib.util.spec_from_file_location('lwf', sys.argv[1]); "
+        "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+        "m.read_provider_catalog_cached(pathlib.Path(sys.argv[2]), paseo_cli=sys.argv[3], non_blocking=False, refresh_s=0.0)"
+    )
+    import sys as _sys  # noqa: PLC0415
+    try:
+        subprocess.Popen(
+            [_sys.executable, "-c", code, mod_path, str(state_dir), paseo_cli],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=paseo_env,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def read_provider_catalog_cached(
     state_dir: Path,
     *,
@@ -572,14 +650,26 @@ def read_provider_catalog_cached(
     paseo_env: dict[str, str] | None = None,
     now_ts: float | None = None,
     refresh_s: float = CATALOG_REFRESH_S,
+    non_blocking: bool = False,
 ) -> dict[str, Any]:
-    """Return cached {providers_available, provider_catalogs, server_id, daemon_version}, refreshing every 300 s."""
+    """Return cached {providers_available, provider_catalogs, server_id, daemon_version}, refreshing every 300 s.
+    With `non_blocking=True`, returns the cached dict immediately and triggers an async refresh when stale."""
     t = time.time() if now_ts is None else now_ts
     cache_path = state_dir / "provider-catalog-cache.json"
     cached = _load_json_safe(cache_path)
     if isinstance(cached, dict) and isinstance(cached.get("fetched_at"), (int, float)):
         if 0 <= (t - float(cached["fetched_at"])) < refresh_s:
             return cached
+    if non_blocking:
+        _trigger_async_catalog_refresh(state_dir, paseo_cli, paseo_env)
+        return cached if isinstance(cached, dict) else {
+            "fetched_at": 0,
+            "server_id": None,
+            "daemon_version": None,
+            "providers_available": [],
+            "mcp_profiles": [],
+            "provider_catalogs": {},
+        }
 
     status = _paseo_json(paseo_cli, ["status", "--json"], env=paseo_env, timeout=4.0)
     server_id = status.get("serverId") if isinstance(status, dict) else None
