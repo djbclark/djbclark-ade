@@ -2152,7 +2152,7 @@ def ssh_key_use_scrub(ck: Checker, cmd: str):
     return " ".join(shlex.quote(w) for w in [head] + out + pieces)
 
 
-def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
+def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True):
     """Patch headers, then every literal word (cheap), then the glob words without `**` (a bounded walk, then their
     pattern), then those with `**` (the costly ones), each glob word within WORD_S under a shared FIRST_PASS_S cap;
     last, set-aside words are retried: pattern-only first, then a real walk with remaining budget when the pattern
@@ -2167,7 +2167,7 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True):
     is three commands to Bash), and their headers are checked as well. Only a genuine patch payload (a non-shell tool
     such as Codex `apply_patch`) has its patch regions left out of the shell words, so a patch body that mentions
     `.env` passes there."""
-    if shell_tool:
+    if shell_tool and ssh_use:
         scrubbed = ssh_key_use_scrub(ck, cmd)   # ssh key USE (issue #1305), not a read: see the comment above it
         if scrubbed is not None:
             cmd = scrubbed
@@ -2308,7 +2308,7 @@ def check(payload: dict, policy: Policy):
     elif isinstance(cmd, list):
         parts = [p for p in cmd if isinstance(p, str)]
     for part in parts:
-        found = check_command(ck, part, shell_tool=not patch_payload(tool, part))
+        found = check_command(ck, part, shell_tool=not patch_payload(tool, part), ssh_use=isinstance(cmd, str))
         if found:
             return (tool,) + found
     for s in strings({k: v for k, v in ti.items() if k != "command"}):

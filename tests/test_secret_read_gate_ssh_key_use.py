@@ -433,3 +433,20 @@ def test_strict_words_refuses_everything_it_cannot_prove_plain():
         assert hook.strict_words(bad, True) is None, bad
     assert hook.strict_words("a $HOME b", False) is None   # inside rsync -e the text is not shell-expanded again
     assert hook.strict_words("a $HOME/x b", True) == ["a", os.path.expanduser("~") + "/x", "b"]
+
+
+def rc_list(box, argv, tool="Bash"):
+    payload = json.dumps({"tool_name": tool, "tool_input": {"command": argv}, "cwd": str(box["proj"])})
+    r = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True, env=box["env"],
+                       cwd=str(box["proj"]), timeout=30)
+    return r.returncode
+
+
+@pytest.mark.parametrize("tool", ["Bash", "shell", "exec_command"])
+def test_a_list_command_never_gets_the_exception(box, tool):
+    # adversary 2026-12-05: an element is data for the program in another element (`eval cat -- $1` read the key)
+    assert rc_list(box, ["sh", "-c", "eval cat -- $1", "x", "ssh -i ~/.ssh/k h"], tool) == 2
+    assert rc_list(box, ["ssh", "-i", "~/.ssh/k", "h"], tool) == 2
+    assert rc_list(box, ["ssh -i ~/.ssh/k h"], tool) == 2
+    assert rc_list(box, ["bash", "-lc", "ssh -i ~/.ssh/k h"], tool) == 2
+    assert rc_list(box, ["ssh", "h", "true"], tool) == 0

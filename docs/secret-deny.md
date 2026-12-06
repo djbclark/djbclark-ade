@@ -247,7 +247,9 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
       the only redirections allowed are the bare `>/dev/null`, `2>/dev/null`,
       `2>&1` and `&>/dev/null`. The program is `ssh`, `scp`, `sftp` or `rsync` (bare or under `/bin`, `/usr/bin`,
       `/opt/homebrew/bin`, `/usr/local/bin`). A command the parser cannot read, or reads in two ways, is refused.
-    Only the Bash check has the exception; Read, Edit, Write and Grep on a key path stay blocked. The route is a speed
+    Only a `command` that is one string has the exception: a list `command` (Codex `shell` / `exec_command`) is checked
+    element by element and never gets it, because an element can be data for a program in another element
+    (`["sh","-c","eval cat -- $1","x","ssh -i ~/.ssh/k h"]` read a key; adversary, 2026-12-05). Read, Edit, Write and Grep on a key path stay blocked. The route is a speed
     bump like the rest of C1: ssh runs as the operator and can still do whatever its allowed options permit, and the
     exception inherits C1's gaps (for example `scp -i KEY localhost:.ssh/k /tmp/copy` reads a key through a remote path
     that names no `~/.ssh` word; the adversary review of 2026-12-05 found this and the zsh forms above, and reported them
