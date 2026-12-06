@@ -272,7 +272,9 @@ Paseo worker (a conflict no resolver knows). The merge itself is never the worke
 in flight would each be stale when the other merged):
 
 ***a.*** *Select.* From `ade-merge-ready --json`, class `conflicting`, and only a PR that is: same repository (not a fork head),
-authored by `djbclark` and pushed by that account, not a draft, not the child of an open parent (a stacked child is the job of
+authored by `djbclark` and pushed by that account, not a draft, **whose base branch is the repository's default branch** (a PR
+into any other base is reported, never rebased: replaying its commits onto the default branch would put history in its head
+that its base does not contain), not the child of an open parent (a stacked child is the job of
 `ade-merge-ready stack-rebase`, which this reuses), and not carrying a `rebase=skip` label. Everything else is reported, never
 touched. Dry run by default; `--yes` acts.
 
@@ -280,10 +282,13 @@ touched. Dry run by default; `--yes` acts.
 claim guard would refuse the push anyway. A branch with **no** claim at all is the usual case until the `ade-claim` plugin is
 installed, so absence is not permission: the worker also skips a PR whose head commit is younger than 60 minutes, or whose
 head branch is checked out in a worktree of a live Paseo agent (`paseo ls`, cwd or workspace). If the claim is expired or
-released, or the author is provably gone, create a fresh claimed worktree at the PR head with `bin/ade-new-worktree`
-(AGENTS.md order 9; never the shared checkout).
+released, or the author is provably gone, create a fresh claimed worktree at the PR head (AGENTS.md order 9; never the shared
+checkout). `bin/ade-new-worktree` cannot do that today: it makes a new branch from the default branch and refuses an existing
+one. The build adds `--at origin/<head-branch>` (fetch, then `git worktree add -b rebase-<head-branch> PATH origin/<head-branch>`,
+claim as before; the push in step f then names the PR's branch explicitly).
 
-***c.*** *Rebase.* `git fetch`, `git rebase origin/<base>` (the base from the remote's own HEAD, not typed). On conflicts, apply
+***c.*** *Rebase.* `git fetch`, `git rebase origin/<base>` (the PR's base, which step a required to be the default branch, read from the remote's own HEAD and
+not typed). On conflicts, apply
 the **mechanical resolvers**, a short allowlist whose result is a pure function of the two sides: a generated file is rebuilt
 (`bin/ade-queue build` for `docs/queue.md`, `bin/changelog-fold` never needed because fragments do not conflict); both sides'
 added rows in an additive table are kept (AGENTS.md "Read before acting"); a conflict in `changelog.d/` fragments of other
@@ -364,7 +369,11 @@ useful half of beads' `ready`, computed from stores we already have and run by u
 ***b.*** the claim registry, `ade_claims.list_claims("active")`: which files are being written now, and by whom;
 
 ***c.*** optionally the state of an item's dependencies: a `deps` entry names a queue item (`carried:121`) or a slice
-(`slice:queue-split`); an item is done when its fragment moved to `done/` or `closed/`, a slice when its claim is `merged`;
+(`slice:queue-split`); an item ref is blocked while a fragment `<section>/<id>-*` still exists in the named section and
+satisfied when it does not: the reader never looks in `done/` or `closed/` for it, because numbers repeat across sections (a
+Done 1 never satisfies a dependency on Carried 1). `bin/ade-queue validate` accepts a ref only to an id that exists in some
+section, so a typo is refused and a moved prerequisite does not invalidate its dependents. A slice ref is satisfied when the
+claim with that (lead, slice) is `merged`;
 
 ***d.*** optionally open PRs (one `gh` GraphQL call, budgeted under rule 26 of [dispatch-footer.md](dispatch-footer.md)) to show which item a PR already
 carries.
@@ -425,7 +434,10 @@ the window and does not close it. This is stated in the build's PR.
 sandbox").
 
 ***c.*** *Over-claiming.* A lead that declares `docs/**` blocks every other docs slice. The overlap report names the pair so the
-glob is narrowed; the 72 h claim expiry bounds a forgotten claim.
+glob is narrowed. The 72 h expiry bounds a forgotten claim only for claims that have one: a claim made with `--ttl 0`, one
+written before 2026-11-06 and an enrolled coordination claim (`create_claim` clears `expires_at` for it) never expire. Their
+recovery is the owner's or lead's `ade_claims.py release ID` (`ade-git-guard claim ls` lists them), which the `files` check
+names in its refusal message.
 
 ***d.*** *The rebase worker's blind spot.* A rebase that merges cleanly can still be semantically wrong (the CodeCRDT 5-10%
 figure in the coordination article). The re-review on the new head and the tests are the net; a queue would add a third.
