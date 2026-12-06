@@ -247,8 +247,8 @@ open). The manifest entry of a slice records `pr: N` once that PR is opened (`bi
 the entry already holds a different `pr` or when it cannot find exactly one entry; the lead may write it by hand). The slice is done only when `gh pr view N` reads state
 `MERGED`, `baseRefName` equal to the repository's default branch (read from the remote's own HEAD, not typed), and
 `headRepository` this repository (not a fork); one call per unresolved dependency, under the API budget of rule 26.
-**No `pr` recorded means not done** (fail closed): a slice started without `ade-new-worktree` or whose PR was never recorded
-stays blocked, and `bin/ade-ready` reports it as `unrecorded` so the gap is visible and the lead can record the number. An entry
+**No `pr` recorded means not done** (fail closed): a slice whose worktree claim carries no `manifest` and `slice` (for example a Paseo `--new-workspace worktree`) or whose PR was never
+recorded stays blocked, and `bin/ade-ready` reports it as `unrecorded` so the gap is visible and the lead can record the number. An entry
 may instead carry `status: done`, a manual override the lead writes when it has verified the landing another way.
 There is **no cache**: nothing stores "merged" in the manifest, because a stored value would be trusted past the checks above
 (`merge-now` merges a stacked PR into its open parent as readily as into the default branch), so every dependency check reads
@@ -512,8 +512,10 @@ answer it in its own description.
 | 6 | **Item 148 wording.** Carried 148 placed `bin/ade-ready` after the re-measurement and the rebase worker; this document builds it after items 1 and 2. | settled here: 148 reworded in this PR |
 | 7 | **Release command syntax.** The CLI form is `release --id ID`. | settled here: section VIII.2.c |
 | 8 | **Which copy of a manifest.** A successor lead copies the manifest under its own agent id with `manifest` unchanged, so several copies share one id and a writer (`ade-new-worktree`, `ade-pr-open`) can update one and the reader find another. The reader should merge every copy with that id and repository; writers take a lock beside the file and replace it atomically (temp file plus rename). | item 2 PR |
-| 9 | **A slice started outside `ade-new-worktree`.** `ade_claims.py new --manifest --slice` or a Paseo `--new-workspace worktree` records no `branch`, so `ade-pr-open` cannot find the entry to write `pr` into. Either require `ade-new-worktree` for every slice of a manifest, or let `ade_claims new --manifest --slice` record the branch too; until then `bin/ade-ready` lists the entry as `unrecorded`. | item 2 PR (and item 4 for the report) |
+| 9 | **A slice started outside `ade-new-worktree`.** A Paseo `--new-workspace worktree` records no claim with `manifest` and `slice`, so `bin/ade-pr-open` cannot find the entry to write `pr` into. Either require `ade-new-worktree` (or `ade_claims.py new --manifest --slice`) for every slice of a manifest, or accept the lead writing `pr` by hand; until then `bin/ade-ready` lists the entry as `unrecorded`. The manifest's `branch` field has no reader in this design: drop it or name one (display in `bin/ade-ready`). | item 2 PR (and item 4 for the report) |
 | 10 | **Test list and step 2 list.** Added in IV.7 and the VII table by the fifth round's fix; the build PR confirms each test exists. | item 2 PR |
+| 11 | **Duplicate manifest copies and `ade-pr-open`.** After a self-handoff a lookup by (`manifest`, `slice`) finds the predecessor's copy and the successor's, so "exactly one entry" refuses every later PR. Count matches per file; write the entry in every copy with the same `manifest` id and repository when no copy holds a different `pr`; refuse only when two entries in one file match or the copies disagree. | item 2 PR |
+| 12 | **Which claim `ade-pr-open` reads.** Claims expire after 72 h and a worktree can hold a later claim without `manifest`/`slice` (a re-claim, a rebase worker's). Read the newest claim on the worktree path that carries both fields, whatever its state or expiry; none found means write nothing and say so. | item 2 PR |
 
 ## X. Sources
 
