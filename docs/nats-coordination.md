@@ -568,3 +568,32 @@ remain separate. No live-agent test or provider opening was performed here.
 The plugin minimum is >=0.16.0-beta.2, the audited compatible prerelease, rather
 than a stable-only minimum that might reject the running beta. This is a lower
 compatibility bound, not a software version pin or permission to upgrade/restart.
+
+## Disjoint fleet streams and daemon-only runtime IPC (`ade.fleet.v1.*`)
+
+Fleet health beacons, manual interactive-host state, and the shared frontier reservation
+ledger live on two dedicated streams under the disjoint `ade.fleet.v1.*` namespace so they
+never enter `ADE_COORD_V1` (`ade.v1.>`):
+
+- `ADE_FLEET_HEALTH_V1`: subjects `ade.fleet.v1.health.>`, `retention: "limits"`, `discard: "old"`,
+  `max_msgs_per_subject: 1`, `max_age: 5m`, `max_bytes: 4 MiB` (beacons capped at `32 KiB`).
+- `ADE_FLEET_STATE_V1`: subjects `ade.fleet.v1.interactive` and `ade.fleet.v1.frontier.ledger`,
+  `retention: "limits"`, `discard: "old"`, `max_msgs_per_subject: 64`, `max_age: 0`,
+  `max_bytes: 4 MiB` (each state payload capped at `24 KiB`, so `2 * 64 * 24 KiB = 3 MiB < 4 MiB`
+  and one key's history can never evict another key's latest record).
+
+Commands (`bin/ade-coord` accepts two-word admin commands and three-word fleet runtime commands):
+
+| Command | Transport | Request JSON | Result / Failure Contract |
+| --- | --- | --- | --- |
+| `broker provision-fleet` | Direct audited CLI only (refused on `coord.sock`) | `{"confirm": "ADE_FLEET_V1"}` | Creates missing fleet streams or validates existing specs (`{"streams": [...], "implicit": false}`). Rejects any other `confirm` with `INVALID`. |
+| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates both streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
+| `fleet health publish` | Persistent `coord.sock` only (never spawns `sudo-secretspec`) | `{"host": "<host>", "beacon": {...}, "generation": N}` | Publishes to `ade.fleet.v1.health.<host>` and updates `fleet_beacons.json` (`0600`); returns `{"ok": true, "host", "seq"}`. |
+| `fleet health list` | Persistent `coord.sock` only | `{"generation": N}` | Reads latest per-host beacons, updates `fleet_beacons.json` (`0600`), and returns `{"beacons": {...}, "updated_at"}`. |
+| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
+| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
+
+All fleet runtime commands validate `generation` without loading the role registry, reject
+credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`
+(never falling back to spawning `sudo-secretspec`). The daemon heartbeat asynchronously
+refreshes `fleet_beacons.json` and `fleet_interactive_cache.json` (`0600`) in `state_dir`.
