@@ -1,0 +1,210 @@
+"""Tests for Phase 1B-3a remote guards, ade-remote-worktree, ade-remote-sync, wait-file, and remote --lead-ack."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_send_guard as sg  # noqa: E402
+
+
+def _load_script(name: str):
+    path = BIN / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_remote_send_guard_refuses_archived_and_fail_closes_on_error(tmp_path: Path) -> None:
+    aid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    fake_paseo = tmp_path / "paseo"
+    fake_paseo.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "--host" in args and "down:7263" in args:
+    sys.exit(1)
+if "--host" in args and "live:7263" in args and "inspect" in args:
+    print(json.dumps({{"Id": "{aid}", "Archived": False, "Status": "idle"}}))
+    sys.exit(0)
+if "--host" in args and "arch:7263" in args and "inspect" in args:
+    print(json.dumps({{"Id": "{aid}", "Archived": True, "Status": "idle"}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_paseo, 0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"}
+
+    # Live remote agent passes
+    d_live = sg.guard(aid, paseo=str(fake_paseo), env=env, remote_host="live:7263")
+    assert d_live.action == sg.PASS
+
+    # Archived remote agent is REFUSED fail-closed
+    d_arch = sg.guard(aid, paseo=str(fake_paseo), env=env, remote_host="arch:7263")
+    assert d_arch.action == sg.REFUSE
+    assert "archived" in d_arch.reason.lower()
+
+    # Unreachable remote daemon is REFUSED fail-closed (ls-02)
+    d_down = sg.guard(aid, paseo=str(fake_paseo), env=env, remote_host="down:7263")
+    assert d_down.action == sg.REFUSE
+    assert "fail-closed" in d_down.reason.lower()
+
+    # Explicit operator override allows the archived remote target
+    d_allow = sg.guard(aid, paseo=str(fake_paseo), env={**env, sg.ALLOW_ENV: aid}, remote_host="arch:7263")
+    assert d_allow.action == sg.PASS
+
+
+def test_ade_remote_worktree_provisions_and_disambiguates_branch_collision(tmp_path: Path) -> None:
+    rw = _load_script("ade-remote-worktree")
+    # Create a local bare origin repo with one commit + an existing branch "slice-a"
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "init"], check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/master"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/slice-a"], check=True)
+
+    # Reject untrusted remote URL by default
+    assert rw.is_trusted_remote_url("https://github.com/djbclark/djbclark-ade.git") is True
+    assert rw.is_trusted_remote_url("https://github.com/frdminc/handqa.git") is True
+    assert rw.is_trusted_remote_url("https://forgejo.mit.edu/djbclark/sipb-tool.git") is True
+    assert rw.is_trusted_remote_url("https://github.com/evil/repo.git") is False
+
+    src_dir = tmp_path / "remote-src"
+    res = rw.provision_remote_worktree(
+        repo_name="demo",
+        origin_url=str(bare),
+        slice_name="slice-a",
+        base_sha=base_sha,
+        src_dir=src_dir,
+        allow_any_origin=True,
+        register_claim=False,
+        host_tag="vps-hub",
+    )
+    # Because origin already has refs/heads/slice-a, branch MUST be disambiguated!
+    assert res["branch"].startswith("slice-a-vps-hub-")
+    assert Path(res["worktree_path"]).is_dir()
+    got_sha = subprocess.check_output(["git", "-C", res["worktree_path"], "rev-parse", "HEAD"], text=True).strip()
+    assert got_sha == base_sha
+
+
+def test_ade_remote_sync_and_wait_file_and_remote_lead_ack(tmp_path: Path) -> None:
+    remote_dir = tmp_path / "remote"
+    local_dir = tmp_path / "local"
+    remote_dir.mkdir()
+    local_dir.mkdir()
+
+    r_rep = remote_dir / "slice-report.md"
+    r_done = remote_dir / "slice-report.md.done"
+    l_rep = local_dir / "slice-report.md"
+    l_done = local_dir / "slice-report.md.done"
+    l_rep.write_text("STATUS: working\n", encoding="utf-8")
+
+    worker_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    sidecar = local_dir / "slice-report.md.done.remote.json"
+    sidecar.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "transport": "local",
+            "host": "vps-hub",
+            "server_id": "srv_remote",
+            "agent_id": worker_id,
+            "remote_report_path": str(r_rep),
+            "remote_done_path": str(r_done),
+            "local_report_path": str(l_rep),
+            "local_done_path": str(l_done),
+        }),
+        encoding="utf-8",
+    )
+
+    # Not done yet -> --once returns 3
+    r_pend = subprocess.run(
+        [sys.executable, str(BIN / "ade-remote-sync"), "--sidecar", str(sidecar), "--once"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pend.returncode == 3
+
+    # Remote worker writes full report and done marker -> wait-file syncs via .remote.json!
+    r_rep.write_text("# Report\n\nDONE\n", encoding="utf-8")
+    r_done.write_text("DONE\n", encoding="utf-8")
+    wf = subprocess.run(
+        [str(BIN / "wait-file"), "--timeout", "10", str(l_done)],
+        capture_output=True, text=True, check=False,
+    )
+    assert wf.returncode == 0, wf.stderr
+    assert l_rep.read_text(encoding="utf-8") == "# Report\n\nDONE\n"
+    assert l_done.exists()
+
+    # Now test completion-notice --lead-ack against the remote sidecar:
+    # must resolve srv_remote via `paseo host ls --json`, send ack with --host, and mirror <remote_done>.ack!
+    calls_log = tmp_path / "paseo-calls.jsonl"
+    fake_paseo = tmp_path / "fake-paseo"
+    fake_paseo.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:2] == ["status", "--json"]:
+    print(json.dumps({{"serverId": "srv_local"}}))
+elif args[:3] == ["host", "ls", "--json"]:
+    print(json.dumps([{{"serverId": "srv_remote", "targetDescription": "wss://vps-hub.ts.net:7263"}}]))
+elif "inspect" in args:
+    print(json.dumps({{"Id": {worker_id!r}, "Status": "idle", "Archived": False}}))
+elif "send" in args:
+    print(json.dumps({{"status": "completed"}}))
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_paseo, 0o755)
+
+    cn = subprocess.run(
+        [
+            sys.executable,
+            str(BIN / "completion-notice"),
+            "--lead-ack",
+            "--worker",
+            worker_id,
+            "--msg-id",
+            "m-remote-1",
+            "--done",
+            str(l_done),
+            "--paseo",
+            str(fake_paseo),
+            "--no-wait-post-ack",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cn.returncode == 0, f"stdout={cn.stdout} stderr={cn.stderr}"
+    res = json.loads(cn.stdout)
+    assert res["status"] == "acked"
+    assert "disk" in res["routes"]
+    assert "remote_disk" in res["routes"]
+    assert "prompt" in res["routes"]
+    assert res["remote_host"] == "wss://vps-hub.ts.net:7263"
+    assert Path(f"{l_done}.ack").exists()
+    assert Path(f"{r_done}.ack").exists()
+    logged = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any("--host" in c and "wss://vps-hub.ts.net:7263" in c and "send" in c for c in logged)
