@@ -25,6 +25,7 @@ import ctypes
 import errno
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -487,8 +488,9 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
             "cannot safely recover complete revocation baseline",
             EXIT_FAIL,
         )
-    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke", "superseded_min_iat"}
+    allowed_acct_keys = {"last_iat", "revocations", "pending_revoke", "superseded_tombstone"}
     required_pend_keys = {"user_pub", "out_jwt_path", "jwt", "iat", "revoked_at"}
+    required_tomb_keys = {"min_iat", "required_revocations_sha256", "required_revocation_count"}
     for acct_pub, acct_val in parsed["accounts"].items():
         if not isinstance(acct_val, dict):
             raise CredsError(f"malformed account entry in state file: {acct_pub}", EXIT_FAIL)
@@ -508,10 +510,19 @@ def _load_state_locked(parent_fd: int, state_name: str) -> dict[str, Any]:
         for r_pub, r_ts in revs.items():
             if not isinstance(r_pub, str) or type(r_ts) is not int or r_ts <= 0:
                 raise CredsError(f"malformed revocation entry in account state for {acct_pub}", EXIT_FAIL)
-        if "superseded_min_iat" in acct_val:
-            s_iat = acct_val["superseded_min_iat"]
-            if type(s_iat) is not int or s_iat <= 0:
-                raise CredsError(f"malformed superseded_min_iat for account {acct_pub}", EXIT_FAIL)
+        if "superseded_tombstone" in acct_val:
+            tomb = acct_val["superseded_tombstone"]
+            if (
+                not isinstance(tomb, dict)
+                or set(tomb) != required_tomb_keys
+                or type(tomb["min_iat"]) is not int
+                or tomb["min_iat"] <= 0
+                or not isinstance(tomb["required_revocations_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", tomb["required_revocations_sha256"])
+                or type(tomb["required_revocation_count"]) is not int
+                or tomb["required_revocation_count"] < 1
+            ):
+                raise CredsError(f"malformed superseded_tombstone for account {acct_pub}", EXIT_FAIL)
         if "pending_revoke" in acct_val:
             pend = acct_val["pending_revoke"]
             if not isinstance(pend, dict) or set(pend) != required_pend_keys:
@@ -736,7 +747,7 @@ def cmd_mint(a: argparse.Namespace) -> dict[str, Any]:
                 bool(existing.get("revocation_pending"))
                 or (
                     isinstance(acct_rec, dict)
-                    and (isinstance(acct_rec.get("pending_revoke"), dict) or "superseded_min_iat" in acct_rec)
+                    and (isinstance(acct_rec.get("pending_revoke"), dict) or "superseded_tombstone" in acct_rec)
                 )
             )
             if has_pending_rev:
@@ -1063,12 +1074,20 @@ def cmd_revoke(a: argparse.Namespace) -> dict[str, Any]:
                 try:
                     encoded_rebased = _prune_and_encode_state(state)
                 except CredsError:
-                    # Drop the obsolete multi-KB pending_revoke JWT and persist compact tombstone.
+                    # Drop the obsolete multi-KB pending_revoke JWT and persist a compact 256-bit
+                    # cryptographic tombstone binding BOTH the version floor AND the exact verified
+                    # superseding revocation map digest so history can never regress.
                     tombstone_iat = max(int(prev_acct_entry["last_iat"]), int(vres["iat"]))
+                    rev_canon = json.dumps(vres["all_revocations"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    rev_sha = hashlib.sha256(rev_canon).hexdigest()
                     state["accounts"][acct_pub_v] = {
                         "last_iat": tombstone_iat,
                         "revocations": prev_acct_entry["revocations"],
-                        "superseded_min_iat": tombstone_iat,
+                        "superseded_tombstone": {
+                            "min_iat": tombstone_iat,
+                            "required_revocations_sha256": rev_sha,
+                            "required_revocation_count": len(vres["all_revocations"]),
+                        },
                     }
                     _write_in_dir_fd(
                         state_dir_fd,

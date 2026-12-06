@@ -465,10 +465,15 @@ def test_policy_refusals_ttl_cap_verify_strictness_and_symlinks(tmp_path: Path) 
                 "    bearer_token: false, allowed_connection_types: ['WEBSOCKET'],"
                 f"    issuer_account: {json.dumps(init['cloud_account_pub'])},"
                 "    type: 'user', version: 2, ...extra }"
-                f"}}, {json.dumps(signing_seed)}, 'account');"
+                "}, process.env.TEST_SIGN_SEED, 'account');"
                 "process.stdout.write(res.jwt);"
             )
-            bad_jwt = subprocess.check_output([node, "--input-type=module", "-e", code], cwd=str(REPO), text=True)
+            bad_jwt = subprocess.check_output(
+                [node, "--input-type=module", "-e", code],
+                cwd=str(REPO),
+                env={**os.environ, "TEST_SIGN_SEED": signing_seed},
+                text=True,
+            )
             jwt_file = tmp_path / f"bad_{desc}.jwt"
             jwt_file.write_text(bad_jwt, encoding="utf-8")
             r_bad = _run(
@@ -773,10 +778,17 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
             "import { encodeJwt } from './lib/ade-cloud/nkeys.js';"
             f"const c1 = {json.dumps(older_input_claims)};"
             f"const c2 = {json.dumps(newer_pend_claims)};"
-            f"const seed = {json.dumps(op_seed)};"
+            "const seed = process.env.TEST_OP_SEED;"
             "process.stdout.write(JSON.stringify({j1: encodeJwt(c1, seed, 'operator').jwt, j2: encodeJwt(c2, seed, 'operator').jwt}));"
         )
-        signed_pair = json.loads(subprocess.check_output([node, "--input-type=module", "-e", sign_js], cwd=str(REPO), text=True))
+        signed_pair = json.loads(
+            subprocess.check_output(
+                [node, "--input-type=module", "-e", sign_js],
+                cwd=str(REPO),
+                env={**os.environ, "TEST_OP_SEED": op_seed},
+                text=True,
+            )
+        )
         older_jwt_f = tmp_path / "older_input_policy.jwt"
         older_jwt_f.write_text(signed_pair["j1"] + "\n", encoding="utf-8")
         pol_out = tmp_path / "rebased_policy.jwt"
@@ -811,6 +823,129 @@ def test_legacy_state_fail_closed_pending_recovery_and_size_bound(tmp_path: Path
         merged_c = _decode_jwt_claims(pol_out.read_text(encoding="utf-8"))
         assert merged_c["nats"]["limits"]["conn"] == 16, "newer pending policy must not be rolled back to older input policy"
         assert u_pr in merged_c["nats"]["revocations"] and u_iso in merged_c["nats"]["revocations"]
+
+        # Equal-iat, equal-revocation claims with conflicting policy MUST be refused even on the no-rebase path!
+        eq_a = json.loads(json.dumps(newer_pend_claims))
+        eq_b = json.loads(json.dumps(newer_pend_claims))
+        eq_b["nats"]["limits"]["conn"] = 32  # same iat, same revocations, conflicting conn limit!
+        sign_eq_js = (
+            "import { encodeJwt } from './lib/ade-cloud/nkeys.js';"
+            f"const a = {json.dumps(eq_a)};"
+            f"const b = {json.dumps(eq_b)};"
+            "const seed = process.env.TEST_OP_SEED;"
+            "process.stdout.write(JSON.stringify({ja: encodeJwt(a, seed, 'operator').jwt, jb: encodeJwt(b, seed, 'operator').jwt}));"
+        )
+        eq_pair = json.loads(
+            subprocess.check_output(
+                [node, "--input-type=module", "-e", sign_eq_js],
+                cwd=str(REPO),
+                env={**os.environ, "TEST_OP_SEED": op_seed},
+                text=True,
+            )
+        )
+        eq_in = tmp_path / "eq_in.jwt"
+        eq_in.write_text(eq_pair["jb"] + "\n", encoding="utf-8")
+        eq_out = tmp_path / "eq_out.jwt"
+        eq_state = tmp_path / "eq_state.json"
+        eq_state.write_text(
+            json.dumps({
+                "v": 2,
+                "accounts": {
+                    init["cloud_account_pub"]: {
+                        "last_iat": eq_a["iat"],
+                        "revocations": {u_pr: eq_a["iat"]},
+                        "pending_revoke": {
+                            "user_pub": u_pr,
+                            "out_jwt_path": str(eq_out.resolve()),
+                            "jwt": eq_pair["ja"],
+                            "iat": eq_a["iat"],
+                            "revoked_at": eq_a["iat"],
+                        },
+                    }
+                },
+                "sessions": {},
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(eq_state, 0o600)
+        r_eq = _run(
+            "revoke", "--account-jwt-file", str(eq_in), "--user-pub", u_pr,
+            "--out-jwt", str(eq_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(eq_state),
+        )
+        assert r_eq.returncode == 1
+        assert "policy conflict" in json.loads(r_eq.stdout)["error"]
+        assert not eq_out.exists()
+
+        # Capacity refusal during rebase drops obsolete pending_revoke and writes cryptographic
+        # superseded_tombstone binding the exact superseding revocations SHA-256 so history cannot regress.
+        cap_out = tmp_path / "cap_out.jwt"
+        cap_state = tmp_path / "cap_state.json"
+        base_cap_obj = {
+            "v": 2,
+            "accounts": {
+                init["cloud_account_pub"]: {
+                    "last_iat": newer_pend_claims["iat"],
+                    "revocations": {u_pr: newer_pend_claims["iat"]},
+                    "pending_revoke": {
+                        "user_pub": u_pr,
+                        "out_jwt_path": str(cap_out.resolve()),
+                        "jwt": signed_pair["j2"],
+                        "iat": newer_pend_claims["iat"],
+                        "revoked_at": newer_pend_claims["iat"],
+                    },
+                }
+            },
+            "sessions": {},
+            "pad": "",
+        }
+        # Pad right up to MAX_STATE_BYTES - 40 bytes so adding u_iso + larger rebased JWT overflows cap,
+        # while dropping the multi-KB pending_revoke JWT for the compact tombstone succeeds cleanly.
+        base_len = len(json.dumps(base_cap_obj, indent=2, sort_keys=True).encode("utf-8"))
+        base_cap_obj["pad"] = "x" * max(0, (512 * 1024 - 16384) - base_len - 40)
+        cap_state.write_text(json.dumps(base_cap_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(cap_state, 0o600)
+
+        r_cap = _run(
+            "revoke", "--account-jwt-file", str(older_jwt_f), "--user-pub", u_pr,
+            "--out-jwt", str(cap_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(cap_state),
+        )
+        assert r_cap.returncode == 1
+        assert "capacity cap" in json.loads(r_cap.stdout)["error"]
+        assert not cap_out.exists()
+        tomb_st = json.loads(cap_state.read_text(encoding="utf-8"))
+        acct_t = tomb_st["accounts"][init["cloud_account_pub"]]
+        assert "pending_revoke" not in acct_t
+        assert "superseded_tombstone" in acct_t
+        assert len(acct_t["superseded_tombstone"]["required_revocations_sha256"]) == 64
+
+        # After freeing pad space, a high-iat claim missing u_iso is STILL rejected by the tombstone digest!
+        tomb_st.pop("pad", None)
+        cap_state.write_text(json.dumps(tomb_st), encoding="utf-8")
+        os.chmod(cap_state, 0o600)
+        hi_reduced = json.loads(json.dumps(newer_pend_claims))
+        hi_reduced["iat"] = acct_t["superseded_tombstone"]["min_iat"] + 50
+        sign_hi = (
+            "import { encodeJwt } from './lib/ade-cloud/nkeys.js';"
+            f"const c = {json.dumps(hi_reduced)};"
+            "process.stdout.write(encodeJwt(c, process.env.TEST_OP_SEED, 'operator').jwt);"
+        )
+        hi_jwt = subprocess.check_output(
+            [node, "--input-type=module", "-e", sign_hi],
+            cwd=str(REPO),
+            env={**os.environ, "TEST_OP_SEED": op_seed},
+            text=True,
+        )
+        hi_f = tmp_path / "hi_reduced.jwt"
+        hi_f.write_text(hi_jwt + "\n", encoding="utf-8")
+        r_hi_rej = _run(
+            "revoke", "--account-jwt-file", str(hi_f), "--user-pub", u_pr,
+            "--out-jwt", str(cap_out), "--operator-pub", init["operator_pub"],
+            "--seed-file", str(op_seed_file), "--state-file", str(cap_state),
+        )
+        assert r_hi_rej.returncode == 1
+        assert "superseded_tombstone" in json.loads(r_hi_rej.stdout)["error"]
 
     # Legacy unresolved pending_jwt journal in v2 state is rejected on mint (never unlocks duplicate minting).
     state_r4 = tmp_path / "r4_pending_jwt.json"
