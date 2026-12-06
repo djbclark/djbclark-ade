@@ -1455,6 +1455,8 @@ def parse_canonical_rest(args: list[str], *, require_brief: bool = True) -> tupl
     if require_brief and len(positionals) != 1:
         raise Refused("cannot tell which argument is the brief (the last one must be the brief, after every flag): "
                       "put it last, or use `--` before a brief starting with '-'")
+    if require_brief and not positionals[0].strip():
+        raise Refused("worker brief must not be empty or whitespace-only")
     # Match Paseo's resolveProviderAndModel validation (provider-model.ts).
     prov_models: list[str] = []
     explicit_models: list[str] = []

@@ -4394,6 +4394,16 @@ def test_frontier_launch_allows_benign_env_overrides(tmp_path, monkeypatch):
     assert res.returncode == 0, res.stderr
 
 
+def test_blank_positional_brief_is_refused_before_claiming_frontier_slot(tmp_path, monkeypatch):
+    """CodeRabbit #4816843168: whitespace-only brief is refused locally before claiming a frontier slot."""
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _write_ledger_row(ledger_path, rid="fr-blank", pool="codex", state="held", holder=LEAD)
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-blank", "--",
+              "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "   ")
+    assert res.returncode == 1 and "empty" in res.stderr and calls() == []
+    assert "launch_claim" not in json.loads(ledger_path.read_text())["r"][0]
+
+
 @pytest.mark.parametrize("extra_flags,rest_args,expect", [
     (["--no-footer"], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier"], "after a positional brief"),
     ([], ["--no-wait", "BRIEF", "--provider", "codex/gpt-6.2-astra"], "after a positional brief"),

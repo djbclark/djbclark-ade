@@ -4666,7 +4666,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
     if reservations:
         counted = [
             x for x in reservations
-            if holder is None or x["holder"] != holder or x["state"] != "held" or bool(x.get("launch_claim"))
+            if holder is None or x["holder"] != holder or x["state"] != "held"
+            or bool(x.get("launch_claim")) or bool(x.get("consumers"))
         ]
         for x in counted:
             if x["state"] == "held":
@@ -5410,13 +5411,20 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
         parser.error("--slice must be given once per kind, in --kinds order")
     lead = default_lead(args.lead)
     reservation = getattr(args, "reservation", None)
+    if reservation:
+        frontier_count = sum(1 for k in kinds if k == "frontier")
+        if frontier_count != 1:
+            parser.error(
+                "--reservation binds a single-use frontier slot and requires exactly one `frontier` slice in --kinds "
+                "(omit --reservation and substitute each dispatch's --reservation '<reservation>' separately)"
+            )
     for i, row in enumerate(rows):
         choice = row[1]
         if choice is not None:
             choice.placement = Placement(lead=lead, slice=args.slices[i] if args.slices else None, cwd=args.cwd,
                                          window_middle=args.window_middle, repo=args.worker_repo,
                                          caller=os.environ.get("PASEO_AGENT_ID") or None,
-                                         reservation=reservation)
+                                         reservation=reservation if row[0] == "frontier" else None)
 
 
 def warn_dispatch(rows: list[tuple[Any, ...]]) -> None:
@@ -5620,8 +5628,10 @@ def _ledger_for_plan(
     census_error: str | None = None
     if need_census and ledger.error is None:
         live_rows, why = _read_live_paseo_rows()
-        unreserved, census_error = unreserved_frontier_consumers(live_rows, ledger.rows, quota=quota, why=why)
         now = time.time()
+        ledger = _ledger.view(now=now, reading_at=reading_epoch(quota, loaded_at))
+        if ledger.error is None:
+            unreserved, census_error = unreserved_frontier_consumers(live_rows, ledger.rows, quota=quota, why=why)
     return quota, age, ledger, unreserved, census_error, now
 
 

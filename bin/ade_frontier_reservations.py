@@ -68,9 +68,9 @@ class Refused(Exception):
 
 
 def ledger_path() -> Path:
-    env = os.environ.get(LEDGER_ENV)
+    env = (os.environ.get(LEDGER_ENV) or "").strip()
     if env:
-        return Path(env)
+        return Path(env).expanduser()
     return DEFAULT_LEDGER_PATH
 
 
@@ -80,7 +80,7 @@ def is_isolated_ledger() -> bool:
     if not env:
         return False
     try:
-        return Path(env).expanduser().resolve() != DEFAULT_LEDGER_PATH.expanduser().resolve()
+        return ledger_path().resolve() != DEFAULT_LEDGER_PATH.expanduser().resolve()
     except OSError:
         return False
 
@@ -148,7 +148,12 @@ def read_state(path: Path | None = None) -> tuple[list[dict[str, Any]], dict[str
     ids = [x["id"] for x in data["r"]]
     if len(set(ids)) != len(ids):
         raise LedgerError(f"{path} repeats a reservation id")
-    watermarks = _valid_watermarks(data.get("reconciled_at"))
+    if "reconciled_at" in data:
+        if data["reconciled_at"] is None:
+            raise LedgerError(f"{path} has an invalid reconciled_at watermark table")
+        watermarks = _valid_watermarks(data["reconciled_at"])
+    else:
+        watermarks = {}
     if watermarks is None:
         raise LedgerError(f"{path} has an invalid reconciled_at watermark table")
     return data["r"], watermarks
@@ -372,9 +377,9 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], cap: in
                 f"unreconciled settling reservation(s) timed out past {int(SETTLE_MAX_S)}s on {pool}: {ids}; "
                 "refresh quota via `aiuse --available --live` so a post-release reading reconciles them"
             )
-        row = {"id": new_id(t), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
-               "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t,
-               "until": t + ttl, "state": "held"}
+        row = {"id": new_id(t_commit), "kind": kind, "pool": pool, "holder": holder, "repo": repo, "slice": slice_,
+               "consumers": clean_consumers, "estimate_pct": float(estimate_pct), "created": t_commit,
+               "until": t_commit + ttl, "state": "held"}
         _write_state(path, keep + [row], wm)
         return row
 

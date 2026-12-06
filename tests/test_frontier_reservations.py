@@ -1515,3 +1515,36 @@ def test_claude_fable_sublimit_capture_age_blocks_reconciliation_and_watermark(p
     read_fresh = r.reading_epoch(pools_fresh, now)
     assert led.reconciled(rel, read_fresh) is True
     assert led.stale_watermarks_for({"claude": rel_at}, read_fresh) == {}
+
+
+def test_coderabbit_round3_edge_cases(cli, path, monkeypatch):
+    """CodeRabbit b9fc5fd2 edge cases: null reconciled_at, tilde ledger_path, single-frontier --reservation, assigned hold in plan."""
+    # 1. Explicit null reconciled_at fails closed as LedgerError
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": 1, "r": [], "reconciled_at": None}))
+    with pytest.raises(led.LedgerError, match="reconciled_at"):
+        led.read_state(path)
+    path.unlink()
+
+    # 2. ledger_path() expands '~' identically to is_isolated_ledger()
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", "~/.local/state/djbclark-ade/frontier-reservations.json")
+    assert led.ledger_path() == led.DEFAULT_LEDGER_PATH and led.is_isolated_ledger() is False
+    monkeypatch.setenv("ADE_FRONTIER_RESERVATIONS", str(path))
+
+    # 3. --reservation in plan binds ONLY to the frontier slice and refuses multi-frontier or non-frontier plans
+    lead = "8cd86203-d33b-49db-abde-9baba52bcf61"
+    monkeypatch.setenv("PASEO_AGENT_ID", lead)
+    rc, out, _ = cli("plan", "--kinds", "frontier,code", "--lead", lead, "--slice", "f1", "--slice", "c1",
+                     "--cwd", "/repo", "--reservation", "fr-only", "--json")
+    assert rc == 0
+    sl_f, sl_c = json.loads(out)["slices"]
+    assert "--reservation fr-only -- " in sl_f["dispatch"]
+    assert "--reservation" not in sl_c["dispatch"]
+    rc2, _, err2 = cli("plan", "--kinds", "frontier,frontier", "--lead", lead, "--reservation", "fr-only")
+    assert rc2 == 2 and "single-use frontier slot" in err2
+
+    # 4. Same-holder plan counts an already-assigned hold (non-empty consumers) against the cap
+    assigned = {**row_for("codex", "ME"), "consumers": ["live-astra-1"]}
+    rows = r.plan(["frontier"], quota=IDLE, reservations=[assigned], holder="ME",
+                  exclude={"claude", "antigravity-neon", "antigravity-carbon", "cursor-grok"})
+    assert rows[0][1] is None
