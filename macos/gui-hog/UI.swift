@@ -109,6 +109,8 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollView.scrollerStyle = .legacy
         scrollView.autohidesScrollers = true
         scrollView.documentView = bodyStack
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollBoundsChanged(_:)), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
 
         container.autoresizingMask = [.width, .height]
         container.addSubview(topStack)
@@ -164,6 +166,24 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let bodyH = Double(bodyStack.fittingSize.height)
             let viewH = Double(scrollView.contentView.bounds.height)
             scrollView.autohidesScrollers = !(bodyH > viewH + 0.5)
+            updateScrollClickGrace(now: Date().timeIntervalSince1970)
+        }
+    }
+
+    @objc func scrollBoundsChanged(_ notification: Notification) {
+        if !isProgrammaticResize {
+            updateScrollClickGrace(now: Date().timeIntervalSince1970)
+        }
+    }
+
+    func updateScrollClickGrace(now: Double) {
+        let topY = window.map { Int($0.frame.maxY.rounded()) } ?? 0
+        let scrollY = Int(scrollView.contentView.bounds.origin.y.rounded())
+        for (i, r) in rows.enumerated() {
+            grace.note("row:" + r.appId, sig: rowScreenLayoutSig(r, index: i, snap, excluded: isRowExcluded(r), topY: topY, scrollY: scrollY), now: now)
+        }
+        for (i, e) in frozenEntries.enumerated() {
+            grace.note("entry:" + e.id, sig: "\(i)|\(rows.count)|\(topY)|\(scrollY)", now: now)
         }
     }
 
@@ -284,7 +304,7 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                    label(fmtRAM(r.rssMb), color: dim, width: 70, align: .right)]
             if let n = note {
                 views.append(label(n, size: 11, color: .secondaryLabelColor, width: statusWidth))
-                if !excluded && r.present && r.hostsBuild && rowExceptionTarget(r) != nil {
+                if !excluded && r.present && r.hostsBuild && (rowExceptionTarget(r) != nil || r.rootPid > 1) {
                     views.append(button("Exclude", tag: i, action: #selector(excludePressed(_:)), enabled: !busy))
                 }
             } else {
@@ -294,7 +314,7 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     views.append(button("Freeze \(snap.freezeMinutes) min", tag: i, action: #selector(freezePressed(_:)), enabled: !busy))
                     views.append(button("Freeze…", tag: i, action: #selector(freezeIndefinitePressed(_:)), enabled: !busy))
                 }
-                if rowExceptionTarget(r) != nil {
+                if rowExceptionTarget(r) != nil || (r.present && r.rootPid > 1) {
                     views.append(button("Exclude", tag: i, action: #selector(excludePressed(_:)), enabled: !busy))
                 }
                 views.append(label(status[r.appId] ?? "", size: 11, color: .secondaryLabelColor, width: statusWidth))
@@ -391,8 +411,10 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.layoutIfNeeded()
             let clampedY = clampScrollOriginY(savedScrollY, contentHeight: bodyHeight, viewportHeight: Double(scrollView.contentView.bounds.height))
             finalScrollY = Int(clampedY.rounded())
+            isProgrammaticResize = true
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(clampedY)))
             scrollView.reflectScrolledClipView(scrollView.contentView)
+            isProgrammaticResize = false
         }
         if let w = waitButton, window?.isKeyWindow == true { window?.makeFirstResponder(w) }
         // Record ClickGrace AFTER frame clamping and scroll restoration so any upward frame clamp or scroll shift restarts grace.
@@ -575,7 +597,20 @@ final class Dialog: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func excludePressed(_ sender: NSButton) {
         guard sender.tag >= 0 && sender.tag < rows.count, allowed("row:" + rows[sender.tag].appId) else { return }
         let r = rows[sender.tag]
-        guard let target = rowExceptionTarget(r), !busyRows.contains(r.appId) else { return }
+        guard !busyRows.contains(r.appId) else { return }
+        // Resolve the full non-truncated identity from the live process when available (snapshot strings clip at 80/200 chars).
+        var liveBid: String? = nil
+        var liveBp: String? = nil
+        if !cfg.demo, let want = r.rootStartEpoch, let have = liveStartEpoch(r.rootPid), abs(want - have) <= 1,
+           let app = NSRunningApplication(processIdentifier: pid_t(r.rootPid)), !app.isTerminated {
+            liveBid = app.bundleIdentifier
+            liveBp = app.bundleURL?.path
+        }
+        guard let target = resolvedExceptionTarget(r, liveBundleId: liveBid, liveBundlePath: liveBp) else {
+            status[r.appId] = "could not resolve full app identity; use Exceptions…"
+            rebuild()
+            return
+        }
         busyRows.insert(r.appId)
         status[r.appId] = "excluding…"
         rebuild()

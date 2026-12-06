@@ -261,6 +261,11 @@ func runSelfTest() -> Int32 {
         check(rowMatchesExceptionItems(byHome, ex.user), "tilde bundle path exception matches expanded path")
         check(rowExceptionTarget(row) == ExceptionItem(kind: .bundleId, value: "com.tinyspeck.slackmacgap"), "rowExceptionTarget prefers bundle id")
         check(rowExceptionTarget(byPath) == ExceptionItem(kind: .bundlePath, value: "/Applications/Mine.app"), "rowExceptionTarget falls back to .app bundle path")
+        var clipped = row; clipped.bundleId = "com.example.truncated…"; clipped.bundlePath = "/Applications/LongName…"
+        check(rowExceptionTarget(clipped) == nil, "rowExceptionTarget refuses truncated snapshot values")
+        check(resolvedExceptionTarget(clipped, liveBundleId: "com.example.full.identifier", liveBundlePath: "/Applications/Full.app") == ExceptionItem(kind: .bundleId, value: "com.example.full.identifier"), "resolvedExceptionTarget uses live full identity")
+        var innerPath = row; innerPath.bundleId = ""; innerPath.bundlePath = "/Applications/Mine.app/Contents/Info.plist"
+        check(rowExceptionTarget(innerPath) == nil, "rowExceptionTarget rejects inner paths inside .app")
     } else { check(false, "version-1 exceptions JSON parses") }
     check(parseExceptions(Data("{\"v\":2}".utf8)) == nil, "unknown exceptions version is refused")
     check(exceptionsAddArgv(kind: .bundleId, value: "-evil") == ["exceptions", "add", "--bundle-id=-evil", "--by", "dialog"], "exceptions add joins value with =")

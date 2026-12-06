@@ -86,6 +86,8 @@ def test_unsupported_toml_types_in_existing_overlay_fail_closed_cleanly(tmp_path
     ("bundle_paths", "/Applications"),
     ("bundle_paths", "/"),
     ("bundle_paths", "/Applications/../Foo.app"),
+    ("bundle_paths", "/Applications/Foo.app/Contents/Info.plist"),
+    ("bundle_paths", "/Applications/Foo.app/Contents/Resources"),
     ("exe_paths", "relative/bin"),
     ("exe_paths", "/usr"),
 ])
@@ -166,6 +168,18 @@ def test_remove_refuses_shipped_and_hard_floor_entries(tmp_path):
     assert code_k == 3 and "built-in" in info_k["reason"]
     code_m, info_m = gh.remove_exceptions([("bundle_ids", "com.example.never-added")], local=local)
     assert code_m == 1 and "not found" in info_m["reason"]
+
+
+def test_batch_remove_with_hard_floor_or_shipped_entry_fails_closed_with_exit_3(tmp_path):
+    """Cursor Bugbot finding (2026-12-06): mixed batch remove refuses exit 3 without deleting the user entry."""
+    local = tmp_path / "gui-hog.toml"
+    gh.add_exceptions([("bundle_ids", "com.example.user-keep")], local=local)
+    code, info = gh.remove_exceptions([("bundle_ids", "com.example.user-keep"), ("bundle_ids", "com.apple.dock")], local=local)
+    assert code == 3 and "hard-floor" in info["reason"]
+    assert tomllib.loads(local.read_text())["protected"]["bundle_ids"] == ["com.example.user-keep"]
+    code2, info2 = gh.remove_exceptions([("bundle_ids", "com.example.user-keep"), ("bundle_ids", "sh.paseo.desktop")], local=local)
+    assert code2 == 3 and "built-in" in info2["reason"]
+    assert tomllib.loads(local.read_text())["protected"]["bundle_ids"] == ["com.example.user-keep"]
 
 
 def test_malformed_local_toml_fails_closed_on_write(tmp_path):

@@ -336,8 +336,8 @@ def validate_exception(kind, value):
     if not p.is_absolute() or ".." in p.parts:
         raise ValueError("path exception must be an absolute path without '..'")
     if kind == "bundle_paths":
-        if not any(part.casefold().endswith(".app") and len(part) > 4 for part in p.parts):
-            raise ValueError("bundle path must name a .app bundle (e.g. /Applications/Example.app)")
+        if not (p.name.casefold().endswith(".app") and len(p.name) > 4):
+            raise ValueError("bundle path must end with a .app bundle (e.g. /Applications/Example.app)")
         return v
     # exe_paths: must have at least 3 components (e.g. /Applications/Foo.app/... or /opt/bin/foo) and not be an existing directory
     if len(p.parts) < 3 or p.is_dir():
@@ -572,21 +572,31 @@ def remove_exceptions(entries, *, path=None, local=None):
             return _refusal(norm)
         pr = over.get("protected") if isinstance(over, dict) else None
         removed, not_found = [], []
+        updated_lists = {}
         for kind, val in norm:
-            cur = pr.get(kind) if isinstance(pr, dict) else None
+            cur = updated_lists.get(kind, pr.get(kind) if isinstance(pr, dict) else None)
             if isinstance(cur, list):
                 kept = [x for x in cur if not (isinstance(x, str) and x.strip().casefold() == val.casefold())]
                 if len(kept) != len(cur):
-                    if kept:
-                        pr[kind] = kept
-                    else:
-                        pr.pop(kind, None)
+                    updated_lists[kind] = kept
                     removed.append({"kind": kind, "value": val})
                     continue
             not_found.append((kind, val))
-        if isinstance(pr, dict) and not pr:
-            over.pop("protected", None)
+        # Fail closed on mixed batches: if any entry is not in the user overlay and is protected by
+        # the hard floor or shipped config/gui-hog.toml, refuse with exit 3 before mutating anything.
+        for kind, val in not_found:
+            if _matches_hard(kind, val):
+                return 3, {"ok": False, "code": 3, "reason": "hard-floor protected entry (cannot be removed)"}
+            if _matches_shipped(kind, val, ship_tbl):
+                return 3, {"ok": False, "code": 3, "reason": "built-in protected entry in config/gui-hog.toml (cannot be removed via overlay)"}
         if removed:
+            for kind, kept in updated_lists.items():
+                if kept:
+                    pr[kind] = kept
+                else:
+                    pr.pop(kind, None)
+            if isinstance(pr, dict) and not pr:
+                over.pop("protected", None)
             if loc.is_symlink():
                 return 1, {"ok": False, "code": 1, "reason": f"local config must not be a symlink: {loc}"}
             try:

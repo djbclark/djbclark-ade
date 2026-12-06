@@ -356,13 +356,32 @@ func exceptionsRemoveArgv(kind: ExceptionKind, value: String, by: String = "dial
     ["exceptions", "remove", "\(kind.flag)=\(value)", "--by", by]
 }
 
-/// Prefer excluding by bundle id; fall back to bundle path only when it names a `.app` bundle.
+/// Prefer excluding by bundle id; fall back to bundle path only when it ends with a `.app` bundle.
+/// Refuses lossy snapshot values that were clipped with a trailing ellipsis (`…`).
 func rowExceptionTarget(_ r: Row) -> ExceptionItem? {
     let bid = r.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !bid.isEmpty { return ExceptionItem(kind: .bundleId, value: bid) }
+    if !bid.isEmpty && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
     let bp = r.bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
-    if bp.hasPrefix("/") && bp.lowercased().contains(".app") { return ExceptionItem(kind: .bundlePath, value: bp) }
+    if bp.hasPrefix("/") && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
+        return ExceptionItem(kind: .bundlePath, value: bp)
+    }
     return nil
+}
+
+/// Resolve the full non-truncated exception target using live `NSRunningApplication` identity when available,
+/// falling back to `rowExceptionTarget(r)` only if the snapshot value was not truncated.
+func resolvedExceptionTarget(_ r: Row, liveBundleId: String?, liveBundlePath: String?) -> ExceptionItem? {
+    if let rawBid = liveBundleId {
+        let bid = sanitize(rawBid.trimmingCharacters(in: .whitespacesAndNewlines), limit: 200)
+        if !bid.isEmpty && !bid.hasSuffix("…") { return ExceptionItem(kind: .bundleId, value: bid) }
+    }
+    if let rawBp = liveBundlePath {
+        let bp = sanitize(rawBp.trimmingCharacters(in: .whitespacesAndNewlines), limit: 512)
+        if bp.hasPrefix("/") && !bp.hasSuffix("…") && (bp as NSString).lastPathComponent.lowercased().hasSuffix(".app") {
+            return ExceptionItem(kind: .bundlePath, value: bp)
+        }
+    }
+    return rowExceptionTarget(r)
 }
 
 private func normalizePathForMatch(_ raw: String) -> String {
