@@ -4483,11 +4483,25 @@ def test_production_ledger_refuses_non_default_daemon_overrides_in_ade_worker_ru
     """Round-5 MEDIUM-3 & Round-6 MEDIUM-1: production ledger refuses non-default/whitespace PASEO_HOME and pins canonical PASEO_HOME."""
     _, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
     monkeypatch.delenv("ADE_FRONTIER_RESERVATIONS", raising=False)
-    for bad_home in (str(tmp_path / "alt-home"), "", "   ", f" {Path.home() / '.paseo'} "):
+    for bad_home in (str(tmp_path / "alt-home"), "", "   ", f" {Path.home() / '.paseo'} ", "~no_such_user_xyz"):
         monkeypatch.setenv("PASEO_HOME", bad_home)
         res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-prod", "--",
                   "--provider", "codex/gpt-6.2-astra", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
-        assert res.returncode == 1 and "production frontier ledger" in res.stderr and calls() == [], (bad_home, res.stderr)
+        assert res.returncode == 1 and "production frontier ledger" in res.stderr and "Traceback" not in res.stderr and calls() == [], (bad_home, res.stderr)
+
+    # Round-9 MEDIUM-1: literal `~otheruser` directory on a non-pinned launch without `--reservation` still reads
+    # `./~otheruser/config.json` identically to native Paseo so a frontier profile cannot slip past classification.
+    lit_dir = tmp_path / "~otheruser"
+    lit_dir.mkdir()
+    (lit_dir / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"lit-astra": {"extends": "codex", "models": [{"id": "gpt-6.2-astra", "isDefault": True}]}}},
+    }))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PASEO_HOME", "~otheruser")
+    res_lit = run("--lead", LEAD, "--slice", "rev-lit", "--cwd", "/repo", "--",
+                  "--provider", "lit-astra", "--no-wait", "Review PR")
+    assert res_lit.returncode == 1 and "Traceback" not in res_lit.stderr and calls() == []
+    assert "frontier selection on named provider profile 'lit-astra' (extends 'codex')" in res_lit.stderr, res_lit.stderr
 
 
 def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subprocess(tmp_path, monkeypatch):
@@ -4532,8 +4546,8 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
         if not cmd or Path(str(cmd[0])).name != "paseo":
             return real_run(cmd, *a, **kw)
         args = list(cmd[1:])
-        env = kw.get("env") or {}
-        seen_calls.append((args, env.get("PASEO_HOME")))
+        eff_env = kw.get("env") if kw.get("env") is not None else os.environ
+        seen_calls.append((args, eff_env.get("PASEO_HOME")))
         payload = "{}"
         if args[:2] == ["provider", "ls"]:
             payload = json.dumps([{"provider": "claude-mcp-chrome-devtools", "enabled": True, "status": "ready"}])
@@ -4550,7 +4564,7 @@ def test_production_frontier_launch_forwards_canonical_paseo_home_to_paseo_subpr
         stdout = kw.get("stdout")
         if stdout is not None:
             stdout.write(payload)
-        return type("Res", (), {"returncode": 0})()
+        return type("Res", (), {"returncode": 0, "stdout": payload.encode("utf-8"), "stderr": b""})()
 
     monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
     rc = mod.main([

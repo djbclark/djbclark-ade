@@ -137,16 +137,28 @@ def is_isolated_ledger() -> bool:
         return False
 
 
+def resolve_paseo_home(raw: str | Path) -> Path:
+    """Expand `PASEO_HOME` identically to native Paseo (`paseo/packages/server/src/server/paseo-home.ts`):
+    only bare `~` and `~/...` expand to `Path.home()`; any `~user` form stays a literal relative path (never calling
+    `Path.expanduser()`, so `~user` never diverges from Paseo and `~nonexistent` never raises `RuntimeError`; Round-9 MEDIUM-1)."""
+    text = os.fspath(raw)
+    if text == "~":
+        return Path.home()
+    if text.startswith("~/"):
+        return Path.home() / text[2:]
+    return Path(text)
+
+
 def canonical_production_paseo_home() -> str:
     """Canonical path of the local production Paseo home (`~/.paseo`), passed explicitly to production subprocesses."""
-    return str(DEFAULT_PASEO_HOME.expanduser().resolve())
+    return str(resolve_paseo_home(DEFAULT_PASEO_HOME).resolve())
 
 
 def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None) -> str | None:
     """Pin the production frontier boundary end-to-end: when using the production ledger (`not is_isolated_ledger()`),
     refuse any non-default Paseo daemon target or binary override so census, admission, launch, and recovery all consult
-    the exact same local production Paseo daemon (`~/.paseo`, Round-5 MEDIUM-3 & Round-6 MEDIUM-1). Returns an error
-    string or None."""
+    the exact same local production Paseo daemon (`~/.paseo`, Round-5 MEDIUM-3, Round-6 MEDIUM-1 & Round-9 MEDIUM-1).
+    Returns an error string or None."""
     if is_isolated_ledger():
         return None
     env_map = os.environ if env is None else env
@@ -158,8 +170,8 @@ def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None
                 "(unset PASEO_HOME or set it to the exact ~/.paseo path)"
             )
         try:
-            cand_raw = Path(raw_home).expanduser()
-            default_raw = DEFAULT_PASEO_HOME.expanduser()
+            cand_raw = resolve_paseo_home(raw_home)
+            default_raw = resolve_paseo_home(DEFAULT_PASEO_HOME)
             cand_home = cand_raw.resolve()
             default_home = default_raw.resolve()
             same = (
@@ -171,7 +183,7 @@ def production_daemon_error(env: dict[str, str] | os._Environ[str] | None = None
                     "production frontier ledger requires default PASEO_HOME (~/.paseo); "
                     "refusing non-default PASEO_HOME override"
                 )
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return f"cannot verify default PASEO_HOME for production frontier ledger: {exc.__class__.__name__}"
     for var in (
         "PASEO_HOST",

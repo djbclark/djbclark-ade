@@ -1809,7 +1809,7 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
     for sub_env in seen_envs:
         assert sub_env is not None and sub_env["PASEO_HOME"] == expected_home
 
-    # 3. Round-8 MEDIUM-2: _paseo_config_providers() expands tilde in PASEO_HOME (~/.paseo)
+    # 3. Round-8 MEDIUM-2 & Round-9 MEDIUM-1: native Paseo home expansion parity (`~` and `~/...` expand; `~user` stays literal)
     tilde_home = tmp_path / "tilde-home"
     paseo_dir = tilde_home / ".paseo"
     paseo_dir.mkdir(parents=True)
@@ -1817,6 +1817,28 @@ def test_production_paseo_home_rejects_case_distinct_dir_and_pins_canonical_subp
         "agents": {"providers": {"custom-astra": {"extends": "codex", "defaultModel": "gpt-6.2-astra"}}},
     }))
     monkeypatch.setenv("HOME", str(tilde_home))
+    assert led.resolve_paseo_home("~") == tilde_home
+    assert led.resolve_paseo_home("~/.paseo") == paseo_dir
     monkeypatch.setenv("PASEO_HOME", "~/.paseo")
     provs = r._paseo_config_providers()
     assert provs.get("custom-astra", {}).get("defaultModel") == "gpt-6.2-astra"
+
+    # 4a. Literal `~otheruser` directory stays a literal relative path matching native Paseo (never expands another user's home)
+    lit_dir = tmp_path / "~otheruser"
+    lit_dir.mkdir()
+    (lit_dir / "config.json").write_text(json.dumps({
+        "agents": {"providers": {"lit-fable": {"extends": "claude", "defaultModel": "claude-fable-5-2"}}},
+    }))
+    monkeypatch.chdir(tmp_path)
+    assert led.resolve_paseo_home("~otheruser") == Path("~otheruser")
+    monkeypatch.setenv("PASEO_HOME", "~otheruser")
+    assert r._paseo_config_providers().get("lit-fable", {}).get("defaultModel") == "claude-fable-5-2"
+    err_lit = led.production_daemon_error()
+    assert err_lit is not None and "PASEO_HOME" in err_lit
+
+    # 4b. Unresolvable `~no_such_user_xyz` never raises RuntimeError and fails closed on production guard
+    assert led.resolve_paseo_home("~no_such_user_xyz") == Path("~no_such_user_xyz")
+    monkeypatch.setenv("PASEO_HOME", "~no_such_user_xyz")
+    assert r._paseo_config_providers() == {}
+    err_nosuch = led.production_daemon_error()
+    assert err_nosuch is not None and "PASEO_HOME" in err_nosuch

@@ -719,8 +719,18 @@ def find_window(lead: str, repo: str | None, middle: str | None, explicit: bool 
     return Found(row, None if row.get("titleSource") == "user" else new, owned_here, resolved_box, win_repo, win_work)
 
 
+def _resolve_paseo_home_path(raw: str | Path) -> Path:
+    text = os.fspath(raw)
+    if text == "~":
+        return Path.home()
+    if text.startswith("~/"):
+        return Path.home() / text[2:]
+    return Path(text)
+
+
 def state_paths(agent_id: str) -> list[Path]:
-    home = Path((_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    raw_home = (_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME")
+    home = _resolve_paseo_home_path(raw_home) if raw_home else Path.home() / ".paseo"
     return sorted((home / "agents").glob(f"*/{agent_id}.json"))
 
 
@@ -1710,11 +1720,11 @@ def _check_frontier_ledger_isolation(led) -> None:
             "(set PASEO_HOME to a non-default directory alongside ADE_WORKER_RUN_PASEO)"
         )
     try:
-        if Path(paseo_home).expanduser().resolve() == DEFAULT_PASEO_HOME.expanduser().resolve():
+        if led.resolve_paseo_home(paseo_home).resolve() == led.resolve_paseo_home(DEFAULT_PASEO_HOME).resolve():
             raise Refused(
                 "refusing frontier launch with isolated ADE_FRONTIER_RESERVATIONS when PASEO_HOME points to ~/.paseo"
             )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise Refused(f"cannot verify PASEO_HOME isolation: {exc}") from exc
     if (os.environ.get("PASEO_HOST") or "").strip():
         raise Refused(
