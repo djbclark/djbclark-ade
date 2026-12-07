@@ -49,7 +49,7 @@ def _paseo(bin_dir: Path, tmp_path: Path, sent: Path, rc: int = 5, archived: boo
     inspect = tmp_path / "inspect.json"
     inspect.write_text(json.dumps({"Archived": archived, "Id": LEAD, "Status": "idle"}))
     _script(bin_dir / "paseo", "#!/bin/sh", 'case "$1" in',
-            '  send) echo "$*" >> ' + str(sent) + "; exit " + str(rc) + ";;",
+            '  send) echo "$*" >> ' + str(sent) + "; printf '%s\\n' '" + json.dumps({"status": "queued"}) + "'; exit " + str(rc) + ";;",
             "  agent) cat " + str(inspect) + ";;",
             "esac", "exit 0")
 
