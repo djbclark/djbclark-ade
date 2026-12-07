@@ -17,6 +17,7 @@ from __future__ import annotations
 # catalog/control evidence; no mode ID is inferred from a display label.
 YOLO_MODE_BY_PROVIDER: dict[str, str] = {
     "claude": "bypassPermissions",
+    "claude-mit": "bypassPermissions",  # profile provider extending claude (config/claude-accounts.toml)
     "codex": "full-access",
     "antigravity": "full-access",
     "copilot": "allow-all",
@@ -138,7 +139,7 @@ def plan_unattended_config(
     if len(ids) != len(set(ids)):
         result["reason"] = "duplicate native mode IDs"
         return result
-    source_modes = {"claude": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all"}
+    source_modes = {"claude": "bypassPermissions", "claude-mit": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all"}
     marked = [m["id"] for m in modes if m.get("isUnattended") is True]
     selected = source_modes.get(pid)
     if selected in ids:
