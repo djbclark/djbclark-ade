@@ -64,8 +64,8 @@ Coding agents re-send repository context on every turn, so headline 3:1 blended 
    - **`mimo-v2.6-pro`**: **1.56×** (`$0.435/$0.87`, `$0.0036` CR, 60.9% SciCode — 8.6× cheaper than Kimi K3.1 Pro!)
    - `deepseek-v4-pro`: **3.02× off-peak / 6.03× peak** (`$0.66/$1.98`, `$0.022` CR, 90.1% GPQA)
    - **`glm-5.3`**: **8.92×** (major trap on ClinePass — barely ahead of Flash on T-Bench 4.0 at nearly 9× the burn)
-   - `qwen3.8-max`: **11.34×** (closed-weights, cache-write taxed)
-   - `kimi-k3.1-pro`: **13.43×** (escalation only; still strictly beats `kimi-k3` at **20.14×**)
+   - `qwen3.8-max`: **11.34×** (closed-weights, cache-write taxed; `$2.50` CW applied to 15% fresh input)
+   - `kimi-k3.1-pro`: **13.43×** assuming the `$2.00` 5-minute cache-write rate on the 15% fresh tokens (~**17.6×** with `$4.00` 1-hour cache writes; escalation only, still strictly beats `kimi-k3` at **20.14×** at 5m CW / ~**26.4×** at 1h CW)
 
 ### Routing matrix (ClinePass — 15-model catalog; no `Hy4`, `MiniMax-M4`, `GLM-5.4`, `Step 5`, or `Qwen4-Max`)
 

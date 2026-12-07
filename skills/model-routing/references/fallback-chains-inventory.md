@@ -1,6 +1,6 @@
 # Fallback-chain snapshot
 
-Verified 2026-12-07 against `~/.hermes/config.yaml` and `skills/model-routing/scripts/chains-check.py` (prior full sweep 2026-10-17). Re-read those sources before using this file. If they differ, update this file in the same turn.
+Verified 2026-12-07 against the live sources in SKILL.md section F2 (`~/.hermes/config.yaml`, `~/.hermes/cron/jobs.json`, `~/.litellm/config.yaml`, launchd `ai-model-switch`/`litellm`, and `skills/model-routing/scripts/chains-check.py`; prior full sweep 2026-10-17). Re-read those sources before using this file. If they differ, update this file in the same turn.
 
 No hop has a separate version field. The model id is the version. Effort and thinking are listed only where a config or source field sets them. The only global effort knob is `agent.reasoning_effort: medium`.
 
