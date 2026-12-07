@@ -363,7 +363,7 @@ def test_fire_messages_each_lead_pings_once_and_disarms(fw, tmp_path):
     assert set(by_lead) == {LEAD, LEAD2}
     assert a in by_lead[LEAD] and b in by_lead[LEAD] and closed not in by_lead[LEAD] and c not in by_lead[LEAD]
     assert c in by_lead[LEAD2] and a not in by_lead[LEAD2]
-    assert "start these on Fable 5.2 now" in by_lead[LEAD] and "No reply is needed" in by_lead[LEAD] and wake["wake_id"] in by_lead[LEAD]
+    assert "start these now on the frontier model" in by_lead[LEAD] and "No reply is needed" in by_lead[LEAD] and wake["wake_id"] in by_lead[LEAD]
     assert '[degraded] title="alpha"' in by_lead[LEAD] and str(brief.resolve()) in by_lead[LEAD] and "was Opus" in by_lead[LEAD]
     assert fw.calls("ping") == [["djbclark-ade: Fable window reset, 3 items queued"]]
     assert not (fw.state / "wake.json").exists()                                  # disarmed
