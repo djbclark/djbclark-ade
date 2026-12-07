@@ -567,7 +567,7 @@ name = "venice"
 cli = "pi (Venice.ai)"
 good_at = { judgment = 50, code = 50, research = 50, bulk = 50 }
 billing = "prepaid"
-note = "Venice.ai via Pi, explicit operator request only"
+note = "Venice.ai via Pi, specific operator approval only (ADE_ALLOW_VENICE=1; Dann agents exempt)"
 access = "api"
 agent = "pi"
 models = { judgment = "venice/openai-gpt-62-astra", code = "venice/z-ai-glm-5-3", research = "venice/openai-gpt-62-sol", bulk = "venice/qwen-3-8-flash" }

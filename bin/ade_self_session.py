@@ -799,7 +799,9 @@ class Service:
         self.progress = progress or (lambda message: None)
 
     def native(self, *args, detached=False, env_overrides=None):
-        env = {**self.env, **(env_overrides or {})}
+        env = {k: v for k, v in self.env.items() if k != 'ADE_ALLOW_VENICE'}
+        if env_overrides:
+            env.update(env_overrides)
         if detached:
             for key in ('PASEO_AGENT_ID', 'PASEO_AGENT_CWD', 'PASEO_WORKSPACE_ID'):
                 env.pop(key, None)
@@ -2008,6 +2010,34 @@ class Service:
                         )
                     else:
                         plan = self.mode_plan(source, requested_mode)
+            vguard = _load_sibling('ade_venice_guard')
+            venice_approved = False
+            if vguard.is_venice_target(launch_source.get('Provider'), launch_source.get('Model')):
+                pred_labels = self._merged_labels(predecessor, source)
+                prior_chain_id = self.chain_identity(predecessor) or {}
+                prior_chain_labels = prior_chain_id.get('labels') if isinstance(prior_chain_id.get('labels'), dict) else {}
+                verified_roles = (
+                    enrolled_role,
+                    pred_labels.get('ade.role'),
+                    pred_labels.get('ade.coord.role'),
+                    prior_chain_labels.get('ade.role'),
+                    prior_chain_labels.get('ade.coord.role'),
+                )
+                v_ok, v_detail = vguard.check_venice_launch(
+                    launch_source.get('Provider'),
+                    launch_source.get('Model'),
+                    env=self.env,
+                    caller_labels=pred_labels,
+                    roles=verified_roles,
+                    cwds=(cwd,),
+                    agent_ids=(predecessor, self.env.get('PASEO_AGENT_ID')),
+                    paseo_home=self.home,
+                )
+                if not v_ok:
+                    raise SessionError(v_detail)
+                venice_approved = True
+                if v_detail != 'not-venice':
+                    self.progress(f'venice guard: {v_detail}')
             thinking = (
                 explicit_thinking
                 or (route.get('thinking') if route else None)
@@ -2203,13 +2233,18 @@ class Service:
                     if window_exc is not None else ()
                 )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
+                launch_env_overrides = (
+                    {vguard.ALLOW_VENICE_ENV: '1'}
+                    if venice_approved and vguard.is_paseo_shim('paseo', env=self.env)
+                    else None
+                )
                 result = self.native('agent', 'run', *where, '--cwd', cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
                                      *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
                                      *thinking_args, *goal_args, *pi_env_args, *window_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
-                                     '--', prompt, detached=True)
+                                     '--', prompt, detached=True, env_overrides=launch_env_overrides)
                 if not isinstance(result, dict):
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
