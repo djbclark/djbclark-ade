@@ -118,6 +118,16 @@ def _with_sessions_lock(path: Path, fn: Callable[[dict[str, Any]], Any]) -> Any:
         os.close(lfd)
 
 
+def _prune_expired_sessions(data: dict[str, Any], now: int) -> None:
+    """Drop expired sessions so long-running intake registries do not accumulate toward MAX_SESSIONS_BYTES."""
+    sessions = data.get("sessions")
+    if not isinstance(sessions, dict):
+        return
+    expired = [sid for sid, rec in sessions.items() if isinstance(rec, dict) and now >= int(rec.get("expires_at", 0))]
+    for sid in expired:
+        sessions.pop(sid, None)
+
+
 def register_session(
     *,
     session_id: str,
@@ -142,6 +152,7 @@ def register_session(
     sfile = sessions_file or default_sessions_file()
 
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        _prune_expired_sessions(data, now)
         if session_id in data["sessions"]:
             raise CloudIntakeError(f"session_id {session_id!r} already registered")
         rec = {
@@ -255,6 +266,7 @@ def handle_hello(
     sfile = sessions_file or default_sessions_file()
 
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        _prune_expired_sessions(data, now)
         rec = data["sessions"].get(session_id)
         if not isinstance(rec, dict):
             raise CloudIntakeError(f"unknown cloud session_id: {session_id}")
@@ -262,6 +274,12 @@ def handle_hello(
             raise CloudIntakeError(f"cloud session {session_id} has expired")
         if not secrets.compare_digest(str(rec["challenge"]), challenge):
             raise CloudIntakeError("hello challenge mismatch")
+
+        # Always verify Ed25519 proof-of-possession BEFORE checking idempotency or modifying state.
+        pop_bytes = build_pop_signing_input(session_id, challenge, norm_pub)
+        if not _verify_ed25519_pop(norm_pub, pop_bytes, sig_b64u):
+            raise CloudIntakeError("Ed25519 proof-of-possession signature verification failed")
+
         if rec.get("key_id") is not None:
             if rec.get("public_key_pem") == norm_pub:
                 return {
@@ -274,16 +292,13 @@ def handle_hello(
                 }, False
             raise CloudIntakeError(f"session {session_id} already bound to a different ephemeral key")
 
-        pop_bytes = build_pop_signing_input(session_id, challenge, norm_pub)
-        if not _verify_ed25519_pop(norm_pub, pop_bytes, sig_b64u):
-            raise CloudIntakeError("Ed25519 proof-of-possession signature verification failed")
-
         key_id = f"sess-{session_id}"
+        expected_owner = f"cloud:{session_id}"
         try:
             ade_sign.add_key(
                 key_id=key_id,
                 owner_type="agent",
-                owner_id=f"cloud:{session_id}",
+                owner_id=expected_owner,
                 provenance="cloud",
                 public_key=norm_pub,
                 expires=str(rec["expires"]),
@@ -292,7 +307,22 @@ def handle_hello(
                 now_epoch=now,
             )
         except ade_sign.SignError as exc:
-            raise CloudIntakeError(f"failed to register session key: {exc.message}") from exc
+            # Reconcile partial-commit crash (key persisted in session_db before sessions.json was replaced)
+            # ONLY if the existing DB key matches owner, key material, provenance, expiry, and unrevoked state.
+            try:
+                existing = ade_sign.lookup_key(key_id, session_db=session_db)
+            except ade_sign.SignError:
+                existing = None
+            if (
+                existing is None
+                or existing.revoked
+                or existing.owner_type != "agent"
+                or existing.owner_id != expected_owner
+                or existing.provenance != "cloud"
+                or existing.public_key.strip() != norm_pub.strip()
+                or existing.expires != str(rec["expires"])
+            ):
+                raise CloudIntakeError(f"failed to register session key: {exc.message}") from exc
 
         rec["key_id"] = key_id
         rec["public_key_pem"] = norm_pub
@@ -322,13 +352,19 @@ def build_constant_wake_message(inbox_id: str) -> str:
 
 
 def _sanitized_paseo_env() -> dict[str, str]:
-    """Return child env stripped of private signing keys and NATS seeds."""
+    """Return child env stripped of private signing keys, operator approval keys, and NATS seeds."""
+    drop = {
+        "ADE_SIGN_PRIVATE_KEY_PEM",
+        "ADE_OPERATOR_APPROVAL_PRIVATE_KEY_PEM",
+        "ADE_SIGN_PRIVATE_KEY",
+        "ADE_SIGN_PRIVATE_KEY_FILE",
+    }
     out_env: dict[str, str] = {}
     for k, v in os.environ.items():
         if (
-            k in ("ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE")
+            k in drop
             or k.startswith("ADE_NATS_CLOUD_")
-            or k.endswith(("_PRIVATE_KEY", "_SIGNING_SEED"))
+            or k.endswith(("_PRIVATE_KEY", "_PRIVATE_KEY_PEM", "_SIGNING_SEED"))
         ):
             continue
         out_env[k] = v
@@ -383,16 +419,27 @@ def maybe_wake_lead(
         return {"woke": False, "reason": "status_malformed"}
     inner = snap.get("snapshot") if isinstance(snap.get("snapshot"), dict) else snap
     state = str(inner.get("status") or inner.get("Status") or snap.get("status") or snap.get("Status") or "").lower()
-    archived_flag = inner.get("archived") if "archived" in inner else inner.get("Archived")
-    archived_at = inner.get("archivedAt") if "archivedAt" in inner else inner.get("ArchivedAt")
+    has_archived_at = "archivedAt" in inner or "ArchivedAt" in inner
+    has_archived_flag = "archived" in inner or "Archived" in inner
+    if not has_archived_at and not has_archived_flag:
+        return {"woke": False, "reason": "lead_archive_state_unknown"}
+    if has_archived_flag:
+        archived_flag = inner["archived"] if "archived" in inner else inner["Archived"]
+        if type(archived_flag) is not bool:
+            return {"woke": False, "reason": "lead_archive_state_malformed"}
+        if archived_flag is True:
+            return {"woke": False, "reason": "lead_archived"}
+    if has_archived_at:
+        archived_at = inner["archivedAt"] if "archivedAt" in inner else inner["ArchivedAt"]
+        if archived_at is not None:
+            return {"woke": False, "reason": "lead_archived"}
     pending = inner.get("pendingPermissions") if "pendingPermissions" in inner else inner.get("PendingPermissions")
-    if archived_flag is True or archived_at is not None:
-        return {"woke": False, "reason": "lead_archived"}
     if state != "idle":
         return {"woke": False, "reason": f"lead_not_idle:{state or 'unknown'}"}
     if not isinstance(pending, list) or len(pending) != 0:
         return {"woke": False, "reason": "lead_has_pending_permissions"}
 
+    # Best-effort pre-check; Paseo currently lacks a daemon-side atomic conditional-send RPC.
     ok, detail = do_send(lead_id, wake_msg)
     return {"woke": bool(ok), "reason": "sent" if ok else f"send_failed:{detail}"}
 
@@ -414,26 +461,73 @@ def handle_inbound_message(
     status_fn: Callable[[str], dict[str, Any]] | None = None,
     send_fn: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Verify, atomically persist to inbox, and optionally emit a gated payload-free Paseo wake."""
-    target_lead = expected_to
-    if session_id is not None:
-        sfile = sessions_file or default_sessions_file()
-        if sfile.exists():
-            def _lookup(data: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
-                return data["sessions"].get(session_id), False
-            rec = _with_sessions_lock(sfile, _lookup)
-            if isinstance(rec, dict) and isinstance(rec.get("lead_id"), str):
-                if rec["lead_id"] != expected_to:
-                    return False, {
-                        "ok": False,
-                        "failure_class": "recipient",
-                        "reason": "expected_to does not match session's bound lead_id",
-                    }
-                target_lead = rec["lead_id"]
+    """Verify, bind signer to active session & lead BEFORE nonce commit, atomically persist, and emit gated wake."""
+    if not session_id or not SESSION_ID_RE.fullmatch(session_id):
+        return False, {
+            "ok": False,
+            "failure_class": "policy",
+            "reason": "valid --session-id is required for cloud intake",
+            "consumed": False,
+        }
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
+    sfile = sessions_file or default_sessions_file()
+    if not sfile.exists():
+        return False, {
+            "ok": False,
+            "failure_class": "policy",
+            "reason": f"unknown cloud session_id {session_id!r}: sessions registry absent",
+            "consumed": False,
+        }
+
+    def _lookup(data: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+        return data["sessions"].get(session_id), False
+
+    rec = _with_sessions_lock(sfile, _lookup)
+    if not isinstance(rec, dict):
+        return False, {
+            "ok": False,
+            "failure_class": "policy",
+            "reason": f"unknown cloud session_id {session_id!r}",
+            "consumed": False,
+        }
+    if now >= int(rec.get("expires_at", 0)):
+        return False, {
+            "ok": False,
+            "failure_class": "expiry",
+            "reason": f"cloud session {session_id!r} has expired",
+            "consumed": False,
+        }
+    bound_key_id = rec.get("key_id")
+    bound_lead = rec.get("lead_id")
+    if not isinstance(bound_key_id, str) or not bound_key_id or not isinstance(bound_lead, str):
+        return False, {
+            "ok": False,
+            "failure_class": "policy",
+            "reason": f"cloud session {session_id!r} has not completed PoP hello binding",
+            "consumed": False,
+        }
+    if bound_lead != expected_to:
+        return False, {
+            "ok": False,
+            "failure_class": "recipient",
+            "reason": "expected_to does not match session's bound lead_id",
+            "consumed": False,
+        }
+    expected_owner = f"cloud:{session_id}"
+
+    def _validate_session_binding(payload: Any, key_rec: Any) -> None:
+        if key_rec.key_id != bound_key_id:
+            raise ValueError(f"signer key_id {key_rec.key_id!r} does not match session's bound key {bound_key_id!r}")
+        if key_rec.owner_type != "agent" or key_rec.owner_id != expected_owner:
+            raise ValueError(f"signer owner {key_rec.owner_id!r} does not match session {expected_owner!r}")
+        if key_rec.provenance != "cloud":
+            raise ValueError(f"signer provenance {key_rec.provenance!r} must be 'cloud'")
+        if isinstance(payload, dict) and "session_id" in payload and payload["session_id"] != session_id:
+            raise ValueError("envelope payload session_id does not match transport session_id")
 
     ok, res = inbox.ingest_signed_envelope(
         raw_envelope_json,
-        expected_to=target_lead,
+        expected_to=bound_lead,
         expected_inbox=expected_inbox,
         transport=transport,
         session_id=session_id,
@@ -442,17 +536,17 @@ def handle_inbound_message(
         session_db=session_db,
         audit_log=audit_log,
         now_epoch=now_epoch,
+        payload_validator=_validate_session_binding,
     )
     if not ok:
         return False, res
 
     wake_res: dict[str, Any] = {"woke": False, "reason": "disabled"}
-    if wake_lead and LEAD_ID_RE.fullmatch(target_lead):
+    if wake_lead and LEAD_ID_RE.fullmatch(bound_lead):
         wake_res = maybe_wake_lead(
-            target_lead,
+            bound_lead,
             res["inbox_id"],
             status_fn=status_fn,
             send_fn=send_fn,
         )
-    res["wake"] = wake_res
-    return True, res
+    return True, {**res, "ingested": True, "wake": wake_res}

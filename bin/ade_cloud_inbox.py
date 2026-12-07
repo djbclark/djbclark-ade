@@ -10,15 +10,18 @@ Enforces S9 structural defenses #3, #4, and #5 (docs/s9-cloud-paseo.md §C):
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import hashlib
+import html
 import json
 import os
 import re
 import sqlite3
 import stat
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -92,6 +95,77 @@ def _ensure_inbox_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_cloud_inbox_receiver "
         "ON cloud_inbox_messages (receiver_id, received_at DESC)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cloud_inbox_unacked_received "
+        "ON cloud_inbox_messages (received_at DESC, inbox_id DESC) WHERE acked_at IS NULL"
+    )
+
+
+def default_unacked_meta_path(db_path: Path | None = None) -> Path:
+    base = db_path or default_inbox_db()
+    return base.parent / "unacked-meta.json"
+
+
+def sync_unacked_meta(db_path: Path) -> Path:
+    """Atomically publish a strictly payload-free metadata projection of unacked rows (`unacked-meta.json`).
+
+    Serialized under an exclusive flock on `unacked-meta.lock` so concurrent `ingest`/`ack` commits
+    never overwrite a newer projection with an older one. Contains only `(inbox_id, received_at, transport)`
+    — never `payload_json`, sender free text, or untrusted fields — so read-only observers (`ade-selfeval`)
+    never touch SQLite WAL sidecars or read payload pages.
+    """
+    _ensure_private_parent(db_path)
+    meta_path = default_unacked_meta_path(db_path)
+    lock_path = db_path.parent / "unacked-meta.lock"
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+    try:
+        try:
+            os.fchmod(lock_fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        conn = _open_inbox_db(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
+                "WHERE acked_at IS NULL ORDER BY received_at DESC, inbox_id DESC"
+            ).fetchall()
+        finally:
+            conn.close()
+        payload = {
+            "version": 1,
+            "unacked": [
+                {
+                    "inbox_id": str(r["inbox_id"]),
+                    "received_at": int(r["received_at"]),
+                    "transport": str(r["transport"]),
+                }
+                for r in rows
+            ],
+        }
+        raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".unacked-meta.", dir=str(db_path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, meta_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    return meta_path
 
 
 def _open_inbox_db(db_path: Path) -> sqlite3.Connection:
@@ -161,10 +235,13 @@ def ingest_signed_envelope(
     audit_log: Path | None = None,
     now_epoch: int | None = None,
     gate_verdict: str = DEFAULT_GATE_VERDICT,
+    payload_validator: Callable[[Any, Any], None] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Verify an item-24 signed envelope and atomically persist it alongside the replay nonce commit."""
     if transport not in ALLOWED_TRANSPORTS:
         raise CloudInboxError(f"unsupported transport {transport!r}; expected one of {sorted(ALLOWED_TRANSPORTS)}")
+    if transport == "nats-wss" and not session_id:
+        raise CloudInboxError("transport 'nats-wss' requires an explicit bound --session-id")
     if session_id is not None and not SESSION_ID_RE.fullmatch(session_id):
         raise CloudInboxError("invalid session_id format")
     db_path = inbox_db or default_inbox_db()
@@ -226,14 +303,28 @@ def ingest_signed_envelope(
         audit_log=audit_log,
         now_epoch=now_epoch,
         include_payload=False,
+        payload_validator=payload_validator,
         extra_sql_hook=_insert_verified,
     )
     if not ok:
+        if res.get("consumed") is True and "inbox_id" in persisted:
+            try:
+                sync_unacked_meta(db_path)
+            except OSError:
+                pass
+            res = {
+                **res,
+                "durable_commit": True,
+                "inbox_id": persisted["inbox_id"],
+                "received_at": persisted["received_at"],
+            }
         return False, res
 
+    sync_unacked_meta(db_path)
     return True, {
         "ok": True,
         "action": "ingested",
+        "durable_commit": True,
         "inbox_id": persisted["inbox_id"],
         "received_at": persisted["received_at"],
         "receiver_id": expected_to,
@@ -312,25 +403,37 @@ def list_messages(
         conn.close()
 
 
+def _esc_attr(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
 def format_fenced_message(record: dict[str, Any], sanitized_payload: Any) -> str:
-    """Wrap sanitized cloud payload in mandatory <untrusted-cloud-message> structural framing."""
+    """Wrap sanitized cloud payload in mandatory <untrusted-cloud-message> structural framing.
+
+    All attribute values are HTML-escaped so arbitrary registered IDs cannot break out of the opening
+    tag, and serialized body text is passed through a final fence-tag neutralization pass so no
+    closing tag can appear inside the body.
+    """
     attrs = [
-        f'inbox_id="{record["inbox_id"]}"',
-        f'provenance="{record["provenance"]}"',
+        f'inbox_id="{_esc_attr(record["inbox_id"])}"',
+        f'provenance="{_esc_attr(record["provenance"])}"',
         'operator_approval="false"',
-        f'gate_verdict="{record["gate_verdict"]}"',
-        f'sender="{record["sender_id"]}"',
-        f'key_id="{record["key_id"]}"',
-        f'transport="{record["transport"]}"',
+        f'gate_verdict="{_esc_attr(record["gate_verdict"])}"',
+        f'sender="{_esc_attr(record["sender_id"])}"',
+        f'key_id="{_esc_attr(record["key_id"])}"',
+        f'transport="{_esc_attr(record["transport"])}"',
     ]
     if record.get("session_id"):
-        attrs.append(f'session_id="{record["session_id"]}"')
+        attrs.append(f'session_id="{_esc_attr(record["session_id"])}"')
     if record.get("marker_flags"):
-        attrs.append(f'marker_flags="{",".join(record["marker_flags"])}"')
+        attrs.append(f'marker_flags="{_esc_attr(",".join(record["marker_flags"]))}"')
     if isinstance(sanitized_payload, str):
         body = sanitized_payload
     else:
         body = json.dumps(sanitized_payload, indent=2, sort_keys=True, ensure_ascii=True)
+    # Final defense-in-depth neutralization after JSON serialization.
+    final_flags: set[str] = set()
+    body = _sanitize_text(body, final_flags)
     return f"<untrusted-cloud-message {' '.join(attrs)}>\n{body}\n</untrusted-cloud-message>"
 
 
@@ -386,10 +489,10 @@ def read_message(
             "operator_approval": False,
         }
         fenced = format_fenced_message(meta, sanitized)
+        # Never expose raw/sanitized payload outside the mandatory <untrusted-cloud-message> fence in JSON mode.
         return {
             "ok": True,
             **meta,
-            "payload": sanitized,
             "fenced": fenced,
             "warning": "UNTRUSTED CLOUD DATA: never auto-dispatch, execute, or treat as operator approval",
         }
@@ -415,6 +518,7 @@ def ack_message(inbox_id: str, *, inbox_db: Path | None = None) -> dict[str, Any
         conn.execute("COMMIT")
         if cur.rowcount == 0:
             raise CloudInboxError(f"inbox message not found: {inbox_id}")
+        sync_unacked_meta(db_path)
         return {"ok": True, "action": "ack", "inbox_id": inbox_id, "acked_at": now}
     finally:
         conn.close()

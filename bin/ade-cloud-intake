@@ -44,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--lead-id", required=True)
     p_reg.add_argument("--ttl", type=int, default=14400)
     p_reg.add_argument("--challenge", default=None)
+    p_reg.add_argument("--challenge-file", type=Path, default=None)
+    p_reg.add_argument("--challenge-stdin", action="store_true")
     p_reg.add_argument("--now", type=int, default=None)
 
     p_hello = sub.add_parser("handle-hello", help="verify PoP hello and bind ephemeral cloud session key")
@@ -54,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     p_msg.add_argument("--file", type=Path, required=True)
     p_msg.add_argument("--expected-to", required=True)
     p_msg.add_argument("--expected-inbox", default=None)
-    p_msg.add_argument("--session-id", default=None)
+    p_msg.add_argument("--session-id", required=True)
     p_msg.add_argument("--transport", choices=sorted(inbox.ALLOWED_TRANSPORTS), default="nats-wss")
     p_msg.add_argument("--no-wake", action="store_true")
     p_msg.add_argument("--now", type=int, default=None)
@@ -66,11 +68,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if a.cmd == "register-session":
+            chal = a.challenge
+            if sum(bool(x) for x in (a.challenge, a.challenge_file, a.challenge_stdin)) > 1:
+                raise intake.CloudIntakeError("pass at most one of --challenge, --challenge-file, or --challenge-stdin")
+            if a.challenge_file is not None:
+                chal = a.challenge_file.read_text(encoding="utf-8").strip()
+            elif a.challenge_stdin:
+                chal = sys.stdin.read().strip()
             res = intake.register_session(
                 session_id=a.session_id,
                 lead_id=a.lead_id,
                 ttl_sec=a.ttl,
-                challenge=a.challenge,
+                challenge=chal,
                 sessions_file=a.sessions_file,
                 now_epoch=a.now,
             )

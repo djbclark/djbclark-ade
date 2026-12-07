@@ -130,6 +130,7 @@ TRUSTED_NODE_PATHS = (
     "/opt/homebrew/bin/node",
     "/usr/local/bin/node",
     "/usr/bin/node",
+    "/run/current-system/sw/bin/node",
 )
 TRUSTED_HOSTED_NODE_GLOBS = (
     "/opt/hostedtoolcache/node/*/x64/bin/node",
@@ -735,6 +736,7 @@ def format_utc(epoch: int) -> str:
 
 
 _HOMEBREW_ROOT = Path("/opt/homebrew")
+_NIX_STORE_ROOT = Path("/nix/store")
 
 
 def _is_macos_homebrew_admin_dir(anc: Path, ast: os.stat_result) -> bool:
@@ -742,6 +744,16 @@ def _is_macos_homebrew_admin_dir(anc: Path, ast: os.stat_result) -> bool:
     if sys.platform != "darwin" or ast.st_gid != 80:
         return False
     return anc == _HOMEBREW_ROOT or _HOMEBREW_ROOT in anc.parents
+
+
+def _is_nix_store_dir(anc: Path, ast: os.stat_result) -> bool:
+    """Narrow exception: root-owned sticky /nix/store directory (01775 root:nixbld) on Nix/NixOS hosts."""
+    return (
+        anc == _NIX_STORE_ROOT
+        and ast.st_uid == 0
+        and (stat.S_IMODE(ast.st_mode) & stat.S_ISVTX) != 0
+        and (stat.S_IMODE(ast.st_mode) & 0o002) == 0
+    )
 
 
 def _is_trusted_executable(candidate: str) -> str | None:
@@ -772,7 +784,9 @@ def _is_trusted_executable(candidate: str) -> str | None:
         amode = stat.S_IMODE(ast.st_mode)
         if (amode & 0o002) != 0:
             return None
-        if (amode & 0o020) != 0 and not _is_macos_homebrew_admin_dir(anc, ast):
+        if (amode & 0o020) != 0 and not (
+            _is_macos_homebrew_admin_dir(anc, ast) or _is_nix_store_dir(anc, ast)
+        ):
             return None
     return str(real)
 
@@ -1575,6 +1589,7 @@ def verify_message(
     now_epoch: int | None = None,
     skew_sec: int = DEFAULT_SKEW_SEC,
     include_payload: bool = True,
+    payload_validator: Any | None = None,
     extra_sql_hook: Any | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
@@ -1747,6 +1762,16 @@ def verify_message(
         return fail("signature", exc.message)
     if type(verified) is not bool or verified is not True:
         return fail("signature", "Ed25519 signature verification failed")
+
+    # Step 7b: Optional caller policy validation AFTER Ed25519 signature verification
+    # and BEFORE Step 8/9 audit & atomic replay-nonce consumption.
+    if payload_validator is not None:
+        try:
+            payload_validator(payload, rec)
+        except SignError as exc:
+            return fail(exc.failure_class, exc.message)
+        except ValueError as exc:
+            return fail("policy", str(exc))
 
     # Step 8: Pre-flight JSONL audit path BEFORE consuming nonce (MEDIUM-5)
     try:
