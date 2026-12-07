@@ -106,6 +106,14 @@ try {
   assert.equal(row1.revision, 1); assert.equal(row1.category, "clarification");
   assert.match(row1.occurrence, /^[a-f0-9]{64}$/);
   assert.equal(typeof enrolled.observe, "undefined", "no API for client-supplied events");
+  const initialSession = daemon.agentManager.getAgent(a.id)?.session;
+  assert(initialSession);
+  const readOnly = await ctx.client.fetchAgent(a.id);
+  assert.equal(readOnly?.agent.id, a.id);
+  assert.equal(daemon.agentManager.getAgent(a.id)?.session, initialSession,
+    "a read-only agent fetch must not be counted as a provider reopen");
+  assert.deepEqual(enrolled.view(viewerA).pending, [row1]);
+
   let lease = consoleView.refresh();
   const firstLease = lease;
   assert.equal(lease?.version, 1);
@@ -155,7 +163,39 @@ try {
     "v0.19.1 mock provider still reports the canceled request");
   assert.deepEqual(enrolled.view(viewerA), { coverage: "unknown", pending: null });
   assert.equal(consoleView.refresh(), null, "manager empty, provider not: no verified empty claim");
+  const reopened = await ctx.client.refreshAgent(a.id); // v0.19.1 wire operation that reopens the provider
+  assert.equal(reopened.agentId, a.id);
+  const replacement = daemon.agentManager.getAgent(a.id)?.session;
+  assert(replacement);
+  assert.notEqual(replacement, initialSession, "the daemon must replace the provider session object");
+  assert.equal(replacement.id, initialSession.id, "the mock resumes the same provider session ID");
+  assert.deepEqual(enrolled.view(viewerA), { coverage: "unknown", pending: null });
+  assert.equal(consoleView.readDraft(lease, resumedHandle), null);
+  assert.equal(consoleView.refresh(), null, "an old enrollment cannot adopt the replacement session");
+
+  const replacementReader = attach(a.id);
+  const replacementConsole = openScratchConsole(replacementReader, viewerA, {
+    storage: {
+      getItem(k: string) { return localDrafts.get(k) ?? null; },
+      setItem(k: string, value: string) { localDrafts.set(k, value); },
+    },
+  });
+  readers.push(replacementConsole);
+  assert.equal(replacementConsole.refresh(), null, "re-enrollment alone has no verified current inventory");
+  await ctx.client.sendMessage(a.id, "Emit synthetic questions.");
+  await waitFor(() => replacementReader.view(viewerA).pending?.length === 1);
+  const row2 = replacementReader.view(viewerA).pending[0];
+  assert.equal(row2.category, row1.category);
+  assert.notEqual(row2.occurrence, row1.occurrence);
+  const replacementLease = replacementConsole.refresh();
+  assert(replacementLease);
+  const replacementHandle = replacementConsole.rows(replacementLease)[0].handle;
+  assert.equal(replacementConsole.readDraft(replacementLease, replacementHandle), "");
+  assert.deepEqual(enrolled.view(viewerA), { coverage: "unknown", pending: null },
+    "even current evidence for the replacement cannot revive the original enrollment");
+  assert.equal(consoleView.refresh(), null);
   assert.equal(approvalCalls, 0);
+  console.log("PASS read-only fetch preserved the provider object; daemon reopen replaced it under the same agent and session IDs. Old view and draft stayed hidden; new synthetic occurrence required re-enrollment.");
   console.log(operatorView);
   console.log("Pinned native mock: scoped rev 1 lease; viewer revocation cleared prior paint and local draft access; correct re-grant preserved the draft only through a new lease. After cancel, manager empty but native inventory retained the request; unknown, not empty. Zero approvals.");
 } finally {

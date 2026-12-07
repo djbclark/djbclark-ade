@@ -58,3 +58,21 @@ The [pinned reload contract](https://github.com/frdminc/paseo/blob/b0d57412df612
 1. With one synthetic Pi turn in flight and one verified synthetic row, reload only the plugin. Require either a row still bound to the independently verified original launch, or an unknown view while that binding is unverified. A refresh callback, a new plugin instance, or a matching agent ID is not evidence of a fresh launch.
 2. Reopen Pi while retaining the stable agent ID. Require a new independently attested launch before any new row is visible. The earlier view and draft must not attach to the replacement occurrence, even if its label is identical.
 3. Reconnect with the same SDK `clientId` but without renewed independent viewer authentication. Require no rows, count, or draft. The [SDK documents](https://paseo.sh/docs/sdk/reference) that ID for logs and subscriptions; it is not an operator grant. With fresh scoped authentication, require a new complete snapshot before paint.
+
+### Executed subset: disposable daemon and reconnect staging
+
+- The existing [daemon fixture](SCRATCH-DAEMON-PRODUCER.md) ran against upstream
+  Paseo 0.19.1 with the synthetic provider, an empty home, and a loopback daemon.
+  A client fetch preserved the provider object and the current fixture card.
+  After cancel, a daemon reopen installed a distinct provider object under the
+  same stable agent ID and the same persisted provider session ID. The old
+  enrollment stayed unknown, even after the replacement recorded a new
+  same-label occurrence. The replacement had no inherited draft. No permission
+  was answered, and the test checked the daemon port closed on cleanup.
+- The keyboard test now stops after each frame of the post-disconnect
+  resnapshot. After a withdrawal, a fresh local viewer grant and staged data
+  publish neither count, card, nor draft before the current Ready marker.
+  The 70 focused ledger, keyboard, inbox and view-lease tests passed.
+- These runs do not cover a Fork 11 plugin reload, a real Pi child, restored
+  SDK listeners, or independent operator authentication over the wire.
+  Keep those gates open. No installed daemon, live seat, or account was used.

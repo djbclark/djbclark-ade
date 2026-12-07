@@ -368,7 +368,14 @@ test("a disconnected viewer does not gate enqueue and cannot hydrate from stale 
   assert.equal(r.ui.panel().kind, "unknown");
   assert.doesNotMatch(r.output(), /Clarification|local before disconnect|No questions in/);
 
-  assert(r.ui.refresh());
+  assert(r.host.connect(), "fresh fixture admission is necessary but not enough to paint");
+  const fresh = exists(r.host.initialTickets());
+  for (const ticket of fresh.slice(0, -1)) {
+    assert(r.host.deliver(ticket));
+    assert.equal(r.ui.panel().kind, "unknown");
+    assert.doesNotMatch(r.output(), /Clarification|local before disconnect|No questions in/);
+  }
+  assert(r.host.deliver(fresh.at(-1)));
   r.ui.toggleList();
   assert.match(r.output(), /1\. Priority decision[\s\S]*2\. Clarification/);
   assert.doesNotMatch(r.output(), /Scope decision|local before disconnect/);
