@@ -135,6 +135,7 @@ def register_session(
     ttl_sec: int = 14400,
     challenge: str | None = None,
     sessions_file: Path | None = None,
+    session_db: Path | None = None,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Pre-register a cloud session with a one-time PoP challenge and bound Paseo lead_id."""
@@ -150,6 +151,19 @@ def register_session(
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     expires_iso = ade_sign.format_utc(now + ttl_sec)
     sfile = sessions_file or default_sessions_file()
+    sdb = session_db or ade_sign.default_session_keys_db()
+
+    # Reject reuse of a session_id whose permanent key_id already exists in session-keys.sqlite even after pruning.
+    key_id = f"sess-{session_id}"
+    if sdb.exists():
+        try:
+            existing_key = ade_sign.lookup_key(key_id, session_db=sdb)
+        except ade_sign.SignError:
+            existing_key = None
+        if existing_key is not None:
+            raise CloudIntakeError(
+                f"session_id {session_id!r} was previously bound to permanent key_id {key_id!r}; allocate a fresh session_id"
+            )
 
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         _prune_expired_sessions(data, now)
@@ -401,12 +415,20 @@ def maybe_wake_lead(
     lead_id: str,
     inbox_id: str,
     *,
+    allow_best_effort: bool = False,
     status_fn: Callable[[str], dict[str, Any]] | None = None,
     send_fn: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
-    """Send a payload-free wake ONLY when the lead is idle, unarchived, and has no pending permissions."""
+    """Send a payload-free wake ONLY when the lead is idle, unarchived, and has no pending permissions.
+
+    Because Paseo currently lacks a daemon-side atomic conditional-send RPC, live wakes fail closed
+    (`deferred_pending_daemon_conditional_send`) unless `allow_best_effort=True` is explicitly passed.
+    Never raises after a durable inbox commit.
+    """
     if not LEAD_ID_RE.fullmatch(lead_id):
         raise CloudIntakeError(f"invalid Paseo lead_id: {lead_id!r}")
+    if not allow_best_effort:
+        return {"woke": False, "reason": "deferred_pending_daemon_conditional_send"}
     wake_msg = build_constant_wake_message(inbox_id)
     get_status = status_fn or _default_paseo_status
     do_send = send_fn or _default_paseo_send
@@ -439,8 +461,10 @@ def maybe_wake_lead(
     if not isinstance(pending, list) or len(pending) != 0:
         return {"woke": False, "reason": "lead_has_pending_permissions"}
 
-    # Best-effort pre-check; Paseo currently lacks a daemon-side atomic conditional-send RPC.
-    ok, detail = do_send(lead_id, wake_msg)
+    try:
+        ok, detail = do_send(lead_id, wake_msg)
+    except Exception as exc:  # noqa: BLE001
+        return {"woke": False, "reason": f"send_error:{type(exc).__name__}"}
     return {"woke": bool(ok), "reason": "sent" if ok else f"send_failed:{detail}"}
 
 
@@ -452,6 +476,7 @@ def handle_inbound_message(
     session_id: str | None = None,
     transport: str = "nats-wss",
     wake_lead: bool = True,
+    allow_best_effort_wake: bool = False,
     sessions_file: Path | None = None,
     inbox_db: Path | None = None,
     static_path: Path | None = None,
@@ -522,8 +547,8 @@ def handle_inbound_message(
             raise ValueError(f"signer owner {key_rec.owner_id!r} does not match session {expected_owner!r}")
         if key_rec.provenance != "cloud":
             raise ValueError(f"signer provenance {key_rec.provenance!r} must be 'cloud'")
-        if isinstance(payload, dict) and "session_id" in payload and payload["session_id"] != session_id:
-            raise ValueError("envelope payload session_id does not match transport session_id")
+        if not isinstance(payload, dict) or payload.get("session_id") != session_id:
+            raise ValueError("envelope payload must be a JSON object with matching session_id")
 
     ok, res = inbox.ingest_signed_envelope(
         raw_envelope_json,
@@ -546,6 +571,7 @@ def handle_inbound_message(
         wake_res = maybe_wake_lead(
             bound_lead,
             res["inbox_id"],
+            allow_best_effort=allow_best_effort_wake,
             status_fn=status_fn,
             send_fn=send_fn,
         )

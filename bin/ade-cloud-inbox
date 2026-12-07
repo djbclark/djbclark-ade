@@ -46,11 +46,13 @@ def main(argv: list[str] | None = None) -> int:
     p_ack = sub.add_parser("ack", help="mark a verified inbox message acknowledged")
     p_ack.add_argument("--id", required=True, dest="inbox_id")
 
-    p_ing = sub.add_parser("ingest", help="verify an item-24 envelope and atomically persist to inbox")
+    sub.add_parser("sync-meta", help="reconcile payload-free unacked metadata projection from inbox.db")
+
+    p_ing = sub.add_parser("ingest", help="verify an item-24 envelope and atomically persist to inbox (non-NATS transports; use ade-cloud-intake for nats-wss)")
     p_ing.add_argument("--envelope-file", type=Path, required=True, help="JSON file containing signed envelope")
     p_ing.add_argument("--expected-to", required=True)
     p_ing.add_argument("--expected-inbox", default=None)
-    p_ing.add_argument("--transport", choices=sorted(inbox.ALLOWED_TRANSPORTS), default="nats-wss")
+    p_ing.add_argument("--transport", choices=sorted(inbox.DIRECT_INGEST_TRANSPORTS), default="github-relay")
     p_ing.add_argument("--session-id", default=None)
     p_ing.add_argument("--static-keys", type=Path, default=None)
     p_ing.add_argument("--session-keys", type=Path, default=None)
@@ -90,6 +92,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if a.cmd == "ack":
             return _emit(inbox.ack_message(a.inbox_id, inbox_db=a.inbox_db))
+
+        if a.cmd == "sync-meta":
+            db_path = a.inbox_db or inbox.default_inbox_db()
+            if not db_path.exists():
+                return _emit({"ok": False, "error": f"inbox db not found: {db_path}"}, EXIT_FAIL)
+            meta = inbox.sync_unacked_meta(db_path)
+            return _emit({"ok": True, "action": "sync-meta", "meta_path": str(meta)}, EXIT_OK)
 
         if a.cmd == "ingest":
             raw = a.envelope_file.read_text(encoding="utf-8")

@@ -6,12 +6,14 @@
  *   ping  --server wss://cloud-nats.dclark.us:443 --creds PATH [--ca PATH]
  *   hello --server URL --creds PATH --session-id ID (--challenge-file PATH | --challenge-stdin | --challenge STR)
  *         [--state-dir DIR] [--stream NAME] [--ca PATH]
- *   send  --server URL --creds PATH --session-id ID --to LEAD_UUID --file MSG [--nonce ID] [--ttl S]
- *         [--state-dir DIR] [--stream NAME] [--ca PATH]
+ *   send  --server URL --creds PATH --session-id ID --to LEAD_UUID --file MSG [--nonce ID] [--kind live|report]
+ *         [--ttl S] [--state-dir DIR] [--stream NAME] [--ca PATH]
  *   pull  --server URL --creds PATH --session-id ID --expected-to ID --public-key-file PEM
- *         [--expected-inbox ID] [--batch N] [--state-dir DIR] [--replay-file PATH] [--timeout-ms MS] [--ca PATH]
+ *         [--expected-inbox ID] [--expected-provenance mac-local|relay] [--expected-from-id ID]
+ *         [--expected-key-id ID] [--batch N] [--drain-local] [--state-dir DIR] [--replay-file PATH]
+ *         [--timeout-ms MS] [--ca PATH]
  *
- * Ephemeral Ed25519 session keypairs live in /dev/shm/ade-cloud/<session_id> on Linux (0700/0600),
+ * Ephemeral Ed25519 session keypairs live in /dev/shm/ade-cloud-<uid>/<session_id> on Linux (0700/0600),
  * falling back to --state-dir or $ADE_CLOUD_RUNTIME_DIR when /dev/shm is unavailable.
  */
 import crypto from "node:crypto";
@@ -32,6 +34,7 @@ import {
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ID_STR_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
@@ -39,7 +42,38 @@ const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const POP_DOMAIN = "ade-cloud-pop-v1\n";
 const DEFAULT_SKEW_SEC = 300;
 const MAX_REPLAY_ENTRIES = 10000;
-const ALLOWED_KINDS = new Set(["live", "handoff", "wake"]);
+const LOCK_TIMEOUT_MS = 10000;
+const LOCK_STALE_MS = 60000;
+
+// Exact item-24 contract parity with bin/ade_sign.py
+const ALLOWED_KINDS = new Set(["live", "report"]);
+const ALLOWED_OWNER_TYPES = new Set(["agent", "operator"]);
+const ALLOWED_PULL_PROVENANCES = new Set(["mac-local", "relay"]);
+const MSG_ALLOWED_KEYS = new Set([
+  "type",
+  "v",
+  "alg",
+  "from",
+  "provenance",
+  "kind",
+  "to",
+  "iat",
+  "exp",
+  "nonce",
+  "payload_hash",
+  "payload",
+  "sig",
+]);
+const FROM_ALLOWED_KEYS = new Set(["type", "id", "key_id"]);
+const TO_ALLOWED_KEYS = new Set(["id", "inbox"]);
+const TTL_POLICY = {
+  "cloud:live": { defaultSec: 600, maxSec: 3600 },
+  "cloud:report": { defaultSec: 43200, maxSec: 86400 },
+  "mac-local:live": { defaultSec: 600, maxSec: 86400 },
+  "mac-local:report": { defaultSec: 43200, maxSec: 86400 },
+  "relay:live": { defaultSec: 600, maxSec: 3600 },
+  "relay:report": { defaultSec: 43200, maxSec: 3600 },
+};
 
 function parseArgs(argv) {
   const cmd = argv[0];
@@ -72,6 +106,27 @@ function assertPrivateDir(dirPath) {
   }
 }
 
+function ensurePrivateDir(dirPath) {
+  // Never chmod an existing path before validating it is a real, user-owned private directory.
+  try {
+    fs.lstatSync(dirPath);
+    assertPrivateDir(dirPath);
+    return;
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const parent = path.dirname(dirPath);
+  if (parent && parent !== dirPath && !fs.existsSync(parent)) {
+    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  }
+  try {
+    fs.mkdirSync(dirPath, { mode: 0o700 });
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+  }
+  assertPrivateDir(dirPath);
+}
+
 function assertPrivateRegularFile(filePath, { requirePrivateMode = true } = {}) {
   const st = fs.lstatSync(filePath);
   if (st.isSymbolicLink() || !st.isFile()) {
@@ -94,14 +149,9 @@ function resolveSessionStateDir(sessionId, explicitDir) {
       ? path.join("/dev/shm", `ade-cloud-${uidTag}`)
       : path.join(os.tmpdir(), `ade-cloud-${uidTag}`);
   }
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  fs.chmodSync(base, 0o700);
-  assertPrivateDir(base);
-
+  ensurePrivateDir(base);
   const dir = path.join(base, sessionId);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  assertPrivateDir(dir);
+  ensurePrivateDir(dir);
   return dir;
 }
 
@@ -120,42 +170,99 @@ function atomicWritePrivateFile(targetPath, content, mode = 0o600) {
   fs.renameSync(tmpPath, targetPath);
 }
 
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const arr = new Int32Array(sab);
+  Atomics.wait(arr, 0, 0, ms);
+}
+
+function withDirLock(lockPath, fn) {
+  const dir = path.dirname(lockPath);
+  assertPrivateDir(dir);
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.lstatSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timeout acquiring state lock: ${lockPath}`);
+      }
+      sleepSync(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
+  }
+}
+
 function loadOrCreateEphemeralKeypair(sessionDir) {
   assertPrivateDir(sessionDir);
-  const privPath = path.join(sessionDir, "ephemeral.key.pem");
-  const pubPath = path.join(sessionDir, "ephemeral.pub.pem");
-  const hasPriv = fs.existsSync(privPath);
-  const hasPub = fs.existsSync(pubPath);
+  const lockPath = path.join(sessionDir, ".keypair.lock");
+  return withDirLock(lockPath, () => {
+    const privPath = path.join(sessionDir, "ephemeral.key.pem");
+    const pubPath = path.join(sessionDir, "ephemeral.pub.pem");
 
-  if (hasPriv) {
+    // Attempt exclusive first creation via O_EXCL on ephemeral.key.pem so concurrent
+    // invocations can never replace a key another process already generated.
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const candidatePrivPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    let created = false;
+    try {
+      const fd = fs.openSync(privPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeFileSync(fd, candidatePrivPem, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      created = true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+
     assertPrivateRegularFile(privPath, { requirePrivateMode: true });
-    const privateKeyPem = fs.readFileSync(privPath, "utf8");
+    const privateKeyPem = created ? candidatePrivPem : fs.readFileSync(privPath, "utf8");
     const privKeyObj = crypto.createPrivateKey(privateKeyPem);
     const derivedPubPem = crypto.createPublicKey(privKeyObj).export({ type: "spki", format: "pem" }).toString();
-    if (!hasPub) {
-      // Recover cleanly from a partial creation where only private key existed.
+
+    if (!fs.existsSync(pubPath)) {
       atomicWritePrivateFile(pubPath, derivedPubPem, 0o600);
     } else {
       assertPrivateRegularFile(pubPath, { requirePrivateMode: false });
       const existingPubPem = fs.readFileSync(pubPath, "utf8");
       if (existingPubPem.trim() !== derivedPubPem.trim()) {
-        throw new Error("ephemeral public key does not match private key");
+        if (created) {
+          // Orphaned stale pub file left before first private key existed: align to winning private key.
+          atomicWritePrivateFile(pubPath, derivedPubPem, 0o600);
+        } else {
+          throw new Error("ephemeral public key does not match private key");
+        }
       }
     }
     return { privateKeyPem, publicKeyPem: derivedPubPem, privPath, pubPath };
-  }
-  if (hasPub) {
-    // Orphaned pub key without private key from interrupted creation: replace cleanly.
-    assertPrivateRegularFile(pubPath, { requirePrivateMode: false });
-    fs.unlinkSync(pubPath);
-  }
-
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  atomicWritePrivateFile(privPath, privateKeyPem, 0o600);
-  atomicWritePrivateFile(pubPath, publicKeyPem, 0o600);
-  return { privateKeyPem, publicKeyPem, privPath, pubPath };
+  });
 }
 
 function loadExistingPrivateKey(sessionDir) {
@@ -205,35 +312,55 @@ function sha256Digest(str) {
   return `sha256:${crypto.createHash("sha256").update(str, "utf8").digest("hex")}`;
 }
 
-function loadReplayMap(replayPath, nowSec) {
-  if (!fs.existsSync(replayPath)) return {};
-  assertPrivateRegularFile(replayPath, { requirePrivateMode: true });
-  const parsed = JSON.parse(fs.readFileSync(replayPath, "utf8"));
+function loadPullStoreLocked(storePath, nowSec) {
+  if (!fs.existsSync(storePath)) {
+    return { version: 1, entries: {} };
+  }
+  assertPrivateRegularFile(storePath, { requirePrivateMode: true });
+  const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("corrupt pull replay file");
+    throw new Error("corrupt pull store file");
   }
-  const pruned = {};
-  for (const [k, exp] of Object.entries(parsed)) {
-    if (Number.isSafeInteger(exp) && exp > nowSec - DEFAULT_SKEW_SEC) {
-      pruned[k] = exp;
+  if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object" || Array.isArray(parsed.entries)) {
+    throw new Error("invalid pull store schema");
+  }
+  const kept = {};
+  for (const [k, rec] of Object.entries(parsed.entries)) {
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+      throw new Error("corrupt pull store entry");
     }
+    const expired = Number.isSafeInteger(rec.expSec) && rec.expSec <= nowSec - DEFAULT_SKEW_SEC;
+    // Prune ONLY expired entries that have already been ACKed and delivered; never evict live or unacked entries.
+    if (expired && rec.acked === true) continue;
+    kept[k] = rec;
   }
-  return pruned;
+  return { version: 1, entries: kept };
 }
 
-function saveReplayMap(replayPath, replayMap) {
-  const entries = Object.entries(replayMap);
-  if (entries.length > MAX_REPLAY_ENTRIES) {
-    entries.sort((a, b) => b[1] - a[1]);
-    replayMap = Object.fromEntries(entries.slice(0, MAX_REPLAY_ENTRIES));
-  }
-  atomicWritePrivateFile(replayPath, `${JSON.stringify(replayMap, null, 2)}\n`, 0o600);
+function savePullStoreLocked(storePath, store) {
+  atomicWritePrivateFile(storePath, `${JSON.stringify(store, null, 2)}\n`, 0o600);
 }
 
-function verifyInboundEnvelope(rawText, { pubKeyPem, expectedTo, expectedInbox, replayMap, nowSec }) {
+function verifyInboundEnvelope(
+  rawText,
+  {
+    pubKeyPem,
+    expectedTo,
+    expectedInbox,
+    expectedProvenance,
+    expectedFromId,
+    expectedKeyId,
+    nowSec,
+  }
+) {
   const obj = parseStrictJson(rawText);
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     throw new Error("envelope must be a JSON object");
+  }
+  for (const k of Object.keys(obj)) {
+    if (!MSG_ALLOWED_KEYS.has(k)) {
+      throw new Error(`unexpected envelope field: ${k}`);
+    }
   }
   if (obj.type !== MSG_TYPE || obj.v !== CONTRACT_VERSION) {
     throw new Error("unsupported message type or version");
@@ -242,25 +369,54 @@ function verifyInboundEnvelope(rawText, { pubKeyPem, expectedTo, expectedInbox, 
     throw new Error("disallowed signature algorithm");
   }
   const fromObj = obj.from;
+  if (!fromObj || typeof fromObj !== "object" || Array.isArray(fromObj)) {
+    throw new Error("malformed envelope from field");
+  }
+  for (const k of Object.keys(fromObj)) {
+    if (!FROM_ALLOWED_KEYS.has(k)) {
+      throw new Error(`unexpected from field: ${k}`);
+    }
+  }
   if (
-    !fromObj ||
-    typeof fromObj !== "object" ||
     typeof fromObj.type !== "string" ||
+    !ALLOWED_OWNER_TYPES.has(fromObj.type) ||
     typeof fromObj.id !== "string" ||
+    !ID_STR_RE.test(fromObj.id) ||
     typeof fromObj.key_id !== "string" ||
-    !ID_STR_RE.test(fromObj.id)
+    !KEY_ID_RE.test(fromObj.key_id)
   ) {
     throw new Error("malformed envelope from field");
   }
+  if (expectedFromId && fromObj.id !== expectedFromId) {
+    throw new Error("envelope sender from.id does not match --expected-from-id");
+  }
+  if (expectedKeyId && fromObj.key_id !== expectedKeyId) {
+    throw new Error("envelope sender from.key_id does not match --expected-key-id");
+  }
+  if (typeof obj.provenance !== "string" || !ALLOWED_PULL_PROVENANCES.has(obj.provenance)) {
+    throw new Error("disallowed outbound provenance");
+  }
+  if (expectedProvenance && obj.provenance !== expectedProvenance) {
+    throw new Error("envelope provenance does not match --expected-provenance");
+  }
   const toObj = obj.to;
-  if (!toObj || typeof toObj !== "object" || toObj.id !== expectedTo) {
+  if (!toObj || typeof toObj !== "object" || Array.isArray(toObj)) {
+    throw new Error("malformed envelope to field");
+  }
+  for (const k of Object.keys(toObj)) {
+    if (!TO_ALLOWED_KEYS.has(k)) {
+      throw new Error(`unexpected to field: ${k}`);
+    }
+  }
+  if (toObj.id !== expectedTo) {
     throw new Error("envelope recipient to.id does not match --expected-to");
   }
-  if (expectedInbox && toObj.inbox !== expectedInbox) {
+  if (expectedInbox !== null && toObj.inbox !== expectedInbox) {
     throw new Error("envelope recipient to.inbox does not match --expected-inbox");
   }
-  if (typeof obj.kind !== "string" || !ALLOWED_KINDS.has(obj.kind)) {
-    throw new Error("invalid envelope kind");
+  const kind = obj.kind === undefined ? "live" : obj.kind;
+  if (typeof kind !== "string" || !ALLOWED_KINDS.has(kind)) {
+    throw new Error("invalid envelope kind (expected live or report)");
   }
   if (typeof obj.nonce !== "string" || !NONCE_RE.test(obj.nonce)) {
     throw new Error("invalid envelope nonce");
@@ -269,6 +425,10 @@ function verifyInboundEnvelope(rawText, { pubKeyPem, expectedTo, expectedInbox, 
   const expSec = parseUtcSec(obj.exp);
   if (iatSec === null || expSec === null || expSec <= iatSec) {
     throw new Error("invalid envelope iat/exp timestamps");
+  }
+  const policy = TTL_POLICY[`${obj.provenance}:${kind}`];
+  if (!policy || expSec - iatSec > policy.maxSec) {
+    throw new Error(`envelope TTL exceeds item-24 limit for ${obj.provenance}/${kind}`);
   }
   if (iatSec > nowSec + DEFAULT_SKEW_SEC) {
     throw new Error("envelope iat is in the future beyond clock skew");
@@ -286,15 +446,14 @@ function verifyInboundEnvelope(rawText, { pubKeyPem, expectedTo, expectedInbox, 
   if (!crypto.timingSafeEqual(Buffer.from(computedHash, "utf8"), Buffer.from(obj.payload_hash, "utf8"))) {
     throw new Error("payload_hash mismatch");
   }
-  const replayKey = `${expectedTo}:${fromObj.key_id}:${obj.nonce}`;
-  if (Object.prototype.hasOwnProperty.call(replayMap, replayKey)) {
-    throw new Error("envelope nonce already replayed");
-  }
   const sigOk = verifyObjectSignature(obj, pubKeyPem);
   if (sigOk !== true) {
     throw new Error("Ed25519 signature verification failed");
   }
-  return { obj, replayKey, expSec };
+  const scope = expectedInbox ? `${expectedTo}/${expectedInbox}` : expectedTo;
+  const replayKey = `${scope}:${fromObj.key_id}:${obj.nonce}`;
+  const envDigest = sha256Digest(canonicalize(obj));
+  return { obj, replayKey, expSec, envDigest };
 }
 
 async function cmdPing(flags) {
@@ -366,15 +525,16 @@ async function cmdSend(flags) {
   const sessionDir = resolveSessionStateDir(sessionId, flags["state-dir"] || null);
   const privateKeyPem = loadExistingPrivateKey(sessionDir);
   const bodyText = fs.readFileSync(file, "utf8");
-  const now = Math.floor(Date.now() / 1000);
-  const ttl = Number(flags.ttl || 3600);
-  if (!Number.isSafeInteger(ttl) || ttl < 60 || ttl > 86400) {
-    throw new Error("--ttl must be an integer between 60 and 86400 seconds");
+  const kind = flags.kind || "live";
+  if (!ALLOWED_KINDS.has(kind)) throw new Error("--kind must be live or report");
+  const policy = TTL_POLICY[`cloud:${kind}`];
+  const ttl = flags.ttl !== undefined ? Number(flags.ttl) : policy.defaultSec;
+  if (!Number.isSafeInteger(ttl) || ttl < 60 || ttl > policy.maxSec) {
+    throw new Error(`--ttl for cloud/${kind} must be an integer between 60 and ${policy.maxSec} seconds`);
   }
+  const now = Math.floor(Date.now() / 1000);
   const nonce = flags.nonce ? String(flags.nonce) : `msg-${crypto.randomBytes(16).toString("hex")}`;
   if (!NONCE_RE.test(nonce)) throw new Error("--nonce must match ^[A-Za-z0-9._-]{16,128}$");
-  const kind = flags.kind || "live";
-  if (!ALLOWED_KINDS.has(kind)) throw new Error("--kind must be live, handoff, or wake");
   const payload = { session_id: sessionId, body: bodyText };
   const payloadCanon = canonicalize(payload);
   const unsigned = {
@@ -398,12 +558,19 @@ async function cmdSend(flags) {
   const nc = await connectNats({ serverUrl: server, credsFile: creds, caFile: flags.ca || null });
   try {
     const subject = `ade.cloud.in.${sessionId}.msg`;
-    const pubAck = await nc.jetstreamPublish(subject, envJson, {
-      timeoutMs: Number(flags["timeout-ms"] || 10000),
-      inboxPrefix: `_INBOX.${sessionId}`,
-      headers: { "Nats-Msg-Id": nonce },
-      expectedStream,
-    });
+    let pubAck;
+    try {
+      pubAck = await nc.jetstreamPublish(subject, envJson, {
+        timeoutMs: Number(flags["timeout-ms"] || 10000),
+        inboxPrefix: `_INBOX.${sessionId}`,
+        headers: { "Nats-Msg-Id": nonce },
+        expectedStream,
+      });
+    } catch (err) {
+      // Preserve generated retry nonce so caller can safely retry with `--nonce` without duplicating messages.
+      err.retryInfo = { session_id: sessionId, nonce, msg_id: nonce };
+      throw err;
+    }
     return {
       ok: true,
       action: "send",
@@ -430,59 +597,223 @@ async function cmdPull(flags) {
     "expected-to": expectedTo,
     "public-key-file": pubKeyFile,
   } = flags;
-  if (!server || !creds || !sessionId || !expectedTo || !pubKeyFile) {
-    throw new Error("pull requires --server, --creds, --session-id, --expected-to, and --public-key-file");
+  if (flags.now !== undefined) {
+    throw new Error("--now override is disallowed on pull; wall-clock UTC is always enforced");
+  }
+  if (!sessionId || !expectedTo) {
+    throw new Error("pull requires --session-id and --expected-to");
   }
   if (!ID_STR_RE.test(expectedTo)) throw new Error("invalid --expected-to");
+  const sessionDir = resolveSessionStateDir(sessionId, flags["state-dir"] || null);
+  const storePath = flags["replay-file"] ? path.resolve(flags["replay-file"]) : path.join(sessionDir, "pull-store.json");
+  const lockPath = `${storePath}.lock`;
+
+  // Local durable recovery mode: retrieve verified messages persisted before a crash/partial failure.
+  if (flags["drain-local"]) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const recovered = withDirLock(lockPath, () => {
+      const store = loadPullStoreLocked(storePath, nowSec);
+      const out = [];
+      for (const rec of Object.values(store.entries)) {
+        if (rec.envelope && !rec.retrieved) {
+          out.push(rec.envelope);
+          rec.retrieved = true;
+        }
+      }
+      savePullStoreLocked(storePath, store);
+      return out;
+    });
+    return {
+      ok: true,
+      action: "pull-drain-local",
+      session_id: sessionId,
+      expected_to: expectedTo,
+      count: recovered.length,
+      messages: recovered,
+    };
+  }
+
+  if (!server || !creds || !pubKeyFile) {
+    throw new Error("pull requires --server, --creds, --session-id, --expected-to, and --public-key-file");
+  }
   const batch = flags.batch !== undefined ? Number(flags.batch) : 1;
   if (!Number.isSafeInteger(batch) || batch < 1 || batch > 100) {
     throw new Error("--batch must be an integer between 1 and 100");
   }
+  const expectedProvenance = flags["expected-provenance"] || "mac-local";
+  if (!ALLOWED_PULL_PROVENANCES.has(expectedProvenance)) {
+    throw new Error("--expected-provenance must be mac-local or relay");
+  }
+  const expectedFromId = flags["expected-from-id"] || null;
+  const expectedKeyId = flags["expected-key-id"] || null;
+  const expectedInbox = flags["expected-inbox"] || null;
   const pubKeyPem = fs.readFileSync(pubKeyFile, "utf8");
-  const sessionDir = resolveSessionStateDir(sessionId, flags["state-dir"] || null);
-  const replayPath = flags["replay-file"] ? path.resolve(flags["replay-file"]) : path.join(sessionDir, "pull-replay.json");
-  const nowSec = flags.now !== undefined ? Number(flags.now) : Math.floor(Date.now() / 1000);
-  const replayMap = loadReplayMap(replayPath, nowSec);
 
   const nc = await connectNats({ serverUrl: server, credsFile: creds, caFile: flags.ca || null });
+  const messages = [];
   try {
     const reqSubject = `$JS.API.CONSUMER.MSG.NEXT.ADE_CLOUD_OUT_V1.out_${sessionId}`;
     const timeoutMs = Number(flags["timeout-ms"] || 5000);
-    const messages = [];
     for (let i = 0; i < batch; i++) {
-      const msg = await nc.request(
-        reqSubject,
-        JSON.stringify({ batch: 1, no_wait: true }),
-        { timeoutMs, inboxPrefix: `_INBOX.${sessionId}` }
-      );
+      let msg;
+      try {
+        msg = await nc.request(
+          reqSubject,
+          JSON.stringify({ batch: 1, no_wait: true }),
+          { timeoutMs, inboxPrefix: `_INBOX.${sessionId}` }
+        );
+      } catch (err) {
+        if (messages.length > 0) {
+          return {
+            ok: false,
+            partial: true,
+            action: "pull",
+            session_id: sessionId,
+            expected_to: expectedTo,
+            verified: true,
+            count: messages.length,
+            messages,
+            error: err?.message || "pull interrupted mid-batch",
+            _exitCode: 1,
+          };
+        }
+        throw err;
+      }
       if (msg.headersRaw.includes("404 No Messages")) {
         break;
       }
       const rawText = msg.payload.toString("utf8");
+      const nowSec = Math.floor(Date.now() / 1000);
       let verified;
       try {
         verified = verifyInboundEnvelope(rawText, {
           pubKeyPem,
           expectedTo,
-          expectedInbox: flags["expected-inbox"] || null,
-          replayMap,
+          expectedInbox,
+          expectedProvenance,
+          expectedFromId,
+          expectedKeyId,
           nowSec,
         });
       } catch (err) {
         if (msg.reply) {
-          nc.publish(msg.reply, "-NAK");
-          await nc.flush();
+          try {
+            nc.publish(msg.reply, "-NAK");
+            await nc.flush();
+          } catch {}
+        }
+        if (messages.length > 0) {
+          return {
+            ok: false,
+            partial: true,
+            action: "pull",
+            session_id: sessionId,
+            expected_to: expectedTo,
+            verified: true,
+            count: messages.length,
+            messages,
+            error: `outbound message rejected before ACK: ${err.message}`,
+            _exitCode: 1,
+          };
         }
         throw new Error(`outbound message rejected before ACK: ${err.message}`);
       }
-      // Persist replay protection BEFORE acknowledging delivery to JetStream.
-      replayMap[verified.replayKey] = verified.expSec;
-      saveReplayMap(replayPath, replayMap);
+
+      // Single serialized transaction: check replay / crash-recovery redelivery, enforce capacity fail-closed,
+      // and durably store the verified envelope BEFORE sending +ACK to JetStream.
+      let storeOutcome;
+      try {
+        storeOutcome = withDirLock(lockPath, () => {
+          const store = loadPullStoreLocked(storePath, nowSec);
+          const existing = store.entries[verified.replayKey];
+          if (existing) {
+            if (existing.acked === false && existing.digest === verified.envDigest) {
+              // Crash-recovery redelivery: previously stored locally before +ACK completed.
+              return { status: "recover", envelope: existing.envelope || verified.obj };
+            }
+            return { status: "replay" };
+          }
+          if (Object.keys(store.entries).length >= MAX_REPLAY_ENTRIES) {
+            return { status: "capacity" };
+          }
+          store.entries[verified.replayKey] = {
+            expSec: verified.expSec,
+            digest: verified.envDigest,
+            acked: false,
+            retrieved: false,
+            envelope: verified.obj,
+          };
+          savePullStoreLocked(storePath, store);
+          return { status: "stored", envelope: verified.obj };
+        });
+      } catch (err) {
+        if (msg.reply) {
+          try {
+            nc.publish(msg.reply, "-NAK");
+            await nc.flush();
+          } catch {}
+        }
+        if (messages.length > 0) {
+          return {
+            ok: false,
+            partial: true,
+            action: "pull",
+            session_id: sessionId,
+            expected_to: expectedTo,
+            verified: true,
+            count: messages.length,
+            messages,
+            error: `pull store error: ${err.message}`,
+            _exitCode: 1,
+          };
+        }
+        throw err;
+      }
+
+      if (storeOutcome.status === "replay" || storeOutcome.status === "capacity") {
+        const reason =
+          storeOutcome.status === "replay"
+            ? "outbound message rejected before ACK: envelope nonce already replayed"
+            : "outbound message rejected before ACK: pull replay store at capacity";
+        if (msg.reply) {
+          try {
+            nc.publish(msg.reply, "-NAK");
+            await nc.flush();
+          } catch {}
+        }
+        if (messages.length > 0) {
+          return {
+            ok: false,
+            partial: true,
+            action: "pull",
+            session_id: sessionId,
+            expected_to: expectedTo,
+            verified: true,
+            count: messages.length,
+            messages,
+            error: reason,
+            _exitCode: 1,
+          };
+        }
+        throw new Error(reason);
+      }
+
+      // Send +ACK only after durable local storage succeeded; then mark acked + retrieved under lock.
       if (msg.reply) {
         nc.publish(msg.reply, "+ACK");
         await nc.flush();
       }
-      messages.push(verified.obj);
+      withDirLock(lockPath, () => {
+        const store = loadPullStoreLocked(storePath, nowSec);
+        if (store.entries[verified.replayKey]) {
+          store.entries[verified.replayKey].acked = true;
+          store.entries[verified.replayKey].retrieved = true;
+          // Drop envelope body once acked and about to be emitted on stdout (keep compact replay nonce + expSec).
+          delete store.entries[verified.replayKey].envelope;
+          savePullStoreLocked(storePath, store);
+        }
+      });
+      messages.push(storeOutcome.envelope);
     }
     return {
       ok: true,
@@ -506,12 +837,20 @@ async function main() {
   else if (cmd === "send") res = await cmdSend(flags);
   else if (cmd === "pull") res = await cmdPull(flags);
   else throw new Error(`unsupported subcommand: ${cmd || "(none)"} (expected ping|hello|send|pull)`);
+  const exitCode = res._exitCode || 0;
+  if ("_exitCode" in res) delete res._exitCode;
   process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  if (exitCode !== 0) process.exit(exitCode);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
-    process.stdout.write(`${JSON.stringify({ ok: false, error: err?.message || "client error" })}\n`);
+    const payload = {
+      ok: false,
+      error: err?.message || "client error",
+      ...(err?.retryInfo ? err.retryInfo : {}),
+    };
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
     process.exit(1);
   });
 }
