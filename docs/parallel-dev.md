@@ -375,9 +375,18 @@ plus the PRs ahead of it; it removes a PR whose checks fail or that conflicts. S
 can still carry, and it does **not** remove the need for item 3: a textual conflict still falls out of the queue and needs
 resolving. Three caveats must hold before anyone turns it on:
 
-***a.*** **Availability.** Merge queues are for public repositories owned by an organization (or private ones on Enterprise
-Cloud). `djbclark/djbclark-ade` is user-owned today; the queue becomes possible only after the repository moves to `frdminc`
-(`~/CLAUDE.md` item 41, `project_frdminc_org_move`) and only while it is public.
+***a.*** **Availability: unverified against current docs.** The page cited above (read in full 2026-12-07) has no eligibility
+statement: it says only that repository administrators can require a merge queue through branch protection and that wildcard
+branch patterns are not allowed; "About protected branches", "Merging a pull request with a merge queue" and the plans page
+(checked 2026-12-07) say nothing about which repositories qualify, and the "About merge queues" URL returned 404. The only
+statements found are 2023 announcements (checked 2026-12-07 through the web-fetch agent, as the firecrawl tools returned 502):
+the [general-availability changelog](https://github.blog/changelog/2023-07-12-pull-request-merge-queue-is-now-generally-available/)
+reads "Merge queue is available on private and public repos on the GitHub Enterprise Cloud plan" and "all public repos owned by
+organizations", and the [GA post](https://github.blog/news-insights/product-news/github-merge-queue-is-generally-available/)
+(updated April 25, 2024) words it differently ("a managed organization with public repositories and GitHub Enterprise Cloud
+users"). Treat that as a lead, not a rule: before anyone enables a queue, check it against GitHub's current docs and the
+repository's plan. `djbclark/djbclark-ade` is user-owned today, so a move to `frdminc` (`~/CLAUDE.md` item 41,
+`project_frdminc_org_move`) is a possible precondition, not a confirmed one.
 
 ***b.*** **The `merge_group` event.** Checks that branch protection requires must also run on `merge_group`; the docs say the
 queue "will wait for required checks to be reported" and that the event "is separate from the `pull_request` and `push`
@@ -390,7 +399,7 @@ comments and head; a queue branch has no PR. Under a queue the check would have 
 already passed it when it was queued) and `bin/ade-merge-ready merge-now` would have to enqueue instead of squash-merging
 directly. `gh pr merge` is documented to need no merge strategy on a queue branch and to enable auto-merge when required checks
 have not passed; whether `--match-head-commit` is honoured on that path is **not verified here** and is part of the pilot.
-Pilot in a scratch repository in the `frdminc` organization first (AGENTS.md order 12 spirit: prove it on a disposable copy);
+Pilot in a scratch repository first, in the `frdminc` organization if caveat a's eligibility check says an organization is needed (AGENTS.md order 12 spirit: prove it on a disposable copy);
 until then merging stays as it is.
 
 ## VI. Item 4: `bin/ade-ready` (design)
@@ -453,7 +462,7 @@ thing we do not have today is the `ready` query, and that is one read-only scrip
 | 3 | measure again: conflicts per merged PR and `CONFLICTING` PRs, before and after steps 1-2 | steps 1-2 for a week | decides whether step 5 is worth building, and its caps |
 | 4 | `bin/ade-ready` | steps 1-2 | a read-only command; nothing else |
 | 5 | `bin/ade-rebase-worker` | step 3's numbers | a scheduled or lead-run script; the `verdict_stale`, `verdict_missing` and `verdict_block` classes (V.3.g) are added to `ade-merge-ready` in this step and do change what reaches `merge_now`, by design |
-| 6 | merge queue pilot | repository on `frdminc`, public | `merge_group` triggers, marker gate under a queue |
+| 6 | merge queue pilot | eligibility confirmed (section V.5.a; possibly `frdminc`, public) | `merge_group` triggers, marker gate under a queue |
 
 ***1.*** Each step is its own PR with its own adversary round and CI. Steps 2 and 4 touch live coordination (the claim
 registry), so their builds follow AGENTS.md order 12: tests on a temporary `ADE_STATE_DIR`, never the live registry.
