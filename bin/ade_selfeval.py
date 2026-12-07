@@ -24,7 +24,6 @@ import stat
 import sys
 import tempfile
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -46,8 +45,13 @@ PERMIT_MIN = 5                     # same kept-pending kind, within the window
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
 CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
 CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
-SIGN_FAIL_MIN = 3                  # same item-24 verification op failed (`ok=0`), within the window
-SQLITE_ROW_LIMIT = 5000            # cap SQLite rows scanned per source (bounded memory)
+SIGN_FAIL_MIN = 3                  # same item-24 verification/approval op failed (`ok=false`), within the window
+SQLITE_ROW_LIMIT = 5000            # cap SQLite rows fetched per source (bounded memory)
+SQLITE_MAX_BYTES = 64 * 1024 * 1024  # cap read-only snapshot copy size per SQLite file
+SQLITE_QUERY_BUDGET_S = 2.0        # monotonic CPU/IO budget enforced via sqlite3 progress handler
+CLOUD_INBOX_ID_RE = re.compile(r"^[0-9a-f]{24}$")
+ALLOWED_CLOUD_TRANSPORTS = frozenset({"nats-wss", "github-relay", "peer-link"})
+ALLOWED_SIGN_OPS = frozenset({"verify-message", "check-approval"})
 
 EXIT_OK, EXIT_REPORTED, EXIT_USAGE, EXIT_SOURCE = 0, 1, 2, 3
 
@@ -60,7 +64,7 @@ SCRUBBERS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9])S[AOU][A-Z2-7]{56}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])S[AOUCNX][A-Z2-7]{56}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}"),
     re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE|PUBLIC KEY|SIGNATURE)[A-Z ]*-----"),
 )
@@ -210,8 +214,32 @@ class Records:
     permits: list[dict] = field(default_factory=list)         # approval-window permits.jsonl rows
     ghwrites: list[dict] = field(default_factory=list)        # gh-audit writes.jsonl rows
     cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
-    sign_audits: list[dict] = field(default_factory=list)     # {id, ts, op} where ok=0
+    sign_audits: list[dict] = field(default_factory=list)     # sign-audit/verify.jsonl rows (metadata only)
     statuses: list[SourceStatus] = field(default_factory=list)
+
+
+def _copy_regular_bounded(src: Path, dst: Path, max_bytes: int) -> None:
+    """Copy a regular non-symlink file to `dst` without creating anything in `src.parent`, bounded to `max_bytes`."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(src), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError("file exceeds size cap")
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as inf, open(dst, "wb") as outf:
+            while True:
+                chunk = inf.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("file exceeds size cap")
+                outf.write(chunk)
+    finally:
+        os.close(fd)
 
 
 def read_sqlite_readonly(
@@ -220,9 +248,12 @@ def read_sqlite_readonly(
     query: str,
     params: tuple[Any, ...],
     statuses: list[SourceStatus],
+    *,
+    row_limit: int | None = None,
 ) -> list[tuple[Any, ...]]:
-    """Read metadata rows from a local SQLite DB strictly read-only (`mode=ro`, `PRAGMA query_only=ON`).
-    Refuses symlinks and non-regular files; missing DB is `absent`; corrupt/unreadable DB is `unreadable`."""
+    """Read metadata rows from a local SQLite DB via an isolated temp snapshot (zero writes in `path.parent`,
+    even for closed WAL databases, while still seeing committed `-wal` frames from live producers).
+    Refuses symlinks and non-regular files; enforces size cap and a SQLite progress-handler work budget."""
     st = SourceStatus(name, str(path))
     statuses.append(st)
     try:
@@ -236,34 +267,112 @@ def read_sqlite_readonly(
     if stat.S_ISLNK(lstat.st_mode) or not stat.S_ISREG(lstat.st_mode):
         st.state, st.detail = "unreadable", "not a regular file"
         return []
-    uri = f"file:{urllib.parse.quote(str(path), safe='/')}?mode=ro"
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-        conn.execute("PRAGMA query_only = ON")
-        cur = conn.execute(query, params)
-        return list(cur.fetchall())
-    except (sqlite3.Error, OSError) as exc:
-        st.state, st.detail = "unreadable", type(exc).__name__
-        return []
-    finally:
-        if conn is not None:
+
+    wal_path = Path(f"{path}-wal")
+    last_err: str | None = None
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory(prefix="ade-selfeval-ro-") as td:
+            tmp_db = Path(td) / "snapshot.db"
             try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+                _copy_regular_bounded(path, tmp_db, SQLITE_MAX_BYTES)
+            except FileNotFoundError:
+                st.state = "absent"
+                return []
+            except ValueError as exc:
+                st.state, st.detail = "unreadable", str(exc)
+                return []
+            except OSError as exc:
+                st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+                return []
+
+            try:
+                wal_lstat = os.lstat(wal_path)
+            except FileNotFoundError:
+                wal_lstat = None
+            except OSError as exc:
+                st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+                return []
+            if wal_lstat is not None:
+                if stat.S_ISLNK(wal_lstat.st_mode) or not stat.S_ISREG(wal_lstat.st_mode):
+                    st.state, st.detail = "unreadable", "wal not a regular file"
+                    return []
+                try:
+                    _copy_regular_bounded(wal_path, Path(f"{tmp_db}-wal"), SQLITE_MAX_BYTES)
+                except FileNotFoundError:
+                    # Writer closed/checkpointed WAL concurrently; retry snapshot once.
+                    if attempt == 0:
+                        continue
+                    st.state, st.detail = "unreadable", "wal vanished during snapshot"
+                    return []
+                except ValueError as exc:
+                    st.state, st.detail = "unreadable", str(exc)
+                    return []
+                except OSError as exc:
+                    st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+                    return []
+
+            conn: sqlite3.Connection | None = None
+            timed_out = False
+            try:
+                conn = sqlite3.connect(str(tmp_db), timeout=SQLITE_QUERY_BUDGET_S)
+                conn.execute("PRAGMA query_only = ON")
+                deadline = time.monotonic() + SQLITE_QUERY_BUDGET_S
+
+                def _budget(dl: float = deadline) -> int:
+                    nonlocal timed_out
+                    if time.monotonic() > dl:
+                        timed_out = True
+                        return 1
+                    return 0
+
+                conn.set_progress_handler(_budget, 10_000)
+                cur = conn.execute(query, params)
+                rows = list(cur.fetchall())
+                if row_limit is not None and len(rows) > row_limit:
+                    rows = rows[:row_limit]
+                    st.detail = f"truncated at {row_limit} rows"
+                return rows
+            except sqlite3.DatabaseError as exc:
+                if timed_out:
+                    st.state, st.detail = "unreadable", "query_timeout"
+                    return []
+                last_err = type(exc).__name__
+                # Retry once in case a concurrent checkpoint tore the snapshot copy.
+                if attempt == 0:
+                    continue
+                st.state, st.detail = "unreadable", last_err
+                return []
+            except (sqlite3.Error, OSError) as exc:
+                st.state, st.detail = "unreadable", "query_timeout" if timed_out else type(exc).__name__
+                return []
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+    st.state, st.detail = "unreadable", last_err or "DatabaseError"
+    return []
 
 
-def collect_cloud_inbox(home: Path, statuses: list[SourceStatus]) -> list[dict]:
-    """Unacknowledged S9 cloud inbox metadata rows (never reads `payload_json` or untrusted text)."""
+def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
+    """Unacknowledged S9 cloud inbox metadata rows inside the detector's age window (never reads `payload_json`)."""
     db = home / ".local/state/djbclark-ade/cloud-inbox/inbox.db"
+    min_ts = now - CLOUD_UNACKED_MAX_AGE_S
+    max_ts = now - CLOUD_UNACKED_MIN_AGE_S
     rows = read_sqlite_readonly(
         "cloud-inbox",
         db,
         "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
-        "WHERE acked_at IS NULL ORDER BY received_at DESC LIMIT ?",
-        (SQLITE_ROW_LIMIT,),
+        "WHERE acked_at IS NULL "
+        "AND typeof(received_at) IN ('integer', 'real') "
+        "AND received_at >= ? AND received_at <= ? "
+        "AND typeof(inbox_id) = 'text' AND length(inbox_id) = 24 "
+        "AND typeof(transport) = 'text' AND length(transport) <= 24 "
+        "ORDER BY received_at DESC, inbox_id DESC LIMIT ?",
+        (min_ts, max_ts, SQLITE_ROW_LIMIT + 1),
         statuses,
+        row_limit=SQLITE_ROW_LIMIT,
     )
     out: list[dict] = []
     for inbox_id, received_at, transport in rows:
@@ -272,19 +381,9 @@ def collect_cloud_inbox(home: Path, statuses: list[SourceStatus]) -> list[dict]:
 
 
 def collect_sign_audits(home: Path, statuses: list[SourceStatus]) -> list[dict]:
-    """Failed item-24 verification/approval audit rows (`ok = 0`) from replay.sqlite."""
-    db = home / ".local/state/djbclark-ade/sign-replay/replay.sqlite"
-    rows = read_sqlite_readonly(
-        "sign-replay-audit",
-        db,
-        "SELECT id, ts, op FROM audit_events WHERE ok = 0 ORDER BY id DESC LIMIT ?",
-        (SQLITE_ROW_LIMIT,),
-        statuses,
-    )
-    out: list[dict] = []
-    for row_id, ts, op in rows:
-        out.append({"id": row_id, "ts": ts, "op": op})
-    return out
+    """Item-24 verification/approval audit JSONL rows from `sign-audit/verify.jsonl` (`ade_sign.append_audit`)."""
+    audit_log = home / ".local/state/djbclark-ade/sign-audit/verify.jsonl"
+    return read_jsonl("sign-verify-audit", audit_log, statuses)
 
 
 def default_scan_stalls(home: Path, now: float) -> list[Any]:
@@ -380,7 +479,7 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     ade = home / ".local/state/djbclark-ade"
     rec.permits = read_jsonl("approval-window-permits", ade / "approval-window/permits.jsonl", st)
     rec.ghwrites = read_jsonl("gh-audit-writes", ade / "gh-audit/writes.jsonl", st)
-    rec.cloud_inbox = collect_cloud_inbox(home, st)
+    rec.cloud_inbox = collect_cloud_inbox(home, now, st)
     rec.sign_audits = collect_sign_audits(home, st)
     return rec
 
@@ -504,9 +603,12 @@ def detect_cloud_inbox_unacked(records: Records, now: float) -> list[Evidence]:
     for r in records.cloud_inbox:
         iid = r.get("inbox_id")
         rec_at = r.get("received_at")
+        transport = r.get("transport")
         if (
             not isinstance(iid, str)
-            or not SAFE_ID_RE.fullmatch(iid)
+            or not CLOUD_INBOX_ID_RE.fullmatch(iid)
+            or not isinstance(transport, str)
+            or transport not in ALLOWED_CLOUD_TRANSPORTS
             or not isinstance(rec_at, (int, float))
             or isinstance(rec_at, bool)
         ):
@@ -516,30 +618,41 @@ def detect_cloud_inbox_unacked(records: Records, now: float) -> list[Evidence]:
             continue
         age = now - t
         if CLOUD_UNACKED_MIN_AGE_S <= age <= CLOUD_UNACKED_MAX_AGE_S:
-            transport = safe_token(r.get("transport", "unknown"), 24)
             out.append(Evidence("cloud-inbox-unacked", f"cloud-inbox:{iid}", t,
                                 f"cloud-inbox-unacked id={iid} transport={transport}"))
     return out
 
 
 def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
-    """>= SIGN_FAIL_MIN failed item-24 verification/approval audit events (`ok=0`) of the same `op` in window -> `sign-verify-failed:<op>`."""
+    """>= SIGN_FAIL_MIN failed item-24 verification/approval audit events (`ok=False`) of the same `op` in window -> `sign-verify-failed:<op>`."""
     items = []
+    seen_same: dict[tuple[str, str, str, str, str, str], int] = {}
     for r in records.sign_audits:
-        t = parse_time(r.get("ts"))
-        row_id = r.get("id")
+        if r.get("ok") is not False:
+            continue
+        ts_raw = r.get("ts")
+        t = parse_time(ts_raw)
+        op = r.get("op")
         if (
             t is None
+            or not isinstance(ts_raw, str)
             or now - t > window_s
             or t > now + SKEW_S
-            or not isinstance(row_id, int)
-            or isinstance(row_id, bool)
-            or row_id < 0
+            or not isinstance(op, str)
+            or op not in ALLOWED_SIGN_OPS
         ):
             continue
-        op = safe_token(r.get("op", "unknown"), 32)
-        items.append((op, Evidence(f"sign-verify-failed:{op}", f"sign-audit:{row_id}", t,
-                                   f"sign-verify-failed id={row_id} op={op}")))
+        fc_raw = r.get("failure_class")
+        fc = safe_token(fc_raw, 32) if isinstance(fc_raw, str) and fc_raw else "unknown"
+        nonce = r.get("nonce") if isinstance(r.get("nonce"), str) else ""
+        key_id = r.get("claimed_key_id") if isinstance(r.get("claimed_key_id"), str) else ""
+        scope = r.get("receiver_scope") if isinstance(r.get("receiver_scope"), str) else ""
+        sig = (ts_raw, op, fc, nonce, key_id, scope)
+        ord_n = seen_same.get(sig, 0)
+        seen_same[sig] = ord_n + 1
+        fid = short_hash(f"{ts_raw}|{op}|{fc}|{nonce}|{key_id}|{scope}|{ord_n}", 12)
+        items.append((op, Evidence(f"sign-verify-failed:{op}", f"sign-audit:{fid}", t,
+                                   f"sign-verify-failed id={fid} op={op} class={fc}")))
     return [ev for grp in _group(items).values() if len(grp) >= SIGN_FAIL_MIN for ev in grp]
 
 

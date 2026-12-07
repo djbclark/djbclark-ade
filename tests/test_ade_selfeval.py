@@ -5,7 +5,9 @@ real home, the real Paseo or the network.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -640,12 +642,14 @@ def test_the_wrapper_writes_no_bytecode_in_a_dry_run_or_a_real_run(tmp_path, w):
         assert not (bindir / "__pycache__").exists(), flags
 
 
-# ---------------------------------------------------------------- S9 cloud inbox & sign replay audit detectors
+# ---------------------------------------------------------------- S9 cloud inbox & sign verify audit detectors
 
-def _make_cloud_inbox_db(path: Path, rows: list[tuple[str, int, str, int | None, str]]) -> Path:
+def _make_cloud_inbox_db(path: Path, rows: list[tuple[str, object, str, int | None, str]], *, wal: bool = False) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             "CREATE TABLE cloud_inbox_messages ("
             "inbox_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, transport TEXT NOT NULL, "
@@ -662,18 +666,9 @@ def _make_cloud_inbox_db(path: Path, rows: list[tuple[str, int, str, int | None,
     return path
 
 
-def _make_sign_replay_db(path: Path, rows: list[tuple[int, str, str, int]]) -> Path:
+def _write_sign_audit_jsonl(path: Path, rows: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.execute(
-            "CREATE TABLE audit_events ("
-            "id INTEGER PRIMARY KEY, ts TEXT NOT NULL, op TEXT NOT NULL, ok INTEGER NOT NULL)"
-        )
-        conn.executemany("INSERT INTO audit_events (id, ts, op, ok) VALUES (?, ?, ?, ?)", rows)
-        conn.commit()
-    finally:
-        conn.close()
+    path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
     return path
 
 
@@ -688,6 +683,8 @@ def test_cloud_inbox_unacked_fires_only_in_age_window_and_never_reads_payload(w,
             ("c3d4e5f60718293a4b5c6d7e", int(NOW - 3 * H), "github-relay", int(NOW - H), secret_payload),  # acked
             ("d4e5f60718293a4b5c6d7e8f", int(NOW - 10 * 24 * H), "nats-wss", None, secret_payload),   # too old
             ("bad id with spaces", int(NOW - 3 * H), "nats-wss", None, secret_payload),               # invalid id
+            ("A1B2C3D4E5F60718293A4B5C", int(NOW - 3 * H), "nats-wss", None, secret_payload),         # uppercase non-hex id
+            ("e5f60718293a4b5c6d7e8f90", int(NOW - 3 * H), "rogue-transport", None, secret_payload),  # non-allowlisted transport
         ],
     )
     assert w.run("--json", "--dry-run") == 1
@@ -701,44 +698,158 @@ def test_cloud_inbox_unacked_fires_only_in_age_window_and_never_reads_payload(w,
     assert TOKEN_GH not in out and "SECRET" not in out
 
 
-def test_sign_verify_failed_repeat_threshold_and_window(w, capsys):
-    db = w.ade / "sign-replay/replay.sqlite"
-    _make_sign_replay_db(
+def test_cloud_inbox_wal_closed_and_live_never_write_source_dir(w, capsys):
+    db = w.ade / "cloud-inbox/inbox.db"
+    # 1. Closed WAL DB with no -wal/-shm sidecars: dry-run must not create any sidecars.
+    _make_cloud_inbox_db(
         db,
+        [("111111111111111111111111", int(NOW - 3 * H), "nats-wss", None, "{}")],
+        wal=True,
+    )
+    for suf in ("-wal", "-shm"):
+        sidecar = Path(f"{db}{suf}")
+        if sidecar.exists():
+            sidecar.unlink()
+    before_closed = sorted(p.name for p in db.parent.iterdir())
+    assert before_closed == ["inbox.db"]
+    assert w.run("--json", "--dry-run") == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert [p.name for p in sorted(db.parent.iterdir())] == before_closed
+    assert any(c["cause"] == "cloud-inbox-unacked" for c in payload["causes"])
+
+    # 2. Live WAL writer with an uncheckpointed committed row in inbox.db-wal: reader sees it without writing source dir.
+    writer = sqlite3.connect(str(db))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute(
+            "INSERT INTO cloud_inbox_messages (inbox_id, received_at, transport, acked_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("222222222222222222222222", int(NOW - 4 * H), "github-relay", None, "{}"),
+        )
+        writer.commit()
+        before_live = sorted(p.name for p in db.parent.iterdir())
+        assert w.run("--json", "--dry-run") == 1
+        payload2 = json.loads(capsys.readouterr().out)
+        assert sorted(p.name for p in db.parent.iterdir()) == before_live
+        ids = {e["id"] for c in payload2["causes"] if c["cause"] == "cloud-inbox-unacked" for e in c["evidence"]}
+        assert ids == {"cloud-inbox:111111111111111111111111", "cloud-inbox:222222222222222222222222"}
+    finally:
+        writer.close()
+
+
+def test_cloud_inbox_prelimit_filter_and_visible_truncation(w, capsys, monkeypatch):
+    monkeypatch.setattr(se, "SQLITE_ROW_LIMIT", 3)
+    db = w.ade / "cloud-inbox/inbox.db"
+    rows: list[tuple[str, object, str, int | None, str]] = []
+    # Flood of newer (<2h) rows and malformed text timestamps that must NOT crowd out eligible rows.
+    for i in range(10):
+        rows.append((f"{i:024x}", int(NOW - 60 - i), "nats-wss", None, "{}"))
+    rows.append(("ff0000000000000000000001", "not-a-timestamp", "nats-wss", None, "{}"))
+    # Four eligible rows in [now-7d, now-2h] -> 3 returned and truncation made visible in source detail.
+    for j in range(4):
+        rows.append((f"aa000000000000000000000{j}", int(NOW - (3 + j) * H), "nats-wss", None, "{}"))
+    _make_cloud_inbox_db(db, rows)
+    assert w.run("--json", "--dry-run") == 1
+    payload = json.loads(capsys.readouterr().out)
+    srcs = {s["name"]: s for s in payload["sources"]}
+    assert srcs["cloud-inbox"]["state"] == "ok"
+    assert "truncated at 3 rows" in srcs["cloud-inbox"]["detail"]
+    ev_list = [c for c in payload["causes"] if c["cause"] == "cloud-inbox-unacked"][0]["evidence"]
+    assert [e["id"] for e in ev_list] == [
+        "cloud-inbox:aa0000000000000000000002",
+        "cloud-inbox:aa0000000000000000000001",
+        "cloud-inbox:aa0000000000000000000000",
+    ]
+
+
+def test_sign_verify_failed_repeat_threshold_window_and_allowlist(w, capsys):
+    audit_log = w.ade / "sign-audit/verify.jsonl"
+    _write_sign_audit_jsonl(
+        audit_log,
         [
-            (1, z(NOW - H), "verify_message", 0),
-            (2, z(NOW - 2 * H), "verify_message", 0),
-            (3, z(NOW - 3 * H), "verify_message", 0),
-            (4, z(NOW - H), "verify_message", 1),          # ok=1 ignored
-            (5, z(NOW - H), "check_approval", 0),          # below threshold (only 2)
-            (6, z(NOW - 2 * H), "check_approval", 0),
-            (7, z(NOW - 48 * H), "check_approval", 0),     # outside 24h window
+            {"ts": z(NOW - H), "op": "verify-message", "ok": False, "failure_class": "signature", "nonce": "n1"},
+            {"ts": z(NOW - 2 * H), "op": "verify-message", "ok": False, "failure_class": "signature", "nonce": "n2"},
+            {"ts": z(NOW - 3 * H), "op": "verify-message", "ok": False, "failure_class": "expired", "nonce": "n3"},
+            {"ts": z(NOW - H), "op": "verify-message", "ok": True, "failure_class": None, "nonce": "n4"},
+            {"ts": z(NOW - H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a1"},
+            {"ts": z(NOW - 2 * H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a2"},
+            {"ts": z(NOW - 48 * H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a3"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r1"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r2"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r3"},
         ],
     )
     assert w.run("--json", "--dry-run") == 1
     payload = json.loads(capsys.readouterr().out)
     causes = {c["cause"]: c for c in payload["causes"]}
-    assert "sign-verify-failed:verify_message" in causes
-    assert causes["sign-verify-failed:verify_message"]["distinct_count"] == 3
-    assert "sign-verify-failed:check_approval" not in causes
+    assert "sign-verify-failed:verify-message" in causes
+    assert causes["sign-verify-failed:verify-message"]["distinct_count"] == 3
+    assert "sign-verify-failed:check-approval" not in causes
+    assert "sign-verify-failed:rogue-op" not in causes
 
 
-def test_sqlite_sources_refuse_symlink_and_corrupt_db(w, capsys):
+def test_sign_verify_failed_repeat_end_to_end_producer_and_dedup(w, capsys, monkeypatch):
+    import ade_sign
+
+    audit_log = w.ade / "sign-audit/verify.jsonl"
+    replay_db = w.ade / "sign-replay/replay.sqlite"
+    session_db = w.ade / "sign-keys/session-keys.sqlite"
+    static_reg = w.ade / "sign-keys/static-keys.json"
+    static_reg.parent.mkdir(parents=True, exist_ok=True)
+    static_reg.write_text('{"version":1,"keys":{}}\n', encoding="utf-8")
+    static_reg.chmod(0o600)
+
+    # Trigger 3 real verification failures through ade_sign.verify_message (writes real verify.jsonl rows).
+    for i in range(3):
+        ok, _info = ade_sign.verify_message(
+            f"{{\"bad\": {i}}}",
+            expected_to="lead-1",
+            static_path=static_reg,
+            session_db=session_db,
+            replay_db=replay_db,
+            audit_log=audit_log,
+        )
+        assert ok is False
+
+    # Align selfeval clock with wall-clock UTC timestamps written by ade_sign.append_audit.
+    monkeypatch.setattr(se, "time", se.time)
+    now_real = time.time()
+    buf1 = io.StringIO()
+    with contextlib.redirect_stdout(buf1):
+        rc1 = se.main(["--home", str(w.home), "--json"], now=now_real)
+    assert rc1 == 1
+    payload1 = json.loads(buf1.getvalue())
+    causes1 = {c["cause"]: c for c in payload1["causes"]}
+    assert "sign-verify-failed:verify-message" in causes1
+    assert causes1["sign-verify-failed:verify-message"]["distinct_count"] == 3
+
+    # Repeat scan on the exact same audit log deduplicates cleanly (exit 0, nothing new).
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc2 = se.main(["--home", str(w.home), "--json"], now=now_real + 5.0)
+    assert rc2 == 0
+    payload2 = json.loads(buf2.getvalue())
+    assert payload2["causes"] == []
+
+
+def test_sqlite_and_audit_sources_refuse_symlink_and_corrupt_files(w, capsys):
     real = _make_cloud_inbox_db(w.home / "outside.db", [("a1b2c3d4e5f60718293a4b5c", int(NOW - 3 * H), "nats-wss", None, "{}")])
     link = w.ade / "cloud-inbox/inbox.db"
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(real)
-    corrupt = w.ade / "sign-replay/replay.sqlite"
-    corrupt.parent.mkdir(parents=True, exist_ok=True)
-    corrupt.write_bytes(b"not a sqlite database")
+    corrupt_audit = w.ade / "sign-audit/verify.jsonl"
+    corrupt_audit.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_audit.write_text("not-json\nalso-not-json\n", encoding="utf-8")
     assert w.run("--json", "--dry-run") == 3
     payload = json.loads(capsys.readouterr().out)
     srcs = {s["name"]: s for s in payload["sources"]}
     assert srcs["cloud-inbox"]["state"] == "unreadable"
-    assert srcs["sign-replay-audit"]["state"] == "unreadable"
+    assert srcs["sign-verify-audit"]["state"] == "unreadable"
 
 
-def test_nkey_seed_is_scrubbed():
-    fake_seed = "SA" + "A" * 56
-    assert fake_seed not in se.scrub(f"leak {fake_seed} here")
-    assert se.REDACTED in se.scrub(f"leak {fake_seed} here")
+def test_nkey_seed_prefixes_are_all_scrubbed():
+    for prefix in ("SA", "SO", "SU", "SC", "SN", "SX"):
+        fake_seed = prefix + "A" * 56
+        scrubbed = se.scrub(f"leak {fake_seed} here")
+        assert fake_seed not in scrubbed
+        assert se.REDACTED in scrubbed
