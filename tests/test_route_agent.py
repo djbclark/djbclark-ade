@@ -913,7 +913,7 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
         self.assertIsNone(r.route("frontier", quota=q, role="keeper"))
         self.assertEqual(r.suggest_model(r.BY_NAME["claude"], "frontier", q["claude"]), "claude-mythos-5-2 --effort high")
         for svc in r.SERVICES:
-            self.assertFalse(any("xhigh" in m and "fable" in m for m in svc.models.values()), svc.name)
+            self.assertFalse(any("xhigh" in m and ("fable" in m or "mythos" in m) for m in svc.models.values()), svc.name)
 
     def test_codex_frontier_is_the_top_frontier_model(self):
         c = r.route("frontier", quota=IDLE)

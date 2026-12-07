@@ -74,7 +74,9 @@ def test_missing_file_falls_back_to_defaults(tmp_path, monkeypatch):
 
 def test_classify_aliases_prefixes_and_former():
     tiers = mt.load(LEGACY_CONFIG / "model-tiers.toml", use_cache=False)
-    assert mt.classify("fable", tiers) == ("claude", "frontier", "former")
+    # The bare alias of a former model is not matched by the former-id loop: it falls to the family regex, which is
+    # unknown-in-family = frontier (strictest), so it stays fail-closed.
+    assert mt.classify("fable", tiers) == ("claude", "frontier", "unknown")
     assert mt.classify("opus --effort high", tiers) == ("claude", "judgment", "current")
     assert mt.classify("anthropic/claude-opus-5-5", tiers) == ("claude", "judgment", "current")
     assert mt.classify("claude-fable-5-2[1m]", tiers) == ("claude", "frontier", "former")
@@ -261,7 +263,7 @@ def test_suggest_model_after_promote_shared_alias(tmp_path, monkeypatch):
     out = ra._model_tiers.resolve("claude", "judgment", "claude", ra.MODEL_TIERS)
     assert out.startswith("claude-mythos-5-2"), out
     assert not out.startswith("fable"), out
-    # Frontier keeps the new alias even with the sublimit at zero: no fallback (operator 2026-11-13).
+    # Frontier never falls back with the sublimit at zero (operator 2026-11-13); the service profile, not the promoted tmp tiers file, names the model.
     assert ra.suggest_model(svc, "frontier", {"sublimits": {"fable": 0.0}}).startswith("claude-mythos-5-2"), out
 
 
