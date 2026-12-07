@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 41
+    assert len(by_id) == 43
     disable_updates = by_id["desktop-disable-app-updates"]
     assert disable_updates["component"] == "paseo"
     assert disable_updates["repo"] == "frdminc/paseo"
