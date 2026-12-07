@@ -91,6 +91,7 @@ def send_request(base: Path, ws: paseo_client.WsClient, sender: str, requested: 
 
     trusted_ancestors(base)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    trusted_ancestors(base)
     private_dir(base)
     folder = base / ident
     request_path, receipt_path, ack_path = (
