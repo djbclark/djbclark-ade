@@ -16,6 +16,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -41,6 +42,14 @@ INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
 PERMIT_MIN = 5                     # same kept-pending kind, within the window
 GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
+CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
+CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
+SIGN_FAIL_MIN = 3                  # same item-24 verification/approval op failed (`ok=false`), within the window
+CLOUD_INBOX_MAX_ITEMS = 5000       # cap eligible unacked cloud-inbox rows retained per scan (bounded memory)
+CLOUD_META_MAX_BYTES = 4 * 1024 * 1024  # cap payload-free unacked-meta.json read size
+CLOUD_INBOX_ID_RE = re.compile(r"^[0-9a-f]{24}$")
+ALLOWED_CLOUD_TRANSPORTS = frozenset({"nats-wss", "github-relay", "peer-link"})
+ALLOWED_SIGN_OPS = frozenset({"verify-message", "check-approval"})
 
 EXIT_OK, EXIT_REPORTED, EXIT_USAGE, EXIT_SOURCE = 0, 1, 2, 3
 
@@ -53,6 +62,7 @@ SCRUBBERS = (
     re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])S[AOUCNX][A-Z2-7]{56}(?![A-Za-z0-9])"),
     re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}"),
     re.compile(r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE|PUBLIC KEY|SIGNATURE)[A-Z ]*-----"),
 )
@@ -150,30 +160,71 @@ class SourceStatus:
                 "skipped_lines": self.skipped_lines}
 
 
-def read_jsonl(name: str, path: Path, statuses: list[SourceStatus]) -> list[dict]:
-    """Rows of a JSONL file (its last TAIL_BYTES). A missing file is `absent` (not an error); an unreadable one, or a file whose every
-    line is malformed, is `unreadable` (exit 3, the partial report is still printed); single malformed lines are counted and skipped."""
+def read_jsonl(
+    name: str,
+    path: Path,
+    statuses: list[SourceStatus],
+    *,
+    include_offsets: bool = False,
+) -> list[dict]:
+    """Rows of a JSONL file (its last TAIL_BYTES). A missing file is `absent` (not an error); an unreadable one, symlink,
+    non-regular file, or a file whose every line is malformed, is `unreadable` (exit 3, the partial report is still printed);
+    single malformed lines are counted and skipped."""
     st = SourceStatus(name, str(path))
     statuses.append(st)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):             # a FIFO or device would hang or never end
-            st.state, st.detail = "unreadable", "not a regular file"
-            return []
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            if size > TAIL_BYTES:
-                f.seek(size - TAIL_BYTES)
-                f.readline()                       # drop the cut line
-            data = f.read()
+        fd = os.open(str(path), flags)
     except FileNotFoundError:
         st.state = "absent"
         return []
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return []
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):                       # a FIFO or device would hang or never end
+            st.state, st.detail = "unreadable", "not a regular file"
+            return []
+        size = fst.st_size
+        base_offset = 0
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            if size > TAIL_BYTES:
+                # Single bounded read including 1 preceding byte so a tail landing cleanly on a
+                # record boundary keeps that complete record, and an oversized line never reads past TAIL_BYTES.
+                tail_start = size - TAIL_BYTES
+                f.seek(tail_start - 1)
+                raw_buf = f.read(TAIL_BYTES + 1)
+                if len(raw_buf) <= 1:
+                    data = b""
+                    base_offset = tail_start
+                elif raw_buf[0:1] == b"\n":
+                    data = raw_buf[1:]
+                    base_offset = tail_start
+                else:
+                    body = raw_buf[1:]
+                    nl = body.find(b"\n")
+                    if nl == -1:
+                        data = b""
+                        base_offset = tail_start + len(body)
+                    else:
+                        data = body[nl + 1:]
+                        base_offset = tail_start + nl + 1
+            else:
+                data = f.read(TAIL_BYTES)
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    finally:
+        os.close(fd)
     rows: list[dict] = []
     nonempty = 0
-    for raw in data.splitlines():
+    pos = base_offset
+    gen_prefix = f"{fst.st_dev}:{fst.st_ino}:"
+    for raw_line in data.splitlines(keepends=True):
+        line_offset = pos
+        pos += len(raw_line)
+        raw = raw_line.rstrip(b"\r\n")
         if not raw.strip():
             continue
         nonempty += 1
@@ -183,6 +234,8 @@ def read_jsonl(name: str, path: Path, statuses: list[SourceStatus]) -> list[dict
             st.skipped_lines += 1
             continue
         if isinstance(rec, dict):
+            if include_offsets:
+                rec = {**rec, "_selfeval_loc": f"{gen_prefix}{line_offset}"}
             rows.append(rec)
         else:
             st.skipped_lines += 1
@@ -201,7 +254,138 @@ class Records:
     guard: list[dict] = field(default_factory=list)           # load-watch guard.jsonl rows (inventoried, read, no detector yet)
     permits: list[dict] = field(default_factory=list)         # approval-window permits.jsonl rows
     ghwrites: list[dict] = field(default_factory=list)        # gh-audit writes.jsonl rows
+    cloud_inbox: list[dict] = field(default_factory=list)     # {inbox_id, received_at, transport} (metadata only)
+    sign_audits: list[dict] = field(default_factory=list)     # sign-audit/verify.jsonl rows (metadata only)
     statuses: list[SourceStatus] = field(default_factory=list)
+
+
+def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
+    """Read strictly payload-free unacked S9 cloud inbox metadata from `cloud-inbox/inbox.unacked-meta.json`.
+
+    Never touches SQLite WAL sidecars, never creates temporary files (true zero-write `--dry-run`), and never
+    reads `payload_json` or sender text. Detects producer staleness (`inbox.unacked-meta.dirty` or `inbox.db`
+    present without a projection -> `unreadable`, exit 3), validates producer-contract fields and age bounds
+    before the 5,000-row cap, and surfaces producer or consumer truncation in `SourceStatus.detail`."""
+    inbox_dir = home / ".local/state/djbclark-ade/cloud-inbox"
+    meta_path = inbox_dir / "inbox.db.unacked-meta.json"
+    dirty_path = inbox_dir / "inbox.db.unacked-meta.dirty"
+    db_path = inbox_dir / "inbox.db"
+    st = SourceStatus("cloud-inbox", str(meta_path))
+    statuses.append(st)
+
+    try:
+        os.lstat(dirty_path)
+        st.state, st.detail = "unreadable", "projection stale (dirty marker present; run ade-cloud-inbox sync-meta)"
+        return []
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(meta_path), flags)
+    except FileNotFoundError:
+        try:
+            os.lstat(db_path)
+            st.state, st.detail = "unreadable", "projection missing while inbox.db exists; run ade-cloud-inbox sync-meta"
+            return []
+        except FileNotFoundError:
+            st.state = "absent"
+            return []
+        except OSError as exc:
+            st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+            return []
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            st.state, st.detail = "unreadable", "not a regular file"
+            return []
+        if fst.st_size > CLOUD_META_MAX_BYTES:
+            st.state, st.detail = "unreadable", "file exceeds size cap"
+            return []
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(CLOUD_META_MAX_BYTES + 1)
+        if len(raw) > CLOUD_META_MAX_BYTES:
+            st.state, st.detail = "unreadable", "file exceeds size cap"
+            return []
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    finally:
+        os.close(fd)
+
+    try:
+        doc = json.loads(raw.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, ValueError):
+        st.state, st.detail = "unreadable", "invalid json"
+        return []
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("unacked"), list):
+        st.state, st.detail = "unreadable", "invalid schema"
+        return []
+    producer_truncated = doc.get("truncated") is True
+    recent_truncated = doc.get("recent_truncated") is True
+    updated_at_raw = doc.get("updated_at")
+    updated_at: float | None = None
+    if isinstance(updated_at_raw, (int, float)) and not isinstance(updated_at_raw, bool):
+        try:
+            cand = float(updated_at_raw)
+            if math.isfinite(cand):
+                updated_at = cand
+        except (OverflowError, ValueError):
+            updated_at = None
+
+    eligible: list[dict] = []
+    for item in doc["unacked"]:
+        if not isinstance(item, dict):
+            st.skipped_lines += 1
+            continue
+        iid = item.get("inbox_id")
+        rec_at = item.get("received_at")
+        transport = item.get("transport")
+        if (
+            not isinstance(iid, str)
+            or not CLOUD_INBOX_ID_RE.fullmatch(iid)
+            or not isinstance(transport, str)
+            or transport not in ALLOWED_CLOUD_TRANSPORTS
+            or not isinstance(rec_at, (int, float))
+            or isinstance(rec_at, bool)
+        ):
+            st.skipped_lines += 1
+            continue
+        try:
+            t = float(rec_at)
+        except (OverflowError, ValueError):
+            st.skipped_lines += 1
+            continue
+        if not math.isfinite(t) or t > now + SKEW_S:
+            continue
+        age = now - t
+        if CLOUD_UNACKED_MIN_AGE_S <= age <= CLOUD_UNACKED_MAX_AGE_S:
+            eligible.append({"inbox_id": iid, "received_at": t, "transport": transport})
+
+    # Deterministic order: newest first, tie-broken by inbox_id descending; cap AFTER producer validation & age filter.
+    eligible.sort(key=lambda r: (r["received_at"], r["inbox_id"]), reverse=True)
+    if len(eligible) > CLOUD_INBOX_MAX_ITEMS:
+        eligible = eligible[:CLOUD_INBOX_MAX_ITEMS]
+        st.state, st.detail = "unreadable", f"incomplete coverage: truncated at {CLOUD_INBOX_MAX_ITEMS} rows; run ade-cloud-inbox sync-meta"
+    elif producer_truncated:
+        st.state, st.detail = "unreadable", "incomplete coverage: overdue rows truncated at publish; run ade-cloud-inbox sync-meta"
+    elif recent_truncated and (updated_at is None or now > updated_at):
+        st.state, st.detail = "unreadable", "incomplete coverage: recent rows truncated at publish may now be overdue; run ade-cloud-inbox sync-meta"
+    elif recent_truncated:
+        st.detail = "recent rows truncated at publish"
+    return eligible
+
+
+def collect_sign_audits(home: Path, statuses: list[SourceStatus]) -> list[dict]:
+    """Item-24 verification/approval audit JSONL rows from `sign-audit/verify.jsonl` (`ade_sign.append_audit`)."""
+    audit_log = home / ".local/state/djbclark-ade/sign-audit/verify.jsonl"
+    return read_jsonl("sign-verify-audit", audit_log, statuses, include_offsets=True)
 
 
 def default_scan_stalls(home: Path, now: float) -> list[Any]:
@@ -297,6 +481,8 @@ def load_records(home: Path, now: float, window_s: float) -> Records:
     ade = home / ".local/state/djbclark-ade"
     rec.permits = read_jsonl("approval-window-permits", ade / "approval-window/permits.jsonl", st)
     rec.ghwrites = read_jsonl("gh-audit-writes", ade / "gh-audit/writes.jsonl", st)
+    rec.cloud_inbox = collect_cloud_inbox(home, now, st)
+    rec.sign_audits = collect_sign_audits(home, st)
     return rec
 
 
@@ -413,6 +599,70 @@ def detect_gh_write_failed_repeat(records: Records, now: float, window_s: float 
     return [ev for grp in _group(items).values() if len(grp) >= GHFAIL_MIN for ev in grp]
 
 
+def detect_cloud_inbox_unacked(records: Records, now: float) -> list[Evidence]:
+    """An unacknowledged S9 cloud inbox message aged CLOUD_UNACKED_MIN_AGE_S..CLOUD_UNACKED_MAX_AGE_S -> `cloud-inbox-unacked`."""
+    out: list[Evidence] = []
+    for r in records.cloud_inbox:
+        iid = r.get("inbox_id")
+        rec_at = r.get("received_at")
+        transport = r.get("transport")
+        if (
+            not isinstance(iid, str)
+            or not CLOUD_INBOX_ID_RE.fullmatch(iid)
+            or not isinstance(transport, str)
+            or transport not in ALLOWED_CLOUD_TRANSPORTS
+            or not isinstance(rec_at, (int, float))
+            or isinstance(rec_at, bool)
+        ):
+            continue
+        t = float(rec_at)
+        if not math.isfinite(t) or t > now + SKEW_S:
+            continue
+        age = now - t
+        if CLOUD_UNACKED_MIN_AGE_S <= age <= CLOUD_UNACKED_MAX_AGE_S:
+            out.append(Evidence("cloud-inbox-unacked", f"cloud-inbox:{iid}", t,
+                                f"cloud-inbox-unacked id={iid} transport={transport}"))
+    return out
+
+
+def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+    """>= SIGN_FAIL_MIN failed item-24 verification/approval audit events (`ok=False`) of the same `op` in window -> `sign-verify-failed:<op>`."""
+    items = []
+    seen_same: dict[tuple[str, str, str, str, str, str], int] = {}
+    for r in records.sign_audits:
+        if r.get("ok") is not False:
+            continue
+        ts_raw = r.get("ts")
+        t = parse_time(ts_raw)
+        op = r.get("op")
+        if (
+            t is None
+            or not isinstance(ts_raw, str)
+            or now - t > window_s
+            or t > now + SKEW_S
+            or not isinstance(op, str)
+            or op not in ALLOWED_SIGN_OPS
+        ):
+            continue
+        fc_raw = r.get("failure_class")
+        fc = safe_token(fc_raw, 32) if isinstance(fc_raw, str) and fc_raw else "unknown"
+        loc = r.get("_selfeval_loc")
+        if isinstance(loc, str) and loc:
+            # Stable across 8 MiB tail rollover: binds file generation (dev:ino) + absolute byte offset.
+            fid = short_hash(f"{loc}|{ts_raw}|{op}|{fc}", 12)
+        else:
+            nonce = r.get("nonce") if isinstance(r.get("nonce"), str) else ""
+            key_id = r.get("claimed_key_id") if isinstance(r.get("claimed_key_id"), str) else ""
+            scope = r.get("receiver_scope") if isinstance(r.get("receiver_scope"), str) else ""
+            sig = (ts_raw, op, fc, nonce, key_id, scope)
+            ord_n = seen_same.get(sig, 0)
+            seen_same[sig] = ord_n + 1
+            fid = short_hash(f"{ts_raw}|{op}|{fc}|{nonce}|{key_id}|{scope}|{ord_n}", 12)
+        items.append((op, Evidence(f"sign-verify-failed:{op}", f"sign-audit:{fid}", t,
+                                   f"sign-verify-failed id={fid} op={op} class={fc}")))
+    return [ev for grp in _group(items).values() if len(grp) >= SIGN_FAIL_MIN for ev in grp]
+
+
 DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("stall-repeat", detect_stall_repeat),
     ("blocked-repeat", detect_blocked_repeat),
@@ -420,8 +670,10 @@ DETECTORS: tuple[tuple[str, Callable[..., list[Evidence]]], ...] = (
     ("incident-lingers", detect_incident_lingers),
     ("permit-kept-repeat", detect_permit_kept_repeat),
     ("gh-write-failed-repeat", detect_gh_write_failed_repeat),
+    ("cloud-inbox-unacked", detect_cloud_inbox_unacked),
+    ("sign-verify-failed-repeat", detect_sign_verify_failed_repeat),
 )
-WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat"}     # take --since; the others have their own fixed windows
+WINDOWED = {"stall-repeat", "permit-kept-repeat", "gh-write-failed-repeat", "sign-verify-failed-repeat"}     # take --since; the others have their own fixed windows
 
 
 def run_detectors(records: Records, now: float, window_s: float) -> list[Evidence]:
@@ -595,6 +847,8 @@ def render_text(reports: list[Reported], statuses: list[SourceStatus], window_h:
     for s in statuses:
         if s.state == "unreadable":
             lines.append(f"  SOURCE UNREADABLE: {scrub(s.name)} ({scrub(s.detail)}) {scrub(s.path)}")
+        elif s.state == "ok" and s.detail:
+            lines.append(f"  SOURCE NOTE: {scrub(s.name)} ({scrub(s.detail)}) {scrub(s.path)}")
     return "\n".join(lines)
 
 

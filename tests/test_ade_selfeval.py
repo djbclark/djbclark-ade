@@ -5,7 +5,9 @@ real home, the real Paseo or the network.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import stat
@@ -637,3 +639,296 @@ def test_the_wrapper_writes_no_bytecode_in_a_dry_run_or_a_real_run(tmp_path, w):
                            capture_output=True, text=True, check=False)
         assert r.returncode in (0, 1), r.stderr
         assert not (bindir / "__pycache__").exists(), flags
+
+
+# ---------------------------------------------------------------- S9 cloud inbox & sign verify audit detectors
+
+def _write_unacked_meta(
+    path: Path,
+    entries: list[dict],
+    *,
+    truncated: bool = False,
+    recent_truncated: bool = False,
+    updated_at: int | None = None,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc: dict = {"version": 1, "truncated": truncated, "recent_truncated": recent_truncated, "unacked": entries}
+    if updated_at is not None:
+        doc["updated_at"] = updated_at
+    path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_sign_audit_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_contract(w, capsys):
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
+    _write_unacked_meta(
+        meta,
+        [
+            {"inbox_id": "a1b2c3d4e5f60718293a4b5c", "received_at": int(NOW - 3 * H), "transport": "nats-wss"},
+            {"inbox_id": "b2c3d4e5f60718293a4b5c6d", "received_at": int(NOW - 0.5 * H), "transport": "nats-wss"},        # too fresh
+            {"inbox_id": "d4e5f60718293a4b5c6d7e8f", "received_at": int(NOW - 10 * 24 * H), "transport": "nats-wss"},    # too old
+            {"inbox_id": "bad id with spaces", "received_at": int(NOW - 3 * H), "transport": "nats-wss"},                # invalid id
+            {"inbox_id": "A1B2C3D4E5F60718293A4B5C", "received_at": int(NOW - 3 * H), "transport": "nats-wss"},          # uppercase non-hex id
+            {"inbox_id": "e5f60718293a4b5c6d7e8f90", "received_at": int(NOW - 3 * H), "transport": "rogue-transport"},   # non-allowlisted transport
+            {"inbox_id": "f60718293a4b5c6d7e8f9012", "received_at": 10**400, "transport": "nats-wss"},                   # huge int must not OverflowError-abort scan
+        ],
+    )
+    assert w.run("--json", "--dry-run") == 1
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    causes = {c["cause"]: c for c in payload["causes"]}
+    assert "cloud-inbox-unacked" in causes
+    ev_list = causes["cloud-inbox-unacked"]["evidence"]
+    assert [e["id"] for e in ev_list] == ["cloud-inbox:a1b2c3d4e5f60718293a4b5c"]
+    assert "transport=nats-wss" in ev_list[0]["line"]
+
+
+def test_cloud_inbox_dry_run_creates_zero_temp_or_source_files(w, capsys, monkeypatch):
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
+    _write_unacked_meta(
+        meta,
+        [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+    )
+    before = sorted(p.name for p in meta.parent.iterdir())
+
+    def forbid_temp(*_a, **_kw):
+        raise AssertionError("dry-run cloud-inbox scan must not create temporary files or directories")
+
+    monkeypatch.setattr(se.tempfile, "TemporaryDirectory", forbid_temp)
+    monkeypatch.setattr(se.tempfile, "mkstemp", forbid_temp)
+    assert w.run("--json", "--dry-run") == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert sorted(p.name for p in meta.parent.iterdir()) == before
+    assert any(c["cause"] == "cloud-inbox-unacked" for c in payload["causes"])
+
+
+def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
+    inbox_dir = w.ade / "cloud-inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    # 1. inbox.db exists without a projection -> unreadable (exit 3), never silently absent.
+    (inbox_dir / "inbox.db").write_bytes(b"sqlite-placeholder")
+    assert w.run("--json", "--dry-run") == 3
+    p1 = json.loads(capsys.readouterr().out)
+    srcs1 = {s["name"]: s for s in p1["sources"]}
+    assert srcs1["cloud-inbox"]["state"] == "unreadable"
+    assert "projection missing" in srcs1["cloud-inbox"]["detail"]
+
+    # 2. Valid projection PLUS dirty marker -> unreadable (exit 3), never silently stale.
+    _write_unacked_meta(
+        inbox_dir / "inbox.db.unacked-meta.json",
+        [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+    )
+    (inbox_dir / "inbox.db.unacked-meta.dirty").write_text("dirty\n", encoding="utf-8")
+    assert w.run("--json", "--dry-run") == 3
+    p2 = json.loads(capsys.readouterr().out)
+    srcs2 = {s["name"]: s for s in p2["sources"]}
+    assert srcs2["cloud-inbox"]["state"] == "unreadable"
+    assert "projection stale" in srcs2["cloud-inbox"]["detail"]
+
+    # 3. Clearing dirty marker with producer truncated=True reports incomplete coverage (exit 3) while still emitting visible findings.
+    (inbox_dir / "inbox.db.unacked-meta.dirty").unlink()
+    _write_unacked_meta(
+        inbox_dir / "inbox.db.unacked-meta.json",
+        [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+        truncated=True,
+        updated_at=int(NOW),
+    )
+    assert w.run("--dry-run") == 3
+    txt = capsys.readouterr().out
+    assert "SOURCE UNREADABLE: cloud-inbox (incomplete coverage: overdue rows truncated" in txt
+    assert "cloud-inbox-unacked" in txt
+
+    # 4. Time-aware recent_truncated contract: at publish time (now == updated_at) omitted recent rows cannot yet be overdue,
+    #    but advancing the clock past updated_at without a refresh reports incomplete coverage (exit 3) naming sync-meta!
+    _write_unacked_meta(
+        inbox_dir / "inbox.db.unacked-meta.json",
+        [{"inbox_id": "222222222222222222222222", "received_at": int(NOW - 60), "transport": "nats-wss"}],
+        truncated=False,
+        recent_truncated=True,
+        updated_at=int(NOW),
+    )
+    assert w.run("--dry-run") == 0
+    txt_now = capsys.readouterr().out
+    assert "SOURCE NOTE: cloud-inbox (recent rows truncated at publish)" in txt_now
+
+    buf_later = io.StringIO()
+    with contextlib.redirect_stdout(buf_later):
+        rc_later = se.main(["--home", str(w.home), "--dry-run"], now=NOW + 2.5 * H)
+    assert rc_later == 3
+    later_out = buf_later.getvalue()
+    assert "incomplete coverage: recent rows truncated at publish may now be overdue" in later_out
+    assert "ade-cloud-inbox sync-meta" in later_out
+
+
+def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and_text(w, capsys, monkeypatch):
+    monkeypatch.setattr(se, "CLOUD_INBOX_MAX_ITEMS", 3)
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
+    entries: list[dict] = []
+    # Flood of newer (<2h), malformed 24-char uppercase IDs, unknown transports, and nonnumeric timestamps:
+    # none of these may displace valid eligible rows before the cap!
+    for i in range(10):
+        entries.append({"inbox_id": f"{i:024x}", "received_at": int(NOW - 60 - i), "transport": "nats-wss"})
+        entries.append({"inbox_id": f"ZZ{i:022d}", "received_at": int(NOW - 2.5 * H), "transport": "nats-wss"})
+        entries.append({"inbox_id": f"cc{i:022x}", "received_at": int(NOW - 2.5 * H), "transport": "rogue"})
+    entries.append({"inbox_id": "ff0000000000000000000001", "received_at": "not-a-timestamp", "transport": "nats-wss"})
+    # Four eligible rows in [now-7d, now-2h] -> 3 returned and incomplete coverage made visible (exit 3) in BOTH JSON and text.
+    for j in range(4):
+        entries.append({"inbox_id": f"aa000000000000000000000{j}", "received_at": int(NOW - (3 + j) * H), "transport": "nats-wss"})
+    _write_unacked_meta(meta, entries, updated_at=int(NOW))
+
+    assert w.run("--json", "--dry-run") == 3
+    payload = json.loads(capsys.readouterr().out)
+    srcs = {s["name"]: s for s in payload["sources"]}
+    assert srcs["cloud-inbox"]["state"] == "unreadable"
+    assert "truncated at 3 rows" in srcs["cloud-inbox"]["detail"]
+    ev_list = [c for c in payload["causes"] if c["cause"] == "cloud-inbox-unacked"][0]["evidence"]
+    assert [e["id"] for e in ev_list] == [
+        "cloud-inbox:aa0000000000000000000002",
+        "cloud-inbox:aa0000000000000000000001",
+        "cloud-inbox:aa0000000000000000000000",
+    ]
+
+    # Default text output must ALSO surface incomplete coverage clearly alongside visible findings.
+    assert w.run("--dry-run") == 3
+    text_out = capsys.readouterr().out
+    assert "SOURCE UNREADABLE: cloud-inbox (incomplete coverage: truncated at 3 rows" in text_out
+
+
+def test_sign_verify_failed_repeat_threshold_window_and_allowlist(w, capsys):
+    audit_log = w.ade / "sign-audit/verify.jsonl"
+    _write_sign_audit_jsonl(
+        audit_log,
+        [
+            {"ts": z(NOW - H), "op": "verify-message", "ok": False, "failure_class": "signature", "nonce": "n1"},
+            {"ts": z(NOW - 2 * H), "op": "verify-message", "ok": False, "failure_class": "signature", "nonce": "n2"},
+            {"ts": z(NOW - 3 * H), "op": "verify-message", "ok": False, "failure_class": "expired", "nonce": "n3"},
+            {"ts": z(NOW - H), "op": "verify-message", "ok": True, "failure_class": None, "nonce": "n4"},
+            {"ts": z(NOW - H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a1"},
+            {"ts": z(NOW - 2 * H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a2"},
+            {"ts": z(NOW - 48 * H), "op": "check-approval", "ok": False, "failure_class": "signature", "nonce": "a3"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r1"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r2"},
+            {"ts": z(NOW - H), "op": "rogue-op", "ok": False, "failure_class": "signature", "nonce": "r3"},
+        ],
+    )
+    assert w.run("--json", "--dry-run") == 1
+    payload = json.loads(capsys.readouterr().out)
+    causes = {c["cause"]: c for c in payload["causes"]}
+    assert "sign-verify-failed:verify-message" in causes
+    assert causes["sign-verify-failed:verify-message"]["distinct_count"] == 3
+    assert "sign-verify-failed:check-approval" not in causes
+    assert "sign-verify-failed:rogue-op" not in causes
+
+
+def test_sign_verify_failed_repeat_tail_rollover_never_reuses_ids(w, capsys, monkeypatch):
+    monkeypatch.setattr(se, "TAIL_BYTES", 320)
+    audit_log = w.ade / "sign-audit/verify.jsonl"
+    same_ts = z(NOW - H)
+    identical = {"ts": same_ts, "op": "verify-message", "ok": False, "failure_class": "signature"}
+    # Three identical rows in the same second -> 3 distinct offset-bound evidence IDs.
+    _write_sign_audit_jsonl(audit_log, [identical, identical, identical])
+    assert w.run("--json") == 1
+    p1 = json.loads(capsys.readouterr().out)
+    ids1 = {e["id"] for c in p1["causes"] if c["cause"] == "sign-verify-failed:verify-message" for e in c["evidence"]}
+    assert len(ids1) == 3
+
+    # Append two more identical rows so the earliest line scrolls past the 320-byte tail window.
+    with open(audit_log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(identical, sort_keys=True) + "\n")
+        fh.write(json.dumps(identical, sort_keys=True) + "\n")
+    # Run past the 24h growth gate: the two appended rows must have brand-new IDs (distinct_count grows 3 -> 5).
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = se.main(["--home", str(w.home), "--since", "48h", "--json"], now=NOW + 25 * H)
+    assert rc == 1
+    p2 = json.loads(buf.getvalue())
+    causes2 = {c["cause"]: c for c in p2["causes"]}
+    assert causes2["sign-verify-failed:verify-message"]["distinct_count"] == 5
+
+
+def test_read_jsonl_preserves_exact_boundary_record(tmp_path, monkeypatch):
+    p = tmp_path / "exact.jsonl"
+    l1 = json.dumps({"n": 1}) + "\n"
+    l2 = json.dumps({"n": 2}) + "\n"
+    l3 = json.dumps({"n": 3}) + "\n"
+    p.write_text(l1 + l2 + l3, encoding="utf-8")
+    # Set TAIL_BYTES to exact byte length of l2 + l3 so the tail lands cleanly on the newline after l1!
+    monkeypatch.setattr(se, "TAIL_BYTES", len((l2 + l3).encode("utf-8")))
+    statuses: list[se.SourceStatus] = []
+    rows = se.read_jsonl("exact", p, statuses, include_offsets=True)
+    assert [r["n"] for r in rows] == [2, 3]
+    assert rows[0]["_selfeval_loc"].endswith(f":{len(l1.encode('utf-8'))}")
+
+
+def test_sign_verify_failed_repeat_end_to_end_producer_and_dedup(w, capsys):
+    import ade_sign
+
+    audit_log = w.ade / "sign-audit/verify.jsonl"
+    replay_db = w.ade / "sign-replay/replay.sqlite"
+    session_db = w.ade / "sign-keys/session-keys.sqlite"
+    static_reg = w.ade / "sign-keys/static-keys.json"
+    static_reg.parent.mkdir(parents=True, exist_ok=True)
+    static_reg.write_text('{"version":1,"keys":{}}\n', encoding="utf-8")
+    static_reg.chmod(0o600)
+
+    # Trigger 3 real verification failures through ade_sign.verify_message (writes real verify.jsonl rows).
+    for i in range(3):
+        ok, _info = ade_sign.verify_message(
+            f"{{\"bad\": {i}}}",
+            expected_to="lead-1",
+            static_path=static_reg,
+            session_db=session_db,
+            replay_db=replay_db,
+            audit_log=audit_log,
+        )
+        assert ok is False
+
+    now_real = time.time()
+    buf1 = io.StringIO()
+    with contextlib.redirect_stdout(buf1):
+        rc1 = se.main(["--home", str(w.home), "--json"], now=now_real)
+    assert rc1 == 1
+    payload1 = json.loads(buf1.getvalue())
+    causes1 = {c["cause"]: c for c in payload1["causes"]}
+    assert "sign-verify-failed:verify-message" in causes1
+    assert causes1["sign-verify-failed:verify-message"]["distinct_count"] == 3
+
+    # Repeat scan on the exact same audit log deduplicates cleanly (exit 0, nothing new).
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc2 = se.main(["--home", str(w.home), "--json"], now=now_real + 5.0)
+    assert rc2 == 0
+    payload2 = json.loads(buf2.getvalue())
+    assert payload2["causes"] == []
+
+
+def test_cloud_meta_and_audit_sources_refuse_symlink_and_corrupt_files(w, capsys):
+    real = _write_unacked_meta(
+        w.home / "outside.json",
+        [{"inbox_id": "a1b2c3d4e5f60718293a4b5c", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+    )
+    link = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real)
+    corrupt_audit = w.ade / "sign-audit/verify.jsonl"
+    corrupt_audit.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_audit.write_text("not-json\nalso-not-json\n", encoding="utf-8")
+    assert w.run("--json", "--dry-run") == 3
+    payload = json.loads(capsys.readouterr().out)
+    srcs = {s["name"]: s for s in payload["sources"]}
+    assert srcs["cloud-inbox"]["state"] == "unreadable"
+    assert srcs["sign-verify-audit"]["state"] == "unreadable"
+
+
+def test_nkey_seed_prefixes_are_all_scrubbed():
+    for prefix in ("SA", "SO", "SU", "SC", "SN", "SX"):
+        fake_seed = prefix + "A" * 56
+        scrubbed = se.scrub(f"leak {fake_seed} here")
+        assert fake_seed not in scrubbed
+        assert se.REDACTED in scrubbed
