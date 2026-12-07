@@ -9,6 +9,7 @@ Enforces S9 structural defenses #3, #4, and #5 (docs/s9-cloud-paseo.md §C):
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -20,6 +21,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,8 +37,10 @@ DEFAULT_GATE_VERDICT = "unverified_s5a_deferred"
 INBOX_ID_RE = re.compile(r"^[0-9a-f]{24}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 UNSAFE_META_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f<>\"'&`]")
+UNACKED_META_MIN_OVERDUE_AGE_S = 2 * 3600
 UNACKED_META_MAX_AGE_S = 7 * 86400
 UNACKED_META_MAX_ROWS = 5000
+UNACKED_META_RECENT_MAX_ROWS = 1000
 UNACKED_META_SKEW_S = 60
 
 # Defense #4: marker & fence-breakout neutralizers applied on read/display.
@@ -115,16 +119,37 @@ def _safe_meta_token(text: str | None) -> str:
 
 def default_unacked_meta_path(db_path: Path | None = None) -> Path:
     base = db_path or default_inbox_db()
-    return base.parent / f"{base.stem}.unacked-meta.json"
+    return base.parent / f"{base.name}.unacked-meta.json"
 
 
 def default_unacked_dirty_path(db_path: Path | None = None) -> Path:
     base = db_path or default_inbox_db()
-    return base.parent / f"{base.stem}.unacked-meta.dirty"
+    return base.parent / f"{base.name}.unacked-meta.dirty"
 
 
 def _unacked_lock_path(db_path: Path) -> Path:
-    return db_path.parent / f"{db_path.stem}.unacked-meta.lock"
+    return db_path.parent / f"{db_path.name}.unacked-meta.lock"
+
+
+@contextlib.contextmanager
+def _projection_lock(db_path: Path) -> Iterator[None]:
+    """Serialize dirty-mark + SQLite commit + projection publish + dirty-clear per DB file."""
+    _ensure_private_parent(db_path)
+    lock_path = _unacked_lock_path(db_path)
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+    try:
+        try:
+            os.fchmod(lock_fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _touch_dirty_marker(db_path: Path) -> None:
@@ -144,94 +169,100 @@ def _touch_dirty_marker(db_path: Path) -> None:
         os.close(fd)
 
 
-def sync_unacked_meta(db_path: Path, *, now_epoch: int | None = None) -> Path:
-    """Atomically publish a bounded, strictly payload-free metadata projection (`<stem>.unacked-meta.json`).
+def _sync_unacked_meta_locked(db_path: Path, *, now_epoch: int | None = None) -> Path:
+    """Publish bounded payload-free projection while caller holds `_projection_lock(db_path)`.
 
-    Serialized under a per-DB exclusive flock (`<stem>.unacked-meta.lock`). Projects only currently unacked
-    rows within the 7-day retention window capped at UNACKED_META_MAX_ROWS (with `truncated: true` when more
-    exist), never includes `payload_json` or sender text, and clears the `<stem>.unacked-meta.dirty` marker
-    only after atomic replacement succeeds.
+    Prioritizes overdue unacked rows (aged 2h..7d, up to UNACKED_META_MAX_ROWS=5000) in a dedicated
+    quota ahead of recent (<2h, up to UNACKED_META_RECENT_MAX_ROWS=1000) rows so a burst of fresh
+    messages can never displace an overdue message in `ade-selfeval`'s detection window.
     """
-    _ensure_private_parent(db_path)
     meta_path = default_unacked_meta_path(db_path)
     dirty_path = default_unacked_dirty_path(db_path)
-    lock_path = _unacked_lock_path(db_path)
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
     min_ts = now - UNACKED_META_MAX_AGE_S
+    overdue_cutoff = now - UNACKED_META_MIN_OVERDUE_AGE_S
     max_ts = now + UNACKED_META_SKEW_S
-    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+    conn = _open_inbox_db(db_path)
     try:
+        overdue_rows = conn.execute(
+            "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
+            "WHERE acked_at IS NULL AND received_at >= ? AND received_at <= ? "
+            "ORDER BY received_at DESC, inbox_id DESC LIMIT ?",
+            (min_ts, overdue_cutoff, UNACKED_META_MAX_ROWS + 1),
+        ).fetchall()
+        recent_rows = conn.execute(
+            "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
+            "WHERE acked_at IS NULL AND received_at > ? AND received_at <= ? "
+            "ORDER BY received_at DESC, inbox_id DESC LIMIT ?",
+            (overdue_cutoff, max_ts, UNACKED_META_RECENT_MAX_ROWS + 1),
+        ).fetchall()
+    finally:
+        conn.close()
+    overdue_truncated = len(overdue_rows) > UNACKED_META_MAX_ROWS
+    recent_truncated = len(recent_rows) > UNACKED_META_RECENT_MAX_ROWS
+    kept = list(overdue_rows[:UNACKED_META_MAX_ROWS]) + list(recent_rows[:UNACKED_META_RECENT_MAX_ROWS])
+    payload = {
+        "version": 1,
+        "updated_at": now,
+        "truncated": overdue_truncated,
+        "recent_truncated": recent_truncated,
+        "unacked": [
+            {
+                "inbox_id": str(r["inbox_id"]),
+                "received_at": int(r["received_at"]),
+                "transport": str(r["transport"]),
+            }
+            for r in kept
+        ],
+    }
+    raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", dir=str(db_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, meta_path)
+        dirty_path.unlink(missing_ok=True)
+    except BaseException:
         try:
-            os.fchmod(lock_fd, 0o600)
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        conn = _open_inbox_db(db_path)
-        try:
-            rows = conn.execute(
-                "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
-                "WHERE acked_at IS NULL AND received_at >= ? AND received_at <= ? "
-                "ORDER BY received_at DESC, inbox_id DESC LIMIT ?",
-                (min_ts, max_ts, UNACKED_META_MAX_ROWS + 1),
-            ).fetchall()
-        finally:
-            conn.close()
-        truncated = len(rows) > UNACKED_META_MAX_ROWS
-        kept = rows[:UNACKED_META_MAX_ROWS]
-        payload = {
-            "version": 1,
-            "updated_at": now,
-            "truncated": truncated,
-            "unacked": [
-                {
-                    "inbox_id": str(r["inbox_id"]),
-                    "received_at": int(r["received_at"]),
-                    "transport": str(r["transport"]),
-                }
-                for r in kept
-            ],
-        }
-        raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{meta_path.name}.", dir=str(db_path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, meta_path)
-            dirty_path.unlink(missing_ok=True)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        raise
     return meta_path
 
 
-def _best_effort_sync_meta(db_path: Path, *, now_epoch: int | None = None) -> tuple[bool, str | None]:
+def sync_unacked_meta(db_path: Path, *, now_epoch: int | None = None, _lock_held: bool = False) -> Path:
+    """Atomically publish `<db_name>.unacked-meta.json` under the per-DB projection lock."""
+    if _lock_held:
+        return _sync_unacked_meta_locked(db_path, now_epoch=now_epoch)
+    with _projection_lock(db_path):
+        return _sync_unacked_meta_locked(db_path, now_epoch=now_epoch)
+
+
+def _best_effort_sync_meta(
+    db_path: Path,
+    *,
+    now_epoch: int | None = None,
+    _lock_held: bool = False,
+) -> tuple[bool, str | None]:
     """Never let a post-commit projection error suppress a durable inbox commit."""
     try:
-        sync_unacked_meta(db_path, now_epoch=now_epoch)
+        sync_unacked_meta(db_path, now_epoch=now_epoch, _lock_held=_lock_held)
         return True, None
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
 
-def _reconcile_meta_if_needed(db_path: Path, *, now_epoch: int | None = None) -> None:
+def _reconcile_meta_if_needed(db_path: Path, *, now_epoch: int | None = None, _lock_held: bool = False) -> None:
     """Self-heal a stale or missing projection on subsequent inbox access or replay redelivery."""
     if not db_path.exists():
         return
     if default_unacked_dirty_path(db_path).exists() or not default_unacked_meta_path(db_path).exists():
-        _best_effort_sync_meta(db_path, now_epoch=now_epoch)
+        _best_effort_sync_meta(db_path, now_epoch=now_epoch, _lock_held=_lock_held)
 
 
 def _open_inbox_db(db_path: Path) -> sqlite3.Connection:
@@ -365,36 +396,38 @@ def ingest_signed_envelope(
         persisted["marker_flags"] = marker_flags
         persisted["received_at"] = int(snap["received_at"])
 
-    ok, res = ade_sign.verify_message(
-        raw_envelope_json,
-        expected_to=expected_to,
-        expected_inbox=expected_inbox,
-        static_path=static_path,
-        session_db=session_db,
-        replay_db=db_path,
-        audit_log=audit_log,
-        now_epoch=now_epoch,
-        include_payload=False,
-        payload_validator=payload_validator,
-        extra_sql_hook=_insert_verified,
-    )
-    if not ok:
-        if res.get("consumed") is True and "inbox_id" in persisted:
-            proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now_epoch)
-            res = {
-                **res,
-                "durable_commit": True,
-                "inbox_id": persisted["inbox_id"],
-                "received_at": persisted["received_at"],
-                "projection_synced": proj_ok,
-                **({"projection_error": proj_err} if proj_err else {}),
-            }
-        elif res.get("failure_class") == "replay":
-            # Self-heal any stale/missing projection left by an interrupted prior commit of this envelope.
-            _reconcile_meta_if_needed(db_path, now_epoch=now_epoch)
-        return False, res
+    # Hold the per-DB projection lock across (dirty-mark -> SQLite verify+commit -> projection publish -> dirty-clear)
+    # so no concurrent publisher can read pre-commit DB state and clear this transaction's dirty marker.
+    with _projection_lock(db_path):
+        ok, res = ade_sign.verify_message(
+            raw_envelope_json,
+            expected_to=expected_to,
+            expected_inbox=expected_inbox,
+            static_path=static_path,
+            session_db=session_db,
+            replay_db=db_path,
+            audit_log=audit_log,
+            now_epoch=now_epoch,
+            include_payload=False,
+            payload_validator=payload_validator,
+            extra_sql_hook=_insert_verified,
+        )
+        if not ok:
+            if res.get("consumed") is True and "inbox_id" in persisted:
+                proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now_epoch, _lock_held=True)
+                res = {
+                    **res,
+                    "durable_commit": True,
+                    "inbox_id": persisted["inbox_id"],
+                    "received_at": persisted["received_at"],
+                    "projection_synced": proj_ok,
+                    **({"projection_error": proj_err} if proj_err else {}),
+                }
+            elif res.get("failure_class") == "replay":
+                _reconcile_meta_if_needed(db_path, now_epoch=now_epoch, _lock_held=True)
+            return False, res
 
-    proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now_epoch)
+        proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now_epoch, _lock_held=True)
     return True, {
         "ok": True,
         "action": "ingested",
@@ -594,29 +627,30 @@ def ack_message(inbox_id: str, *, inbox_db: Path | None = None) -> dict[str, Any
     db_path = inbox_db or default_inbox_db()
     if not db_path.exists():
         raise CloudInboxError(f"inbox message not found: {inbox_id}")
-    conn = _open_inbox_db(db_path)
-    try:
-        now = int(dt.datetime.now(dt.timezone.utc).timestamp())
-        _touch_dirty_marker(db_path)
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.execute(
-            "UPDATE cloud_inbox_messages SET acked_at = COALESCE(acked_at, ?), read_at = COALESCE(read_at, ?) "
-            "WHERE inbox_id = ?",
-            (now, now, inbox_id),
-        )
-        conn.execute("COMMIT")
-        if cur.rowcount == 0:
-            _reconcile_meta_if_needed(db_path, now_epoch=now)
-            raise CloudInboxError(f"inbox message not found: {inbox_id}")
-        proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now)
-        return {
-            "ok": True,
-            "action": "ack",
-            "durable_commit": True,
-            "projection_synced": proj_ok,
-            **({"projection_error": proj_err} if proj_err else {}),
-            "inbox_id": inbox_id,
-            "acked_at": now,
-        }
-    finally:
-        conn.close()
+    with _projection_lock(db_path):
+        conn = _open_inbox_db(db_path)
+        try:
+            now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+            _touch_dirty_marker(db_path)
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE cloud_inbox_messages SET acked_at = COALESCE(acked_at, ?), read_at = COALESCE(read_at, ?) "
+                "WHERE inbox_id = ?",
+                (now, now, inbox_id),
+            )
+            conn.execute("COMMIT")
+            if cur.rowcount == 0:
+                _reconcile_meta_if_needed(db_path, now_epoch=now, _lock_held=True)
+                raise CloudInboxError(f"inbox message not found: {inbox_id}")
+        finally:
+            conn.close()
+        proj_ok, proj_err = _best_effort_sync_meta(db_path, now_epoch=now, _lock_held=True)
+    return {
+        "ok": True,
+        "action": "ack",
+        "durable_commit": True,
+        "projection_synced": proj_ok,
+        **({"projection_error": proj_err} if proj_err else {}),
+        "inbox_id": inbox_id,
+        "acked_at": now,
+    }

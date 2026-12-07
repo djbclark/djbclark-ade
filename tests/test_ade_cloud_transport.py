@@ -714,3 +714,91 @@ def test_cross_runtime_cli_send_and_python_report_pull_parity(tmp_path: Path) ->
         stop_ev.set()
         srv.close()
         t.join(timeout=2.0)
+
+
+def test_projection_overdue_priority_quota_and_non_aliasing_and_serialized_dirty_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify:
+    1. Full DB filename prevents stem aliasing between inbox.db and inbox.sqlite in the same directory.
+    2. Overdue unacked rows (aged 2h..7d) get dedicated priority quota ahead of a burst of recent (<2h) rows.
+    3. Holding _projection_lock serializes concurrent dirty-mark + commit + publish so a publisher never clears
+       another committed transaction's dirty marker.
+    """
+    db_a = tmp_path / "inbox.db"
+    db_b = tmp_path / "inbox.sqlite"
+    assert inbox.default_unacked_meta_path(db_a) != inbox.default_unacked_meta_path(db_b)
+    assert inbox.default_unacked_dirty_path(db_a) != inbox.default_unacked_dirty_path(db_b)
+    assert inbox._unacked_lock_path(db_a) != inbox._unacked_lock_path(db_b)
+
+    monkeypatch.setattr(inbox, "UNACKED_META_MAX_ROWS", 3)
+    monkeypatch.setattr(inbox, "UNACKED_META_RECENT_MAX_ROWS", 2)
+    now = 1_800_000_000
+    conn = inbox._open_inbox_db(db_a)
+    try:
+        # Insert 10 recent (<2h) rows and 1 overdue (3h old) row.
+        for i in range(10):
+            conn.execute(
+                "INSERT INTO cloud_inbox_messages ("
+                "inbox_id, received_at, receiver_id, receiver_inbox, sender_type, sender_id, key_id, "
+                "provenance, kind, nonce, iat, exp, payload_hash, transport, session_id, gate_verdict, "
+                "marker_flags, payload_json) VALUES (?, ?, ?, '', 'agent', 'cloud:s', 'k', 'cloud', 'live', "
+                "?, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'sha256:' || ?, 'nats-wss', 'sess_0001', "
+                "'unverified_s5a_deferred', '[]', '{}')",
+                (f"{i:024x}", now - 60 - i, LEAD_UUID, f"nonce-recent-{i:06d}", "0" * 64),
+            )
+        overdue_id = "aa0000000000000000000001"
+        conn.execute(
+            "INSERT INTO cloud_inbox_messages ("
+            "inbox_id, received_at, receiver_id, receiver_inbox, sender_type, sender_id, key_id, "
+            "provenance, kind, nonce, iat, exp, payload_hash, transport, session_id, gate_verdict, "
+            "marker_flags, payload_json) VALUES (?, ?, ?, '', 'agent', 'cloud:s', 'k', 'cloud', 'live', "
+            "'nonce-overdue-0001', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'sha256:' || ?, 'nats-wss', 'sess_0001', "
+            "'unverified_s5a_deferred', '[]', '{}')",
+            (overdue_id, now - 3 * 3600, LEAD_UUID, "0" * 64),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    meta_path = inbox.sync_unacked_meta(db_a, now_epoch=now)
+    doc = json.loads(meta_path.read_text(encoding="utf-8"))
+    ids = [r["inbox_id"] for r in doc["unacked"]]
+    assert overdue_id in ids
+    assert doc["truncated"] is False
+    assert doc["recent_truncated"] is True
+    assert len(ids) == 3  # 1 overdue + 2 recent cap
+
+    # Serialized lock check: while an active publisher holds _projection_lock, a concurrent ack
+    # blocks until the publisher finishes (so it cannot sneak a commit in between SELECT and dirty-clear).
+    import threading
+
+    order: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_sync() -> None:
+        with inbox._projection_lock(db_a):
+            order.append("sync_lock_acquired")
+            entered.set()
+            release.wait(timeout=3.0)
+            inbox.sync_unacked_meta(db_a, now_epoch=now, _lock_held=True)
+            order.append("sync_done")
+
+    def run_ack() -> None:
+        entered.wait(timeout=3.0)
+        order.append("ack_waiting")
+        inbox.ack_message(overdue_id, inbox_db=db_a)
+        order.append("ack_done")
+
+    t1 = threading.Thread(target=hold_sync)
+    t2 = threading.Thread(target=run_ack)
+    t1.start()
+    t2.start()
+    entered.wait(timeout=3.0)
+    time.sleep(0.1)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert order.index("sync_done") < order.index("ack_done")
+    doc_after = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert overdue_id not in [r["inbox_id"] for r in doc_after["unacked"]]
+    assert not inbox.default_unacked_dirty_path(db_a).exists()

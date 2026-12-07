@@ -14,6 +14,7 @@ Implements docs/signed-agent-message.md:
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as dt
 import fcntl
 import glob
@@ -1767,7 +1768,7 @@ def verify_message(
     # and BEFORE Step 8/9 audit & atomic replay-nonce consumption.
     if payload_validator is not None:
         try:
-            payload_validator(payload, rec)
+            payload_validator(copy.deepcopy(payload), rec)
         except SignError as exc:
             return fail(exc.failure_class, exc.message)
         except ValueError as exc:
