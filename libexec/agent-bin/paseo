@@ -18,13 +18,14 @@
 # is installed, enabled AND in `enforce` mode (`~/.local/state/djbclark-ade/ade-claim.mode`); its default, observe mode, changes nothing.
 # The helper is found beside this script (bin/ade-paseo-guard of the checkout it lives in, through any symlink), never in the cwd.
 #
-# Order of work, cheapest first (no Python unless a `send` word is on the command line):
-#   1. No argument is `send`: exec the real paseo untouched.
-#   2. Otherwise `python3 -I bin/ade-paseo-guard ARGS...`, which parses `[global opts] [agent] send [opts] TARGET` (options may also
-#      follow `agent` and `send`), asks `paseo agent inspect` (the real paseo by absolute path, so the probe never re-enters this
-#      shim), and execs the real paseo: as asked (a live or unknown target, an explicit --host/--home), with the target rewritten
-#      to its successor (a completed or acknowledged self-handoff replaced it), or not at all (exit 4: archived with no successor, a cyclic
-#      ledger, a redirect that would be a send to oneself).
+# Order of work, cheapest first (no Python unless `send` or a Venice-mentioning arg is on the command line):
+#   1. No argument is `send` or mentions `venice` (case-insensitive, covering `pi/venice/*`, `ADE_ALLOW_VENICE`, `VENICE_API_KEY`):
+#      unset `ADE_ALLOW_VENICE` and exec the real paseo untouched.
+#   2. Otherwise `python3 -I bin/ade-paseo-guard ARGS...`, which:
+#      (a) for `[global opts] [agent] send [opts] TARGET`, asks `paseo agent inspect` and passes, redirects, or refuses (exit 4);
+#      (b) for `run`, `agent run|create|update`, `schedule create|update`, refuses `--env`/`-e` setting `ADE_ALLOW_VENICE` or
+#          `VENICE_API_KEY` and refuses Venice.ai targets unless Dann-exempt or explicitly approved via `ADE_ALLOW_VENICE=1`
+#          (operator ruling 2026-12-07; fail-closed exit 4), then unsets `ADE_ALLOW_VENICE` unconditionally before execing real paseo.
 # The real paseo is the first `paseo` on PATH (or ADE_REAL_PASEO) that is a regular executable file and not a shim: every copy of
 # this file is skipped, wherever it lives, so two checkouts' agent-bin directories on one PATH do not call each other.
 # Three re-entry counters stop a wrapper that runs a shim again. ADE_PASEO_SHIM_DEPTH (cap 8) counts only an exec chain: it is valid
@@ -40,8 +41,9 @@
 # every other code is the real paseo's. (127 also: the total passed 256 inside one 10-minute window.)
 # Environment: ADE_REAL_PASEO (the real paseo; skips the PATH search; the shim passes it only to its helper), ADE_PYTHON (default python3),
 # ADE_ALLOW_ARCHIVED_SEND=<full id> (operator: resume one archived agent; the sender's own archived worker needs no override, ruling
-# 2026-11-21), ADE_ALLOW_REPLACED_SEND=<full id> (operator: send to a replaced agent that is still live), ADE_SEND_GUARD_LOG (override
-# and own-worker resume log; default ~/.local/state/djbclark-ade/send-guard-overrides.jsonl).
+# 2026-11-21), ADE_ALLOW_REPLACED_SEND=<full id> (operator: send to a replaced agent that is still live), ADE_ALLOW_VENICE=1 (operator:
+# explicit single-launch approval for Venice.ai; unset before execing real paseo; Dann agents are exempt, ruling 2026-12-07),
+# ADE_SEND_GUARD_LOG (override and own-worker resume log; default ~/.local/state/djbclark-ade/send-guard-overrides.jsonl).
 set -u
 
 self="$0"
@@ -147,12 +149,15 @@ if [ -z "$real" ]; then
   exit 127
 fi
 
-# 1: no `send` word: nothing to judge
-has_send=0
+# 1: fast path: only `send` or Venice-targeting invocations need Python
+needs_guard=0
 for a in "$@"; do
-  if [ "$a" = send ]; then has_send=1; break; fi
+  case "$a" in
+    send | *[Vv][Ee][Nn][Ii][Cc][Ee]*) needs_guard=1; break ;;
+  esac
 done
-if [ "$has_send" = 0 ]; then
+if [ "$needs_guard" = 0 ]; then
+  unset ADE_ALLOW_VENICE
   exec "$real" "$@"
 fi
 
@@ -170,6 +175,7 @@ py="${ADE_PYTHON:-python3}"
 helper=$(helper_path)
 if ! command -v "$py" > /dev/null 2>&1 || ! [ -f "$helper" ]; then
   echo "paseo shim: guard unavailable (needs python3 and bin/ade-paseo-guard); running paseo unguarded" >&2
+  unset ADE_ALLOW_VENICE
   exec "$real" "$@"
 fi
 

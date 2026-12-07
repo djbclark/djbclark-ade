@@ -115,11 +115,25 @@ B8a. **Repo scope for the cline pool (operator 2026-11-02; implemented 2026-11-2
 
 B8b. **Pi pool acceptance in `route`/`plan` (2026-11-22).** A `[[service]]` with `agent = "pi"` that has no row, or `accepted = false`, in `config/pi-pool-acceptance.toml` is no candidate of `route`, `plan` or `adjust` ([pi-defaults.md](pi-defaults.md) B4; before, only `bin/pi-default` read the file). An unreadable or malformed file leaves every Pi service unaccepted. `route_agent.load_pi_acceptance` is the one reader (`bin/ade-pi-pools` calls it).
 
-B8c. **Manual Pi access to Venice.ai and Reality Fabricator (2026-11-25).**
+B8c. **Manual Pi access to Venice.ai and Reality Fabricator (2026-11-25; Venice guard enforced 2026-12-07).**
 The `venice` and `rfab` rows are visible in policy as references for explicit
 operator selection. Both appear in `routing.never_route` and
 `dispatch.operator_gated`. The operator gate takes precedence over repository
-scope, model availability, quota and Pi pool acceptance. See [Pi services](pi-services.md#veniceai-and-reality-fabricator-manual-access-2026-11-25).
+scope, model availability, quota and Pi pool acceptance. Per the 2026-12-07
+operator ruling (`342df0b0` incident), **never launch or switch to Venice.ai
+(`pi/venice*/*` or `venice*`) without specific operator approval for Venice** —
+a generic `"override gates"` reply never authorizes Venice. **Exception:** Dann
+agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`, or a
+persisted/enrolled Dann role `ade.role`/`ade.coord.role`) may call Venice
+without operator approval. Enforced in code by `bin/ade_venice_guard.py` across
+`bin/ade-worker-run` (local only; remote `--target-host` non-Dann Venice
+refused), `bin/ade-paseo-guard` (`libexec/agent-bin/paseo` for `run`,
+`agent run|create|update`, and `schedule create|update`, failing closed),
+`bin/ade_self_session.py`, and `bin/paseo-set-model` (`ADE_ALLOW_VENICE=1` for
+one explicitly approved launch; `--env`/`-e` overrides for `ADE_ALLOW_VENICE`
+and `VENICE_API_KEY` are refused, and `ADE_ALLOW_VENICE` is unconditionally
+stripped before invoking real `paseo` or child helpers so it never leaks to
+spawned agents or daemons). See [Pi services](pi-services.md#veniceai-and-reality-fabricator-manual-access-2026-11-25).
 
 B9a. **Antigravity models and dated changes (updated 2026-11-30).** As of `agy` `1.5.20` (`paseo provider models antigravity --json`, read 2026-11-30), Antigravity lists Neon (`low`/`medium`/`high`/`xhigh`), Carbon (`low`/`medium`/`high`), Hydrogen (`low`/`medium`/`high`/`xhigh`), the three Orchestrator presets (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`), and non-Gemini Claude Opus 5.5 and Sonnet 5.5; direct `gemini-4-argon`, `gemini-3.8-flash`, and `gpt-oss-120b-medium` are gone on 2026-11-30. **Routing policy (`2026-11-30`):** only **Gemini 4 Neon** (`antigravity-neon`, B7) and **Gemini 4 Carbon** (`antigravity-carbon`, B7a, sharing `google:gemini` via `shares_pool`) are routed on Antigravity's Gemini pool; retired Argon (`antigravity-argon` removed), Hydrogen, Flash, and Orchestrator are excluded from Antigravity Gemini pool routing, while Antigravity's separate non-Gemini `claude_gpt` pool remains untouched and unrouted. On **2026-12-01** the Gemini API price of Carbon and Argon rises from $2/$10 to $4/$20 per 1M tokens (Neon stays $3/$15, Hydrogen $1.50/$7.50; <https://aistudio.google.com/docs/pricing>); that touches only an API-key path, which the router never uses (SKILL C7), not the subscription windows.
 

@@ -1,28 +1,16 @@
 #!/usr/bin/env python3
-"""ade-paseo-guard: the decision half of the `paseo` PATH shim (libexec/agent-bin/paseo), ls-06, 2026-11-14.
+"""ade-paseo-guard: the decision half of the `paseo` PATH shim (libexec/agent-bin/paseo), ls-06, 2026-11-14; Venice guard 2026-12-07.
 
-Paseo un-archives and runs an archived agent that gets a message, so a send to an archived or handoff-replaced agent is
-stopped (docs/archived-send-guard.md). The Claude hook sees only Bash and MCP tool calls; a send made from a Python
-`subprocess.run(["paseo", "send", ...])`, a script or a heredoc'd program never reaches it. This helper is the same decision
-in the send path itself, whoever builds the command:
+Two guards run in the `paseo` CLI path itself, whoever builds the command:
+  1. Archived/replaced send guard (docs/archived-send-guard.md): judge `[global opts] [agent] send [opts] TARGET ...`,
+     pass, redirect to successor, or refuse (exit 4). Fails open on its own unexpected errors.
+  2. Venice.ai launch/update guard (operator ruling 2026-12-07, `bin/ade_venice_guard.py`): judge `run`,
+     `agent run|create|update`, and `schedule create|update`; refuse `--env`/`-e` setting `ADE_ALLOW_VENICE` or
+     `VENICE_API_KEY`, and refuse `pi/venice/*` / `venice/*` targets unless Dann-exempt or explicitly approved via
+     `ADE_ALLOW_VENICE=1` (fails closed, exit 4). Always unsets `ADE_ALLOW_VENICE` before `os.execv` of the real paseo.
 
-  ade-paseo-guard paseo-ARGS...         the shim's call: judge `[global opts] [agent] send [opts] TARGET ...`, then exec the real paseo
-
-  pass      (live target, unknown to Paseo, another daemon, any other subcommand): exec the real paseo with the argv as given
-  redirect  (a completed self-handoff replaced the target): rewrite ONLY the target word to its successor, say so on stderr, exec
-  refuse    (archived with no successor, a cyclic ledger, an archived successor, or a redirect to the caller itself): reason and
-            override hint on stderr, exit 4, no exec
-
-The target is parsed with the hook's own rules (`archived_send_gate.locate_send`: global options before `agent`, between `agent` and
-`send` and after `send`; an explicit --host/--home anywhere is not judged), never the message.
-A pass-through is `os.execv`, so the exit code, signals, stdin and stdout are the real paseo's. This is an accident guard, like the
-hook: anything unexpected (an error here, no real paseo found for the probe) runs the real paseo unchanged. Only a refusal
-stops a command. The inspect probe calls the real paseo by its absolute path, so it never re-enters the shim.
-
-Environment: ADE_REAL_PASEO (the real paseo; the shim passes it to this helper alone, which pops it before it runs anything),
-PASEO_AGENT_ID (the sender: an archived worker it (or a lead it replaced) launched is resumed by a send without asking
-anyone, operator ruling 2026-11-21), ADE_ALLOW_ARCHIVED_SEND=<id> and ADE_ALLOW_REPLACED_SEND=<id> (operator only), all read through
-`ade_send_guard.guard`, ADE_SEND_GUARD_LOG (where a replaced-send override and every resume of an owned archived worker are logged).
+Environment: ADE_REAL_PASEO (popped before exec), PASEO_AGENT_ID, ADE_ALLOW_ARCHIVED_SEND=<id>, ADE_ALLOW_REPLACED_SEND=<id>,
+ADE_ALLOW_VENICE=1 (popped unconditionally before exec), ADE_SEND_GUARD_LOG.
 """
 from __future__ import annotations
 
@@ -108,9 +96,57 @@ def run(argv: list[str], env=None) -> int:
             if d.action == sg.REDIRECT:
                 print(f"ade-paseo-guard: {target} was replaced by {d.target}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
-    except Exception as exc:  # noqa: BLE001 - an accident guard: its own bug runs the real paseo, never blocks it
+    except Exception as exc:  # noqa: BLE001 - send guard fails open on its own bug, never blocks unrelated paseo calls
         print(f"ade-paseo-guard: {type(exc).__name__}: {exc}; running paseo unguarded", file=sys.stderr)
         args = list(argv)
+
+    # Venice launch/update guard runs in its own isolated, fail-closed block so it never undoes a send redirect
+    # and never imports ade_venice_guard on unrelated send calls that do not mention Venice.
+    if any("venice" in str(a).lower() for a in args):
+        try:
+            import ade_venice_guard as vguard  # noqa: PLC0415
+            req = vguard.inspect_paseo_argv(args)
+            if req.verb is not None:
+                if req.forbidden_env_keys:
+                    keys = ", ".join(req.forbidden_env_keys)
+                    print(
+                        f"ade-paseo-guard: refusing {req.verb} with --env/-e override for {keys}: "
+                        f"Venice credentials/approvals must never be injected into child agents.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_REFUSED
+                if req.parse_error:
+                    print(
+                        f"ade-paseo-guard: refusing {req.verb} ({req.parse_error}) while Venice appears in arguments.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_REFUSED
+                if vguard.is_venice_target(req.provider_spec, req.model_spec):
+                    # Never trust untrusted CLI --label flags as Dann proof; when --host targets a remote daemon,
+                    # also ignore local --home state files so a crafted local --home cannot bypass a remote launch.
+                    v_agent_ids = () if req.has_remote_host else (env.get("PASEO_AGENT_ID"), req.target_agent_id)
+                    v_paseo_home = None if req.has_remote_host else req.paseo_home
+                    cwd_now = req.cwd or vguard.safe_getcwd()
+                    v_cwds = (cwd_now,) if cwd_now else ()
+                    allowed, detail = vguard.check_venice_launch(
+                        req.provider_spec,
+                        req.model_spec,
+                        env=env,
+                        cwds=v_cwds,
+                        agent_ids=v_agent_ids,
+                        paseo_home=v_paseo_home,
+                    )
+                    if not allowed:
+                        print(f"ade-paseo-guard: {detail}.", file=sys.stderr)
+                        return EXIT_REFUSED
+                    if detail.startswith("operator-approved:"):
+                        print(f"ade-paseo-guard: Venice {req.verb} allowed ({detail})", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - fail closed when Venice appears in argv
+            print(f"ade-paseo-guard: Venice guard error ({type(exc).__name__}: {exc}); failing closed.", file=sys.stderr)
+            return EXIT_REFUSED
+
+    if env is os.environ:
+        os.environ.pop("ADE_ALLOW_VENICE", None)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
