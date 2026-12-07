@@ -23,9 +23,10 @@ agent-to-agent message:
 
 `kind="agent-notification"` (with `event="finished|errored|permission-required|closed"`) is the same shape. Human prompts that
 merely contain an envelope are quoted by `prepareAgentMessage`, so a human cannot forge one through the send path, but nothing
-stops file or web content from containing the text. `delivery.js` queues a message for two quiet seconds, then dispatches it to
-the recipient as a user message with `activeTurnBehavior: steer`. Claude Code then shows a mid-turn message as "The user sent a
-new message while you were working" (observed live on this session) or, in the failure above, next to a tool result.
+stops file or web content from containing the text. Ordinary peer sends use `--behavior queue`. Paseo holds them
+while the recipient's current turn runs. The verified envelope identifies the peer. An acknowledgment confirms they
+read the message. An eligible local steer can appear mid-turn or alongside a tool result, as observed in Claude Code.
+See [the messaging policy](messaging-architecture.md) for the control and receipt rules.
 
 ## The mechanism: `claude/hooks/peer_trust_gate.py`
 

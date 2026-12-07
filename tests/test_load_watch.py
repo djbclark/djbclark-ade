@@ -1798,30 +1798,25 @@ def _step4():
 
 def test_watch_step4_sends_only_sourced_idle_plain_and_rate_limited():
     """PR 888 round 2: a sourceless `paseo send` interrupts a running turn, so every send Step 4 adds needs a Paseo session,
-    an idle lead, no --behavior flag, a once-per-hour cap and a label source that exists (inspect has no labels)."""
+    an idle lead, explicit queue behavior, a once-per-hour cap and a label source that exists (inspect has no labels)."""
     s4 = _step4()
-    assert "$PASEO_AGENT_ID" in s4 and "sourceless" in s4 and "sends nothing" in s4
-    assert "never a `--behavior` flag" in s4 and "--behavior steer" not in s4
-    assert "paseo send --no-wait --json" in s4
+    assert "$PASEO_AGENT_ID" in s4 and "sends nothing" in s4
+    assert "paseo send --no-wait --json --behavior queue" in s4
     assert 'Status == "idle"' in s4
     assert "one such message per lead per hour" in s4 and "archive-asks.jsonl" in s4
     assert "SuccessionError" in s4 and "Archived: true" in s4 and "No current holder" in s4
     assert "carry no role or label" in s4 and 'labels["ade.lead"]' in s4 and "--label ade.lead=" in s4
-    # every `paseo send` in Step 4 is the plain no-wait form: no steer, no other behavior
     assert s4.count("--behavior") == 1
 
 
 def test_watch_step4_item1_sends_only_to_an_idle_blamed_agent():
-    """PR 888 round 3 MED 1: a sourced send is not safe to a running agent (steer falls back to replacing the turn, and every
-    sourced message clears pending permissions), so item 1 carries the same idle/no-card gate as item 3."""
+    """Item 1 carries the same idle, archive and pending-card checks as item 3."""
     s4 = _step4()
     item1 = s4[s4.index("1. **Steer future heavy runs"):s4.index("2. **Guard a misbehaving")]
     assert 'Status == "idle"' in item1 and "Archived: false" in item1 and "PendingPermissions == []" in item1
     assert "A blamed agent that is running is not messaged" in item1
     rules = s4[s4.index("**Send rules"):s4.index("1. **Steer future")]
-    assert "steer falls back to interrupt" in rules and "every sourced agent-message clears pending permissions" in rules
-    assert "defaults to interrupt and clears pending permissions" not in rules
-    assert "send only to an idle agent with no card" in rules
+    assert 'Status == "idle"' in rules and "Archived: false" in rules and "PendingPermissions == []" in rules
 
 
 def test_watch_step4_describes_prune_orphan_stop_and_unlocked_rate_record():
@@ -1891,8 +1886,8 @@ def test_watch_step4_and_howto_pin_each_send_gate_with_its_condition():
     assert "only when a fresh `paseo agent inspect ID --json` reads `Status == \"idle\"`, `Archived: false` and `PendingPermissions == []`" in item1
     assert "Never ask it to stop its current step." in item1
     rules = s4[s4.index("**Send rules"):s4.index("1. **Steer future")]
-    assert "a fresh `paseo agent inspect ID --json` must read `Status == \"idle\"`, `Archived: false` and `PendingPermissions == []` right before the send" in rules
-    assert "otherwise list the agent for djbclark and retry at the next incident" in rules
+    assert '`Status == "idle"`, `Archived: false` and `PendingPermissions == []`' in rules
+    assert "List ineligible agents for the operator" in rules
     assert "and none while an earlier one is unacked and under 6 hours old" in s4
     assert "(observe first; `--apply` only from the watcher's own top-level session, never from a sub-agent)" in s4
     assert "An agent whose report was never read is paid work and is never a target." in s4

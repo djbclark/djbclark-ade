@@ -218,21 +218,19 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    one stash stack, so a pop can apply another writer's WIP (2026-11-12: two workers swapped uncommitted edits); set work
    aside with `git diff > PATCH` and `git checkout -- PATHS`, or a WIP commit on your own branch.
 
-10. **A message to another agent is sent with `paseo send --json` (the session-finder relay shim was deleted
-   2026-11-14), and not delivered until you have proof** (operator, 2026-10-25: "we always need to verify that the other agent
-   got our message otherwise we may be on a broken one-way receive-only link"; mechanics re-based on Paseo 2026-11-06). A
-   sourceless send (deadline, load-watch) is delivered when `.status` reads `sent` or `completed` (exit 0); an agent's send
-   is accepted (exit 5: Paseo queues every agent-to-agent message and reports no later delivery) and proven only by the
-   peer's `ack <your agent id>`; exit 2 is not delivered; `paseo send`'s `$?` is never read as delivery. Writing an answer
-   in your own turn does not reach a peer: a message from a peer is answered by sending to that peer, not in prose. Every
-   message that needs to be known delivered asks for the named ack (`paseo send` has no `--ack`, so write
-   `Please reply: ack <your id>` into the text and pass `--no-wait`, since a send to a busy peer can block for minutes); the first
-   message to a new peer always asks for one, to prove the return path; check your own inbox for it, re-send when none
-   arrives, and report a peer you cannot reach to the operator, never assume it read (on `Agent not found` or a similar
-   lookup error, verify and read back the exact full UUID from `paseo ls -g --json`, `bin/agent-id`, or incoming message
-   metadata before reporting the peer unavailable — `docs/orchestration-practices.md` 5a item 11, 2026-12-07). For completion notices (operator
-   ruling 2026-11-12), proof uses dual routes: (a) prompt `ack <sender id> <msg-id>` sent only once target is `idle` (`paseo agent inspect`),
-   worker ends turn immediately after sending; (b) atomic `<done>.ack` disk artifact. Unique msg-id allows deduplication.
+10. **Queue ordinary peer messages explicitly and verify receipt.** Use
+   `paseo send --json --no-wait --behavior queue` and ask for `Please reply: ack <your id>` on first contact
+   and whenever delivery matters. Read the structured receipt. `queued` records admission. A peer's named
+   ack proves delivery. For sourceless notices, `sent` or `completed` confirms delivery at the transport.
+   Answer a peer in its own inbox. Record the original message and ACK deadline. On expiry, reconcile receipts
+   and inspect the recipient. At most one short queued reminder may refer to the original message if the
+   recipient is idle and has no pending card. Keep the original queued while the recipient is running.
+   Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
+   permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
+   and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).
+   For completion notices, use both proofs: queue `ack <sender id> <msg-id>` once the worker is idle,
+   and atomically write `<done>.ack`. The worker ends its turn immediately after submitting its notice,
+   and the unique message ID allows deduplication.
    A local Claude Code session outside Paseo is reached with `ListAgents` + `SendMessage` (docs/orchestration-practices.md
    5a item 6, 2026-11-14). Address a lead by its current id (its takeover message, the succession ledger followed from the
    last id you knew, never its newest file, or the last `LEAD <id> took over` line of a run log it named) and send only after `paseo agent inspect <id> --json` reads
