@@ -52,12 +52,23 @@ def default_sessions_file() -> Path:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-    st = path.stat()
+    if not path.exists() and not path.is_symlink():
+        missing: list[Path] = []
+        cur = path
+        while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+            missing.append(cur)
+            cur = cur.parent
+        for d in reversed(missing):
+            d.mkdir(mode=0o700, exist_ok=True)
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CloudIntakeError(f"intake state directory {path} must be a regular directory (not a symlink)")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise CloudIntakeError(f"intake state directory {path} is not owned by current user")
     if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
         raise CloudIntakeError(f"intake state directory {path} must not be group/world accessible")
 
@@ -153,19 +164,20 @@ def register_session(
     sfile = sessions_file or default_sessions_file()
     sdb = session_db or ade_sign.default_session_keys_db()
 
-    # Reject reuse of a session_id whose permanent key_id already exists in session-keys.sqlite even after pruning.
     key_id = f"sess-{session_id}"
-    if sdb.exists():
-        try:
-            existing_key = ade_sign.lookup_key(key_id, session_db=sdb)
-        except ade_sign.SignError:
-            existing_key = None
-        if existing_key is not None:
-            raise CloudIntakeError(
-                f"session_id {session_id!r} was previously bound to permanent key_id {key_id!r}; allocate a fresh session_id"
-            )
 
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        # Check permanent session_db reservation UNDER the sessions lock so a concurrent handle_hello
+        # binding this session_id cannot race between expiry check and registration.
+        if sdb.exists():
+            try:
+                existing_key = ade_sign.lookup_key(key_id, session_db=sdb)
+            except ade_sign.SignError:
+                existing_key = None
+            if existing_key is not None:
+                raise CloudIntakeError(
+                    f"session_id {session_id!r} was previously bound to permanent key_id {key_id!r}; allocate a fresh session_id"
+                )
         _prune_expired_sessions(data, now)
         if session_id in data["sessions"]:
             raise CloudIntakeError(f"session_id {session_id!r} already registered")

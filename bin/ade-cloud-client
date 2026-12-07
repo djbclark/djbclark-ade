@@ -34,7 +34,7 @@ import {
 } from "../lib/ade-sign/index.js";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
-const ID_STR_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const ID_STR_RE = /^[^\x00-\x1f\x7f]{1,200}$/; // Exact parity with bin/ade_sign.py ID_STR_RE
 const KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const NONCE_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 const LEGACY_NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
@@ -1071,24 +1071,36 @@ async function cmdPull(flags) {
         throw new Error(reason);
       }
 
-      // Confirm broker ACK via JetStream double-ACK ONLY when msg.reply is present.
+      // Confirm broker ACK via JetStream double-ACK ONLY when msg.reply is present, and recheck
+      // local_acked atomically inside SQLite so a concurrent `--drain-local` + `ack-local` during
+      // the broker ACK wait suppresses duplicate local emission.
       let brokerAcked = Boolean(storeOutcome.alreadyBrokerAcked);
+      let locallyAckedNow = false;
       try {
         if (msg.reply) {
           await confirmBrokerAck(nc, msg.reply, { timeoutMs, inboxPrefix });
           brokerAcked = true;
-          if (!storeOutcome.alreadyBrokerAcked) {
-            db.exec("BEGIN IMMEDIATE");
-            try {
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            if (!storeOutcome.alreadyBrokerAcked) {
               db.prepare("UPDATE pull_deliveries SET broker_acked = 1 WHERE delivery_id = ?").run(storeOutcome.deliveryId);
-              db.exec("COMMIT");
-            } catch (err) {
-              try {
-                db.exec("ROLLBACK");
-              } catch {}
-              throw err;
             }
+            const cur = db
+              .prepare("SELECT local_acked FROM pull_deliveries WHERE delivery_id = ?")
+              .get(storeOutcome.deliveryId);
+            locallyAckedNow = !cur || cur.local_acked === 1;
+            db.exec("COMMIT");
+          } catch (err) {
+            try {
+              db.exec("ROLLBACK");
+            } catch {}
+            throw err;
           }
+        } else {
+          const cur = db
+            .prepare("SELECT local_acked FROM pull_deliveries WHERE delivery_id = ?")
+            .get(storeOutcome.deliveryId);
+          locallyAckedNow = !cur || cur.local_acked === 1;
         }
       } catch (err) {
         const reason = `post-store broker ACK/update failed (item remains recoverable via --drain-local): ${err.message}`;
@@ -1096,9 +1108,9 @@ async function cmdPull(flags) {
         throw new Error(reason);
       }
 
-      // If this was a broker redelivery of an item that was already broker-ACKed or locally acknowledged,
-      // settle the broker consumer cleanly (never NAK into a retry loop) and do not re-emit locally.
-      if (storeOutcome.status === "redelivery_settled") {
+      // If this was a broker redelivery of an item that was already broker-ACKed or locally acknowledged
+      // (including concurrently via `ack-local` during the double-ACK wait), settle cleanly without re-emitting.
+      if (storeOutcome.status === "redelivery_settled" || locallyAckedNow) {
         const reason = "outbound message already replayed (broker redelivery settled)";
         if (deliveries.length > 0) return partialFailure(reason);
         throw new Error(reason);

@@ -70,12 +70,23 @@ def default_inbox_db() -> Path:
 
 def _ensure_private_parent(db_path: Path) -> None:
     parent = db_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError:
-        pass
-    st = parent.stat()
+    if not parent.exists() and not parent.is_symlink():
+        missing: list[Path] = []
+        cur = parent
+        while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+            missing.append(cur)
+            cur = cur.parent
+        for d in reversed(missing):
+            d.mkdir(mode=0o700, exist_ok=True)
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+    st = os.lstat(parent)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CloudInboxError(f"inbox parent path {parent} must be a regular directory (not a symlink)")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise CloudInboxError(f"inbox parent directory {parent} is not owned by current user")
     if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
         raise CloudInboxError(f"inbox parent directory {parent} must not be group/world accessible")
 
@@ -322,7 +333,8 @@ def sanitize_payload(payload: Any) -> tuple[Any, list[str]]:
 
 
 def compute_inbox_id(receiver_scope: str, key_id: str, nonce: str) -> str:
-    raw = f"{receiver_scope}:{key_id}:{nonce}".encode("utf-8")
+    # Unambiguous JSON-array tuple encoding prevents colon-delimiter collisions across key_id and nonce.
+    raw = json.dumps([receiver_scope, key_id, nonce], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
 

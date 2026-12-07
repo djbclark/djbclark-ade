@@ -404,7 +404,7 @@ def test_acid_rollback_does_not_spend_nonce_when_inbox_insert_fails(tmp_path: Pa
         pytest.skip("trusted node >= 22 not found")
 
     static_keys = tmp_path / "static.toml"
-    inbox_db = tmp_path / "inbox.db"
+    inbox_db = tmp_path / "inbox" / "inbox.db"
     audit_log = tmp_path / "audit.jsonl"
     kp = ade_sign.generate_keypair()
     priv_file = tmp_path / "k.pem"
@@ -530,10 +530,10 @@ def test_cross_runtime_cli_send_and_python_report_pull_parity(tmp_path: Path) ->
 
     state_dir = tmp_path / "client-state"
     state_dir.mkdir(mode=0o700)
-    sessions_file = tmp_path / "sessions.json"
+    sessions_file = tmp_path / "intake" / "sessions.json"
     session_db = tmp_path / "session-keys.sqlite"
     static_keys = tmp_path / "static.toml"
-    inbox_db = tmp_path / "inbox.db"
+    inbox_db = tmp_path / "inbox" / "inbox.db"
     audit_log = tmp_path / "audit.jsonl"
 
     # Generate valid user creds via lib/ade-cloud/nkeys.js
@@ -728,8 +728,8 @@ def test_projection_overdue_priority_quota_and_non_aliasing_and_serialized_dirty
     3. Holding _projection_lock serializes concurrent dirty-mark + commit + publish so a publisher never clears
        another committed transaction's dirty marker.
     """
-    db_a = tmp_path / "inbox.db"
-    db_b = tmp_path / "inbox.sqlite"
+    db_a = tmp_path / "inbox" / "inbox.db"
+    db_b = tmp_path / "inbox" / "inbox.sqlite"
     assert inbox.default_unacked_meta_path(db_a) != inbox.default_unacked_meta_path(db_b)
     assert inbox.default_unacked_dirty_path(db_a) != inbox.default_unacked_dirty_path(db_b)
     assert inbox._unacked_lock_path(db_a) != inbox._unacked_lock_path(db_b)
@@ -821,7 +821,7 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
         pytest.skip("trusted node >= 22 not found")
 
     static_keys = tmp_path / "static.toml"
-    inbox_db = tmp_path / "inbox.db"
+    inbox_db = tmp_path / "inbox" / "inbox.db"
     audit_log = tmp_path / "audit.jsonl"
     kp = ade_sign.generate_keypair()
     priv = tmp_path / "k.pem"
@@ -929,7 +929,7 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
         store="static",
         static_path=static_keys,
     )
-    row_db = tmp_path / "inbox-rows.db"
+    row_db = tmp_path / "inbox" / "inbox-rows.db"
     monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_BYTES", 1024 * 1024)
     monkeypatch.setattr(inbox, "MAX_INBOX_TOTAL_BYTES", 1024 * 1024)
     monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_ROWS", 2)
@@ -972,3 +972,17 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     # Replay protection for reclaimed row s1_a MUST remain intact in seen_nonces!
     ok_rep, r_rep = inbox.ingest_signed_envelope(s1_a, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
     assert ok_rep is False and r_rep["failure_class"] == "replay"
+
+    # 5. Unambiguous tuple inbox_id prevents colon-delimiter collisions across key_id and nonce.
+    assert inbox.compute_inbox_id("r", "key-a", "west:nonce-01") != inbox.compute_inbox_id("r", "key-a:west", "nonce-01")
+
+    # 6. Existing shared parent directories are rejected WITHOUT chmodding their permissions!
+    shared_dir = tmp_path / "shared-parent"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    with pytest.raises(inbox.CloudInboxError, match="group/world accessible"):
+        inbox._ensure_private_parent(shared_dir / "inbox.db")
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    with pytest.raises(intake.CloudIntakeError, match="group/world accessible"):
+        intake._ensure_private_dir(shared_dir)
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
