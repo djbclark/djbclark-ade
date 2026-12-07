@@ -361,3 +361,13 @@ before passing it to `--lead-ack --msg-id`. Omit `--msg-id` only when the worker
 has exactly one pending report.
 
 For explicitly enrolled NATS roles, completion-notice persists stable-ID reports and artifacts; --lead-ack records durable ADE intake plus disk projection and suppresses routine model prompt ack. Processed requires explicit inbox disposition under current authority. See [coordination contract](../../docs/nats-coordination.md); unenrolled paths retain the existing receipt policy.
+
+## 7. Automatic cross-host fleet distribution (2026-12-06)
+
+Fleet distribution is default-on (`config/fleet.toml` + per-host `~/.config/djbclark-ade/fleet.toml` overlay; design in [docs/fleet-load-distribution.md](../../docs/fleet-load-distribution.md)). `route_agent.py plan` automatically prefers healthy non-interactive hosts (`vps-hub`, headless Mac) over whichever Mac is currently marked interactive (`ade-fleet interactive show`), spilling onto the interactive Mac only when non-interactive hosts are full, offline, or lack a required OS, capability, or quality tier (`max_host_rank_tradeoff = 2`; `frontier` pools stay lexicographically primary and use the shared NATS CAS frontier ledger).
+
+- **Plan flags:** `--host auto|local|<host>` (default `auto`), `--os any|macos|linux`, `--require-cap CAP`, and `--local-only` (pin to caller host). Use `Choice.dispatch` verbatim — when remote, it already carries `--target-host <host>`.
+- **Remote reports & completion:** `ade-worker-run --target-host <host>` creates a `.remote.json` sidecar beside `{done}` and starts `bin/ade-remote-sync` to materialize `{report}` and `{done}` locally before waking the lead. Run `bin/completion-notice --lead-ack --worker <id> --msg-id <msg-id> --done <local-done>` as usual: it mirrors `{done}.ack` to the remote host and verifies remote `Archived` state via `ade-paseo-guard` before sending.
+- **Remote archiving:** Pass `--target-host <host>` to `ade-worker-run archive-window`.
+- **Interactive host switch:** Switch which Mac stays quiet manually via `skills/fleet-host/SKILL.md` (`bin/ade-fleet interactive set bigmac|mac|none`); never flip it without direct operator request.
+- **`bgrun` build/test offload:** `~/ops/site-public-djbclark/bin/bgrun` automatically offloads eligible local builds/tests away from the interactive Mac via `bin/bg-fleet-offload` + `bin/ade-fleet-exec` (default `build_os = "same"`; set `BG_LOCAL_ONLY=1` or `BG_FLEET_OFFLOAD=0` to pin local).
