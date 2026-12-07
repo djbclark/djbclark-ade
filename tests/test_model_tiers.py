@@ -51,7 +51,7 @@ def test_shipped_file_matches_defaults():
 def test_load_shipped_file_is_source_file():
     tiers = mt.load(REPO / "config" / "ade.toml", use_cache=False)
     assert tiers.source == "file" and tiers.error is None
-    assert tiers.role_id("claude", "frontier") == "claude-fable-5-2"
+    assert tiers.role_id("claude", "frontier") == "claude-mythos-5-2"
     assert tiers.role_id("codex", "frontier") == "gpt-6-astra"
 
 
@@ -227,12 +227,13 @@ def test_route_agent_reads_tiers():
     import route_agent as ra  # noqa: E402
     assert "fable" in {t.lower() for t in ra.frontier_model_tokens()}
     assert ra.is_frontier_model("claude-fable-5-2 --effort high")
+    assert ra.is_frontier_model("claude-mythos-5-2 --effort high")
     assert ra.SUBLIMIT_FAMILIES == ("fable",)
     pub = ra.policy_public()
-    assert pub["model_tiers"]["vendor"]["claude"]["roles"]["frontier"] == "claude-fable-5-2"
+    assert pub["model_tiers"]["vendor"]["claude"]["roles"]["frontier"] == "claude-mythos-5-2"
     # Fable short: the frontier slice keeps Fable (operator 2026-11-13: wait, not degrade); judgment stays Opus.
     svc = next(s for s in ra.SERVICES if s.name == "claude")
-    assert ra.suggest_model(svc, "frontier", {"sublimits": {"fable": 0.0}}).startswith("fable")
+    assert ra.suggest_model(svc, "frontier", {"sublimits": {"fable": 0.0}}).startswith("claude-mythos-5-2")
     assert ra.suggest_model(svc, "judgment", {}).startswith("opus")
 
 
@@ -256,10 +257,10 @@ def test_suggest_model_after_promote_shared_alias(tmp_path, monkeypatch):
     importlib.reload(ra)
     svc = next(s for s in ra.SERVICES if s.name == "claude")
     out = ra._model_tiers.resolve("claude", "judgment", "claude", ra.MODEL_TIERS)
-    assert out.startswith("claude-fable-5-2"), out
+    assert out.startswith("claude-mythos-5-2"), out
     assert not out.startswith("fable"), out
     # Frontier keeps the new alias even with the sublimit at zero: no fallback (operator 2026-11-13).
-    assert ra.suggest_model(svc, "frontier", {"sublimits": {"fable": 0.0}}).startswith("fable"), out
+    assert ra.suggest_model(svc, "frontier", {"sublimits": {"fable": 0.0}}).startswith("claude-mythos-5-2"), out
 
 
 def test_load_effective_projects_model_tiers(tmp_path, monkeypatch):
@@ -267,7 +268,7 @@ def test_load_effective_projects_model_tiers(tmp_path, monkeypatch):
     # Point at this checkout's config via --root semantics.
     effective = ac.load_effective(root=REPO, home=tmp_path, include_local=False)
     mt_pub = effective.data.get("model_tiers") or {}
-    assert mt_pub.get("vendor", {}).get("claude", {}).get("roles", {}).get("frontier") == "claude-fable-5-2"
+    assert mt_pub.get("vendor", {}).get("claude", {}).get("roles", {}).get("frontier") == "claude-mythos-5-2"
     assert effective.provenance.get("model_tiers_source")
     assert any(
         m["legacy_file"] == "config/model-tiers.toml"
