@@ -105,6 +105,9 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   full canonical lowercase UUID; any other string (an option such as `--host=...`, a prefix, trailing text) is refused as
   `enrolled owner id is malformed` without being echoed or handed to `paseo`, and `bin/ade-paseo-guard` refuses any redirect
   target that is not a full id before it edits `paseo send`'s argv.
+  The CLI shim follows redirects for ordinary sends. For explicit `steer` or `interrupt`, it refuses the
+  redirect and prints the successor ID so the caller can inspect it and reassess the control request.
+  Revival, if needed, is an explicit `bin/ade-revive` action. The shim performs no reload.
 
 ### Own archived workers (operator ruling, 2026-11-21)
 
