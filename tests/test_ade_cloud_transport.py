@@ -912,3 +912,63 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     finally:
         conn.close()
     assert cnt == 0
+
+    # 4. Row-cap reclamation: hitting BOTH per-session (2) and total (3) row caps rejects while pending
+    #    (without consuming the nonce!), and ACKing a row immediately reclaims oldest ACKed metadata to make room!
+    kp2 = ade_sign.generate_keypair()
+    priv2 = tmp_path / "k2.pem"
+    priv2.write_text(kp2["private_key_pem"], encoding="utf-8")
+    os.chmod(priv2, 0o600)
+    ade_sign.add_key(
+        key_id="quota-k2",
+        owner_type="agent",
+        owner_id="cloud:sess_quota_02",
+        provenance="cloud",
+        public_key=kp2["public_key_pem"],
+        expires="2099-01-01T00:00:00Z",
+        store="static",
+        static_path=static_keys,
+    )
+    row_db = tmp_path / "inbox-rows.db"
+    monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_BYTES", 1024 * 1024)
+    monkeypatch.setattr(inbox, "MAX_INBOX_TOTAL_BYTES", 1024 * 1024)
+    monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_ROWS", 2)
+    monkeypatch.setattr(inbox, "MAX_INBOX_TOTAL_ROWS", 3)
+
+    def make_s2(nonce: str) -> str:
+        env = ade_sign.sign_message(
+            json.dumps({"to": {"id": LEAD_UUID}, "nonce": nonce, "payload": {"session_id": "sess_quota_02", "msg": "ok"}}),
+            key_id="quota-k2",
+            private_key_file=priv2,
+            static_path=static_keys,
+        )
+        return json.dumps(env)
+
+    # Fill session 1 to per-session cap (2 pending rows); 3rd pending MUST fail without spending nonce!
+    s1_a = make_env("rowcap-s1-0001", size=10)
+    s1_b = make_env("rowcap-s1-0002", size=10)
+    s1_c = make_env("rowcap-s1-0003", size=10)
+    ok_a, ra = inbox.ingest_signed_envelope(s1_a, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    ok_b, rb = inbox.ingest_signed_envelope(s1_b, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_a and ok_b
+    ok_c_fail, rc_fail = inbox.ingest_signed_envelope(s1_c, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_c_fail is False and "per-session storage quota" in rc_fail["reason"]
+    # ACK s1_a -> retrying s1_c immediately reclaims s1_a's ACKed row (even though ACK is <7d old) and succeeds!
+    inbox.ack_message(ra["inbox_id"], inbox_db=row_db)
+    ok_c, rc = inbox.ingest_signed_envelope(s1_c, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_c is True, rc
+
+    # Fill total cap (3 pending rows across s1 & s2); 4th pending MUST fail without spending nonce!
+    s2_a = make_s2("rowcap-s2-0001")
+    s2_b = make_s2("rowcap-s2-0002")
+    ok_2a, r2a = inbox.ingest_signed_envelope(s2_a, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_02", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_2a is True, r2a
+    ok_2b_fail, r2b_fail = inbox.ingest_signed_envelope(s2_b, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_02", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_2b_fail is False and "total storage quota" in r2b_fail["reason"]
+    # ACK s1_b -> retrying s2_b immediately reclaims oldest global ACKed row (s1_b) and succeeds without blocking unrelated sessions!
+    inbox.ack_message(rb["inbox_id"], inbox_db=row_db)
+    ok_2b, r2b = inbox.ingest_signed_envelope(s2_b, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_02", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_2b is True, r2b
+    # Replay protection for reclaimed row s1_a MUST remain intact in seen_nonces!
+    ok_rep, r_rep = inbox.ingest_signed_envelope(s1_a, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01", inbox_db=row_db, static_path=static_keys, audit_log=audit_log)
+    assert ok_rep is False and r_rep["failure_class"] == "replay"

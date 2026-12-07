@@ -373,30 +373,73 @@ def ingest_signed_envelope(
 
         # Transactional retention & quota enforcement (runs inside the same BEGIN IMMEDIATE transaction
         # as seen_nonces so quota rejections roll back cleanly without spending the nonce).
+        # Pending (acked_at IS NULL) rows and seen_nonces replay protection are NEVER reclaimed;
+        # under quota pressure, reclaim oldest acked metadata rows within the relevant scope first.
         conn.execute(
             "DELETE FROM cloud_inbox_messages WHERE acked_at IS NOT NULL AND acked_at <= ?",
             (received_at - ACKED_RETENTION_SEC,),
         )
+
+        if session_id is not None:
+            sess_where = "session_id = ?"
+            sess_param = session_id
+        else:
+            sess_where = "session_id IS NULL AND sender_id = ?"
+            sess_param = str(from_obj["id"])
+
+        sess_n, sess_b = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
+            f"FROM cloud_inbox_messages WHERE {sess_where}",
+            (sess_param,),
+        ).fetchone()
+        sess_n, sess_b = int(sess_n), int(sess_b)
+        if sess_n + 1 > MAX_INBOX_SESSION_ROWS or sess_b + payload_bytes > MAX_INBOX_SESSION_BYTES:
+            reclaim_n = max(
+                max(0, sess_n + 1 - MAX_INBOX_SESSION_ROWS),
+                (max(0, sess_b + payload_bytes - MAX_INBOX_SESSION_BYTES) + 3) // 4,
+            )
+            conn.execute(
+                f"DELETE FROM cloud_inbox_messages WHERE inbox_id IN ("
+                f"  SELECT inbox_id FROM cloud_inbox_messages "
+                f"  WHERE {sess_where} AND acked_at IS NOT NULL "
+                f"  ORDER BY acked_at ASC, received_at ASC LIMIT ?"
+                f")",
+                (sess_param, reclaim_n),
+            )
+            sess_n, sess_b = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
+                f"FROM cloud_inbox_messages WHERE {sess_where}",
+                (sess_param,),
+            ).fetchone()
+            sess_n, sess_b = int(sess_n), int(sess_b)
+        if sess_n + 1 > MAX_INBOX_SESSION_ROWS or sess_b + payload_bytes > MAX_INBOX_SESSION_BYTES:
+            raise CloudInboxError("cloud inbox per-session storage quota exceeded; ack existing messages first")
+
         tot_n, tot_b = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
             "FROM cloud_inbox_messages"
         ).fetchone()
-        if int(tot_n) + 1 > MAX_INBOX_TOTAL_ROWS or int(tot_b) + payload_bytes > MAX_INBOX_TOTAL_BYTES:
+        tot_n, tot_b = int(tot_n), int(tot_b)
+        if tot_n + 1 > MAX_INBOX_TOTAL_ROWS or tot_b + payload_bytes > MAX_INBOX_TOTAL_BYTES:
+            reclaim_n = max(
+                max(0, tot_n + 1 - MAX_INBOX_TOTAL_ROWS),
+                (max(0, tot_b + payload_bytes - MAX_INBOX_TOTAL_BYTES) + 3) // 4,
+            )
+            conn.execute(
+                "DELETE FROM cloud_inbox_messages WHERE inbox_id IN ("
+                "  SELECT inbox_id FROM cloud_inbox_messages "
+                "  WHERE acked_at IS NOT NULL "
+                "  ORDER BY acked_at ASC, received_at ASC LIMIT ?"
+                ")",
+                (reclaim_n,),
+            )
+            tot_n, tot_b = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
+                "FROM cloud_inbox_messages"
+            ).fetchone()
+            tot_n, tot_b = int(tot_n), int(tot_b)
+        if tot_n + 1 > MAX_INBOX_TOTAL_ROWS or tot_b + payload_bytes > MAX_INBOX_TOTAL_BYTES:
             raise CloudInboxError("cloud inbox total storage quota exceeded; ack/prune existing messages first")
-        if session_id is not None:
-            sess_n, sess_b = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
-                "FROM cloud_inbox_messages WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-        else:
-            sess_n, sess_b = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
-                "FROM cloud_inbox_messages WHERE session_id IS NULL AND sender_id = ?",
-                (str(from_obj["id"]),),
-            ).fetchone()
-        if int(sess_n) + 1 > MAX_INBOX_SESSION_ROWS or int(sess_b) + payload_bytes > MAX_INBOX_SESSION_BYTES:
-            raise CloudInboxError("cloud inbox per-session storage quota exceeded; ack existing messages first")
 
         _touch_dirty_marker(db_path)
         conn.execute(
