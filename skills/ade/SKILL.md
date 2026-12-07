@@ -133,4 +133,4 @@ non-zero exit is a finding, not a reason to stop the remaining checks.
 `--digest` cannot be combined with `--check-refs`: run them as two commands. For an
 onboarded repo, also re-run the "Verify" step of
 [references/onboard.md](references/onboard.md); every item there only reads (it checks
-`graft/INDEX.md` rather than running the graft CLI, which can rewrite hook files).
+`graft/INDEX.md` rather than running the graft CLI, which can rewrite hook files). <!-- optional: generated index -->

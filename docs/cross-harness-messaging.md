@@ -162,5 +162,7 @@ For legacy completion reports, pass `--registered-hosts --msg-id ID` to
 `completion-notice --send`. The recipient can use
 `completion-notice --lead-ack --registered-hosts --worker UUID --msg-id ID`.
 Pass `--done PATH` if the done file is shared and the disk receipt is useful.
+When `<done>.remote.json` is present, the lead uses its recorded host route
+and mirrors the disk acknowledgement back to the worker.
 Broker-enrolled completion notices continue to use durable broker receipts.
 Use the same acknowledgement check for a routed legacy completion message.
