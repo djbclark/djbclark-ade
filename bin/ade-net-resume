@@ -468,7 +468,7 @@ class Scanner:
         if mapped is None:
             return None
         pool, family = mapped
-        if pool == "claude" and "fable" in model.lower():
+        if pool == "claude" and any(m in model.lower() for m in ("fable", "mythos")):
             family = "fable"
         return pool, family, None
 

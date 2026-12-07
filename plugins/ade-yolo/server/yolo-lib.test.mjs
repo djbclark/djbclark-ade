@@ -7,7 +7,7 @@ const cfg = {provider:"claude/sonnet",modeId:"auto",cwd:"/repo"};
 const control = {controls:[{type:"toggle",key:"auto_accept"}]};
 
 test("all known current modes need actual catalog membership", () => {
-  for (const [provider, mode] of [["claude","bypassPermissions"],["codex","full-access"],["antigravity","full-access"],["copilot","allow-all"]]) {
+  for (const [provider, mode] of [["claude","bypassPermissions"],["claude-mit","bypassPermissions"],["codex","full-access"],["antigravity","full-access"],["copilot","allow-all"]]) {
     assert.deepEqual(planYoloPatch({provider},{},row(provider,[mode])),{modeId:mode});
     assert.throws(()=>planYoloPatch({provider},{},row(provider,["default"])),/no source-backed/);
   }

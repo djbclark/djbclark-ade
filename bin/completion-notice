@@ -261,13 +261,77 @@ def check_ack(done_path: str | Path, *, msg_id: str | None = None, timeout: floa
     return None
 
 
-def inspect_agent(worker_id: str, *, paseo: str = "paseo") -> tuple[str, bool | None]:
-    """Inspect agent via `paseo agent inspect <worker_id> --json`.
+def _load_remote_sidecar(done: str | None) -> tuple[Path | None, dict[str, Any] | None]:
+    """Read optional sibling `<done>.remote.json` sidecar written by `ade-worker-run --target-host`."""
+    if not done:
+        return None, None
+    sc_path = Path(f"{done}.remote.json")
+    if not sc_path.is_file() or sc_path.is_symlink():
+        return None, None
+    try:
+        data = json.loads(sc_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    return (sc_path, data) if isinstance(data, dict) else (None, None)
+
+
+def _resolve_remote_paseo_host(paseo: str, server_id: str | None) -> str | None:
+    """Resolve `server_id` through the local Paseo daemon's paired peer registry (`paseo host ls --json`).
+    Returns None when local daemon, target URL when paired remote, or raises LookupError if unknown."""
+    if not server_id:
+        return None
+    try:
+        st = subprocess.run([paseo, "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
+        if st.returncode == 0:
+            sd = json.loads(st.stdout or "{}")
+            if isinstance(sd, dict) and sd.get("serverId") == server_id:
+                return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        hl = subprocess.run([paseo, "host", "ls", "--json"], capture_output=True, text=True, timeout=5, check=False)
+        if hl.returncode == 0:
+            rows = json.loads(hl.stdout or "[]")
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("serverId") == server_id:
+                        td = row.get("targetDescription")
+                        if isinstance(td, str) and td:
+                            return td
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    raise LookupError(f"paired Paseo peer {server_id!r} not found in `paseo host ls --json`")
+
+
+def _mirror_remote_ack(sidecar_path: Path, ack_file: str) -> bool:
+    """Best-effort mirror of `<localDonePath>.ack` onto `<remoteDonePath>.ack` via `bin/ade-remote-sync`."""
+    sync_bin = Path(__file__).resolve().with_name("ade-remote-sync")
+    if not sync_bin.exists():
+        return False
+    try:
+        r = subprocess.run(
+            [sys.executable, str(sync_bin), "--sidecar", str(sidecar_path), "--mirror-ack", ack_file],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def inspect_agent(worker_id: str, *, paseo: str = "paseo", remote_host: str | None = None) -> tuple[str, bool | None]:
+    """Inspect agent via `paseo [--host H] agent inspect <worker_id> --json`.
 
     Returns `(status_lower, archived_bool_or_None)`. Fails open to `('unknown', None)` on CLI/parse errors.
     """
+    host_args = ["--host", remote_host] if remote_host else []
     try:
-        r = subprocess.run([paseo, "agent", "inspect", worker_id, "--json"], capture_output=True, text=True, timeout=10, check=False)
+        r = subprocess.run(
+            [paseo, *host_args, "agent", "inspect", worker_id, "--json"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return "unknown", None
     if r.returncode != 0:
@@ -285,9 +349,9 @@ def inspect_agent(worker_id: str, *, paseo: str = "paseo") -> tuple[str, bool | 
     return "unknown", None
 
 
-def get_agent_status(worker_id: str, *, paseo: str = "paseo") -> str:
-    """Inspect agent via paseo agent inspect <worker_id> --json. Returns status string or 'unknown'."""
-    status_s, _ = inspect_agent(worker_id, paseo=paseo)
+def get_agent_status(worker_id: str, *, paseo: str = "paseo", remote_host: str | None = None) -> str:
+    """Inspect agent via paseo [--host H] agent inspect <worker_id> --json. Returns status string or 'unknown'."""
+    status_s, _ = inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
     return status_s
 
 
@@ -296,11 +360,12 @@ DEFAULT_POST_ACK_WAKE_SENT = 1.0    # Immediate dispatch may still take a brief 
 DEFAULT_POST_ACK_POLL = 0.25
 
 
-def wait_for_idle(worker_id: str, *, timeout: float = 30.0, paseo: str = "paseo") -> bool:
+def wait_for_idle(worker_id: str, *, timeout: float = 30.0, paseo: str = "paseo",
+                  remote_host: str | None = None) -> bool:
     """Poll agent inspect until Status is idle (and not Archived) or timeout expires."""
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
-        st, archived = inspect_agent(worker_id, paseo=paseo)
+        st, archived = inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
         if archived is True:
             return False
         if st == "idle":
@@ -319,6 +384,7 @@ def wait_for_post_ack_idle(
     wake_window: float | None = None,
     poll_interval: float = DEFAULT_POST_ACK_POLL,
     paseo: str = "paseo",
+    remote_host: str | None = None,
 ) -> bool:
     """Wait for an acked worker to ingest the prompt ack and settle back to `idle` (#1190).
 
@@ -350,7 +416,7 @@ def wait_for_post_ack_idle(
 
     saw_wake = False
     while True:
-        st, archived = inspect_agent(worker_id, paseo=paseo)
+        st, archived = inspect_agent(worker_id, paseo=paseo, remote_host=remote_host)
         if archived is True:
             return True
         if st == "unknown":
@@ -407,17 +473,34 @@ def lead_ack(
                 "ade-coord inbox pull (slice labels are unsupported).",
             )
         return 4, result
+    sidecar_path, sidecar = _load_remote_sidecar(done)
     if durable is not None:
         if done:
             durable["ack_file"] = write_ack_file(done, worker=worker, msg_id=durable["msg_id"])
             durable["routes"].append("disk")
+            if sidecar_path is not None and _mirror_remote_ack(sidecar_path, durable["ack_file"]):
+                durable["routes"].append("remote_disk")
         return 0, durable
 
     if not msg_id:
         return 2, {"status": "failed", "error": "--msg-id is required for legacy --lead-ack"}
 
-    if not disk_only:
-        _, archived = inspect_agent(worker, paseo=paseo)
+    remote_host: str | None = None
+    remote_host_err: str | None = None
+    if sidecar is not None and sidecar.get("server_id") and not disk_only:
+        try:
+            remote_host = _resolve_remote_paseo_host(paseo, str(sidecar["server_id"]))
+        except LookupError as exc:
+            # Never drop the durable disk ack / remote mirror when Paseo peer lookup is unavailable.
+            remote_host_err = str(exc)
+            sys.stderr.write(f"completion-notice: warning: {exc}; falling back to disk ack\n")
+
+    if not disk_only and remote_host_err is None:
+        _, archived = (
+            inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+            if remote_host
+            else inspect_agent(worker, paseo=paseo)
+        )
         if archived is True:
             err_msg = (
                 f"worker {worker} is already archived; refusing prompt ack so it is not un-archived "
@@ -438,8 +521,10 @@ def lead_ack(
     if done:
         ack_file = write_ack_file(done, worker=worker, msg_id=msg_id)
         routes.append("disk")
+        if sidecar_path is not None and _mirror_remote_ack(sidecar_path, ack_file):
+            routes.append("remote_disk")
 
-    if disk_only:
+    if disk_only or remote_host_err is not None:
         result_disk: dict[str, Any] = {
             "status": "acked" if routes else "failed",
             "worker": worker,
@@ -448,31 +533,43 @@ def lead_ack(
         }
         if ack_file:
             result_disk["ack_file"] = ack_file
+        if remote_host_err is not None:
+            result_disk["warning"] = f"skipped remote prompt ack ({remote_host_err}); disk ack written"
         return (0 if routes else 1), result_disk
 
     # Route (a): wait for idle (stopping immediately if the worker is archived mid-wait)
-    is_idle = wait_for_idle(worker, timeout=timeout, paseo=paseo)
+    is_idle = (
+        wait_for_idle(worker, timeout=timeout, paseo=paseo, remote_host=remote_host)
+        if remote_host
+        else wait_for_idle(worker, timeout=timeout, paseo=paseo)
+    )
     post_ack_settled: bool | None = None
     if is_idle:
         ack_msg = f"ack {worker} {msg_id}"
-        target, blocked = guard_target(worker, paseo)  # ls-02: an ack must not un-archive a worker that ade-tidy archived
+        target, blocked = (
+            guard_target(worker, paseo, remote_host=remote_host)
+            if remote_host
+            else guard_target(worker, paseo)
+        )  # ls-02: never un-archive
         if blocked:
             sys.stderr.write(f"completion-notice: BLOCKED: no prompt ack: {blocked}\n")
         else:
-            argv = send_argv(target, ack_msg, paseo=paseo)
+            argv = send_argv(target, ack_msg, paseo=paseo, remote_host=remote_host) if remote_host else send_argv(target, ack_msg, paseo=paseo)
             rc, out, err = run_send(argv)
             if rc == 0:
                 routes.append("prompt")
                 effective_post_ack = timeout if post_ack_timeout is None else max(0.0, post_ack_timeout)
                 if effective_post_ack > 0.0:
-                    post_ack_settled = wait_for_post_ack_idle(
-                        target,
+                    post_ack_kwargs: dict[str, Any] = dict(
                         delivery_status=send_status(out),
                         timeout=effective_post_ack,
                         wake_window=post_ack_wake_window,
                         poll_interval=post_ack_poll_interval,
                         paseo=paseo,
                     )
+                    if remote_host:
+                        post_ack_kwargs["remote_host"] = remote_host
+                    post_ack_settled = wait_for_post_ack_idle(target, **post_ack_kwargs)
 
     result: dict[str, Any] = {
         "status": "acked" if routes else "failed",
@@ -482,12 +579,18 @@ def lead_ack(
     }
     if ack_file:
         result["ack_file"] = ack_file
+    if remote_host:
+        result["remote_host"] = remote_host
     if post_ack_settled is not None:
         result["post_ack_settled"] = post_ack_settled
         if not post_ack_settled:
             result["warning"] = "worker did not return to idle after prompt ack within timeout; wait for idle before archiving"
     if not is_idle:
-        _, archived_now = inspect_agent(worker, paseo=paseo)
+        _, archived_now = (
+            inspect_agent(worker, paseo=paseo, remote_host=remote_host)
+            if remote_host
+            else inspect_agent(worker, paseo=paseo)
+        )
         if archived_now is True:
             result["archived"] = True
             result["warning"] = "worker was archived during wait; skipped prompt ack (disk ack written)"
@@ -498,11 +601,10 @@ def lead_ack(
     return (0 if routes else 1), result
 
 
-def send_argv(requester: str, message: str, *, paseo: str = "paseo") -> list[str]:
-    """Argv for `paseo send --json --no-wait -- REQUESTER` with the message on stdin via --prompt-file later,
-    or as a positional prompt. Prefer a single argv list with the message after `--` so a leading `-` in
-    the text cannot become a flag (same pattern as load-watch)."""
-    return [paseo, "send", "--json", "--no-wait", "--", requester, message]
+def send_argv(requester: str, message: str, *, paseo: str = "paseo", remote_host: str | None = None) -> list[str]:
+    """Argv for `paseo [--host H] send --json --no-wait -- REQUESTER MESSAGE`."""
+    host_args = ["--host", remote_host] if remote_host else []
+    return [paseo, *host_args, "send", "--json", "--no-wait", "--", requester, message]
 
 
 def send_status(stdout: str) -> str:
@@ -517,7 +619,7 @@ def send_status(stdout: str) -> str:
     return st if isinstance(st, str) and st else "unknown"
 
 
-def guard_target(requester: str, paseo: str) -> tuple[str, str | None]:
+def guard_target(requester: str, paseo: str, *, remote_host: str | None = None) -> tuple[str, str | None]:
     """(target to send to, refusal reason or None): bin/ade_send_guard.py, failing open when it cannot be loaded.
 
     Strips PASEO_AGENT_ID from the guard environment so the 2026-11-21 owner self-unarchive ruling
@@ -527,7 +629,7 @@ def guard_target(requester: str, paseo: str) -> tuple[str, str | None]:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import ade_send_guard  # noqa: PLC0415 - lazy: this script is copied alone in tests
         guard_env = {k: v for k, v in os.environ.items() if k != ade_send_guard.SENDER_ENV}
-        d = ade_send_guard.guard(requester, paseo=paseo, env=guard_env)
+        d = ade_send_guard.guard(requester, paseo=paseo, env=guard_env, remote_host=remote_host)
     except Exception:  # noqa: BLE001 - never block a completion notice on the guard's own failure
         return requester, None
     if d.action == ade_send_guard.REFUSE:

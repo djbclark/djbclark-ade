@@ -148,7 +148,7 @@ cross-provider `X -> pi`) stay fail-closed (they remain on `--route-kind` /
 predecessor + catalog uses the `modeless-pi` (`source-modeless`) plan and verifies
 `AvailableModes == []` at accept and finish; live
 `provider ls` entries that expose non-placeholder display labels only admit
-providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `codex`,
+providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `claude-mit`, `codex`,
 `antigravity`, `copilot`) with exact native `AvailableModes` + `Mode` readback
 verified by `accept` and `finish`. A duplicate `handoff` call with a different `--provider` is refused
 (unless replacing a terminal `creation-refused` record after confirming no

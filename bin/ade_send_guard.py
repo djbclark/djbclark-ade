@@ -271,11 +271,11 @@ def _transport_env(env):
     return os.environ if env is None else env
 
 
-def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
-    """An `inspect` callable over Paseo's loopback daemon API (zero subprocesses by default), or `paseo agent inspect`
-    when an explicit CLI binary path or `ADE_PASEO_TRANSPORT=cli` is requested. LookupError for a not-found agent."""
+def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None, remote_host: str | None = None):
+    """An `inspect` callable over Paseo's loopback daemon API (zero subprocesses by default), or `paseo [--host H] agent inspect`
+    when an explicit CLI binary path, `ADE_PASEO_TRANSPORT=cli`, or `remote_host` is requested. LookupError for a not-found agent."""
     tenv = _transport_env(env)
-    use_cli = paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
+    use_cli = bool(remote_host) or paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
     if not use_cli:
         client = None
 
@@ -292,9 +292,11 @@ def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
 
         return inspect_daemon
 
+    host_args = ["--host", remote_host] if remote_host else []
+
     def inspect(ident: str) -> dict:
-        proc = subprocess.run([paseo, "agent", "inspect", ident, "--json"], capture_output=True, text=True, timeout=timeout,
-                              check=False)
+        proc = subprocess.run([paseo, *host_args, "agent", "inspect", ident, "--json"], capture_output=True, text=True,
+                              timeout=timeout, check=False)
         if proc.returncode != 0:
             text = (proc.stderr + proc.stdout).lower()
             if "agent_not_found" in text or "agent not found" in text or "no agent" in text or "ambiguous" in text:
@@ -304,12 +306,12 @@ def paseo_inspect(paseo: str = "paseo", timeout: int = 5, env=None):
     return inspect
 
 
-def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None):
+def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None, remote_host: str | None = None):
     """An `ls_label` callable over Paseo's loopback daemon API (zero subprocesses by default) or
-    `paseo ls -a -g --json --label K=V` when an explicit CLI binary or `ADE_PASEO_TRANSPORT=cli` is requested.
+    `paseo [--host H] ls -a -g --json --label K=V` when an explicit CLI binary, `ADE_PASEO_TRANSPORT=cli`, or `remote_host` is requested.
     Raises on any failure: a caller that cannot read the listing has no evidence (ownership fails closed)."""
     tenv = _transport_env(env)
-    use_cli = paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
+    use_cli = bool(remote_host) or paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli"
     if not use_cli:
         client = None
 
@@ -335,8 +337,10 @@ def paseo_ls_label(paseo: str = "paseo", timeout: int = 10, env=None):
 
         return ls_label_daemon
 
+    host_args = ["--host", remote_host] if remote_host else []
+
     def ls_label(label: str) -> list:
-        proc = subprocess.run([paseo, "ls", "-a", "-g", "--json", "--label", label], capture_output=True, text=True,
+        proc = subprocess.run([paseo, *host_args, "ls", "-a", "-g", "--json", "--label", label], capture_output=True, text=True,
                               timeout=timeout, check=False)
         if proc.returncode != 0:
             raise OSError(f"paseo ls exited {proc.returncode}")
@@ -434,11 +438,88 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         return ""
 
 
-def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send", **kw) -> Decision:
+def _guard_remote(
+    target: str,
+    *,
+    remote_host: str,
+    paseo: str,
+    env,
+    allow: bool | str,
+    sender: str,
+    log_path: Path | None,
+    source: str,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> Decision:
+    """Guard a `--host <remote_host>` send (CRITICAL-3 / ls-02): inspect the target directly on the remote daemon
+    and fail closed (`REFUSE`, exit 4) if `Archived: true` (unless owned by the sender on the remote daemon or explicitly
+    allowed via `ADE_ALLOW_ARCHIVED_SEND=<id>`) or if remote inspection fails."""
+    if target.startswith("-"):
+        return Decision(PASS, target, "not an agent id: not guarded")
+    if not remote_host:
+        return Decision(REFUSE, target, "empty --host selector: refusing remote send fail-closed (ls-02)")
+    remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
+    try:
+        record = _record(remote_inspect, target)
+    except Exception as exc:  # noqa: BLE001 - fail closed for remote daemon sends
+        return Decision(
+            REFUSE,
+            target,
+            f"remote daemon {remote_host!r} inspect failed ({type(exc).__name__}); "
+            "cannot verify Archived state (ls-02 fail-closed)",
+        )
+    if record is None or not isinstance(record.get("Id"), str):
+        return Decision(PASS, target, f"unknown to remote paseo {remote_host!r}: not guarded")
+    ident = record["Id"]
+    if record.get("Archived") is True and not (allow is True or allow == ident):
+        # Check whether the sender owns this remote worker via remote ade.lead=<lineage> label.
+        ls_remote = paseo_ls_label(paseo, env=env, remote_host=remote_host)
+        local_inspect = paseo_inspect(paseo, env=env)
+        proof = ""
+        if succ.UUID_RE.fullmatch(sender) and sender != ident:
+            try:
+                if (
+                    succ.effective_lead(sender, state_dir, home) == sender
+                    and succ.successor_of(sender, state_dir, home, statuses=succ.ACKNOWLEDGED) is None
+                ):
+                    me = _record(local_inspect, sender)
+                    if me is not None and me.get("Archived") is False:
+                        lineage = succ.recent_lineage(sender, state_dir, home)
+                        if ls_remote(f"ade.lead={uuid.uuid4()}") == []:
+                            for lead in lineage:
+                                if not succ.UUID_RE.fullmatch(lead):
+                                    continue
+                                rows = ls_remote(f"ade.lead={lead}")
+                                if any(isinstance(r, dict) and r.get("id") == ident for r in rows):
+                                    proof = f"label:ade.lead={lead}"
+                                    break
+            except Exception:  # noqa: BLE001 - fail closed on remote owner proof
+                proof = ""
+        if proof:
+            d = Decision(
+                PASS,
+                target,
+                f"{ident} on remote {remote_host!r} is archived and is the sender's own worker ({proof}): resumed (logged)",
+                resumed="owner",
+                proof=proof,
+            )
+            log_resume(d, sender, log_path, source)
+            return d
+        return Decision(
+            REFUSE,
+            target,
+            f"{ident} on remote {remote_host!r} is archived: a send would un-archive and run it (ls-02). "
+            f"Resuming requires ownership proof or operator override ({ALLOW_ENV}={ident})",
+        )
+    return Decision(PASS, target)
+
+
+def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = None, source: str = "send",
+          remote_host: str | None = None, **kw) -> Decision:
     """`decide` over the real paseo CLI, honouring ADE_ALLOW_ARCHIVED_SEND, ADE_ALLOW_REPLACED_SEND and the sender's ownership
     (PASEO_AGENT_ID); a use of the replaced override and every resume of the sender's own archived worker is logged
-    (`log_override`, `log_resume`). An enrolled role's owner unknown to this Paseo (another host) is the authoritative target, not a
-    failure; an archived enrolled owner honours ADE_ALLOW_ARCHIVED_SEND=<its id> (docs/archived-send-guard.md, 2026-12-05)."""
+    (`log_override`, `log_resume`). When `remote_host` is set, checks NATS enrolled authority first and then inspects the
+    target on the remote daemon fail-closed (`_guard_remote`, CRITICAL-3 / ls-02)."""
     env = os.environ if env is None else env
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     allow = env.get(ALLOW_ENV) or False
@@ -451,7 +532,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                             "the coordination record needs the operator")
         if enrolled is not None:
             try:
-                record = paseo_inspect(paseo, env=env)(enrolled)
+                record = paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled)
             except LookupError:
                 record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
             if record is None:
@@ -472,7 +553,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                             # short-circuits when `current_role(enrolled) == enrolled` and would miss a completed local handoff.
                             replaced = (
                                 succ.chain(enrolled, sdir, phome)[-1] != enrolled
-                                or _follow(enrolled, _cached(paseo_inspect(paseo, env=env)), sdir, phome) != enrolled
+                                or _follow(enrolled, _cached(paseo_inspect(paseo, env=env, remote_host=remote_host)), sdir, phome) != enrolled
                             )
                     except Exception:  # noqa: BLE001 - an unreadable or cyclic ledger: ownership of the succession unknown
                         replaced = True
@@ -489,6 +570,19 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
         return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
     sender = (env.get(SENDER_ENV) or "").strip()
+    if remote_host is not None:
+        return _guard_remote(
+            target,
+            remote_host=remote_host,
+            paseo=paseo,
+            env=env,
+            allow=allow,
+            sender=sender,
+            log_path=log_path,
+            source=source,
+            state_dir=kw.get("state_dir"),
+            home=kw.get("home"),
+        )
     inspect_fn = paseo_inspect(paseo, env=env)
     if "find_candidates" not in kw:
         kw["find_candidates"] = lambda rec: lead_of.candidates_hint_for_refusal(
