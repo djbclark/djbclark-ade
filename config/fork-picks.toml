@@ -152,6 +152,18 @@ order = 13
 notes = "branch fix/worktree-setup-sharp-global-libvips on frdminc/paseo, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74; build-2 check: a fresh worktree from the build-2 app completes its Setup tab; only worktrees whose base contains the commit benefit | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10636 (OPEN as of 2026-11-24, closes #10539)"
 
 [[pick]]
+id = "worktree-setup-sharp-windows"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "ddb397eb92b725d5dbf504290458cf99fc656df2"
+intent = "worktree setup ignores global libvips while keeping npm ci compatible with PowerShell"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+order = 14
+notes = "Follow worktree-setup-sharp-global-libvips with the Node launcher from the fork 12 review branch so the Windows PowerShell setup path remains usable."
+
+[[pick]]
 id = "plugin-acp-elicitation-forms"
 component = "paseo"
 commit = "faa107e0cd0fe98c91dec53fb6a97f2a93e4fc12"

@@ -271,6 +271,11 @@ def test_shipped_registry_is_valid():
         assert by_id[pid]["status"] == "carried"
         assert "hold" not in by_id[pid]
     assert by_id["worktree-setup-sharp-global-libvips"]["commit"] == "b21068d965e144963e54ac9ab617c4e504887a2a"
+    sharp_windows = by_id["worktree-setup-sharp-windows"]
+    assert sharp_windows["status"] == "carried"
+    assert sharp_windows["targets"] == by_id["worktree-setup-sharp-global-libvips"]["targets"]
+    assert sharp_windows["order"] > by_id["worktree-setup-sharp-global-libvips"]["order"]
+    assert sharp_windows["commit"] == "ddb397eb92b725d5dbf504290458cf99fc656df2"
     shift_base = by_id["paseo-shift-drag-copy-base"]
     shift_followups = by_id["paseo-shift-drag-copy"]
     assert shift_base["commit"] == "1dab838eefbff68959bddb1665cfefd99e23d296"
