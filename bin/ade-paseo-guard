@@ -60,12 +60,16 @@ def real_paseo(env=None) -> str | None:
     return None
 
 
-def send_target_index(args: list[str]) -> int | None:
-    """Index in `args` (paseo's arguments, no argv[0]) of the target word of a send; None when this is no send, an explicit
-    daemon selector (`--host`, `--home`) is present, or there is no target."""
+def send_target_and_host(args: list[str]) -> tuple[int | None, str | None]:
+    """(target word index, optional --host selector) for a send; (None, None) when not a send or `--home` is present."""
     import archived_send_gate as gate  # noqa: PLC0415 - the hook's parser, one copy
-    kind, idx = gate.locate_send(args, shell=False)  # a real argv: the shell has taken its redirects out
-    return idx if kind == "send" else None
+    kind, idx, host = gate.locate_send_host(args, shell=False)  # a real argv: the shell has taken its redirects out
+    return (idx, host) if kind == "send" else (None, None)
+
+
+def send_target_index(args: list[str]) -> int | None:
+    """Index in `args` (paseo's arguments, no argv[0]) of the target word of a send; None when not a send or `--home` is present."""
+    return send_target_and_host(args)[0]
 
 
 def run(argv: list[str], env=None) -> int:
@@ -79,13 +83,13 @@ def run(argv: list[str], env=None) -> int:
         os.environ.pop("ADE_REAL_PASEO", None)
     args = list(argv)
     try:
-        idx = send_target_index(args)
+        idx, remote_host = send_target_and_host(args)
         if idx is not None:
             import ade_send_guard as sg  # noqa: PLC0415
             target = args[idx]
             pc_mod = getattr(sg, "paseo_client", None)
-            use_daemon = pc_mod is not None and pc_mod.transport_mode(env=env) == "daemon"
-            d = sg.guard(target, paseo="paseo" if use_daemon else real, env=env)
+            use_daemon = (remote_host is None) and pc_mod is not None and pc_mod.transport_mode(env=env) == "daemon"
+            d = sg.guard(target, paseo="paseo" if use_daemon else real, env=env, remote_host=remote_host)
             if d.action == sg.REFUSE:
                 print(f"ade-paseo-guard: refused, nothing was sent: {d.reason}.", file=sys.stderr)
                 print(f"ade-paseo-guard: your own archived worker (launched by you or a lead you replaced) is resumed by a send without "

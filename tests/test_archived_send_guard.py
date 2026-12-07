@@ -287,8 +287,8 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"{{ paseo send -- {A} hi; }}", [(A, None)]),
     (f"if paseo send -- {A} hi; then echo ok; fi", [(A, None)]),
     (f"x=$(paseo send -- {A} hi)", [(A, None)]),
-    (f"paseo send --home /elsewhere/.paseo {A} hi", []),  # another daemon: not this ledger
-    (f"paseo send --host other:6767 -- {A} hi", []),
+    (f"paseo send --home /elsewhere/.paseo {A} hi", []),  # another local home: not this ledger
+    (f"paseo send --host other:6767 -- {A} hi", [(A, None)]),  # --host is judged against remote daemon (CRITICAL-3)
     (f"cat > brief.md <<'EOF'\npaseo send {A} hi\nEOF\ngit status", []),  # a heredoc body is text
     (f"bash -lc 'paseo send --json -- {A} hi'", [(A, None)]),  # combined -lc / -ec flags
     (f"zsh -ec \"paseo send {A} hi\"", [(A, None)]),
@@ -308,8 +308,8 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"sudo -u bb bash -c 'paseo send -- {A} hi'", [(A, None)]),
     (f"paseo --json send {A} hi", [(A, None)]),  # a global option before the verb
     (f"paseo -o json agent send {A} hi", [(A, None)]),
-    (f"paseo --host=other send {A} hi", []),
-    (f"paseo send --host=other {A} hi", []),
+    (f"paseo --host=other send {A} hi", [(A, None)]),
+    (f"paseo send --host=other {A} hi", [(A, None)]),
     (f"paseo send --image a.png {A} hi", [(A, None)]),
     # global options after the verb and after `agent` too (adversary M1 on #696)
     (f"paseo send -o json {A} hi", [(A, None)]),
@@ -324,10 +324,10 @@ def test_an_unknown_target_and_an_unreadable_paseo_fail_open(world):
     (f"paseo -qo json send {A} hi", [(A, None)]),
     (f"paseo --json agent -qo json send -- {A} hi", [(A, None)]),
     (f"paseo send {A} --json hi", [(A, None)]),
-    # an explicit daemon selector anywhere in option position is not judged (adversary L1)
-    (f"paseo send {A} --host vps:6767 hi", []),
+    # --home anywhere in option position is unjudged; --host anywhere in option position IS judged remotely (CRITICAL-3)
+    (f"paseo send {A} --host vps:6767 hi", [(A, None)]),
     (f"paseo send {A} hi --home=/x", []),
-    (f"paseo agent --host x send {A} hi", []),
+    (f"paseo agent --host x send {A} hi", [(A, None)]),
     (f"paseo agent send {A} --home /x hi", []),
     (f"paseo send -- {A} --host vps:6767", [(A, None)]),  # after `--` it is message text
     (f"paseo send {A} ADE_ALLOW_ARCHIVED_SEND={A}", [(A, None)]),  # the override is not a word of the message

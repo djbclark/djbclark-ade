@@ -46,7 +46,7 @@ def _unset(env):
 def _run(*argv, env=None):
     """Run `route_agent.main(argv)` on the idle quota fixture; return (exit code, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
-    env = {"PASEO_AGENT_ID": ""} if env is None else env
+    env = {"PASEO_AGENT_ID": "", "ADE_FLEET_ENABLED": "0"} if env is None else {"ADE_FLEET_ENABLED": "0", **env}
     with mock.patch.object(r, "load_snapshot", return_value=(IDLE, 60.0)), \
             mock.patch.object(r, "operator_disabled", return_value=set()), \
             mock.patch.dict("os.environ", {k: v for k, v in env.items() if v is not None}), \
@@ -136,7 +136,10 @@ def test_old_json_keys_are_unchanged_and_the_new_key_is_additive():
     slices, _ = _slices("plan", "--kinds", "code,research", "--slice", "a", "--slice", "b", "--lead", LEAD, "--cwd", "/w")
     for s in slices:
         assert OLD_KEYS <= set(s)
-        assert set(s) - OLD_KEYS == {"dispatch_warnings", "skipped", "barred", "model_note"}
+        assert set(s) - OLD_KEYS == {
+            "dispatch_warnings", "skipped", "barred", "model_note",
+            "target_host", "target_server_id", "host_tier", "host_reason", "host_candidates_rejected",
+        }
         assert s["service"] and s["agent"] and s["model"] is not None and isinstance(s["why"], str)
 
 

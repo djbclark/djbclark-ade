@@ -60,13 +60,13 @@ Paseo exposes this as a **profile provider** (https://paseo.sh/docs/custom-provi
 `label`, `env`; the same mechanism as the existing `claude-mcp-chrome-devtools` entry):
 
 ```json
-{ "agents": { "providers": { "claude-pro": {
-    "extends": "claude", "label": "Claude (Pro, mit.edu)",
+{ "agents": { "providers": { "claude-mit": {
+    "extends": "claude", "label": "Claude (MIT)",
     "env": { "CLAUDE_CONFIG_DIR": "/Users/djbclark/.claude-accounts/pro" } } } } }
 ```
 
 `bin/ade-claude-account provider pro` prints exactly this (absolute path: Claude hashes the raw string). `route_agent` then needs
-one more `[[service]]` whose `agent = "claude-pro"` and whose reading is the aiuse rows with `account = djbclark@mit.edu`; the
+one more `[[service]]` whose `agent = "claude-mit"` and whose reading is the aiuse rows with `account = djbclark@mit.edu`; the
 launcher already passes `--provider <agent>` (`Choice.dispatch`). That routing change depends on PR 1313's account-keyed row split
 (`other_accounts`), so it is a **follow-up after 1313 merges** and is not in this change.
 
@@ -83,7 +83,7 @@ Hazards (all from upstream, checked 2026-12-05):
 
 getpaseo/paseo#3589 ("Usage panel is empty when a Claude or Codex provider sets its own config dir") is **closed**: PR #11149
 (commit `3680a4a18`, in v0.18.2 and v0.19.0; this host runs 0.19.1) discovers configured custom-provider accounts, and Paseo reads
-the hashed Keychain item for a non-default dir. So once `claude-pro` is defined and signed in, `paseo usage ls --json` and the
+the hashed Keychain item for a non-default dir. So once `claude-mit` is defined and signed in, `paseo usage ls --json` and the
 Usage screen should list the Pro account, with strict source scoping; confirm that with the live check below. No upstream issue is
 needed (nothing missing); if the live check shows the Pro account absent, file it as a bug against #11149.
 
@@ -92,7 +92,7 @@ managed-settings file, so the secret-read deny list, the PreToolUse/Stop/UserPro
 sandbox/env blocks and `~/.claude/CLAUDE.md` live only in `~/.claude`. A profile therefore **links** `settings.json` and `CLAUDE.md`
 (required) and `agents`, `skills`, `commands`, `rules` (advisory) from `~/.claude` (the layout cswap's own session profiles use);
 `ade-claude-account status` reports `ready` only when both required links resolve (realpath) to the `~/.claude` files, and a routing
-service for `claude-pro` must refuse a profile whose `status` is not `ready`. Deliberately NOT shared: user-scope MCP servers
+service for `claude-mit` must refuse a profile whose `status` is not `ready`. Deliberately NOT shared: user-scope MCP servers
 (they live in `~/.claude.json`, which is per login) and history/transcripts. The profile dir and its parent must be mode 0700 and
 real directories owned by you (Claude creates transcripts at 755 inside it); `status` checks that too (`dir_private`).
 
@@ -102,9 +102,15 @@ real directories owned by you (Claude creates transcripts at 755 inside it); `st
    inside the profile dir, never `~/.claude`, and never replaces a real file (it prints `LEFT ...` instead). Run it BEFORE the sign-in.
 1. `bin/ade-claude-account login pro` prints `env CLAUDE_CONFIG_DIR=/Users/djbclark/.claude-accounts/pro claude auth login`. Run it
    in a terminal and finish the browser OAuth as **djbclark@mit.edu**. This is the only interactive step.
-2. Add the `claude-pro` provider JSON (`bin/ade-claude-account provider pro`) under `agents.providers` in `~/.paseo/config.json`,
+2. Add the `claude-mit` provider JSON (`bin/ade-claude-account provider pro`) under `agents.providers` in `~/.paseo/config.json`,
    then `paseo reload` (not a daemon restart).
-3. `bin/ade-claude-account status` must print `pro: ready`; then `paseo provider ls --json` lists `claude-pro`, and
+3. Add the provider id to the ade-yolo tables (`YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs`; `YOLO_MODE_BY_PROVIDER` and
+   `source_modes` in `bin/paseo_yolo.py`; mode `bypassPermissions`, like `claude`) and merge that. Without it Paseo refuses an ordinary create with
+   `ade-yolo: <id>: no source-backed/catalog-marked unattended mode or supported control` (2026-12-07: `claude-mit`, PR #1374). The plugin runs from
+   its registered source (`paseo plugin ls` shows the directory; today the master checkout, although `plugins/ade-yolo/README.md` still describes a
+   pinned-worktree install): update that source, run `paseo plugin disable ade-yolo` then `paseo plugin enable ade-yolo`, and confirm a new
+   launch succeeds. Exempt, attach-only and legacy-resume paths skip this check.
+4. `bin/ade-claude-account status` must print `pro: ready`; then `paseo provider ls --json` lists `claude-mit`, and
    `paseo usage ls --json` should show the Pro account.
 
 ## F. The helper

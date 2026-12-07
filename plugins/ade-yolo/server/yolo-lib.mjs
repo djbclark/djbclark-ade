@@ -1,6 +1,7 @@
 /** Pure planning from native IDs/controls. Mirrors bin/paseo_yolo.py except Pi: the 2026-11-12 ruling admits a modeless Pi here, while the CLI planner still reports it unverified. */
 export const YOLO_BY_PROVIDER = {
   claude: { modeId: "bypassPermissions" },
+  "claude-mit": { modeId: "bypassPermissions" }, // profile provider (extends claude, own CLAUDE_CONFIG_DIR): config/claude-accounts.toml
   codex: { modeId: "full-access" },
   antigravity: { modeId: "full-access" },
   copilot: { modeId: "allow-all" },
