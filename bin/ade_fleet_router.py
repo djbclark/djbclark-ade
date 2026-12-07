@@ -360,11 +360,14 @@ def host_supports_provider(
     *,
     mcp_profile: str | None = None,
     model_family: str | None = None,
+    is_remote: bool = False,
 ) -> tuple[bool, str]:
     avail = beacon.get("providers_available")
     if isinstance(avail, list) and avail:
         if provider not in avail:
             return False, f"provider_unavailable:{provider}"
+    elif is_remote:
+        return False, f"provider_inventory_empty:{provider}"
     if mcp_profile:
         raw_mcps = beacon.get("mcp_profiles")
         mcps = raw_mcps if isinstance(raw_mcps, list) else []
@@ -633,7 +636,9 @@ def select_host_for_slice(
         t1: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
         t2: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
         for hcfg, beacon, tier in eligible:
-            ok_p, why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile, model_family=mfam)
+            ok_p, why_p = host_supports_provider(
+                beacon, prov, mcp_profile=mcp_profile, model_family=mfam, is_remote=(hcfg["name"] != chost)
+            )
             if not ok_p:
                 rejected.setdefault(hcfg["name"], []).append(why_p)
                 continue
@@ -694,7 +699,9 @@ def select_host_for_slice(
         prov = str(cand.get("provider") or "")
         mfam = str(cand.get("model") or "") or None
         for hcfg, beacon, tier in eligible:
-            ok_p, _why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile, model_family=mfam)
+            ok_p, _why_p = host_supports_provider(
+                beacon, prov, mcp_profile=mcp_profile, model_family=mfam, is_remote=(hcfg["name"] != chost)
+            )
             if not ok_p:
                 continue
             cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))

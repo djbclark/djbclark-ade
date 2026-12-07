@@ -6215,7 +6215,15 @@ def main(argv: list[str] | None = None) -> int:
                 if c is None:
                     continue
                 # Without ade-worker-run placement, a bare `paseo run` dispatch stays local so JSON and dispatch agree.
+                # Auto-placed frontier slices also stay local unless the shared NATS frontier ledger is enabled.
                 effective_req_host = req_host if c.placement is not None else "local"
+                if (
+                    k == "frontier"
+                    and effective_req_host == "auto"
+                    and not _ledger.is_isolated_ledger()
+                    and _ledger._resolve_nats_backend(None, None) is None
+                ):
+                    effective_req_host = "local"
                 cands = [{
                     "service": c.service.name,
                     "provider": c.service.acp_agent,

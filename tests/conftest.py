@@ -35,7 +35,7 @@ os.environ["ADE_SELF_SESSION_STATE"] = str(_SCHED_ROOT / "self-session")
 os.environ["ADE_NO_REPORT_DIR"] = str(_SCHED_ROOT / "no-report")
 # Keep fleet routing off by default across the unit-test suite so tests never read ~/.config/djbclark-ade/fleet.toml
 # or call `paseo host ls` on a fleet-enabled developer machine; fleet router tests opt in explicitly.
-os.environ.setdefault("ADE_FLEET_ENABLED", "0")
+os.environ["ADE_FLEET_ENABLED"] = "0"
 # route_agent.load_snapshot() runs `aiuse --available --json` unless a snapshot is pinned (2026-10-20).
 # Off in tests so the suite never depends on, or spawns, the host's real aiuse;
 # test_route_agent.py's TestQuotaFromAiuseAvailable turns it on per test.
