@@ -41,6 +41,7 @@ MAX_STATE_FILE_BYTES = 256 * 1024
 PASEO_SHIM_MARKER = b"# ade-paseo-shim:"
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+UUID_PREFIX_RE = re.compile(r"[0-9a-f][0-9a-f-]{5,35}")
 
 # Paseo CLI global options that take a separate value argument before the subcommand.
 _PASEO_GLOBAL_VALUE_FLAGS = frozenset({
@@ -226,16 +227,19 @@ def git_repo_of(cwd: str | None) -> str | None:
 
 
 def read_agent_state(agent_id: str | None, *, paseo_home: str | Path | None = None,
-                     env: Mapping[str, str] | None = None) -> tuple[dict[str, Any], str | None]:
+                     env: Mapping[str, str] | None = None,
+                     allow_prefix: bool = False) -> tuple[dict[str, Any], str | None]:
     """Read `(labels, cwd)` from a local Paseo agent state file, failing closed to `({}, None)`.
 
     Rejects symlinked `agents/` or workspace directories, opens the state file with `O_NOFOLLOW`,
-    verifies regular file type via `fstat`, and enforces a 256 KiB read cap.
+    verifies regular file type via `fstat`, and enforces a 256 KiB read cap. When `allow_prefix=True`,
+    a unique lowercase UUID prefix (>= 6 hex/dash chars) matching exactly one state file is resolved.
     """
     if not isinstance(agent_id, str):
         return {}, None
     aid = agent_id.strip().lower()
-    if not UUID_RE.fullmatch(aid):
+    exact = bool(UUID_RE.fullmatch(aid))
+    if not exact and not (allow_prefix and UUID_PREFIX_RE.fullmatch(aid)):
         return {}, None
     env_map = os.environ if env is None else env
     raw_home = paseo_home if paseo_home is not None else (env_map.get("PASEO_HOME") or "")
@@ -257,12 +261,22 @@ def read_agent_state(agent_id: str | None, *, paseo_home: str | Path | None = No
                     continue
                 if not stat.S_ISDIR(st_sub.st_mode):
                     continue
-                cand = Path(entry.path) / f"{aid}.json"
-                try:
-                    os.lstat(cand)
-                except OSError:
-                    continue
-                matches.append(cand)
+                if exact:
+                    cand = Path(entry.path) / f"{aid}.json"
+                    try:
+                        os.lstat(cand)
+                    except OSError:
+                        continue
+                    matches.append(cand)
+                else:
+                    try:
+                        with os.scandir(entry.path) as sub_entries:
+                            for sub in sub_entries:
+                                fname = sub.name.lower()
+                                if fname.endswith(".json") and fname[:-5].startswith(aid) and UUID_RE.fullmatch(fname[:-5]):
+                                    matches.append(Path(sub.path))
+                    except OSError:
+                        continue
         if len(matches) != 1:
             return {}, None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -300,6 +314,7 @@ def is_dann_agent(
     paseo_home: str | Path | None = None,
     host: str | None = None,
     user: str | None = None,
+    allow_agent_prefix: bool = False,
 ) -> tuple[bool, str | None]:
     """Return `(True, reason)` when the caller/launch is a Dann agent (exempt from Venice approval).
 
@@ -331,7 +346,9 @@ def is_dann_agent(
         if not norm_id or norm_id in seen_ids:
             continue
         seen_ids.add(norm_id)
-        st_labels, st_cwd = read_agent_state(norm_id, paseo_home=paseo_home, env=env_map)
+        st_labels, st_cwd = read_agent_state(
+            norm_id, paseo_home=paseo_home, env=env_map, allow_prefix=allow_agent_prefix,
+        )
         matched = labels_dann_role(st_labels)
         if matched:
             return True, matched
@@ -367,6 +384,7 @@ def check_venice_launch(
     paseo_home: str | Path | None = None,
     host: str | None = None,
     user: str | None = None,
+    allow_agent_prefix: bool = False,
 ) -> tuple[bool, str]:
     """Judge whether launching/switching to `(provider_spec, model_spec)` is allowed.
 
@@ -388,6 +406,7 @@ def check_venice_launch(
         paseo_home=paseo_home,
         host=host,
         user=user,
+        allow_agent_prefix=allow_agent_prefix,
     )
     if dann_ok:
         return True, f"dann-exempt:{dann_why}"

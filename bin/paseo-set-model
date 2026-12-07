@@ -76,6 +76,7 @@ def main(argv: list[str]) -> int:
                 env=os.environ,
                 cwds=(cwd_now,) if cwd_now else (),
                 agent_ids=(os.environ.get("PASEO_AGENT_ID"), target_agent),
+                allow_agent_prefix=True,
             )
             if not allowed:
                 print(f"paseo-set-model: {detail}", file=sys.stderr)

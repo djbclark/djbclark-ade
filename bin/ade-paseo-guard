@@ -135,6 +135,7 @@ def run(argv: list[str], env=None) -> int:
                         cwds=v_cwds,
                         agent_ids=v_agent_ids,
                         paseo_home=v_paseo_home,
+                        allow_agent_prefix=(req.verb == "agent update"),
                     )
                     if not allowed:
                         print(f"ade-paseo-guard: {detail}.", file=sys.stderr)

@@ -45,7 +45,7 @@ def _init_git_repo(path: Path, *, origin_url: str | None = None) -> Path:
 
 
 def _write_agent_state(paseo_home: Path, agent_id: str, *, cwd: str, labels: dict | None = None,
-                       wks: str = "wks_deadbeef") -> Path:
+                       wks: str = "wks_deadbeef00112233") -> Path:
     d = paseo_home / "agents" / wks
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{agent_id.lower()}.json"
@@ -60,9 +60,11 @@ def _write_agent_state(paseo_home: Path, agent_id: str, *, cwd: str, labels: dic
 
 def _make_fake_paseo(bindir: Path, log_path: Path) -> Path:
     fake = bindir / "paseo"
+    cwd_file = log_path.with_suffix(".last_cwd")
     fake.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
+        "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps({'argv': args, 'allow_venice': os.environ.get('ADE_ALLOW_VENICE')}) + '\\n')\n"
@@ -76,10 +78,15 @@ def _make_fake_paseo(bindir: Path, log_path: Path) -> Path:
         "    print('[]')\n"
         "    sys.exit(0)\n"
         "if args[:1] == ['run'] or args[:2] == ['agent', 'run']:\n"
-        f"    print(json.dumps({{'agentId': {WORKER_UUID!r}, 'workspaceId': 'wks_new12345'}}))\n"
+        "    if '--cwd' in args:\n"
+        "        idx = args.index('--cwd')\n"
+        "        if idx + 1 < len(args):\n"
+        f"            Path({str(cwd_file)!r}).write_text(args[idx + 1], encoding='utf-8')\n"
+        f"    print(json.dumps({{'agentId': {WORKER_UUID!r}, 'workspaceId': 'wks_new1234500000001'}}))\n"
         "    sys.exit(0)\n"
         "if args[:2] == ['agent', 'inspect']:\n"
-        "    print(json.dumps({'Id': args[2], 'Archived': False, 'Cwd': os.getcwd()}))\n"
+        f"    last_cwd = Path({str(cwd_file)!r}).read_text(encoding='utf-8').strip() if Path({str(cwd_file)!r}).exists() else os.getcwd()\n"
+        "    print(json.dumps({'Id': args[2], 'Archived': False, 'Cwd': last_cwd}))\n"
         "    sys.exit(0)\n"
         "print(json.dumps({'ok': True}))\n",
         encoding="utf-8",
@@ -460,6 +467,15 @@ def test_paseo_shim_blocks_venice_bypasses_and_never_leaks_env(tmp_path):
     assert "ADE_ALLOW_VENICE" in r_env.stderr
     assert not log_path.exists()
 
+    # 2b. Missing Python/guard fails CLOSED (exit 4) when Venice appears in argv (Codex P1 / CodeRabbit)
+    r_nopy = subprocess.run(
+        [str(PASEO_SHIM), "run", "--cwd", str(non_dann_repo), "--provider", "pi/venice/openai-gpt-62-astra", "--", "hi"],
+        capture_output=True, text=True, env={**base_env, "ADE_PYTHON": "/nonexistent/python"}, check=False,
+    )
+    assert r_nopy.returncode == 4
+    assert "failing closed" in r_nopy.stderr
+    assert not log_path.exists()
+
     # 3. Fast-path non-Venice call under ADE_ALLOW_VENICE=1 MUST unset ADE_ALLOW_VENICE before execing real paseo
     r_fast = subprocess.run(
         [str(PASEO_SHIM), "ls", "-g", "--json"],
@@ -542,7 +558,7 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
             if cmd[:2] == ["workspace", "ls"]:
                 return subprocess.CompletedProcess(
                     argv, 0,
-                    stdout=json.dumps([{"workspaceId": "wks_deadbeef", "name": "LEAD djbclark-ade", "cwd": str(non_dann_repo)}]),
+                    stdout=json.dumps([{"workspaceId": "wks_deadbeef00112233", "name": "LEAD djbclark-ade", "cwd": str(non_dann_repo)}]),
                     stderr="",
                 )
             if cmd[:2] == ["provider", "ls"]:
@@ -560,7 +576,7 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
             if cmd[:2] == ["agent", "run"]:
                 return subprocess.CompletedProcess(
                     argv, 0,
-                    stdout=json.dumps({"agentId": WORKER_UUID, "workspaceId": "wks_deadbeef"}),
+                    stdout=json.dumps({"agentId": WORKER_UUID, "workspaceId": "wks_deadbeef00112233"}),
                     stderr="",
                 )
             if cmd[:2] == ["agent", "ls"]:
@@ -575,7 +591,7 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
     svc1 = ss.Service(
         state=tmp_path / "state1",
         home=paseo_home,
-        env={"PASEO_AGENT_ID": LEAD_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef"},
+        env={"PASEO_AGENT_ID": LEAD_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef00112233"},
         runner=make_runner(LEAD_UUID, {"ade.interactive": "1"}, calls_1),
     )
     with pytest.raises(ss.SessionError, match="specific operator approval for Venice"):
@@ -592,7 +608,7 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
     svc2 = ss.Service(
         state=tmp_path / "state2",
         home=paseo_home,
-        env={"PASEO_AGENT_ID": LEAD_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef", "ADE_ALLOW_VENICE": "1", "PATH": "/usr/bin:/bin"},
+        env={"PASEO_AGENT_ID": LEAD_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef00112233", "ADE_ALLOW_VENICE": "1", "PATH": "/usr/bin:/bin"},
         runner=make_runner(LEAD_UUID, {"ade.interactive": "1"}, calls_2),
     )
     rec2 = svc2.handoff(str(ckpt), quiesced=True, requested_provider="pi/venice/openai-gpt-62-astra")
@@ -604,7 +620,7 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
     svc3 = ss.Service(
         state=tmp_path / "state3",
         home=paseo_home,
-        env={"PASEO_AGENT_ID": DANN_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef", "PATH": "/usr/bin:/bin"},
+        env={"PASEO_AGENT_ID": DANN_UUID, "PASEO_WORKSPACE_ID": "wks_deadbeef00112233", "PATH": "/usr/bin:/bin"},
         runner=make_runner(DANN_UUID, {"ade.role": "techno-euphora-lead"}, calls_3),
     )
     rec3 = svc3.handoff(str(ckpt), quiesced=True, requested_provider="pi/venice/openai-gpt-62-astra")
@@ -646,5 +662,15 @@ def test_paseo_set_model_blocks_non_dann_venice_and_strips_env(tmp_path):
         capture_output=True, text=True, env={**base_env, "ADE_ALLOW_VENICE": "1"}, cwd=str(non_dann_repo), check=False,
     )
     assert r_ok.returncode == 0, r_ok.stderr
+
+    # Unique short ID prefix resolves Dann target's persisted state without ADE_ALLOW_VENICE (Codex P2)
+    paseo_home = tmp_path / "paseo-home"
+    _write_agent_state(paseo_home, DANN_UUID, cwd=str(non_dann_repo), labels={"ade.role": "techno-euphora-lead"})
+    r_prefix = subprocess.run(
+        [sys.executable, str(SET_MODEL), "set", DANN_UUID[:7], "venice/grok-4-7"],
+        capture_output=True, text=True, env={**base_env, "PASEO_HOME": str(paseo_home)}, cwd=str(non_dann_repo), check=False,
+    )
+    assert r_prefix.returncode == 0, r_prefix.stderr
+
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-    assert len(logged) == 1 and logged[0]["allow_venice"] is None
+    assert len(logged) == 2 and all(entry["allow_venice"] is None for entry in logged)

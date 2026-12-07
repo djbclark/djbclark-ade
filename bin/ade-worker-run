@@ -1788,6 +1788,7 @@ def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allow
 
 def check_venice_launch_guard(
     options: list[tuple[str, str]], *, lead: str, cwd: str, target_host: str | None = None,
+    lead_role: str | None = None,
 ) -> bool:
     """Enforce specific operator approval for Venice.ai targets, exempting verified Dann agents (2026-12-07).
 
@@ -1803,6 +1804,7 @@ def check_venice_launch_guard(
         provider_spec,
         model_spec,
         env=os.environ,
+        roles=(lead_role,) if lead_role else (),
         cwds=(cwd,),
         agent_ids=agent_ids,
         paseo_home=paseo_home,
@@ -2072,7 +2074,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
-    venice_approved = check_venice_launch_guard(canonical_options, lead=lead, cwd=cwd, target_host=target_host)
+    venice_approved = check_venice_launch_guard(
+        canonical_options, lead=lead, cwd=cwd, target_host=target_host, lead_role=lead_role,
+    )
     local_srv_for_claim: str | None = None
     if remote_claim_token:
         local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json, prefer_live_paseo=True) or None
