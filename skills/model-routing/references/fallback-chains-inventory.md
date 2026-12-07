@@ -1,6 +1,6 @@
 # Fallback-chain snapshot
 
-Verified 2026-10-17 against the live sources in SKILL.md section F2. Re-read those sources before using this file. If they differ, update this file in the same turn.
+Verified 2026-12-07 against `~/.hermes/config.yaml` and `skills/model-routing/scripts/chains-check.py` (prior full sweep 2026-10-17). Re-read those sources before using this file. If they differ, update this file in the same turn.
 
 No hop has a separate version field. The model id is the version. Effort and thinking are listed only where a config or source field sets them. The only global effort knob is `agent.reasoning_effort: medium`.
 
@@ -11,10 +11,10 @@ Source: `~/.hermes/config.yaml`. An unpinned session walks this when the primary
 | Hop | Vendor | Model | Effort | Thinking |
 |---|---|---|---|---|
 | a1. Primary | xai-oauth | `grok-4.7` | medium (global) | not set |
-| a2. Fallback 1 | cline2 | `cline2-pass/deepseek-v4-flash` | not set | not set |
+| a2. Fallback 1 | cline2 | `cline-pass/glm-5.3-flash` | medium (`reasoning_overrides`) | not set |
 | a3. Fallback 2 | xai-oauth | `grok-4.7` | not set | not set |
 
-a4. Re-checked 2026-10-23 against `~/.hermes/config.yaml`: fallback 1 was `litellm-local` / `gemini-free-lite` until that day and moved to `cline2` deepseek-v4-flash (the gemini-free pool failed too often for side work; operator). A comment in the file says `xai-oauth` was removed from the chain on 2026-10-06; that comment is stale, since a3 is `xai-oauth`.
+a4. Re-checked 2026-12-07 against `~/.hermes/config.yaml`: fallback 1 moved from `litellm-local` / `gemini-free-lite` to `cline2` `deepseek-v4-flash` on 2026-10-23, then to live-verified `cline2` / `cline-pass/glm-5.3-flash` on 2026-12-07 (operator `/steps`, replacing officially deprecated `deepseek-v4-flash`; note `api.cline.bot` returns HTTP 500/404 for `cline2-pass/glm-5.3-flash` and HTTP 200 OK for `cline-pass/glm-5.3-flash` on the `cline2` key). A comment in the file says `xai-oauth` was removed from the chain on 2026-10-06; that comment is stale, since a3 is `xai-oauth`.
 
 ## b. This class of session pins
 
@@ -38,7 +38,7 @@ Fleet default, used only by unpinned agent jobs: vendor `xai-oauth`, model `grok
 |---|---|---|
 | c1. Gmail index twice-daily summary | enabled, unpinned | `xai-oauth` / `grok-4.7`, then a2–a3 |
 | c2. Shizuku forks utilities add-ons Newsletter | enabled, unpinned | same as c1 |
-| c3. memory-curator-decision-reminder | enabled, pinned | `cline2` / `cline2-pass/deepseek-v4-flash` only |
+| c3. memory-curator-decision-reminder | enabled, pinned | `sipb-llms` / `qwen3.6:35b-a3b-q4_K_M` only (checked 2026-12-07 via `chains-check.py`) |
 | c4. Memory curator (daily) | enabled, pinned | same as c3 |
 | c5. Memory architecture research status watchdog | disabled, unpinned | would have been c1's chain |
 | c6. Memory architecture v2 and Link spike status | disabled, unpinned | would have been c1's chain |
