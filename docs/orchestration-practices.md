@@ -7,7 +7,7 @@ of the rules it needs and links here for the reasons and sources.
 **Standing operator requirement:** every orchestration skill can dispatch to several providers. Since 2026-10-31 (Paseo is
 the only harness) every agent is a Paseo agent. Live ops launch with native `paseo run` (in process through the Agent tool
 or a Workflow; out of process with `paseo run --no-wait` in a claimed worktree), collect with `paseo wait`, and message
-with `paseo send --json`. Query `paseo provider ls --json` for the live registry. Since 2026-11-08 Pi is the sole
+with `paseo send --json --no-wait --behavior queue`. Query `paseo provider ls --json` for the live registry. Since 2026-11-08 Pi is the sole
 general-purpose third-party TUI; required monthly-plan vendor clients and the Hermes exception remain. Archived
 omp/OpenCode clients are not dispatch targets or fallbacks. `skills/fan-out` is the how-to.
 
@@ -275,10 +275,11 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 12. **Recovering Antigravity sessions hung in `ask_question` (`"2 then 1"` ruling, 2026-11-23).** On Paseo builds without ACP
     `elicitationForms` (build 1), Antigravity's `ask_question` can hang indefinitely in `Status=running` with
     `PendingPermissions=[]`, blocking queued `paseo send` delivery (Paseo fork build 2+ `v0.17.3` with ACP `elicitationForms`
-    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Use `bin/ade-unstick-ask` (dry-run by default;
-    `--apply` to act), which fails closed on non-`ask_question` or unreadable logs and enforces the operator's `"2 then 1"`
-    order: send `paseo send --json --no-wait --behavior steer` first, wait `--steer-wait` seconds for progress, and only
-    re-verify and fall back to `paseo agent stop` (never `archive` or `kill`) if steer does not unstick the turn.
+    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Use the `bin/ade-unstick-ask` dry run to verify the
+    stall. A local steer must qualify under [the control policy](messaging-architecture.md#eligible-local-control). The
+    `--apply` command can stop the agent, so obtain explicit operator authorization for that fallback before invoking it.
+    The tool preserves the operator's `"2 then 1"` order: steer, wait `--steer-wait` seconds, recheck the stall, then stop
+    only if steer did not unblock the turn.
 13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or
     restart any agents they need without asking the operator first, subject to normal lifecycle rules (do not kill healthy
     paid work per item 3, and make a reasonable effort to resume an interrupted worker before relaunching per item 10).
@@ -309,8 +310,8 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    `done: <title>, <status>[, <report>]`) then `Please reply: ack <its id> <msg-id>`. The dispatch footer rule 22 and
    `bin/completion-notice` hold the shape; `skills/fan-out` Collect expects it so the lead does not poll. To re-task
    a finished slice, rename its `.done` to `.done.rN` first, then send (`skills/tidy` never archives past a `.done.r*`).
-   **Dual-route completion proof (operator ruling 2026-11-12):** Immediate prompt replies from a requester to a completing
-   worker trigger Paseo's `sendPreparedPromptToAgent` with `replaceRunning: true`, which cancels the worker's closing turn via
+   **Dual-route completion proof (operator ruling 2026-11-12):** In the original incident an interrupting prompt reply
+   from a requester to a completing worker triggered Paseo's `sendPreparedPromptToAgent` with `replaceRunning: true`, which cancels the worker's closing turn via
    `cancelAgentRunBefore('replace') -> session.interrupt()`. On provider `antigravity`, this turn cancellation triggers a fatal
    stream interruption error (`[System Error] The stream was interrupted. Please continue the task you were working on.`)
    because the provider adapter expects `result.error === 'interrupted'` rather than Antigravity 1.5+'s message and marks the
@@ -380,14 +381,14 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    `config/fork-picks.toml` orders 73–79 `landed:7`) ships the Antigravity passive-wait delivery fix (#11339), sourceless
    non-agent message queue (`features.nonAgentMessageQueue: true`, #11169), durable agent message inbox (#11346), and
    slash-command envelope neutralization (#11496), lifting the Build 6/7 interim scheduling hold on `bigmac`. Keep the
-   idle-turn workaround only when targeting older unpatched daemons; still reserve `--behavior steer` for urgent messages
-   that must interrupt an actively working peer.
+   idle-turn workaround when targeting older unpatched daemons. Local steer requires the
+   [eligibility checks](messaging-architecture.md#eligible-local-control).
 10. **Route ladder for reaching an agent (operator decision 2026-12-05; `bin/ade-cloud-relay`).** Try the rungs in order and
     take the first that reaches the recipient; never skip to the clipboard because the recipient is not in `ListAgents`
     (2026-12-05: a message to the cloud agent that authors the `dot/*` draft PRs 1273 and 1274 as the `djbclark` login went
     onto the operator's clipboard, although both PRs and tracker #1271 were a shared channel). A lead never hands the relay to
     another lead that has the same gap.
-    (1) **Paseo agent:** `paseo send --json --no-wait <id> --prompt '…'` with a named ack (items 1-2).
+    (1) **Paseo agent:** `paseo send --json --no-wait --behavior queue <id> --prompt '…'` with a named ack (items 1-2).
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
     (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** Once S9 Phase 2 lands and
     `ade-nats-cloud` is live, for a cloud session with no Paseo id and no `ListAgents` row, send and receive item-24

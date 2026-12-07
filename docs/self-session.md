@@ -962,7 +962,7 @@ action before ending its turn:
    `${ADE_ARCHIVE_REQUEST_DIR:-~/.local/state/djbclark-ade/archive-requests}/<self-id>.json`
    (`agent_id`, `target_id`, `target_kind`, `request_id`, `reason`,
    `requested_at`, `home`, `status`), then sends the request via
-   `paseo send --json --no-wait -- <target> "<message>"` (no `--behavior`),
+   `paseo send --json --no-wait --behavior queue -- <target> "<message>"`,
    asking the target to archive `<self-id>` without `--force` once idle with no
    pending permissions and ending `Please reply: ack <self-id> <request-id>`.
    End the turn immediately afterwards so the session goes idle.

@@ -257,10 +257,10 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
 - `paseo ls -a -g --json` (filter on your `ade.*` labels) classifies every slice of the task at once
   against its report paths.
 - `paseo ls -g --label ade.task=TASK` shows what runs; `paseo permit ls` the permission cards.
-- `paseo send --json --no-wait <id> --prompt "…"` reaches a running slice (`accepted`,
-  exit 5, is not proof of delivery: ask for an ack).
+- `paseo send --json --no-wait --behavior queue <id> --prompt "…"` queues a message
+  for a running slice. Ask for a named acknowledgment to prove delivery.
 - **Push on completion (2026-11-09, updated 2026-11-12):** after a slice writes `DONE` and touches `{done}`, it must
-  `paseo send --json --no-wait` its requester `done: <title>, <PR URL>` (or
+  `paseo send --json --no-wait --behavior queue` its requester `done: <title>, <PR URL>` (or
   `done: <title>, <status>[, <report>]`) plus `Please reply: ack <your agent id> <msg-id>`
   (footer rule 22). Prefer `bin/completion-notice --send --requester <lead-id>
   --title TITLE --pr URL` (or `--status` / `--report`) so the shape stays exact.
@@ -290,7 +290,7 @@ Three independent fixes in one repository, one review:
    plus the positional brief (agent and model from the plan; the brief names the slice's worktree `~/src/r-<name>-wt`
    as an absolute path).
 3. While they run, the lead does its own part (standing order 3), then `paseo wait` on each agent id.
-4. A BLOCKED report: answer with `paseo send --json --no-wait`, or re-brief under a new `--label ade.name=…`.
+4. A BLOCKED report: answer with `paseo send --json --no-wait --behavior queue`, or re-brief under a new `--label ade.name=…`.
 5. Each DONE slice: confirm it validated its focused changed-file tests on the working machine before pushing (never open or update a PR with unrun tests or "validation deferred to CI"; if `bgrun` exits 3 on a focused changed-file suite, the build slice records `~/src/djbclark-ade/bin/load-watch ci decide DIR local WHY`, installs deps, and runs the focused suite through `bgrun` — CI-first applies only to inordinate installs or full platform builds, `docs/dispatch-footer.md` rule 16; read-only reviews stay under rule 29). Review its diff, push its branch, open the PR; one read-only review per PR through
    `bin/review-launch` (Claude) or a judgment `paseo run` brief that says change nothing, in the same
    WORKER box, its brief naming the slice's worktree.

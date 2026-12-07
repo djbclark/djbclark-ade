@@ -132,5 +132,5 @@ archives and kills, and logs one JSON line per archive or kill to `~/.local/stat
 
 1. Run `--apply` inside a worker or reviewer sub-agent (lifecycle actions are top-level only; `ade-tidy` refuses it for a labelled worker).
 2. Archive LEAD, an operator's agent without a yes, another lead's agent or window, or anything still running.
-3. Steer a working agent, or message an agent waiting on a card (the operator clears the card; re-send afterwards).
+3. Steer a working agent during tidy, or message an agent waiting on a card. Leave questions and permissions to the operator and reconcile the original receipt before considering a reminder.
 4. Treat the exit code of `paseo send` as delivery.
