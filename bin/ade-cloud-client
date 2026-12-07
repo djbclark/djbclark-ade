@@ -43,6 +43,9 @@ const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const POP_DOMAIN = "ade-cloud-pop-v1\n";
 const DEFAULT_SKEW_SEC = 60; // Exact parity with bin/ade_sign.py DEFAULT_SKEW_SEC
+// Bounded retention horizon past exp_sec for local_acked=1 rows whose broker ACK was never confirmed
+// (strictly exceeds ADE_CLOUD_OUT_V1 JetStream stream max-age so intervening pulls never drop settlement state).
+const UNCONFIRMED_BROKER_RETENTION_SEC = 7 * 86400;
 const MAX_REPLAY_ENTRIES = 10000;
 const DEFAULT_DRAIN_BATCH = 10;
 const DEFAULT_DRAIN_MAX_BYTES = 4 * 1024 * 1024;
@@ -340,13 +343,11 @@ function migrateLegacyPullTable(db) {
       "(to_id, from_key_id, nonce, delivery_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     );
-    const oldRows = db
-      .prepare(
-        "SELECT replay_key, to_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json " +
-        "FROM pull_deliveries"
-      )
-      .all();
-    for (const r of oldRows) {
+    const oldStmt = db.prepare(
+      "SELECT replay_key, to_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json " +
+      "FROM pull_deliveries ORDER BY rowid ASC"
+    );
+    for (const r of oldStmt.iterate()) {
       let toId = r.to_id;
       let fromKeyId = null;
       let nonce = null;
@@ -971,10 +972,15 @@ async function cmdPull(flags) {
             .get(verified.toId, verified.fromKeyId, verified.nonce);
           if (existing) {
             if (existing.digest === verified.envDigest && existing.to_inbox === verified.toInbox) {
-              // Prune OTHER expired locally acknowledged rows, keeping this row intact until broker ACK succeeds.
+              // Prune OTHER retired local_acked=1 rows: broker_acked=1 rows retire at expiry+skew,
+              // while broker_acked=0 rows stay retained up to UNCONFIRMED_BROKER_RETENTION_SEC past expiry.
               db.prepare(
-                "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1 AND delivery_id != ?"
-              ).run(nowSec - DEFAULT_SKEW_SEC, existing.delivery_id);
+                "DELETE FROM pull_deliveries " +
+                "WHERE local_acked = 1 AND delivery_id != ? AND (" +
+                "  (broker_acked = 1 AND exp_sec <= ?) OR " +
+                "  (broker_acked = 0 AND exp_sec <= ?)" +
+                ")"
+              ).run(existing.delivery_id, nowSec - DEFAULT_SKEW_SEC, nowSec - UNCONFIRMED_BROKER_RETENTION_SEC);
               db.exec("COMMIT");
               const eligibleToEmit =
                 !verified.isExpired && existing.broker_acked === 0 && existing.local_acked === 0;
@@ -993,8 +999,12 @@ async function cmdPull(flags) {
             storeOutcome = { status: "expired" };
           } else {
             db.prepare(
-              "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1"
-            ).run(nowSec - DEFAULT_SKEW_SEC);
+              "DELETE FROM pull_deliveries " +
+              "WHERE local_acked = 1 AND (" +
+              "  (broker_acked = 1 AND exp_sec <= ?) OR " +
+              "  (broker_acked = 0 AND exp_sec <= ?)" +
+              ")"
+            ).run(nowSec - DEFAULT_SKEW_SEC, nowSec - UNCONFIRMED_BROKER_RETENTION_SEC);
             const cnt = db.prepare("SELECT COUNT(*) AS n FROM pull_deliveries").get().n;
             if (cnt >= MAX_REPLAY_ENTRIES) {
               db.exec("ROLLBACK");
