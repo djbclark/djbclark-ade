@@ -6201,6 +6201,11 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(repo_cfg.get("required_capabilities"), list):
                 req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
             online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") or req_host not in ("auto", "local")) else None
+            # Track per-wave pool usage so a Tier-1 fallback swap never exceeds per-wave pool caps.
+            wave_pool_counts: dict[str, int] = {}
+            for _k, _c in rows:
+                if _c is not None:
+                    wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
             for i, (k, c) in enumerate(rows):
                 if c is None:
                     continue
@@ -6214,13 +6219,17 @@ def main(argv: list[str] | None = None) -> int:
                 }]
                 for alt_name in (c.alternatives or []):
                     alt_svc = BY_NAME.get(alt_name)
-                    if alt_svc is not None:
-                        cands.append({
-                            "service": alt_svc.name,
-                            "provider": alt_svc.acp_agent,
-                            "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
-                            "rank": alt_svc.rank_for(k),
-                        })
+                    if alt_svc is None or alt_svc.name == c.service.name:
+                        continue
+                    alt_cap = 1 if alt_svc.name in CANARY_POOLS else alt_svc.max_parallel
+                    if alt_cap and wave_pool_counts.get(alt_svc.name, 0) >= alt_cap:
+                        continue
+                    cands.append({
+                        "service": alt_svc.name,
+                        "provider": alt_svc.acp_agent,
+                        "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
+                        "rank": alt_svc.rank_for(k),
+                    })
                 hp = _fr.select_host_for_slice(
                     kind=k,
                     ranked_candidates=cands,
@@ -6232,13 +6241,22 @@ def main(argv: list[str] | None = None) -> int:
                     online_server_ids=online_ids,
                 )
                 fleet_placements[i] = hp
+                if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
+                    print(
+                        f"WARNING: slice {i + 1} ({k}): requested --host {effective_req_host} ineligible "
+                        f"({hp.host_reason}); falling back to {hp.target_host}",
+                        file=sys.stderr,
+                    )
                 if hp.selected_service and hp.selected_service != c.service.name:
                     alt_svc = BY_NAME.get(hp.selected_service)
                     if alt_svc is not None:
                         prev_svc = c.service.name
+                        wave_pool_counts[prev_svc] = max(0, wave_pool_counts.get(prev_svc, 1) - 1)
+                        wave_pool_counts[alt_svc.name] = wave_pool_counts.get(alt_svc.name, 0) + 1
                         c.service = alt_svc
                         q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
                         c.model = suggest_model(alt_svc, k, q_alt or {})
+                        c.model_note = ""
                         c.remaining = (100.0 - float(q_alt["used_percent"])) if isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)) else None
                         c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
                 if hp.is_remote and c.placement is not None:

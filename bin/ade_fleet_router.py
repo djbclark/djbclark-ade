@@ -16,8 +16,10 @@ Implements docs/fleet-load-distribution.md §V.A:
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
+import shlex
 import socket
 import subprocess
 import time
@@ -58,6 +60,36 @@ def local_host_name() -> str:
     if env and env.strip():
         return env.strip()
     return socket.gethostname().split(".", 1)[0].lower()
+
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            return f if math.isfinite(f) else default
+        except ValueError:
+            return default
+    return default
+
+
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
 
 
 def _load_json_safe(path: Path) -> Any:
@@ -207,7 +239,9 @@ def load_fleet_snapshot(
     if isinstance(loc_b, dict) and isinstance(loc_b.get("host"), str):
         h = str(loc_b["host"])
         prev = beacons.get(h)
-        if prev is None or float(loc_b.get("ts_epoch", 0) or 0) >= float(prev.get("ts_epoch", 0) or 0):
+        loc_ts = _safe_float(loc_b.get("ts_epoch"), 0.0) or 0.0
+        prev_ts = _safe_float(prev.get("ts_epoch"), 0.0) if isinstance(prev, dict) else 0.0
+        if prev is None or loc_ts >= (prev_ts or 0.0):
             beacons[h] = loc_b
 
     return {
@@ -248,10 +282,10 @@ def read_online_server_ids(paseo_cli: str = "paseo") -> set[str] | None:
 
 
 def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s: float) -> tuple[bool, str]:
-    ts = beacon.get("ts_epoch")
-    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+    ts = _safe_float(beacon.get("ts_epoch"))
+    if ts is None:
         return False, "missing_beacon_ts"
-    age = now_ts - float(ts)
+    age = now_ts - ts
     if age < -skew_s:
         return False, f"clock_skew({age:.1f}s)"
     if age > stale_s:
@@ -260,15 +294,18 @@ def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s
 
 
 def _capacity_score(beacon: dict[str, Any], host_cfg: dict[str, Any], *, warm_repo: bool = False) -> float:
-    max_a = max(1, int(beacon.get("max_agents") or host_cfg.get("max_agents_headless") or 10))
-    used_a = int(beacon.get("running_agents") or 0) + int(beacon.get("reserved_agents") or 0)
+    b_max = _safe_int(beacon.get("max_agents"))
+    h_max = _safe_int(host_cfg.get("max_agents_headless"), 10) or 10
+    max_a = max(1, b_max if (b_max is not None and b_max > 0) else h_max)
+    used_a = max(0, (_safe_int(beacon.get("running_agents"), 0) or 0) + (_safe_int(beacon.get("reserved_agents"), 0) or 0))
     free_ratio = max(0.0, (max_a - used_a) / max_a)
 
-    lpc = float(beacon.get("load1_per_core") or 0.0)
+    lpc = _safe_float(beacon.get("load1_per_core"), 0.0) or 0.0
     load_headroom = max(0.0, min(1.0, (5.0 - lpc) / 5.0))
 
-    mem_avail = float(beacon.get("mem_avail_mb") or 0.0)
-    mem_total = max(1024.0, float(beacon.get("mem_total_mb") or (host_cfg.get("memory_cap_gb", 16) * 1024)))
+    mem_avail = _safe_float(beacon.get("mem_avail_mb"), 0.0) or 0.0
+    cap_gb = _safe_float(host_cfg.get("memory_cap_gb"), 16.0) or 16.0
+    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
     mem_headroom = max(0.0, min(1.0, mem_avail / mem_total))
 
     return round(free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + (0.5 if warm_repo else 0.0), 4)
@@ -340,9 +377,11 @@ def filter_candidate_hosts(
         is_local = name == caller_host
         srv_id = hcfg.get("server_id")
         if not is_local:
-            if online_server_ids is None:
+            if not isinstance(srv_id, str) or not srv_id.strip():
+                reasons.append("missing_server_id")
+            elif online_server_ids is None:
                 reasons.append("peer_status_unknown")
-            elif srv_id and srv_id not in online_server_ids:
+            elif srv_id not in online_server_ids:
                 reasons.append("peer_offline")
 
         # Phase 1B launch transport gate: Linux-origin (vps-hub) stays local until Phase 2 Core NATS RPC.
@@ -374,10 +413,16 @@ def filter_candidate_hosts(
             if beacon.get("admit_workers_ok") is not True:
                 bref = beacon.get("refused_reasons") or ["admit_refused"]
                 reasons.append(f"admit_workers_refused:{','.join(str(x) for x in bref)}")
-            max_a = int(beacon.get("max_agents") or 0)
-            used_a = int(beacon.get("running_agents") or 0) + int(beacon.get("reserved_agents") or 0)
-            if max_a > 0 and used_a >= max_a:
-                reasons.append(f"agents_full:{used_a}/{max_a}")
+            raw_max = beacon.get("max_agents")
+            raw_run = beacon.get("running_agents")
+            raw_res = beacon.get("reserved_agents")
+            max_a = 0 if raw_max is None else _safe_int(raw_max)
+            run_a = 0 if raw_run is None else _safe_int(raw_run)
+            res_a = 0 if raw_res is None else _safe_int(raw_res)
+            if max_a is None or run_a is None or res_a is None or max_a < 0 or run_a < 0 or res_a < 0:
+                reasons.append("malformed_beacon")
+            elif max_a > 0 and (run_a + res_a) >= max_a:
+                reasons.append(f"agents_full:{run_a + res_a}/{max_a}")
 
         if reasons:
             rejected[name] = reasons
@@ -507,32 +552,40 @@ def select_host_for_slice(
             selected_model=winner.get("model"),
         )
 
-    # 2. Non-frontier kinds: compare best Tier 1 vs best Tier 2 with max_host_rank_tradeoff for quality-sensitive kinds.
-    max_tradeoff = int(settings.get("max_host_rank_tradeoff", DEFAULT_MAX_RANK_TRADEOFF))
-    tier1_pairs: list[tuple[int, float, dict[str, Any], dict[str, Any]]] = []
-    tier2_pairs: list[tuple[int, float, dict[str, Any], dict[str, Any]]] = []
+    # 2. Non-frontier kinds: preserve plan()'s primary service (plan_order=0) within each tier;
+    # only consider a Tier-1 alternative (plan_order > 0) when the primary has no Tier-1 host,
+    # bounded by max_host_rank_tradeoff for quality-sensitive kinds.
+    max_tradeoff = _safe_int(settings.get("max_host_rank_tradeoff"), DEFAULT_MAX_RANK_TRADEOFF)
+    if max_tradeoff is None or max_tradeoff < 0:
+        max_tradeoff = DEFAULT_MAX_RANK_TRADEOFF
+    tier1_pairs: list[tuple[int, int, float, dict[str, Any], dict[str, Any]]] = []
+    tier2_pairs: list[tuple[int, int, float, dict[str, Any], dict[str, Any]]] = []
 
-    for cand in ranked_candidates:
-        rank = int(cand.get("rank", 999))
+    for plan_order, cand in enumerate(ranked_candidates):
+        rank = _safe_int(cand.get("rank"), 999)
+        if rank is None:
+            rank = 999
         prov = str(cand.get("provider") or "")
         for hcfg, beacon, tier in eligible:
             ok_p, _why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile)
             if not ok_p:
                 continue
             cap = _capacity_score(beacon, hcfg)
-            entry = (rank, -cap, cand, hcfg)
+            entry = (plan_order, rank, -cap, cand, hcfg)
             (tier1_pairs if tier == "non-interactive" else tier2_pairs).append(entry)
 
-    tier1_pairs.sort(key=lambda x: (x[0], x[1], x[3]["name"]))
-    tier2_pairs.sort(key=lambda x: (x[0], x[1], x[3]["name"]))
+    # Order within each tier by plan_order first (preserving plan()'s quota/pressure/wave-cap choice),
+    # then capacity descending, then host name for determinism.
+    tier1_pairs.sort(key=lambda x: (x[0], x[2], x[4]["name"]))
+    tier2_pairs.sort(key=lambda x: (x[0], x[2], x[4]["name"]))
 
     best_t1 = tier1_pairs[0] if tier1_pairs else None
     best_t2 = tier2_pairs[0] if tier2_pairs else None
 
     if best_t1 is not None:
-        t1_rank, neg_cap, cand, hcfg = best_t1
-        if best_t2 is not None and kind in RANK_BOUNDED_KINDS:
-            t2_rank, t2_neg_cap, t2_cand, t2_hcfg = best_t2
+        t1_ord, t1_rank, neg_cap, cand, hcfg = best_t1
+        if t1_ord > 0 and best_t2 is not None and kind in RANK_BOUNDED_KINDS:
+            _t2_ord, t2_rank, _t2_neg_cap, t2_cand, t2_hcfg = best_t2
             if (t1_rank - t2_rank) > max_tradeoff:
                 return HostPlacement(
                     target_host=t2_hcfg["name"],
@@ -556,7 +609,7 @@ def select_host_for_slice(
         )
 
     if best_t2 is not None:
-        t2_rank, neg_cap, cand, hcfg = best_t2
+        _t2_ord, t2_rank, neg_cap, cand, hcfg = best_t2
         return HostPlacement(
             target_host=hcfg["name"],
             target_server_id=hcfg.get("server_id"),
@@ -582,8 +635,9 @@ def inject_target_host_flag(dispatch: str | None, target_host: str) -> str | Non
     """Insert `--target-host <target_host>` into an `ade-worker-run ... -- ...` dispatch string."""
     if not dispatch or not target_host or "--target-host" in dispatch:
         return dispatch
+    quoted = shlex.quote(target_host)
     marker = " -- "
     if marker in dispatch:
         head, tail = dispatch.split(marker, 1)
-        return f"{head} --target-host {target_host}{marker}{tail}"
-    return f"{dispatch} --target-host {target_host}"
+        return f"{head} --target-host {quoted}{marker}{tail}"
+    return f"{dispatch} --target-host {quoted}"

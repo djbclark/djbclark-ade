@@ -354,3 +354,44 @@ def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_p
     assert sl2["target_host"] == "bigmac"
     assert "--target-host" not in sl2["dispatch"]
 
+
+def test_primary_plan_service_not_overridden_on_same_tier_and_malformed_beacon_safe() -> None:
+    """plan()'s primary service (plan_order=0) must win on Tier 1 over a lower static-rank alternative,
+    and malformed beacons / missing server_id must fail closed cleanly without raising."""
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    # Suppose plan() chose claude (static rank 3) over codex (static rank 1) because codex was quota-pressured.
+    cands = [
+        {"service": "claude", "provider": "claude", "model": "claude-sonnet-5-5", "rank": 3},
+        {"service": "codex", "provider": "codex", "model": "gpt-6.2-sol", "rank": 1},
+    ]
+    hp = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp.host_tier == "non-interactive"
+    assert hp.selected_service == "claude"  # MUST NOT override plan()'s primary service!
+
+    # Malformed beacon fields + missing server_id on remote host fail closed without crashing.
+    snap_bad = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    snap_bad["beacons"]["vps-hub"]["running_agents"] = "not-a-number"
+    snap_bad["hosts"]["mac"]["server_id"] = ""
+    hp_bad = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap_bad,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert "malformed_beacon" in hp_bad.host_candidates_rejected["vps-hub"]
+    assert "missing_server_id" in hp_bad.host_candidates_rejected["mac"]
+    assert hp_bad.target_host == "bigmac"
+
+
