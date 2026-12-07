@@ -298,6 +298,17 @@ def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path:
     assert ["/usr/bin/pi", "update", "--no-approve", "--extension", "git:github.com/stnly/pi-grok"] in calls
     assert ["/usr/bin/pi", "update", "--no-approve", "--models"] in calls
     assert not any("djbclark/my-fork" in " ".join(c) for c in calls)
+    assert ["/usr/bin/pi", "install", "npm:@juicesharp/rpiv-ask-user-question"] in calls
+
+    # A configured required package, pinned or filtered off, is never reinstalled.
+    for entry in (
+        "npm:@juicesharp/rpiv-ask-user-question@2.16.0",
+        {"source": "npm:@juicesharp/rpiv-ask-user-question", "extensions": []},
+    ):
+        settings.write_text(json.dumps({"packages": [entry]}), encoding="utf-8")
+        calls.clear()
+        assert mod.main() == 0
+        assert not any("install" in c for c in calls)
 
 
 def test_dropin_30_paseo_plugins_parses_rc1_skips_forks_and_updates_enabled_and_disabled(monkeypatch, capsys) -> None:

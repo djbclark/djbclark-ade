@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""20-pi-extensions — update non-fork Pi packages (`pi update --extension`) and models."""
+"""20-pi-extensions — install required Pi packages, update non-fork ones (`pi update --extension`) and models."""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,10 @@ import ade_fork_guard
 
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 _MAX_CHECK_BYTES = 262144
+
+# Packages every Pi host must have. Pi has no question tool of its own, so without
+# this one no Pi agent can open a question card (docs/pi-services.md).
+REQUIRED_PACKAGES = ("npm:@juicesharp/rpiv-ask-user-question",)
 
 
 def run(argv: list[str], timeout: int = 240):
@@ -88,6 +92,15 @@ def extract_package_sources(settings: dict) -> list[str]:
     return sources
 
 
+def package_name(source: str) -> str:
+    """`npm:@scope/name@1.2.3` -> `npm:@scope/name`; other sources unchanged."""
+    if not source.startswith("npm:"):
+        return source
+    name = source[len("npm:"):]
+    version_at = name.find("@", 1)
+    return "npm:" + (name if version_at < 0 else name[:version_at])
+
+
 def main() -> int:
     pi_bin = shutil.which("pi")
     if not pi_bin:
@@ -137,6 +150,22 @@ def main() -> int:
                 print(f"UPDATED pi-extension {src} ({summary})")
             else:
                 print(f"UPDATED pi-extension {src}")
+
+    # A configured entry counts even when its resources are filtered off: that is a
+    # deliberate local override and is left alone.
+    configured = {package_name(src) for src in extract_package_sources(settings)}
+    for src in REQUIRED_PACKAGES:
+        if src in configured:
+            continue
+        if DRY_RUN:
+            print(f"WOULD_INSTALL pi-extension {src} (required)")
+            continue
+        proc = run([pi_bin, "install", src], timeout=240)
+        if proc.returncode != 0:
+            print(f"FAILED pi-extension {src} install: {ade_fork_guard.first_detail_line(proc)}")
+            rc = 1
+        else:
+            print(f"INSTALLED pi-extension {src} (required)")
 
     if pi_goal_configured:
         ok, detail = verify_pi_goal_pacing(settings_path)

@@ -47,9 +47,11 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
 1. **Claude Code, Cursor, Pi, and any agent with
    `AskUserQuestion`:** the native arrow-key chooser (`AskUserQuestion` on
    Claude-class agents). Keep using it even if you also have something else.
-   Pi is the sole third-party TUI (2026-11-08, queue item 36); it has no
-   OpenCode-style `question` tool — use `AskUserQuestion` when present, else
-   the numbered one-at-a-time fallback in rule 4 below.
+   Pi is the sole third-party TUI (2026-11-08, queue item 36). Its chooser is
+   `ask_user_question` (the rpiv package, docs/pi-services.md), not
+   `AskUserQuestion`: follow section 2a, with `header` at most 16 characters,
+   labels at most 60, 2–4 options, and no option labelled `Other`,
+   `Type something.` or `Next`. Without that tool, use rule 4.
 2. **Hermes:** `clarify`. On Telegram that is a native card: the **question**
    in the message, and **one full-width button per choice whose label is the
    choice text** (not `1`/`2`/`3`), plus "✏️ Other (type answer)".
