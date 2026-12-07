@@ -6287,7 +6287,12 @@ def main(argv: list[str] | None = None) -> int:
                         q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
                         c.model = suggest_model(alt_svc, k, q_alt or {})
                         c.model_note = ""
-                        c.remaining = (100.0 - float(q_alt["used_percent"])) if isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)) else None
+                        if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
+                            c.remaining = float(q_alt["remaining"])
+                        elif isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)):
+                            c.remaining = 100.0 - float(q_alt["used_percent"])
+                        else:
+                            c.remaining = None
                         c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
                 if hp.is_remote and c.placement is not None:
                     from dataclasses import replace as _dc_replace  # noqa: PLC0415

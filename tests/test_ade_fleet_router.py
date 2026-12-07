@@ -331,7 +331,7 @@ def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_p
     assert sl["target_host"] in ("vps-hub", "mac")
     assert f"--target-host {sl['target_host']}" in sl["dispatch"]
 
-    # Verify the emitted dispatch command parses cleanly through real bin/ade-worker-run's parser!
+    # Verify the emitted dispatch command parses cleanly through real bin/ade-worker-run's CLI parser!
     import importlib.machinery  # noqa: PLC0415
     import importlib.util  # noqa: PLC0415
     import shlex  # noqa: PLC0415
@@ -342,9 +342,12 @@ def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_p
     assert spec is not None and spec.loader is not None
     awr = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(awr)
+    captured_awr: list[tuple[Any, list[str]]] = []
+    monkeypatch.setattr(awr, "launch", lambda opts, rest: captured_awr.append((opts, rest)) or 0)
     dispatched_argv = shlex.split(sl["dispatch"])[1:] + ["Check repo"]
-    parsed_opts, _parsed_rest = awr.parse_args(dispatched_argv)
-    assert parsed_opts.target_host == sl["target_host"]
+    assert awr.main(dispatched_argv) == 0
+    assert len(captured_awr) == 1
+    assert captured_awr[0][0].target_host == sl["target_host"]
 
     buf_local = io.StringIO()
     with mock.patch("sys.stdout", buf_local), mock.patch("sys.stderr", io.StringIO()):
@@ -405,13 +408,16 @@ def test_multi_slice_wave_spreads_across_hosts_respecting_max_agents(monkeypatch
 
     now_ts = 1_700_000_000.0
     snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
-    # Give vps-hub exactly 1 free slot (running=13, max=14) and mac 1 free slot (running=9, max=10).
+    # Give vps-hub exactly 1 free slot (running=13, max=14) and mac 1 free slot (running=9, max=10),
+    # and make all providers available on both Tier-1 hosts so all 3 code slices compete for Tier-1 slots.
     snap["beacons"]["vps-hub"]["running_agents"] = 13
     snap["beacons"]["vps-hub"]["reserved_agents"] = 0
     snap["beacons"]["vps-hub"]["max_agents"] = 14
+    snap["beacons"]["vps-hub"]["providers_available"] = ["claude", "codex", "antigravity", "pi", "cursor"]
     snap["beacons"]["mac"]["running_agents"] = 9
     snap["beacons"]["mac"]["reserved_agents"] = 0
     snap["beacons"]["mac"]["max_agents"] = 10
+    snap["beacons"]["mac"]["providers_available"] = ["claude", "codex", "antigravity", "pi", "cursor"]
 
     lead = "11111111-1111-4111-8111-111111111111"
     monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
@@ -588,7 +594,8 @@ def test_auto_frontier_pins_local_without_nats_ledger_and_routes_remote_with_nat
     assert "--target-host" not in (sl1["dispatch"] or "")
 
     # 2. NATS ledger enabled -> auto frontier places on Tier-1 remote host!
-    monkeypatch.setattr(ra._ledger, "_resolve_nats_backend", lambda *_a, **_kw: object())
+    import types  # noqa: PLC0415
+    monkeypatch.setattr(ra._ledger, "_resolve_nats_backend", lambda *_a, **_kw: types.SimpleNamespace(get=lambda: (0, None)))
     buf2 = io.StringIO()
     with mock.patch("sys.stdout", buf2), mock.patch("sys.stderr", io.StringIO()):
         rc2 = ra.main(["plan", "--kinds", "frontier", "--lead", lead, "--slice", "f1", "--cwd", "/w", "--json"])
