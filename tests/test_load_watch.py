@@ -1629,14 +1629,17 @@ def test_tell_watcher_skips_the_told_offender_and_stamps(tmp_path, monkeypatch):
     assert lw.tell_watcher("x.", False) is None  # no watcher registered
     lw.save_watcher({"channel": "paseo", "target": "agent-a"})
     assert lw.tell_watcher("x.", False, skip={"agent-a"}) is None and not sent
-    assert lw.tell_watcher("load 30.", False) is True
+    assert lw.tell_watcher("load 30.", False) == "sent"
     assert sent[0][0] == "agent-a" and "load 30." in sent[0][1] and lw.WATCHER_HOWTO in sent[0][1]
     assert "loadwatch" not in sent[0][1] and "load-watch ack ID" in sent[0][1]  # the instruction itself (R2-11)
     assert "last_ok" in json.loads((tmp_path / "watcher.json").read_text())
-    for st in ("failed", "queued"):
-        monkeypatch.setattr(lw, "paseo_send", lambda w, text, st=st: st)
-        assert lw.tell_watcher("y.", False) is False
-        assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "queued")
+    assert lw.tell_watcher("y.", False) == "queued"
+    record = json.loads((tmp_path / "watcher.json").read_text())
+    assert "last_queued" in record and "last_fail" not in record
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "failed")
+    assert lw.tell_watcher("z.", False) == "failed"
+    assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
     assert "queued, not delivered" in (tmp_path / "sample.log").read_text()
 
 
