@@ -596,7 +596,7 @@ def select_host_for_slice(
             local_srv=local_srv,
             local_hcfg=local_hcfg,
             caller_os=c_os,
-            eff_os=eff_os,
+            eff_os=requested_os or "any",
             required_caps=required_caps,
             reason="fleet_disabled",
         )

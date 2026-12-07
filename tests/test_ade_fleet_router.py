@@ -557,6 +557,48 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     assert "rank_tradeoff_exceeded_fallback_local" in hp_mix.host_reason
 
 
+def test_auto_frontier_pins_local_without_nats_ledger_and_routes_remote_with_nats(monkeypatch) -> None:
+    """Auto-placed frontier slices stay local when shared NATS ledger is off, and route remote when active."""
+    import io  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+    import route_agent as ra  # noqa: PLC0415
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_route_agent import IDLE  # noqa: PLC0415
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
+
+    # 1. NATS ledger disabled -> auto frontier stays local!
+    monkeypatch.setattr(ra._ledger, "_resolve_nats_backend", lambda *_a, **_kw: None)
+    buf1 = io.StringIO()
+    with mock.patch("sys.stdout", buf1), mock.patch("sys.stderr", io.StringIO()):
+        rc1 = ra.main(["plan", "--kinds", "frontier", "--lead", lead, "--slice", "f1", "--cwd", "/w", "--json"])
+    assert rc1 == 0
+    sl1 = json.loads(buf1.getvalue())["slices"][0]
+    assert sl1["target_host"] == "bigmac"
+    assert sl1["host_reason"] == "pinned_local"
+    assert "--target-host" not in (sl1["dispatch"] or "")
+
+    # 2. NATS ledger enabled -> auto frontier places on Tier-1 remote host!
+    monkeypatch.setattr(ra._ledger, "_resolve_nats_backend", lambda *_a, **_kw: object())
+    buf2 = io.StringIO()
+    with mock.patch("sys.stdout", buf2), mock.patch("sys.stderr", io.StringIO()):
+        rc2 = ra.main(["plan", "--kinds", "frontier", "--lead", lead, "--slice", "f1", "--cwd", "/w", "--json"])
+    assert rc2 == 0
+    sl2 = json.loads(buf2.getvalue())["slices"][0]
+    assert sl2["target_host"] in ("vps-hub", "mac")
+    assert f"--target-host {sl2['target_host']}" in (sl2["dispatch"] or "")
+
+
+
 
 
 
