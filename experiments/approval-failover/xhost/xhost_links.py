@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import ipaddress
 import ssl
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import xhost_manifest as manifest
 from xhost_ledger import cert_pin_ok
@@ -44,11 +45,10 @@ class TcpLink:
     ingress: Endpoint
     egress: Endpoint
     target: Endpoint
+    expires_at: dt.datetime | None = None
 
     @classmethod
-    def from_manifest(cls, config, confirm, source_role, ingress_port, target_role, egress_port, listener):
-        if online_refusal(config, confirm, "run"):
-            raise ValueError("TCP link requires an approved fixture run")
+    def _from_record(cls, config, source_role, ingress_port, target_role, egress_port, listener):
         if source_role == target_role or listener not in ("ledger_client", "ledger_peer", "nats"):
             raise ValueError("TCP link requires distinct roles and a fixture listener")
         target = fixture_endpoint(config, target_role, config["hosts"][target_role]["ports"][listener])
@@ -96,6 +96,8 @@ class TcpProxy:
     async def start(self):
         if self._server is not None or self._closing:
             raise RuntimeError("proxy already started or closed")
+        if not _link_open(self.link.expires_at, (self.link.ingress, self.link.egress, self.link.target)):
+            raise ValueError("TCP link has no current approval")
         endpoint = self.link.ingress if self.side == "ingress" else self.link.egress
         kwargs = {} if self.side == "ingress" else {
             "ssl": self.tls.context, "ssl_handshake_timeout": self.timeout,
@@ -107,14 +109,18 @@ class TcpProxy:
         self._closing = True
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
         tasks = tuple(self._active)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._server is not None:
+            await asyncio.wait_for(self._server.wait_closed(), self.timeout + 1)
 
     async def _copy(self, reader, writer):
         while data := await reader.read(65536):
+            expires = self.link.expires_at
+            if expires is not None and dt.datetime.now(dt.timezone.utc) >= expires:
+                return
             writer.write(data)
             await writer.drain()
             self.stats["bytes_forwarded"] += len(data)
@@ -127,6 +133,7 @@ class TcpProxy:
         try:
             peer = client.get_extra_info("peername")
             if (self._closing or len(self._active) >= self.max_connections or not peer
+                    or not _link_open(self.link.expires_at, (self.link.ingress, self.link.egress, self.link.target))
                     or ipaddress.ip_address(peer[0]) != ipaddress.ip_address(self.link.ingress.address)
                     or (self.side == "egress" and not self.tls.peer_matches(client))):
                 self.stats["refused"] += 1
@@ -158,7 +165,10 @@ class TcpProxy:
             await asyncio.gather(*pumps, return_exceptions=True)
             for stream in (client, upstream):
                 if stream:
-                    stream.close()
+                    if self._closing:
+                        stream.transport.abort()
+                    else:
+                        stream.close()
             self._active.discard(task)
             if accepted:
                 self.stats["closed"] += 1
@@ -170,11 +180,10 @@ class UdpLink:
     peer_b: Endpoint
     relay_a: Endpoint
     relay_b: Endpoint
+    expires_at: dt.datetime | None = None
 
     @classmethod
-    def from_manifest(cls, config, confirm, *, peer_a, peer_b, relay_a, relay_b):
-        if online_refusal(config, confirm, "run"):
-            raise ValueError("UDP relay requires an approved fixture run")
+    def _from_record(cls, config, *, peer_a, peer_b, relay_a, relay_b):
         a = fixture_endpoint(config, "A", peer_a)
         b = fixture_endpoint(config, "B", peer_b)
         ra = fixture_endpoint(config, "C", relay_a)
@@ -186,6 +195,51 @@ class UdpLink:
         if len({ipaddress.ip_address(ep.address).version for ep in (a, b, ra, rb)}) != 1:
             raise ValueError("relay endpoints must share one address family")
         return cls(a, b, ra, rb)
+
+
+def approved_links(config, confirm):
+    """Resolve only declared links whose participating fixture owners are recorded."""
+    if online_refusal(config, confirm, "run"):
+        raise ValueError("fixture links require an approved run")
+    topology = config["link_cut"].get("links")
+    if config["link_cut"]["method"] != "authenticated-proxy" or not isinstance(topology, dict) or not topology:
+        raise ValueError("missing owner-approved fixture link map")
+    expires = dt.datetime.fromisoformat(config["approval"]["expires_at"].replace("Z", "+00:00"))
+    links = {}
+    assigned = set()
+    for name, record in topology.items():
+        if not isinstance(name, str) or not manifest.ID_RE.fullmatch(name) or not isinstance(record, dict):
+            raise ValueError("invalid fixture link record")
+        protocol = record.get("protocol")
+        fields = {k: v for k, v in record.items() if k not in ("protocol", "owners")}
+        try:
+            if protocol == "tcp":
+                link = TcpLink._from_record(config, **fields)
+                ports = (link.ingress, link.egress)
+            elif protocol == "udp":
+                link = UdpLink._from_record(config, **fields)
+                ports = (link.peer_a, link.peer_b, link.relay_a, link.relay_b)
+            else:
+                raise ValueError("invalid fixture link protocol")
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid fixture link fields") from exc
+        owners = {ep.role: config["hosts"][ep.role]["owner"] for ep in ports}
+        if record.get("owners") != owners or any(not isinstance(name, str) or not name.strip()
+                                                 for name in owners.values()):
+            raise ValueError("missing participating host owner in link approval")
+        for port in ports:
+            if port in assigned:
+                raise ValueError("fixture link port reused across links")
+            assigned.add(port)
+        links[name] = replace(link, expires_at=expires)
+    return links
+
+
+def _link_open(expires_at, endpoints):
+    if expires_at is None:
+        # Direct construction is used only by synthetic loopback tests.
+        return all(ipaddress.ip_address(ep.address).is_loopback for ep in endpoints)
+    return dt.datetime.now(dt.timezone.utc) < expires_at
 
 
 class _Datagrams(asyncio.DatagramProtocol):
@@ -213,12 +267,16 @@ class UdpRelay:
     async def start(self):
         if self._transports:
             raise RuntimeError("relay already started")
+        endpoints = (self.link.peer_a, self.link.peer_b, self.link.relay_a, self.link.relay_b)
+        if not _link_open(self.link.expires_at, endpoints):
+            raise ValueError("UDP link has no current approval")
         loop = asyncio.get_running_loop()
 
         def protocol(source, destination, output, direction):
             def send(data):
                 transport = self._transports.get(output)
-                if transport is None or transport.is_closing() or len(self._transports) != 2:
+                if (transport is None or transport.is_closing() or len(self._transports) != 2
+                        or not _link_open(self.link.expires_at, endpoints)):
                     return False
                 transport.sendto(data, destination.socket)
                 return True

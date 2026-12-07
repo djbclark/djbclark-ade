@@ -7,7 +7,7 @@ Production NATS, Paseo, credentials, routing and live seats were not touched. `m
 ## What passed locally (synthetic, one machine)
 
 Command: `bin/pytest -q experiments/approval-failover/xhost/test_xhost.py experiments/approval-failover/xhost/test_xhost_components.py` via `bgrun`.
-Result: **109 passed**, 0 skipped, exit 0. The [earlier results](local-results.txt) list the 96 adapter tests.
+Result: **110 passed**, 0 skipped, exit 0. The [earlier results](local-results.txt) list the 96 adapter tests.
 
 - Manifest rules at `plan`/`provision`/`run`: loopback, public, DNS, unspecified, CGNAT, shared address/failure domain (IPv6 spellings normalized), Mac-like host names (including the witness), production ports, port range, shared listeners, public bootstrap, non-fixture NATS subject/stream/production reference, nested or non-normalized store paths, inline secret-shaped keys, missing listener pins, placeholders, approval window (expired, future, reversed, too long), witness not independent, unpinned or identical peers, firewall/Tailscale fault methods.
 - Preflight: offline exit codes; authenticated `etcd` argv rendering (https only, client and peer cert auth); `--online` refused without an approved, unexpired, error-free manifest and a repeated fixture id (no network touched in that test); listener and pin probes via fakes; owned-process records (pid, start time, command, fixture id in the command; reused or foreign pid refused; 0600 files).
@@ -24,6 +24,11 @@ findings (effect id taken from the envelope, decision revision unbound, unknown 
 writes pinned to the first endpoint, unpinned NATS/sink listeners, a vacuous network guard,
 and others). All highs and mediums were fixed or stated as limits below; most lows were
 fixed. A second review of commit c5807541 returned BLOCK on two mediums (no commit counter in the witness, so a bumped-revision restore could replace an un-receipted commit; writes did not fail over past a hung endpoint). Both are fixed in the next commit, along with: only pending items commit, a receipted decision never calls the sink again, malformed gateway responses are unknown rather than crashes, shared certificate pins/identities/peer keys are refused. Still open (documented): the guard's persistence is opt-in and its latch is not multi-process safe; online pin probes present no client certificate; no etcd identity restriction in the rendered argv.
+
+The offline component review of `513831cc` blocked on three medium findings.
+The follow-up closes active tunnel streams before waiting for listener shutdown,
+checks each action's required observations before proceeding, and binds link
+ports and capture segments to the owner-approved topology.
 
 ## Unproven (do not read any of this as a pass)
 

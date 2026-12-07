@@ -115,7 +115,8 @@ python3 xhost_credentials.py --manifest manifest.example.json --output /path/to/
 
 - Bind `run_actions` to the approved fixture controller before attempting a
   cross-host run. The controller must implement the role operations, honor the
-  supplied deadlines, and keep IDs stable within each case. The CLI does not
+  supplied deadlines, and return each action's required observations before
+  the next action runs. Steps 2a/2b and 5a/5b each share a case ID. The CLI does not
   provision hosts or run actions. Verify the approved manifest and actual
   artifact hashes as part of that binding.
 - Apply `manifest-pins.json` to each host's manifest fields, including the
@@ -133,12 +134,17 @@ python3 xhost_credentials.py --manifest manifest.example.json --output /path/to/
   configured path or distribute it through an independently protected
   channel. The JSON has no standalone signature. A restore newer than the
   last published checkpoint remains a detection gap.
-- Reserve explicit fixture ports for the TCP tunnels and the peer sockets
-  and UDP relay. Configure and prove that the intended traffic actually flows
+- Put owner-approved links under `link_cut.links`, keyed by link ID. A TCP
+  record includes `protocol: "tcp"`, `source_role`, `target_role`, `listener`,
+  `ingress_port` and `egress_port`. A UDP record includes `protocol: "udp"`
+  and the four ports `peer_a`, `peer_b`, `relay_a`, `relay_b`. Each record
+  also carries the participating `owners` map from role to owner. Links use
+  distinct fixture ports outside the service listeners. Configure and prove that the intended traffic actually flows
   through those endpoints, with the expected service TLS and peer identities.
   Stock Hyperswarm discovery and UDX through the relay remain unverified.
-  Capture plans require an independent host-owner grant and a controller that
-  enforces the time bound. Commit summarized counters only.
+  Each capture grant names one link ID and segment (`tunnel`, `peer-a`, or
+  `peer-b`), an owner, a named interface, and an expiry. The controller enforces
+  the time bound. Commit summarized counters only.
 - Split etcd client and server certificates and verify identity restrictions,
   authenticated post-start pin probes and the rollback latch on Linux before
   a real run. The current TLS client was exercised against a fake etcd JSON

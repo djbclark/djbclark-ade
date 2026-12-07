@@ -7,9 +7,7 @@ import math
 import re
 from dataclasses import dataclass
 
-import xhost_manifest as manifest
-from xhost_links import Endpoint, fixture_endpoint
-from xhost_preflight import online_refusal
+from xhost_links import Endpoint, TcpLink, UdpLink, approved_links
 
 INTERFACE = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,31}")
 PACKET = re.compile(r"^([0-9]+\.[0-9]+) IP6? (\S+) > (\S+): ")
@@ -22,6 +20,8 @@ class CaptureGrant:
     owner: str
     interface: str
     expires_at: dt.datetime
+    link_id: str
+    segment: str
 
 
 @dataclass(frozen=True)
@@ -33,13 +33,17 @@ class CapturePlan:
     fixed_source_port: bool
 
 
-def capture_plan(config, confirm, grant, *, source, destination, protocol, fixed_source_port,
-                 seconds, packet_limit=1000, now=None):
+def capture_plan(config, confirm, grant, *, seconds, packet_limit=1000, now=None):
     now = now or dt.datetime.now(dt.timezone.utc)
-    if online_refusal(config, confirm, "run") or any(
-        f.severity == "error" for f in manifest.validate(config, "run", now=now)
-    ):
-        raise ValueError("capture requires an approved fixture run")
+    link = approved_links(config, confirm).get(grant.link_id)
+    if isinstance(link, TcpLink) and grant.segment == "tunnel":
+        source, destination, protocol, fixed_source_port = link.ingress, link.egress, "tcp", False
+    elif isinstance(link, UdpLink) and grant.segment in ("peer-a", "peer-b"):
+        source, destination = ((link.peer_a, link.relay_a) if grant.segment == "peer-a"
+                               else (link.peer_b, link.relay_b))
+        protocol, fixed_source_port = "udp", True
+    else:
+        raise ValueError("capture grant must name an approved link segment")
     approval_end = dt.datetime.fromisoformat(config["approval"]["expires_at"].replace("Z", "+00:00"))
     if (grant.fixture_id != config["fixture_id"] or grant.host_role not in (source.role, destination.role)
             or grant.owner != config["hosts"][grant.host_role]["owner"]
@@ -48,13 +52,8 @@ def capture_plan(config, confirm, grant, *, source, destination, protocol, fixed
             or type(seconds) is not int or not 1 <= seconds <= 120
             or now + dt.timedelta(seconds=seconds) > min(grant.expires_at, approval_end)):
         raise ValueError("capture requires a current host-owner grant and named interface")
-    if (protocol not in ("tcp", "udp") or type(fixed_source_port) is not bool
-            or (protocol == "udp" and not fixed_source_port)
-            or type(packet_limit) is not int or not 1 <= packet_limit <= 10000
-            or source.role == destination.role
-            or source != fixture_endpoint(config, source.role, source.port)
-            or destination != fixture_endpoint(config, destination.role, destination.port)):
-        raise ValueError("capture requires a bounded fixture link")
+    if type(packet_limit) is not int or not 1 <= packet_limit <= 10000:
+        raise ValueError("capture requires a bounded packet limit")
     # A TCP source may use an ephemeral port. The destination service port and
     # both fixture addresses always constrain the filter in both directions.
     src_port = f" and src port {source.port}" if fixed_source_port else ""

@@ -63,17 +63,46 @@ def test_scenario_validates_native_peer_pins_and_original_id():
     assert [item["step"] for item in result["steps"]][-2:] == ["4b", "6"]
 
 
-def test_action_driver_stops_before_delivery_when_stock_discovery_fails():
+def test_action_driver_stops_before_delivery_without_private_bootstrap():
+    config = good("run")
     calls = []
 
     def invoke(case, action, deadline):
         calls.append((case, action.role, action.operation))
-        return {"stock_discovery": False}
+        if action.operation == "inspect-stock-peer":
+            keys = config["peers"]["pins"][action.role]
+            return {"stock_discovery": True, "ready": {"peerKey": keys["peer_key"], "feedKey": keys["feed_key"]}}
+        return {key: True for key in action.observes} if case == "6" else {}
 
-    result = scenarios.run_actions(good("run"), invoke, timeout_seconds=60)
+    result = scenarios.run_actions(config, invoke, timeout_seconds=60)
     assert result["status"] == "failed"
-    assert calls == [("0", "A", "inspect-stock-peer"), ("6", "controller", "stop-owned-processes"),
+    assert calls == [("0", "A", "inspect-stock-peer"), ("0", "B", "inspect-stock-peer"),
+                     ("0", "C", "verify-private-bootstrap"), ("6", "controller", "stop-owned-processes"),
                      ("6", "controller", "check-ports-and-baseline")]
+    assert result["steps"][1]["status"] == "verified-synthetic"
+
+
+def test_action_driver_passes_exact_observations_and_shares_case_ids():
+    config = good("run")
+    exercised = []
+    steps = {case.name: case for case in (*scenarios.SCENARIOS, scenarios.CLEANUP)}
+    actions = [(step, act) for step, records in scenarios.ACTIONS.items() for act in records]
+
+    def invoke(case, action, deadline):
+        step, expected_action = actions[len(exercised)]
+        assert action == expected_action
+        exercised.append((step, case))
+        if action.operation == "inspect-stock-peer":
+            keys = config["peers"]["pins"][action.role]
+            return {"stock_discovery": True, "ready": {"peerKey": keys["peer_key"], "feedKey": keys["feed_key"]}}
+        expected = {**scenarios.ACTION_EXPECTED, **dict(steps[step].expected),
+                    "isolated_result": State.NO_QUORUM.value}
+        return {key: expected[key] for key in action.observes}
+
+    result = scenarios.run_actions(config, invoke, timeout_seconds=60)
+    assert result["status"] == "verified-synthetic"
+    assert {case for step, case in exercised if step in ("2a", "2b")} == {"2"}
+    assert {case for step, case in exercised if step in ("5a", "5b")} == {"5"}
 
 
 def test_witness_observes_each_commit_and_receipt_and_refuses_restore(rig):
@@ -167,16 +196,44 @@ def test_remote_sink_lost_reply_is_idempotent(issued, tmp_path):
             wait.join(timeout=2)
 
 
-def test_links_refuse_example_and_reserved_ports():
-    with pytest.raises(ValueError, match="approved"):
-        links.TcpLink.from_manifest(example(), FID, "B", 25010, "A", 25011, "nats")
+def link_config():
     m = good("run")
-    link = links.TcpLink.from_manifest(m, FID, "B", 25010, "A", 25011, "nats")
+    m["link_cut"]["links"] = {
+        "bus": {"protocol": "tcp", "owners": {"A": "owner-a", "B": "owner-b"},
+                "source_role": "B", "target_role": "A", "listener": "nats",
+                "ingress_port": 25010, "egress_port": 25011},
+        "peer": {"protocol": "udp", "owners": {role: f"owner-{role.lower()}" for role in "ABC"},
+                 "peer_a": 25012, "peer_b": 25012, "relay_a": 25013, "relay_b": 25014},
+    }
+    return m
+
+
+def test_links_require_exact_approved_map_and_unused_ports():
+    with pytest.raises(ValueError, match="approved"):
+        links.approved_links(example(), FID)
+    with pytest.raises(ValueError, match="link map"):
+        links.approved_links(good("run"), FID)
+    m = link_config()
+    link = links.approved_links(m, FID)["bus"]
     assert link.target.port == m["hosts"]["A"]["ports"]["nats"]
+    expired = replace(link, expires_at=NOW - dt.timedelta(seconds=1))
+    with pytest.raises(ValueError, match="no current approval"):
+        asyncio.run(links.TcpProxy(expired, "ingress", None).start())
+    record = m["link_cut"]["links"]["bus"]
+    record["owners"] = {"A": "owner-a"}
+    with pytest.raises(ValueError, match="host owner"):
+        links.approved_links(m, FID)
+    record["owners"]["B"] = "owner-b"
+    record["ingress_port"] = 23791
     with pytest.raises(ValueError, match="service listener"):
-        links.TcpLink.from_manifest(m, FID, "B", 23791, "A", 25011, "nats")
+        links.approved_links(m, FID)
+    record["ingress_port"] = 25012
+    with pytest.raises(ValueError, match="reused"):
+        links.approved_links(m, FID)
+    record["ingress_port"] = 25010
+    m["link_cut"]["links"]["peer"]["relay_b"] = 25013
     with pytest.raises(ValueError, match="distinct"):
-        links.UdpLink.from_manifest(m, FID, peer_a=25012, peer_b=25012, relay_a=25013, relay_b=25013)
+        links.approved_links(m, FID)
 
 
 def test_tcp_tunnel_checks_both_leaf_pins_and_forwards(issued, tmp_path):
@@ -202,6 +259,7 @@ def test_tcp_tunnel_checks_both_leaf_pins_and_forwards(issued, tmp_path):
                 delivered.append(data)
                 writer.write(data)
                 await writer.drain()
+                await reader.read(1)
             except asyncio.IncompleteReadError:
                 pass
             finally:
@@ -222,6 +280,9 @@ def test_tcp_tunnel_checks_both_leaf_pins_and_forwards(issued, tmp_path):
                         writer.write(b"fixture")
                         await writer.drain()
                         assert await asyncio.wait_for(reader.read(7), 3) == expected
+                        if expected:
+                            await asyncio.wait_for(ingress.close(), 1)
+                            assert await asyncio.wait_for(reader.read(1), 1) == b""
                         writer.close()
                         await writer.wait_closed()
                     finally:
@@ -262,18 +323,19 @@ def test_udp_passes_only_enrolled_sockets_and_closes():
 
 
 def test_capture_scopes_both_directions_and_exports_only_counts():
-    config = good("run")
-    grant = capture.CaptureGrant(FID, "A", "owner-a", "eth0", NOW + dt.timedelta(seconds=61))
-    a = links.fixture_endpoint(config, "A", 25010)
-    b = links.fixture_endpoint(config, "B", 25011)
-    plan = capture.capture_plan(config, FID, grant, source=a, destination=b, protocol="udp",
-                                fixed_source_port=True, seconds=60, now=NOW)
+    config = link_config()
+    grant = capture.CaptureGrant(FID, "A", "owner-a", "eth0", NOW + dt.timedelta(seconds=61), "peer", "peer-a")
+    plan = capture.capture_plan(config, FID, grant, seconds=60, now=NOW)
+    a, b = plan.source, plan.destination
     assert f"src host {a.address} and src port {a.port}" in plan.argv[-1]
     data = [f"100.000001 IP {a.address}.{a.port} > {b.address}.{b.port}: UDP, length 5",
             f"101.000002 IP {b.address}.{b.port} > {a.address}.{a.port}: UDP, length 3",
-            f"102.000003 IP {b.address}.{b.port} > {a.address}.25012: UDP, length 2"]
+            f"102.000003 IP {b.address}.{b.port} > {a.address}.25999: UDP, length 2"]
     assert capture.summarize(plan, data) == {"forward_packets": 1, "reverse_packets": 1,
                                              "elapsed_seconds": 1.000001}
     with pytest.raises(ValueError, match="grant"):
-        capture.capture_plan(config, FID, grant, source=a, destination=b, protocol="udp",
-                             fixed_source_port=True, seconds=62, now=NOW)
+        capture.capture_plan(config, FID, grant, seconds=62, now=NOW)
+    with pytest.raises(ValueError, match="approved link segment"):
+        capture.capture_plan(config, FID, replace(grant, segment="tunnel"), seconds=60, now=NOW)
+    with pytest.raises(ValueError, match="host-owner grant"):
+        capture.capture_plan(config, FID, replace(grant, host_role="B", owner="owner-b"), seconds=60, now=NOW)
