@@ -290,6 +290,12 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     `--apply` to act), which fails closed on non-`ask_question` or unreadable logs and enforces the operator's `"2 then 1"`
     order: send `paseo send --json --no-wait --behavior steer` first, wait `--steer-wait` seconds for progress, and only
     re-verify and fall back to `paseo agent stop` (never `archive` or `kill`) if steer does not unstick the turn.
+13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or
+    restart any agents they need without asking the operator first, subject to normal lifecycle rules (do not kill healthy
+    paid work per item 3, and make a reasonable effort to resume an interrupted worker before relaunching per item 10).
+    This standing authorization covers individual agents only and **preserves the separate rule against restarting the main
+    Paseo daemon without explicit operator permission** (`AGENTS.md` Standing Order 13; `~/CLAUDE.md` item 5), because a
+    daemon restart interrupts every agent on the host.
 
 ## 5a. Messages between agents (AGENTS.md order 10, re-based 2026-11-09)
 
@@ -417,6 +423,13 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     (4) **Operator clipboard** (`clip`, `~/CLAUDE.md` item 15): last resort, only when rungs 1-3 do not apply (no Paseo id,
     no `ListAgents` row, no PR or issue the agent reads, or content that must not be posted). Say so in the message to the
     operator: which rungs you tried and why each failed.
+11. **Verify and read back the exact full UUID before reporting a failed send as peer unavailability (2026-12-07).**
+    Whenever a send (or `paseo agent inspect`) fails with `Agent not found` or a similar lookup error, do not immediately
+    report the peer as unavailable (2026-12-07: a single mistyped hex digit — `...4c8c...` vs `...4c8b...` — was repeated
+    across three failed sends). First verify and read back the exact full UUID from an authoritative source —
+    `paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata — compare it against the ID you passed, and
+    retry with the verified UUID if they differ. Report the peer as unavailable only after confirming the exact full UUID
+    still fails lookup (see also [docs/agent-identity.md](agent-identity.md)).
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 

@@ -228,7 +228,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    message that needs to be known delivered asks for the named ack (`paseo send` has no `--ack`, so write
    `Please reply: ack <your id>` into the text and pass `--no-wait`, since a send to a busy peer can block for minutes); the first
    message to a new peer always asks for one, to prove the return path; check your own inbox for it, re-send when none
-   arrives, and report a peer you cannot reach to the operator, never assume it read. For completion notices (operator
+   arrives, and report a peer you cannot reach to the operator, never assume it read (on `Agent not found` or a similar
+   lookup error, verify and read back the exact full UUID from `paseo ls -g --json`, `bin/agent-id`, or incoming message
+   metadata before reporting the peer unavailable — `docs/orchestration-practices.md` 5a item 11, 2026-12-07). For completion notices (operator
    ruling 2026-11-12), proof uses dual routes: (a) prompt `ack <sender id> <msg-id>` sent only once target is `idle` (`paseo agent inspect`),
    worker ends turn immediately after sending; (b) atomic `<done>.ack` disk artifact. Unique msg-id allows deduplication.
    A local Claude Code session outside Paseo is reached with `ListAgents` + `SendMessage` (docs/orchestration-practices.md
@@ -265,7 +267,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     standing permissions already cover and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
-    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet). The one exception is the central,
+    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet; starting or
+    restarting any agents you need — never the main Paseo daemon, [docs/orchestration-practices.md](docs/orchestration-practices.md)
+    section 5 item 13, 2026-12-07). The one exception is the central,
     non-blocking questions system of queue 67 ([docs/central-questions-plan.md](docs/central-questions-plan.md)): it is
     live only once the operator amends this order to say so, and "enrolled" means that amendment names the agent by role or repo (ids change at every launch and handoff); until
     then, `/steps`; after it, an enrolled agent's question goes there and independent work continues. Detail:
