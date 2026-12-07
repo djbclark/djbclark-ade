@@ -208,8 +208,9 @@ QUESTION_STEMS = ("question", "elicit", "askuser", "userinput", "exitplan", "ent
 # the diskutil/dscl/security verb lists). Substrings are matched case-folded anywhere in a path or command string.
 TRIPWIRES = ("sudoers", "pam.d", "usr/lib/pam", "sudo.conf", "sudo-ask-grant", "sudo-ask-granted", "/db/sudo-ask",
              "secretspec", "com.apple.tcc", "tcc.db", "library/keychains", ".keychain", "dslocal",
-             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask")
-NAME_DENY = frozenset("visudo csrutil nvram tccutil fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
+             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask",
+             "usr/local/lib/security", "u2f_mappings")
+NAME_DENY = frozenset("visudo csrutil nvram tccutil sc_auth pamu2fcfg fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
                       "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot "
                       "tendcf tendcf-validate tendcf-agent fiefd fief".split())
 NAME_DENY_PREFIX = ("newfs_", "mkfs")
@@ -229,6 +230,7 @@ LAUNCHCTL_RUNS = frozenset({"submit", "asuser", "bootstrap", "load", "enable", "
 # PROTECTED_RE, incl. the persistence paths a root process could use to outlive the window). Compared on a case-folded realpath.
 PROTECTED = (
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf", "/private/etc/pam.d", "/usr/lib/pam",
+    "/usr/local/lib/security", "/private/etc/u2f_mappings", "/usr/local/etc/u2f_mappings",
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log", "/usr/local/libexec", "/usr/local/sbin",
     "/private/var/db/dslocal", "/library/application support/com.apple.tcc", "/private/var/db/tcc", "/library/keychains",
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",

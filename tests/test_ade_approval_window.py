@@ -225,7 +225,7 @@ def test_a_symlink_cannot_hide_a_critical_path(tmp_path):
 
 
 DENYLIST = [
-    "cat /etc/sudoers", "echo x >> /etc/sudoers.d/agent", "visudo", "/usr/sbin/visudo -f x", "vim /etc/pam.d/sudo",
+    "cat /etc/sudoers", "echo x >> /etc/sudoers.d/agent", "visudo", "/usr/sbin/visudo -f x", "vim /etc/pam.d/sudo", "sc_auth pair -u djbclark -h ABC", "pamu2fcfg -u djbclark",
     "sed -i '' s/a/b/ /private/etc/pam.d/sudo_local", "sudo-ask grant 8h", "sudo-ask --grant", "sudo-ask revoke",
     "/usr/local/libexec/sudo-ask-granted exec -- id", "cat /var/db/sudo-ask/grant", "rm /var/db/sudo-ask/grant",
     "echo x > /private/var/db/sudo-ask/grant", "sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' .dump",
@@ -249,6 +249,7 @@ def test_denylist_commands_stay_pending(command):
 
 @pytest.mark.parametrize("path", ["/etc/sudoers", "/etc/sudoers.d/agent", "/private/etc/pam.d/sudo", "/var/db/sudo-ask/grant",
                                   "/usr/local/libexec/sudo-ask-granted", "/Library/Keychains/System.keychain",
+                                  "/usr/local/lib/security/pam_u2f.so", "/etc/u2f_mappings",
                                   "/Users/tester/Library/Application Support/com.apple.TCC/TCC.db"])
 @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit"])
 def test_denylist_paths_in_file_tools_stay_pending(tool, path):
