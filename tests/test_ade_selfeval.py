@@ -643,12 +643,19 @@ def test_the_wrapper_writes_no_bytecode_in_a_dry_run_or_a_real_run(tmp_path, w):
 
 # ---------------------------------------------------------------- S9 cloud inbox & sign verify audit detectors
 
-def _write_unacked_meta(path: Path, entries: list[dict], *, truncated: bool = False) -> Path:
+def _write_unacked_meta(
+    path: Path,
+    entries: list[dict],
+    *,
+    truncated: bool = False,
+    recent_truncated: bool = False,
+    updated_at: int | None = None,
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"version": 1, "truncated": truncated, "unacked": entries}, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    doc: dict = {"version": 1, "truncated": truncated, "recent_truncated": recent_truncated, "unacked": entries}
+    if updated_at is not None:
+        doc["updated_at"] = updated_at
+    path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
     return path
 
 
@@ -724,16 +731,39 @@ def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
     assert srcs2["cloud-inbox"]["state"] == "unreadable"
     assert "projection stale" in srcs2["cloud-inbox"]["detail"]
 
-    # 3. Clearing dirty marker with producer truncated=True surfaces producer truncation in text & JSON.
+    # 3. Clearing dirty marker with producer truncated=True reports incomplete coverage (exit 3) while still emitting visible findings.
     (inbox_dir / "inbox.db.unacked-meta.dirty").unlink()
     _write_unacked_meta(
         inbox_dir / "inbox.db.unacked-meta.json",
         [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
         truncated=True,
+        updated_at=int(NOW),
     )
-    assert w.run("--dry-run") == 1
+    assert w.run("--dry-run") == 3
     txt = capsys.readouterr().out
-    assert "SOURCE NOTE: cloud-inbox (truncated by producer" in txt
+    assert "SOURCE UNREADABLE: cloud-inbox (incomplete coverage: overdue rows truncated" in txt
+    assert "cloud-inbox-unacked" in txt
+
+    # 4. Time-aware recent_truncated contract: at publish time (now == updated_at) omitted recent rows cannot yet be overdue,
+    #    but advancing the clock past updated_at without a refresh reports incomplete coverage (exit 3) naming sync-meta!
+    _write_unacked_meta(
+        inbox_dir / "inbox.db.unacked-meta.json",
+        [{"inbox_id": "222222222222222222222222", "received_at": int(NOW - 60), "transport": "nats-wss"}],
+        truncated=False,
+        recent_truncated=True,
+        updated_at=int(NOW),
+    )
+    assert w.run("--dry-run") == 0
+    txt_now = capsys.readouterr().out
+    assert "SOURCE NOTE: cloud-inbox (recent rows truncated at publish)" in txt_now
+
+    buf_later = io.StringIO()
+    with contextlib.redirect_stdout(buf_later):
+        rc_later = se.main(["--home", str(w.home), "--dry-run"], now=NOW + 2.5 * H)
+    assert rc_later == 3
+    later_out = buf_later.getvalue()
+    assert "incomplete coverage: recent rows truncated at publish may now be overdue" in later_out
+    assert "ade-cloud-inbox sync-meta" in later_out
 
 
 def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and_text(w, capsys, monkeypatch):
@@ -747,15 +777,15 @@ def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and
         entries.append({"inbox_id": f"ZZ{i:022d}", "received_at": int(NOW - 2.5 * H), "transport": "nats-wss"})
         entries.append({"inbox_id": f"cc{i:022x}", "received_at": int(NOW - 2.5 * H), "transport": "rogue"})
     entries.append({"inbox_id": "ff0000000000000000000001", "received_at": "not-a-timestamp", "transport": "nats-wss"})
-    # Four eligible rows in [now-7d, now-2h] -> 3 returned and truncation made visible in BOTH JSON and text output.
+    # Four eligible rows in [now-7d, now-2h] -> 3 returned and incomplete coverage made visible (exit 3) in BOTH JSON and text.
     for j in range(4):
         entries.append({"inbox_id": f"aa000000000000000000000{j}", "received_at": int(NOW - (3 + j) * H), "transport": "nats-wss"})
-    _write_unacked_meta(meta, entries)
+    _write_unacked_meta(meta, entries, updated_at=int(NOW))
 
-    assert w.run("--json", "--dry-run") == 1
+    assert w.run("--json", "--dry-run") == 3
     payload = json.loads(capsys.readouterr().out)
     srcs = {s["name"]: s for s in payload["sources"]}
-    assert srcs["cloud-inbox"]["state"] == "ok"
+    assert srcs["cloud-inbox"]["state"] == "unreadable"
     assert "truncated at 3 rows" in srcs["cloud-inbox"]["detail"]
     ev_list = [c for c in payload["causes"] if c["cause"] == "cloud-inbox-unacked"][0]["evidence"]
     assert [e["id"] for e in ev_list] == [
@@ -764,10 +794,10 @@ def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and
         "cloud-inbox:aa0000000000000000000000",
     ]
 
-    # Default text output must ALSO surface truncation clearly.
-    assert w.run("--dry-run") == 1
+    # Default text output must ALSO surface incomplete coverage clearly alongside visible findings.
+    assert w.run("--dry-run") == 3
     text_out = capsys.readouterr().out
-    assert "SOURCE NOTE: cloud-inbox (truncated at 3 rows)" in text_out
+    assert "SOURCE UNREADABLE: cloud-inbox (incomplete coverage: truncated at 3 rows" in text_out
 
 
 def test_sign_verify_failed_repeat_threshold_window_and_allowlist(w, capsys):

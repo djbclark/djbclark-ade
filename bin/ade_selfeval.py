@@ -328,6 +328,16 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
         st.state, st.detail = "unreadable", "invalid schema"
         return []
     producer_truncated = doc.get("truncated") is True
+    recent_truncated = doc.get("recent_truncated") is True
+    updated_at_raw = doc.get("updated_at")
+    updated_at: float | None = None
+    if isinstance(updated_at_raw, (int, float)) and not isinstance(updated_at_raw, bool):
+        try:
+            cand = float(updated_at_raw)
+            if math.isfinite(cand):
+                updated_at = cand
+        except (OverflowError, ValueError):
+            updated_at = None
 
     eligible: list[dict] = []
     for item in doc["unacked"]:
@@ -362,9 +372,13 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
     eligible.sort(key=lambda r: (r["received_at"], r["inbox_id"]), reverse=True)
     if len(eligible) > CLOUD_INBOX_MAX_ITEMS:
         eligible = eligible[:CLOUD_INBOX_MAX_ITEMS]
-        st.detail = f"truncated at {CLOUD_INBOX_MAX_ITEMS} rows"
+        st.state, st.detail = "unreadable", f"incomplete coverage: truncated at {CLOUD_INBOX_MAX_ITEMS} rows; run ade-cloud-inbox sync-meta"
     elif producer_truncated:
-        st.detail = f"truncated by producer (limit {CLOUD_INBOX_MAX_ITEMS} rows)"
+        st.state, st.detail = "unreadable", "incomplete coverage: overdue rows truncated at publish; run ade-cloud-inbox sync-meta"
+    elif recent_truncated and (updated_at is None or now > updated_at):
+        st.state, st.detail = "unreadable", "incomplete coverage: recent rows truncated at publish may now be overdue; run ade-cloud-inbox sync-meta"
+    elif recent_truncated:
+        st.detail = "recent rows truncated at publish"
     return eligible
 
 
