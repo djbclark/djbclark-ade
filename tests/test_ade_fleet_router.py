@@ -515,6 +515,27 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     assert "requested --host dann ineligible" in err
     assert "does not satisfy constraints" in err
 
+    # Tier-2-only alternative exceeding max_host_rank_tradeoff must also fall back to primary-local.
+    snap_t2 = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    snap_t2["beacons"]["vps-hub"]["admit_workers_ok"] = False
+    snap_t2["beacons"]["mac"]["admit_workers_ok"] = False
+    snap_t2["beacons"]["bigmac"]["providers_available"] = ["codex"]
+    hp_t2 = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=[
+            {"service": "antigravity-neon", "provider": "antigravity", "model": "gemini-4-neon", "rank": 1},
+            {"service": "codex", "provider": "codex", "model": "gpt-6.2-luna", "rank": 6},
+        ],
+        snapshot=snap_t2,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_t2.selected_service == "antigravity-neon"
+    assert "rank_tradeoff_exceeded_tier2_fallback_local" in hp_t2.host_reason
+
+
 
 
 

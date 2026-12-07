@@ -411,6 +411,9 @@ def filter_candidate_hosts(
 
     eligible: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     rejected: dict[str, list[str]] = {}
+    if requested_host not in ("auto", "local") and requested_host not in hosts:
+        rejected[requested_host] = ["unknown_host"]
+        return eligible, rejected
 
     for name, hcfg in sorted(hosts.items()):
         if requested_host not in ("auto", "local") and name != requested_host:
@@ -751,7 +754,20 @@ def select_host_for_slice(
         )
 
     if best_t2 is not None:
-        _t2_ord, t2_rank, neg_cap, cand, hcfg = best_t2
+        t2_ord, t2_rank, neg_cap, cand, hcfg = best_t2
+        if t2_ord > 0 and kind in RANK_BOUNDED_KINDS and (t2_rank - primary_rank) > max_tradeoff:
+            return _local_fallback_placement(
+                chost=chost,
+                local_srv=local_srv,
+                local_hcfg=local_hcfg,
+                caller_os=c_os,
+                eff_os=eff_os,
+                required_caps=required_caps,
+                reason=f"rank_tradeoff_exceeded_tier2_fallback_local(t2_r{t2_rank}-p_r{primary_rank}>{max_tradeoff})",
+                rejected=rejected,
+                selected_service=primary_cand.get("service"),
+                selected_model=primary_cand.get("model"),
+            )
         return HostPlacement(
             target_host=hcfg["name"],
             target_server_id=hcfg.get("server_id"),
