@@ -807,3 +807,108 @@ def test_projection_overdue_priority_quota_and_non_aliasing_and_serialized_dirty
     doc_after = json.loads(meta_path.read_text(encoding="utf-8"))
     assert overdue_id not in [r["inbox_id"] for r in doc_after["unacked"]]
     assert not inbox.default_unacked_dirty_path(db_a).exists()
+
+
+def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cumulative cloud inbox storage is bounded transactionally:
+    1. Per-session and total byte quotas reject excess envelopes without spending nonces.
+    2. ack_message immediately scrubs payload_json to 'null' (4 bytes) so acked floods cannot grow disk unboundedly.
+    3. Aged acknowledged metadata rows past ACKED_RETENTION_SEC are pruned on insert.
+    """
+    try:
+        ade_sign.resolve_trusted_node()
+    except ade_sign.SignError:
+        pytest.skip("trusted node >= 22 not found")
+
+    static_keys = tmp_path / "static.toml"
+    inbox_db = tmp_path / "inbox.db"
+    audit_log = tmp_path / "audit.jsonl"
+    kp = ade_sign.generate_keypair()
+    priv = tmp_path / "k.pem"
+    priv.write_text(kp["private_key_pem"], encoding="utf-8")
+    os.chmod(priv, 0o600)
+    ade_sign.add_key(
+        key_id="quota-k1",
+        owner_type="agent",
+        owner_id="cloud:sess_quota_01",
+        provenance="cloud",
+        public_key=kp["public_key_pem"],
+        expires="2099-01-01T00:00:00Z",
+        store="static",
+        static_path=static_keys,
+    )
+
+    monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_BYTES", 3000)
+    monkeypatch.setattr(inbox, "MAX_INBOX_TOTAL_BYTES", 6000)
+    monkeypatch.setattr(inbox, "MAX_INBOX_SESSION_ROWS", 10)
+    monkeypatch.setattr(inbox, "MAX_INBOX_TOTAL_ROWS", 20)
+
+    def make_env(nonce: str, size: int = 2000) -> str:
+        env = ade_sign.sign_message(
+            json.dumps({"to": {"id": LEAD_UUID}, "nonce": nonce, "payload": {"session_id": "sess_quota_01", "pad": "x" * size}}),
+            key_id="quota-k1",
+            private_key_file=priv,
+            static_path=static_keys,
+        )
+        return json.dumps(env)
+
+    # 1. First 2 KiB message succeeds; second exceeds 3 KiB per-session quota WITHOUT consuming its nonce!
+    e1 = make_env("quota-nonce-0001", size=2000)
+    e2 = make_env("quota-nonce-0002", size=2000)
+    ok1, r1 = inbox.ingest_signed_envelope(
+        e1, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01",
+        inbox_db=inbox_db, static_path=static_keys, audit_log=audit_log,
+    )
+    assert ok1 is True, r1
+    ok2, r2 = inbox.ingest_signed_envelope(
+        e2, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01",
+        inbox_db=inbox_db, static_path=static_keys, audit_log=audit_log,
+    )
+    assert ok2 is False and "quota exceeded" in r2["reason"]
+
+    # 2. Acknowledging e1 immediately scrubs its payload_json to 'null' (4 bytes), freeing quota so e2 now succeeds!
+    inbox.ack_message(r1["inbox_id"], inbox_db=inbox_db)
+    conn = sqlite3.connect(str(inbox_db))
+    try:
+        stored_len = conn.execute(
+            "SELECT LENGTH(CAST(payload_json AS BLOB)) FROM cloud_inbox_messages WHERE inbox_id = ?",
+            (r1["inbox_id"],),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert stored_len == 4
+    read_acked = inbox.read_message(r1["inbox_id"], inbox_db=inbox_db)
+    assert "[payload cleared after ack]" in read_acked["fenced"]
+
+    ok2_retry, r2_retry = inbox.ingest_signed_envelope(
+        e2, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01",
+        inbox_db=inbox_db, static_path=static_keys, audit_log=audit_log,
+    )
+    assert ok2_retry is True, r2_retry
+
+    # 3. Backdate e1's acked_at past ACKED_RETENTION_SEC -> next insert prunes the aged metadata row!
+    conn = sqlite3.connect(str(inbox_db))
+    try:
+        conn.execute(
+            "UPDATE cloud_inbox_messages SET acked_at = ? WHERE inbox_id = ?",
+            (int(time.time()) - inbox.ACKED_RETENTION_SEC - 120, r1["inbox_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    inbox.ack_message(r2_retry["inbox_id"], inbox_db=inbox_db)
+    e3 = make_env("quota-nonce-0003", size=500)
+    ok3, r3 = inbox.ingest_signed_envelope(
+        e3, expected_to=LEAD_UUID, transport="github-relay", session_id="sess_quota_01",
+        inbox_db=inbox_db, static_path=static_keys, audit_log=audit_log,
+    )
+    assert ok3 is True, r3
+    conn = sqlite3.connect(str(inbox_db))
+    try:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM cloud_inbox_messages WHERE inbox_id = ?",
+            (r1["inbox_id"],),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert cnt == 0

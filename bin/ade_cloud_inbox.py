@@ -43,6 +43,13 @@ UNACKED_META_MAX_ROWS = 5000
 UNACKED_META_RECENT_MAX_ROWS = 1000
 UNACKED_META_SKEW_S = 60
 
+# Cumulative storage bounds enforced transactionally on insert alongside post-ACK payload scrubbing.
+MAX_INBOX_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_INBOX_SESSION_BYTES = 8 * 1024 * 1024
+MAX_INBOX_TOTAL_ROWS = 5000
+MAX_INBOX_SESSION_ROWS = 500
+ACKED_RETENTION_SEC = 7 * 86400
+
 # Defense #4: marker & fence-breakout neutralizers applied on read/display.
 ADVERSARY_MARKER_RE = re.compile(r"adversary[-_\s]?verdict", re.IGNORECASE)
 ADE_RELAY_MARKER_RE = re.compile(r"ade[-_ ]?relay\s*:\s*v\d+", re.IGNORECASE)
@@ -354,7 +361,6 @@ def ingest_signed_envelope(
     persisted: dict[str, Any] = {}
 
     def _insert_verified(conn: sqlite3.Connection, snap: dict[str, Any]) -> None:
-        _touch_dirty_marker(db_path)
         from_obj = snap["from"]
         to_obj = snap["to"]
         key_id = str(from_obj["key_id"])
@@ -362,6 +368,40 @@ def ingest_signed_envelope(
         inbox_id = compute_inbox_id(str(snap["receiver_scope"]), key_id, nonce)
         _, marker_flags = sanitize_payload(snap["payload"])
         payload_json = json.dumps(snap["payload"], ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        payload_bytes = len(payload_json.encode("utf-8"))
+        received_at = int(snap["received_at"])
+
+        # Transactional retention & quota enforcement (runs inside the same BEGIN IMMEDIATE transaction
+        # as seen_nonces so quota rejections roll back cleanly without spending the nonce).
+        conn.execute(
+            "DELETE FROM cloud_inbox_messages WHERE acked_at IS NOT NULL AND acked_at <= ?",
+            (received_at - ACKED_RETENTION_SEC,),
+        )
+        tot_row = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+            "FROM cloud_inbox_messages"
+        ).fetchone()
+        if int(tot_row["n"]) + 1 > MAX_INBOX_TOTAL_ROWS or int(tot_row["b"]) + payload_bytes > MAX_INBOX_TOTAL_BYTES:
+            raise CloudInboxError("cloud inbox total storage quota exceeded; ack/prune existing messages first")
+        if session_id is not None:
+            sess_row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+                "FROM cloud_inbox_messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        else:
+            sess_row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+                "FROM cloud_inbox_messages WHERE session_id IS NULL AND sender_id = ?",
+                (str(from_obj["id"]),),
+            ).fetchone()
+        if (
+            int(sess_row["n"]) + 1 > MAX_INBOX_SESSION_ROWS
+            or int(sess_row["b"]) + payload_bytes > MAX_INBOX_SESSION_BYTES
+        ):
+            raise CloudInboxError("cloud inbox per-session storage quota exceeded; ack existing messages first")
+
+        _touch_dirty_marker(db_path)
         conn.execute(
             """
             INSERT INTO cloud_inbox_messages (
@@ -373,7 +413,7 @@ def ingest_signed_envelope(
             """,
             (
                 inbox_id,
-                int(snap["received_at"]),
+                received_at,
                 str(to_obj["id"]),
                 str(to_obj.get("inbox") or ""),
                 str(from_obj["type"]),
@@ -394,7 +434,7 @@ def ingest_signed_envelope(
         )
         persisted["inbox_id"] = inbox_id
         persisted["marker_flags"] = marker_flags
-        persisted["received_at"] = int(snap["received_at"])
+        persisted["received_at"] = received_at
 
     # Hold the per-DB projection lock across (dirty-mark -> SQLite verify+commit -> projection publish -> dirty-clear)
     # so no concurrent publisher can read pre-commit DB state and clear this transaction's dirty marker.
@@ -576,7 +616,10 @@ def read_message(
             )
             conn.execute("COMMIT")
         raw_payload = json.loads(row["payload_json"])
-        sanitized, flags = sanitize_payload(raw_payload)
+        if raw_payload is None and row["acked_at"] is not None:
+            sanitized, flags = "[payload cleared after ack]", json.loads(row["marker_flags"])
+        else:
+            sanitized, flags = sanitize_payload(raw_payload)
         meta = {
             "inbox_id": row["inbox_id"],
             "received_at": row["received_at"],
@@ -634,7 +677,8 @@ def ack_message(inbox_id: str, *, inbox_db: Path | None = None) -> dict[str, Any
             _touch_dirty_marker(db_path)
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
-                "UPDATE cloud_inbox_messages SET acked_at = COALESCE(acked_at, ?), read_at = COALESCE(read_at, ?) "
+                "UPDATE cloud_inbox_messages "
+                "SET acked_at = COALESCE(acked_at, ?), read_at = COALESCE(read_at, ?), payload_json = 'null' "
                 "WHERE inbox_id = ?",
                 (now, now, inbox_id),
             )

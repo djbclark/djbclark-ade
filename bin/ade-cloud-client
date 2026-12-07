@@ -36,7 +36,8 @@ import {
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ID_STR_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
 const KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
+const NONCE_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+const LEGACY_NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
 const DELIVERY_ID_RE = /^[0-9a-f]{32}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
@@ -378,6 +379,9 @@ function migrateLegacyPullTable(db) {
         }
         fromKeyId = rest.slice(0, lastColon);
         nonce = rest.slice(lastColon + 1);
+        if (!LEGACY_NONCE_RE.test(nonce)) {
+          throw new Error("cannot migrate legacy pull_deliveries row: invalid legacy nonce");
+        }
       }
       if (!ID_STR_RE.test(toId) || !KEY_ID_RE.test(fromKeyId) || !NONCE_RE.test(nonce)) {
         throw new Error("cannot migrate legacy pull_deliveries row: invalid identity tuple");
@@ -669,7 +673,7 @@ async function cmdSend(flags) {
   }
   const now = Math.floor(Date.now() / 1000);
   const nonce = flags.nonce ? String(flags.nonce) : `msg-${crypto.randomBytes(16).toString("hex")}`;
-  if (!NONCE_RE.test(nonce)) throw new Error("--nonce must match ^[A-Za-z0-9._-]{16,128}$");
+  if (!NONCE_RE.test(nonce)) throw new Error("--nonce must match ^[A-Za-z0-9._:-]{8,128}$");
   const payload = { session_id: sessionId, body: bodyText };
   const payloadCanon = canonicalize(payload);
   const unsigned = {
