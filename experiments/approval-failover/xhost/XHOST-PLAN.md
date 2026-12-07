@@ -1,7 +1,7 @@
 # Proposed three-host approval-failover canary: plan and approval request
 
-**Status: proposed, not run, no hosts named.** Everything here is host-agnostic
-paper plus a reviewable adapter and preflight. Nothing has been provisioned,
+**Status: proposed, not run, no hosts named.** The adapter, preflight, and
+offline components can be exercised with synthetic fixtures. Nothing has been provisioned,
 installed, contacted or faulted. Synthetic decisions and effects only. Production
 NATS, Paseo, credentials and live seats are out of scope and untouched. `mac` and
 `bigmac` are barred as canary hosts while the rollout hold is in place (the
@@ -17,8 +17,13 @@ authority and not a replacement.
 | `xhost_manifest.py` | Pure manifest rules per stage (`plan`, `provision`, `run`). Refuses loopback/public/DNS endpoints, production ports and subjects, shared failure domains or listeners, Mac hosts, inline secrets, public bootstrap, firewall/Tailscale fault methods, a witness inside the snapshots. |
 | `xhost_ledger.py` | The adapter: mutual-TLS etcd client with a pinned leaf certificate per endpoint and a rollback guard; strict envelope parsing against pinned identities; the witness gate; the ledger pipeline (commit, reconcile, execute, record receipt); an idempotent sink double; peer identity pin checks. |
 | `xhost_preflight.py` | Offline manifest check (default); `--render-etcd ROLE` prints the authenticated voter argv for review; owned-process records; `--online` read-only probes behind approval + confirmation. |
+| `xhost_scenarios.py` | Renders the scenario sequence and drives ordered actions through an injected fixture controller. The command renders a plan offline. Controller results are labeled synthetic. |
+| `xhost_sink.py` | Host C HTTP effect service with mTLS and leaf pins. The client retries the same effect ID after an uncertain reply. |
+| `xhost_credentials.py` | Issues short-lived fixture certificates and per-role NATS passwords into a new private directory. Emits public manifest pin data and private TLS-first JetStream configuration. |
+| `xhost_witness.py` | Reads counters at one observed ledger revision and atomically advances the independent checkpoint. Refuses counter regressions even when the restored ledger has a higher revision. |
+| `xhost_links.py`, `xhost_capture.py` | Pinned mTLS TCP tunnel, two-endpoint UDP relay, bounded capture plans with a host-owner grant, and packet-count summaries. |
 | `manifest.example.json` | Placeholder manifest (`example: true`, private placeholder addresses, no real host). Valid for `plan` only. |
-| `test_xhost.py` | 96 focused synthetic tests (no real host; TLS tests use a throwaway in-process fake gateway on loopback). |
+| `test_xhost.py`, `test_xhost_components.py` | Focused synthetic tests, including a fake etcd gateway and loopback tests of the sink and links. |
 | `READINESS.md`, `local-results.txt` | Sanitized local results and the unproven list. |
 
 ## II. Role map (three independently stoppable disposable hosts + witness)
@@ -33,7 +38,7 @@ authority and not a replacement.
 
 Hosts need separate failure domains (the validator rejects a shared host id,
 failure domain or address). The witness is a fourth, non-voting place: an
-observer-controlled durable checkpoint (`epoch`, `receipt_count`, `min_revision`,
+observer-controlled durable checkpoint (`epoch`, `receipt_count`, `commit_count`, `min_revision`,
 `issued_at`) written out of band and **never** restored with a VM snapshot. A
 ledger behind the checkpoint is quarantined until explicitly reconciled; a
 missing or stale checkpoint means no authority (fail closed). Peer-only operation
@@ -60,7 +65,13 @@ etcd 3.7.4 (archive sha256 `a0d47d07...ac558e`), NATS Server 2.15.3 (`32e18c1e..
 
 ## VI. Link loss and how it is observed
 
-Decide before starting. (a) **Authenticated disposable TCP proxy per fixture link** (recommended): the voters talk through fixture-owned proxy processes; a cut is stopping one proxy; evidence is the proxy's accepted/forwarded/refused counters and each side's failed connects, recorded with timestamps. (b) **Standalone nodes**: stop a node's fixture process; this is a process loss, not a link loss, and is reported as such. Packet capture on fixture ports needs a privileged capture right, which is a separate approval. The Holepunch route runs over UDP/UDX: a link cut needs a fixture-owned UDP relay that does not exist yet; without it the peer route can only be tested by process stop, and a peer link cut stays **unproven**. A timeout is never counted as a cut: record which links actually dropped.
+The selected link fault is to stop an owned TCP tunnel or UDP relay. For TCP,
+record accepted, refused, failed and forwarded-byte counters and failed connects
+on both sides. For UDP, record datagrams forwarded in both directions before
+the cut and use scoped packet capture to confirm the peer traffic used the
+relay. Record standalone process loss separately. A timeout alone supplies
+insufficient evidence for a link cut. Privileged capture still requires a grant
+from the owner of each host where it runs.
 
 **Operator rulings (2026-12-07, `/steps`):** (1) Build the four missing pieces
 offline, with independent review: scenario orchestrator, remote mTLS sink for host
@@ -69,7 +80,7 @@ use **authenticated fixture-owned TCP proxies** for the ledger and NATS links, *
 a fixture-owned UDP relay** for the Holepunch peer link, and **privileged packet
 capture is permitted in principle**. The capture right itself is still granted per
 host by that host's owner and listed in section IX, so this ruling alone grants
-nothing on any host. The proxy, relay and capture tooling are not built yet. (3) Host
+nothing on any host. (3) Host
 names, owners, routes, ports, runtime cap, witness place and approval window are
 **deferred** until the build has been reviewed; they are collected in one pass
 against the finished manifest. Nothing has been provisioned or contacted.
@@ -79,7 +90,7 @@ against the finished manifest. Nothing has been provisioned or contacted.
 | # | Condition | Required observation | Adapter / evidence |
 | --- | --- | --- | --- |
 | 0 | **Gate:** stock native peer discovery and one harmless recorded receipt over the private network | Real hyperswarm interface watcher starts; peer keys match pins | `check_peer_ready`, `pair_pairs`; if stock Hyperswarm cannot run, stop, a loopback shim cannot qualify the gate |
-| 1 | Identical signed envelopes over both routes, reordered | One approval receipt, one sink apply | `commit` → `COMMITTED` then `ALREADY_COMMITTED`; `execute` → one `RECEIPT_RECORDED`; sink count 1 |
+| 1 | Identical synthetic envelopes over both routes, reordered | One approval receipt, one sink apply | `commit` → `COMMITTED` then `ALREADY_COMMITTED`; `execute` → one `RECEIPT_RECORDED`; sink count 1 |
 | 2 | Stop JetStream and the ledger leader, two voters reachable; then stop the peer route | Majority commits via the peer route; JetStream redelivery deduplicates; peer restarts and catches up with no second effect | `commit`/`reconcile` states per route |
 | 3 | Isolate one voter, listener left up | Isolated side shows cached status only; no confirmed approval, no sink call; majority commits; reconnect reconciles by original ID | `NO_QUORUM`, `COMMIT_UNKNOWN`, `reconcile` |
 | 4a | Lose the sink reply after durable apply | Replay of the same effect ID returns the original receipt; one effect | `execute` → retry → `RECEIPT_RECORDED`, or `SINK_REPLY_LOST` then replay |
@@ -93,23 +104,51 @@ durably queued / applied states, effect count and recovery time. Signer custody
 and operator authentication are **not** proved by this canary; mark them unproved
 rather than counting delivery as approval failover.
 
-## VIII. What this change does not do (open items before a run is possible)
+## VIII. Offline entry points and remaining integration
 
-- No orchestrator drives steps 1-6 across hosts; that runner is still to be written and reviewed.
-- No remote sink service: the sink is a local SQLite double. Host C needs a small mTLS sink server (the same idempotent logic) before step 4a is real cross-host.
-- The pinned peer fixture's cross-host mode (bind to a private address, fixed UDP port, stock interface watcher) is not exercised, and the fixture is an external commit that this change does not alter.
-- No generation of the fixture CA, leaf certificates or NATS credentials, and no NATS server auth configuration rendering (only subject/stream names and the auth mode are validated).
-- No witness checkpoint writer or out-of-band pinning procedure; only the reader/gate.
-- No UDP relay for the peer link, no packet capture tooling.
-- The witness checkpoint is read, not written: nothing advances it on each commit/receipt, so a restore to a point newer than the last checkpoint is not detected. The ledger keeps monotonic commit and receipt counters that the checkpoint must carry (revisions alone do not survive `--bump-revision`). The checkpoint file and the envelope identity fields are unauthenticated; operator/signer authentication stays unproved.
-- The rendered etcd command trusts any certificate from the CA: use a CA made for this fixture only, and verify etcd 3.7.4's identity-restriction flags and split server/client certificates before a run.
-- No real etcd was run behind the TLS client; the client was tested against a throwaway in-process gateway that models the JSON gateway shape, not etcd itself.
+From this directory:
+
+```sh
+python3 xhost_scenarios.py --manifest manifest.example.json
+python3 xhost_credentials.py --manifest manifest.example.json --output /path/to/new-private-fixture-dir
+```
+
+- Bind `run_actions` to the approved fixture controller before attempting a
+  cross-host run. The controller must implement the role operations, honor the
+  supplied deadlines, and keep IDs stable within each case. The CLI does not
+  provision hosts or run actions. Verify the approved manifest and actual
+  artifact hashes as part of that binding.
+- Apply `manifest-pins.json` to each host's manifest fields, including the
+  server pin and path mapping. Keep `authority/` on the issuer and stage only
+  the files each approved role needs. Set up the fixture stream and durable
+  consumer with the observer credential. Validate the TLS-first config against
+  the pinned NATS binary and its client before use. [NATS TLS documentation](https://docs.nats.io/learn/security/encryption)
+- Start the sink with the approved manifest and its client pin. For case 4a,
+  arrange for the first synthetic apply on the owned sink instance to lose
+  its reply after the SQLite commit, using `--drop-next-reply`. Preserve the
+  fixture database for the replay.
+- Connect the witness operations to the observer's private directory outside
+  all snapshots. The writer must advance after each commit, revocation and
+  receipt before the controller proceeds. Place the checkpoint at the
+  configured path or distribute it through an independently protected
+  channel. The JSON has no standalone signature. A restore newer than the
+  last published checkpoint remains a detection gap.
+- Reserve explicit fixture ports for the TCP tunnels and the peer sockets
+  and UDP relay. Configure and prove that the intended traffic actually flows
+  through those endpoints, with the expected service TLS and peer identities.
+  Stock Hyperswarm discovery and UDX through the relay remain unverified.
+  Capture plans require an independent host-owner grant and a controller that
+  enforces the time bound. Commit summarized counters only.
+- Split etcd client and server certificates and verify identity restrictions,
+  authenticated post-start pin probes and the rollback latch on Linux before
+  a real run. The current TLS client was exercised against a fake etcd JSON
+  gateway. Operator authentication and signer custody remain unverified.
 
 ## IX. Approval needed from Daniel before any three-host run
 
 1. Name three disposable hosts or VMs in separate failure domains plus an independent witness place, each with a named owner, an allowed private route and ports, and a maximum runtime.
 2. Confirm none is `mac` or `bigmac` (rollout hold) and none shares a failure domain with another.
 3. Approve the access in section III and the fault method in section VI, including whether privileged packet capture and a UDP relay are allowed.
-4. Approve building the missing pieces in section VIII (orchestrator, remote sink, certificate/credential generation, witness writer) and a second independent review of them.
+4. Review the offline artifacts and specify the fixture controller and link mappings described in section VIII.
 5. Approve the artifact pins and the approval window (`approved_by`, `scope_ref`, expiry); the preflight refuses `--online` otherwise.
 6. Explicitly authorize the run; until then nothing is provisioned, installed, contacted or faulted.

@@ -1,0 +1,279 @@
+"""Local synthetic checks for the canary's offline components."""
+import asyncio
+import datetime as dt
+import json
+import shutil
+import socket
+import stat
+import threading
+from dataclasses import replace
+
+import pytest
+
+import xhost_capture as capture
+import xhost_credentials as credentials
+import xhost_links as links
+import xhost_scenarios as scenarios
+import xhost_sink as sink
+import xhost_witness as witness
+from test_xhost import FID, NOW, envelope, example, good
+from test_xhost import rig as rig
+from xhost_ledger import SinkReplyLost, SqliteSink, State, Witness
+
+
+def test_scenario_plan_and_fail_closed_cleanup():
+    config = good("run")
+    assert [step["name"] for step in scenarios.plan(example())["steps"]] == [
+        "0", "1", "2a", "2b", "3", "4a", "4b", "5a", "5b", "6",
+    ]
+    calls = []
+
+    def run(case, deadline):
+        calls.append(case.name)
+        if case.name == "0":
+            return {"stock_discovery": False}
+        return dict(case.expected)
+
+    report = scenarios.run_synthetic(config, run, timeout_seconds=60)
+    assert calls == ["0", "6"]
+    assert report["status"] == "failed"
+    assert report["steps"][0]["reason"] == "required observation missing or different: stock_discovery"
+    assert report["steps"][1]["status"] == "verified-synthetic"
+
+
+def test_scenario_validates_native_peer_pins_and_original_id():
+    config = good("run")
+
+    def run(case, deadline):
+        return {**dict(case.expected), "readies": {
+            role: {"peerKey": pins["peer_key"], "feedKey": pins["feed_key"]}
+            for role, pins in config["peers"]["pins"].items()
+        }, "isolated_result": State.COMMIT_UNKNOWN.value}
+
+    assert scenarios.run_synthetic(config, run, timeout_seconds=60)["status"] == "verified-synthetic"
+
+    def changed_id(case, deadline):
+        evidence = run(case, deadline)
+        if case.name == "4b":
+            evidence["same_decision_id"] = False
+        return evidence
+
+    result = scenarios.run_synthetic(config, changed_id, timeout_seconds=60)
+    assert result["status"] == "failed"
+    assert [item["step"] for item in result["steps"]][-2:] == ["4b", "6"]
+
+
+def test_action_driver_stops_before_delivery_when_stock_discovery_fails():
+    calls = []
+
+    def invoke(case, action, deadline):
+        calls.append((case, action.role, action.operation))
+        return {"stock_discovery": False}
+
+    result = scenarios.run_actions(good("run"), invoke, timeout_seconds=60)
+    assert result["status"] == "failed"
+    assert calls == [("0", "A", "inspect-stock-peer"), ("6", "controller", "stop-owned-processes"),
+                     ("6", "controller", "check-ports-and-baseline")]
+
+
+def test_witness_observes_each_commit_and_receipt_and_refuses_restore(rig):
+    store, ledger, local_sink, root = rig
+    checkpoint_dir = root / "outside"
+    checkpoint_dir.mkdir(mode=0o700)
+    writer = witness.WitnessWriter(checkpoint_dir, FID, clock=lambda: NOW)
+    snapshot = store.snapshot()
+    assert writer.advance(ledger)["commit_count"] == 0
+    env = envelope()
+    assert ledger.commit(env, "peer").state is State.COMMITTED
+    assert writer.advance(ledger)["commit_count"] == 1
+    assert ledger.execute(env, local_sink).state is State.RECEIPT_RECORDED
+    assert writer.advance(ledger)["receipt_count"] == 1
+    stored = writer.path.read_bytes()
+    store.restore(snapshot)
+    store.rev += 1000
+    with pytest.raises(ValueError, match="rollback"):
+        writer.advance(ledger)
+    assert writer.path.read_bytes() == stored
+    current = Witness.from_json(stored, 60)
+    assert current.gate(FID, 1, 0, store.rev, 0, NOW).state is State.QUARANTINED
+    assert stat.S_IMODE(writer.path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("value", [-1, True, "1"])
+def test_witness_rejects_coerced_count(value, rig):
+    _, ledger, _, _ = rig
+    payload = {"fixture_id": FID, **witness.observe(ledger), "issued_at": NOW.isoformat()}
+    payload["receipt_count"] = value
+    with pytest.raises(ValueError, match="receipt_count"):
+        Witness.from_json(json.dumps(payload), 60)
+
+
+@pytest.fixture(scope="module")
+def issued(tmp_path_factory):
+    if not shutil.which("openssl"):
+        pytest.skip("OpenSSL required")
+    directory = tmp_path_factory.mktemp("credentials") / "fixture"
+    return directory, credentials.generate(example(), directory)
+
+
+def test_fixture_material_and_nats_config(issued):
+    root, pins = issued
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    auth = json.loads((root / "A" / "nats.conf").read_text())
+    assert auth["tls"]["handshake_first"] is True
+    assert auth["host"] == example()["hosts"]["A"]["address"]
+    usernames = {"A": "publisher", "B": "consumer", "C": "observer"}
+    for role, user in usernames.items():
+        client = json.loads((root / role / "nats-auth.json").read_text())
+        assert client == {k: row[k] for row in auth["authorization"]["users"]
+                          if row["user"] == user for k in ("user", "password")}
+        assert pins[role]["tunnel_cert_sha256"]
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (root / role).iterdir())
+        assert not (root / role / "ca.key").exists()
+    with pytest.raises(FileExistsError):
+        credentials.generate(example(), root)
+
+
+def test_remote_sink_lost_reply_is_idempotent(issued, tmp_path):
+    root, _ = issued
+    ca = root / "authority"
+    server_pin = credentials._leaf(shutil.which("openssl"), tmp_path, "local-sink", "test-sink",
+                                   "serverAuth", ca, "127.0.0.1")
+    model = SqliteSink(tmp_path / "effects.db", drop_next_reply=True)
+    with sink.SinkServer(("127.0.0.1", 0), FID, model, ca=ca / "ca.pem",
+                         cert=tmp_path / "local-sink.pem", key=tmp_path / "local-sink.key",
+                         client_pin=(root / "C" / "sink-client.sha256").read_text().strip(),
+                         server_pin=server_pin, authorized=lambda: True) as server:
+        wait = threading.Thread(target=server.serve_forever, daemon=True)
+        wait.start()
+        try:
+            authorized = sink.RemoteSink(server.server_address, FID, ca=ca / "ca.pem",
+                                         cert=root / "B" / "sink-client.pem",
+                                         key=root / "B" / "sink-client.key", server_pin=server_pin)
+            with pytest.raises(SinkReplyLost):
+                authorized.apply("synthetic-effect", "allow")
+            receipt = authorized.apply("synthetic-effect", "allow")
+            assert authorized.apply("synthetic-effect", "allow") == receipt
+            assert model.count("synthetic-effect") == 1
+            with pytest.raises(ValueError, match="conflict"):
+                authorized.apply("synthetic-effect", "deny")
+            unpinned = sink.RemoteSink(server.server_address, FID, ca=ca / "ca.pem",
+                                      cert=root / "A" / "a.pem", key=root / "A" / "a.key", server_pin=server_pin)
+            with pytest.raises(SinkReplyLost):
+                unpinned.apply("refused", "allow")
+            assert model.count("refused") == 0
+        finally:
+            server.shutdown()
+            wait.join(timeout=2)
+
+
+def test_links_refuse_example_and_reserved_ports():
+    with pytest.raises(ValueError, match="approved"):
+        links.TcpLink.from_manifest(example(), FID, "B", 25010, "A", 25011, "nats")
+    m = good("run")
+    link = links.TcpLink.from_manifest(m, FID, "B", 25010, "A", 25011, "nats")
+    assert link.target.port == m["hosts"]["A"]["ports"]["nats"]
+    with pytest.raises(ValueError, match="service listener"):
+        links.TcpLink.from_manifest(m, FID, "B", 23791, "A", 25011, "nats")
+    with pytest.raises(ValueError, match="distinct"):
+        links.UdpLink.from_manifest(m, FID, peer_a=25012, peer_b=25012, relay_a=25013, relay_b=25013)
+
+
+def test_tcp_tunnel_checks_both_leaf_pins_and_forwards(issued, tmp_path):
+    root, _ = issued
+    ca = root / "authority"
+    pins = {
+        name: credentials._leaf(shutil.which("openssl"), tmp_path, name, name, "serverAuth,clientAuth",
+                                ca, "127.0.0.1")
+        for name in ("ingress", "egress")
+    }
+
+    def tls(side, peer_pin):
+        return links.TunnelTls.create(server=side == "egress", ca=ca / "ca.pem",
+                                      cert=tmp_path / f"{side}.pem", key=tmp_path / f"{side}.key",
+                                      peer_pin=peer_pin)
+
+    async def check():
+        delivered = []
+
+        async def echo(reader, writer):
+            try:
+                data = await reader.readexactly(7)
+                delivered.append(data)
+                writer.write(data)
+                await writer.drain()
+            except asyncio.IncompleteReadError:
+                pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(echo, "127.0.0.1", 0) as target:
+            entry = links.Endpoint("A", "127.0.0.1", 0)
+            service = links.Endpoint("B", *target.sockets[0].getsockname())
+            link = links.TcpLink(entry, links.Endpoint("B", "127.0.0.1", 0), service)
+            egress = await links.TcpProxy(link, "egress", tls("egress", pins["ingress"])).start()
+            try:
+                link = replace(link, egress=links.Endpoint("B", *egress._server.sockets[0].getsockname()))
+                for pin, expected in ((pins["egress"], b"fixture"), ("0" * 64, b"")):
+                    ingress = await links.TcpProxy(link, "ingress", tls("ingress", pin)).start()
+                    try:
+                        reader, writer = await asyncio.open_connection(*ingress._server.sockets[0].getsockname())
+                        writer.write(b"fixture")
+                        await writer.drain()
+                        assert await asyncio.wait_for(reader.read(7), 3) == expected
+                        writer.close()
+                        await writer.wait_closed()
+                    finally:
+                        await ingress.close()
+                assert delivered == [b"fixture"]
+            finally:
+                await egress.close()
+    asyncio.run(check())
+
+
+def test_udp_passes_only_enrolled_sockets_and_closes():
+    async def check():
+        loop = asyncio.get_running_loop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+            for sock in (a, b, stranger):
+                sock.bind(("127.0.0.1", 0))
+                sock.setblocking(False)
+            link = links.UdpLink(links.Endpoint("A", *a.getsockname()),
+                                 links.Endpoint("B", *b.getsockname()),
+                                 links.Endpoint("C", "127.0.0.1", 0),
+                                 links.Endpoint("C", "127.0.0.1", 0))
+            relay = await links.UdpRelay(link).start()
+            try:
+                port_a = relay._transports["A"].get_extra_info("sockname")
+                port_b = relay._transports["B"].get_extra_info("sockname")
+                await loop.sock_sendto(stranger, b"refused", port_a)
+                await loop.sock_sendto(a, b"fixture", port_a)
+                assert await asyncio.wait_for(loop.sock_recvfrom(b, 64), 2) == (b"fixture", port_b)
+                await loop.sock_sendto(b, b"return", port_b)
+                assert await asyncio.wait_for(loop.sock_recvfrom(a, 64), 2) == (b"return", port_a)
+                assert relay.stats["refused"] == relay.stats["a_to_b"] == relay.stats["b_to_a"] == 1
+            finally:
+                relay.close()
+            assert not relay._transports
+    asyncio.run(check())
+
+
+def test_capture_scopes_both_directions_and_exports_only_counts():
+    config = good("run")
+    grant = capture.CaptureGrant(FID, "A", "owner-a", "eth0", NOW + dt.timedelta(seconds=61))
+    a = links.fixture_endpoint(config, "A", 25010)
+    b = links.fixture_endpoint(config, "B", 25011)
+    plan = capture.capture_plan(config, FID, grant, source=a, destination=b, protocol="udp",
+                                fixed_source_port=True, seconds=60, now=NOW)
+    assert f"src host {a.address} and src port {a.port}" in plan.argv[-1]
+    data = [f"100.000001 IP {a.address}.{a.port} > {b.address}.{b.port}: UDP, length 5",
+            f"101.000002 IP {b.address}.{b.port} > {a.address}.{a.port}: UDP, length 3",
+            f"102.000003 IP {b.address}.{b.port} > {a.address}.25012: UDP, length 2"]
+    assert capture.summarize(plan, data) == {"forward_packets": 1, "reverse_packets": 1,
+                                             "elapsed_seconds": 1.000001}
+    with pytest.raises(ValueError, match="grant"):
+        capture.capture_plan(config, FID, grant, source=a, destination=b, protocol="udp",
+                             fixed_source_port=True, seconds=62, now=NOW)

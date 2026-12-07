@@ -1,0 +1,244 @@
+"""Fixture-scoped transport helpers for observable link interruption."""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import ssl
+from collections import Counter
+from dataclasses import dataclass
+
+import xhost_manifest as manifest
+from xhost_ledger import cert_pin_ok
+from xhost_preflight import online_refusal
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    role: str
+    address: str
+    port: int
+
+    @property
+    def socket(self):
+        return self.address, self.port
+
+
+def fixture_endpoint(config, role, port):
+    if role not in manifest.ROLES or type(port) is not int or port in manifest.DENIED_PORTS or not (
+        manifest.PORT_RANGE[0] <= port <= manifest.PORT_RANGE[1]
+    ):
+        raise ValueError("endpoint outside the fixture")
+    address = config["hosts"][role]["address"]
+    if manifest.private_address(address, config["network"]["allow_cgnat"]):
+        raise ValueError("endpoint outside the approved private network")
+    return Endpoint(role, str(ipaddress.ip_address(address)), port)
+
+
+def _unused(config, endpoint):
+    if endpoint.port in config["hosts"][endpoint.role]["ports"].values():
+        raise ValueError("link endpoint would reuse a service listener")
+
+
+@dataclass(frozen=True)
+class TcpLink:
+    ingress: Endpoint
+    egress: Endpoint
+    target: Endpoint
+
+    @classmethod
+    def from_manifest(cls, config, confirm, source_role, ingress_port, target_role, egress_port, listener):
+        if online_refusal(config, confirm, "run"):
+            raise ValueError("TCP link requires an approved fixture run")
+        if source_role == target_role or listener not in ("ledger_client", "ledger_peer", "nats"):
+            raise ValueError("TCP link requires distinct roles and a fixture listener")
+        target = fixture_endpoint(config, target_role, config["hosts"][target_role]["ports"][listener])
+        ingress = fixture_endpoint(config, source_role, ingress_port)
+        egress = fixture_endpoint(config, target_role, egress_port)
+        _unused(config, ingress)
+        _unused(config, egress)
+        return cls(ingress, egress, target)
+
+
+@dataclass(frozen=True)
+class TunnelTls:
+    context: ssl.SSLContext
+    peer_pin: str
+
+    @classmethod
+    def create(cls, *, server, ca, cert, key, peer_pin):
+        if not manifest.HEX64.fullmatch(peer_pin):
+            raise ValueError("tunnel requires a pinned peer leaf")
+        purpose = ssl.Purpose.CLIENT_AUTH if server else ssl.Purpose.SERVER_AUTH
+        context = ssl.create_default_context(purpose, cafile=ca)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_cert_chain(cert, key)
+        return cls(context, peer_pin)
+
+    def peer_matches(self, writer):
+        ssl_object = writer.get_extra_info("ssl_object")
+        return ssl_object is not None and cert_pin_ok(ssl_object.getpeercert(binary_form=True), self.peer_pin)
+
+
+class TcpProxy:
+    """One end of a pinned mTLS tunnel, preserving the underlying service TLS."""
+
+    def __init__(self, link, side, tls, *, timeout=3.0, max_connections=32):
+        if side not in ("ingress", "egress"):
+            raise ValueError("unknown proxy side")
+        self.link, self.side, self.tls = link, side, tls
+        self.timeout, self.max_connections = timeout, max_connections
+        self.stats = Counter(accepted=0, refused=0, failed=0, bytes_forwarded=0)
+        self._active = set()
+        self._server = None
+        self._closing = False
+
+    async def start(self):
+        if self._server is not None or self._closing:
+            raise RuntimeError("proxy already started or closed")
+        endpoint = self.link.ingress if self.side == "ingress" else self.link.egress
+        kwargs = {} if self.side == "ingress" else {
+            "ssl": self.tls.context, "ssl_handshake_timeout": self.timeout,
+        }
+        self._server = await asyncio.start_server(self._connect, *endpoint.socket, **kwargs)
+        return self
+
+    async def close(self):
+        self._closing = True
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+        tasks = tuple(self._active)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _copy(self, reader, writer):
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+            self.stats["bytes_forwarded"] += len(data)
+
+    async def _connect(self, incoming, client):
+        task = asyncio.current_task()
+        upstream = None
+        pumps = ()
+        accepted = False
+        try:
+            peer = client.get_extra_info("peername")
+            if (self._closing or len(self._active) >= self.max_connections or not peer
+                    or ipaddress.ip_address(peer[0]) != ipaddress.ip_address(self.link.ingress.address)
+                    or (self.side == "egress" and not self.tls.peer_matches(client))):
+                self.stats["refused"] += 1
+                return
+            self._active.add(task)
+            kwargs = {}
+            endpoint = self.link.target
+            if self.side == "ingress":
+                endpoint = self.link.egress
+                kwargs = {"ssl": self.tls.context, "ssl_handshake_timeout": self.timeout,
+                          "local_addr": (self.link.ingress.address, 0)}
+            reader, upstream = await asyncio.wait_for(
+                asyncio.open_connection(*endpoint.socket, **kwargs), self.timeout)
+            if self.side == "ingress" and not self.tls.peer_matches(upstream):
+                self.stats["refused"] += 1
+                return
+            accepted = True
+            self.stats["accepted"] += 1
+            pumps = (asyncio.create_task(self._copy(incoming, upstream)),
+                     asyncio.create_task(self._copy(reader, client)))
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            for pump in done:
+                pump.result()
+        except (OSError, TimeoutError):
+            self.stats["failed"] += 1
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+            for stream in (client, upstream):
+                if stream:
+                    stream.close()
+            self._active.discard(task)
+            if accepted:
+                self.stats["closed"] += 1
+
+
+@dataclass(frozen=True)
+class UdpLink:
+    peer_a: Endpoint
+    peer_b: Endpoint
+    relay_a: Endpoint
+    relay_b: Endpoint
+
+    @classmethod
+    def from_manifest(cls, config, confirm, *, peer_a, peer_b, relay_a, relay_b):
+        if online_refusal(config, confirm, "run"):
+            raise ValueError("UDP relay requires an approved fixture run")
+        a = fixture_endpoint(config, "A", peer_a)
+        b = fixture_endpoint(config, "B", peer_b)
+        ra = fixture_endpoint(config, "C", relay_a)
+        rb = fixture_endpoint(config, "C", relay_b)
+        for endpoint in (a, b, ra, rb):
+            _unused(config, endpoint)
+        if ra.port == rb.port:
+            raise ValueError("relay needs two distinct listeners")
+        if len({ipaddress.ip_address(ep.address).version for ep in (a, b, ra, rb)}) != 1:
+            raise ValueError("relay endpoints must share one address family")
+        return cls(a, b, ra, rb)
+
+
+class _Datagrams(asyncio.DatagramProtocol):
+    def __init__(self, expected, send, stats, direction):
+        self.expected, self.send, self.stats, self.direction = expected, send, stats, direction
+
+    def datagram_received(self, data, address):
+        if address[:2] != self.expected.socket or not self.send(data):
+            self.stats["refused"] += 1
+            return
+        self.stats[self.direction] += 1
+
+    def error_received(self, exc):
+        self.stats["failed"] += 1
+
+
+class UdpRelay:
+    """One fixed pair of peer sockets. No broadcast, discovery or dynamic routing."""
+
+    def __init__(self, link):
+        self.link = link
+        self.stats = Counter(a_to_b=0, b_to_a=0, refused=0, failed=0)
+        self._transports = {}
+
+    async def start(self):
+        if self._transports:
+            raise RuntimeError("relay already started")
+        loop = asyncio.get_running_loop()
+
+        def protocol(source, destination, output, direction):
+            def send(data):
+                transport = self._transports.get(output)
+                if transport is None or transport.is_closing() or len(self._transports) != 2:
+                    return False
+                transport.sendto(data, destination.socket)
+                return True
+            return _Datagrams(source, send, self.stats, direction)
+
+        try:
+            a, _ = await loop.create_datagram_endpoint(
+                lambda: protocol(self.link.peer_a, self.link.peer_b, "B", "a_to_b"),
+                local_addr=self.link.relay_a.socket)
+            self._transports["A"] = a
+            b, _ = await loop.create_datagram_endpoint(
+                lambda: protocol(self.link.peer_b, self.link.peer_a, "A", "b_to_a"),
+                local_addr=self.link.relay_b.socket)
+            self._transports["B"] = b
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def close(self):
+        for transport in self._transports.values():
+            transport.close()
+        self._transports.clear()

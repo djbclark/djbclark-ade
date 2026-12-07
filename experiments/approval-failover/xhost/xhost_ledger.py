@@ -307,8 +307,11 @@ class Witness:
     @classmethod
     def from_json(cls, text: str, max_age_seconds: int) -> "Witness":
         d = json.loads(text)
-        return cls(d["fixture_id"], int(d["epoch"]), int(d["receipt_count"]), int(d["min_revision"]),
-                   int(d["commit_count"]), dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
+        for key in ("epoch", "receipt_count", "min_revision", "commit_count"):
+            if type(d[key]) is not int or d[key] < 0:
+                raise ValueError(f"invalid witness {key}")
+        return cls(d["fixture_id"], d["epoch"], d["receipt_count"], d["min_revision"],
+                   d["commit_count"], dt.datetime.fromisoformat(d["issued_at"].replace("Z", "+00:00")), max_age_seconds)
 
     def gate(self, fixture_id: str, epoch: int, receipts: int, revision: int, commits: int, now: dt.datetime) -> Result | None:
         if self.fixture_id != fixture_id:
