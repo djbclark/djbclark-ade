@@ -6258,6 +6258,12 @@ def main(argv: list[str] | None = None) -> int:
                         f"({hp.host_reason}); falling back to {hp.target_host}",
                         file=sys.stderr,
                     )
+                if getattr(hp, "constraint_warnings", None):
+                    print(
+                        f"WARNING: slice {i + 1} ({k}): fallback host {hp.target_host} does not satisfy "
+                        f"constraints ({', '.join(hp.constraint_warnings)})",
+                        file=sys.stderr,
+                    )
                 if hp.selected_service and hp.selected_service != c.service.name:
                     alt_svc = BY_NAME.get(hp.selected_service)
                     if alt_svc is not None:

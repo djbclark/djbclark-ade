@@ -481,5 +481,41 @@ def test_concrete_model_catalog_gate_and_tradeoff_without_tier2() -> None:
     assert "rank_tradeoff_exceeded_fallback_local" in hp_drop.host_reason
 
 
+def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch) -> None:
+    """Unsatisfied --os/--require-cap on local fallback and ineligible --host warn loudly on stderr."""
+    import io  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+    import route_agent as ra  # noqa: PLC0415
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_route_agent import IDLE  # noqa: PLC0415
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+        rc = ra.main([
+            "plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", "/w",
+            "--os", "linux", "--require-cap", "gpu", "--host", "dann", "--json",
+        ])
+    assert rc == 0
+    sl = json.loads(out_buf.getvalue())["slices"][0]
+    assert "constraint_unsatisfied:" in sl["host_reason"]
+    assert "os_mismatch:macos!=linux" in sl["host_reason"]
+    assert "missing_caps:gpu" in sl["host_reason"]
+    err = err_buf.getvalue()
+    assert "requested --host dann ineligible" in err
+    assert "does not satisfy constraints" in err
+
+
+
 
 

@@ -50,6 +50,7 @@ class HostPlacement:
     host_candidates_rejected: dict[str, list[str]] = field(default_factory=dict)
     selected_service: str | None = None
     selected_model: str | None = None
+    constraint_warnings: list[str] = field(default_factory=list)
 
 
 def local_host_name() -> str:
@@ -198,7 +199,8 @@ def load_fleet_snapshot(
         if isinstance(raw_hosts, list):
             for h in raw_hosts:
                 if isinstance(h, dict) and isinstance(h.get("name"), str) and h["name"]:
-                    hosts[h["name"]] = dict(h)
+                    prev = hosts.get(h["name"])
+                    hosts[h["name"]] = {**prev, **h} if isinstance(prev, dict) else dict(h)
 
     env_en = os.environ.get("ADE_FLEET_ENABLED", "").strip().lower()
     if env_en in ("1", "true", "yes"):
@@ -489,6 +491,63 @@ def filter_candidate_hosts(
     return eligible, rejected
 
 
+def _check_local_constraints(
+    local_hcfg: dict[str, Any] | None,
+    caller_os: str,
+    eff_os: str,
+    required_caps: list[str] | None,
+) -> list[str]:
+    """Check whether the local fallback host satisfies explicit OS and capability hard constraints."""
+    violations: list[str] = []
+    local_os = str((local_hcfg or {}).get("os") or caller_os or "").lower()
+    if eff_os != "any" and local_os != eff_os.lower():
+        violations.append(f"os_mismatch:{local_os or 'unknown'}!={eff_os}")
+    req_caps = set(required_caps or [])
+    if req_caps:
+        raw_caps = (local_hcfg or {}).get("capabilities")
+        local_caps = {x for x in raw_caps if isinstance(x, str)} if isinstance(raw_caps, list) else set()
+        missing = sorted(req_caps - local_caps)
+        if missing:
+            violations.append(f"missing_caps:{','.join(missing)}")
+    return violations
+
+
+def _local_fallback_placement(
+    *,
+    chost: str,
+    local_srv: str | None,
+    local_hcfg: dict[str, Any] | None,
+    caller_os: str,
+    eff_os: str,
+    required_caps: list[str] | None,
+    reason: str,
+    rejected: dict[str, list[str]] | None = None,
+    selected_service: str | None = None,
+    selected_model: str | None = None,
+) -> HostPlacement:
+    rej = dict(rejected or {})
+    violations = _check_local_constraints(local_hcfg, caller_os, eff_os, required_caps)
+    eff_reason = reason
+    if violations:
+        eff_reason = f"{reason};constraint_unsatisfied:{','.join(violations)}"
+        existing = list(rej.get(chost) or [])
+        for v in violations:
+            if v not in existing:
+                existing.append(v)
+        rej[chost] = existing
+    return HostPlacement(
+        target_host=chost,
+        target_server_id=local_srv,
+        is_remote=False,
+        host_tier="local",
+        host_reason=eff_reason,
+        host_candidates_rejected=rej,
+        selected_service=selected_service,
+        selected_model=selected_model,
+        constraint_warnings=violations,
+    )
+
+
 def select_host_for_slice(
     *,
     kind: str,
@@ -507,33 +566,39 @@ def select_host_for_slice(
 ) -> HostPlacement:
     """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
     chost = local_host_name() if caller_host is None else caller_host
+    c_os = (caller_os or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
     settings = snapshot["settings"]
     hosts = snapshot["hosts"]
-    local_srv = (hosts.get(chost) or {}).get("server_id")
+    local_hcfg = hosts.get(chost) if isinstance(hosts.get(chost), dict) else None
+    local_srv = (local_hcfg or {}).get("server_id")
+    eff_os = requested_os or ("macos" if kind == "ui-automation" else "any")
 
     if requested_host == "local":
-        return HostPlacement(
-            target_host=chost,
-            target_server_id=local_srv,
-            is_remote=False,
-            host_tier="local",
-            host_reason="pinned_local",
+        return _local_fallback_placement(
+            chost=chost,
+            local_srv=local_srv,
+            local_hcfg=local_hcfg,
+            caller_os=c_os,
+            eff_os=eff_os,
+            required_caps=required_caps,
+            reason="pinned_local",
         )
 
     if settings.get("enabled") is not True and requested_host == "auto":
-        return HostPlacement(
-            target_host=chost,
-            target_server_id=local_srv,
-            is_remote=False,
-            host_tier="local",
-            host_reason="fleet_disabled",
+        return _local_fallback_placement(
+            chost=chost,
+            local_srv=local_srv,
+            local_hcfg=local_hcfg,
+            caller_os=c_os,
+            eff_os=eff_os,
+            required_caps=required_caps,
+            reason="fleet_disabled",
         )
 
-    eff_os = requested_os or ("macos" if kind == "ui-automation" else "any")
     eligible, rejected = filter_candidate_hosts(
         snapshot,
         caller_host=chost,
-        caller_os=caller_os,
+        caller_os=c_os,
         requested_host=requested_host,
         required_os=eff_os,
         required_caps=required_caps,
@@ -544,13 +609,15 @@ def select_host_for_slice(
     )
 
     if not eligible or not ranked_candidates:
-        return HostPlacement(
-            target_host=chost,
-            target_server_id=local_srv,
-            is_remote=False,
-            host_tier="local",
-            host_reason="no_eligible_fleet_host_fallback_local" if requested_host == "auto" else f"requested_host_ineligible:{requested_host}",
-            host_candidates_rejected=rejected,
+        return _local_fallback_placement(
+            chost=chost,
+            local_srv=local_srv,
+            local_hcfg=local_hcfg,
+            caller_os=c_os,
+            eff_os=eff_os,
+            required_caps=required_caps,
+            reason="no_eligible_fleet_host_fallback_local" if requested_host == "auto" else f"requested_host_ineligible:{requested_host}",
+            rejected=rejected,
         )
 
     extra_map = extra_reserved_by_host or {}
@@ -595,13 +662,15 @@ def select_host_for_slice(
                 selected_service=winner.get("service"),
                 selected_model=winner.get("model"),
             )
-        return HostPlacement(
-            target_host=chost,
-            target_server_id=local_srv,
-            is_remote=False,
-            host_tier="local",
-            host_reason="frontier_no_host_with_winning_pool_fallback_local",
-            host_candidates_rejected=rejected,
+        return _local_fallback_placement(
+            chost=chost,
+            local_srv=local_srv,
+            local_hcfg=local_hcfg,
+            caller_os=c_os,
+            eff_os=eff_os,
+            required_caps=required_caps,
+            reason="frontier_no_host_with_winning_pool_fallback_local",
+            rejected=rejected,
             selected_service=winner.get("service"),
             selected_model=winner.get("model"),
         )
@@ -658,13 +727,15 @@ def select_host_for_slice(
                         selected_service=t2_cand.get("service"),
                         selected_model=t2_cand.get("model"),
                     )
-                return HostPlacement(
-                    target_host=chost,
-                    target_server_id=local_srv,
-                    is_remote=False,
-                    host_tier="local",
-                    host_reason=f"rank_tradeoff_exceeded_fallback_local(t1_r{t1_rank}-p_r{primary_rank}>{max_tradeoff})",
-                    host_candidates_rejected=rejected,
+                return _local_fallback_placement(
+                    chost=chost,
+                    local_srv=local_srv,
+                    local_hcfg=local_hcfg,
+                    caller_os=c_os,
+                    eff_os=eff_os,
+                    required_caps=required_caps,
+                    reason=f"rank_tradeoff_exceeded_fallback_local(t1_r{t1_rank}-p_r{primary_rank}>{max_tradeoff})",
+                    rejected=rejected,
                     selected_service=primary_cand.get("service"),
                     selected_model=primary_cand.get("model"),
                 )
@@ -692,13 +763,15 @@ def select_host_for_slice(
             selected_model=cand.get("model"),
         )
 
-    return HostPlacement(
-        target_host=chost,
-        target_server_id=local_srv,
-        is_remote=False,
-        host_tier="local",
-        host_reason="no_matching_provider_on_eligible_hosts_fallback_local",
-        host_candidates_rejected=rejected,
+    return _local_fallback_placement(
+        chost=chost,
+        local_srv=local_srv,
+        local_hcfg=local_hcfg,
+        caller_os=c_os,
+        eff_os=eff_os,
+        required_caps=required_caps,
+        reason="no_matching_provider_on_eligible_hosts_fallback_local",
+        rejected=rejected,
     )
 
 
