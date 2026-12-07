@@ -2,6 +2,7 @@
 """Collect the Scholar7 key without echoing it, then notify the requesting agent."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -67,11 +68,21 @@ def main():
         env = os.environ.copy()
         for name in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID", SECRET):
             env.pop(name, None)
-        return subprocess.run([
-            paseo, "send", "--no-wait", "--json", str(args.notify_agent),
+        target = str(args.notify_agent)
+        result = subprocess.run([
+            paseo, "send", "--no-wait", "--json", "--behavior", "queue", target,
             "CSPAPER_API_KEY is enrolled in sudo-secretspec and its format was verified. "
             "Continue the CSPaper review when ready.",
-        ], env=env, check=False).returncode
+        ], env=env, stdout=subprocess.PIPE, text=True, check=False)
+        print(result.stdout, end="")
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError:
+            return result.returncode or 1
+        if (result.returncode in (0, 5) and isinstance(receipt, dict)
+                and receipt.get("agentId") == target and receipt.get("status") in ("queued", "sent", "completed")):
+            return 0
+        return result.returncode or 1
     return 0
 
 
