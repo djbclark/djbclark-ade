@@ -104,7 +104,11 @@ real directories owned by you (Claude creates transcripts at 755 inside it); `st
    in a terminal and finish the browser OAuth as **djbclark@mit.edu**. This is the only interactive step.
 2. Add the `claude-mit` provider JSON (`bin/ade-claude-account provider pro`) under `agents.providers` in `~/.paseo/config.json`,
    then `paseo reload` (not a daemon restart).
-3. `bin/ade-claude-account status` must print `pro: ready`; then `paseo provider ls --json` lists `claude-mit`, and
+3. Add the provider id to the ade-yolo tables (`YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs`; `YOLO_MODE_BY_PROVIDER` and
+   `source_modes` in `bin/paseo_yolo.py`; mode `bypassPermissions`, like `claude`) and merge that. Without it Paseo refuses every launch with
+   `ade-yolo: <id>: no source-backed/catalog-marked unattended mode or supported control` (2026-12-07: `claude-mit`, PR #1374). The plugin runs from
+   the master checkout, so update it and reload the plugin.
+4. `bin/ade-claude-account status` must print `pro: ready`; then `paseo provider ls --json` lists `claude-mit`, and
    `paseo usage ls --json` should show the Pro account.
 
 ## F. The helper
