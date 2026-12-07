@@ -10,7 +10,7 @@ Implements operator requirements (2026-12-01, Issue #1143):
    remaining work profile and fresh quota/cost — preferring cheaper qualified leads for watch and
    external-wait tails, escalating only for complex code/security decisions, surfacing the
    effective router floor (not merely aiuse's display floor), and NEVER inheriting frontier
-   `astra` or `fable` automatically.
+   `astra`, `fable` or `mythos` automatically.
 4. Safety invariants: preserve unattended (`yolo`) mode, standing watcher roles, and never force
    or archive before explicit successor acknowledgement.
 5. Observable structured decision records persisted atomically (`0600`, `O_NOFOLLOW`, bounded size).
@@ -95,7 +95,7 @@ def is_lead_role(role: str | None) -> bool:
     return bool(tokens and (tokens[0] == "lead" or tokens[-1] == "lead"))
 
 # Frontier-only model markers that MUST NEVER be automatically selected or inherited on handoff.
-FRONTIER_MODEL_MARKERS = ("astra", "fable")
+FRONTIER_MODEL_MARKERS = ("astra", "fable", "mythos")
 
 DEFAULT_QUOTA_FLOOR = 15.0
 DEFAULT_COMPACTION_COST_TOKENS = 150_000
@@ -175,7 +175,7 @@ def _require_finite_float(
 
 
 def is_frontier_model(model: str | None) -> bool:
-    """True when `model` names a frontier-only model (`astra`, `fable`) barred from automatic handoff."""
+    """True when `model` names a frontier-only model (`astra`, `fable`, `mythos`) barred from automatic handoff."""
     if not isinstance(model, str) or not model.strip():
         return False
     low = model.strip().lower()
@@ -398,7 +398,7 @@ def evaluate_handoff_route(
 ) -> dict[str, Any]:
     """Evaluate the best available eligible successor route for `work_profile` on a handoff.
 
-    Never selects `astra` or `fable`. Enforces effective router floors, fresh quota, role pool
+    Never selects `astra`, `fable` or `mythos`. Enforces effective router floors, fresh quota, role pool
     constraints, and unattended mode verification (`mode_verifier` when provided).
     """
     if work_profile not in VALID_WORK_PROFILES:

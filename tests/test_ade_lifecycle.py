@@ -1844,3 +1844,10 @@ def test_pi_ceiling_from_models_json_and_snapshot(pi_context):
     assert alc.probe_non_claude_context(
         {**source, "ContextWindow": 456_789}, agent_id=actor, paseo_home=paseo,
     ) == (None, 456_789)
+
+
+def test_mythos_is_a_frontier_marker():
+    """Mythos 5.2 is the claude frontier model (2026-12-06): automatic handoff must treat it like `fable`."""
+    import ade_lifecycle as lc
+    assert lc.is_frontier_model("claude-mythos-5-2")
+    assert lc.is_frontier_model("claude-fable-5-2")
