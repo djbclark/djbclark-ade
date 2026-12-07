@@ -46,7 +46,7 @@ def _unset(env):
 def _run(*argv, env=None):
     """Run `route_agent.main(argv)` on the idle quota fixture; return (exit code, stdout, stderr)."""
     out, err = io.StringIO(), io.StringIO()
-    env = {"PASEO_AGENT_ID": ""} if env is None else env
+    env = {"PASEO_AGENT_ID": "", "ADE_FLEET_ENABLED": "0"} if env is None else {"ADE_FLEET_ENABLED": "0", **env}
     with mock.patch.object(r, "load_snapshot", return_value=(IDLE, 60.0)), \
             mock.patch.object(r, "operator_disabled", return_value=set()), \
             mock.patch.dict("os.environ", {k: v for k, v in env.items() if v is not None}), \

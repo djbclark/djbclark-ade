@@ -6179,7 +6179,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.brief and len(args.brief) != len(kinds):
             parser.error("--brief must be given once per kind, in --kinds order")
         apply_placement(rows, args, parser, kinds)
-        warn_dispatch(rows)
         # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
         fleet_placements: list[Any] = [None] * len(rows)
         _fr = None
@@ -6201,11 +6200,15 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(repo_cfg.get("required_capabilities"), list):
                 req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
             online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") or req_host not in ("auto", "local")) else None
-            # Track per-wave pool usage so a Tier-1 fallback swap never exceeds per-wave pool caps.
+            # Track per-wave pool and canary-pool usage so a Tier-1 fallback swap never exceeds wave/canary caps.
             wave_pool_counts: dict[str, int] = {}
+            wave_canary_counts: dict[str, int] = {}
             for _k, _c in rows:
                 if _c is not None:
                     wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
+                    _cp = canary_pool(_c.service)
+                    if _cp is not None:
+                        wave_canary_counts[_cp] = wave_canary_counts.get(_cp, 0) + 1
             for i, (k, c) in enumerate(rows):
                 if c is None:
                     continue
@@ -6217,12 +6220,15 @@ def main(argv: list[str] | None = None) -> int:
                     "model": c.model,
                     "rank": c.service.rank_for(k),
                 }]
+                cur_cp = canary_pool(c.service)
                 for alt_name in (c.alternatives or []):
                     alt_svc = BY_NAME.get(alt_name)
                     if alt_svc is None or alt_svc.name == c.service.name:
                         continue
-                    alt_cap = 1 if alt_svc.name in CANARY_POOLS else alt_svc.max_parallel
-                    if alt_cap and wave_pool_counts.get(alt_svc.name, 0) >= alt_cap:
+                    alt_cp = canary_pool(alt_svc)
+                    if alt_cp is not None and alt_cp != cur_cp and wave_canary_counts.get(alt_cp, 0) >= 1:
+                        continue
+                    if alt_svc.max_parallel and wave_pool_counts.get(alt_svc.name, 0) >= alt_svc.max_parallel:
                         continue
                     cands.append({
                         "service": alt_svc.name,
@@ -6251,8 +6257,14 @@ def main(argv: list[str] | None = None) -> int:
                     alt_svc = BY_NAME.get(hp.selected_service)
                     if alt_svc is not None:
                         prev_svc = c.service.name
+                        prev_cp = canary_pool(c.service)
+                        new_cp = canary_pool(alt_svc)
                         wave_pool_counts[prev_svc] = max(0, wave_pool_counts.get(prev_svc, 1) - 1)
                         wave_pool_counts[alt_svc.name] = wave_pool_counts.get(alt_svc.name, 0) + 1
+                        if prev_cp is not None:
+                            wave_canary_counts[prev_cp] = max(0, wave_canary_counts.get(prev_cp, 1) - 1)
+                        if new_cp is not None:
+                            wave_canary_counts[new_cp] = wave_canary_counts.get(new_cp, 0) + 1
                         c.service = alt_svc
                         q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
                         c.model = suggest_model(alt_svc, k, q_alt or {})
@@ -6262,6 +6274,7 @@ def main(argv: list[str] | None = None) -> int:
                 if hp.is_remote and c.placement is not None:
                     from dataclasses import replace as _dc_replace  # noqa: PLC0415
                     c.placement = _dc_replace(c.placement, target_host=hp.target_host)
+        warn_dispatch(rows)
         stale = (not quota) or age is None or age > STALE_SOFT
         if args.json:
             print(json.dumps({

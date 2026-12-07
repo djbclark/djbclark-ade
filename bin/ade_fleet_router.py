@@ -192,9 +192,11 @@ def load_fleet_snapshot(
         for k, v in fl.items():
             if k not in ("host", "profiles", "sync_deny"):
                 settings[k] = v
-        for h in fl.get("host") or []:
-            if isinstance(h, dict) and isinstance(h.get("name"), str) and h["name"]:
-                hosts[h["name"]] = dict(h)
+        raw_hosts = fl.get("host")
+        if isinstance(raw_hosts, list):
+            for h in raw_hosts:
+                if isinstance(h, dict) and isinstance(h.get("name"), str) and h["name"]:
+                    hosts[h["name"]] = dict(h)
 
     env_en = os.environ.get("ADE_FLEET_ENABLED", "").strip().lower()
     if env_en in ("1", "true", "yes"):
@@ -356,8 +358,12 @@ def filter_candidate_hosts(
     hosts = snapshot["hosts"]
     beacons = snapshot["beacons"]
     interactive_host = snapshot["interactive_host"]
-    stale_s = float(settings.get("beacon_stale_seconds", DEFAULT_STALE_S))
-    skew_s = float(settings.get("beacon_future_skew_seconds", DEFAULT_FUTURE_SKEW_S))
+    stale_s = _safe_float(settings.get("beacon_stale_seconds"), DEFAULT_STALE_S)
+    if stale_s is None or stale_s <= 0:
+        stale_s = DEFAULT_STALE_S
+    skew_s = _safe_float(settings.get("beacon_future_skew_seconds"), DEFAULT_FUTURE_SKEW_S)
+    if skew_s is None or skew_s < 0:
+        skew_s = DEFAULT_FUTURE_SKEW_S
     req_caps = set(required_caps or [])
     c_os = (caller_os or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
 
