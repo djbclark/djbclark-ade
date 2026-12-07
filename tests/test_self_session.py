@@ -6165,3 +6165,105 @@ def test_archive_title_force_falls_back_only_for_unknown_option(setup, monkeypat
     retries = [argv for argv in native.updates if any(arg.startswith("--name=RETIRED ") for arg in argv)]
     assert len(retries) == int(unsupported)
     assert finished["identity"]["checks"]["retire_rename"] == ("ok" if unsupported else "failed")
+
+
+def _codex_handoff_setup(setup):
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='codex',
+        pred_model='gpt-6-luna',
+        pred_mode='full-access',
+        pred_modes=[{'id': 'default'}, {'id': 'full-access'}],
+        succ_modes=[{'id': 'default'}, {'id': 'full-access'}],
+    )
+    native.rows[PRED]['Thinking'] = 'low'
+    record = service.handoff(checkpoint, quiesced=True)
+    return service, native, record, Path(record['record'])
+
+
+def test_accept_still_rejects_model_or_thinking_mismatch(setup):
+    service, native, record, path = _codex_handoff_setup(setup)
+    native.rows[SUCC]['Model'] = 'gpt-6-sol'
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        accept(service, record, path)
+    # Even explicit post_accept=True fails closed before accept has succeeded.
+    with pytest.raises(ss.SessionError, match='readback mismatch'):
+        service.verify_successor(record, post_accept=True)
+    native.rows[SUCC]['Model'] = 'gpt-6-luna'
+
+    native.rows[SUCC]['Thinking'] = 'medium'
+    with pytest.raises(ss.SessionError, match='thinking level readback mismatch'):
+        accept(service, record, path)
+    native.rows[SUCC]['Thinking'] = 'low'
+
+    accepted = accept(service, record, path)
+    assert accepted['status'] == 'acknowledged'
+    assert accepted['identity']['checks']['accept'] == 'ok'
+
+
+def test_finish_allows_post_accept_same_provider_model_and_thinking_change_and_clears_stale_error(setup):
+    service, native, record, path = _codex_handoff_setup(setup)
+    accepted = accept(service, record, path)
+    assert accepted['status'] == 'acknowledged'
+    assert accepted['identity']['checks']['accept'] == 'ok'
+
+    # Simulate a prior finish attempt blocked by the old strict readback check.
+    accepted['native_error'] = {
+        'op': 'finish',
+        'code': None,
+        'message': 'successor identity, placement, parent or permission readback mismatch',
+        'rc': None,
+        'stderr_tail': '',
+    }
+    service.save(path, accepted)
+
+    # Live successor switches model & thinking on the same provider while keeping identity/mode/placement.
+    native.rows[SUCC]['Model'] = 'gpt-6-sol'
+    native.rows[SUCC]['Thinking'] = 'medium'
+    native.rows[PRED]['Status'] = 'idle'
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    finished = service.finish(path)
+    assert finished['status'] == 'archived'
+    assert native.rows[PRED]['Archived'] is True
+    assert finished['model'] == 'gpt-6-luna'
+    assert finished['thinking'] == 'low'
+    assert finished['post_accept_model_change'] == {
+        'provider': 'codex',
+        'recorded_model': 'gpt-6-luna',
+        'observed_model': 'gpt-6-sol',
+        'recorded_thinking': 'low',
+        'observed_thinking': 'medium',
+    }
+    assert 'native_error' not in finished
+    assert finished['resolved_native_error']['message'] == (
+        'successor identity, placement, parent or permission readback mismatch'
+    )
+
+
+@pytest.mark.parametrize(('field', 'value', 'pattern'), [
+    ('Provider', 'claude', 'readback mismatch'),
+    ('Cwd', '/tmp/other-cwd', 'readback mismatch'),
+    ('Archived', True, 'readback mismatch'),
+    ('ParentAgentId', PRED, 'readback mismatch'),
+    ('PendingPermissions', [{'tool': 'write'}], 'readback mismatch'),
+    ('Model', '', 'readback mismatch'),
+    ('Model', 'default', 'readback mismatch'),
+    ('Model', '-', 'readback mismatch'),
+    ('Model', 'gpt 6 sol', 'readback mismatch'),
+    ('Model', 'nested/gpt-6-sol', 'readback mismatch'),
+    ('Thinking', 'bad thinking', 'thinking level readback mismatch'),
+    ('Mode', 'default', 'unattended mode not verified'),
+])
+def test_finish_post_accept_still_rejects_safety_and_invalid_model_drift(setup, field, value, pattern):
+    service, native, record, path = _codex_handoff_setup(setup)
+    accept(service, record, path)
+    native.rows[PRED]['Status'] = 'idle'
+    native.rows[SUCC][field] = value
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    with pytest.raises(ss.SessionError, match=pattern):
+        service.finish(path)
+    assert native.archived == 0
+    assert native.rows[PRED]['Archived'] is False
+
