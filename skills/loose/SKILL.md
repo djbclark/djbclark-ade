@@ -370,6 +370,32 @@ Paseo, launchd, Keychain, `hermes-ping` or Mac process list.
   pushing, sending, posting and merging still need his explicit OK (`steps`
   2d.5).
 
+## Running `/loose` across all idle non-worker sessions
+
+When the operator asks to run `/loose` in all non-worker agents that are not
+busy, use `bin/ade-tell-all-local idle` (see
+[skills/tell-all-local/SKILL.md](../tell-all-local/SKILL.md)) instead of
+hand-rolling a `paseo send` loop:
+
+1. Check `aiuse --available --json` so you do not fire into exhausted pools,
+   and preview the target and `skipped` lists with:
+   ```bash
+   ~/src/djbclark-ade/bin/ade-tell-all-local idle --dry-run --json \
+     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
+   ```
+2. Launch the real run once in the background (`run_in_background: true`,
+   `NotificationTimeoutSeconds: 660`) without `--dry-run`. It targets only
+   live `idle` non-worker sessions (excluding workers, internal/background
+   helpers, and retired sessions via structured metadata only), re-checks fresh
+   idle/permission/worker/strict-`ade_send_guard` state before each staggered
+   send (`--delay 1.5` default), and verifies delivery via final-response
+   timeline ACKs without asking targets to send return `paseo send` callbacks
+   that would pile up in the caller's input queue.
+3. Explicitly include `follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
+   `--message` because peer `<agent-message>` envelopes do not auto-expand
+   `/loose` on every provider. Standing watchers are safe to include: Rule 4
+   and `bin/ade-request-archive` refuse to finish/archive standing roles.
+
 ## What this is not
 
 - Not a handoff. Use `self-handoff` / `session-handoff` for persisting context so work
