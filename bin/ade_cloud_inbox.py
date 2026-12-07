@@ -50,11 +50,11 @@ MAX_INBOX_TOTAL_ROWS = 5000
 MAX_INBOX_SESSION_ROWS = 500
 ACKED_RETENTION_SEC = 7 * 86400
 
-# Defense #4: marker & fence-breakout neutralizers applied on read/display.
+# Defense #4: marker & fence-breakout neutralizers applied on read/display (bounded O(N) scans).
 ADVERSARY_MARKER_RE = re.compile(r"adversary[-_\s]?verdict", re.IGNORECASE)
 ADE_RELAY_MARKER_RE = re.compile(r"ade[-_ ]?relay\s*:\s*v\d+", re.IGNORECASE)
-CLOSING_FENCE_RE = re.compile(r"</\s*untrusted-cloud-message\b[^>]*>", re.IGNORECASE)
-OPENING_FENCE_RE = re.compile(r"<\s*untrusted-cloud-message\b[^>]*>", re.IGNORECASE)
+CLOSING_FENCE_RE = re.compile(r"</\s*untrusted-cloud-message\b(?:[^>]{0,256}>)?", re.IGNORECASE)
+OPENING_FENCE_RE = re.compile(r"<\s*untrusted-cloud-message\b(?:[^>]{0,256}>)?", re.IGNORECASE)
 
 
 class CloudInboxError(ValueError):

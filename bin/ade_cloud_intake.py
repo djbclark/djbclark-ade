@@ -184,11 +184,14 @@ def register_session(
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         # Check permanent session_db reservation UNDER the sessions lock so a concurrent handle_hello
         # binding this session_id cannot race between expiry check and registration.
+        # Fail closed on registry lookup errors (never treat SignError as key absence).
         if sdb.exists():
             try:
                 existing_key = ade_sign.lookup_key(key_id, session_db=sdb)
-            except ade_sign.SignError:
-                existing_key = None
+            except ade_sign.SignError as exc:
+                raise CloudIntakeError(
+                    f"failed to verify permanent session key reservation for {session_id!r}: {exc.message}"
+                ) from exc
             if existing_key is not None:
                 raise CloudIntakeError(
                     f"session_id {session_id!r} was previously bound to permanent key_id {key_id!r}; allocate a fresh session_id"
@@ -220,18 +223,29 @@ def register_session(
     return _with_sessions_lock(sfile, _op)
 
 
-def _verify_ed25519_pop(public_key_pem: str, payload_bytes: bytes, sig_b64u: str) -> bool:
-    """Verify raw Ed25519 signature over POP_DOMAIN + canonical payload via trusted Node 22+."""
+def _verify_ed25519_pop(public_key_pem: str, payload_bytes: bytes, sig_b64u: str) -> str | None:
+    """Verify raw Ed25519 signature over POP_DOMAIN + canonical payload via trusted Node 22+.
+
+    Enforces `key.asymmetricKeyType === 'ed25519'` (rejecting RSA/EC keys that Node's
+    `crypto.verify(null, ...)` would otherwise accept) and returns the canonical SPKI PEM
+    string on success (or None on failure).
+    """
     if not SIG_B64U_RE.fullmatch(sig_b64u):
-        return False
+        return None
     node_bin = ade_sign.resolve_trusted_node()
     script = (
         "const crypto = require('node:crypto');"
         "const fs = require('node:fs');"
         "const req = JSON.parse(fs.readFileSync(0, 'utf8'));"
+        "const key = crypto.createPublicKey(req.pub_pem);"
+        "if (key.asymmetricKeyType !== 'ed25519') {"
+        "  process.stdout.write(JSON.stringify({ ok: false }));"
+        "  process.exit(0);"
+        "}"
         "const ok = crypto.verify(null, Buffer.from(req.msg_b64, 'base64'), "
-        "crypto.createPublicKey(req.pub_pem), Buffer.from(req.sig_b64u, 'base64url'));"
-        "process.stdout.write(JSON.stringify({ ok: Boolean(ok) }));"
+        "key, Buffer.from(req.sig_b64u, 'base64url'));"
+        "const canonical = ok ? key.export({ type: 'spki', format: 'pem' }).toString() : null;"
+        "process.stdout.write(JSON.stringify({ ok: Boolean(ok), canonical_pub_pem: canonical }));"
     )
     req_json = json.dumps({
         "pub_pem": public_key_pem,
@@ -248,11 +262,14 @@ def _verify_ed25519_pop(public_key_pem: str, payload_bytes: bytes, sig_b64u: str
         check=False,
     )
     if proc.returncode != 0:
-        return False
+        return None
     try:
-        return json.loads(proc.stdout).get("ok") is True
+        parsed = json.loads(proc.stdout)
     except ValueError:
-        return False
+        return None
+    if parsed.get("ok") is True and isinstance(parsed.get("canonical_pub_pem"), str):
+        return parsed["canonical_pub_pem"].strip() + "\n"
+    return None
 
 
 def build_pop_signing_input(session_id: str, challenge: str, public_key_pem: str) -> bytes:
@@ -316,13 +333,16 @@ def handle_hello(
         if not secrets.compare_digest(str(rec["challenge"]), challenge):
             raise CloudIntakeError("hello challenge mismatch")
 
-        # Always verify Ed25519 proof-of-possession BEFORE checking idempotency or modifying state.
+        # Always verify Ed25519 proof-of-possession over the original protocol input BEFORE
+        # checking idempotency or modifying state; compare/store the canonical exported SPKI PEM.
         pop_bytes = build_pop_signing_input(session_id, challenge, norm_pub)
-        if not _verify_ed25519_pop(norm_pub, pop_bytes, sig_b64u):
+        canonical_pub = _verify_ed25519_pop(norm_pub, pop_bytes, sig_b64u)
+        if canonical_pub is None:
             raise CloudIntakeError("Ed25519 proof-of-possession signature verification failed")
 
         if rec.get("key_id") is not None:
-            if rec.get("public_key_pem") == norm_pub:
+            stored_pub = str(rec.get("public_key_pem") or "").strip() + "\n"
+            if stored_pub == canonical_pub:
                 return {
                     "ok": True,
                     "action": "hello",
@@ -341,7 +361,7 @@ def handle_hello(
                 owner_type="agent",
                 owner_id=expected_owner,
                 provenance="cloud",
-                public_key=norm_pub,
+                public_key=canonical_pub,
                 expires=str(rec["expires"]),
                 store="session",
                 session_db=session_db,
@@ -349,24 +369,24 @@ def handle_hello(
             )
         except ade_sign.SignError as exc:
             # Reconcile partial-commit crash (key persisted in session_db before sessions.json was replaced)
-            # ONLY if the existing DB key matches owner, key material, provenance, expiry, and unrevoked state.
+            # ONLY if the existing DB key matches owner, canonical key material, provenance, expiry, and unrevoked state.
             try:
                 existing = ade_sign.lookup_key(key_id, session_db=session_db)
-            except ade_sign.SignError:
-                existing = None
+            except ade_sign.SignError as lookup_exc:
+                raise CloudIntakeError(f"failed to register session key: {exc.message} (lookup failed: {lookup_exc.message})") from exc
             if (
                 existing is None
                 or existing.revoked
                 or existing.owner_type != "agent"
                 or existing.owner_id != expected_owner
                 or existing.provenance != "cloud"
-                or existing.public_key.strip() != norm_pub.strip()
+                or existing.public_key.strip() != canonical_pub.strip()
                 or existing.expires != str(rec["expires"])
             ):
                 raise CloudIntakeError(f"failed to register session key: {exc.message}") from exc
 
         rec["key_id"] = key_id
-        rec["public_key_pem"] = norm_pub
+        rec["public_key_pem"] = canonical_pub
         rec["pop_verified_at"] = now
         return {
             "ok": True,

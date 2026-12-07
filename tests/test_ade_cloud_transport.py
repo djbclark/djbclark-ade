@@ -1000,3 +1000,69 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
         intake._ensure_private_dir(sym_parent / "child")
     assert not (shared_dir / "child").exists()
     assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+
+    # 7. _verify_ed25519_pop / handle_hello rejects RSA keys even with a valid RSA signature!
+    node_bin = ade_sign.resolve_trusted_node()
+    rsa_sess_file = tmp_path / "intake-rsa" / "sessions.json"
+    rsa_sdb = tmp_path / "intake-rsa" / "session-keys.db"
+    reg_rsa = intake.register_session(session_id="sess_rsa_rej1", lead_id=LEAD_UUID, sessions_file=rsa_sess_file, session_db=rsa_sdb)
+    rsa_script = (
+        "const crypto = require('node:crypto');"
+        "const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });"
+        "console.log(JSON.stringify({"
+        "  pub: publicKey.export({ type: 'spki', format: 'pem' }).toString(),"
+        "  priv: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()"
+        "}));"
+    )
+    rsa_kp = json.loads(subprocess.check_output([node_bin, "-e", rsa_script], text=True))
+    rsa_pop = intake.build_pop_signing_input("sess_rsa_rej1", reg_rsa["challenge"], rsa_kp["pub"])
+    rsa_sig = _sign_pop(rsa_kp["priv"], rsa_pop)
+    with pytest.raises(intake.CloudIntakeError, match="proof-of-possession"):
+        intake.handle_hello(
+            json.dumps({
+                "v": 1, "type": "ade.cloud.hello", "session_id": "sess_rsa_rej1",
+                "challenge": reg_rsa["challenge"], "public_key_pem": rsa_kp["pub"], "pop_sig_b64u": rsa_sig,
+            }),
+            sessions_file=rsa_sess_file,
+            session_db=rsa_sdb,
+        )
+
+    # 8. Partial-commit recovery matches canonical public key even with different PEM base64 line wrapping!
+    reg_wrap = intake.register_session(session_id="sess_wrap_01", lead_id=LEAD_UUID, sessions_file=rsa_sess_file, session_db=rsa_sdb)
+    kp_w = ade_sign.generate_keypair()
+    ade_sign.add_key(
+        key_id="sess-sess_wrap_01", owner_type="agent", owner_id="cloud:sess_wrap_01",
+        provenance="cloud", public_key=kp_w["public_key_pem"], expires=reg_wrap["expires"],
+        store="session", session_db=rsa_sdb,
+    )
+    # Re-wrap base64 body into 32-char lines instead of 64-char lines
+    pem_lines = kp_w["public_key_pem"].strip().splitlines()
+    b64_body = "".join(pem_lines[1:-1])
+    rewrapped = pem_lines[0] + "\n" + "\n".join(b64_body[i:i + 32] for i in range(0, len(b64_body), 32)) + "\n" + pem_lines[-1] + "\n"
+    assert rewrapped != kp_w["public_key_pem"]
+    pop_w = intake.build_pop_signing_input("sess_wrap_01", reg_wrap["challenge"], rewrapped)
+    res_w = intake.handle_hello(
+        json.dumps({
+            "v": 1, "type": "ade.cloud.hello", "session_id": "sess_wrap_01",
+            "challenge": reg_wrap["challenge"], "public_key_pem": rewrapped, "pop_sig_b64u": _sign_pop(kp_w["private_key_pem"], pop_w),
+        }),
+        sessions_file=rsa_sess_file,
+        session_db=rsa_sdb,
+    )
+    assert res_w["ok"] is True
+
+    # 9. register_session propagates SignError from lookup_key (fails closed instead of treating error as absence).
+    def boom_lookup(*_a, **_kw):
+        raise ade_sign.SignError("store", "simulated SQLite busy")
+
+    monkeypatch.setattr(ade_sign, "lookup_key", boom_lookup)
+    with pytest.raises(intake.CloudIntakeError, match="failed to verify permanent session key reservation"):
+        intake.register_session(session_id="sess_busy_01", lead_id=LEAD_UUID, sessions_file=rsa_sess_file, session_db=rsa_sdb)
+
+    # 10. Bounded fence sanitizer runs linearly on pathological repeated unclosed tags.
+    evil_unclosed = "<untrusted-cloud-message " * 4000
+    t0 = time.monotonic()
+    san_evil, evil_flags = inbox.sanitize_payload({"text": evil_unclosed})
+    assert (time.monotonic() - t0) < 1.0
+    assert "fence-escape" in evil_flags
+    assert "<untrusted-cloud-message" not in san_evil["text"]
