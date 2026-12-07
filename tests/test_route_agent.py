@@ -1176,6 +1176,10 @@ class TestRoutingPolicyToml(unittest.TestCase):
         },
     }
 
+    def setUp(self):
+        # The EXPECTED rows are the frozen fixture's; do not depend on the active policy or test order.
+        r.reload_policy(LEGACY_ROUTING)
+
     def tearDown(self):
         # Restore the repo policy after any test that reloads a temp file.
         r.reload_policy(LEGACY_ROUTING)

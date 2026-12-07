@@ -543,7 +543,8 @@ def _successor_target(model):
     upward successor (adversary 2026-10-23, observation 8 and round 2 L4)."""
     base = (model or "").split("[", 1)[0]
     if base.startswith(("claude-fable", "claude-mythos")) and not _fable_lead_allowed():
-        return SUCCESSOR_OPUS, "this session runs on Fable"
+        family = "Mythos" if base.startswith("claude-mythos") else "Fable"
+        return SUCCESSOR_OPUS, f"this session runs on {family}"
     return None
 
 
@@ -849,6 +850,7 @@ def _successor_note(successor, in_paseo=None, mode=None):
     resolved = _resolve_mode(mode=mode, in_paseo=in_paseo)
     spec, why = successor
     model_name = spec.split("/", 1)[1]
+    family = why.rsplit(None, 1)[-1]   # "Fable" or "Mythos", from _successor_target's reason
     if resolved == "paseo":
         return (
             f" Note: {why}; switching to `{spec}` is advisory and requires explicit operator "
@@ -862,12 +864,12 @@ def _successor_note(successor, in_paseo=None, mode=None):
             f" Note: {why}; after writing the local handoff (Steps 0-7), launch the Herdr successor "
             f"with `~/src/djbclark-ade/bin/ade-herdr-handoff --checkpoint <abs-tier2-path> "
             f"--tier1 <exact-tier1-pointer> --model {model_name}` (or, instead of `/new` in this "
-            f"Fable process, let the operator relaunch `claude --model {model_name}` and resume "
+            f"{family} process, let the operator relaunch `claude --model {model_name}` and resume "
             "with `/baton <exact Tier 1 pointer>` (or `/baton`))."
         )
     return (
         f" Note: {why}; after writing the local handoff (Steps 0-7), instead of `/new` in this "
-        f"Fable process, let the operator relaunch `claude --model {model_name}` and resume with "
+        f"{family} process, let the operator relaunch `claude --model {model_name}` and resume with "
         "`/baton <exact Tier 1 pointer>` (or `/baton`)."
     )
 
