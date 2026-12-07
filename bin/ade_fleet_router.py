@@ -117,10 +117,11 @@ def _load_toml_safe(path: Path) -> dict[str, Any] | None:
 def _state_order_key(rec: dict[str, Any] | None) -> tuple[int, int, str]:
     if not isinstance(rec, dict):
         return (-1, -1, "")
-    try:
-        return (int(rec.get("hlc_ms", 0)), int(rec.get("nats_seq", 0)), str(rec.get("writer_host") or ""))
-    except (TypeError, ValueError):
+    hlc = _safe_int(rec.get("hlc_ms"), 0)
+    nseq = _safe_int(rec.get("nats_seq"), 0)
+    if hlc is None or nseq is None:
         return (-1, -1, "")
+    return (hlc, nseq, str(rec.get("writer_host") or ""))
 
 
 def _unwrap_interactive(raw: Any) -> dict[str, Any] | None:
@@ -295,11 +296,22 @@ def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s
     return True, "ok"
 
 
-def _capacity_score(beacon: dict[str, Any], host_cfg: dict[str, Any], *, warm_repo: bool = False) -> float:
+def _capacity_score(
+    beacon: dict[str, Any],
+    host_cfg: dict[str, Any],
+    *,
+    warm_repo: bool = False,
+    extra_reserved: int = 0,
+) -> float:
     b_max = _safe_int(beacon.get("max_agents"))
     h_max = _safe_int(host_cfg.get("max_agents_headless"), 10) or 10
     max_a = max(1, b_max if (b_max is not None and b_max > 0) else h_max)
-    used_a = max(0, (_safe_int(beacon.get("running_agents"), 0) or 0) + (_safe_int(beacon.get("reserved_agents"), 0) or 0))
+    used_a = max(
+        0,
+        (_safe_int(beacon.get("running_agents"), 0) or 0)
+        + (_safe_int(beacon.get("reserved_agents"), 0) or 0)
+        + max(0, int(extra_reserved)),
+    )
     free_ratio = max(0.0, (max_a - used_a) / max_a)
 
     lpc = _safe_float(beacon.get("load1_per_core"), 0.0) or 0.0
@@ -325,7 +337,8 @@ def host_supports_provider(
         if provider not in avail:
             return False, f"provider_unavailable:{provider}"
     if mcp_profile:
-        mcps = beacon.get("mcp_profiles") or []
+        raw_mcps = beacon.get("mcp_profiles")
+        mcps = raw_mcps if isinstance(raw_mcps, list) else []
         if mcp_profile not in mcps and (not isinstance(avail, list) or mcp_profile not in avail):
             return False, f"mcp_unavailable:{mcp_profile}"
     if model_family:
@@ -350,6 +363,7 @@ def filter_candidate_hosts(
     required_caps: list[str] | None = None,
     repo_private: bool | None = True,
     online_server_ids: set[str] | None = None,
+    extra_reserved_by_host: dict[str, int] | None = None,
     now_ts: float | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], dict[str, list[str]]]:
     """Return `(eligible_list, rejected_reasons)` where each eligible item is `(host_cfg, beacon, tier)`."""
@@ -401,7 +415,8 @@ def filter_candidate_hosts(
         if required_os != "any" and host_os != required_os.lower():
             reasons.append(f"os_mismatch:{host_os}!={required_os}")
 
-        host_caps = set(hcfg.get("capabilities") or [])
+        raw_caps = hcfg.get("capabilities")
+        host_caps = {x for x in raw_caps if isinstance(x, str)} if isinstance(raw_caps, list) else set()
         missing_caps = sorted(req_caps - host_caps)
         if missing_caps:
             reasons.append(f"missing_caps:{','.join(missing_caps)}")
@@ -427,8 +442,10 @@ def filter_candidate_hosts(
             res_a = 0 if raw_res is None else _safe_int(raw_res)
             if max_a is None or run_a is None or res_a is None or max_a < 0 or run_a < 0 or res_a < 0:
                 reasons.append("malformed_beacon")
-            elif max_a > 0 and (run_a + res_a) >= max_a:
-                reasons.append(f"agents_full:{run_a + res_a}/{max_a}")
+            else:
+                extra_res = max(0, int((extra_reserved_by_host or {}).get(name, 0)))
+                if max_a > 0 and (run_a + res_a + extra_res) >= max_a:
+                    reasons.append(f"agents_full:{run_a + res_a + extra_res}/{max_a}")
 
         if reasons:
             rejected[name] = reasons
@@ -459,6 +476,7 @@ def select_host_for_slice(
     repo_private: bool | None = True,
     mcp_profile: str | None = None,
     online_server_ids: set[str] | None = None,
+    extra_reserved_by_host: dict[str, int] | None = None,
     now_ts: float | None = None,
 ) -> HostPlacement:
     """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
@@ -476,7 +494,7 @@ def select_host_for_slice(
             host_reason="pinned_local",
         )
 
-    if not settings.get("enabled", False) and requested_host == "auto":
+    if settings.get("enabled") is not True and requested_host == "auto":
         return HostPlacement(
             target_host=chost,
             target_server_id=local_srv,
@@ -495,6 +513,7 @@ def select_host_for_slice(
         required_caps=required_caps,
         repo_private=repo_private,
         online_server_ids=online_server_ids,
+        extra_reserved_by_host=extra_reserved_by_host,
         now_ts=now_ts,
     )
 
@@ -508,18 +527,21 @@ def select_host_for_slice(
             host_candidates_rejected=rejected,
         )
 
+    extra_map = extra_reserved_by_host or {}
+
     # 1. FRONTIER: 100% pool-primary (never downgrade winning frontier model to avoid interactive Mac).
     if kind == "frontier":
         winner = ranked_candidates[0]
         prov = str(winner.get("provider") or "")
+        mfam = str(winner.get("model") or "") or None
         t1: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
         t2: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
         for hcfg, beacon, tier in eligible:
-            ok_p, why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile)
+            ok_p, why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile, model_family=mfam)
             if not ok_p:
                 rejected.setdefault(hcfg["name"], []).append(why_p)
                 continue
-            cap = _capacity_score(beacon, hcfg)
+            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
             (t1 if tier == "non-interactive" else t2).append((cap, hcfg, beacon))
         if t1:
             t1.sort(key=lambda x: (-x[0], x[1]["name"]))
@@ -572,11 +594,12 @@ def select_host_for_slice(
         if rank is None:
             rank = 999
         prov = str(cand.get("provider") or "")
+        mfam = str(cand.get("model") or "") or None
         for hcfg, beacon, tier in eligible:
-            ok_p, _why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile)
+            ok_p, _why_p = host_supports_provider(beacon, prov, mcp_profile=mcp_profile, model_family=mfam)
             if not ok_p:
                 continue
-            cap = _capacity_score(beacon, hcfg)
+            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
             entry = (plan_order, rank, -cap, cand, hcfg)
             (tier1_pairs if tier == "non-interactive" else tier2_pairs).append(entry)
 

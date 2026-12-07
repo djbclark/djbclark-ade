@@ -395,3 +395,45 @@ def test_primary_plan_service_not_overridden_on_same_tier_and_malformed_beacon_s
     assert hp_bad.target_host == "bigmac"
 
 
+def test_multi_slice_wave_spreads_across_hosts_respecting_max_agents(monkeypatch) -> None:
+    """A multi-slice plan wave must account for per-wave host reservations and spill when a Tier-1 host fills."""
+    import io  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+    import route_agent as ra  # noqa: PLC0415
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_route_agent import IDLE  # noqa: PLC0415
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    # Give vps-hub exactly 1 free slot (running=13, max=14) and mac 1 free slot (running=9, max=10).
+    snap["beacons"]["vps-hub"]["running_agents"] = 13
+    snap["beacons"]["vps-hub"]["reserved_agents"] = 0
+    snap["beacons"]["vps-hub"]["max_agents"] = 14
+    snap["beacons"]["mac"]["running_agents"] = 9
+    snap["beacons"]["mac"]["reserved_agents"] = 0
+    snap["beacons"]["mac"]["max_agents"] = 10
+
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
+
+    buf = io.StringIO()
+    with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()):
+        rc = ra.main([
+            "plan", "--kinds", "code,code,code",
+            "--lead", lead, "--slice", "s1", "--slice", "s2", "--slice", "s3",
+            "--cwd", "/w", "--json",
+        ])
+    assert rc == 0
+    targets = [s["target_host"] for s in json.loads(buf.getvalue())["slices"]]
+    # Slice 1 + 2 take the single free slots on vps-hub and mac; slice 3 spills to bigmac!
+    assert set(targets[:2]) == {"vps-hub", "mac"}
+    assert targets[2] == "bigmac"
+
+
+

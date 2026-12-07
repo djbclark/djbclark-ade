@@ -6199,10 +6199,12 @@ def main(argv: list[str] | None = None) -> int:
                 req_os = repo_cfg["worker_os"]
             if isinstance(repo_cfg.get("required_capabilities"), list):
                 req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
-            online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") or req_host not in ("auto", "local")) else None
-            # Track per-wave pool and canary-pool usage so a Tier-1 fallback swap never exceeds wave/canary caps.
+            online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") is True or req_host not in ("auto", "local")) else None
+            # Track per-wave pool, canary-pool, and per-host slot usage so multi-slice waves spread across hosts
+            # and never exceed wave/canary/max_agents caps.
             wave_pool_counts: dict[str, int] = {}
             wave_canary_counts: dict[str, int] = {}
+            wave_host_reserved: dict[str, int] = {}
             for _k, _c in rows:
                 if _c is not None:
                     wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
@@ -6245,8 +6247,11 @@ def main(argv: list[str] | None = None) -> int:
                     required_caps=req_caps,
                     mcp_profile=getattr(args, "mcp", None),
                     online_server_ids=online_ids,
+                    extra_reserved_by_host=wave_host_reserved,
                 )
                 fleet_placements[i] = hp
+                if hp.target_host:
+                    wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
                 if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
                     print(
                         f"WARNING: slice {i + 1} ({k}): requested --host {effective_req_host} ineligible "
