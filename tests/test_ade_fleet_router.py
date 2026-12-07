@@ -27,7 +27,7 @@ def _make_snapshot(
             "server_id": "srv_bigmac",
             "os": "macos",
             "arch": "arm64",
-            "ssh_target": "bigmac",
+            "ssh_alias": "bigmac",
             "eligible_workers": True,
             "interactive_candidate": True,
             "allow_private_repos": True,
@@ -40,7 +40,7 @@ def _make_snapshot(
             "server_id": "srv_mac",
             "os": "macos",
             "arch": "arm64",
-            "ssh_target": "mac",
+            "ssh_alias": "mac",
             "eligible_workers": True,
             "interactive_candidate": True,
             "allow_private_repos": True,
@@ -53,7 +53,7 @@ def _make_snapshot(
             "server_id": "srv_vps",
             "os": "linux",
             "arch": "x86_64",
-            "ssh_target": "vps-hub",
+            "ssh_alias": "vps-hub",
             "eligible_workers": True,
             "interactive_candidate": False,
             "allow_private_repos": True,
@@ -66,7 +66,7 @@ def _make_snapshot(
             "server_id": "srv_dann",
             "os": "linux",
             "arch": "x86_64",
-            "ssh_target": "dann",
+            "ssh_alias": "dann",
             "eligible_workers": False,
             "interactive_candidate": False,
             "allow_private_repos": False,
@@ -330,6 +330,21 @@ def test_peer_status_unknown_fails_closed_and_route_agent_plan_integration(tmp_p
     sl = doc["slices"][0]
     assert sl["target_host"] in ("vps-hub", "mac")
     assert f"--target-host {sl['target_host']}" in sl["dispatch"]
+
+    # Verify the emitted dispatch command parses cleanly through real bin/ade-worker-run's parser!
+    import importlib.machinery  # noqa: PLC0415
+    import importlib.util  # noqa: PLC0415
+    import shlex  # noqa: PLC0415
+
+    awr_path = BIN / "ade-worker-run"
+    loader = importlib.machinery.SourceFileLoader("ade_worker_run_chk", str(awr_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None and spec.loader is not None
+    awr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(awr)
+    dispatched_argv = shlex.split(sl["dispatch"])[1:] + ["Check repo"]
+    parsed_opts, _parsed_rest = awr.parse_args(dispatched_argv)
+    assert parsed_opts.target_host == sl["target_host"]
 
     buf_local = io.StringIO()
     with mock.patch("sys.stdout", buf_local), mock.patch("sys.stderr", io.StringIO()):

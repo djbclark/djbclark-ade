@@ -33,7 +33,7 @@ reports base/local source provenance. Explicit `load_policy(path)` and
 use one validated effective model-tier snapshot, refreshed by default reload;
 `MODEL_TIERS_TOML` isolates that domain and preserves its legacy default fallback.
 See [config precedence](config-migration.md).
-A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template);
+A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … [--target-host HOST] -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template); fleet placement flags `--host auto|local|<name>`, `--local-only`, `--os any|macos|linux`, and `--require-cap CAP` select target hosts via `bin/ade_fleet_router.py` when `[fleet].enabled = true` (see [docs/fleet-load-distribution.md](fleet-load-distribution.md) §V.A);
 `route`, `show`, `services [--check-models]`, `calibrate`, `substrate` and `hermes-chain` are its other commands.
 A2.1. **Keeper quota reservation (2026-12-02, #1209).** `[routing.reserved_pools].keeper` names the keeper's quota
 pools. The shipped policy reserves `claude`, including services that share that pool. Use `route --role keeper`
