@@ -716,9 +716,9 @@ def select_host_for_slice(
     if best_t1 is not None:
         t1_ord, t1_rank, neg_cap, cand, hcfg = best_t1
         if t1_ord > 0 and kind in RANK_BOUNDED_KINDS:
-            baseline_rank = best_t2[1] if best_t2 is not None else primary_rank
+            baseline_rank = best_t2[1] if (best_t2 is not None and best_t2[0] == 0) else primary_rank
             if (t1_rank - baseline_rank) > max_tradeoff:
-                if best_t2 is not None:
+                if best_t2 is not None and (best_t2[0] == 0 or (best_t2[1] - primary_rank) <= max_tradeoff):
                     _t2_ord, t2_rank, _t2_neg_cap, t2_cand, t2_hcfg = best_t2
                     return HostPlacement(
                         target_host=t2_hcfg["name"],

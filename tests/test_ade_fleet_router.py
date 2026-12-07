@@ -535,6 +535,28 @@ def test_cli_hard_constraint_unsatisfied_and_explicit_host_warnings(monkeypatch)
     assert hp_t2.selected_service == "antigravity-neon"
     assert "rank_tradeoff_exceeded_tier2_fallback_local" in hp_t2.host_reason
 
+    # Mixed Tier-1 + Tier-2 where BOTH only have the low-ranked alternative must also compare against primary_rank.
+    snap_mix = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    snap_mix["beacons"]["vps-hub"]["providers_available"] = ["codex"]
+    snap_mix["beacons"]["mac"]["providers_available"] = ["codex"]
+    snap_mix["beacons"]["bigmac"]["providers_available"] = ["codex"]
+    hp_mix = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=[
+            {"service": "antigravity-neon", "provider": "antigravity", "model": "gemini-4-neon", "rank": 1},
+            {"service": "codex", "provider": "codex", "model": "gpt-6.2-luna", "rank": 6},
+        ],
+        snapshot=snap_mix,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_mix.target_host == "bigmac"
+    assert hp_mix.selected_service == "antigravity-neon"
+    assert "rank_tradeoff_exceeded_fallback_local" in hp_mix.host_reason
+
+
 
 
 
