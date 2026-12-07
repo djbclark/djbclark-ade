@@ -1008,7 +1008,7 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     reg_rsa = intake.register_session(session_id="sess_rsa_rej1", lead_id=LEAD_UUID, sessions_file=rsa_sess_file, session_db=rsa_sdb)
     rsa_script = (
         "const crypto = require('node:crypto');"
-        "const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });"
+        "const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 512 });"
         "console.log(JSON.stringify({"
         "  pub: publicKey.export({ type: 'spki', format: 'pem' }).toString(),"
         "  priv: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()"
@@ -1017,6 +1017,8 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     rsa_kp = json.loads(subprocess.check_output([node_bin, "-e", rsa_script], text=True))
     rsa_pop = intake.build_pop_signing_input("sess_rsa_rej1", reg_rsa["challenge"], rsa_kp["pub"])
     rsa_sig = _sign_pop(rsa_kp["priv"], rsa_pop)
+    assert len(rsa_sig) == 86
+    assert intake._verify_ed25519_pop(rsa_kp["pub"], rsa_pop, rsa_sig) is None
     with pytest.raises(intake.CloudIntakeError, match="proof-of-possession"):
         intake.handle_hello(
             json.dumps({
