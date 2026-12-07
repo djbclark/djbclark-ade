@@ -659,7 +659,7 @@ def _write_sign_audit_jsonl(path: Path, rows: list[dict]) -> Path:
 
 
 def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_contract(w, capsys):
-    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
     _write_unacked_meta(
         meta,
         [
@@ -683,7 +683,7 @@ def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_cont
 
 
 def test_cloud_inbox_dry_run_creates_zero_temp_or_source_files(w, capsys, monkeypatch):
-    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
     _write_unacked_meta(
         meta,
         [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
@@ -714,10 +714,10 @@ def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
 
     # 2. Valid projection PLUS dirty marker -> unreadable (exit 3), never silently stale.
     _write_unacked_meta(
-        inbox_dir / "inbox.unacked-meta.json",
+        inbox_dir / "inbox.db.unacked-meta.json",
         [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
     )
-    (inbox_dir / "inbox.unacked-meta.dirty").write_text("dirty\n", encoding="utf-8")
+    (inbox_dir / "inbox.db.unacked-meta.dirty").write_text("dirty\n", encoding="utf-8")
     assert w.run("--json", "--dry-run") == 3
     p2 = json.loads(capsys.readouterr().out)
     srcs2 = {s["name"]: s for s in p2["sources"]}
@@ -725,9 +725,9 @@ def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
     assert "projection stale" in srcs2["cloud-inbox"]["detail"]
 
     # 3. Clearing dirty marker with producer truncated=True surfaces producer truncation in text & JSON.
-    (inbox_dir / "inbox.unacked-meta.dirty").unlink()
+    (inbox_dir / "inbox.db.unacked-meta.dirty").unlink()
     _write_unacked_meta(
-        inbox_dir / "inbox.unacked-meta.json",
+        inbox_dir / "inbox.db.unacked-meta.json",
         [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
         truncated=True,
     )
@@ -738,7 +738,7 @@ def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
 
 def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and_text(w, capsys, monkeypatch):
     monkeypatch.setattr(se, "CLOUD_INBOX_MAX_ITEMS", 3)
-    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
     entries: list[dict] = []
     # Flood of newer (<2h), malformed 24-char uppercase IDs, unknown transports, and nonnumeric timestamps:
     # none of these may displace valid eligible rows before the cap!
@@ -883,7 +883,7 @@ def test_cloud_meta_and_audit_sources_refuse_symlink_and_corrupt_files(w, capsys
         w.home / "outside.json",
         [{"inbox_id": "a1b2c3d4e5f60718293a4b5c", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
     )
-    link = w.ade / "cloud-inbox/inbox.unacked-meta.json"
+    link = w.ade / "cloud-inbox/inbox.db.unacked-meta.json"
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(real)
     corrupt_audit = w.ade / "sign-audit/verify.jsonl"

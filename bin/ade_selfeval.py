@@ -267,8 +267,8 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
     present without a projection -> `unreadable`, exit 3), validates producer-contract fields and age bounds
     before the 5,000-row cap, and surfaces producer or consumer truncation in `SourceStatus.detail`."""
     inbox_dir = home / ".local/state/djbclark-ade/cloud-inbox"
-    meta_path = inbox_dir / "inbox.unacked-meta.json"
-    dirty_path = inbox_dir / "inbox.unacked-meta.dirty"
+    meta_path = inbox_dir / "inbox.db.unacked-meta.json"
+    dirty_path = inbox_dir / "inbox.db.unacked-meta.dirty"
     db_path = inbox_dir / "inbox.db"
     st = SourceStatus("cloud-inbox", str(meta_path))
     statuses.append(st)
