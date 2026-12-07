@@ -228,9 +228,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
    permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
    and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).
-   For completion notices, use both proofs: queue `ack <sender id> <msg-id>` once the worker is idle,
-   and atomically write `<done>.ack`. The worker ends its turn immediately after submitting its notice,
-   and the unique message ID allows deduplication.
+   For completion notices (operator ruling 2026-11-12), verify dual routes. Queue the prompt `ack <sender id> <msg-id>`
+   once the worker is idle, and persist the atomic `<done>.ack` disk artifact. The worker ends its turn immediately
+   after submitting its notice. The unique message ID allows deduplication.
    A local Claude Code session outside Paseo is reached with `ListAgents` + `SendMessage` (docs/orchestration-practices.md
    5a item 6, 2026-11-14). Address a lead by its current id (its takeover message, the succession ledger followed from the
    last id you knew, never its newest file, or the last `LEAD <id> took over` line of a run log it named) and send only after `paseo agent inspect <id> --json` reads
