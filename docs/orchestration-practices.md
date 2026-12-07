@@ -275,9 +275,10 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 12. **Recovering Antigravity sessions hung in `ask_question` (`"2 then 1"` ruling, 2026-11-23).** On Paseo builds without ACP
     `elicitationForms` (build 1), Antigravity's `ask_question` can hang indefinitely in `Status=running` with
     `PendingPermissions=[]`, blocking queued `paseo send` delivery (Paseo fork build 2+ `v0.17.3` with ACP `elicitationForms`
-    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Use the `bin/ade-unstick-ask` dry run to verify the
-    stall. A local steer must qualify under [the control policy](messaging-architecture.md#eligible-local-control). The
-    `--apply` command can stop the agent, so obtain explicit operator authorization for that fallback before invoking it.
+    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Verify the stall with
+    `bin/ade-unstick-ask --check --only-agent UUID`. A local steer must qualify under
+    [the control policy](messaging-architecture.md#eligible-local-control). Use the same verified UUID with
+    `bin/ade-unstick-ask --apply --only-agent UUID` after obtaining explicit operator authorization for the stop fallback.
     The tool preserves the operator's `"2 then 1"` order: steer, wait `--steer-wait` seconds, recheck the stall, then stop
     only if steer did not unblock the turn.
 13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or

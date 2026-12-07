@@ -1886,7 +1886,7 @@ def test_watch_step4_and_howto_pin_each_send_gate_with_its_condition():
     assert "only when a fresh `paseo agent inspect ID --json` reads `Status == \"idle\"`, `Archived: false` and `PendingPermissions == []`" in item1
     assert "Never ask it to stop its current step." in item1
     rules = s4[s4.index("**Send rules"):s4.index("1. **Steer future")]
-    assert '`Status == "idle"`, `Archived: false` and `PendingPermissions == []`' in rules
+    assert 'must show\n`Status == "idle"`, `Archived: false` and `PendingPermissions == []`' in rules
     assert "List ineligible agents for the operator" in rules
     assert "and none while an earlier one is unacked and under 6 hours old" in s4
     assert "(observe first; `--apply` only from the watcher's own top-level session, never from a sub-agent)" in s4
