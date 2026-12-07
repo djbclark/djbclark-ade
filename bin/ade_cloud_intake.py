@@ -189,6 +189,7 @@ def _verify_ed25519_pop(public_key_pem: str, payload_bytes: bytes, sig_b64u: str
     proc = subprocess.run(
         [node_bin, "-e", script],
         input=req_json,
+        env={"PATH": "/usr/bin:/bin", "NO_COLOR": "1"},
         capture_output=True,
         text=True,
         timeout=15,
@@ -320,22 +321,38 @@ def build_constant_wake_message(inbox_id: str) -> str:
     )
 
 
+def _sanitized_paseo_env() -> dict[str, str]:
+    """Return child env stripped of private signing keys and NATS seeds."""
+    out_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if (
+            k in ("ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE")
+            or k.startswith("ADE_NATS_CLOUD_")
+            or k.endswith(("_PRIVATE_KEY", "_SIGNING_SEED"))
+        ):
+            continue
+        out_env[k] = v
+    return out_env
+
+
 def _default_paseo_status(lead_id: str) -> dict[str, Any]:
     proc = subprocess.run(
-        ["paseo", "status", lead_id, "--json"],
+        ["paseo", "agent", "inspect", lead_id, "--json"],
+        env=_sanitized_paseo_env(),
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
     )
     if proc.returncode != 0:
-        raise CloudIntakeError(f"paseo status failed (exit {proc.returncode})")
+        raise CloudIntakeError(f"paseo agent inspect failed (exit {proc.returncode})")
     return json.loads(proc.stdout)
 
 
 def _default_paseo_send(lead_id: str, message: str) -> tuple[bool, str]:
     proc = subprocess.run(
         ["paseo", "send", "--no-wait", lead_id, message],
+        env=_sanitized_paseo_env(),
         capture_output=True,
         text=True,
         timeout=15,
@@ -362,11 +379,14 @@ def maybe_wake_lead(
     except Exception as exc:  # noqa: BLE001
         return {"woke": False, "reason": f"status_unavailable: {exc}"}
 
+    if not isinstance(snap, dict):
+        return {"woke": False, "reason": "status_malformed"}
     inner = snap.get("snapshot") if isinstance(snap.get("snapshot"), dict) else snap
-    state = str(inner.get("status") or snap.get("status") or "").lower()
-    archived_at = inner.get("archivedAt")
-    pending = inner.get("pendingPermissions")
-    if archived_at is not None:
+    state = str(inner.get("status") or inner.get("Status") or snap.get("status") or snap.get("Status") or "").lower()
+    archived_flag = inner.get("archived") if "archived" in inner else inner.get("Archived")
+    archived_at = inner.get("archivedAt") if "archivedAt" in inner else inner.get("ArchivedAt")
+    pending = inner.get("pendingPermissions") if "pendingPermissions" in inner else inner.get("PendingPermissions")
+    if archived_flag is True or archived_at is not None:
         return {"woke": False, "reason": "lead_archived"}
     if state != "idle":
         return {"woke": False, "reason": f"lead_not_idle:{state or 'unknown'}"}
