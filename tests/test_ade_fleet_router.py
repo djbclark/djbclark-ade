@@ -436,4 +436,50 @@ def test_multi_slice_wave_spreads_across_hosts_respecting_max_agents(monkeypatch
     assert targets[2] == "bigmac"
 
 
+def test_concrete_model_catalog_gate_and_tradeoff_without_tier2() -> None:
+    """Concrete model IDs are checked against provider_catalogs, and max_host_rank_tradeoff still
+    protects primary quality even when no Tier-2 host is eligible."""
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    # vps-hub catalog lacks gemini-5-neon; bigmac has it.
+    snap["beacons"]["vps-hub"]["provider_catalogs"] = {"antigravity": {"models": ["gemini-4-carbon"]}}
+    snap["beacons"]["bigmac"]["provider_catalogs"] = {"antigravity": {"models": ["gemini-5-neon"]}}
+    snap["beacons"]["mac"]["providers_available"] = ["codex"]
+
+    cands_concrete = [
+        {"service": "antigravity-neon", "provider": "antigravity", "model": "gemini-5-neon", "rank": 1},
+    ]
+    hp_c = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands_concrete,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_c.target_host == "bigmac"
+
+    # Now make bigmac (Tier 2) ineligible too, and offer a low-ranked rank-5 Tier-1 alternative (> tradeoff=2):
+    # router MUST fall back to primary on local host rather than silently downgrading by 4 ranks!
+    snap["beacons"]["bigmac"]["admit_workers_ok"] = False
+    cands_drop = [
+        {"service": "antigravity-neon", "provider": "antigravity", "model": "gemini-5-neon", "rank": 1},
+        {"service": "codex", "provider": "codex", "model": "gpt-6.2-luna", "rank": 5},
+    ]
+    hp_drop = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands_drop,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_drop.target_host == "bigmac"
+    assert hp_drop.selected_service == "antigravity-neon"
+    assert "rank_tradeoff_exceeded_fallback_local" in hp_drop.host_reason
+
+
+
 

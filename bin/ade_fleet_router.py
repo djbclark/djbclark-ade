@@ -19,6 +19,7 @@ import json
 import math
 import os
 import platform
+import re
 import shlex
 import socket
 import subprocess
@@ -325,6 +326,32 @@ def _capacity_score(
     return round(free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + (0.5 if warm_repo else 0.0), 4)
 
 
+_CLAUDE_CLI_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable"})
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|max|xhigh)$", re.IGNORECASE)
+
+
+def _catalog_matches_model(models: list[Any], model_spec: str) -> bool:
+    tok = model_spec.split()[0].strip()
+    if not tok or tok.lower() in _CLAUDE_CLI_ALIASES:
+        return True
+    bare_tok = tok.split("/")[-1]
+    stripped_tok = _EFFORT_SUFFIX_RE.sub("", bare_tok)
+    if "*" in tok or "?" in tok:
+        # Match version-only wildcards (* = dotted digits, ? = single digit) per bin/model_family.py.
+        pat_str = "^" + re.escape(bare_tok).replace(r"\*", r"[0-9]+(?:\.[0-9]+)*").replace(r"\?", r"[0-9]") + "$"
+        pat = re.compile(pat_str)
+        return any(
+            pat.match(str(m)) is not None or pat.match(str(m).split("/")[-1]) is not None
+            for m in models
+        )
+    for m in models:
+        ms = str(m)
+        ms_bare = ms.split("/")[-1]
+        if ms == tok or ms_bare == bare_tok or (stripped_tok and ms_bare == stripped_tok):
+            return True
+    return False
+
+
 def host_supports_provider(
     beacon: dict[str, Any],
     provider: str,
@@ -346,10 +373,9 @@ def host_supports_provider(
         if isinstance(cats, dict) and isinstance(cats.get(provider), dict):
             models = cats[provider].get("models")
             if isinstance(models, list) and models:
-                import fnmatch  # noqa: PLC0415
-                fam = model_family.split()[0]
-                if "*" in fam and not any(fnmatch.fnmatchcase(str(m), fam) or fnmatch.fnmatchcase(str(m).split("/")[-1], fam) for m in models):
-                    return False, f"model_family_unavailable:{provider}/{fam}"
+                if not _catalog_matches_model(models, model_family):
+                    tok = model_family.split()[0].strip()
+                    return False, f"model_unavailable:{provider}/{tok}"
     return True, "ok"
 
 
@@ -610,21 +636,37 @@ def select_host_for_slice(
 
     best_t1 = tier1_pairs[0] if tier1_pairs else None
     best_t2 = tier2_pairs[0] if tier2_pairs else None
+    primary_cand = ranked_candidates[0]
+    primary_rank = _safe_int(primary_cand.get("rank"), 999)
+    if primary_rank is None:
+        primary_rank = 999
 
     if best_t1 is not None:
         t1_ord, t1_rank, neg_cap, cand, hcfg = best_t1
-        if t1_ord > 0 and best_t2 is not None and kind in RANK_BOUNDED_KINDS:
-            _t2_ord, t2_rank, _t2_neg_cap, t2_cand, t2_hcfg = best_t2
-            if (t1_rank - t2_rank) > max_tradeoff:
+        if t1_ord > 0 and kind in RANK_BOUNDED_KINDS:
+            baseline_rank = best_t2[1] if best_t2 is not None else primary_rank
+            if (t1_rank - baseline_rank) > max_tradeoff:
+                if best_t2 is not None:
+                    _t2_ord, t2_rank, _t2_neg_cap, t2_cand, t2_hcfg = best_t2
+                    return HostPlacement(
+                        target_host=t2_hcfg["name"],
+                        target_server_id=t2_hcfg.get("server_id"),
+                        is_remote=t2_hcfg["name"] != chost,
+                        host_tier="interactive",
+                        host_reason=f"rank_tradeoff_exceeded(t1_r{t1_rank}-t2_r{t2_rank}>{max_tradeoff})",
+                        host_candidates_rejected=rejected,
+                        selected_service=t2_cand.get("service"),
+                        selected_model=t2_cand.get("model"),
+                    )
                 return HostPlacement(
-                    target_host=t2_hcfg["name"],
-                    target_server_id=t2_hcfg.get("server_id"),
-                    is_remote=t2_hcfg["name"] != chost,
-                    host_tier="interactive",
-                    host_reason=f"rank_tradeoff_exceeded(t1_r{t1_rank}-t2_r{t2_rank}>{max_tradeoff})",
+                    target_host=chost,
+                    target_server_id=local_srv,
+                    is_remote=False,
+                    host_tier="local",
+                    host_reason=f"rank_tradeoff_exceeded_fallback_local(t1_r{t1_rank}-p_r{primary_rank}>{max_tradeoff})",
                     host_candidates_rejected=rejected,
-                    selected_service=t2_cand.get("service"),
-                    selected_model=t2_cand.get("model"),
+                    selected_service=primary_cand.get("service"),
+                    selected_model=primary_cand.get("model"),
                 )
         return HostPlacement(
             target_host=hcfg["name"],
