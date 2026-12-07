@@ -271,7 +271,14 @@ def test_shipped_registry_is_valid():
         assert by_id[pid]["status"] == "carried"
         assert "hold" not in by_id[pid]
     assert by_id["worktree-setup-sharp-global-libvips"]["commit"] == "b21068d965e144963e54ac9ab617c4e504887a2a"
-    assert by_id["paseo-shift-drag-copy"]["expected_head"] == "637d432a6cd9b417da943e472de6454e3ef28db1"
+    shift_base = by_id["paseo-shift-drag-copy-base"]
+    shift_followups = by_id["paseo-shift-drag-copy"]
+    assert shift_base["commit"] == "1dab838eefbff68959bddb1665cfefd99e23d296"
+    assert shift_base["status"] == "carried"
+    assert shift_base["targets"] == shift_followups["targets"]
+    assert shift_base["order"] < shift_followups["order"]
+    assert shift_followups["expected_head"] == "637d432a6cd9b417da943e472de6454e3ef28db1"
+    assert shift_followups["exclude"] == ["2085870963f8de732d7233ad0b42034b18d9142e"]
     ask = by_id["paseo-pi-ask-user-question-scope"]
     assert ask["branch"] == "fix/pi-ask-question-scope-6640"
     assert ask["expected_head"] == "d565c67bc5bbada240f043fd3391a776a083dba8"

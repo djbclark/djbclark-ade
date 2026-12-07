@@ -60,11 +60,24 @@ order = 20
 notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2'"
 
 [[pick]]
+id = "paseo-shift-drag-copy-base"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "1dab838eefbff68959bddb1665cfefd99e23d296"
+intent = "install the Shift-drag copy controller"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+order = 24
+notes = "The fork 12 restoration records this original source SHA. The maintained Shift-drag branch rebased it as 208587096 with equivalent behavior and changed patch context."
+
+[[pick]]
 id = "paseo-shift-drag-copy"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "feat/shift-drag-copy"
 expected_head = "637d432a6cd9b417da943e472de6454e3ef28db1"
+exclude = ["2085870963f8de732d7233ad0b42034b18d9142e"]
 intent = "Shift-drag copy"
 target = "desktop-build-12"
 status = "carried"
@@ -117,13 +130,13 @@ component = "paseo"
 repo = "frdminc/paseo"
 branch = "fix/pi-ask-question-scope-6640"
 expected_head = "d565c67bc5bbada240f043fd3391a776a083dba8"
-intent = "Pi ask_user_question: one card per tool call, concurrent calls never answer each other (getpaseo/paseo#6640)"
+intent = "Pi ask_user_question tracks cards and answers by tool call (getpaseo/paseo#6640)"
 target = "desktop-build-12"
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/issues/6640"
 trial_required = false
 order = 40
-notes = "carried until upstream fixes #6640. Landed in build 2 and then lapsed from fork 10 on, because landed:N is history to apply. Commits: 16222ab1f (upstream PR #6643 by tycebot, rebased over #11814) and d565c67bc (concurrent dialog attribution). On release/fork12-v0.20.0 f02f80f1a both pass build:server, typecheck, lint and 208 focused tests (2026-12-07)."
+notes = "carried until upstream fixes #6640. Landed in build 2 and then lapsed from fork 10 on, because landed:N is history to apply. Commits: 16222ab1f (upstream PR #6643 by tycebot, rebased over #11814) and d565c67bc (full title matching with FIFO for identical dialogs, assuming Pi raises them in call order). On release/fork12-v0.20.0 f02f80f1a both pass build:server, typecheck, lint and 208 focused tests (2026-12-07)."
 
 [[pick]]
 id = "worktree-setup-sharp-global-libvips"
