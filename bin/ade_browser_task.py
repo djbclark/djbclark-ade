@@ -544,7 +544,7 @@ def _scan_transport_grammar(text: str) -> tuple[list[str], bool, bool, bool]:
             continue
         if blocks and raw.strip():
             saw_trailing = True
-        if html_end is None and details_depth == 0:
+        if html_end is None:
             m = _TOP_OPEN_FENCE.match(raw)
             if m:
                 delim = m.group(1)

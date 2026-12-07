@@ -682,7 +682,39 @@ def test_browser_task_framing_tracks_nested_details_and_closed_html_comments():
     assert abt._has_unclosed_html_block("<details>\n<details>\nSafe task\n</details>\n") is True
     # Balanced nested <details> is allowed.
     assert abt._has_unclosed_html_block("<details>\n<details>\nSafe\n</details>\n</details>\n") is False
-    # A lone fence-looking line inside a closed HTML comment is ignored consistently by both checks.
+    # A lone fence-looking line inside a closed HTML comment is ignored consistently by both checks (top-level & inside <details>).
     comment_with_fence = "<!--\n```\n-->\nSafe task\n"
     assert abt._has_unclosed_code_fence(comment_with_fence) is False
     assert abt._has_unclosed_html_block(comment_with_fence) is False
+    nested_comment_with_fence = "<details><summary>info</summary>\n<!--\n```\n-->\n</details>\n"
+    assert abt._has_unclosed_code_fence(nested_comment_with_fence) is False
+    assert abt._has_unclosed_html_block(nested_comment_with_fence) is False
+    # An unclosed Markdown fence after a blank line inside <details> MUST be refused (GFM resumes Markdown inside <details>).
+    unclosed_in_details = (
+        "<details><summary>notes</summary>\n\n"
+        "```\n"
+        "unclosed code\n"
+        "</details>\n"
+    )
+    assert abt._has_unclosed_code_fence(unclosed_in_details) is True
+    assert abt._has_unclosed_html_block(unclosed_in_details) is True
+    with pytest.raises(abt.BrowserTaskError, match="unclosed"):
+        abt._extract_unique_signed_envelope(
+            unclosed_in_details + "\n```ade-signed-message-v1\n{\"sig\":\"x\"}\n```\n"
+        )
+    # A balanced Markdown fence inside <details> (even containing literal </details>) does not break framing.
+    balanced_in_details = (
+        "<details><summary>outer</summary>\n"
+        "<details><summary>inner</summary>\n\n"
+        "```html\n"
+        "</details>\n"
+        "```\n\n"
+        "</details>\n"
+        "</details>\n"
+    )
+    assert abt._has_unclosed_code_fence(balanced_in_details) is False
+    assert abt._has_unclosed_html_block(balanced_in_details) is False
+    extracted = abt._extract_unique_signed_envelope(
+        balanced_in_details + "\n```ade-signed-message-v1\n{\"sig\":\"ok\"}\n```\n"
+    )
+    assert extracted == '{"sig":"ok"}'
