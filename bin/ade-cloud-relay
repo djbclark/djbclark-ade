@@ -159,13 +159,17 @@ def fail(code: int, msg: str, **extra) -> int:
 
 def _sanitized_child_env(extra_drop=()) -> dict[str, str]:
     """Return an explicit child environment stripped of private signing keys and NATS seeds."""
-    drop = {"ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
+    drop = {"ADE_SIGN_PRIVATE_KEY_PEM", "ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
     for name in extra_drop:
         if isinstance(name, str) and name:
             drop.add(name)
     out_env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if k in drop or k.startswith("ADE_NATS_CLOUD_") or k.endswith(("_PRIVATE_KEY", "_SIGNING_SEED")):
+        if (
+            k in drop
+            or k.startswith("ADE_NATS_CLOUD_")
+            or k.endswith(("_PRIVATE_KEY", "_PRIVATE_KEY_PEM", "_SIGNING_SEED"))
+        ):
             continue
         out_env[k] = v
     return out_env
@@ -183,9 +187,14 @@ def run_gh(args, cwd=None, *, drop_env=()):
     )
 
 
-def origin_repo(cwd: Path):
-    r = subprocess.run(["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
-                       capture_output=True, text=True, check=False)
+def origin_repo(cwd: Path, *, drop_env=()):
+    r = subprocess.run(
+        ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
+        env=_sanitized_child_env(drop_env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     m = ORIGIN_REPO.search(r.stdout.strip())
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
@@ -230,15 +239,32 @@ def build_comment(sender: str, msg_id: str, body: str, *, signed_envelope_json: 
     return f"{base}\n{fence}{SIGNED_FENCE_TAG}\n{signed_envelope_json}\n{fence}\n"
 
 
-def extract_signed_envelope(comment_body: str) -> str:
-    """Extract the unique strict top-level fenced ade-signed-message-v1 block from a comment, failing closed.
+def _parse_json_no_dupes(raw: str) -> object:
+    """Decode JSON while rejecting duplicate object keys."""
+    def _reject_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+    return json.loads(raw, object_pairs_hook=_reject_dupes)
 
-    Only CommonMark top-level fences (0..3 leading spaces, no list-item prefixes, no HTML stripping) are
-    recognized. Any unclosed code fence at EOF fails closed so an outer Markdown block cannot absorb or
-    disguise a signed envelope.
+
+def extract_signed_envelope(comment_body: str) -> str:
+    """Extract the unique trailing top-level ade-signed-message-v1 block under an explicit transport grammar.
+
+    Transport grammar (fail closed, not a full GFM parser):
+    - Walks top-level fenced code blocks (0..3 leading spaces, backtick or tilde >= 3 chars, no list prefixes)
+      and outside-fence HTML comment/<pre>/<details> spans (HTML syntax inside a closed code fence is ignored).
+    - Rejects any fence or HTML comment/<pre>/<details> span left open at EOF.
+    - Requires exactly one non-empty `ade-signed-message-v1` block and requires it to be the final non-blank
+      element of the comment.
     """
     blocks: list[str] = []
     fence = None  # (char, length, is_target, lines)
+    html_end = None
+    saw_trailing_after_target = False
     for raw in comment_body.splitlines():
         if fence is not None:
             m = TOP_CLOSE_FENCE.match(raw)
@@ -250,6 +276,11 @@ def extract_signed_envelope(comment_body: str) -> str:
             if fence[2]:
                 fence[3].append(raw)
             continue
+        if blocks and raw.strip():
+            saw_trailing_after_target = True
+        if html_end is not None:
+            _, html_end = _strip_html(raw, html_end)
+            continue
         m = TOP_OPEN_FENCE.match(raw)
         if m:
             delim = m.group(1)
@@ -258,24 +289,46 @@ def extract_signed_envelope(comment_body: str) -> str:
                 continue
             is_target = info == SIGNED_FENCE_TAG
             fence = (delim[0], len(delim), is_target, [])
+            continue
+        _, html_end = _strip_html(raw, None)
     if fence is not None:
         if fence[2]:
             raise ValueError(f"unclosed {SIGNED_FENCE_TAG} fence in comment")
         raise ValueError("unclosed code fence in comment")
+    if html_end is not None:
+        raise ValueError("unclosed HTML comment, <pre>, or <details> block in comment")
     if len(blocks) == 0:
         raise ValueError(f"no {SIGNED_FENCE_TAG} block found in comment")
     if len(blocks) > 1:
         raise ValueError(f"multiple {SIGNED_FENCE_TAG} blocks found in comment (ambiguous)")
+    if saw_trailing_after_target:
+        raise ValueError(f"trailing content after {SIGNED_FENCE_TAG} block is not permitted")
     if not blocks[0]:
         raise ValueError(f"empty {SIGNED_FENCE_TAG} block in comment")
     return blocks[0]
 
 
 def _has_unclosed_html(text: str) -> bool:
-    """Return True if text leaves an HTML comment, <pre>, or <details> span open at EOF."""
+    """Return True if text leaves an outside-fence HTML comment, <pre>, or <details> span open at EOF."""
+    fence = None
     html_end = None
-    for line in text.splitlines():
-        _, html_end = _strip_html(line, html_end)
+    for raw in text.splitlines():
+        if fence is not None:
+            m = TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if html_end is not None:
+            _, html_end = _strip_html(raw, html_end)
+            continue
+        m = TOP_OPEN_FENCE.match(raw)
+        if m:
+            delim = m.group(1)
+            info = m.group(2).strip()
+            if not (delim[0] == "`" and "`" in info):
+                fence = (delim[0], len(delim))
+                continue
+        _, html_end = _strip_html(raw, None)
     return html_end is not None
 
 
@@ -318,7 +371,8 @@ def cmd_send(a) -> int:
     sender = a.sender or os.environ.get("PASEO_AGENT_ID", "")
     if not SENDER_RE.match(sender):
         return fail(EXIT_USAGE, "no valid sender: pass --from AGENT_ID or run with PASEO_AGENT_ID set")
-    repo = a.repo or origin_repo(Path.cwd())
+    drop_env = (a.sign_key_env,) if getattr(a, "sign_key_env", None) else ()
+    repo = a.repo or origin_repo(Path.cwd(), drop_env=drop_env)
     if not repo or not REPO_RE.match(repo):
         return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
     if repo.split("/")[0].lower() not in allowed_owners():
@@ -708,7 +762,8 @@ def cmd_verify_comment(a) -> int:
     comment_meta: dict[str, object] = {}
 
     if has_live:
-        repo = a.repo or origin_repo(Path.cwd())
+        drop_env = (a.sign_key_env,) if getattr(a, "sign_key_env", None) else ()
+        repo = a.repo or origin_repo(Path.cwd(), drop_env=drop_env)
         if not repo or not REPO_RE.match(repo):
             return fail(EXIT_USAGE, "no repo: pass --repo OWNER/REPO or run inside a checkout with a GitHub origin")
         if repo.split("/")[0].lower() not in allowed_owners():
@@ -771,7 +826,7 @@ def cmd_verify_comment(a) -> int:
     if not hdr_match:
         return fail(EXIT_USAGE, "comment missing required leading ade-relay:v1 header")
     try:
-        hdr_obj = json.loads(hdr_match.group(1))
+        hdr_obj = _parse_json_no_dupes(hdr_match.group(1))
     except ValueError:
         return fail(EXIT_USAGE, "comment carries malformed ade-relay:v1 header")
     if (

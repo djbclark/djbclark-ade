@@ -402,8 +402,10 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
     (3) **Agent reachable only through GitHub** (a cloud session with no Paseo id and no `ListAgents` row, working on a PR or
     issue): `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a message id and the exact reply it
-    wants (add `--signed --to ID --sign-key-id KEY_ID` to embed a strict top-level `ade-signed-message-v1` item-24 Ed25519
-    envelope bound to `(repo, kind, number, msg_id, header)` while scrubbing signing key env vars from the `gh` child process),
+    wants (add `--signed --to ID --sign-key-id KEY_ID` to embed a trailing top-level `ade-signed-message-v1` item-24 Ed25519
+    envelope under an explicit transport framing grammar — rejecting unclosed fences, outside-fence HTML blocks, trailing
+    content, and duplicate header keys — bound to `(repo, kind, number, msg_id, header)` while scrubbing signing-key env vars
+    including `ADE_SIGN_PRIVATE_KEY_PEM` from `gh` and `git` child processes),
     and `bin/ade-cloud-relay wait-ack --msg-id ID` (run it in the background: it polls at 60 s or more, 30 min by
     default) waits for a comment with the line `ack <sender> <msg-id>` (exit 0 ack, 2 refused, 3 gh failed, 4 timeout).
     To verify a signed relay comment, run `bin/ade-cloud-relay verify-comment --expected-to ID` with either `--comment-id ID`

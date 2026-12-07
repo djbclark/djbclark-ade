@@ -448,13 +448,17 @@ def validate_role(value: str, *, kind: str) -> str:
 
 def _sanitized_child_env(extra_drop: tuple[str, ...] = ()) -> dict[str, str]:
     """Return an explicit child environment stripped of private signing keys and NATS seeds."""
-    drop = {"ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
+    drop = {"ADE_SIGN_PRIVATE_KEY_PEM", "ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
     for name in extra_drop:
         if isinstance(name, str) and name:
             drop.add(name)
     out_env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if k in drop or k.startswith("ADE_NATS_CLOUD_") or k.endswith(("_PRIVATE_KEY", "_SIGNING_SEED")):
+        if (
+            k in drop
+            or k.startswith("ADE_NATS_CLOUD_")
+            or k.endswith(("_PRIVATE_KEY", "_PRIVATE_KEY_PEM", "_SIGNING_SEED"))
+        ):
             continue
         out_env[k] = v
     return out_env
@@ -533,9 +537,11 @@ def _has_unclosed_code_fence(text: str) -> bool:
 
 
 def _extract_unique_signed_envelope(text: str) -> str:
-    """Strict CommonMark top-level fence extractor verifying unambiguous signed-envelope framing."""
+    """Explicit transport-grammar extractor verifying a unique trailing top-level signed envelope block."""
     blocks: list[str] = []
     fence: tuple[str, int, bool, list[str]] | None = None
+    html_end = None
+    saw_trailing = False
     for raw in text.splitlines():
         if fence is not None:
             m = _TOP_CLOSE_FENCE.match(raw)
@@ -547,6 +553,26 @@ def _extract_unique_signed_envelope(text: str) -> str:
             if fence[2]:
                 fence[3].append(raw)
             continue
+        if blocks and raw.strip():
+            saw_trailing = True
+        if html_end is not None:
+            s = raw
+            m = html_end.search(s)
+            if m:
+                s = s[m.end():]
+                html_end = None
+                while True:
+                    m2 = _HTML_OPEN.search(s)
+                    if not m2:
+                        break
+                    html_end = _HTML_CLOSE[m2.group(0).lower()]
+                    s = s[m2.end():]
+                    m3 = html_end.search(s)
+                    if not m3:
+                        break
+                    s = s[m3.end():]
+                    html_end = None
+            continue
         m = _TOP_OPEN_FENCE.match(raw)
         if m:
             delim = m.group(1)
@@ -554,17 +580,47 @@ def _extract_unique_signed_envelope(text: str) -> str:
             if delim[0] == "`" and "`" in info:
                 continue
             fence = (delim[0], len(delim), info == SIGNED_FENCE_TAG, [])
+            continue
+        s = raw
+        while True:
+            m2 = _HTML_OPEN.search(s)
+            if not m2:
+                break
+            html_end = _HTML_CLOSE[m2.group(0).lower()]
+            s = s[m2.end():]
+            m3 = html_end.search(s)
+            if not m3:
+                break
+            s = s[m3.end():]
+            html_end = None
     if fence is not None:
         raise BrowserTaskError("rendered prompt leaves a Markdown code fence unclosed before signed envelope")
-    if len(blocks) != 1 or not blocks[0]:
+    if html_end is not None:
+        raise BrowserTaskError("rendered prompt leaves an HTML comment, <pre>, or <details> block unclosed")
+    if len(blocks) != 1 or saw_trailing or not blocks[0]:
         raise BrowserTaskError("signed envelope framing check failed (missing or ambiguous envelope block)")
     return blocks[0]
 
 
 def _has_unclosed_html_block(text: str) -> bool:
+    """Return True if text leaves an outside-fence HTML comment, <pre>, or <details> block open at EOF."""
+    fence: tuple[str, int] | None = None
     end = None
-    for line in text.splitlines():
-        s = line
+    for raw in text.splitlines():
+        if fence is not None:
+            m = _TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if end is None:
+            m = _TOP_OPEN_FENCE.match(raw)
+            if m:
+                delim = m.group(1)
+                info = m.group(2).strip()
+                if not (delim[0] == "`" and "`" in info):
+                    fence = (delim[0], len(delim))
+                    continue
+        s = raw
         while True:
             if end is not None:
                 m = end.search(s)

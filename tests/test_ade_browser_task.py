@@ -612,22 +612,43 @@ def test_peer_link_signed_relay_roundtrip_and_refusals(tmp_path: Path) -> None:
             sign_static_keys=static_keys,
         )
 
-    # Real child peer-link subprocess MUST NOT inherit signing key environment variables.
+    # Real child peer-link subprocess MUST NOT inherit ADE_SIGN_PRIVATE_KEY_PEM (default) or custom --sign-key-env.
+    # Capture ONLY presence booleans for the synthetic test vars (never serialize full os.environ!).
     env_dump = tmp_path / "peer-link-env.json"
     fake_pl = tmp_path / "fake-peer-link"
     fake_pl.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os\n"
-        f"open({str(env_dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        "keys = ('ADE_SIGN_PRIVATE_KEY_PEM', 'ADE_SIGN_PRIVATE_KEY', 'BT_CUSTOM_SIGN_KEY')\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps({{k: (k in os.environ) for k in keys}}))\n"
         "print('sent')\n",
         encoding="utf-8",
     )
     fake_pl.chmod(0o755)
-    old_default = os.environ.get("ADE_SIGN_PRIVATE_KEY")
+    old_pem = os.environ.get("ADE_SIGN_PRIVATE_KEY_PEM")
     old_custom = os.environ.get("BT_CUSTOM_SIGN_KEY")
-    os.environ["ADE_SIGN_PRIVATE_KEY"] = kp["private_key_pem"]
-    os.environ["BT_CUSTOM_SIGN_KEY"] = kp["private_key_pem"]
+    os.environ["ADE_SIGN_PRIVATE_KEY_PEM"] = kp["private_key_pem"]
+    os.environ.pop("BT_CUSTOM_SIGN_KEY", None)
     try:
+        # 1) Default ADE_SIGN_PRIVATE_KEY_PEM signing (no sign_key_env)
+        res_def = abt.relay_task(
+            rendered,
+            dry_run=False,
+            via="peer-link",
+            peer_link=str(fake_pl),
+            peer_link_comm=str(comm),
+            signed=True,
+            sign_key_id="bt-sender-k1",
+            sign_static_keys=static_keys,
+        )
+        assert res_def.status == "sent"
+        assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+            "ADE_SIGN_PRIVATE_KEY_PEM": False,
+            "ADE_SIGN_PRIVATE_KEY": False,
+            "BT_CUSTOM_SIGN_KEY": False,
+        }
+        # 2) Custom sign_key_env signing
+        os.environ["BT_CUSTOM_SIGN_KEY"] = kp["private_key_pem"]
         res_env = abt.relay_task(
             rendered,
             dry_run=False,
@@ -639,16 +660,18 @@ def test_peer_link_signed_relay_roundtrip_and_refusals(tmp_path: Path) -> None:
             sign_key_env="BT_CUSTOM_SIGN_KEY",
             sign_static_keys=static_keys,
         )
+        assert res_env.status == "sent"
+        assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+            "ADE_SIGN_PRIVATE_KEY_PEM": False,
+            "ADE_SIGN_PRIVATE_KEY": False,
+            "BT_CUSTOM_SIGN_KEY": False,
+        }
     finally:
-        if old_default is None:
-            os.environ.pop("ADE_SIGN_PRIVATE_KEY", None)
+        if old_pem is None:
+            os.environ.pop("ADE_SIGN_PRIVATE_KEY_PEM", None)
         else:
-            os.environ["ADE_SIGN_PRIVATE_KEY"] = old_default
+            os.environ["ADE_SIGN_PRIVATE_KEY_PEM"] = old_pem
         if old_custom is None:
             os.environ.pop("BT_CUSTOM_SIGN_KEY", None)
         else:
             os.environ["BT_CUSTOM_SIGN_KEY"] = old_custom
-    assert res_env.status == "sent"
-    seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
-    assert "BT_CUSTOM_SIGN_KEY" not in seen_env
-    assert "ADE_SIGN_PRIVATE_KEY" not in seen_env

@@ -613,20 +613,55 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     )
     assert r_list.returncode == 2
 
-    # Child gh subprocess MUST NOT inherit ADE_SIGN_PRIVATE_KEY or custom --sign-key-env.
+    # Duplicate JSON keys in ade-relay:v1 header MUST be rejected fail-closed.
+    dup_hdr = tmp_path / "dup-hdr.md"
+    first_line, rest_lines = posted_text.split("\n", 1)
+    dup_first = first_line.replace('"signed":true', '"signed":false,"signed":true')
+    dup_hdr.write_text(dup_first + "\n" + rest_lines, encoding="utf-8")
+    r_dup = relay(
+        e, "verify-comment", "--comment-file", str(dup_hdr),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(tmp_path / "replay5b.db"),
+        "--audit-log", str(audit_log),
+    )
+    assert r_dup.returncode == 2
+    assert "malformed ade-relay:v1 header" in json.loads(r_dup.stdout)["error"]
+
+    # Child gh subprocess MUST NOT inherit ADE_SIGN_PRIVATE_KEY_PEM (default) or custom --sign-key-env.
+    # Capture ONLY presence booleans for the synthetic test vars (never serialize full os.environ!).
     env_dump = tmp_path / "gh-env.json"
     fake_gh_env = tmp_path / "gh-env-check"
     fake_gh_env.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        f"open({str(env_dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        "import json, os\n"
+        "keys = ('ADE_SIGN_PRIVATE_KEY_PEM', 'ADE_SIGN_PRIVATE_KEY', 'CUSTOM_SIGN_KEY_VAR')\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps({{k: (k in os.environ) for k in keys}}))\n"
         "print('https://github.com/djbclark/r/pull/42#issuecomment-999')\n"
     )
     fake_gh_env.chmod(0o755)
+    # 1) Default ADE_SIGN_PRIVATE_KEY_PEM env signing (no --sign-key-env flag)
+    e_def = dict(e)
+    e_def["ADE_REAL_GH"] = str(fake_gh_env)
+    e_def["ADE_SIGN_PRIVATE_KEY_PEM"] = kp["private_key_pem"]
+    r_def = relay(
+        e_def, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1",
+        "--sign-static-keys", str(static_keys),
+    )
+    assert r_def.returncode == 0, f"stdout={r_def.stdout} stderr={r_def.stderr}"
+    seen_def = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert seen_def == {"ADE_SIGN_PRIVATE_KEY_PEM": False, "ADE_SIGN_PRIVATE_KEY": False, "CUSTOM_SIGN_KEY_VAR": False}
+
+    # 2) Custom --sign-key-env signing
     e_key = dict(e)
     e_key["ADE_REAL_GH"] = str(fake_gh_env)
     e_key["CUSTOM_SIGN_KEY_VAR"] = kp["private_key_pem"]
-    e_key["ADE_SIGN_PRIVATE_KEY"] = kp["private_key_pem"]
+    e_key["ADE_SIGN_PRIVATE_KEY_PEM"] = kp["private_key_pem"]
     r_env = relay(
         e_key, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(msg), "--signed", "--to", "cloud-worker-1",
@@ -635,8 +670,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     )
     assert r_env.returncode == 0, f"stdout={r_env.stdout} stderr={r_env.stderr}"
     seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
-    assert "CUSTOM_SIGN_KEY_VAR" not in seen_env
-    assert "ADE_SIGN_PRIVATE_KEY" not in seen_env
+    assert seen_env == {"ADE_SIGN_PRIVATE_KEY_PEM": False, "ADE_SIGN_PRIVATE_KEY": False, "CUSTOM_SIGN_KEY_VAR": False}
 
     # Live mode authoritative single GraphQL fetch: accepts clean PR comment, refuses issue kind mismatch or untrusted edit history.
     gql_state = tmp_path / "gql-node.json"
