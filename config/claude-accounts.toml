@@ -12,5 +12,5 @@ id = "pro"                                   # short name for the CLI: ade-claud
 email = "djbclark@mit.edu"                   # the account that must be signed in there (aiuse `account` field)
 plan = "Pro $20"                             # display only
 config_dir = "~/.claude-accounts/pro"        # absolute after ~ expansion; the exact string exported as CLAUDE_CONFIG_DIR
-paseo_provider = "claude-pro"                # id under agents.providers in ~/.paseo/config.json
-label = "Claude (Pro, mit.edu)"
+paseo_provider = "claude-mit"                # id under agents.providers in ~/.paseo/config.json
+label = "Claude (MIT)"

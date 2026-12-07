@@ -6,6 +6,17 @@ reachable through which pool on this machine, which budget each spends, and rout
 effort × context window. The method is the `model-routing` skill (`skills/model-routing/SKILL.md`); this page is the
 record of what feeds it and why. Percentages drift constantly: re-probe, never trust a page for balances.
 
+**2026-12-06 operator ruling, Mythos replaces Fable on every verified Claude account:** the router's `claude` service (the
+default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`)
+instead of Fable 5.2: same model, no safeguard interventions, same price. `[model_tiers.vendor.claude].roles.frontier`, the
+service's `models.frontier` and `[dispatch].frontier_models` (`mythos` added next to `fable`) carry it. The `claude-mit` profile
+(`config/claude-accounts.toml`) is not verified, is not a routed service, and stays on Fable if anyone launches it by hand.
+That gmail login also has Cyber Verification on Opus 5.5 and Sonnet 5.5 (same model names, fewer refusals): **security work
+another agent refuses or trips on is routed to the `claude` service (`opus`/`sonnet`, `mythos` for frontier), not retried
+elsewhere.** Trade-off the operator accepted: Mythos use requires 30-day data retention by default (ZDR only for eligible Cyber
+Verification customers who already had it). Open pick, reversible: Mythos is assumed to bill the same `fable` sublimit
+(`pools.frontier`) and the `fable-wait` list; change `pool_family`/`label_has` once aiuse shows a Mythos window of its own.
+
 **2026-11-13 operator ruling, Fable short:** "If we are out of Fable use for a time period we should wait, not automatically
 degrade. If we already automatically degraded, we should make a list of stuff for Fable 5.2 to check on when it comes back,
 and we should have a timer to start up work 1 minute after the next time window starts." A claude `frontier` slice is Fable or
@@ -33,7 +44,7 @@ reports base/local source provenance. Explicit `load_policy(path)` and
 use one validated effective model-tier snapshot, refreshed by default reload;
 `MODEL_TIERS_TOML` isolates that domain and preserves its legacy default fallback.
 See [config precedence](config-migration.md).
-A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template);
+A2. `bin/route_agent.py plan --kinds …` applies them to the live quota and prints one `ade-worker-run --lead … --slice … --cwd … [--target-host HOST] -- --provider … --no-wait` line per slice (rd-01, 2026-11-14; `--lead` defaults to `$PASEO_AGENT_ID`; a missing input leaves `<lead>` / `<slice>` and fills `dispatch_warnings`; `route` still prints the bare `paseo run` template); fleet placement flags `--host auto|local|<name>`, `--local-only`, `--os any|macos|linux`, and `--require-cap CAP` select target hosts via `bin/ade_fleet_router.py` when `[fleet].enabled = true` (or when an explicit `--host <name>` canary override is passed; see [docs/fleet-load-distribution.md](fleet-load-distribution.md) §V.A);
 `route`, `show`, `services [--check-models]`, `calibrate`, `substrate` and `hermes-chain` are its other commands.
 A2.1. **Keeper quota reservation (2026-12-02, #1209).** `[routing.reserved_pools].keeper` names the keeper's quota
 pools. The shipped policy reserves `claude`, including services that share that pool. Use `route --role keeper`
@@ -104,11 +115,25 @@ B8a. **Repo scope for the cline pool (operator 2026-11-02; implemented 2026-11-2
 
 B8b. **Pi pool acceptance in `route`/`plan` (2026-11-22).** A `[[service]]` with `agent = "pi"` that has no row, or `accepted = false`, in `config/pi-pool-acceptance.toml` is no candidate of `route`, `plan` or `adjust` ([pi-defaults.md](pi-defaults.md) B4; before, only `bin/pi-default` read the file). An unreadable or malformed file leaves every Pi service unaccepted. `route_agent.load_pi_acceptance` is the one reader (`bin/ade-pi-pools` calls it).
 
-B8c. **Manual Pi access to Venice.ai and Reality Fabricator (2026-11-25).**
+B8c. **Manual Pi access to Venice.ai and Reality Fabricator (2026-11-25; Venice guard enforced 2026-12-07).**
 The `venice` and `rfab` rows are visible in policy as references for explicit
 operator selection. Both appear in `routing.never_route` and
 `dispatch.operator_gated`. The operator gate takes precedence over repository
-scope, model availability, quota and Pi pool acceptance. See [Pi services](pi-services.md#veniceai-and-reality-fabricator-manual-access-2026-11-25).
+scope, model availability, quota and Pi pool acceptance. Per the 2026-12-07
+operator ruling (`342df0b0` incident), **never launch or switch to Venice.ai
+(`pi/venice*/*` or `venice*`) without specific operator approval for Venice** —
+a generic `"override gates"` reply never authorizes Venice. **Exception:** Dann
+agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`, or a
+persisted/enrolled Dann role `ade.role`/`ade.coord.role`) may call Venice
+without operator approval. Enforced in code by `bin/ade_venice_guard.py` across
+`bin/ade-worker-run` (local only; remote `--target-host` non-Dann Venice
+refused), `bin/ade-paseo-guard` (`libexec/agent-bin/paseo` for `run`,
+`agent run|create|update`, and `schedule create|update`, failing closed),
+`bin/ade_self_session.py`, and `bin/paseo-set-model` (`ADE_ALLOW_VENICE=1` for
+one explicitly approved launch; `--env`/`-e` overrides for `ADE_ALLOW_VENICE`
+and `VENICE_API_KEY` are refused, and `ADE_ALLOW_VENICE` is unconditionally
+stripped before invoking real `paseo` or child helpers so it never leaks to
+spawned agents or daemons). See [Pi services](pi-services.md#veniceai-and-reality-fabricator-manual-access-2026-11-25).
 
 B9a. **Antigravity models and dated changes (updated 2026-11-30).** As of `agy` `1.5.20` (`paseo provider models antigravity --json`, read 2026-11-30), Antigravity lists Neon (`low`/`medium`/`high`/`xhigh`), Carbon (`low`/`medium`/`high`), Hydrogen (`low`/`medium`/`high`/`xhigh`), the three Orchestrator presets (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`), and non-Gemini Claude Opus 5.5 and Sonnet 5.5; direct `gemini-4-argon`, `gemini-3.8-flash`, and `gpt-oss-120b-medium` are gone on 2026-11-30. **Routing policy (`2026-11-30`):** only **Gemini 4 Neon** (`antigravity-neon`, B7) and **Gemini 4 Carbon** (`antigravity-carbon`, B7a, sharing `google:gemini` via `shares_pool`) are routed on Antigravity's Gemini pool; retired Argon (`antigravity-argon` removed), Hydrogen, Flash, and Orchestrator are excluded from Antigravity Gemini pool routing, while Antigravity's separate non-Gemini `claude_gpt` pool remains untouched and unrouted. On **2026-12-01** the Gemini API price of Carbon and Argon rises from $2/$10 to $4/$20 per 1M tokens (Neon stays $3/$15, Hydrogen $1.50/$7.50; <https://aistudio.google.com/docs/pricing>); that touches only an API-key path, which the router never uses (SKILL C7), not the subscription windows.
 
@@ -238,7 +263,7 @@ G2. Today's table (re-check with `bin/ade-model-tiers show`):
 
 | role | claude (rank 1) | codex (rank 2) |
 | --- | --- | --- |
-| frontier | `claude-fable-5-2` (`fable`) | `gpt-6-astra` |
+| frontier | `claude-mythos-5-2` | `gpt-6-astra` |
 | judgment | `claude-opus-5-5` (`opus`) | `gpt-6.1-sol` |
 | everyday | `claude-sonnet-5-5` (`sonnet`) | `gpt-6.1-sol` |
 | bulk | `claude-haiku-5-5` (`haiku`) | `gpt-6-luna` |

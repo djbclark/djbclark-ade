@@ -191,7 +191,7 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 3. **One level of delegation.** Workers launch no agents; only the
    orchestrator dispatches.⁵
 4. **Every dispatch passes the load gate before it starts** (`load-watch admit --wait N --max-agents --json`, N in 300-600; exit 0 go, any other exit, 75 when the machine is too hot or 20 agents are live: launch nothing, report; release the recorded reservation once the agent has spawned, `load-watch release ID`: exit 0 released, **66 no such reservation** (released over 30 s ago or expired: harmless, carry on), **1 the reservations file could not be locked or written** (the reservation stays until `LW_RESERVE_S`: retry once or leave it; it is no longer the same code as an unknown id, 2026-11-14); operator 2026-10-19). Since 2026-11-14 no code enforces this: it is an instruction to the launcher, run before each `paseo run` and each wave (recipe: `skills/fan-out` section 3), and so are the model pin (launch with `Choice.dispatch` unchanged), the quota check (no code reserves quota: a fresh `route_agent.py plan` per slice and no over-launching one snapshot, model-routing D5) and the per-wave frontier and cap re-check that acp-dispatch ran under a lock before the shim went. The gate only decides whether to
-   *start*: it never kills, throttles or slows running work. A gate that has refused a waiting `--wait` call for 5 minutes on soft gates only lets it through, at most one forced admit per 2 minutes machine-wide; the agent cap is soft too; swap-ins, churn over the hard line, free memory under 300 MB and load over the boost line never yield (2026-11-14, `bin/load-watch` docstring); `bg` holds with `admit --wait CHUNK` (420 s) and, the clock being per call, would get it only in the last ~120 s of a chunk, so a caller that holds in chunks passes `--refused-since EPOCH` (integer UTC epoch seconds of its FIRST soft refusal; env `LW_REFUSED_SINCE` is the fallback, the flag wins; `--wait 0` ignores it; a future or non-numeric value is ignored with a stderr note; pass it per call, never `export LW_REFUSED_SINCE`, because an older-than-cap value earns the full cap; credit capped at `LW_STARVE_REFUSED_SINCE_MAX_S`, 3600 s; it adds no privilege beyond that cap, and hard gates and the one-per-2-minutes machine-wide gap are untouched) on every chunk call (operator ruling 2026-11-14; flag added 2026-11-14, `bin/load-watch` docstring). `LW_STARVE_SOFT_S`, `LW_STARVE_MIN_GAP_S`, `LW_MAX_SWAPINS_S` and `LW_SWAPINS_CORROBORATED_S` are read from the environment of the `admit --wait S` call itself; a caller that scrubs them gets the defaults (valve on). A waiting `admit --wait S` (S > 0) also keeps a hold file under `~/.local/state/load-watch/held/` while it is refused (`refused_since`, the refused gates, the caller program) for the sampler's GUI-hog dry-run trigger (2026-11-14, docs/gui-hog-dialog.md PR 3a): best effort, removed on return, it never changes the verdict or the exit code, so a dispatcher does nothing about it.
+   *start*: it never kills, throttles or slows running work. A gate that has refused a waiting `--wait` call for 5 minutes on soft gates only lets it through, at most one forced admit per 2 minutes machine-wide; the agent cap is soft too; swap-ins, churn over the hard line, free memory under 300 MB, load over the boost line, and the macOS `power-starved` gate (AC watts `< LOAD_WATCH_MIN_AC_WATTS` [default `90`], battery `< LOAD_WATCH_MIN_BATT_PCT` [default `20`], battery discharging or falling `>= 2%` over 60 min on AC, or `kern.sched_recommended_cores < full_mask`, with load normalized by `recommended_cores`; override via `LOAD_WATCH_POWER_GATE=0` or `--ignore-power`) never yield (2026-11-14, 2026-12-06, `bin/load-watch` docstring); `bg` holds with `admit --wait CHUNK` (420 s) and, the clock being per call, would get it only in the last ~120 s of a chunk, so a caller that holds in chunks passes `--refused-since EPOCH` (integer UTC epoch seconds of its FIRST soft refusal; env `LW_REFUSED_SINCE` is the fallback, the flag wins; `--wait 0` ignores it; a future or non-numeric value is ignored with a stderr note; pass it per call, never `export LW_REFUSED_SINCE`, because an older-than-cap value earns the full cap; credit capped at `LW_STARVE_REFUSED_SINCE_MAX_S`, 3600 s; it adds no privilege beyond that cap, and hard gates and the one-per-2-minutes machine-wide gap are untouched) on every chunk call (operator ruling 2026-11-14; flag added 2026-11-14, `bin/load-watch` docstring). `LW_STARVE_SOFT_S`, `LW_STARVE_MIN_GAP_S`, `LW_MAX_SWAPINS_S` and `LW_SWAPINS_CORROBORATED_S` are read from the environment of the `admit --wait S` call itself; a caller that scrubs them gets the defaults (valve on). A waiting `admit --wait S` (S > 0) also keeps a hold file under `~/.local/state/load-watch/held/` while it is refused (`refused_since`, the refused gates, the caller program) for the sampler's GUI-hog dry-run trigger (2026-11-14, docs/gui-hog-dialog.md PR 3a): best effort, removed on return, it never changes the verdict or the exit code, so a dispatcher does nothing about it.
 5. **Plan with the load in mind** (load watcher, 2026-10-23, after load reached 42-62 on 8 cores with swap at 90%
    from three concurrent local pytest runs plus three dispatches): check `load-watch admit --json` before a large
    fan-out; builds and tests only through `bg` or CI, never `BG_LOAD_WAIT=0`; **one local test run at a time**; no new
@@ -290,6 +290,12 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     `--apply` to act), which fails closed on non-`ask_question` or unreadable logs and enforces the operator's `"2 then 1"`
     order: send `paseo send --json --no-wait --behavior steer` first, wait `--steer-wait` seconds for progress, and only
     re-verify and fall back to `paseo agent stop` (never `archive` or `kill`) if steer does not unstick the turn.
+13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or
+    restart any agents they need without asking the operator first, subject to normal lifecycle rules (do not kill healthy
+    paid work per item 3, and make a reasonable effort to resume an interrupted worker before relaunching per item 10).
+    This standing authorization covers individual agents only and **preserves the separate rule against restarting the main
+    Paseo daemon without explicit operator permission** (`AGENTS.md` Standing Order 13; `~/CLAUDE.md` item 5), because a
+    daemon restart interrupts every agent on the host.
 
 ## 5a. Messages between agents (AGENTS.md order 10, re-based 2026-11-09)
 
@@ -408,12 +414,21 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     fences (never peer or operator approval; `gate_verdict="unverified_s5a_deferred"`). Mac wakeups are constant-template,
     payload-free notifications gated on an idle, unarchived target with zero pending permissions (`docs/s9-cloud-paseo.md` §C).
     (3b) **Cloud agent reachable only through GitHub (`bin/ade-cloud-relay`):** Fallback when `ade-nats-cloud` WSS egress is
-    unavailable or the cloud session only reads a PR or issue. Once S9 Phase 1 Slice B2 (`--signed` / `verify-comment`) lands
-    and a session key is bound, prefer `bin/ade-cloud-relay send --signed` and `verify-comment` (which enforces **both**
-    GitHub authorship/edit-history checks and item-24 Ed25519 signature + thread-binding verification); otherwise `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a
-    message id and the exact reply it wants, and `bin/ade-cloud-relay wait-ack --msg-id ID` (run it in the background: it polls
-    at 60 s or more, 30 min by default) waits for a comment with the line `ack <sender> <msg-id>` (exit 0 ack, 2 refused, 3 gh
-    failed, 4 timeout).
+    unavailable or the cloud session only reads a PR or issue. `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a
+    message id and the exact reply it wants (when a session key is bound, prefer adding `--signed --to ID --sign-key-id KEY_ID` to embed a trailing top-level `ade-signed-message-v1` item-24 Ed25519
+    envelope under an explicit transport framing grammar — skipping supported closed HTML spans while rejecting unclosed fences,
+    unclosed outside-fence HTML blocks, trailing content, and duplicate header keys — bound to `(repo, kind, number, msg_id, header)` while scrubbing signing-key env vars
+    including `ADE_SIGN_PRIVATE_KEY_PEM` from `gh` and `git` child processes),
+    and `bin/ade-cloud-relay wait-ack --msg-id ID` (run it in the background: it polls at 60 s or more, 30 min by
+    default) waits for a comment with the line `ack <sender> <msg-id>` (exit 0 ack, 2 refused, 3 gh failed, 4 timeout).
+    To verify a signed relay comment, run `bin/ade-cloud-relay verify-comment --expected-to ID [--include-payload]` with either `--comment-id ID`
+    (live mode: fetches comment body, authoritative repo/thread kind/number, author type, and full `userContentEdits` history in
+    one GraphQL response) or `--comment-file PATH --expected-repo OWNER/REPO --expected-number N --expected-kind pr|issue` (offline file mode: caller
+    supplies destination context); pass `--include-payload` on the first verification call whenever the recipient needs the authenticated
+    body, because verification consumes the single-use replay nonce on success. In both modes, relay header and thread-binding policy checks run after Ed25519 signature
+    verification and **before** the replay nonce is consumed, so a context-mismatched delivery does not burn the legitimate
+    envelope's nonce; `verified_sender` is the registry-authenticated key owner while `claimed_relay_from` is a display label
+    only, and the verified payload stays untrusted data.
     Rules: the comment is public when the repo is public (the tool refuses secrets and private local paths on a best-effort
     pattern match, so never put one in the message, and refuses @mentions and any adversary marker, and posts only to `djbclark`/`frdminc` repos, never upstream or third-party threads); only an ack
     from the `djbclark` login (a User, not a Bot, or `--ack-from LOGIN`) counts, since the exact line is public: other
@@ -429,6 +444,13 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     (4) **Operator clipboard** (`clip`, `~/CLAUDE.md` item 15): last resort, only when rungs 1, 2, 3a, and 3b do not apply
     (no Paseo id, no `ListAgents` row, no live cloud-inbox session, no PR or issue the agent reads, or content that must not be
     posted). Say so in the message to the operator: which rungs you tried and why each failed.
+11. **Verify and read back the exact full UUID before reporting a failed send as peer unavailability (2026-12-07).**
+    Whenever a send (or `paseo agent inspect`) fails with `Agent not found` or a similar lookup error, do not immediately
+    report the peer as unavailable (2026-12-07: a single mistyped hex digit — `...4c8c...` vs `...4c8b...` — was repeated
+    across three failed sends). First verify and read back the exact full UUID from an authoritative source —
+    `paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata — compare it against the ID you passed, and
+    retry with the verified UUID if they differ. Report the peer as unavailable only after confirming the exact full UUID
+    still fails lookup (see also [docs/agent-identity.md](agent-identity.md)).
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 

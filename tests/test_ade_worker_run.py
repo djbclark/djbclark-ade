@@ -2265,7 +2265,7 @@ def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     _shutil.copytree(ROOT / "config", wt / "config")
     for f in (
         "ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py",
-        "ade_no_report.py", "ade_herdr_lead.py", "ade_frontier_reservations.py", "route_agent.py",
+        "ade_no_report.py", "ade_herdr_lead.py", "ade_venice_guard.py", "ade_frontier_reservations.py", "route_agent.py",
         "ade_config.py", "ade_gates.py", "model_family.py", "model_tiers.py", "ade_install_catalog.py",
     ):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
@@ -4227,7 +4227,7 @@ def test_frontier_launch_warns_loudly_when_post_launch_attach_fails_without_hidi
     ["--provider", "antigravity/gemini-4-neon", "--label", "ade.kind=code"],
     ["--provider", "codex/gpt-6.2-sol", "--label", "ade.kind=judgment"],
     ["--provider", "claude/claude-opus-5-5", "--label", "ade.kind=judgment"],
-    ["--provider", "claude-pro/claude-sonnet-5-5", "--label", "ade.kind=code"],
+    ["--provider", "claude-mit/claude-sonnet-5-5", "--label", "ade.kind=code"],
 ])
 def test_non_frontier_launches_do_not_require_reservation(tmp_path, monkeypatch, paseo_flags):
     _, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
@@ -4681,9 +4681,9 @@ def test_canonical_passthrough_refuses_post_positional_and_ambiguous_flags(tmp_p
 @pytest.mark.parametrize("paseo_flags", [
     ["--provider", "codex"],
     ["--provider", "claude"],
-    ["--provider", "claude-pro"],
-    ["--provider", "claude-pro/claude-fable-5-2"],
-    ["--provider", "claude-pro/fable", "--label", "ade.kind=frontier"],
+    ["--provider", "claude-mit"],
+    ["--provider", "claude-mit/claude-fable-5-2"],
+    ["--provider", "claude-mit/fable", "--label", "ade.kind=frontier"],
     ["--provider", "unknown-prov/gpt-6.2-astra"],
     ["--provider", "unknown-prov/foo", "--label", "ade.kind=frontier"],
 ])

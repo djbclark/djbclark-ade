@@ -2576,6 +2576,60 @@ def _read_all_paseo_rows(*, bypass_memo: bool = False) -> tuple[list[Any] | None
         return paseo_agent_rows()
 
 
+def _tag_paseo_rows(rows: list[Any], server_id: str) -> list[Any]:
+    return [
+        {**item, "serverId": item.get("serverId") or server_id} if isinstance(item, dict) else item
+        for item in rows
+    ]
+
+
+def _local_paseo_server_id() -> str | None:
+    if _ledger.production_daemon_error() is not None:
+        return None
+    pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+    st_data, _ = _paseo_json(["status"], env_override=pin_env)
+    if isinstance(st_data, dict) and isinstance(st_data.get("serverId"), str) and st_data["serverId"].strip():
+        return st_data["serverId"].strip()
+    return None
+
+
+def _read_remote_paseo_rows(server_id: str, *, include_archived: bool = False) -> tuple[list[Any] | None, str]:
+    """Read Paseo agent rows from a specific `server_id` (local if matching local daemon, else paired peer via
+    `paseo host ls --json`). Pins production frontier ledger calls to the exact canonical `~/.paseo` daemon
+    (Round-6 MEDIUM-1 / Round-9 MEDIUM-1) and fails closed (`(None, reason)`) whenever `server_id` is offline,
+    unpaired, or unreadable (CRITICAL-2 / docs/fleet-load-distribution.md §VIII)."""
+    prod_err = _ledger.production_daemon_error()
+    if prod_err is not None:
+        return None, prod_err
+    pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+    st_data, st_why = _paseo_json(["status"], env_override=pin_env)
+    if isinstance(st_data, dict) and st_data.get("serverId") == server_id:
+        local_rows, local_why = (
+            _read_all_paseo_rows(bypass_memo=True)
+            if include_archived
+            else _read_live_paseo_rows(bypass_memo=True)
+        )
+        if local_rows is None:
+            return None, local_why
+        return _tag_paseo_rows(local_rows, server_id), local_why
+    hosts_data, hosts_why = _paseo_json(["host", "ls"], env_override=pin_env)
+    if not isinstance(hosts_data, list):
+        return None, f"cannot list paired Paseo hosts to verify target_server_id {server_id!r} ({hosts_why})"
+    peer = next((h for h in hosts_data if isinstance(h, dict) and h.get("serverId") == server_id), None)
+    if peer is None:
+        return None, f"target_server_id {server_id!r} is not paired in local Paseo host list (failing closed)"
+    if peer.get("status") != "online":
+        return None, f"target_server_id {server_id!r} is not online (status={peer.get('status')!r}; failing closed)"
+    target_url = peer.get("targetDescription")
+    if not isinstance(target_url, str) or not target_url:
+        return None, f"target_server_id {server_id!r} has no targetDescription endpoint (failing closed)"
+    cmd = ["--host", target_url, "ls", "-a", "-g"] if include_archived else ["--host", target_url, "ls", "--background", "-g"]
+    rows, why = _paseo_json(cmd, env_override=pin_env)
+    if not isinstance(rows, list):
+        return None, f"remote Paseo census on {server_id!r} failed ({why}; failing closed)"
+    return _tag_paseo_rows(rows, server_id), "remote-paseo"
+
+
 def _validate_archived_and_status(row: dict[str, Any]) -> tuple[bool, str | None]:
     """Validate `archived`, `archivedAt`, and `status` types BEFORE excluding a census row.
 
@@ -3188,7 +3242,7 @@ _CLAUDE_ACCOUNT_PROFILES_CACHE: set[str] | None = None
 
 
 def _claude_account_profiles() -> set[str]:
-    """Named Claude subscription profile ids declared in `config/claude-accounts.toml` (e.g. `claude-pro`)."""
+    """Named Claude subscription profile ids declared in `config/claude-accounts.toml` (e.g. `claude-mit`)."""
     global _CLAUDE_ACCOUNT_PROFILES_CACHE
     if _CLAUDE_ACCOUNT_PROFILES_CACHE is not None:
         return _CLAUDE_ACCOUNT_PROFILES_CACHE
@@ -3393,13 +3447,13 @@ def classify_frontier_consumer(
     """Classify a Paseo agent or launch as `("frontier", pool, None)`, `("non_frontier", None, None)`, or
     `("indeterminate", None, error)`.
 
-    * Unset/default model on a `frontier_models`-capable provider or profile (`codex`, `claude`, `claude-pro`, or any
+    * Unset/default model on a `frontier_models`-capable provider or profile (`codex`, `claude`, `claude-mit`, or any
       profile extending them) returns `"indeterminate"` (fail closed: effective model could be frontier).
     * Named non-`-mcp-*` profiles extending a frontier-capable provider without a dedicated `BY_NAME` service row (e.g.
-      `claude-pro/fable`) return `"indeterminate"` for frontier models / `ade.kind=frontier` (fail closed).
+      `claude-mit/fable`) return `"indeterminate"` for frontier models / `ade.kind=frontier` (fail closed).
     * Any recognized `frontier_models` model (`gpt-*-astra`, `fable`, ...) or `ade.kind=frontier` that cannot map to a
       known non-retired routing service returns `"indeterminate"` (fail closed).
-    * Ordinary non-frontier explicit models (e.g. `codex/gpt-6.2-sol`, `claude-pro/claude-sonnet-5-5`,
+    * Ordinary non-frontier explicit models (e.g. `codex/gpt-6.2-sol`, `claude-mit/claude-sonnet-5-5`,
       `antigravity/gemini-4-neon` with `ade.kind != "frontier"`) return `"non_frontier"`.
     """
     if provider_spec is not None and not isinstance(provider_spec, str):
@@ -3558,11 +3612,28 @@ def unreserved_frontier_consumers(
     live_frontier.sort(key=lambda t: t[0])
     used_slots: set[int] = set()
     pool_filter = reservation_peers(pool, quota) if pool else None
+    has_qualified_held = any(":" in c for _, cids in held_slots for c in cids)
+    resolved_local_sid: str | None = None
+    local_sid_checked = False
     out: list[dict[str, Any]] = []
     for aid, svc_name, item, labels, model in live_frontier:
+        row_srv = item.get("serverId") if isinstance(item.get("serverId"), str) and item.get("serverId") else None
+        if row_srv is None and has_qualified_held:
+            if not local_sid_checked:
+                resolved_local_sid = _local_paseo_server_id()
+                local_sid_checked = True
+            row_srv = resolved_local_sid
+
+        def _matches_consumer(cids: set[str], _aid: str = aid, _srv: str | None = row_srv) -> bool:
+            if _aid in cids:
+                return True
+            if _srv and f"{_srv}:{_aid}" in cids:
+                return True
+            return False
+
         matched_slot = next(
             (idx for idx, (peers, cids) in enumerate(held_slots)
-             if idx not in used_slots and svc_name in peers and aid in cids),
+             if idx not in used_slots and svc_name in peers and _matches_consumer(cids)),
             None,
         )
         if matched_slot is not None:
@@ -3649,6 +3720,7 @@ class Placement:
     repo: str | None = None             # window repo name when the cwd's own is not the one wanted
     caller: str | None = None           # $PASEO_AGENT_ID when plan ran: ade-worker-run refuses any other --lead
     reservation: str | None = None      # frontier reservation id for ade-worker-run --reservation (placed before `--`)
+    target_host: str | None = None      # optional remote fleet host for ade-worker-run --target-host (placed before `--`)
 
 
 @dataclass
@@ -3740,6 +3812,8 @@ class Choice:
             head += ["--reservation", shlex.quote(pl.reservation or RESERVATION_PLACEHOLDER)]
         elif pl.reservation:
             head += ["--reservation", shlex.quote(pl.reservation)]
+        if pl.target_host:
+            head += ["--target-host", shlex.quote(pl.target_host)]
         return " ".join(head) + f" -- {run}"
 
     def _cursor_cloud_dispatch(self) -> str:
@@ -5721,11 +5795,14 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             if args.operator_confirmed and not args.settle:
                 parser.error("--operator-confirmed requires --settle")
 
-            def _verified_rows(include_archived: bool) -> tuple[list[dict[str, Any]] | None, str | None]:
-                raw_rows, why = (
-                    _read_all_paseo_rows(bypass_memo=True) if include_archived
-                    else _read_live_paseo_rows(bypass_memo=True)
-                )
+            def _verified_rows(include_archived: bool, *, target_server_id: str | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
+                if target_server_id:
+                    raw_rows, why = _read_remote_paseo_rows(target_server_id, include_archived=include_archived)
+                else:
+                    raw_rows, why = (
+                        _read_all_paseo_rows(bypass_memo=True) if include_archived
+                        else _read_live_paseo_rows(bypass_memo=True)
+                    )
                 if raw_rows is None or not isinstance(raw_rows, list):
                     return None, f"Paseo census unreadable, failing recovery closed: {why}"
                 clean: list[dict[str, Any]] = []
@@ -5745,11 +5822,23 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return clean, None
 
             def _verify_consumer(row: dict[str, Any], cid: str) -> str | None:
-                rows_all, err = _verified_rows(include_archived=True)
+                target_srv = row.get("target_server_id")
+                rows_all, err = _verified_rows(include_archived=True, target_server_id=target_srv)
                 if err is not None:
                     return err
                 claim = row.get("launch_claim")
-                hit = next((x for x in (rows_all or []) if x.get("id") == cid), None)
+                cid_srv, bare_cid = _ledger.parse_consumer(cid)
+                if target_srv and cid_srv != target_srv:
+                    return (
+                        f"consumer {cid!r} must be host-qualified as {target_srv}:<agent_id> "
+                        f"for cross-host reservation targeting {target_srv!r}"
+                    )
+                if not target_srv and cid_srv:
+                    return (
+                        f"consumer {cid!r} carries server prefix {cid_srv!r} on a local reservation "
+                        "without target_server_id"
+                    )
+                hit = next((x for x in (rows_all or []) if x.get("id") == bare_cid), None)
                 if hit is None:
                     return f"consumer {cid!r} was not found in Paseo; cannot verify recovery for {row['id']}"
                 got_claim = (hit.get("labels") or {}).get("ade.launch_claim")
@@ -5761,7 +5850,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return None
 
             def _verify_no_live_claim(row: dict[str, Any]) -> str | None:
-                live_rows, err = _verified_rows(include_archived=False)
+                target_srv = row.get("target_server_id")
+                live_rows, err = _verified_rows(include_archived=False, target_server_id=target_srv)
                 if err is not None:
                     return err
                 claim = row.get("launch_claim")
@@ -5771,7 +5861,8 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                     if (x.get("labels") or {}).get("ade.launch_claim") == claim
                 ]
                 if matches:
-                    bind_cmd = shlex.join(["route_agent.py", "recover", row["id"], "--holder", holder, "--consumer", matches[0]])
+                    bind_cid = _ledger.qualify_consumer(matches[0], target_srv) if target_srv else matches[0]
+                    bind_cmd = shlex.join(["route_agent.py", "recover", row["id"], "--holder", holder, "--consumer", bind_cid])
                     return (
                         f"live agent(s) {', '.join(matches)} carry ade.launch_claim={claim!r}; "
                         f"cannot settle while live (run `{bind_cmd}`)"
@@ -5864,9 +5955,26 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 return f"headroom: the requested estimate of {estimate:g}% does not fit {svc.name}: {short}"
             return None
 
+        origin_srv = getattr(args, "origin_server_id", None)
+        target_srv = getattr(args, "target_server_id", None)
+        if _ledger._resolve_nats_backend(None, None) is not None and not origin_srv:
+            prod_err = _ledger.production_daemon_error()
+            if prod_err is not None:
+                raise _ledger.Refused(prod_err)
+            pin_env = {"PASEO_HOME": _ledger.canonical_production_paseo_home()} if not _ledger.is_isolated_ledger() else None
+            st_data, st_why = _paseo_json(["status"], env_override=pin_env)
+            if not isinstance(st_data, dict) or not isinstance(st_data.get("serverId"), str) or not st_data["serverId"].strip():
+                raise _ledger.Refused(
+                    f"shared NATS frontier ledger requires local Paseo serverId (paseo status failed: {st_why})"
+                )
+            origin_srv = st_data["serverId"].strip()
+            if not target_srv:
+                target_srv = origin_srv
         row = _ledger.reserve(pool=svc.name, holder=holder, peers=reservation_peers(svc.name, quota), cap=cap,
                               estimate_pct=estimate, ttl=args.ttl, repo=args.repo or "", slice_=args.slice or "",
-                              consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at)
+                              consumers=args.consumer, admit=admit, unreserved=unreserved_cb, reading_at=reading_at,
+                              origin_server_id=origin_srv,
+                              target_server_id=target_srv)
     except _ledger.Refused as exc:
         print(f"route_agent {cmd}: refused: {exc.reason}", file=sys.stderr)
         return 75
@@ -5908,6 +6016,8 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--estimate", type=float, default=None, metavar="PCT",
                     help="percent of the pool's headroom this consumer is expected to spend (default: the slice's estimate floor)")
     rs.add_argument("--consumer", action="append", default=[], help="full agent id that will consume the pool (repeatable; `attach` adds later)")
+    rs.add_argument("--origin-server-id", default=None, help="origin Paseo serverId reserving this cross-host frontier slot")
+    rs.add_argument("--target-server-id", default=None, help="target Paseo serverId where the frontier worker will run")
     rs.add_argument("--json", action="store_true")
     rl = sub.add_parser("release", help="the consumer finished: free the slot; its estimate keeps counting until a newer quota reading")
     rl.add_argument("id")
@@ -5961,6 +6071,14 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--brief", action="append", default=[],
                     help="brief file per kind, in --kinds order (repeat; accepted and ignored since 2026-11-06)")
+    pl.add_argument("--host", default="auto",
+                    help="target fleet host selector: auto (default), local, or an explicit host name")
+    pl.add_argument("--os", dest="target_os", choices=("any", "macos", "linux"), default=None,
+                    help="target OS constraint (default: macos for ui-automation, any otherwise)")
+    pl.add_argument("--require-cap", action="append", default=[],
+                    help="required host capability from fleet.toml (repeatable, e.g. --require-cap xcode)")
+    pl.add_argument("--local-only", action="store_true",
+                    help="pin planning to the local host (alias for --host local)")
     add_placement_args(pl)
     ad = sub.add_parser("adjust", help="plan a wave like `plan`, but move kinds off a pool that fell below its "
                         "floor and back once it recovers (hysteresis, state and change log; new launches only)")
@@ -6061,6 +6179,124 @@ def main(argv: list[str] | None = None) -> int:
         if args.brief and len(args.brief) != len(kinds):
             parser.error("--brief must be given once per kind, in --kinds order")
         apply_placement(rows, args, parser, kinds)
+        # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
+        fleet_placements: list[Any] = [None] * len(rows)
+        _fr = None
+        snap = None
+        try:
+            import ade_fleet_router as _fr_mod  # noqa: PLC0415
+            _fr = _fr_mod
+            snap = _fr.load_fleet_snapshot()
+        except ImportError:
+            _fr = None
+        if _fr is not None and snap is not None:
+            req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
+            req_os = getattr(args, "target_os", None)
+            req_caps = list(getattr(args, "require_cap", None) or [])
+            cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
+            repo_cfg = _fr.load_repo_constraints(cwd_repo)
+            if not req_os and isinstance(repo_cfg.get("worker_os"), str):
+                req_os = repo_cfg["worker_os"]
+            if isinstance(repo_cfg.get("required_capabilities"), list):
+                req_caps = sorted(set(req_caps) | {str(x) for x in repo_cfg["required_capabilities"]})
+            online_ids = _fr.read_online_server_ids() if (snap["settings"].get("enabled") is True or req_host not in ("auto", "local")) else None
+            # Track per-wave pool, canary-pool, and per-host slot usage so multi-slice waves spread across hosts
+            # and never exceed wave/canary/max_agents caps.
+            wave_pool_counts: dict[str, int] = {}
+            wave_canary_counts: dict[str, int] = {}
+            wave_host_reserved: dict[str, int] = {}
+            for _k, _c in rows:
+                if _c is not None:
+                    wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
+                    _cp = canary_pool(_c.service)
+                    if _cp is not None:
+                        wave_canary_counts[_cp] = wave_canary_counts.get(_cp, 0) + 1
+            for i, (k, c) in enumerate(rows):
+                if c is None:
+                    continue
+                # Without ade-worker-run placement, a bare `paseo run` dispatch stays local so JSON and dispatch agree.
+                # Auto-placed frontier slices also stay local unless the shared NATS frontier ledger is active.
+                effective_req_host = req_host if c.placement is not None else "local"
+                if (
+                    k == "frontier"
+                    and effective_req_host == "auto"
+                    and _ledger._resolve_nats_backend(None, None) is None
+                ):
+                    effective_req_host = "local"
+                cands = [{
+                    "service": c.service.name,
+                    "provider": c.service.acp_agent,
+                    "model": c.model,
+                    "rank": c.service.rank_for(k),
+                }]
+                cur_cp = canary_pool(c.service)
+                for alt_name in (c.alternatives or []):
+                    alt_svc = BY_NAME.get(alt_name)
+                    if alt_svc is None or alt_svc.name == c.service.name:
+                        continue
+                    alt_cp = canary_pool(alt_svc)
+                    if alt_cp is not None and alt_cp != cur_cp and wave_canary_counts.get(alt_cp, 0) >= 1:
+                        continue
+                    if alt_svc.max_parallel and wave_pool_counts.get(alt_svc.name, 0) >= alt_svc.max_parallel:
+                        continue
+                    cands.append({
+                        "service": alt_svc.name,
+                        "provider": alt_svc.acp_agent,
+                        "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
+                        "rank": alt_svc.rank_for(k),
+                    })
+                hp = _fr.select_host_for_slice(
+                    kind=k,
+                    ranked_candidates=cands,
+                    snapshot=snap,
+                    requested_host=effective_req_host,
+                    requested_os=req_os,
+                    required_caps=req_caps,
+                    mcp_profile=getattr(args, "mcp", None),
+                    online_server_ids=online_ids,
+                    extra_reserved_by_host=wave_host_reserved,
+                )
+                fleet_placements[i] = hp
+                if hp.target_host:
+                    wave_host_reserved[hp.target_host] = wave_host_reserved.get(hp.target_host, 0) + 1
+                if effective_req_host not in ("auto", "local") and hp.target_host != effective_req_host:
+                    print(
+                        f"WARNING: slice {i + 1} ({k}): requested --host {effective_req_host} ineligible "
+                        f"({hp.host_reason}); falling back to {hp.target_host}",
+                        file=sys.stderr,
+                    )
+                if getattr(hp, "constraint_warnings", None):
+                    print(
+                        f"WARNING: slice {i + 1} ({k}): fallback host {hp.target_host} does not satisfy "
+                        f"constraints ({', '.join(hp.constraint_warnings)})",
+                        file=sys.stderr,
+                    )
+                if hp.selected_service and hp.selected_service != c.service.name:
+                    alt_svc = BY_NAME.get(hp.selected_service)
+                    if alt_svc is not None:
+                        prev_svc = c.service.name
+                        prev_cp = canary_pool(c.service)
+                        new_cp = canary_pool(alt_svc)
+                        wave_pool_counts[prev_svc] = max(0, wave_pool_counts.get(prev_svc, 1) - 1)
+                        wave_pool_counts[alt_svc.name] = wave_pool_counts.get(alt_svc.name, 0) + 1
+                        if prev_cp is not None:
+                            wave_canary_counts[prev_cp] = max(0, wave_canary_counts.get(prev_cp, 1) - 1)
+                        if new_cp is not None:
+                            wave_canary_counts[new_cp] = wave_canary_counts.get(new_cp, 0) + 1
+                        c.service = alt_svc
+                        q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
+                        c.model = suggest_model(alt_svc, k, q_alt or {})
+                        c.model_note = ""
+                        if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
+                            c.remaining = float(q_alt["remaining"])
+                        elif isinstance(q_alt, dict) and isinstance(q_alt.get("used_percent"), (int, float)):
+                            c.remaining = 100.0 - float(q_alt["used_percent"])
+                        else:
+                            c.remaining = None
+                        c.why = f"fleet-routed from {prev_svc} to {alt_svc.name} on {hp.target_host} ({hp.host_reason})"
+                if hp.is_remote and c.placement is not None:
+                    from dataclasses import replace as _dc_replace  # noqa: PLC0415
+                    c.placement = _dc_replace(c.placement, target_host=hp.target_host)
         warn_dispatch(rows)
         stale = (not quota) or age is None or age > STALE_SOFT
         if args.json:
@@ -6075,6 +6311,11 @@ def main(argv: list[str] | None = None) -> int:
                             "model": c.model if c else None,
                             "dispatch": c.dispatch if c else None,
                             "dispatch_warnings": c.dispatch_warnings if c else [],
+                            "target_host": fleet_placements[i].target_host if fleet_placements[i] else None,
+                            "target_server_id": fleet_placements[i].target_server_id if fleet_placements[i] else None,
+                            "host_tier": fleet_placements[i].host_tier if fleet_placements[i] else None,
+                            "host_reason": fleet_placements[i].host_reason if fleet_placements[i] else None,
+                            "host_candidates_rejected": fleet_placements[i].host_candidates_rejected if fleet_placements[i] else {},
                             "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role),
                             "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
                             "model_note": c.model_note if c else "",

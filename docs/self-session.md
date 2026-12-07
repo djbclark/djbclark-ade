@@ -148,7 +148,7 @@ cross-provider `X -> pi`) stay fail-closed (they remain on `--route-kind` /
 predecessor + catalog uses the `modeless-pi` (`source-modeless`) plan and verifies
 `AvailableModes == []` at accept and finish; live
 `provider ls` entries that expose non-placeholder display labels only admit
-providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `codex`,
+providers in `paseo_yolo.YOLO_MODE_BY_PROVIDER` (`claude`, `claude-mit`, `codex`,
 `antigravity`, `copilot`) with exact native `AvailableModes` + `Mode` readback
 verified by `accept` and `finish`. A duplicate `handoff` call with a different `--provider` is refused
 (unless replacing a terminal `creation-refused` record after confirming no
@@ -198,8 +198,9 @@ same inheritance rule applies (`high` transfers cleanly between Claude and
 Antigravity; if the predecessor's level is unsupported by the target model,
 Paseo rejects it pre-create with `INVALID_THINKING_OPTION` -> `creation-refused`,
 which replays cleanly once `--thinking` is passed). The level is recorded in the
-transaction record as `thinking` and checked against live `Thinking` readback
-at `accept`/`finish` when concrete and reported; a duplicate call with a
+transaction record as `thinking` and checked strictly against live `Thinking` readback
+at `accept` when concrete and reported (at `finish`, after `accept` succeeded, a valid same-provider
+model/thinking switch is allowed and audited in `post_accept_model_change`); a duplicate call with a
 different explicit level is refused, never replayed. `compact` has no such option.
 
 ### C-id. The successor keeps the predecessor's title and chain labels (st-01, 2026-11-14)
@@ -292,7 +293,11 @@ anything else fails closed) whose concrete id equals the readback: Paseo resolve
 alias such as `opus` to `claude-opus-5-5` at launch. The gate re-resolves from the
 current config at verify time; the record's informational `resolved_model` (written at
 handoff when the launch model is an alias) is never read by it. If Claude moves an alias
-before `config/ade.toml` follows, finish blocks until the config catches up. It does not
+before `config/ade.toml` follows, `accept` blocks until the config catches up. Once `accept`
+(and any required first-turn verification) has succeeded, `finish` keeps all identity, provider,
+cwd, parent, permission, health, and unattended-mode checks strict, while allowing a live
+same-provider switch to another valid concrete model or thinking level and recording it under
+`post_accept_model_change` without mutating the original `model`/`thinking` fields (2026-12-07). It does not
 claim to prove semantic comprehension: the trusted successor explicitly attests
 that it read and accepts the briefing and scope.
 

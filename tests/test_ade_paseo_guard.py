@@ -172,11 +172,17 @@ def test_a_message_that_holds_another_id_never_counts_as_a_target(sw):
 
 def test_the_other_daemon_options_pass_through_unjudged(sw):
     sw.live(**{A: True})
-    for argv in (["send", "--host", "other:6767", "--", A, "hi"], ["send", "--host=other", A, "hi"], ["send", "--home", "/x/.paseo", A, "hi"],
-                 ["--host", "other:6767", "send", A, "hi"], ["--home=/x", "agent", "send", A, "hi"]):
+    # --home (isolated local test home) still passes through unjudged.
+    for argv in (["send", "--home", "/x/.paseo", A, "hi"], ["--home=/x", "agent", "send", A, "hi"]):
         sw.log.unlink(missing_ok=True)
         p = sw.run(*argv)
         assert p.returncode == 0 and sw.calls() == [argv], argv  # no inspect call, argv as given
+    # --host (remote daemon) IS now inspected on the remote daemon and refused when Archived (CRITICAL-3 / ls-02).
+    for argv in (["send", "--host", "other:6767", "--", A, "hi"], ["send", "--host=other", A, "hi"],
+                 ["--host", "other:6767", "send", A, "hi"]):
+        sw.log.unlink(missing_ok=True)
+        p = sw.run(*argv)
+        assert p.returncode == 4 and sw.sends() == [], argv
 
 
 def test_a_global_option_before_the_verb_is_parsed_like_the_hook(sw):
@@ -827,9 +833,15 @@ def test_calling_the_shim_by_its_path_is_guarded_even_when_the_startup_file_reor
 def test_a_daemon_selector_after_the_target_is_not_judged_and_the_word_is_not_rewritten(sw):
     write_link(sw.state, sw.home, A, B)
     sw.live(**{A: True, B: False})
-    for argv in (["send", A, "--host", "vps:6767", "hi"], ["send", A, "hi", "--home=/x"], ["agent", "--host", "x", "send", A, "hi"]):
+    # --home after the target is unjudged.
+    sw.log.unlink(missing_ok=True)
+    argv_home = ["send", A, "hi", "--home=/x"]
+    assert sw.run(*argv_home).returncode == 0 and sw.calls() == [argv_home]
+    # --host anywhere in option position is inspected on the remote daemon and refused when Archived (CRITICAL-3 / ls-02),
+    # never rewritten using local handoff records.
+    for argv in (["send", A, "--host", "vps:6767", "hi"], ["agent", "--host", "x", "send", A, "hi"]):
         sw.log.unlink(missing_ok=True)
-        assert sw.run(*argv).returncode == 0 and sw.calls() == [argv]  # not redirected, not refused, no inspect
+        assert sw.run(*argv).returncode == 4 and sw.sends() == [], argv
     sw.log.unlink(missing_ok=True)
     assert sw.run("send", "--", A, "--host", "x").returncode == 0 and sw.sends() == [["send", "--", B, "--host", "x"]]  # after `--` it is text
 

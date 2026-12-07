@@ -190,7 +190,7 @@ fable_gated_efforts = ["xhigh", "max"]
 # Substring match on --model (case-insensitive): these only run with --kind frontier
 # (operator 2026-10-18; route-override did not skip this; the `--kind frontier` check left with bin/acp-dispatch, 2026-11-14, so route_agent's planner is the only gate).
 # A token with `*` is a family (`gpt-*-astra` matches gpt-6-astra and gpt-6.2-astra alike, 2026-11-21).
-frontier_models = ["gpt-*-astra", "fable"]
+frontier_models = ["gpt-*-astra", "fable", "mythos"]
 # Models that MAY take a `frontier` slice without being a `frontier_models` model (operator 2026-11-21: Neon is frontier r3; 2026-11-30: Carbon r4 added on the shared Gemini pool); the cursor-grok service's newest Grok likewise.
 # `route_agent.py adjust` accepts them under its never-downgrade rule; unlike `frontier_models` they carry no frontier
 # estimate floor, and a Neon/Carbon judgment/code/research slice is not a frontier model; the per-wave frontier cap still counts a Neon/Carbon
@@ -290,7 +290,7 @@ clinepass = ["cline-pass/deepseek-v4-flash", "cline-pass/minimax-m3"]
 [[service]]
 name = "claude"
 pool_family = "default"
-cli = "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Fable only for frontier)"
+cli = "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Mythos 5.2 only for frontier)"
 # bulk/mechanical are a structural LAST RESORT (`fallback_kinds`, 2026-11-16): they are taken
 # only when no other eligible pool can, because the weekly pool is the scarce one, kept for
 # judgment and code. The ranks are what a last-resort pool would score; Haiku is the bulk model.
@@ -302,7 +302,7 @@ good_at = { judgment = 1, frontier = 2, code = 12, research = 10, bulk = 32, mec
 fallback_kinds = ["bulk", "mechanical"]
 # research 10: Opus at high; the old "no research row" rule is gone (2026-11-16).
 billing = "subscription"
-note = "orchestration pool; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance"
+note = "orchestration pool (the default gmail login: Mythos 5.2 plus Cyber Verification on Opus/Sonnet, same model names, so security work other agents refuse goes here: operator 2026-12-06); frontier runs Mythos 5.2, assumed to share the Fable sublimit until aiuse shows its own window; Fable is a sublimit of the SAME weekly window (at most 50% of it), not a separate allowance"
 judgment_tier = true
 access = "cli-only"
 # Code on Sonnet 5.5 (operator 2026-10-18: "claude should be in a code pool, it's just fable
@@ -311,7 +311,7 @@ access = "cli-only"
 # since 2026-11-16 (Opus at high). Fable at xhigh is never
 # suggested: it remains an operator-approved run (2026-10-18).
 # ui-automation (2026-11-21): Sonnet 5.5 at high; a lead re-plans onto Opus when an attempt fails (an escalation, not a second rank).
-models = { judgment = "opus --effort high", frontier = "fable --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
+models = { judgment = "opus --effort high", frontier = "claude-mythos-5-2 --effort high", code = "sonnet --effort high", research = "opus --effort high", bulk = "haiku --effort low", mechanical = "haiku --effort low", ui-automation = "sonnet --effort high" }
 
 # The Claude Max plan's monthly API credits (an expiring dollar grant; aiuse labels the pool
 # "omp credits", provider `omp`). The omp executable is retired (2026-11-08); the intended
@@ -560,7 +560,7 @@ name = "venice"
 cli = "pi (Venice.ai)"
 good_at = { judgment = 50, code = 50, research = 50, bulk = 50 }
 billing = "prepaid"
-note = "Venice.ai via Pi, explicit operator request only"
+note = "Venice.ai via Pi, specific operator approval only (ADE_ALLOW_VENICE=1; Dann agents exempt)"
 access = "api"
 agent = "pi"
 models = { judgment = "venice/openai-gpt-62-astra", code = "venice/z-ai-glm-5-3", research = "venice/openai-gpt-62-sol", bulk = "venice/qwen-3-8-flash" }

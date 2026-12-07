@@ -1,6 +1,6 @@
 ---
 name: tell-all-local
-description: Broadcast through Paseo leads, quiesce work, and plan or rebind cross-host workspace transfers.
+description: Broadcast through Paseo leads, directly message idle non-worker agents, quiesce work, and plan or rebind cross-host workspace transfers.
 Solves: Drain local work and preserve reporting relationships during cross-host Paseo workspace transfers.
 ---
 
@@ -14,9 +14,56 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   Send the operator's message through owning leads where available. Pass the
   message or reason as a single literal argument. Use `plan` with the same mode
   flags to preview targets and coverage.
+- `/tell-all-local idle <message>` runs `ade-tell-all-local idle --message TEXT`
+  (or `ade-tell-all-local idle --dry-run --message TEXT --json` to preview).
+  Directly messages every currently **idle, non-worker** local Paseo session
+  without collapsing multiple interactive tabs onto one repo lead and without
+  waiting on or interrupting busy (`running`/`starting`/`initializing`),
+  `closed`, archived, or pending-permission agents. Pass `--include-workers`
+  only when worker/sub-agent sessions should also be included; `--delay SECS`
+  (default `1.5`) staggers outbound sends to avoid CPU/load spikes.
 
-When you own local workers, handle the request as their lead. The report lists
-those workers under `caller_owned` and the CLI skips a send to your own agent.
+### Direct idle non-worker broadcasts (`idle` mode, e.g. fleet-wide `/loose`)
+
+Use `ade-tell-all-local idle` when the operator asks to run a session-level
+command (such as `/loose`) in every idle non-worker agent:
+
+1. **Check quota and preview first.** Check `aiuse --available --json` so you
+   do not fire into exhausted pools, then preview with
+   `ade-tell-all-local idle --dry-run --message TEXT --json` (or
+   `plan --idle-only --direct --non-worker --message TEXT --json`). Review
+   `plan` and `skipped` before sending.
+2. **How targets are filtered.** Worker/internal/retired exclusion uses
+   structured metadata only (`background=true`, `internal=true`,
+   `ade.box=WORKER|WORKERS`, `ade.placement=worker|workers`, `ade.internal`,
+   `baton-writer`, `slice`, `herald.role`, `ade.retired`, non-empty
+   `ade.lead`/`paseo.parent-agent-id`/`parentAgentId`, and active coordination
+   assignments — never UI window/tab titles). Each candidate is re-checked
+   fresh (`status == idle`, zero pending permissions, `worker_reason` clean,
+   and strict `ade_send_guard` pass rejecting fail-open `"not guarded"`
+   decisions) immediately before its staggered send; any agent that becomes
+   busy or disqualified before its turn is moved to `skipped` rather than
+   queued onto an active turn.
+3. **Wrap slash commands explicitly.** Peer `<agent-message>` envelopes do not
+   auto-expand TUI slash commands on every provider. Name the skill path in
+   `--message`, e.g.:
+   `ade-tell-all-local idle --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session." --json`
+4. **Timeline-only ACK (no return-queue pile-up).** Direct `idle` prompts tell
+   each recipient to include `ack <caller> <message-id>` in its final response
+   and **not** send a separate `paseo send` callback back to the caller. This
+   prevents dozens of inbound `paseo send --behavior queue` callbacks from
+   stacking up undelivered in the caller's Paseo input queue. The monitor
+   verifies ACKs directly from each target's timeline (including sessions that
+   cleanly archive themselves after `/loose` `finish_archive`).
+5. **Other surfaces.** Check connected remote Paseo hosts (`paseo host ls --json`)
+   and `herdr pane list` read-only if the operator asked fleet-wide; never wake
+   `closed` tabs or type into `herdr` panes (`skills/agent-surfaces/SKILL.md`).
+
+When you own local workers in lead-routed modes (`quiet`/`run`), handle the
+request as their lead: the report lists those workers under `caller_owned` and
+the CLI skips a send to your own agent. In `idle` mode (`--direct`), workers
+are skipped by default (`--non-worker`), and passing `--include-workers`
+messages idle workers directly instead of collapsing them into `caller_owned`.
 
 Launch the CLI once in the background with `run_in_background: true` and
 `NotificationTimeoutSeconds: 660` where supported. On clients with a different

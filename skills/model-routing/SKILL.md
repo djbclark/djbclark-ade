@@ -42,6 +42,10 @@ of `config/ade.toml`; set it to `false` (or delete the line) to restore the 2026
 only through the `fable-deep` sub-agent or a `frontier` slice). `policy --md` prints it, and `context_size_nudge.py` stops
 telling a Fable session to relaunch on Opus while it is true. `[lead]`'s `model`/`pipeline_model` (Opus 5.5 high, Sonnet 5.5
 medium for a pipeline-only lead) stay the defaults.
+A6a. **Mythos 5.2 is the frontier model on the default (gmail) Claude login (operator 2026-12-06)**, in place of Fable: read A1/A5/
+A6/D3/D3a with "Fable" meaning Mythos there (same model, same sublimit assumption), except the `fable-deep` sub-agent, whose definition stays `model: fable` (Fable 5.2); the `claude-mit` login has no Mythos. Security
+work other agents refuse (exploit analysis, vulnerability triage, red-team) goes to the `claude` service: that login has Cyber
+Verification on Opus and Sonnet under their normal names. Details: `docs/model-routing.md`.
 A7. Agent-tool sub-agents: the model alias only (`haiku`, `sonnet`, `opus`, `fable`); `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`
 makes an unpinned one Sonnet (`bin/claude-settings-env`); pass `model: "opus"` for a judgment sub-agent.
 
@@ -96,6 +100,7 @@ C8a. **Grok Bot "Coding" (`coding-bot` / `@Coding` / `tell-coding-bot`) is not a
 
 C9. Prepaid opencode-zen stays retired until an operator top-up; credits-backed models (Claude usage credits, Codex
 credits, Go "Use balance") are never reached for by re-enabling a toggle; there is no all-vendor fan-out.
+C9c. **Venice.ai (`pi/venice*/*`, `venice*`) requires specific operator approval for Venice (operator 2026-12-07; `342df0b0` incident).** Never treat a generic `"override gates"` reply as permission to spend Venice credits. **Exception:** Dann agents (real host/OS-uid `dann`, a real git checkout of `techno-euphora`, or a persisted/enrolled Dann role) may call Venice without operator approval. Enforced by `bin/ade_venice_guard.py` in `ade-worker-run`, `ade-paseo-guard` (`libexec/agent-bin/paseo`), `ade-self-session`, and `paseo-set-model` (`ADE_ALLOW_VENICE=1` for one explicitly approved local launch; stripped before real `paseo` and blocked in `--env`; `docs/model-routing.md` B8c).
 C9a. OpenAI API credits through Pi and the Codex monthly subscription through Codex are separate pools. A fresh subscription reading does not clear an API organization spend limit.
 C9b. Z.ai's explicit Pi profile uses GLM 5.3 Flash: high for code/research/bulk,
 low for mechanical work. Cursor Composer 2.5 is eligible when its vendor-owned
