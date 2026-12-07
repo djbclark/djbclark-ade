@@ -19,7 +19,6 @@ import json
 import math
 import os
 import re
-import sqlite3
 import stat
 import sys
 import tempfile
@@ -46,9 +45,8 @@ GHFAIL_MIN = 3                     # same `sub verb` failed, within the window
 CLOUD_UNACKED_MIN_AGE_S = 2 * 3600.0   # an unacked S9 cloud inbox message aged at least this long
 CLOUD_UNACKED_MAX_AGE_S = 7 * DAY      # older unacked cloud inbox rows are history, not a live wait
 SIGN_FAIL_MIN = 3                  # same item-24 verification/approval op failed (`ok=false`), within the window
-SQLITE_ROW_LIMIT = 5000            # cap SQLite rows fetched per source (bounded memory)
-SQLITE_MAX_BYTES = 64 * 1024 * 1024  # cap read-only snapshot copy size per SQLite file
-SQLITE_QUERY_BUDGET_S = 2.0        # monotonic CPU/IO budget enforced via sqlite3 progress handler
+CLOUD_INBOX_MAX_ITEMS = 5000       # cap eligible unacked cloud-inbox rows retained per scan (bounded memory)
+CLOUD_META_MAX_BYTES = 4 * 1024 * 1024  # cap payload-free unacked-meta.json read size
 CLOUD_INBOX_ID_RE = re.compile(r"^[0-9a-f]{24}$")
 ALLOWED_CLOUD_TRANSPORTS = frozenset({"nats-wss", "github-relay", "peer-link"})
 ALLOWED_SIGN_OPS = frozenset({"verify-message", "check-approval"})
@@ -162,30 +160,53 @@ class SourceStatus:
                 "skipped_lines": self.skipped_lines}
 
 
-def read_jsonl(name: str, path: Path, statuses: list[SourceStatus]) -> list[dict]:
-    """Rows of a JSONL file (its last TAIL_BYTES). A missing file is `absent` (not an error); an unreadable one, or a file whose every
-    line is malformed, is `unreadable` (exit 3, the partial report is still printed); single malformed lines are counted and skipped."""
+def read_jsonl(
+    name: str,
+    path: Path,
+    statuses: list[SourceStatus],
+    *,
+    include_offsets: bool = False,
+) -> list[dict]:
+    """Rows of a JSONL file (its last TAIL_BYTES). A missing file is `absent` (not an error); an unreadable one, symlink,
+    non-regular file, or a file whose every line is malformed, is `unreadable` (exit 3, the partial report is still printed);
+    single malformed lines are counted and skipped."""
     st = SourceStatus(name, str(path))
     statuses.append(st)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):             # a FIFO or device would hang or never end
-            st.state, st.detail = "unreadable", "not a regular file"
-            return []
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            if size > TAIL_BYTES:
-                f.seek(size - TAIL_BYTES)
-                f.readline()                       # drop the cut line
-            data = f.read()
+        fd = os.open(str(path), flags)
     except FileNotFoundError:
         st.state = "absent"
         return []
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return []
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):                       # a FIFO or device would hang or never end
+            st.state, st.detail = "unreadable", "not a regular file"
+            return []
+        size = fst.st_size
+        base_offset = 0
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            if size > TAIL_BYTES:
+                f.seek(size - TAIL_BYTES)
+                cut = f.readline()                              # drop the cut line
+                base_offset = size - TAIL_BYTES + len(cut)
+            data = f.read(TAIL_BYTES)
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    finally:
+        os.close(fd)
     rows: list[dict] = []
     nonempty = 0
-    for raw in data.splitlines():
+    pos = base_offset
+    gen_prefix = f"{fst.st_dev}:{fst.st_ino}:"
+    for raw_line in data.splitlines(keepends=True):
+        line_offset = pos
+        pos += len(raw_line)
+        raw = raw_line.rstrip(b"\r\n")
         if not raw.strip():
             continue
         nonempty += 1
@@ -195,6 +216,8 @@ def read_jsonl(name: str, path: Path, statuses: list[SourceStatus]) -> list[dict
             st.skipped_lines += 1
             continue
         if isinstance(rec, dict):
+            if include_offsets:
+                rec = {**rec, "_selfeval_loc": f"{gen_prefix}{line_offset}"}
             rows.append(rec)
         else:
             st.skipped_lines += 1
@@ -218,172 +241,89 @@ class Records:
     statuses: list[SourceStatus] = field(default_factory=list)
 
 
-def _copy_regular_bounded(src: Path, dst: Path, max_bytes: int) -> None:
-    """Copy a regular non-symlink file to `dst` without creating anything in `src.parent`, bounded to `max_bytes`."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(src), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("not a regular file")
-        if st.st_size > max_bytes:
-            raise ValueError("file exceeds size cap")
-        total = 0
-        with os.fdopen(fd, "rb", closefd=False) as inf, open(dst, "wb") as outf:
-            while True:
-                chunk = inf.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError("file exceeds size cap")
-                outf.write(chunk)
-    finally:
-        os.close(fd)
+def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
+    """Read strictly payload-free unacked S9 cloud inbox metadata from `cloud-inbox/unacked-meta.json`.
 
-
-def read_sqlite_readonly(
-    name: str,
-    path: Path,
-    query: str,
-    params: tuple[Any, ...],
-    statuses: list[SourceStatus],
-    *,
-    row_limit: int | None = None,
-) -> list[tuple[Any, ...]]:
-    """Read metadata rows from a local SQLite DB via an isolated temp snapshot (zero writes in `path.parent`,
-    even for closed WAL databases, while still seeing committed `-wal` frames from live producers).
-    Refuses symlinks and non-regular files; enforces size cap and a SQLite progress-handler work budget."""
-    st = SourceStatus(name, str(path))
+    Never touches SQLite WAL sidecars, never creates temporary files (true zero-write `--dry-run`), and never
+    reads `payload_json` or sender text. Producer-contract filtering and age bounds run before the row cap so
+    malformed or out-of-window entries cannot displace eligible rows; truncation is surfaced in `SourceStatus.detail`."""
+    meta_path = home / ".local/state/djbclark-ade/cloud-inbox/unacked-meta.json"
+    st = SourceStatus("cloud-inbox", str(meta_path))
     statuses.append(st)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        lstat = os.lstat(path)
+        fd = os.open(str(meta_path), flags)
     except FileNotFoundError:
         st.state = "absent"
         return []
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return []
-    if stat.S_ISLNK(lstat.st_mode) or not stat.S_ISREG(lstat.st_mode):
-        st.state, st.detail = "unreadable", "not a regular file"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            st.state, st.detail = "unreadable", "not a regular file"
+            return []
+        if fst.st_size > CLOUD_META_MAX_BYTES:
+            st.state, st.detail = "unreadable", "file exceeds size cap"
+            return []
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(CLOUD_META_MAX_BYTES + 1)
+        if len(raw) > CLOUD_META_MAX_BYTES:
+            st.state, st.detail = "unreadable", "file exceeds size cap"
+            return []
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+    finally:
+        os.close(fd)
+
+    try:
+        doc = json.loads(raw.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, ValueError):
+        st.state, st.detail = "unreadable", "invalid json"
+        return []
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("unacked"), list):
+        st.state, st.detail = "unreadable", "invalid schema"
         return []
 
-    wal_path = Path(f"{path}-wal")
-    last_err: str | None = None
-    for attempt in range(2):
-        with tempfile.TemporaryDirectory(prefix="ade-selfeval-ro-") as td:
-            tmp_db = Path(td) / "snapshot.db"
-            try:
-                _copy_regular_bounded(path, tmp_db, SQLITE_MAX_BYTES)
-            except FileNotFoundError:
-                st.state = "absent"
-                return []
-            except ValueError as exc:
-                st.state, st.detail = "unreadable", str(exc)
-                return []
-            except OSError as exc:
-                st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
-                return []
+    eligible: list[dict] = []
+    for item in doc["unacked"]:
+        if not isinstance(item, dict):
+            st.skipped_lines += 1
+            continue
+        iid = item.get("inbox_id")
+        rec_at = item.get("received_at")
+        transport = item.get("transport")
+        if (
+            not isinstance(iid, str)
+            or not CLOUD_INBOX_ID_RE.fullmatch(iid)
+            or not isinstance(transport, str)
+            or transport not in ALLOWED_CLOUD_TRANSPORTS
+            or not isinstance(rec_at, (int, float))
+            or isinstance(rec_at, bool)
+        ):
+            st.skipped_lines += 1
+            continue
+        t = float(rec_at)
+        if not math.isfinite(t) or t > now + SKEW_S:
+            continue
+        age = now - t
+        if CLOUD_UNACKED_MIN_AGE_S <= age <= CLOUD_UNACKED_MAX_AGE_S:
+            eligible.append({"inbox_id": iid, "received_at": t, "transport": transport})
 
-            try:
-                wal_lstat = os.lstat(wal_path)
-            except FileNotFoundError:
-                wal_lstat = None
-            except OSError as exc:
-                st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
-                return []
-            if wal_lstat is not None:
-                if stat.S_ISLNK(wal_lstat.st_mode) or not stat.S_ISREG(wal_lstat.st_mode):
-                    st.state, st.detail = "unreadable", "wal not a regular file"
-                    return []
-                try:
-                    _copy_regular_bounded(wal_path, Path(f"{tmp_db}-wal"), SQLITE_MAX_BYTES)
-                except FileNotFoundError:
-                    # Writer closed/checkpointed WAL concurrently; retry snapshot once.
-                    if attempt == 0:
-                        continue
-                    st.state, st.detail = "unreadable", "wal vanished during snapshot"
-                    return []
-                except ValueError as exc:
-                    st.state, st.detail = "unreadable", str(exc)
-                    return []
-                except OSError as exc:
-                    st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
-                    return []
-
-            conn: sqlite3.Connection | None = None
-            timed_out = False
-            try:
-                conn = sqlite3.connect(str(tmp_db), timeout=SQLITE_QUERY_BUDGET_S)
-                conn.execute("PRAGMA query_only = ON")
-                deadline = time.monotonic() + SQLITE_QUERY_BUDGET_S
-
-                def _budget(dl: float = deadline) -> int:
-                    nonlocal timed_out
-                    if time.monotonic() > dl:
-                        timed_out = True
-                        return 1
-                    return 0
-
-                conn.set_progress_handler(_budget, 10_000)
-                cur = conn.execute(query, params)
-                rows = list(cur.fetchall())
-                if row_limit is not None and len(rows) > row_limit:
-                    rows = rows[:row_limit]
-                    st.detail = f"truncated at {row_limit} rows"
-                return rows
-            except sqlite3.DatabaseError as exc:
-                if timed_out:
-                    st.state, st.detail = "unreadable", "query_timeout"
-                    return []
-                last_err = type(exc).__name__
-                # Retry once in case a concurrent checkpoint tore the snapshot copy.
-                if attempt == 0:
-                    continue
-                st.state, st.detail = "unreadable", last_err
-                return []
-            except (sqlite3.Error, OSError) as exc:
-                st.state, st.detail = "unreadable", "query_timeout" if timed_out else type(exc).__name__
-                return []
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
-    st.state, st.detail = "unreadable", last_err or "DatabaseError"
-    return []
-
-
-def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
-    """Unacknowledged S9 cloud inbox metadata rows inside the detector's age window (never reads `payload_json`)."""
-    db = home / ".local/state/djbclark-ade/cloud-inbox/inbox.db"
-    min_ts = now - CLOUD_UNACKED_MAX_AGE_S
-    max_ts = now - CLOUD_UNACKED_MIN_AGE_S
-    rows = read_sqlite_readonly(
-        "cloud-inbox",
-        db,
-        "SELECT inbox_id, received_at, transport FROM cloud_inbox_messages "
-        "WHERE acked_at IS NULL "
-        "AND typeof(received_at) IN ('integer', 'real') "
-        "AND received_at >= ? AND received_at <= ? "
-        "AND typeof(inbox_id) = 'text' AND length(inbox_id) = 24 "
-        "AND typeof(transport) = 'text' AND length(transport) <= 24 "
-        "ORDER BY received_at DESC, inbox_id DESC LIMIT ?",
-        (min_ts, max_ts, SQLITE_ROW_LIMIT + 1),
-        statuses,
-        row_limit=SQLITE_ROW_LIMIT,
-    )
-    out: list[dict] = []
-    for inbox_id, received_at, transport in rows:
-        out.append({"inbox_id": inbox_id, "received_at": received_at, "transport": transport})
-    return out
+    # Deterministic order: newest first, tie-broken by inbox_id descending; cap AFTER producer validation & age filter.
+    eligible.sort(key=lambda r: (r["received_at"], r["inbox_id"]), reverse=True)
+    if len(eligible) > CLOUD_INBOX_MAX_ITEMS:
+        eligible = eligible[:CLOUD_INBOX_MAX_ITEMS]
+        st.detail = f"truncated at {CLOUD_INBOX_MAX_ITEMS} rows"
+    return eligible
 
 
 def collect_sign_audits(home: Path, statuses: list[SourceStatus]) -> list[dict]:
     """Item-24 verification/approval audit JSONL rows from `sign-audit/verify.jsonl` (`ade_sign.append_audit`)."""
     audit_log = home / ".local/state/djbclark-ade/sign-audit/verify.jsonl"
-    return read_jsonl("sign-verify-audit", audit_log, statuses)
+    return read_jsonl("sign-verify-audit", audit_log, statuses, include_offsets=True)
 
 
 def default_scan_stalls(home: Path, now: float) -> list[Any]:
@@ -644,13 +584,18 @@ def detect_sign_verify_failed_repeat(records: Records, now: float, window_s: flo
             continue
         fc_raw = r.get("failure_class")
         fc = safe_token(fc_raw, 32) if isinstance(fc_raw, str) and fc_raw else "unknown"
-        nonce = r.get("nonce") if isinstance(r.get("nonce"), str) else ""
-        key_id = r.get("claimed_key_id") if isinstance(r.get("claimed_key_id"), str) else ""
-        scope = r.get("receiver_scope") if isinstance(r.get("receiver_scope"), str) else ""
-        sig = (ts_raw, op, fc, nonce, key_id, scope)
-        ord_n = seen_same.get(sig, 0)
-        seen_same[sig] = ord_n + 1
-        fid = short_hash(f"{ts_raw}|{op}|{fc}|{nonce}|{key_id}|{scope}|{ord_n}", 12)
+        loc = r.get("_selfeval_loc")
+        if isinstance(loc, str) and loc:
+            # Stable across 8 MiB tail rollover: binds file generation (dev:ino) + absolute byte offset.
+            fid = short_hash(f"{loc}|{ts_raw}|{op}|{fc}", 12)
+        else:
+            nonce = r.get("nonce") if isinstance(r.get("nonce"), str) else ""
+            key_id = r.get("claimed_key_id") if isinstance(r.get("claimed_key_id"), str) else ""
+            scope = r.get("receiver_scope") if isinstance(r.get("receiver_scope"), str) else ""
+            sig = (ts_raw, op, fc, nonce, key_id, scope)
+            ord_n = seen_same.get(sig, 0)
+            seen_same[sig] = ord_n + 1
+            fid = short_hash(f"{ts_raw}|{op}|{fc}|{nonce}|{key_id}|{scope}|{ord_n}", 12)
         items.append((op, Evidence(f"sign-verify-failed:{op}", f"sign-audit:{fid}", t,
                                    f"sign-verify-failed id={fid} op={op} class={fc}")))
     return [ev for grp in _group(items).values() if len(grp) >= SIGN_FAIL_MIN for ev in grp]
@@ -840,6 +785,8 @@ def render_text(reports: list[Reported], statuses: list[SourceStatus], window_h:
     for s in statuses:
         if s.state == "unreadable":
             lines.append(f"  SOURCE UNREADABLE: {scrub(s.name)} ({scrub(s.detail)}) {scrub(s.path)}")
+        elif s.state == "ok" and s.detail:
+            lines.append(f"  SOURCE NOTE: {scrub(s.name)} ({scrub(s.detail)}) {scrub(s.path)}")
     return "\n".join(lines)
 
 
