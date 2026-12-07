@@ -73,3 +73,12 @@ An all-`?` answer is a failed lookup, not a property of the agent: the id has no
 state file under `~/.paseo/agents/` (a typo, an archived-and-pruned agent, another
 host), its workspace id is not in `paseo workspace ls`, or `paseo` and `herdr`
 are not on `PATH`. Say so rather than omitting the field.
+
+## Verifying full IDs on send failure (2026-12-07)
+
+Whenever a `paseo send` or `paseo agent inspect` fails with `Agent not found` (or
+a similar lookup error), verify and read back the exact full UUID from
+`paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata before
+reporting the peer as unavailable (a single mistyped hex character — e.g.
+`...4c8c...` vs `...4c8b...` — can otherwise masquerade as a missing peer; see
+[docs/orchestration-practices.md](orchestration-practices.md) section 5a item 11).
