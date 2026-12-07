@@ -1053,6 +1053,26 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     )
     assert res_w["ok"] is True
 
+    # 8b. A SECOND fresh session using the SAME already-initialized session_db MUST succeed (unknown key_id != error)!
+    reg_fresh2 = intake.register_session(session_id="sess_fresh_02", lead_id=LEAD_UUID, sessions_file=rsa_sess_file, session_db=rsa_sdb)
+    assert reg_fresh2["ok"] is True
+
+    # 8c. Legacy already-bound sessions.json record with noncanonical PEM wrapping preserves hello retry idempotency!
+    sess_doc = json.loads(rsa_sess_file.read_text(encoding="utf-8"))
+    sess_doc["sessions"]["sess_wrap_01"]["public_key_pem"] = rewrapped
+    rsa_sess_file.write_text(json.dumps(sess_doc), encoding="utf-8")
+    os.chmod(rsa_sess_file, 0o600)
+    res_w_idem = intake.handle_hello(
+        json.dumps({
+            "v": 1, "type": "ade.cloud.hello", "session_id": "sess_wrap_01",
+            "challenge": reg_wrap["challenge"], "public_key_pem": kp_w["public_key_pem"],
+            "pop_sig_b64u": _sign_pop(kp_w["private_key_pem"], intake.build_pop_signing_input("sess_wrap_01", reg_wrap["challenge"], kp_w["public_key_pem"])),
+        }),
+        sessions_file=rsa_sess_file,
+        session_db=rsa_sdb,
+    )
+    assert res_w_idem["ok"] is True and res_w_idem["idempotent"] is True
+
     # 9. register_session propagates SignError from lookup_key (fails closed instead of treating error as absence).
     def boom_lookup(*_a, **_kw):
         raise ade_sign.SignError("store", "simulated SQLite busy")

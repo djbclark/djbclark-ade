@@ -144,6 +144,26 @@ def _with_sessions_lock(path: Path, fn: Callable[[dict[str, Any]], Any]) -> Any:
         os.close(lfd)
 
 
+def _lookup_key_optional(key_id: str, *, session_db: Path | None) -> ade_sign.KeyRecord | None:
+    """Return KeyRecord if present, None ONLY on explicit unknown key_id, and propagate all registry errors."""
+    try:
+        return ade_sign.lookup_key(key_id, session_db=session_db)
+    except ade_sign.SignError as exc:
+        if exc.failure_class == "key" and exc.message == "unknown key_id":
+            return None
+        raise
+
+
+def _pem_spki_der(pem: str) -> bytes | None:
+    lines = [ln.strip() for ln in pem.strip().splitlines() if ln.strip()]
+    if len(lines) < 3 or lines[0] != "-----BEGIN PUBLIC KEY-----" or lines[-1] != "-----END PUBLIC KEY-----":
+        return None
+    try:
+        return base64.b64decode("".join(lines[1:-1]), validate=True)
+    except ValueError:
+        return None
+
+
 def _prune_expired_sessions(data: dict[str, Any], now: int) -> None:
     """Drop expired sessions so long-running intake registries do not accumulate toward MAX_SESSIONS_BYTES."""
     sessions = data.get("sessions")
@@ -184,10 +204,10 @@ def register_session(
     def _op(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         # Check permanent session_db reservation UNDER the sessions lock so a concurrent handle_hello
         # binding this session_id cannot race between expiry check and registration.
-        # Fail closed on registry lookup errors (never treat SignError as key absence).
+        # Only explicit "unknown key_id" proves absence; all DB/lock/ambiguous-key errors fail closed.
         if sdb.exists():
             try:
-                existing_key = ade_sign.lookup_key(key_id, session_db=sdb)
+                existing_key = _lookup_key_optional(key_id, session_db=sdb)
             except ade_sign.SignError as exc:
                 raise CloudIntakeError(
                     f"failed to verify permanent session key reservation for {session_id!r}: {exc.message}"
@@ -341,8 +361,9 @@ def handle_hello(
             raise CloudIntakeError("Ed25519 proof-of-possession signature verification failed")
 
         if rec.get("key_id") is not None:
-            stored_pub = str(rec.get("public_key_pem") or "").strip() + "\n"
-            if stored_pub == canonical_pub:
+            stored_der = _pem_spki_der(str(rec.get("public_key_pem") or ""))
+            canon_der = _pem_spki_der(canonical_pub)
+            if stored_der is not None and stored_der == canon_der:
                 return {
                     "ok": True,
                     "action": "hello",
@@ -371,7 +392,7 @@ def handle_hello(
             # Reconcile partial-commit crash (key persisted in session_db before sessions.json was replaced)
             # ONLY if the existing DB key matches owner, canonical key material, provenance, expiry, and unrevoked state.
             try:
-                existing = ade_sign.lookup_key(key_id, session_db=session_db)
+                existing = _lookup_key_optional(key_id, session_db=session_db)
             except ade_sign.SignError as lookup_exc:
                 raise CloudIntakeError(f"failed to register session key: {exc.message} (lookup failed: {lookup_exc.message})") from exc
             if (
