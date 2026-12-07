@@ -375,9 +375,16 @@ plus the PRs ahead of it; it removes a PR whose checks fail or that conflicts. S
 can still carry, and it does **not** remove the need for item 3: a textual conflict still falls out of the queue and needs
 resolving. Three caveats must hold before anyone turns it on:
 
-***a.*** **Availability.** Merge queues are for public repositories owned by an organization (or private ones on Enterprise
-Cloud). `djbclark/djbclark-ade` is user-owned today; the queue becomes possible only after the repository moves to `frdminc`
-(`~/CLAUDE.md` item 41, `project_frdminc_org_move`) and only while it is public.
+***a.*** **Availability.** The "Who can use this feature?" box of GitHub's
+[Managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+page (checked 2026-12-07) reads: "Pull request merge queues are available in any public repository owned by an organization, or
+in private repositories owned by organizations using GitHub Enterprise Cloud." The box is in the rendered HTML only (found
+with `curl`; the page's Markdown export and a text-extracting fetch tool leave it out, so reading those alone misses it). The
+2023 announcements say the same ([changelog](https://github.blog/changelog/2023-07-12-pull-request-merge-queue-is-now-generally-available/): "available on
+private and public repos on the GitHub Enterprise Cloud plan", "all public repos owned by organizations"). Both the public and
+the private case need an organization as the owner. `djbclark/djbclark-ade` is user-owned today; the queue becomes possible only
+after the repository moves to `frdminc` (`~/CLAUDE.md` item 41, `project_frdminc_org_move`) and, on a non-Enterprise plan, only
+while it is public.
 
 ***b.*** **The `merge_group` event.** Checks that branch protection requires must also run on `merge_group`; the docs say the
 queue "will wait for required checks to be reported" and that the event "is separate from the `pull_request` and `push`
