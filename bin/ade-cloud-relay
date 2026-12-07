@@ -409,6 +409,25 @@ def cmd_send(a) -> int:
             ade_sign = _load_ade_sign()
         except RuntimeError as e:
             return fail(EXIT_USAGE, str(e))
+        # Confirm actual GitHub thread kind before signing/posting so `--issue N` on a PR fails closed.
+        drop_env = (a.sign_key_env,) if a.sign_key_env else ()
+        try:
+            kr = run_gh(
+                ["api", f"repos/{repo}/issues/{number}", "--jq", 'if .pull_request then "pr" else "issue" end'],
+                drop_env=drop_env,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return fail(EXIT_GH, f"cannot confirm GitHub thread kind before signing; nothing posted: {e}")
+        if kr.returncode:
+            return fail(EXIT_GH, f"gh api thread-kind check exited {kr.returncode}: {kr.stderr.strip()[:300]}")
+        actual_kind = kr.stdout.strip()
+        if actual_kind not in ("pr", "issue"):
+            return fail(EXIT_GH, f"unexpected GitHub thread kind response: {actual_kind!r}")
+        if actual_kind != kind:
+            return fail(
+                EXIT_USAGE,
+                f"thread #{number} in {repo} is a {actual_kind}, not a {kind}; rerun with --{actual_kind} {number}",
+            )
         to_obj: dict[str, str] = {"id": a.to}
         if a.to_inbox:
             to_obj["inbox"] = a.to_inbox
@@ -454,8 +473,8 @@ def cmd_send(a) -> int:
                 return fail(EXIT_USAGE, "message body markdown syntax interferes with signed envelope framing (unclosed fence or HTML comment)")
         except ValueError as e:
             return fail(EXIT_USAGE, f"message body markdown syntax interferes with signed envelope framing: {e}")
-    if len(text) > MAX_BODY:
-        return fail(EXIT_USAGE, f"rendered comment is {len(text)} characters, over the {MAX_BODY} limit")
+    if signed_envelope_json is not None and len(text) > MAX_BODY:
+        return fail(EXIT_USAGE, f"rendered signed comment is {len(text)} characters, over the {MAX_BODY} limit")
     try:
         d = state_dir()
         d.mkdir(parents=True, exist_ok=True)
@@ -814,8 +833,11 @@ def cmd_verify_comment(a) -> int:
             "comment_created_at": node.get("createdAt"),
         }
     else:
-        if expected_repo is None or expected_number is None:
-            return fail(EXIT_USAGE, "--comment-file requires explicit --expected-repo OWNER/REPO and --expected-number N")
+        if expected_repo is None or expected_number is None or expected_kind is None:
+            return fail(
+                EXIT_USAGE,
+                "--comment-file requires explicit --expected-repo OWNER/REPO, --expected-number N, and --expected-kind pr|issue",
+            )
         try:
             comment_body = Path(a.comment_file).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
@@ -942,7 +964,7 @@ def main(argv=None) -> int:
     s.add_argument("--sign-key-id", help="registered item-24 key_id (required with --signed)")
     s.add_argument("--sign-key-env", help="environment variable holding PEM private key")
     s.add_argument("--sign-key-file", help="path to 0600 PEM private key file")
-    s.add_argument("--sign-kind", choices=("live", "handoff", "wake"), default=None)
+    s.add_argument("--sign-kind", choices=("live", "report"), default=None)
     s.add_argument("--sign-exp-seconds", type=positive, default=None)
     s.add_argument("--sign-static-keys", help="override item-24 static key registry TOML path")
     s.add_argument("--sign-session-keys", help="override item-24 session key registry SQLite path")

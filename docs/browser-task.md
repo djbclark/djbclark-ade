@@ -55,7 +55,8 @@ ade-browser-task poll NAME [--interval-seconds N] [--max-wait-seconds N]
   `claude -> coding`), otherwise falls back under `--via auto` to
   `coding-bot ask -` when on PATH; credential-bearing rendered prompts (and
   variables, URLs, or metadata) are refused before any transport write.
-  Passing `--signed` attaches a trailing top-level item-24 (`ade-agent-message`)
+  Passing `--signed` attaches a trailing top-level `ade-signed-message-v1`
+  fenced code block containing an item-24 (`type: "ade-agent-message"`)
   Ed25519-signed envelope (`docs/signed-agent-message.md`) and requires
   `--sign-key-id` (registered in the static or session key registry) plus a
   matching PEM private key via `--sign-key-env`, `--sign-key-file` (`0600`), or

@@ -675,3 +675,14 @@ def test_peer_link_signed_relay_roundtrip_and_refusals(tmp_path: Path) -> None:
             os.environ.pop("BT_CUSTOM_SIGN_KEY", None)
         else:
             os.environ["BT_CUSTOM_SIGN_KEY"] = old_custom
+
+
+def test_browser_task_framing_tracks_nested_details_and_closed_html_comments():
+    # Nested <details> where outer remains unclosed MUST be detected as unclosed HTML.
+    assert abt._has_unclosed_html_block("<details>\n<details>\nSafe task\n</details>\n") is True
+    # Balanced nested <details> is allowed.
+    assert abt._has_unclosed_html_block("<details>\n<details>\nSafe\n</details>\n</details>\n") is False
+    # A lone fence-looking line inside a closed HTML comment is ignored consistently by both checks.
+    comment_with_fence = "<!--\n```\n-->\nSafe task\n"
+    assert abt._has_unclosed_code_fence(comment_with_fence) is False
+    assert abt._has_unclosed_html_block(comment_with_fence) is False

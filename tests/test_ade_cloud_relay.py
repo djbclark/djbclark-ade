@@ -40,6 +40,12 @@ case "$1" in
       printf '%s\n' "$FAKE_EDITOR_JSON"
       exit 0
     fi
+    case "$2" in
+      repos/*/issues/*)
+        printf '%s\n' "${{FAKE_THREAD_KIND:-pr}}"
+        exit 0
+        ;;
+    esac
     cat {comments}
     ;;
 esac
@@ -463,7 +469,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(bad_fence), "--signed", "--to", "cloud-worker-1",
         "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
-        "--sign-static-keys", str(static_keys),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
     )
     assert r_smuggle.returncode == 2
 
@@ -474,17 +480,42 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(unclosed), "--signed", "--to", "cloud-worker-1",
         "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
-        "--sign-static-keys", str(static_keys),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
     )
     assert r_unclosed.returncode == 2
     assert "framing" in json.loads(r_unclosed.stdout)["error"]
+
+    # Sending --issue against a thread that GitHub reports as a PR MUST fail closed before signing/posting.
+    r_kind_mismatch = relay(
+        {**e, "FAKE_THREAD_KIND": "pr"}, "send", "--issue", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
+    )
+    assert r_kind_mismatch.returncode == 2
+    assert "is a pr, not a issue" in json.loads(r_kind_mismatch.stdout)["error"]
+
+    # Existing 60,000-char unsigned body stays accepted without header-size regression.
+    big_unsigned = tmp_path / "big_unsigned.md"
+    big_unsigned.write_text("a" * 60000, encoding="utf-8")
+    r_big_u = relay(e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER, "--file", str(big_unsigned))
+    assert r_big_u.returncode == 0, f"stdout={r_big_u.stdout} stderr={r_big_u.stderr}"
+
+    # Valid --signed send with --sign-kind report works (matches item-24 ALLOWED_KINDS).
+    r_report = relay(
+        e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--signed", "--sign-kind", "report", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
+    )
+    assert r_report.returncode == 0, f"stdout={r_report.stdout} stderr={r_report.stderr}"
 
     # Valid --signed send posts comment with embedded item-24 envelope and never leaks private key.
     r_send = relay(
         e, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(msg), "--signed", "--to", "cloud-worker-1",
         "--sign-key-id", "relay-sender-k1", "--sign-key-file", str(priv_file),
-        "--sign-static-keys", str(static_keys),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
     )
     assert r_send.returncode == 0, f"stdout={r_send.stdout} stderr={r_send.stderr}"
     sent_obj = json.loads(r_send.stdout)
@@ -497,12 +528,13 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     assert "BEGIN PRIVATE KEY" not in posted_text
     assert "```ade-signed-message-v1\n" in posted_text
 
-    # verify-comment verifies signature, binds repo/number/header, and returns payload when requested.
+    # verify-comment verifies signature, binds repo/number/kind/header, and returns payload when requested.
     r_ver = relay(
         e, "verify-comment", "--comment-file", str(posted_md),
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "42",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(replay_db),
@@ -523,6 +555,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "42",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(replay_db),
@@ -538,6 +571,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "99",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(replay2),
@@ -548,6 +582,20 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     assert wrong_res["failure_class"] == "policy"
     assert wrong_res["consumed"] is False
     assert "does not match expected #99" in wrong_res["reason"]
+
+    # File mode without explicit --expected-kind also fails closed before consuming nonce!
+    r_no_kind = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay2),
+        "--audit-log", str(audit_log),
+    )
+    assert r_no_kind.returncode == 2
+    assert "--expected-kind" in json.loads(r_no_kind.stdout)["error"]
 
     # Because the rejected wrong-thread check did NOT consume the nonce, verifying on the right thread STILL succeeds!
     r_after_wrong = relay(
@@ -587,6 +635,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "42",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(tmp_path / "replay4.db"),
@@ -606,6 +655,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "42",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(tmp_path / "replay5.db"),
@@ -623,6 +673,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-to", "cloud-worker-1",
         "--expected-repo", "djbclark/r",
         "--expected-number", "42",
+        "--expected-kind", "pr",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
         "--replay-db", str(tmp_path / "replay5b.db"),
@@ -637,10 +688,13 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     fake_gh_env = tmp_path / "gh-env-check"
     fake_gh_env.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os\n"
+        "import json, os, sys\n"
         "keys = ('ADE_SIGN_PRIVATE_KEY_PEM', 'ADE_SIGN_PRIVATE_KEY', 'CUSTOM_SIGN_KEY_VAR')\n"
         f"open({str(env_dump)!r}, 'w').write(json.dumps({{k: (k in os.environ) for k in keys}}))\n"
-        "print('https://github.com/djbclark/r/pull/42#issuecomment-999')\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'api':\n"
+        "    print('pr')\n"
+        "else:\n"
+        "    print('https://github.com/djbclark/r/pull/42#issuecomment-999')\n"
     )
     fake_gh_env.chmod(0o755)
     # 1) Default ADE_SIGN_PRIVATE_KEY_PEM env signing (no --sign-key-env flag)
@@ -651,7 +705,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         e_def, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(msg), "--signed", "--to", "cloud-worker-1",
         "--sign-key-id", "relay-sender-k1",
-        "--sign-static-keys", str(static_keys),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
     )
     assert r_def.returncode == 0, f"stdout={r_def.stdout} stderr={r_def.stderr}"
     seen_def = json.loads(env_dump.read_text(encoding="utf-8"))
@@ -666,7 +720,7 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         e_key, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
         "--file", str(msg), "--signed", "--to", "cloud-worker-1",
         "--sign-key-id", "relay-sender-k1", "--sign-key-env", "CUSTOM_SIGN_KEY_VAR",
-        "--sign-static-keys", str(static_keys),
+        "--sign-static-keys", str(static_keys), "--sign-session-keys", str(session_db),
     )
     assert r_env.returncode == 0, f"stdout={r_env.stdout} stderr={r_env.stderr}"
     seen_env = json.loads(env_dump.read_text(encoding="utf-8"))

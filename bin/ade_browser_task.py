@@ -517,30 +517,19 @@ _HTML_CLOSE = {
 }
 
 
-def _has_unclosed_code_fence(text: str) -> bool:
-    """Return True if text leaves a top-level Markdown code fence open at EOF."""
-    fence: tuple[str, int] | None = None
-    for raw in text.splitlines():
-        if fence is not None:
-            m = _TOP_CLOSE_FENCE.match(raw)
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
-                fence = None
-            continue
-        m = _TOP_OPEN_FENCE.match(raw)
-        if m:
-            delim = m.group(1)
-            info = m.group(2).strip()
-            if delim[0] == "`" and "`" in info:
-                continue
-            fence = (delim[0], len(delim))
-    return fence is not None
+_DETAILS_OPEN = re.compile(r"<details\b[^>]*>", re.IGNORECASE)
+_DETAILS_CLOSE = re.compile(r"</details>", re.IGNORECASE)
 
 
-def _extract_unique_signed_envelope(text: str) -> str:
-    """Explicit transport-grammar extractor verifying a unique trailing top-level signed envelope block."""
+def _scan_transport_grammar(text: str) -> tuple[list[str], bool, bool, bool]:
+    """Unified transport-grammar scanner tracking code fences, HTML comments, <pre>, and nested <details>.
+
+    Returns (signed_blocks, has_unclosed_fence, has_unclosed_html, saw_trailing_after_signed).
+    """
     blocks: list[str] = []
     fence: tuple[str, int, bool, list[str]] | None = None
-    html_end = None
+    html_end = None  # active closer regex for <!-- or <pre>
+    details_depth = 0
     saw_trailing = False
     for raw in text.splitlines():
         if fence is not None:
@@ -555,47 +544,53 @@ def _extract_unique_signed_envelope(text: str) -> str:
             continue
         if blocks and raw.strip():
             saw_trailing = True
-        if html_end is not None:
-            s = raw
-            m = html_end.search(s)
+        if html_end is None and details_depth == 0:
+            m = _TOP_OPEN_FENCE.match(raw)
             if m:
-                s = s[m.end():]
-                html_end = None
-                while True:
-                    m2 = _HTML_OPEN.search(s)
-                    if not m2:
-                        break
-                    html_end = _HTML_CLOSE[m2.group(0).lower()]
-                    s = s[m2.end():]
-                    m3 = html_end.search(s)
-                    if not m3:
-                        break
-                    s = s[m3.end():]
-                    html_end = None
-            continue
-        m = _TOP_OPEN_FENCE.match(raw)
-        if m:
-            delim = m.group(1)
-            info = m.group(2).strip()
-            if delim[0] == "`" and "`" in info:
-                continue
-            fence = (delim[0], len(delim), info == SIGNED_FENCE_TAG, [])
-            continue
+                delim = m.group(1)
+                info = m.group(2).strip()
+                if not (delim[0] == "`" and "`" in info):
+                    fence = (delim[0], len(delim), info == SIGNED_FENCE_TAG, [])
+                    continue
         s = raw
-        while True:
-            m2 = _HTML_OPEN.search(s)
-            if not m2:
+        while s:
+            if html_end is not None:
+                mc = html_end.search(s)
+                if not mc:
+                    break
+                s = s[mc.end():]
+                html_end = None
+                continue
+            # Outside <!-- / <pre>: scan next HTML opener or </details> closer in left-to-right order.
+            m_open = _HTML_OPEN.search(s)
+            m_dclose = _DETAILS_CLOSE.search(s) if details_depth > 0 else None
+            if m_dclose is not None and (m_open is None or m_dclose.start() < m_open.start()):
+                details_depth -= 1
+                s = s[m_dclose.end():]
+                continue
+            if m_open is None:
                 break
-            html_end = _HTML_CLOSE[m2.group(0).lower()]
-            s = s[m2.end():]
-            m3 = html_end.search(s)
-            if not m3:
-                break
-            s = s[m3.end():]
-            html_end = None
-    if fence is not None:
+            tag = m_open.group(0).lower()
+            s = s[m_open.end():]
+            if tag == "<details":
+                details_depth += 1
+            else:
+                html_end = _HTML_CLOSE[tag]
+    return blocks, fence is not None, (html_end is not None or details_depth > 0), saw_trailing
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    """Return True if text leaves an outside-HTML top-level Markdown code fence open at EOF."""
+    _, unclosed_fence, _, _ = _scan_transport_grammar(text)
+    return unclosed_fence
+
+
+def _extract_unique_signed_envelope(text: str) -> str:
+    """Explicit transport-grammar extractor verifying a unique trailing top-level signed envelope block."""
+    blocks, unclosed_fence, unclosed_html, saw_trailing = _scan_transport_grammar(text)
+    if unclosed_fence:
         raise BrowserTaskError("rendered prompt leaves a Markdown code fence unclosed before signed envelope")
-    if html_end is not None:
+    if unclosed_html:
         raise BrowserTaskError("rendered prompt leaves an HTML comment, <pre>, or <details> block unclosed")
     if len(blocks) != 1 or saw_trailing or not blocks[0]:
         raise BrowserTaskError("signed envelope framing check failed (missing or ambiguous envelope block)")
@@ -603,38 +598,9 @@ def _extract_unique_signed_envelope(text: str) -> str:
 
 
 def _has_unclosed_html_block(text: str) -> bool:
-    """Return True if text leaves an outside-fence HTML comment, <pre>, or <details> block open at EOF."""
-    fence: tuple[str, int] | None = None
-    end = None
-    for raw in text.splitlines():
-        if fence is not None:
-            m = _TOP_CLOSE_FENCE.match(raw)
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
-                fence = None
-            continue
-        if end is None:
-            m = _TOP_OPEN_FENCE.match(raw)
-            if m:
-                delim = m.group(1)
-                info = m.group(2).strip()
-                if not (delim[0] == "`" and "`" in info):
-                    fence = (delim[0], len(delim))
-                    continue
-        s = raw
-        while True:
-            if end is not None:
-                m = end.search(s)
-                if not m:
-                    break
-                s = s[m.end():]
-                end = None
-                continue
-            m = _HTML_OPEN.search(s)
-            if not m:
-                break
-            end = _HTML_CLOSE[m.group(0).lower()]
-            s = s[m.end():]
-    return end is not None
+    """Return True if text leaves an outside-fence HTML comment, <pre>, or nested <details> block open at EOF."""
+    _, _, unclosed_html, _ = _scan_transport_grammar(text)
+    return unclosed_html
 
 
 def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
@@ -891,7 +857,10 @@ def relay_task(
       falls back to ``coding-bot ask``, else ``unsent`` with the prompt for operator paste.
     - ``signed=True`` attaches an item-24 Ed25519 signed envelope (``ade-signed-message-v1``)
       for ``peer-link`` delivery; fails closed if ``via="coding-bot"`` or signing fails.
-    - ``dry_run``: print-only; status ``dry-run`` (never invokes a subprocess).
+    - ``dry_run``: print-only; status ``dry-run``. Unsigned dry runs invoke no subprocesses;
+      ``signed=True`` dry runs invoke the local item-24 signing core (``lib/ade-sign/cli.js``)
+      using the configured key source to produce and verify the exact signed payload without
+      invoking ``peer-link`` or ``coding-bot`` (and raise ``BrowserTaskError`` on signing errors).
     """
     if via not in RELAY_VIAS:
         raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {via!r}")
