@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * ade-cloud-client — zero-dependency Node 22+ cloud-sandbox NATS WSS/443 client (S9 Phase 2).
+ * ade-cloud-client — zero-dependency Node >=22.13 cloud-sandbox NATS WSS/443 client (S9 Phase 2).
+ * (`ping`, `hello`, and `send` require Node >=22 and do not import `node:sqlite` at startup;
+ * `pull` and `ack-local` lazily load built-in `node:sqlite` requiring Node >=22.13.)
  *
  * Subcommands:
  *   ping      --server wss://cloud-nats.dclark.us:443 --creds PATH [--ca PATH]
@@ -10,21 +12,15 @@
  *             [--kind live|report] [--ttl S] [--state-dir DIR] [--stream NAME] [--ca PATH]
  *   pull      --server URL --creds PATH --session-id ID --expected-to ID --public-key-file PEM
  *             [--expected-inbox ID] [--expected-provenance mac-local|relay] [--expected-from-id ID]
- *             [--expected-key-id ID] [--batch N] [--drain-local] [--state-dir DIR] [--replay-file PATH]
- *             [--timeout-ms MS] [--ca PATH]
+ *             [--expected-key-id ID] [--batch N] [--drain-local] [--max-bytes B] [--state-dir DIR]
+ *             [--replay-file PATH] [--timeout-ms MS] [--ca PATH]
  *   ack-local --session-id ID --expected-to ID --delivery-id ID [--expected-inbox ID]
  *             [--state-dir DIR] [--replay-file PATH]
- *
- * Ephemeral Ed25519 session keypairs live in /dev/shm/ade-cloud-<uid>/<session_id> on Linux (0700/0600),
- * falling back to --state-dir or $ADE_CLOUD_RUNTIME_DIR when /dev/shm is unavailable.
- * Pull durability and replay state use built-in zero-dependency `node:sqlite` (`DatabaseSync`, WAL + FULL
- * synchronous + kernel busy-timeout locking) with explicit at-least-once local acknowledgment (`ack-local`).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { connectNats } from "../lib/ade-cloud/nats-ws.js";
 import {
@@ -41,12 +37,16 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ID_STR_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
 const KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
+const DELIVERY_ID_RE = /^[0-9a-f]{32}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const POP_DOMAIN = "ade-cloud-pop-v1\n";
 const DEFAULT_SKEW_SEC = 60; // Exact parity with bin/ade_sign.py DEFAULT_SKEW_SEC
 const MAX_REPLAY_ENTRIES = 10000;
+const DEFAULT_DRAIN_BATCH = 10;
+const DEFAULT_DRAIN_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_DRAIN_MAX_BYTES = 16 * 1024 * 1024;
 
 // Exact item-24 contract parity with bin/ade_sign.py
 const ALLOWED_KINDS = new Set(["live", "report"]);
@@ -109,7 +109,6 @@ function assertPrivateDir(dirPath) {
 }
 
 function ensurePrivateDir(dirPath) {
-  // Never chmod an existing path before validating it is a real, user-owned private directory.
   try {
     fs.lstatSync(dirPath);
     assertPrivateDir(dirPath);
@@ -190,8 +189,6 @@ function atomicWritePrivateFile(targetPath, content, mode = 0o600) {
 }
 
 function publishNoReplacePrivateFile(targetPath, content, mode = 0o600) {
-  // Write complete, fsynced temporary file first, then atomically publish via linkSync (no replace!).
-  // Guarantees targetPath NEVER exists empty/truncated on crash AND concurrent racers observe one winner.
   const dir = path.dirname(targetPath);
   assertPrivateDir(dir);
   const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
@@ -229,8 +226,6 @@ function loadOrCreateEphemeralKeypair(sessionDir) {
   const privPath = path.join(sessionDir, "ephemeral.key.pem");
   const pubPath = path.join(sessionDir, "ephemeral.pub.pem");
 
-  // Publish complete fsynced candidate key with atomic no-replace linkSync: never replaces an existing winner
-  // and never leaves a half-written key file on crash.
   const { privateKey } = crypto.generateKeyPairSync("ed25519");
   const candidatePrivPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const created = publishNoReplacePrivateFile(privPath, candidatePrivPem, 0o600);
@@ -299,13 +294,28 @@ function sha256Digest(str) {
   return `sha256:${crypto.createHash("sha256").update(str, "utf8").digest("hex")}`;
 }
 
-function openPullDb(storePath) {
+function computeDeliveryId(toId, fromKeyId, nonce) {
+  // Unambiguous tuple hash: immune to colons or delimiter collisions inside to_id or from_key_id.
+  return crypto
+    .createHash("sha256")
+    .update(canonicalize([toId, fromKeyId, nonce]), "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+async function openPullDb(storePath) {
+  // Lazy import so `ping`, `hello`, and `send` run on Node >=22.0 without requiring `node:sqlite`.
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import("node:sqlite"));
+  } catch (err) {
+    throw new Error(`pull/ack-local require Node >=22.13 with built-in node:sqlite (${err?.message || err})`);
+  }
   const dir = path.dirname(storePath);
   ensurePrivateDir(dir);
   if (fs.existsSync(storePath)) {
     assertPrivateRegularFile(storePath, { requirePrivateMode: true });
   } else {
-    // Pre-create mode 0600 file before SQLite opens it so it is never group/world readable.
     const fd = fs.openSync(storePath, fs.constants.O_WRONLY | fs.constants.O_CREAT, 0o600);
     fs.fchmodSync(fd, 0o600);
     fs.closeSync(fd);
@@ -317,16 +327,23 @@ function openPullDb(storePath) {
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec(`
     CREATE TABLE IF NOT EXISTS pull_deliveries (
-      replay_key TEXT PRIMARY KEY,
       to_id TEXT NOT NULL,
+      from_key_id TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      delivery_id TEXT NOT NULL UNIQUE,
       to_inbox TEXT NOT NULL,
       exp_sec INTEGER NOT NULL,
       digest TEXT NOT NULL,
       broker_acked INTEGER NOT NULL DEFAULT 0,
       local_acked INTEGER NOT NULL DEFAULT 0,
-      envelope_json TEXT
+      envelope_json TEXT,
+      PRIMARY KEY (to_id, from_key_id, nonce)
     )
   `);
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_pull_deliveries_endpoint_unacked " +
+    "ON pull_deliveries (to_id, to_inbox, local_acked)"
+  );
   return db;
 }
 
@@ -372,7 +389,6 @@ function verifyInboundEnvelope(
   if (expectedProvenance && obj.provenance !== expectedProvenance) {
     throw new Error("envelope provenance does not match --expected-provenance");
   }
-  // Parity with bin/ade_sign.py: mac-local and relay keys can only belong to owner_type == "agent".
   if (
     fromObj.type !== "agent" ||
     typeof fromObj.id !== "string" ||
@@ -433,7 +449,6 @@ function verifyInboundEnvelope(
   if (typeof obj.payload_hash !== "string" || !DIGEST_RE.test(obj.payload_hash)) {
     throw new Error("invalid payload_hash format");
   }
-  // Exact parity with bin/ade_sign.py: reject arrays and non-string/non-object payloads.
   if (
     obj.payload === null ||
     Array.isArray(obj.payload) ||
@@ -449,13 +464,14 @@ function verifyInboundEnvelope(
   if (sigOk !== true) {
     throw new Error("Ed25519 signature verification failed");
   }
-  // Stable replay identity independent of whether caller passed --expected-inbox!
-  const replayKey = `${toObj.id}:${fromObj.key_id}:${obj.nonce}`;
+  const deliveryId = computeDeliveryId(toObj.id, fromObj.key_id, obj.nonce);
   const envDigest = sha256Digest(canonicalize(obj));
   return {
     obj,
-    replayKey,
     toId: toObj.id,
+    fromKeyId: fromObj.key_id,
+    nonce: obj.nonce,
+    deliveryId,
     toInbox: toObj.inbox || "",
     expSec,
     envDigest,
@@ -578,7 +594,6 @@ async function cmdSend(flags) {
         expectedStream,
       });
     } catch (err) {
-      // Preserve generated retry nonce so caller can safely retry with `--nonce` without duplicating messages.
       err.retryInfo = { session_id: sessionId, nonce, msg_id: nonce };
       throw err;
     }
@@ -604,30 +619,31 @@ function resolvePullDbPath(sessionDir, flags) {
   return flags["replay-file"] ? path.resolve(flags["replay-file"]) : path.join(sessionDir, "pull-store.sqlite");
 }
 
-function cmdAckLocal(flags) {
+async function cmdAckLocal(flags) {
   const { "session-id": sessionId, "expected-to": expectedTo, "delivery-id": deliveryId } = flags;
   if (!sessionId || !expectedTo || !deliveryId) {
     throw new Error("ack-local requires --session-id, --expected-to, and --delivery-id");
   }
   if (!ID_STR_RE.test(expectedTo)) throw new Error("invalid --expected-to");
+  if (!DELIVERY_ID_RE.test(deliveryId)) throw new Error("invalid --delivery-id");
   const expectedInbox = flags["expected-inbox"] || null;
   if (expectedInbox !== null && !ID_STR_RE.test(expectedInbox)) {
     throw new Error("invalid --expected-inbox");
   }
   const sessionDir = resolveSessionStateDir(sessionId, flags["state-dir"] || null);
   const dbPath = resolvePullDbPath(sessionDir, flags);
-  const db = openPullDb(dbPath);
+  const db = await openPullDb(dbPath);
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
       const row = db
-        .prepare("SELECT to_id, to_inbox, local_acked FROM pull_deliveries WHERE replay_key = ?")
+        .prepare("SELECT to_id, to_inbox, local_acked FROM pull_deliveries WHERE delivery_id = ?")
         .get(deliveryId);
       if (!row || row.to_id !== expectedTo || (expectedInbox !== null && row.to_inbox !== expectedInbox)) {
         db.exec("ROLLBACK");
         throw new Error(`delivery_id not found for endpoint: ${deliveryId}`);
       }
-      db.prepare("UPDATE pull_deliveries SET local_acked = 1, envelope_json = NULL WHERE replay_key = ?").run(deliveryId);
+      db.prepare("UPDATE pull_deliveries SET local_acked = 1, envelope_json = NULL WHERE delivery_id = ?").run(deliveryId);
       db.exec("COMMIT");
     } catch (err) {
       try {
@@ -646,6 +662,12 @@ function cmdAckLocal(flags) {
   } finally {
     db.close();
   }
+}
+
+async function confirmBrokerAck(nc, replySubj, { timeoutMs, inboxPrefix }) {
+  // JetStream double-ACK: send `+ACK` as a request and wait for the consumer's confirmation reply
+  // (unlike a bare publish+flush, this proves the JetStream consumer applied the acknowledgment).
+  await nc.request(replySubj, "+ACK", { timeoutMs, inboxPrefix });
 }
 
 async function cmdPull(flags) {
@@ -670,31 +692,53 @@ async function cmdPull(flags) {
   const sessionDir = resolveSessionStateDir(sessionId, flags["state-dir"] || null);
   const dbPath = resolvePullDbPath(sessionDir, flags);
 
-  // Repeatable, endpoint-bound local recovery: returns all locally unacknowledged verified deliveries
-  // for this endpoint WITHOUT deleting them until the caller confirms receipt via `ack-local`.
+  // Bounded, paged, endpoint-scoped local recovery: honors --batch and --max-bytes so a full store
+  // can always be drained page-by-page and confirmed via `ack-local`.
   if (flags["drain-local"]) {
-    const db = openPullDb(dbPath);
+    const batch = flags.batch !== undefined ? Number(flags.batch) : DEFAULT_DRAIN_BATCH;
+    if (!Number.isSafeInteger(batch) || batch < 1 || batch > 100) {
+      throw new Error("--batch must be an integer between 1 and 100");
+    }
+    const maxBytes = flags["max-bytes"] !== undefined ? Number(flags["max-bytes"]) : DEFAULT_DRAIN_MAX_BYTES;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1024 || maxBytes > MAX_DRAIN_MAX_BYTES) {
+      throw new Error(`--max-bytes must be an integer between 1024 and ${MAX_DRAIN_MAX_BYTES}`);
+    }
+    const db = await openPullDb(dbPath);
     try {
-      const rows = expectedInbox !== null
-        ? db
-            .prepare(
-              "SELECT replay_key, broker_acked, envelope_json FROM pull_deliveries " +
-              "WHERE local_acked = 0 AND to_id = ? AND to_inbox = ? AND envelope_json IS NOT NULL " +
-              "ORDER BY rowid ASC"
-            )
-            .all(expectedTo, expectedInbox)
-        : db
-            .prepare(
-              "SELECT replay_key, broker_acked, envelope_json FROM pull_deliveries " +
-              "WHERE local_acked = 0 AND to_id = ? AND envelope_json IS NOT NULL " +
-              "ORDER BY rowid ASC"
-            )
-            .all(expectedTo);
-      const deliveries = rows.map((r) => ({
-        delivery_id: r.replay_key,
-        broker_acked: Boolean(r.broker_acked),
-        envelope: JSON.parse(r.envelope_json),
-      }));
+      const stmt = expectedInbox !== null
+        ? db.prepare(
+            "SELECT delivery_id, broker_acked, envelope_json FROM pull_deliveries " +
+            "WHERE local_acked = 0 AND to_id = ? AND to_inbox = ? AND envelope_json IS NOT NULL " +
+            "ORDER BY rowid ASC LIMIT ?"
+          )
+        : db.prepare(
+            "SELECT delivery_id, broker_acked, envelope_json FROM pull_deliveries " +
+            "WHERE local_acked = 0 AND to_id = ? AND envelope_json IS NOT NULL " +
+            "ORDER BY rowid ASC LIMIT ?"
+          );
+      const iter = expectedInbox !== null
+        ? stmt.iterate(expectedTo, expectedInbox, batch + 1)
+        : stmt.iterate(expectedTo, batch + 1);
+      const deliveries = [];
+      let totalBytes = 0;
+      let hasMore = false;
+      for (const r of iter) {
+        if (deliveries.length >= batch) {
+          hasMore = true;
+          break;
+        }
+        const rowBytes = Buffer.byteLength(r.envelope_json, "utf8");
+        if (deliveries.length > 0 && totalBytes + rowBytes > maxBytes) {
+          hasMore = true;
+          break;
+        }
+        totalBytes += rowBytes;
+        deliveries.push({
+          delivery_id: r.delivery_id,
+          broker_acked: Boolean(r.broker_acked),
+          envelope: JSON.parse(r.envelope_json),
+        });
+      }
       return {
         ok: true,
         action: "pull-drain-local",
@@ -702,8 +746,8 @@ async function cmdPull(flags) {
         session_id: sessionId,
         expected_to: expectedTo,
         count: deliveries.length,
+        has_more: hasMore,
         deliveries,
-        messages: deliveries.map((d) => d.envelope),
       };
     } finally {
       db.close();
@@ -725,7 +769,7 @@ async function cmdPull(flags) {
   const expectedKeyId = flags["expected-key-id"] || null;
   const pubKeyPem = fs.readFileSync(pubKeyFile, "utf8");
 
-  const db = openPullDb(dbPath);
+  const db = await openPullDb(dbPath);
   const nc = await connectNats({ serverUrl: server, credsFile: creds, caFile: flags.ca || null });
   const deliveries = [];
   const partialFailure = (errMsg) => ({
@@ -738,7 +782,6 @@ async function cmdPull(flags) {
     verified: true,
     count: deliveries.length,
     deliveries,
-    messages: deliveries.map((d) => d.envelope),
     error: errMsg,
     _exitCode: 1,
   });
@@ -746,13 +789,14 @@ async function cmdPull(flags) {
   try {
     const reqSubject = `$JS.API.CONSUMER.MSG.NEXT.ADE_CLOUD_OUT_V1.out_${sessionId}`;
     const timeoutMs = Number(flags["timeout-ms"] || 5000);
+    const inboxPrefix = `_INBOX.${sessionId}`;
     for (let i = 0; i < batch; i++) {
       let msg;
       try {
         msg = await nc.request(
           reqSubject,
           JSON.stringify({ batch: 1, no_wait: true }),
-          { timeoutMs, inboxPrefix: `_INBOX.${sessionId}` }
+          { timeoutMs, inboxPrefix }
         );
       } catch (err) {
         if (deliveries.length > 0) return partialFailure(err?.message || "pull interrupted mid-batch");
@@ -786,29 +830,34 @@ async function cmdPull(flags) {
         throw new Error(reason);
       }
 
-      // Single ACID SQLite transaction: prune only expired+broker_acked+local_acked rows,
-      // detect crash-recovery redelivery vs replay, enforce capacity fail-closed, and durably store
-      // the verified envelope BEFORE sending +ACK.
+      // Single ACID SQLite transaction:
+      // - Prune expired entries once local_acked=1 (bounded retirement even if prior broker_acked flag missed).
+      // - If identical envelope already stored (matching digest & endpoint): settle broker ACK cleanly;
+      //   emit locally only if local_acked=0 (never NAK a JetStream redelivery of an already-accepted message!).
+      // - If same (to_id, from_key_id, nonce) with DIFFERENT digest/endpoint: reject as replay (-NAK).
       let storeOutcome;
       try {
         db.exec("BEGIN IMMEDIATE");
         try {
           db.prepare(
-            "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND broker_acked = 1 AND local_acked = 1"
+            "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1"
           ).run(nowSec - DEFAULT_SKEW_SEC);
           const existing = db
-            .prepare("SELECT to_id, to_inbox, digest, broker_acked, envelope_json FROM pull_deliveries WHERE replay_key = ?")
-            .get(verified.replayKey);
+            .prepare(
+              "SELECT delivery_id, to_inbox, digest, broker_acked, local_acked, envelope_json " +
+              "FROM pull_deliveries WHERE to_id = ? AND from_key_id = ? AND nonce = ?"
+            )
+            .get(verified.toId, verified.fromKeyId, verified.nonce);
           if (existing) {
-            if (
-              existing.broker_acked === 0 &&
-              existing.digest === verified.envDigest &&
-              existing.to_id === verified.toId &&
-              existing.to_inbox === verified.toInbox
-            ) {
+            if (existing.digest === verified.envDigest && existing.to_inbox === verified.toInbox) {
               db.exec("COMMIT");
               storeOutcome = {
-                status: "recover",
+                status:
+                  existing.broker_acked === 0 && existing.local_acked === 0
+                    ? "redelivery_unacked"
+                    : "redelivery_settled",
+                deliveryId: existing.delivery_id,
+                alreadyBrokerAcked: existing.broker_acked === 1,
                 envelope: existing.envelope_json ? JSON.parse(existing.envelope_json) : verified.obj,
               };
             } else {
@@ -822,18 +871,21 @@ async function cmdPull(flags) {
               storeOutcome = { status: "capacity" };
             } else {
               db.prepare(
-                "INSERT INTO pull_deliveries (replay_key, to_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json) " +
-                "VALUES (?, ?, ?, ?, ?, 0, 0, ?)"
+                "INSERT INTO pull_deliveries " +
+                "(to_id, from_key_id, nonce, delivery_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)"
               ).run(
-                verified.replayKey,
                 verified.toId,
+                verified.fromKeyId,
+                verified.nonce,
+                verified.deliveryId,
                 verified.toInbox,
                 verified.expSec,
                 verified.envDigest,
                 JSON.stringify(verified.obj)
               );
               db.exec("COMMIT");
-              storeOutcome = { status: "stored", envelope: verified.obj };
+              storeOutcome = { status: "stored", deliveryId: verified.deliveryId, envelope: verified.obj };
             }
           }
         } catch (err) {
@@ -869,31 +921,42 @@ async function cmdPull(flags) {
         throw new Error(reason);
       }
 
-      // Send +ACK only after durable SQLite commit; keep envelope_json recoverable until explicit `ack-local`.
+      // Confirm broker ACK via JetStream double-ACK ONLY when msg.reply is present.
+      let brokerAcked = Boolean(storeOutcome.alreadyBrokerAcked);
       try {
         if (msg.reply) {
-          nc.publish(msg.reply, "+ACK");
-          await nc.flush();
-        }
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          db.prepare("UPDATE pull_deliveries SET broker_acked = 1 WHERE replay_key = ?").run(verified.replayKey);
-          db.exec("COMMIT");
-        } catch (err) {
-          try {
-            db.exec("ROLLBACK");
-          } catch {}
-          throw err;
+          await confirmBrokerAck(nc, msg.reply, { timeoutMs, inboxPrefix });
+          brokerAcked = true;
+          if (!storeOutcome.alreadyBrokerAcked) {
+            db.exec("BEGIN IMMEDIATE");
+            try {
+              db.prepare("UPDATE pull_deliveries SET broker_acked = 1 WHERE delivery_id = ?").run(storeOutcome.deliveryId);
+              db.exec("COMMIT");
+            } catch (err) {
+              try {
+                db.exec("ROLLBACK");
+              } catch {}
+              throw err;
+            }
+          }
         }
       } catch (err) {
-        const reason = `post-store ACK/update failed (item remains recoverable via --drain-local): ${err.message}`;
+        const reason = `post-store broker ACK/update failed (item remains recoverable via --drain-local): ${err.message}`;
+        if (deliveries.length > 0) return partialFailure(reason);
+        throw new Error(reason);
+      }
+
+      // If this was a broker redelivery of an item that was already broker-ACKed or locally acknowledged,
+      // settle the broker consumer cleanly (never NAK into a retry loop) and do not re-emit locally.
+      if (storeOutcome.status === "redelivery_settled") {
+        const reason = "outbound message already replayed (broker redelivery settled)";
         if (deliveries.length > 0) return partialFailure(reason);
         throw new Error(reason);
       }
 
       deliveries.push({
-        delivery_id: verified.replayKey,
-        broker_acked: true,
+        delivery_id: storeOutcome.deliveryId,
+        broker_acked: brokerAcked,
         envelope: storeOutcome.envelope,
       });
     }
@@ -906,12 +969,17 @@ async function cmdPull(flags) {
       verified: true,
       count: deliveries.length,
       deliveries,
-      messages: deliveries.map((d) => d.envelope),
     };
   } finally {
     nc.close();
     db.close();
   }
+}
+
+async function writeStdoutAndWait(text) {
+  await new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
+  });
 }
 
 async function main() {
@@ -921,22 +989,24 @@ async function main() {
   else if (cmd === "hello") res = await cmdHello(flags);
   else if (cmd === "send") res = await cmdSend(flags);
   else if (cmd === "pull") res = await cmdPull(flags);
-  else if (cmd === "ack-local") res = cmdAckLocal(flags);
+  else if (cmd === "ack-local") res = await cmdAckLocal(flags);
   else throw new Error(`unsupported subcommand: ${cmd || "(none)"} (expected ping|hello|send|pull|ack-local)`);
   const exitCode = res._exitCode || 0;
   if ("_exitCode" in res) delete res._exitCode;
-  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-  if (exitCode !== 0) process.exit(exitCode);
+  await writeStdoutAndWait(`${JSON.stringify(res, null, 2)}\n`);
+  process.exitCode = exitCode;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((err) => {
+  main().catch(async (err) => {
     const payload = {
       ok: false,
       error: err?.message || "client error",
       ...(err?.retryInfo ? err.retryInfo : {}),
     };
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
-    process.exit(1);
+    try {
+      await writeStdoutAndWait(`${JSON.stringify(payload)}\n`);
+    } catch {}
+    process.exitCode = 1;
   });
 }

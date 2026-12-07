@@ -643,6 +643,9 @@ def test_cross_runtime_cli_send_and_python_report_pull_parity(tmp_path: Path) ->
                             body = raw[hdr_len:].decode("utf-8")
                             if subj.startswith("$JS.ACK."):
                                 acks.append(body)
+                                if reply:
+                                    sid = sids.get(reply, "1")
+                                    conn.sendall(f"MSG {reply} {sid} 0\r\n\r\n".encode("utf-8"))
                             elif subj.startswith("$JS.API.CONSUMER.MSG.NEXT.") and reply:
                                 sid = sids.get(reply, "1")
                                 if pull_items:
@@ -708,7 +711,9 @@ def test_cross_runtime_cli_send_and_python_report_pull_parity(tmp_path: Path) ->
         )
         pulled = json.loads(p_out.stdout)
         assert pulled["ok"] is True and pulled["count"] == 1
-        assert pulled["messages"][0]["kind"] == "report"
+        assert "messages" not in pulled
+        assert pulled["deliveries"][0]["broker_acked"] is True
+        assert pulled["deliveries"][0]["envelope"]["kind"] == "report"
         assert acks == ["+ACK"]
     finally:
         stop_ev.set()
