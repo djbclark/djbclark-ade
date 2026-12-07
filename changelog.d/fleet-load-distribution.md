@@ -1,2 +1,3 @@
 ### Added
-- Enabled automatic cross-host fleet distribution by default (`config/fleet.toml` `enabled = true`), updated `skills/fan-out/SKILL.md` with fleet planning/remote-report/archive guidance, set `BG_ALLOW_LOCAL_CI_ONLY=1` in `bin/ade_fleet_exec.py` so offloaded `bgrun` shadow directories do not re-trigger the caller's CI-first gate, and appended NixOS system bin paths in `bin/ade_sched.py` when `/run/current-system/sw/bin` exists (#PR).
+
+- Added the frontier-reviewed architecture and phased implementation design for automatic cross-host worker and `bgrun` build distribution with a manual `mac`/`bigmac` interactive-host switch in `docs/fleet-load-distribution.md` (#1363)

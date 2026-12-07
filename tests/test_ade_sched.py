@@ -406,7 +406,8 @@ def test_start_timeout(kw, timeout):
     assert f"TimeoutStartSec={timeout}s" in S.render_systemd(job(**kw))[0]["t.job.service"]
 
 
-def test_path_prefix_on_systemd_and_cron():
+def test_path_prefix_on_systemd_and_cron(monkeypatch, tmp_path):
+    monkeypatch.setattr(S, "NIXOS_SW_BIN", tmp_path / "no-nixos")
     j = job(EnvironmentVariables={"PATH": "/Users/x/.local/bin:/opt/homebrew/bin:/usr/bin"})
     svc = S.render_systemd(j)[0]["t.job.service"]
     assert 'Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/Users/x/.local/bin:/opt/homebrew/bin"' in svc
@@ -422,11 +423,17 @@ def test_nixos_path_suffix_included_when_sw_bin_exists(monkeypatch, tmp_path):
     nix_bin.mkdir()
     monkeypatch.setattr(S, "NIXOS_SW_BIN", nix_bin)
     svc = S.render_systemd(job())[0]["t.job.service"]
-    assert "/run/current-system/sw/bin" in svc
-    assert "/etc/profiles/per-user/%u/bin" in svc
+    expected_sd = (
+        'Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:'
+        '/run/wrappers/bin:%h/.nix-profile/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin"'
+    )
+    assert expected_sd in svc
     block, _ = S.render_cron(job(), home="/home/alice")
-    assert "/run/current-system/sw/bin" in block
-    assert "/home/alice/.nix-profile/bin" in block
+    expected_cron = (
+        "/usr/bin/env PATH=/home/alice/.local/bin:/usr/local/bin:/usr/bin:/bin:"
+        "/run/wrappers/bin:/home/alice/.nix-profile/bin:/etc/profiles/per-user/alice/bin:/run/current-system/sw/bin /bin/true"
+    )
+    assert expected_cron in block
 
 
 @pytest.mark.parametrize("version,line", [(None, "StandardOutput=append:/o.log"), (255, "StandardOutput=append:/o.log"),

@@ -92,6 +92,7 @@ ENV_BIN = {"launchctl": "ADE_SCHED_LAUNCHCTL", "systemctl": "ADE_SCHED_SYSTEMCTL
            "crontab": "ADE_SCHED_CRONTAB"}
 PATH_PREFIX = ("/usr/local/bin", "/usr/bin", "/bin")   # after ~/.local/bin, on systemd and cron (plist PATHs are Mac paths)
 NIXOS_SW_BIN = Path("/run/current-system/sw/bin")
+REPO = Path(__file__).resolve().parent.parent
 
 
 def _nixos_path_suffix(*, systemd: bool, home: str = "") -> tuple[str, ...]:
@@ -99,9 +100,9 @@ def _nixos_path_suffix(*, systemd: bool, home: str = "") -> tuple[str, ...]:
         return ()
     if systemd:
         return ("/run/wrappers/bin", "%h/.nix-profile/bin", "/etc/profiles/per-user/%u/bin", "/run/current-system/sw/bin")
-    user = os.environ.get("USER") or Path(home).name or "root"
+    home_name = Path(home).name if home else ""
+    user = home_name or os.environ.get("USER") or "root"
     return ("/run/wrappers/bin", f"{home}/.nix-profile/bin", f"/etc/profiles/per-user/{user}/bin", "/run/current-system/sw/bin")
-REPO = Path(__file__).resolve().parent.parent
 
 
 class SchedError(Exception):
