@@ -190,10 +190,28 @@ def read_jsonl(
         base_offset = 0
         with os.fdopen(fd, "rb", closefd=False) as f:
             if size > TAIL_BYTES:
-                f.seek(size - TAIL_BYTES)
-                cut = f.readline()                              # drop the cut line
-                base_offset = size - TAIL_BYTES + len(cut)
-            data = f.read(TAIL_BYTES)
+                # Single bounded read including 1 preceding byte so a tail landing cleanly on a
+                # record boundary keeps that complete record, and an oversized line never reads past TAIL_BYTES.
+                tail_start = size - TAIL_BYTES
+                f.seek(tail_start - 1)
+                raw_buf = f.read(TAIL_BYTES + 1)
+                if len(raw_buf) <= 1:
+                    data = b""
+                    base_offset = tail_start
+                elif raw_buf[0:1] == b"\n":
+                    data = raw_buf[1:]
+                    base_offset = tail_start
+                else:
+                    body = raw_buf[1:]
+                    nl = body.find(b"\n")
+                    if nl == -1:
+                        data = b""
+                        base_offset = tail_start + len(body)
+                    else:
+                        data = body[nl + 1:]
+                        base_offset = tail_start + nl + 1
+            else:
+                data = f.read(TAIL_BYTES)
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return []
@@ -242,20 +260,43 @@ class Records:
 
 
 def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) -> list[dict]:
-    """Read strictly payload-free unacked S9 cloud inbox metadata from `cloud-inbox/unacked-meta.json`.
+    """Read strictly payload-free unacked S9 cloud inbox metadata from `cloud-inbox/inbox.unacked-meta.json`.
 
     Never touches SQLite WAL sidecars, never creates temporary files (true zero-write `--dry-run`), and never
-    reads `payload_json` or sender text. Producer-contract filtering and age bounds run before the row cap so
-    malformed or out-of-window entries cannot displace eligible rows; truncation is surfaced in `SourceStatus.detail`."""
-    meta_path = home / ".local/state/djbclark-ade/cloud-inbox/unacked-meta.json"
+    reads `payload_json` or sender text. Detects producer staleness (`inbox.unacked-meta.dirty` or `inbox.db`
+    present without a projection -> `unreadable`, exit 3), validates producer-contract fields and age bounds
+    before the 5,000-row cap, and surfaces producer or consumer truncation in `SourceStatus.detail`."""
+    inbox_dir = home / ".local/state/djbclark-ade/cloud-inbox"
+    meta_path = inbox_dir / "inbox.unacked-meta.json"
+    dirty_path = inbox_dir / "inbox.unacked-meta.dirty"
+    db_path = inbox_dir / "inbox.db"
     st = SourceStatus("cloud-inbox", str(meta_path))
     statuses.append(st)
+
+    try:
+        os.lstat(dirty_path)
+        st.state, st.detail = "unreadable", "projection stale (dirty marker present; run ade-cloud-inbox sync-meta)"
+        return []
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+        return []
+
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(meta_path), flags)
     except FileNotFoundError:
-        st.state = "absent"
-        return []
+        try:
+            os.lstat(db_path)
+            st.state, st.detail = "unreadable", "projection missing while inbox.db exists; run ade-cloud-inbox sync-meta"
+            return []
+        except FileNotFoundError:
+            st.state = "absent"
+            return []
+        except OSError as exc:
+            st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
+            return []
     except OSError as exc:
         st.state, st.detail = "unreadable", errno.errorcode.get(exc.errno or 0, "OSError")
         return []
@@ -286,6 +327,7 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
     if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("unacked"), list):
         st.state, st.detail = "unreadable", "invalid schema"
         return []
+    producer_truncated = doc.get("truncated") is True
 
     eligible: list[dict] = []
     for item in doc["unacked"]:
@@ -305,7 +347,11 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
         ):
             st.skipped_lines += 1
             continue
-        t = float(rec_at)
+        try:
+            t = float(rec_at)
+        except (OverflowError, ValueError):
+            st.skipped_lines += 1
+            continue
         if not math.isfinite(t) or t > now + SKEW_S:
             continue
         age = now - t
@@ -317,6 +363,8 @@ def collect_cloud_inbox(home: Path, now: float, statuses: list[SourceStatus]) ->
     if len(eligible) > CLOUD_INBOX_MAX_ITEMS:
         eligible = eligible[:CLOUD_INBOX_MAX_ITEMS]
         st.detail = f"truncated at {CLOUD_INBOX_MAX_ITEMS} rows"
+    elif producer_truncated:
+        st.detail = f"truncated by producer (limit {CLOUD_INBOX_MAX_ITEMS} rows)"
     return eligible
 
 

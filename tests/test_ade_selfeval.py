@@ -643,9 +643,12 @@ def test_the_wrapper_writes_no_bytecode_in_a_dry_run_or_a_real_run(tmp_path, w):
 
 # ---------------------------------------------------------------- S9 cloud inbox & sign verify audit detectors
 
-def _write_unacked_meta(path: Path, entries: list[dict]) -> Path:
+def _write_unacked_meta(path: Path, entries: list[dict], *, truncated: bool = False) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"version": 1, "unacked": entries}, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps({"version": 1, "truncated": truncated, "unacked": entries}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -656,7 +659,7 @@ def _write_sign_audit_jsonl(path: Path, rows: list[dict]) -> Path:
 
 
 def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_contract(w, capsys):
-    meta = w.ade / "cloud-inbox/unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
     _write_unacked_meta(
         meta,
         [
@@ -666,6 +669,7 @@ def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_cont
             {"inbox_id": "bad id with spaces", "received_at": int(NOW - 3 * H), "transport": "nats-wss"},                # invalid id
             {"inbox_id": "A1B2C3D4E5F60718293A4B5C", "received_at": int(NOW - 3 * H), "transport": "nats-wss"},          # uppercase non-hex id
             {"inbox_id": "e5f60718293a4b5c6d7e8f90", "received_at": int(NOW - 3 * H), "transport": "rogue-transport"},   # non-allowlisted transport
+            {"inbox_id": "f60718293a4b5c6d7e8f9012", "received_at": 10**400, "transport": "nats-wss"},                   # huge int must not OverflowError-abort scan
         ],
     )
     assert w.run("--json", "--dry-run") == 1
@@ -679,7 +683,7 @@ def test_cloud_inbox_unacked_fires_only_in_age_window_and_enforces_producer_cont
 
 
 def test_cloud_inbox_dry_run_creates_zero_temp_or_source_files(w, capsys, monkeypatch):
-    meta = w.ade / "cloud-inbox/unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
     _write_unacked_meta(
         meta,
         [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
@@ -697,9 +701,44 @@ def test_cloud_inbox_dry_run_creates_zero_temp_or_source_files(w, capsys, monkey
     assert any(c["cause"] == "cloud-inbox-unacked" for c in payload["causes"])
 
 
+def test_cloud_inbox_staleness_and_missing_projection_fail_visibly(w, capsys):
+    inbox_dir = w.ade / "cloud-inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    # 1. inbox.db exists without a projection -> unreadable (exit 3), never silently absent.
+    (inbox_dir / "inbox.db").write_bytes(b"sqlite-placeholder")
+    assert w.run("--json", "--dry-run") == 3
+    p1 = json.loads(capsys.readouterr().out)
+    srcs1 = {s["name"]: s for s in p1["sources"]}
+    assert srcs1["cloud-inbox"]["state"] == "unreadable"
+    assert "projection missing" in srcs1["cloud-inbox"]["detail"]
+
+    # 2. Valid projection PLUS dirty marker -> unreadable (exit 3), never silently stale.
+    _write_unacked_meta(
+        inbox_dir / "inbox.unacked-meta.json",
+        [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+    )
+    (inbox_dir / "inbox.unacked-meta.dirty").write_text("dirty\n", encoding="utf-8")
+    assert w.run("--json", "--dry-run") == 3
+    p2 = json.loads(capsys.readouterr().out)
+    srcs2 = {s["name"]: s for s in p2["sources"]}
+    assert srcs2["cloud-inbox"]["state"] == "unreadable"
+    assert "projection stale" in srcs2["cloud-inbox"]["detail"]
+
+    # 3. Clearing dirty marker with producer truncated=True surfaces producer truncation in text & JSON.
+    (inbox_dir / "inbox.unacked-meta.dirty").unlink()
+    _write_unacked_meta(
+        inbox_dir / "inbox.unacked-meta.json",
+        [{"inbox_id": "111111111111111111111111", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
+        truncated=True,
+    )
+    assert w.run("--dry-run") == 1
+    txt = capsys.readouterr().out
+    assert "SOURCE NOTE: cloud-inbox (truncated by producer" in txt
+
+
 def test_cloud_inbox_prelimit_producer_filter_and_visible_truncation_in_json_and_text(w, capsys, monkeypatch):
     monkeypatch.setattr(se, "CLOUD_INBOX_MAX_ITEMS", 3)
-    meta = w.ade / "cloud-inbox/unacked-meta.json"
+    meta = w.ade / "cloud-inbox/inbox.unacked-meta.json"
     entries: list[dict] = []
     # Flood of newer (<2h), malformed 24-char uppercase IDs, unknown transports, and nonnumeric timestamps:
     # none of these may displace valid eligible rows before the cap!
@@ -783,6 +822,20 @@ def test_sign_verify_failed_repeat_tail_rollover_never_reuses_ids(w, capsys, mon
     assert causes2["sign-verify-failed:verify-message"]["distinct_count"] == 5
 
 
+def test_read_jsonl_preserves_exact_boundary_record(tmp_path, monkeypatch):
+    p = tmp_path / "exact.jsonl"
+    l1 = json.dumps({"n": 1}) + "\n"
+    l2 = json.dumps({"n": 2}) + "\n"
+    l3 = json.dumps({"n": 3}) + "\n"
+    p.write_text(l1 + l2 + l3, encoding="utf-8")
+    # Set TAIL_BYTES to exact byte length of l2 + l3 so the tail lands cleanly on the newline after l1!
+    monkeypatch.setattr(se, "TAIL_BYTES", len((l2 + l3).encode("utf-8")))
+    statuses: list[se.SourceStatus] = []
+    rows = se.read_jsonl("exact", p, statuses, include_offsets=True)
+    assert [r["n"] for r in rows] == [2, 3]
+    assert rows[0]["_selfeval_loc"].endswith(f":{len(l1.encode('utf-8'))}")
+
+
 def test_sign_verify_failed_repeat_end_to_end_producer_and_dedup(w, capsys):
     import ade_sign
 
@@ -830,7 +883,7 @@ def test_cloud_meta_and_audit_sources_refuse_symlink_and_corrupt_files(w, capsys
         w.home / "outside.json",
         [{"inbox_id": "a1b2c3d4e5f60718293a4b5c", "received_at": int(NOW - 3 * H), "transport": "nats-wss"}],
     )
-    link = w.ade / "cloud-inbox/unacked-meta.json"
+    link = w.ade / "cloud-inbox/inbox.unacked-meta.json"
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(real)
     corrupt_audit = w.ade / "sign-audit/verify.jsonl"
