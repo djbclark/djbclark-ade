@@ -1308,7 +1308,7 @@ class Service:
             )
             scarce = remaining is not None and remaining < floor
             window = None
-            if pool == 'claude' and isinstance(model, str) and 'fable' in model.lower():
+            if pool == 'claude' and isinstance(model, str) and any(m in model.lower() for m in ('fable', 'mythos')):
                 fable_raw = (info.get('sublimits') or {}).get('fable')
                 fable_rem = (
                     float(fable_raw)

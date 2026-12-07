@@ -542,7 +542,7 @@ def _successor_target(model):
     transcript tail had no assistant record) or any other model gets None, i.e. a plain /new, never a same-model or
     upward successor (adversary 2026-10-23, observation 8 and round 2 L4)."""
     base = (model or "").split("[", 1)[0]
-    if base.startswith("claude-fable") and not _fable_lead_allowed():
+    if base.startswith(("claude-fable", "claude-mythos")) and not _fable_lead_allowed():
         return SUCCESSOR_OPUS, "this session runs on Fable"
     return None
 
