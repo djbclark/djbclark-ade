@@ -300,6 +300,11 @@ def test_dropin_20_pi_extensions_handles_strings_dicts_and_skips_forks(tmp_path:
     assert not any("djbclark/my-fork" in " ".join(c) for c in calls)
     assert ["/usr/bin/pi", "install", "npm:@juicesharp/rpiv-ask-user-question"] in calls
 
+    settings.unlink()
+    calls.clear()
+    assert mod.main() == 0
+    assert ["/usr/bin/pi", "install", "npm:@juicesharp/rpiv-ask-user-question"] in calls
+
     # A configured required package, pinned or filtered off, is never reinstalled.
     for entry in (
         "npm:@juicesharp/rpiv-ask-user-question@2.16.0",

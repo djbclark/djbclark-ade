@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import tomllib
 from pathlib import Path
 
 import ade_fork_guard
@@ -13,9 +14,16 @@ import ade_fork_guard
 DRY_RUN = os.environ.get("ADE_DRY_RUN") == "1"
 _MAX_CHECK_BYTES = 262144
 
-# Packages every Pi host must have. Pi has no question tool of its own, so without
-# this one no Pi agent can open a question card (docs/pi-services.md).
-REQUIRED_PACKAGES = ("npm:@juicesharp/rpiv-ask-user-question",)
+def required_packages() -> list[str]:
+    root = Path(os.environ.get("ADE_ROOT") or Path(__file__).resolve().parents[2])
+    with (root / "config" / "pi-packages.toml").open("rb") as config:
+        packages = tomllib.load(config)["pi"]["required_packages"]
+    if not isinstance(packages, list) or not all(
+        isinstance(source, str) and source.startswith("npm:") and len(source) > 4
+        for source in packages
+    ):
+        raise ValueError("pi.required_packages must be a list of npm: package sources")
+    return packages
 
 
 def run(argv: list[str], timeout: int = 240):
@@ -110,12 +118,16 @@ def main() -> int:
     settings_path = Path(
         os.environ.get("PI_SETTINGS_PATH", str(Path.home() / ".pi" / "agent" / "settings.json"))
     ).expanduser()
-    if not settings_path.is_file():
-        print(f"SKIPPED pi-extensions (no settings file at {settings_path})")
-        return 0
+    try:
+        packages = required_packages()
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"FAILED pi-extensions reading managed package list: {exc}")
+        return 1
 
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        settings = {}
     except (OSError, json.JSONDecodeError) as exc:
         print(f"FAILED pi-extensions reading {settings_path}: {exc}")
         return 1
@@ -154,7 +166,7 @@ def main() -> int:
     # A configured entry counts even when its resources are filtered off: that is a
     # deliberate local override and is left alone.
     configured = {package_name(src) for src in extract_package_sources(settings)}
-    for src in REQUIRED_PACKAGES:
+    for src in packages:
         if src in configured:
             continue
         if DRY_RUN:
