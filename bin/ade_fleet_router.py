@@ -50,7 +50,11 @@ class HostPlacement:
 
 
 def local_host_name() -> str:
-    env = os.environ.get("ADE_FLEET_HOST_NAME") or os.environ.get("LW_HOST_NAME")
+    env = (
+        os.environ.get("ADE_FLEET_LOCAL_HOST")
+        or os.environ.get("ADE_FLEET_HOST_NAME")
+        or os.environ.get("LW_HOST_NAME")
+    )
     if env and env.strip():
         return env.strip()
     return socket.gethostname().split(".", 1)[0].lower()
@@ -93,7 +97,16 @@ def _unwrap_interactive(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw.get("record"), dict):
         rec = dict(raw["record"])
         if isinstance(raw.get("seq"), int) and not isinstance(raw.get("seq"), bool):
-            rec["nats_seq"] = max(int(rec.get("nats_seq", 0) or 0), raw["seq"])
+            raw_ns = rec.get("nats_seq", 0)
+            if isinstance(raw_ns, bool):
+                return None
+            try:
+                inner_seq = int(raw_ns or 0)
+            except (TypeError, ValueError):
+                return None
+            if inner_seq < 0:
+                return None
+            rec["nats_seq"] = max(inner_seq, raw["seq"])
         return rec
     return raw
 
@@ -336,8 +349,8 @@ def filter_candidate_hosts(
         if not is_local:
             if c_os != "macos":
                 reasons.append("no_phase1_transport_from_linux")
-            elif not hcfg.get("ssh_target"):
-                reasons.append("missing_ssh_target")
+            elif not (hcfg.get("ssh_alias") or hcfg.get("ssh_target")):
+                reasons.append("missing_ssh_alias")
 
         host_os = str(hcfg.get("os") or "").lower()
         if required_os != "any" and host_os != required_os.lower():
