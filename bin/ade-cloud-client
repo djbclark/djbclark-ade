@@ -303,6 +303,113 @@ function computeDeliveryId(toId, fromKeyId, nonce) {
     .slice(0, 32);
 }
 
+function migrateLegacyPullTable(db) {
+  const cols = db.prepare("PRAGMA table_info(pull_deliveries)").all();
+  if (cols.length === 0) return;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (colNames.has("delivery_id") && colNames.has("from_key_id") && colNames.has("nonce")) {
+    return;
+  }
+  if (!colNames.has("replay_key")) {
+    throw new Error("pull_deliveries table has an unrecognized legacy schema; refusing to overwrite");
+  }
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const freshCols = new Set(db.prepare("PRAGMA table_info(pull_deliveries)").all().map((c) => c.name));
+    if (freshCols.has("delivery_id") && freshCols.has("from_key_id") && freshCols.has("nonce")) {
+      db.exec("ROLLBACK");
+      return;
+    }
+    db.exec(`
+      CREATE TABLE pull_deliveries_v2 (
+        to_id TEXT NOT NULL,
+        from_key_id TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        delivery_id TEXT NOT NULL UNIQUE,
+        to_inbox TEXT NOT NULL,
+        exp_sec INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        broker_acked INTEGER NOT NULL DEFAULT 0,
+        local_acked INTEGER NOT NULL DEFAULT 0,
+        envelope_json TEXT,
+        PRIMARY KEY (to_id, from_key_id, nonce)
+      )
+    `);
+    const insertV2 = db.prepare(
+      "INSERT INTO pull_deliveries_v2 " +
+      "(to_id, from_key_id, nonce, delivery_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    const oldRows = db
+      .prepare(
+        "SELECT replay_key, to_id, to_inbox, exp_sec, digest, broker_acked, local_acked, envelope_json " +
+        "FROM pull_deliveries"
+      )
+      .all();
+    for (const r of oldRows) {
+      let toId = r.to_id;
+      let fromKeyId = null;
+      let nonce = null;
+      if (typeof r.envelope_json === "string" && r.envelope_json.length > 0) {
+        const parsed = parseStrictJson(r.envelope_json);
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          typeof parsed.to?.id !== "string" ||
+          typeof parsed.from?.key_id !== "string" ||
+          typeof parsed.nonce !== "string"
+        ) {
+          throw new Error("cannot migrate legacy pull_deliveries row: malformed envelope_json");
+        }
+        toId = parsed.to.id;
+        fromKeyId = parsed.from.key_id;
+        nonce = parsed.nonce;
+      } else {
+        const rk = String(r.replay_key || "");
+        const prefix = `${toId}:`;
+        if (!rk.startsWith(prefix)) {
+          throw new Error("cannot migrate legacy pull_deliveries row: replay_key prefix mismatch");
+        }
+        const rest = rk.slice(prefix.length);
+        const lastColon = rest.lastIndexOf(":");
+        if (lastColon <= 0) {
+          throw new Error("cannot migrate legacy pull_deliveries row: malformed replay_key");
+        }
+        fromKeyId = rest.slice(0, lastColon);
+        nonce = rest.slice(lastColon + 1);
+      }
+      if (!ID_STR_RE.test(toId) || !KEY_ID_RE.test(fromKeyId) || !NONCE_RE.test(nonce)) {
+        throw new Error("cannot migrate legacy pull_deliveries row: invalid identity tuple");
+      }
+      const deliveryId = computeDeliveryId(toId, fromKeyId, nonce);
+      insertV2.run(
+        toId,
+        fromKeyId,
+        nonce,
+        deliveryId,
+        r.to_inbox ?? "",
+        r.exp_sec,
+        r.digest,
+        r.broker_acked ? 1 : 0,
+        r.local_acked ? 1 : 0,
+        r.envelope_json ?? null
+      );
+    }
+    db.exec("DROP TABLE pull_deliveries");
+    db.exec("ALTER TABLE pull_deliveries_v2 RENAME TO pull_deliveries");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_pull_deliveries_endpoint_unacked " +
+      "ON pull_deliveries (to_id, to_inbox, local_acked)"
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw err;
+  }
+}
+
 async function openPullDb(storePath) {
   // Lazy import so `ping`, `hello`, and `send` run on Node >=22.0 without requiring `node:sqlite`.
   let DatabaseSync;
@@ -325,6 +432,7 @@ async function openPullDb(storePath) {
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
   db.exec("PRAGMA busy_timeout = 5000");
+  migrateLegacyPullTable(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS pull_deliveries (
       to_id TEXT NOT NULL,
@@ -443,9 +551,7 @@ function verifyInboundEnvelope(
   if (iatSec > nowSec + DEFAULT_SKEW_SEC) {
     throw new Error("envelope iat is in the future beyond clock skew");
   }
-  if (expSec <= nowSec - DEFAULT_SKEW_SEC) {
-    throw new Error("envelope is expired");
-  }
+  const isExpired = expSec <= nowSec - DEFAULT_SKEW_SEC;
   if (typeof obj.payload_hash !== "string" || !DIGEST_RE.test(obj.payload_hash)) {
     throw new Error("invalid payload_hash format");
   }
@@ -474,6 +580,7 @@ function verifyInboundEnvelope(
     deliveryId,
     toInbox: toObj.inbox || "",
     expSec,
+    isExpired,
     envDigest,
   };
 }
@@ -665,9 +772,23 @@ async function cmdAckLocal(flags) {
 }
 
 async function confirmBrokerAck(nc, replySubj, { timeoutMs, inboxPrefix }) {
-  // JetStream double-ACK: send `+ACK` as a request and wait for the consumer's confirmation reply
-  // (unlike a bare publish+flush, this proves the JetStream consumer applied the acknowledgment).
-  await nc.request(replySubj, "+ACK", { timeoutMs, inboxPrefix });
+  // JetStream double-ACK: send `+ACK` as a request and require an affirmative confirmation reply
+  // (reject NATS status errors such as 503 No Responders and unexpected non-empty error payloads).
+  const resp = await nc.request(replySubj, "+ACK", { timeoutMs, inboxPrefix });
+  const hdr = String(resp?.headersRaw || "");
+  if (hdr) {
+    const firstLine = hdr.split("\r\n", 1)[0] || "";
+    const m = firstLine.match(/^NATS\/1\.0\s+(\d{3})\b/);
+    if (!m || Number(m[1]) < 200 || Number(m[1]) >= 300) {
+      throw new Error(`JetStream ACK rejected by broker (${firstLine || "unexpected status header"})`);
+    }
+  }
+  if (resp?.payload && resp.payload.length > 0) {
+    const bodyText = resp.payload.toString("utf8").trim();
+    if (bodyText) {
+      throw new Error(`JetStream ACK returned unexpected reply payload: ${bodyText.slice(0, 120)}`);
+    }
+  }
 }
 
 async function cmdPull(flags) {
@@ -831,17 +952,17 @@ async function cmdPull(flags) {
       }
 
       // Single ACID SQLite transaction:
-      // - Prune expired entries once local_acked=1 (bounded retirement even if prior broker_acked flag missed).
-      // - If identical envelope already stored (matching digest & endpoint): settle broker ACK cleanly;
-      //   emit locally only if local_acked=0 (never NAK a JetStream redelivery of an already-accepted message!).
-      // - If same (to_id, from_key_id, nonce) with DIFFERENT digest/endpoint: reject as replay (-NAK).
+      // 1. Check for an existing durable record FIRST (before pruning) so an expired broker redelivery
+      //    of a previously accepted envelope settles cleanly with +ACK instead of entering a -NAK loop.
+      // 2. If identical envelope already stored (matching digest & endpoint): settle broker ACK cleanly;
+      //    emit locally ONLY if unexpired AND broker_acked=0 AND local_acked=0 (never re-emit stale/acked duplicates).
+      // 3. If same (to_id, from_key_id, nonce) with DIFFERENT digest/endpoint: reject as replay (-NAK).
+      // 4. For brand-new deliveries: enforce freshness (`!verified.isExpired`), prune expired local_acked=1
+      //    rows, enforce capacity, and insert durably.
       let storeOutcome;
       try {
         db.exec("BEGIN IMMEDIATE");
         try {
-          db.prepare(
-            "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1"
-          ).run(nowSec - DEFAULT_SKEW_SEC);
           const existing = db
             .prepare(
               "SELECT delivery_id, to_inbox, digest, broker_acked, local_acked, envelope_json " +
@@ -850,12 +971,15 @@ async function cmdPull(flags) {
             .get(verified.toId, verified.fromKeyId, verified.nonce);
           if (existing) {
             if (existing.digest === verified.envDigest && existing.to_inbox === verified.toInbox) {
+              // Prune OTHER expired locally acknowledged rows, keeping this row intact until broker ACK succeeds.
+              db.prepare(
+                "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1 AND delivery_id != ?"
+              ).run(nowSec - DEFAULT_SKEW_SEC, existing.delivery_id);
               db.exec("COMMIT");
+              const eligibleToEmit =
+                !verified.isExpired && existing.broker_acked === 0 && existing.local_acked === 0;
               storeOutcome = {
-                status:
-                  existing.broker_acked === 0 && existing.local_acked === 0
-                    ? "redelivery_unacked"
-                    : "redelivery_settled",
+                status: eligibleToEmit ? "redelivery_unacked" : "redelivery_settled",
                 deliveryId: existing.delivery_id,
                 alreadyBrokerAcked: existing.broker_acked === 1,
                 envelope: existing.envelope_json ? JSON.parse(existing.envelope_json) : verified.obj,
@@ -864,7 +988,13 @@ async function cmdPull(flags) {
               db.exec("ROLLBACK");
               storeOutcome = { status: "replay" };
             }
+          } else if (verified.isExpired) {
+            db.exec("ROLLBACK");
+            storeOutcome = { status: "expired" };
           } else {
+            db.prepare(
+              "DELETE FROM pull_deliveries WHERE exp_sec <= ? AND local_acked = 1"
+            ).run(nowSec - DEFAULT_SKEW_SEC);
             const cnt = db.prepare("SELECT COUNT(*) AS n FROM pull_deliveries").get().n;
             if (cnt >= MAX_REPLAY_ENTRIES) {
               db.exec("ROLLBACK");
@@ -906,11 +1036,17 @@ async function cmdPull(flags) {
         throw new Error(reason);
       }
 
-      if (storeOutcome.status === "replay" || storeOutcome.status === "capacity") {
+      if (
+        storeOutcome.status === "replay" ||
+        storeOutcome.status === "capacity" ||
+        storeOutcome.status === "expired"
+      ) {
         const reason =
           storeOutcome.status === "replay"
             ? "outbound message rejected before ACK: envelope nonce already replayed"
-            : "outbound message rejected before ACK: pull replay store at capacity";
+            : storeOutcome.status === "expired"
+              ? "outbound message rejected before ACK: envelope is expired"
+              : "outbound message rejected before ACK: pull replay store at capacity";
         if (msg.reply) {
           try {
             nc.publish(msg.reply, "-NAK");
