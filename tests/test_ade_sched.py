@@ -417,6 +417,18 @@ def test_path_prefix_on_systemd_and_cron():
     assert "/usr/bin/env PATH=/h/.local/bin:/usr/local/bin:/usr/bin:/bin /bin/true" in S.render_cron(job(), home="/h")[0]
 
 
+def test_nixos_path_suffix_included_when_sw_bin_exists(monkeypatch, tmp_path):
+    nix_bin = tmp_path / "sw-bin"
+    nix_bin.mkdir()
+    monkeypatch.setattr(S, "NIXOS_SW_BIN", nix_bin)
+    svc = S.render_systemd(job())[0]["t.job.service"]
+    assert "/run/current-system/sw/bin" in svc
+    assert "/etc/profiles/per-user/%u/bin" in svc
+    block, _ = S.render_cron(job(), home="/home/alice")
+    assert "/run/current-system/sw/bin" in block
+    assert "/home/alice/.nix-profile/bin" in block
+
+
 @pytest.mark.parametrize("version,line", [(None, "StandardOutput=append:/o.log"), (255, "StandardOutput=append:/o.log"),
                                           (238, "StandardOutput=file:/o.log"), (232, None)])
 def test_systemd_version_picks_the_output_mode(version, line):

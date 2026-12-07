@@ -593,6 +593,7 @@ def build_exec_env(
         "LC_CTYPE": "en_US.UTF-8",
         "TERM": "dumb",
         "BG_FLEET_OFFLOAD": "0",
+        "BG_ALLOW_LOCAL_CI_ONLY": "1",
         "ADE_FLEET_NO_RECURSION": "1",
         "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(Path.home() / ".cache" / "uv"),
         "CARGO_HOME": os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo"),

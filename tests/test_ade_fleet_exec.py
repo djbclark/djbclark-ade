@@ -134,6 +134,7 @@ def test_build_exec_env_anti_recursion_and_secret_filter(tmp_path: Path) -> None
         exec_path="/custom/bin:/usr/bin",
     )
     assert env["BG_FLEET_OFFLOAD"] == "0"
+    assert env["BG_ALLOW_LOCAL_CI_ONLY"] == "1"
     assert env["ADE_FLEET_NO_RECURSION"] == "1"
     assert env["CI"] == "1"
     assert env["PYTEST_ADDOPTS"] == "-q"

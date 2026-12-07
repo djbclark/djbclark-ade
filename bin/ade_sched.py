@@ -91,6 +91,16 @@ CAL_RANGES = {"Minute": (0, 59), "Hour": (0, 23), "Day": (1, 31), "Month": (1, 1
 ENV_BIN = {"launchctl": "ADE_SCHED_LAUNCHCTL", "systemctl": "ADE_SCHED_SYSTEMCTL", "loginctl": "ADE_SCHED_LOGINCTL",
            "crontab": "ADE_SCHED_CRONTAB"}
 PATH_PREFIX = ("/usr/local/bin", "/usr/bin", "/bin")   # after ~/.local/bin, on systemd and cron (plist PATHs are Mac paths)
+NIXOS_SW_BIN = Path("/run/current-system/sw/bin")
+
+
+def _nixos_path_suffix(*, systemd: bool, home: str = "") -> tuple[str, ...]:
+    if not NIXOS_SW_BIN.is_dir():
+        return ()
+    if systemd:
+        return ("/run/wrappers/bin", "%h/.nix-profile/bin", "/etc/profiles/per-user/%u/bin", "/run/current-system/sw/bin")
+    user = os.environ.get("USER") or Path(home).name or "root"
+    return ("/run/wrappers/bin", f"{home}/.nix-profile/bin", f"/etc/profiles/per-user/{user}/bin", "/run/current-system/sw/bin")
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -449,8 +459,10 @@ def render_systemd(job: Job, version: int | None = None) -> tuple[dict[str, str]
         env = {"PATH": "", **env}
     for k, v in env.items():
         if k == "PATH":   # plist PATHs are Mac paths: ~/.local/bin (%h, systemd expands it) and the system dirs first
-            rest = [p for p in _path_entries(job) if p not in PATH_PREFIX]
-            val = ":".join(["%h/.local/bin", *PATH_PREFIX, *(_sd_inner(p, dollar=False) for p in rest)])
+            nix_extra = _nixos_path_suffix(systemd=True)
+            skip = set(PATH_PREFIX) | set(nix_extra)
+            rest = [p for p in _path_entries(job) if p not in skip]
+            val = ":".join(["%h/.local/bin", *PATH_PREFIX, *nix_extra, *(_sd_inner(p, dollar=False) for p in rest)])
             svc.append(f'Environment="PATH={val}"')
         else:
             svc.append(f'Environment="{_sd_inner(f"{k}={v}", dollar=False)}"')
@@ -546,7 +558,7 @@ def render_cron(job: Job, home: str | None = None, flock: str | None = "auto") -
     if not scheds:
         raise SchedError(EX_USAGE, f"{job.source}: no StartInterval, StartCalendarInterval or RunAtLoad: nothing to schedule")
     _clean(home, "HOME")
-    prefix = [f"{home}/.local/bin", *PATH_PREFIX]
+    prefix = [f"{home}/.local/bin", *PATH_PREFIX, *_nixos_path_suffix(systemd=False, home=home)]
     env = {"PATH": ":".join(prefix + [p for p in _path_entries(job) if p not in prefix])}
     env.update((k, v) for k, v in job.env.items() if k != "PATH")
     if flock == "auto":

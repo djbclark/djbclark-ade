@@ -101,7 +101,7 @@ def _write_overlay(path: Path, text: str, mode: int = 0o600) -> Path:
 def test_tracked_fleet_toml_defaults_and_no_hosts():
     cfg = fc.load_fleet_config(root=REPO, include_overlay=False)
     assert cfg.schema_version == 1
-    assert cfg.enabled is False
+    assert cfg.enabled is True
     assert cfg.nats_prefix == "ade.fleet.v1"
     assert cfg.beacon_stale_seconds == 90.0
     assert cfg.beacon_future_skew_seconds == 10.0

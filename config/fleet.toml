@@ -8,7 +8,7 @@
 schema_version = 1
 
 [fleet]
-enabled = false
+enabled = true
 nats_prefix = "ade.fleet.v1"
 beacon_stale_seconds = 90
 beacon_future_skew_seconds = 10
