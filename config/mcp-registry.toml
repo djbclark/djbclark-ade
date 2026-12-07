@@ -49,6 +49,18 @@ measured_at = "2026-11-21"
 usage_30d = { claude_calls = 1822, claude_sessions = 149, codex_calls = 495, codex_sessions = 30 }
 
 [[server]]
+id = "greptile"
+transport = "local-http"
+url = "http://127.0.0.1:18808/mcp"
+owner = "launchd:com.djbclark.greptile-mcp"
+state = "shared-safe"
+auth = { kind = "none", keys = ["GREPTILE_API_KEY"], store = "sudo-secretspec" }
+capabilities = ["code-review", "pr-reviews", "greptile", "knowledge-base", "custom-rules", "analytics"]
+expected = { claude = "user", codex = "user", cursor-agent = "user", gemini = "user" }
+doc = "https://greptile.com/docs/mcp"
+notes = "Shared loopback proxy (site-public-djbclark/bin/greptile-mcp-proxy) exposing 18 Greptile MCP tools (8 PR/review + 10 zero-credit Pro read tools for repos, custom rules, KB, and analytics); GREPTILE_API_KEY stays in sudo-secretspec. Registered in claude, codex, agy (gemini), and cursor."
+
+[[server]]
 id = "graft"
 transport = "stdio"
 command = "graft"
