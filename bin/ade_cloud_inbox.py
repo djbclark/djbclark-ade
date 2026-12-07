@@ -377,28 +377,25 @@ def ingest_signed_envelope(
             "DELETE FROM cloud_inbox_messages WHERE acked_at IS NOT NULL AND acked_at <= ?",
             (received_at - ACKED_RETENTION_SEC,),
         )
-        tot_row = conn.execute(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+        tot_n, tot_b = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
             "FROM cloud_inbox_messages"
         ).fetchone()
-        if int(tot_row["n"]) + 1 > MAX_INBOX_TOTAL_ROWS or int(tot_row["b"]) + payload_bytes > MAX_INBOX_TOTAL_BYTES:
+        if int(tot_n) + 1 > MAX_INBOX_TOTAL_ROWS or int(tot_b) + payload_bytes > MAX_INBOX_TOTAL_BYTES:
             raise CloudInboxError("cloud inbox total storage quota exceeded; ack/prune existing messages first")
         if session_id is not None:
-            sess_row = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+            sess_n, sess_b = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
                 "FROM cloud_inbox_messages WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
         else:
-            sess_row = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b "
+            sess_n, sess_b = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) "
                 "FROM cloud_inbox_messages WHERE session_id IS NULL AND sender_id = ?",
                 (str(from_obj["id"]),),
             ).fetchone()
-        if (
-            int(sess_row["n"]) + 1 > MAX_INBOX_SESSION_ROWS
-            or int(sess_row["b"]) + payload_bytes > MAX_INBOX_SESSION_BYTES
-        ):
+        if int(sess_n) + 1 > MAX_INBOX_SESSION_ROWS or int(sess_b) + payload_bytes > MAX_INBOX_SESSION_BYTES:
             raise CloudInboxError("cloud inbox per-session storage quota exceeded; ack existing messages first")
 
         _touch_dirty_marker(db_path)
