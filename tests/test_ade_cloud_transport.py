@@ -976,7 +976,7 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     # 5. Unambiguous tuple inbox_id prevents colon-delimiter collisions across key_id and nonce.
     assert inbox.compute_inbox_id("r", "key-a", "west:nonce-01") != inbox.compute_inbox_id("r", "key-a:west", "nonce-01")
 
-    # 6. Existing shared parent directories are rejected WITHOUT chmodding their permissions!
+    # 6. Existing shared parent directories and symlinked intermediate paths are rejected WITHOUT chmodding!
     shared_dir = tmp_path / "shared-parent"
     shared_dir.mkdir(mode=0o755)
     os.chmod(shared_dir, 0o755)
@@ -985,4 +985,18 @@ def test_inbox_storage_quotas_post_ack_scrubbing_and_retention(tmp_path: Path, m
     assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
     with pytest.raises(intake.CloudIntakeError, match="group/world accessible"):
         intake._ensure_private_dir(shared_dir)
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    sym_parent = tmp_path / "sym-parent"
+    sym_parent.symlink_to(shared_dir)
+    with pytest.raises(inbox.CloudInboxError, match="symlink"):
+        inbox._ensure_private_parent(sym_parent / "inbox.db")
+    with pytest.raises(inbox.CloudInboxError, match="symlink"):
+        inbox._ensure_private_parent(sym_parent / "child" / "inbox.db")
+    assert not (shared_dir / "child").exists()
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._ensure_private_dir(sym_parent)
+    with pytest.raises(intake.CloudIntakeError, match="symlink"):
+        intake._ensure_private_dir(sym_parent / "child")
+    assert not (shared_dir / "child").exists()
     assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755

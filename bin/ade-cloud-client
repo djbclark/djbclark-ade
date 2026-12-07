@@ -34,7 +34,7 @@ import {
 } from "../lib/ade-sign/index.js";
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
-const ID_STR_RE = /^[^\x00-\x1f\x7f]{1,200}$/; // Exact parity with bin/ade_sign.py ID_STR_RE
+const ID_STR_RE = /^[^\x00-\x1f\x7f]{1,200}$/u; // Exact Unicode code-point parity with bin/ade_sign.py ID_STR_RE
 const KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const NONCE_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 const LEGACY_NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;

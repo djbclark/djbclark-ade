@@ -52,18 +52,33 @@ def default_sessions_file() -> Path:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        missing: list[Path] = []
-        cur = path
-        while not cur.exists() and not cur.is_symlink() and cur != cur.parent:
+    missing: list[Path] = []
+    cur = path
+    while cur != cur.parent:
+        try:
+            os.lstat(cur)
+            break
+        except FileNotFoundError:
             missing.append(cur)
             cur = cur.parent
-        for d in reversed(missing):
-            d.mkdir(mode=0o700, exist_ok=True)
-            try:
-                os.chmod(d, 0o700)
-            except OSError:
-                pass
+    if missing:
+        st_anchor = os.lstat(cur)
+        if stat.S_ISLNK(st_anchor.st_mode) and (not hasattr(os, "getuid") or st_anchor.st_uid == os.getuid()):
+            raise CloudIntakeError(f"intake state ancestor {cur} must not be a symlink")
+    # Create only missing directories with 0700 (never call path-based os.chmod), and validate every
+    # created or concurrently-appeared component via lstat before descending.
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+        st_d = os.lstat(d)
+        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+            raise CloudIntakeError(f"intake state directory {d} must be a regular directory (not a symlink)")
+        if hasattr(os, "getuid") and st_d.st_uid != os.getuid():
+            raise CloudIntakeError(f"intake state directory {d} is not owned by current user")
+        if (stat.S_IMODE(st_d.st_mode) & 0o077) != 0:
+            raise CloudIntakeError(f"intake state directory {d} must not be group/world accessible")
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise CloudIntakeError(f"intake state directory {path} must be a regular directory (not a symlink)")
