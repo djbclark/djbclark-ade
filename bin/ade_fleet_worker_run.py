@@ -377,6 +377,33 @@ def _load_fleet_toml_fallback() -> dict[str, Any]:
     return {"hosts": hosts}
 
 
+def _normalize_fleet_cfg(raw_cfg: Any) -> dict[str, Any]:
+    """Normalize either an `ade_fleet_config.FleetConfig` dataclass or a dict fallback into `{"hosts": {name: dict}}`."""
+    hosts_out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_cfg, dict):
+        raw_hosts = raw_cfg.get("hosts") or {}
+        if isinstance(raw_hosts, dict):
+            for name, row in raw_hosts.items():
+                if isinstance(row, dict):
+                    d = dict(row)
+                    d.setdefault("name", name)
+                    d["ssh_target"] = d.get("ssh_alias") or d.get("ssh_target") or d.get("name")
+                    hosts_out[str(name)] = d
+        elif isinstance(raw_hosts, (list, tuple)):
+            for row in raw_hosts:
+                d = row.to_dict() if hasattr(row, "to_dict") else (dict(row) if isinstance(row, dict) else None)
+                if isinstance(d, dict) and isinstance(d.get("name"), str):
+                    d["ssh_target"] = d.get("ssh_alias") or d.get("ssh_target") or d.get("name")
+                    hosts_out[d["name"]] = d
+    elif hasattr(raw_cfg, "hosts"):
+        for row in getattr(raw_cfg, "hosts", ()) or ():
+            d = row.to_dict() if hasattr(row, "to_dict") else (dict(row) if isinstance(row, dict) else None)
+            if isinstance(d, dict) and isinstance(d.get("name"), str):
+                d["ssh_target"] = d.get("ssh_alias") or d.get("ssh_target") or d.get("name")
+                hosts_out[d["name"]] = d
+    return {"hosts": hosts_out}
+
+
 def _resolve_target_host_cfg(target_host: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return `(target_host_cfg, full_fleet_cfg)` or raise ValueError."""
     if not _HOST_RE.fullmatch(target_host):
@@ -387,9 +414,10 @@ def _resolve_target_host_cfg(target_host: str) -> tuple[dict[str, Any], dict[str
     try:
         import ade_fleet_config as afc  # noqa: PLC0415
 
-        cfg = afc.load_fleet_config()
+        raw_cfg = afc.load_fleet_config()
     except ModuleNotFoundError:
-        cfg = _load_fleet_toml_fallback()
+        raw_cfg = _load_fleet_toml_fallback()
+    cfg = _normalize_fleet_cfg(raw_cfg)
     hosts = cfg.get("hosts") or {}
     hcfg = hosts.get(target_host)
     if not isinstance(hcfg, dict):
@@ -397,11 +425,23 @@ def _resolve_target_host_cfg(target_host: str) -> tuple[dict[str, Any], dict[str
     if not hcfg.get("eligible_workers", False):
         raise ValueError(f"host {target_host!r} has eligible_workers=false")
     if not hcfg.get("ssh_target"):
-        raise ValueError(f"host {target_host!r} has no ssh_target configured")
+        raise ValueError(f"host {target_host!r} has no ssh_alias/ssh_target configured")
     return hcfg, cfg
 
 
-def _resolve_local_server_id(fleet_cfg: dict[str, Any], paseo_json_fn: Callable[[list[str]], Any] | None) -> str:
+def _resolve_local_server_id(
+    fleet_cfg: dict[str, Any],
+    paseo_json_fn: Callable[[list[str]], Any] | None,
+    *,
+    prefer_live_paseo: bool = False,
+) -> str:
+    if prefer_live_paseo and paseo_json_fn is not None:
+        try:
+            st = paseo_json_fn(["status", "--json"])
+            if isinstance(st, dict) and isinstance(st.get("serverId"), str) and st["serverId"]:
+                return st["serverId"]
+        except Exception:  # noqa: BLE001
+            pass
     env_srv = (os.environ.get("ADE_FLEET_LOCAL_SERVER_ID") or "").strip()
     if env_srv:
         return env_srv
@@ -409,7 +449,7 @@ def _resolve_local_server_id(fleet_cfg: dict[str, Any], paseo_json_fn: Callable[
     hcfg = (fleet_cfg.get("hosts") or {}).get(local_h)
     if isinstance(hcfg, dict) and isinstance(hcfg.get("server_id"), str) and hcfg["server_id"]:
         return hcfg["server_id"]
-    if paseo_json_fn is not None:
+    if not prefer_live_paseo and paseo_json_fn is not None:
         try:
             st = paseo_json_fn(["status", "--json"])
             if isinstance(st, dict) and isinstance(st.get("serverId"), str) and st["serverId"]:
@@ -433,15 +473,16 @@ def _admit_remote(ssh_target: str) -> tuple[int, str | None, str]:
         return 75, None, out or err or "target host load-watch refused admission (rc 75)"
     if r.returncode != 0:
         return r.returncode, None, err or out or f"target load-watch admit failed (rc {r.returncode})"
-    res_id: str | None = None
     try:
         doc = json.loads(out)
-        if isinstance(doc, dict):
-            raw_res = doc.get("reservation") or doc.get("reservation_id")
-            if isinstance(raw_res, str) and raw_res:
-                res_id = raw_res
     except ValueError:
-        pass
+        return 1, None, f"target load-watch admit returned unparseable JSON: {out[:200]}"
+    if not isinstance(doc, dict):
+        return 1, None, f"target load-watch admit returned non-object JSON: {out[:200]}"
+    res_id: str | None = None
+    raw_res = doc.get("reservation") or doc.get("reservation_id")
+    if isinstance(raw_res, str) and raw_res:
+        res_id = raw_res
     return 0, res_id, ""
 
 
@@ -546,6 +587,15 @@ def launch_remote(
         if frontier_modules_fn is None:
             raise RuntimeError("frontier_modules_fn required for remote frontier launch")
         led, _ = frontier_modules_fn()
+        if (
+            hasattr(led, "is_isolated_ledger")
+            and not led.is_isolated_ledger()
+            and hasattr(led, "_resolve_nats_backend")
+            and led._resolve_nats_backend(None, None) is None
+        ):
+            raise RuntimeError(
+                "remote frontier launch requires shared NATS frontier ledger (set ADE_FLEET_FRONTIER_NATS=1); failing closed"
+            )
         token = str(uuid.uuid4())
         try:
             claimed = led.claim_launch(
@@ -625,11 +675,14 @@ def launch_remote(
         remote_repo = str(wt_doc["repo_path"])
         remote_wt = str(wt_doc["worktree_path"])
 
-        # 6. Strip caller-local Report/Done labels and rewrite local repo/worktree paths -> remote_wt.
-        stripped = strip_report_and_done_labels(brief, report_patterns, done_patterns)
+        # 6. Strip caller-local Report/Done labels (unless --no-footer) and rewrite local repo/worktree roots -> remote_wt.
+        stripped = brief if no_footer else strip_report_and_done_labels(brief, report_patterns, done_patterns)
+        rewrite_roots = [p for p in (worktree, primary_checkout, git_meta["repo_top"]) if p]
+        if cwd and os.path.realpath(cwd) == os.path.realpath(git_meta["repo_top"]):
+            rewrite_roots.append(cwd)
         remote_brief = rewrite_brief_for_remote(
             stripped,
-            local_paths_to_replace=[p for p in (worktree, cwd, primary_checkout, git_meta["repo_top"]) if p],
+            local_paths_to_replace=rewrite_roots,
             remote_worktree=remote_wt,
             caller_os=caller_os,
             target_os=target_os,
@@ -672,7 +725,10 @@ def launch_remote(
             remote_argv += ["--reservation", reservation_id]
         if frontier_claim_token:
             remote_argv += ["--remote-frontier-claim-token", frontier_claim_token]
-        remote_argv += ["--", *paseo_flags]
+        clean_paseo_flags = list(paseo_flags)
+        while clean_paseo_flags and clean_paseo_flags[-1] == "--":
+            clean_paseo_flags.pop()
+        remote_argv += ["--", *clean_paseo_flags]
 
         # Once target ade-worker-run is invoked, do NOT auto-unclaim on uncertain error (PR #1350 invariant).
         recover_suffix = ""
@@ -764,29 +820,39 @@ def launch_remote(
         # Always spawn detached ade-remote-sync watcher (for both enrolled and non-enrolled leads) with 24 h timeout
         # so remote report & done marker materialize locally before waking the lead.
         if need_sync_watcher and sidecar_ok:
+            watcher_argv = [
+                sys.executable,
+                str(sync_bin),
+                "--sidecar",
+                str(sidecar_path),
+                "--expect-local-done",
+                local_done,
+                "--watch",
+                "--timeout",
+                f"{sync_timeout_s:g}",
+                "--notify-lead",
+            ]
             try:
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(sync_bin),
-                        "--sidecar",
-                        str(sidecar_path),
-                        "--expect-local-done",
-                        local_done,
-                        "--watch",
-                        "--timeout",
-                        f"{sync_timeout_s:g}",
-                        "--notify-lead",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    close_fds=True,
-                )
+                _spawn_sync_watcher(watcher_argv)
             except OSError as exc:
-                sys.stderr.write(f"ade-worker-run: warning: could not spawn ade-remote-sync watcher: {exc}\n")
+                out["syncWatcherError"] = str(exc)
+                out["syncWatcherRestartCmd"] = shlex.join(watcher_argv)
+                sys.stderr.write(
+                    f"ade-worker-run: warning: could not spawn ade-remote-sync watcher ({exc}); "
+                    f"restart manually: {shlex.join(watcher_argv)}\n"
+                )
     return 0, out
+
+
+def _spawn_sync_watcher(argv: list[str]) -> Any:
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
 
 
 def archive_window_remote(
@@ -819,7 +885,10 @@ def archive_window_remote(
         argv.append("--idle-handled")
     if dry_run:
         argv.append("--dry-run")
-    r = _ssh_run(ssh_target, argv, timeout=60.0)
+    try:
+        r = _ssh_run(ssh_target, argv, timeout=60.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"remote archive-window SSH error on {target_host}: {exc}") from exc
     return (
         r.returncode,
         (r.stdout or b"").decode("utf-8", errors="replace"),

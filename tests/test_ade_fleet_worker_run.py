@@ -55,7 +55,7 @@ name = "bigmac"
 server_id = "srv_bigmac"
 os = "macos"
 arch = "arm64"
-ssh_target = "bigmac"
+ssh_alias = "bigmac"
 eligible_workers = true
 interactive_candidate = true
 
@@ -64,7 +64,7 @@ name = "vps-hub"
 server_id = "srv_vps"
 os = "linux"
 arch = "x86_64"
-ssh_target = "vps-hub"
+ssh_alias = "vps-hub"
 eligible_workers = true
 interactive_candidate = false
 """,
@@ -423,7 +423,7 @@ def test_remote_frontier_claim_verify_and_attach_integration(tmp_path: Path) -> 
         claim_token="tok-remote-42",
         holder=None,
         allowed_holders={lead},
-        peers=set(),
+        peers={"claude"},
         origin_server_id="srv_bigmac",
         target_server_id="srv_vps",
         now=now + 1,
@@ -573,12 +573,12 @@ def test_enrolled_remote_launch_spawns_sync_watcher_with_24h_timeout_and_preserv
 
     spawned: list[list[str]] = []
 
-    def fake_popen(argv, **_kw):
+    def fake_spawn(argv):
         spawned.append(list(argv))
         return None
 
     monkeypatch.setattr(fwr, "_ssh_run", fake_ssh)
-    monkeypatch.setattr(fwr.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(fwr, "_spawn_sync_watcher", fake_spawn)
     local_rep = tmp_path / "local-rep.md"
     local_done = tmp_path / "local-rep.done"
     rc, out = fwr.launch_remote(

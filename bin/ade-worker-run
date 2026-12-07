@@ -2038,7 +2038,7 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
     local_srv_for_claim: str | None = None
     if remote_claim_token:
-        local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json) or None
+        local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json, prefer_live_paseo=True) or None
     frontier_plan = plan_frontier_reservation(
         canonical_options, getattr(opts, "reservation", None), lead=lead, repo=repo, slice_name=name,
         remote_claim_token=remote_claim_token, local_server_id=local_srv_for_claim,
@@ -2268,6 +2268,16 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         frontier_holder: str = lead
         if frontier_plan is not None:
             if frontier_plan.preclaimed_token:
+                # Re-verify expiry and claim validity right before spawn under the launch lock (CodeRabbit #4819545218).
+                led_chk, _ = _frontier_modules()
+                try:
+                    led_chk.verify_remote_claim(
+                        frontier_plan.reservation_id,
+                        claim_token=frontier_plan.preclaimed_token,
+                        target_server_id=frontier_plan.target_server_id or "",
+                    )
+                except (led_chk.Refused, led_chk.LedgerError, ValueError) as exc:
+                    raise Refused(f"remote frontier claim no longer valid at spawn: {exc}") from exc
                 frontier_claim_token = frontier_plan.preclaimed_token
                 frontier_holder = lead
             else:
