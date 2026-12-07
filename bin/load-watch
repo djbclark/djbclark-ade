@@ -48,7 +48,7 @@ work is never pinned on a daemon or shell above the agent; a process that joins 
 goes to the operator with its process line, even when another agent was told in the same sample. No `paseo`, a failed
 `paseo ls` or an attribution crash is an operator notice too ("could not name the agent"), never an exception that stops
 the sampler. For each agent above LW_MIN_CORES (1.5) cores it writes a brief,
-sends the agent one line naming it (`paseo send --no-wait --json --behavior steer`, its `.status` read, never the exit
+sends the agent one line naming it (`paseo send --no-wait --json --behavior queue`, its `.status` read, never the exit
 code: `sent` is delivered, `queued` is logged "queued, not delivered"), and sends one hermes-ping (with a ready
 `paseo run --provider cursor/default …` line for a fixer unless the line was `sent`). An agent or repo is not told again
 for LW_COOLDOWN_H (6) hours (by agent, and by the repos its processes worked in). The brief names the
@@ -76,11 +76,11 @@ Load watcher (djbclark, 2026-10-20): `watcher set` registers one Paseo agent (`-
 reached by `paseo send`. Every incident, every sustained load no agent explains or several could, and every guard trip
 is also sent to it, with one paragraph saying what to do (WATCHER_HOWTO, which replaced the load watcher's role skill on 2026-11-06),
 so an agent with a model investigates. One record (watcher.json): `set` replaces the last watcher and tells it so. A
-record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register. A
-send that is not `sent` is stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
+record from before 2026-11-06 with the relay channel reaches nobody: `watcher show` says so (exit 1); re-register.
+Queued notices are stamped `last_queued`, and failed sends are stamped `last_fail`, never fatal (2026-10-23: a send that fails with the exact code
 DAEMON_UNREACHABLE, DAEMON_CONNECTION_LOST, DAEMON_NOT_READY or DAEMON_NOT_RUNNING, a daemon restart, is retried twice,
 5 s apart, inside 30 s, and once one send has given up the rest of that process make one attempt each; any other
-failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the line was `sent`.
+failure gets one attempt); the watcher is skipped for an incident only when it is the blamed agent and the original notice was accepted.
 Unexplained sustained load reaches the watcher at most hourly (WATCHER_NOCPU_S), Hermes every LW_COOLDOWN_H.
 
 Compressor churn (2026-10-23, djbclark's memory-thrash follow-up): `admit` only refuses to START work while the
@@ -582,7 +582,8 @@ if _BIN_DIR not in sys.path:
 import ade_paseo_client as paseo_client  # noqa: E402
 
 
-DELIVERED = ("sent", "completed")  # `paseo send` .status words that mean the line arrived; `queued` does not
+DELIVERED = ("sent", "completed")
+ACCEPTED = (*DELIVERED, "queued")
 
 
 def paseo_cli():
@@ -1165,7 +1166,7 @@ WATCHER_HOWTO = (
     "| head -20` and `/usr/bin/top -l 2 -s 5 -o cpu -n 20` by full path, since some agent shells shadow ps and top; "
     "`~/src/djbclark-ade/bin/load-watch status`, `incidents -n 5`, and `admit --json` for memory churn and free memory). "
     "Map a heavy process to its Paseo agent by working directory (`paseo ls -g --background --json`, `paseo agent inspect ID`); if it was "
-    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json ID \"...\"` and read `.status` (`queued` is not delivered); "
+    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json --behavior queue ID \"...\"` and read `.status` (`queued` is not delivered); "
     "a running one is listed for djbclark, not messaged. "
     "Load without CPU is processes stuck in state U, swap, or a pile at background priority. Never kill, stop or throttle "
     "another agent's or djbclark's work without his yes: steer future runs to CI (`load-watch ci decide`), guard a "
@@ -1175,9 +1176,8 @@ WATCHER_HOWTO = (
     "`bin/ade-tidy prune`), never archive, or ask about archiving, an agent with no `ade.lead` label (list it), and ask a worker's current owning lead "
     "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card; at most one "
     "message per lead per hour) to archive it, ending `Please reply: ack <your id>`. Send (to a blamed agent or a lead) only "
-    "from a Paseo session with `$PASEO_AGENT_ID` set, plain `--no-wait`, never `--behavior`: a sourceless send interrupts, and "
-    "any send to a running agent can replace its turn (steer falls back to interrupt) while every sourced message clears pending "
-    "permissions, so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
+    "from a Paseo session with `$PASEO_AGENT_ID` set, using `--no-wait --behavior queue`. "
+    "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
     "permissions; a running blamed agent is listed for djbclark, not messaged. "
     "Dann (`techno-euphora`) is self-sufficient and runs its own watchers: step in on Dann agents only if Dann's own "
     "watchers cannot fix the problem, and coordinate with them. "
@@ -1250,8 +1250,7 @@ def send_status(r):
 
 
 def paseo_send(w, text):
-    """One line into a Paseo agent: `paseo send --no-wait --json --behavior steer -- ID TEXT` (steer, so a running turn
-    takes it without being torn down; `--` so text starting with `-` is never read as an option). Returns the `.status`
+    """One line into a Paseo agent: `paseo send --no-wait --json --behavior queue -- ID TEXT` (the daemon holds it while a turn runs). Returns the `.status`
     word: `sent` (delivered), `queued` (accepted for delivery after two quiet seconds: logged "queued, not delivered"),
     another status word, "unknown" (exit 0 and no readable status), or "failed" (no `paseo`, an error, a timeout). Retries up
     to SEND_RETRIES times, SEND_RETRY_PAUSE_S apart and inside SEND_RETRY_BUDGET_S, but only when the failure's error code
@@ -1283,7 +1282,7 @@ def paseo_send(w, text):
                 resolved_host = target_host
             if resolved_host:
                 host_args = ["--host", resolved_host]
-        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
+        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "queue", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
             r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)
@@ -1308,8 +1307,8 @@ def send_to(w, text):
 
 
 def tell_watcher(text, dry, skip=()):
-    """Tell the registered watcher, unless it is one of `skip` (the blamed session already got the brief).
-    Returns True/False for sent or failed, None when there is no watcher or it was skipped."""
+    """Tell the registered watcher unless it already has an accepted incident notice.
+    Returns Paseo's status, or None when there is no watcher or it was skipped."""
     w = watcher()
     if not w or w["target"] in skip:
         return None
@@ -1317,11 +1316,11 @@ def tell_watcher(text, dry, skip=()):
         print(f"watcher {w['channel']} {w['target']}: {text}")
         return None
     st = paseo_send(w, f"load-watch, to the load watcher: {text} {WATCHER_HOWTO}")
-    ok = st in DELIVERED
-    w["last_ok" if ok else "last_fail"] = stamp()
+    stamp_key = {"sent": "last_ok", "completed": "last_ok", "queued": "last_queued"}
+    w[stamp_key.get(st, "last_fail")] = stamp()
     save_watcher(w)
     log(f"watcher {w['target']} " + ("queued, not delivered" if st == "queued" else st))
-    return ok
+    return st
 
 
 def _retiring_tab_name(name):
@@ -1390,6 +1389,7 @@ def cmd_watcher(a):
         print(json.dumps(w, indent=1) if a.json else
               f"{w['channel']} {w['target']} ({w.get('name') or '-'}, cwd {w.get('cwd') or '-'}) since {w.get('since')}"
               + (f"; last told {w['last_ok']}" if w.get("last_ok") else "")
+              + (f"; last queued {w['last_queued']}" if w.get("last_queued") else "")
               + (f"; last failed {w['last_fail']}" if w.get("last_fail") else ""))
         return 0
     if a.op == "clear":
@@ -1410,7 +1410,7 @@ def cmd_watcher(a):
         st = paseo_send(w, a.target or "load-watch test: this agent is the registered load watcher.")
         print({"sent": "sent to", "completed": "sent to", "queued": "queued, not delivered, for"}.get(
             st, f"could not reach ({st})") + f" {w['channel']} {w['target']}")
-        return 0 if st in (*DELIVERED, "queued") else 1
+        return 0 if st in ACCEPTED else 1
     # set: from --paseo, else this process's own Paseo agent
     target = a.paseo or os.environ.get("PASEO_AGENT_ID")
     if not target:
@@ -1431,7 +1431,7 @@ def cmd_watcher(a):
         else:
             if retire_st == "renamed":
                 print(f"renamed old watcher tab to {retire_detail}")
-            told = send_to(
+            stand_down = paseo_send(
                 w,
                 f"load-watch: you are no longer the load watcher; {new['name'] or target} took over at "
                 f"{new['since']}. Stop any load-watch follow-up you were running. Check whether anything else "
@@ -1439,7 +1439,10 @@ def cmd_watcher(a):
                 f"before archiving (or have the lead archive); if you still handle other ongoing watch "
                 f"functions, rename your tab to briefly describe them.",
             )
-            print(f"{'told' if told else 'could not reach'} the old watcher")
+            if stand_down == "queued":
+                print("queued the stand-down message for the old watcher")
+            else:
+                print(f"{'told' if stand_down in DELIVERED else 'could not reach'} the old watcher")
     return 0
 
 
@@ -2736,14 +2739,15 @@ def cmd_sample(a):
                 path.write_text(brief(inc, g, work, load1, ncpu, power))
             delivery, ping = notify(inc, g, top, path, load1, ncpu, a.dry_run, power)
             watched = tell_watcher(ping.removeprefix("djbclark-ade: ") + ".", a.dry_run,
-                                   skip={s["id"]} if delivery in DELIVERED else ())
+                                   skip={s["id"]} if delivery in ACCEPTED else ())
             rec = {"id": inc, "t": stamp(t), "load1": round(load1, 1), "ncpu": ncpu, "cores": round(g["cores"], 2),
                    "agent": s.get("agent"), "session": s.get("name") or s["id"], "agent_id": s["id"],
                    "cwd": s.get("cwd"), "repo": top, "repo_guess": work["guess"],
                    "repos": [{k: r[k] for k in ("top", "cores", "bg_cores", "rule")} for r in work["repos"]],
                    "procs": sorted(g["procs"], key=lambda p: -p["cores"])[:8],
                    "relayed": delivery in DELIVERED, "delivery": delivery,
-                   "watcher_told": watched, "brief": str(path), "dry_run": a.dry_run}
+                   "watcher_told": watched in DELIVERED if watched is not None else None,
+                   "watcher_delivery": watched, "brief": str(path), "dry_run": a.dry_run}
             if power is not None:
                 rec["power"] = power_public_dict(power)
                 if power.get("recommended_cores") is not None:

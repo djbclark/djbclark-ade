@@ -1354,7 +1354,7 @@ def test_watcher_set_replaces_and_tells_the_old_one(tmp_path):
     calls = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert calls[0] == ["agent", "inspect", "old", "--json"]
     assert calls[1] == ["agent", "update", "old", "--name=RETIRING Load watcher"]
-    assert calls[2][:7] == ["send", "--no-wait", "--json", "--behavior", "steer", "--", "old"]
+    assert calls[2][:7] == ["send", "--no-wait", "--json", "--behavior", "queue", "--", "old"]
     assert "no longer the load watcher" in calls[2][-1] and "B took over" in calls[2][-1]
     assert "RETIRED " in calls[2][-1]
     assert json.loads((tmp_path / "state" / "watcher.json").read_text())["target"] == "new"
@@ -1427,7 +1427,7 @@ def test_send_to_first_attempt_succeeds_without_retry(monkeypatch):
     argvs, pauses, timeouts = fake_send(monkeypatch, lw, [(0, "")])
     assert lw.send_to(PASEO_W, "hi") is True
     assert len(argvs) == 1 and not pauses and timeouts == [60]
-    assert argvs[0] == ["paseo-fake", "send", "--no-wait", "--json", "--behavior", "steer", "--", "agent-a", "hi"]
+    assert argvs[0] == ["paseo-fake", "send", "--no-wait", "--json", "--behavior", "queue", "--", "agent-a", "hi"]
 
 
 def test_send_to_text_starting_with_a_dash_stays_after_the_separator(monkeypatch):
@@ -1629,14 +1629,17 @@ def test_tell_watcher_skips_the_told_offender_and_stamps(tmp_path, monkeypatch):
     assert lw.tell_watcher("x.", False) is None  # no watcher registered
     lw.save_watcher({"channel": "paseo", "target": "agent-a"})
     assert lw.tell_watcher("x.", False, skip={"agent-a"}) is None and not sent
-    assert lw.tell_watcher("load 30.", False) is True
+    assert lw.tell_watcher("load 30.", False) == "sent"
     assert sent[0][0] == "agent-a" and "load 30." in sent[0][1] and lw.WATCHER_HOWTO in sent[0][1]
     assert "loadwatch" not in sent[0][1] and "load-watch ack ID" in sent[0][1]  # the instruction itself (R2-11)
     assert "last_ok" in json.loads((tmp_path / "watcher.json").read_text())
-    for st in ("failed", "queued"):
-        monkeypatch.setattr(lw, "paseo_send", lambda w, text, st=st: st)
-        assert lw.tell_watcher("y.", False) is False
-        assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "queued")
+    assert lw.tell_watcher("y.", False) == "queued"
+    record = json.loads((tmp_path / "watcher.json").read_text())
+    assert "last_queued" in record and "last_fail" not in record
+    monkeypatch.setattr(lw, "paseo_send", lambda w, text: "failed")
+    assert lw.tell_watcher("z.", False) == "failed"
+    assert "last_fail" in json.loads((tmp_path / "watcher.json").read_text())
     assert "queued, not delivered" in (tmp_path / "sample.log").read_text()
 
 
@@ -1834,11 +1837,9 @@ def test_watch_step4_describes_prune_orphan_stop_and_unlocked_rate_record():
 def test_watcher_howto_carries_the_send_rules():
     lw = load_module()
     h = lw.WATCHER_HOWTO
-    assert "$PASEO_AGENT_ID" in h and "never `--behavior`" in h and "sourceless send interrupts" in h
+    assert "$PASEO_AGENT_ID" in h and "--no-wait --behavior queue" in h
     assert "`Status` idle" in h and "at most one message per lead per hour" in h
     assert "never run `paseo agent archive` yourself" in h
-    # round 3 MED 1: a running blamed agent is listed, not messaged; any send to a running agent can replace its turn
-    assert "any send to a running agent can replace its turn" in h and "clears pending permissions" in h
     assert "a running blamed agent is listed for djbclark, not messaged" in h
     assert "reads `Status` idle, `Archived: false` and no pending permissions" in h
 
@@ -1898,7 +1899,7 @@ def test_watch_step4_and_howto_pin_each_send_gate_with_its_condition():
     assert "An agent whose report was never read is paid work and is never a target." in s4
     assert "only one session at a time sends these messages (the standing watcher when one runs; any other `/watch load` session lists the lead for djbclark and sends nothing)" in s4
     h = load_module().WATCHER_HOWTO
-    assert "so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions" in h
+    assert "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions" in h
     assert "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card;" in h
 
 

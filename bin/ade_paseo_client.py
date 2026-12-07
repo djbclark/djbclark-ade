@@ -854,7 +854,7 @@ class McpClient:
         prompt: str,
         *,
         active_turn_behavior: Optional[str] = None,
-        notify_on_finish: Optional[bool] = None,
+        notify_on_finish: Optional[bool] = False,
     ) -> Dict[str, Any]:
         args: Dict[str, Any] = {"agentId": agent_id, "prompt": prompt}
         if active_turn_behavior is not None:

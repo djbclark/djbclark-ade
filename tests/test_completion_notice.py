@@ -323,9 +323,7 @@ def test_parse_rejects_wrong_shape(text):
 def test_send_argv_is_paseo_send_json_no_wait_not_relay():
     msg = mod.build_message(title="t", detail="DONE", report=None, sender=SENDER, msg_id=TEST_MSG_ID)
     argv = mod.send_argv(REQUESTER, msg, paseo="/usr/bin/paseo")
-    assert argv[:5] == ["/usr/bin/paseo", "send", "--json", "--no-wait", "--"]
-    assert argv[5] == REQUESTER
-    assert argv[6] == msg
+    assert argv == ["/usr/bin/paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", REQUESTER, msg]
     assert "relay" not in " ".join(argv).lower()
 
 
@@ -541,7 +539,7 @@ def test_print_to_main_still_prints_the_shape():
 
 def test_real_paseo_requester_still_sends(monkeypatch, capsys):
     seen = []
-    monkeypatch.setattr(mod, "run_send", lambda argv: (seen.append(list(argv)) or (0, json.dumps({"status": "queued"}), "")))
+    monkeypatch.setattr(mod, "run_send", lambda argv: (seen.append(list(argv)) or (5, json.dumps({"status": "queued"}), "")))
     rc = mod.main(["--send", "--requester", REQUESTER, "--title", "T", "--status", "DONE", "--sender", SENDER])
     assert rc == 5 and seen and REQUESTER in seen[0]
 

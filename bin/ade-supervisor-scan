@@ -229,26 +229,32 @@ if [ -f "$pending.plan" ]; then
 fi
 
 send_failed=0
-delivered=0
+accepted=0
 if [ -n "$refused" ]; then
     send_failed=1
     printf '%s ade-supervisor-scan: not sending to %s: %s\n' "$(now)" "$LEAD" "$refused" >>"$LOG"
 elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     printf '%s to %s: %s\n' "$(now)" "$send_to" "$msg" >>"$LOG"
-    paseo send --json --no-wait -- "$send_to" "$msg" >>"$LOG" 2>&1
+    send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
     rc=$?
-    # 0 = delivered, 5 = accepted and queued by Paseo (the normal agent-to-agent case: ~/CLAUDE.md item 10 and
-    # docs/orchestration-practices.md 5a state that contract; ADE 10 relies on it for every send).
-    if [ "$rc" -ne 0 ] && [ "$rc" -ne 5 ]; then
-        send_failed=1
-        printf '%s ade-supervisor-scan: send to %s failed (exit %s)\n' "$(now)" "$send_to" "$rc" >>"$LOG"
-    else
-        delivered=1
+    printf '%s\n' "$send_json" >>"$LOG"
+    if { [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; } && python3 -c '
+import json, sys
+try:
+    result = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if isinstance(result, dict) and result.get("status") in ("queued", "sent", "completed") else 1)
+' <<<"$send_json"; then
+        accepted=1
         if [ -n "${env_hint_marker:-}" ] && [ ! -f "$env_hint_marker" ]; then
             printf '%s ade-supervisor-scan: ADE_SUPERVISOR_LEAD still names %s; update it to %s\n' \
                 "$(now)" "$LEAD" "$send_to" >>"$LOG"
             : >"$env_hint_marker"
         fi
+    else
+        send_failed=1
+        printf '%s ade-supervisor-scan: send to %s not confirmed (exit %s)\n' "$(now)" "$send_to" "$rc" >>"$LOG"
     fi
 fi
 
@@ -263,7 +269,7 @@ if [ "$send_failed" -eq 1 ]; then
     rm -f "$pending"                     # keep the old state and retry next run
     exit 0
 fi
-if [ "$delivered" -eq 1 ]; then
+if [ "$accepted" -eq 1 ]; then
     rm -f "$STATE_DIR"/.lead-unreachable.*      # a delivery proves the lead is reachable for every cause
 fi
 [ -f "$pending" ] && mv -f "$pending" "$NOTIFIED"
