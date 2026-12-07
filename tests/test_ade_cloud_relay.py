@@ -531,7 +531,8 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
     assert r_replay.returncode == 2
     assert json.loads(r_replay.stdout)["failure_class"] == "replay"
 
-    # Cross-thread copy (wrong --expected-number) fails closed even with a fresh replay DB!
+    # Cross-thread copy (wrong --expected-number) fails closed WITHOUT consuming the nonce in replay2.db!
+    replay2 = tmp_path / "replay2.db"
     r_wrong_num = relay(
         e, "verify-comment", "--comment-file", str(posted_md),
         "--expected-to", "cloud-worker-1",
@@ -539,8 +540,187 @@ def test_signed_send_and_verify_comment_roundtrip_and_refusals(env):
         "--expected-number", "99",
         "--sign-static-keys", str(static_keys),
         "--sign-session-keys", str(session_db),
-        "--replay-db", str(tmp_path / "replay2.db"),
+        "--replay-db", str(replay2),
         "--audit-log", str(audit_log),
     )
     assert r_wrong_num.returncode == 2
-    assert "does not match expected #99" in json.loads(r_wrong_num.stdout)["error"]
+    wrong_res = json.loads(r_wrong_num.stdout)
+    assert wrong_res["failure_class"] == "policy"
+    assert wrong_res["consumed"] is False
+    assert "does not match expected #99" in wrong_res["reason"]
+
+    # Because the rejected wrong-thread check did NOT consume the nonce, verifying on the right thread STILL succeeds!
+    r_after_wrong = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--expected-kind", "pr",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay2),
+        "--audit-log", str(audit_log),
+    )
+    assert r_after_wrong.returncode == 0, f"stdout={r_after_wrong.stdout} stderr={r_after_wrong.stderr}"
+    after_obj = json.loads(r_after_wrong.stdout)
+    assert after_obj["verified_sender"]["id"] == SENDER
+    assert after_obj["claimed_relay_from"] == SENDER
+    assert after_obj["binding_scope"] == "thread_and_header"
+
+    # File mode without explicit --expected-repo / --expected-number fails closed.
+    r_no_dest = relay(
+        e, "verify-comment", "--comment-file", str(posted_md),
+        "--expected-to", "cloud-worker-1",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(tmp_path / "replay3.db"),
+        "--audit-log", str(audit_log),
+    )
+    assert r_no_dest.returncode == 2
+    assert "--expected-repo" in json.loads(r_no_dest.stdout)["error"]
+
+    # Missing or stripped ade-relay:v1 header fails closed before replay consumption.
+    no_hdr = tmp_path / "no-hdr.md"
+    no_hdr.write_text("\n".join(posted_text.splitlines()[1:]) + "\n", encoding="utf-8")
+    r_no_hdr = relay(
+        e, "verify-comment", "--comment-file", str(no_hdr),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(tmp_path / "replay4.db"),
+        "--audit-log", str(audit_log),
+    )
+    assert r_no_hdr.returncode == 2
+    assert "ade-relay:v1 header" in json.loads(r_no_hdr.stdout)["error"]
+
+    # List-prefixed fence (not strict top-level) is refused.
+    list_prefixed = tmp_path / "list-prefixed.md"
+    list_prefixed.write_text(
+        posted_text.replace("```ade-signed-message-v1\n", "- ```ade-signed-message-v1\n"),
+        encoding="utf-8",
+    )
+    r_list = relay(
+        e, "verify-comment", "--comment-file", str(list_prefixed),
+        "--expected-to", "cloud-worker-1",
+        "--expected-repo", "djbclark/r",
+        "--expected-number", "42",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(tmp_path / "replay5.db"),
+        "--audit-log", str(audit_log),
+    )
+    assert r_list.returncode == 2
+
+    # Child gh subprocess MUST NOT inherit ADE_SIGN_PRIVATE_KEY or custom --sign-key-env.
+    env_dump = tmp_path / "gh-env.json"
+    fake_gh_env = tmp_path / "gh-env-check"
+    fake_gh_env.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        "print('https://github.com/djbclark/r/pull/42#issuecomment-999')\n"
+    )
+    fake_gh_env.chmod(0o755)
+    e_key = dict(e)
+    e_key["ADE_REAL_GH"] = str(fake_gh_env)
+    e_key["CUSTOM_SIGN_KEY_VAR"] = kp["private_key_pem"]
+    e_key["ADE_SIGN_PRIVATE_KEY"] = kp["private_key_pem"]
+    r_env = relay(
+        e_key, "send", "--pr", "42", "--repo", "djbclark/r", "--from", SENDER,
+        "--file", str(msg), "--signed", "--to", "cloud-worker-1",
+        "--sign-key-id", "relay-sender-k1", "--sign-key-env", "CUSTOM_SIGN_KEY_VAR",
+        "--sign-static-keys", str(static_keys),
+    )
+    assert r_env.returncode == 0, f"stdout={r_env.stdout} stderr={r_env.stderr}"
+    seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "CUSTOM_SIGN_KEY_VAR" not in seen_env
+    assert "ADE_SIGN_PRIVATE_KEY" not in seen_env
+
+    # Live mode authoritative single GraphQL fetch: accepts clean PR comment, refuses issue kind mismatch or untrusted edit history.
+    gql_state = tmp_path / "gql-node.json"
+    fake_gh_live = tmp_path / "gh-live"
+    fake_gh_live.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if 'graphql' in sys.argv:\n"
+        f"    print(open({str(gql_state)!r}).read())\n"
+        "else:\n"
+        "    print(json.dumps({'id': 777, 'node_id': 'IC_live777'}))\n"
+    )
+    fake_gh_live.chmod(0o755)
+    e_live = dict(e)
+    e_live["ADE_REAL_GH"] = str(fake_gh_live)
+
+    def _write_gql_node(*, is_pr=True, edits_nodes=None, total_count=0, has_next=False, last_edited=None, editor=None, author_type="User"):
+        node = {
+            "databaseId": 777,
+            "fullDatabaseId": "777",
+            "body": posted_text,
+            "createdAt": "2026-12-06T20:00:00Z",
+            "lastEditedAt": last_edited,
+            "includesCreatedEdit": False,
+            "author": {"__typename": author_type, "login": "djbclark"},
+            "editor": editor,
+            "issue": {"number": 42, "repository": {"nameWithOwner": "djbclark/r"}},
+            "pullRequest": {"number": 42, "repository": {"nameWithOwner": "djbclark/r"}} if is_pr else None,
+            "userContentEdits": {
+                "totalCount": total_count,
+                "pageInfo": {"hasNextPage": has_next},
+                "nodes": edits_nodes if edits_nodes is not None else [],
+            },
+        }
+        gql_state.write_text(json.dumps({"data": {"node": node}}), encoding="utf-8")
+
+    # 1) Wrong thread kind (issue instead of pr): rejected without consuming replay_live.db nonce.
+    replay_live = tmp_path / "replay-live.db"
+    _write_gql_node(is_pr=False)
+    r_bad_kind = relay(
+        e_live, "verify-comment", "--repo", "djbclark/r", "--comment-id", "777",
+        "--expected-to", "cloud-worker-1",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay_live),
+        "--audit-log", str(audit_log),
+    )
+    assert r_bad_kind.returncode == 2
+    assert json.loads(r_bad_kind.stdout)["consumed"] is False
+
+    # 2) Disallowed earlier editor in userContentEdits (even if last editor is djbclark): rejected before replay.
+    _write_gql_node(
+        is_pr=True,
+        last_edited="2026-12-06T20:01:00Z",
+        editor={"__typename": "User", "login": "djbclark"},
+        total_count=2,
+        edits_nodes=[
+            {"editor": {"__typename": "User", "login": "outsider"}},
+            {"editor": {"__typename": "User", "login": "djbclark"}},
+        ],
+    )
+    r_bad_edit = relay(
+        e_live, "verify-comment", "--repo", "djbclark/r", "--comment-id", "777",
+        "--expected-to", "cloud-worker-1",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay_live),
+        "--audit-log", str(audit_log),
+    )
+    assert r_bad_edit.returncode == 2
+    assert "edit history" in json.loads(r_bad_edit.stdout)["error"]
+
+    # 3) Clean authoritative PR comment succeeds on the same replay_live.db (proving prior rejections did not burn the nonce!).
+    _write_gql_node(is_pr=True)
+    r_live_ok = relay(
+        e_live, "verify-comment", "--repo", "djbclark/r", "--comment-id", "777",
+        "--expected-to", "cloud-worker-1",
+        "--sign-static-keys", str(static_keys),
+        "--sign-session-keys", str(session_db),
+        "--replay-db", str(replay_live),
+        "--audit-log", str(audit_log),
+    )
+    assert r_live_ok.returncode == 0, f"stdout={r_live_ok.stdout} stderr={r_live_ok.stderr}"
+    live_res = json.loads(r_live_ok.stdout)
+    assert live_res["verified"] is True
+    assert live_res["thread_kind"] == "pr"
+    assert live_res["comment_id"] == 777

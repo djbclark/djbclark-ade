@@ -1,2 +1,2 @@
 ### Added
-- `bin/ade-cloud-relay` `--signed` and `verify-comment` subcommand plus `bin/ade-browser-task relay --signed` for `peer-link`, embedding and verifying item-24 Ed25519 envelopes (`ade-signed-message-v1`) bound to repository, thread number, and relay headers (#PR).
+- `bin/ade-cloud-relay` `--signed` and `verify-comment` (with strict top-level framing, required signed `ade-relay:v1` header, pre-commit policy validation before replay-nonce consumption, authoritative single-query GraphQL edit-history/thread verification, and child-env key scrubbing) plus `bin/ade-browser-task relay --signed` for `peer-link` (with full outbound-field secret scanning, framing validation, and child-env key scrubbing) (#PR).

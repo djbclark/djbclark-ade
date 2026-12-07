@@ -410,7 +410,8 @@ def render_task(
     text, used = render_body(tmpl.body, variables)
     url = tmpl.meta.url
     if url:
-        url, _ = render_body(url, variables)
+        url, url_used = render_body(url, variables)
+        used = {**used, **url_used}
         # Injection containment (argon D3): only hardcoded github.com settings URLs
         # after owner/repo substitution — never open arbitrary hosts from templates.
         if not url.startswith("https://github.com/"):
@@ -445,12 +446,30 @@ def validate_role(value: str, *, kind: str) -> str:
     return value
 
 
+def _sanitized_child_env(extra_drop: tuple[str, ...] = ()) -> dict[str, str]:
+    """Return an explicit child environment stripped of private signing keys and NATS seeds."""
+    drop = {"ADE_SIGN_PRIVATE_KEY", "ADE_SIGN_PRIVATE_KEY_FILE"}
+    for name in extra_drop:
+        if isinstance(name, str) and name:
+            drop.add(name)
+    out_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in drop or k.startswith("ADE_NATS_CLOUD_") or k.endswith(("_PRIVATE_KEY", "_SIGNING_SEED")):
+            continue
+        out_env[k] = v
+    return out_env
+
+
 def _default_runner(
-    argv: list[str], *, input_text: str | None = None
+    argv: list[str],
+    *,
+    input_text: str | None = None,
+    drop_env: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 — argv list only, never shell
         argv,
         input=input_text,
+        env=_sanitized_child_env(drop_env),
         capture_output=True,
         text=True,
         check=False,
@@ -465,6 +484,101 @@ def refuse_secret_body(body: str) -> None:
             raise BrowserTaskError(
                 "refusing to relay prompt containing secret material (never persist credentials in transport)"
             )
+
+
+def refuse_secret_rendered(
+    rendered: Rendered,
+    *,
+    extra_fields: tuple[str | None, ...] = (),
+) -> None:
+    """Scan every outbound string field (prompt, URL, variable values, and metadata) before signing/delivery."""
+    refuse_secret_body(rendered.text)
+    if rendered.url:
+        refuse_secret_body(rendered.url)
+    for k, v in rendered.vars_used.items():
+        refuse_secret_body(str(k))
+        refuse_secret_body(str(v))
+    for item in extra_fields:
+        if item:
+            refuse_secret_body(item)
+
+
+_TOP_OPEN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)$")
+_TOP_CLOSE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_HTML_OPEN = re.compile(r"<!--|<pre\b|<details\b", re.IGNORECASE)
+_HTML_CLOSE = {
+    "<!--": re.compile(r"-->"),
+    "<pre": re.compile(r"</pre>", re.IGNORECASE),
+    "<details": re.compile(r"</details>", re.IGNORECASE),
+}
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    """Return True if text leaves a top-level Markdown code fence open at EOF."""
+    fence: tuple[str, int] | None = None
+    for raw in text.splitlines():
+        if fence is not None:
+            m = _TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        m = _TOP_OPEN_FENCE.match(raw)
+        if m:
+            delim = m.group(1)
+            info = m.group(2).strip()
+            if delim[0] == "`" and "`" in info:
+                continue
+            fence = (delim[0], len(delim))
+    return fence is not None
+
+
+def _extract_unique_signed_envelope(text: str) -> str:
+    """Strict CommonMark top-level fence extractor verifying unambiguous signed-envelope framing."""
+    blocks: list[str] = []
+    fence: tuple[str, int, bool, list[str]] | None = None
+    for raw in text.splitlines():
+        if fence is not None:
+            m = _TOP_CLOSE_FENCE.match(raw)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                if fence[2]:
+                    blocks.append("\n".join(fence[3]).strip())
+                fence = None
+                continue
+            if fence[2]:
+                fence[3].append(raw)
+            continue
+        m = _TOP_OPEN_FENCE.match(raw)
+        if m:
+            delim = m.group(1)
+            info = m.group(2).strip()
+            if delim[0] == "`" and "`" in info:
+                continue
+            fence = (delim[0], len(delim), info == SIGNED_FENCE_TAG, [])
+    if fence is not None:
+        raise BrowserTaskError("rendered prompt leaves a Markdown code fence unclosed before signed envelope")
+    if len(blocks) != 1 or not blocks[0]:
+        raise BrowserTaskError("signed envelope framing check failed (missing or ambiguous envelope block)")
+    return blocks[0]
+
+
+def _has_unclosed_html_block(text: str) -> bool:
+    end = None
+    for line in text.splitlines():
+        s = line
+        while True:
+            if end is not None:
+                m = end.search(s)
+                if not m:
+                    break
+                s = s[m.end():]
+                end = None
+                continue
+            m = _HTML_OPEN.search(s)
+            if not m:
+                break
+            end = _HTML_CLOSE[m.group(0).lower()]
+            s = s[m.end():]
+    return end is not None
 
 
 def _extract_peer_link_msg_id(stdout: str, stderr: str) -> str | None:
@@ -498,6 +612,11 @@ def _sign_peer_link_body(
         raise BrowserTaskError("pass at most one of --sign-key-env or --sign-key-file")
     if SIGNED_FENCE_TAG in rendered.text:
         raise BrowserTaskError(f"rendered prompt must not contain {SIGNED_FENCE_TAG!r}")
+    if _has_unclosed_code_fence(rendered.text):
+        raise BrowserTaskError("rendered prompt leaves a Markdown code fence unclosed before signed envelope")
+    if _has_unclosed_html_block(rendered.text):
+        raise BrowserTaskError("rendered prompt leaves an HTML comment, <pre>, or <details> block unclosed")
+    refuse_secret_rendered(rendered, extra_fields=(sender_role, target_role, sign_to))
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -535,6 +654,8 @@ def _sign_peer_link_body(
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", env_json)), default=0)
     fence = "`" * max(3, longest + 1)
     body = f"{rendered.text.rstrip()}\n\n{fence}{SIGNED_FENCE_TAG}\n{env_json}\n{fence}\n"
+    if _extract_unique_signed_envelope(body) != env_json:
+        raise BrowserTaskError("rendered prompt Markdown framing interferes with signed envelope")
     return body, sign_key_id, str(env.get("nonce") or "")
 
 
@@ -552,9 +673,10 @@ def _relay_via_peer_link(
     signed: bool = False,
     sign_key_id: str | None = None,
     sign_nonce: str | None = None,
+    drop_env: tuple[str, ...] = (),
 ) -> RelayResult:
     payload_text = rendered.text if body_text is None else body_text
-    refuse_secret_body(rendered.text)
+    refuse_secret_rendered(rendered, extra_fields=(sender_role, target_role))
     if dry_run:
         return RelayResult(
             status="dry-run",
@@ -570,7 +692,7 @@ def _relay_via_peer_link(
             sign_key_id=sign_key_id,
             sign_nonce=sign_nonce,
         )
-    run = runner or _default_runner
+    run = runner or (lambda a, *, input_text=None: _default_runner(a, input_text=input_text, drop_env=drop_env))
     tmp_dir = Path(tempfile.mkdtemp(prefix="ade-browser-task-"))
     try:
         os.chmod(tmp_dir, 0o700)
@@ -722,7 +844,7 @@ def relay_task(
         raise BrowserTaskError("signing options (--sign-*) require --signed")
     if signed and via == "coding-bot":
         raise BrowserTaskError("--signed is supported only for peer-link transport (not --via coding-bot)")
-    refuse_secret_body(rendered.text)
+    refuse_secret_rendered(rendered, extra_fields=(peer_link_from, peer_link_to, sign_to))
     sender_role = validate_role(peer_link_from, kind="peer-link-from")
     target_role = validate_role(peer_link_to, kind="peer-link-to")
 
@@ -760,6 +882,7 @@ def relay_task(
                 signed=signed,
                 sign_key_id=used_key_id,
                 sign_nonce=used_nonce,
+                drop_env=(sign_key_env,) if sign_key_env else (),
             )
         if via == "peer-link" or signed:
             missing = "peer-link binary on PATH" if not pl_bin else "--peer-link-comm / PEER_LINK_COMM"

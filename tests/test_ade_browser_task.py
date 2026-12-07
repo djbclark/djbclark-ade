@@ -568,3 +568,87 @@ def test_peer_link_signed_relay_roundtrip_and_refusals(tmp_path: Path) -> None:
     assert ok is True, verified
     assert verified["payload"]["task_id"] == "issue-access"
     assert verified["payload"]["target_role"] == "coding"
+
+    # Secret-shaped token in URL-only metadata/variable MUST be refused before signing/delivery.
+    fake_tok = "ghp_" + "A" * 36
+    url_secret_rendered = abt.Rendered(
+        task_id="issue-access",
+        path=rendered.path,
+        text="Safe prompt text with no secret.\n",
+        url=f"https://github.com/djbclark/demo?token={fake_tok}",
+        vars_used={"owner": "djbclark", "repo": "demo", "token": fake_tok},
+    )
+    with pytest.raises(abt.BrowserTaskError, match="secret material"):
+        abt.relay_task(
+            url_secret_rendered,
+            dry_run=True,
+            via="peer-link",
+            peer_link="/fake/peer-link",
+            peer_link_comm=str(comm),
+            signed=True,
+            sign_key_id="bt-sender-k1",
+            sign_key_file=priv_file,
+            sign_static_keys=static_keys,
+        )
+
+    # Unclosed Markdown code fence in rendered prompt MUST be refused before appending signed envelope.
+    unclosed_rendered = abt.Rendered(
+        task_id="issue-access",
+        path=rendered.path,
+        text="Check config:\n```yaml\nkey: val\n",
+        url=rendered.url,
+        vars_used=dict(rendered.vars_used),
+    )
+    with pytest.raises(abt.BrowserTaskError, match="unclosed"):
+        abt.relay_task(
+            unclosed_rendered,
+            dry_run=True,
+            via="peer-link",
+            peer_link="/fake/peer-link",
+            peer_link_comm=str(comm),
+            signed=True,
+            sign_key_id="bt-sender-k1",
+            sign_key_file=priv_file,
+            sign_static_keys=static_keys,
+        )
+
+    # Real child peer-link subprocess MUST NOT inherit signing key environment variables.
+    env_dump = tmp_path / "peer-link-env.json"
+    fake_pl = tmp_path / "fake-peer-link"
+    fake_pl.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        "print('sent')\n",
+        encoding="utf-8",
+    )
+    fake_pl.chmod(0o755)
+    old_default = os.environ.get("ADE_SIGN_PRIVATE_KEY")
+    old_custom = os.environ.get("BT_CUSTOM_SIGN_KEY")
+    os.environ["ADE_SIGN_PRIVATE_KEY"] = kp["private_key_pem"]
+    os.environ["BT_CUSTOM_SIGN_KEY"] = kp["private_key_pem"]
+    try:
+        res_env = abt.relay_task(
+            rendered,
+            dry_run=False,
+            via="peer-link",
+            peer_link=str(fake_pl),
+            peer_link_comm=str(comm),
+            signed=True,
+            sign_key_id="bt-sender-k1",
+            sign_key_env="BT_CUSTOM_SIGN_KEY",
+            sign_static_keys=static_keys,
+        )
+    finally:
+        if old_default is None:
+            os.environ.pop("ADE_SIGN_PRIVATE_KEY", None)
+        else:
+            os.environ["ADE_SIGN_PRIVATE_KEY"] = old_default
+        if old_custom is None:
+            os.environ.pop("BT_CUSTOM_SIGN_KEY", None)
+        else:
+            os.environ["BT_CUSTOM_SIGN_KEY"] = old_custom
+    assert res_env.status == "sent"
+    seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "BT_CUSTOM_SIGN_KEY" not in seen_env
+    assert "ADE_SIGN_PRIVATE_KEY" not in seen_env
