@@ -1139,12 +1139,12 @@ class TestRoutingPolicyToml(unittest.TestCase):
     # Frozen expectation for three representative rows (behaviour-preserving refactor).
     EXPECTED: ClassVar[dict[str, dict[str, Any]]] = {
         "claude": {
-            "cli": "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Fable only for frontier)",
+            "cli": "claude (Opus 5.5 @ high for judgment; Sonnet 5.5 for code; Mythos 5.2 only for frontier)",
             "good_at": {"judgment": 1, "frontier": 2, "code": 12, "research": 10,
                         "bulk": 32, "mechanical": 30, "ui-automation": 1},
             "billing": "subscription",
             "judgment_tier": True,
-            "models": {"judgment": "opus --effort high", "frontier": "fable --effort high",
+            "models": {"judgment": "opus --effort high", "frontier": "claude-mythos-5-2 --effort high",
                        "code": "sonnet --effort high", "research": "opus --effort high",
                        "bulk": "haiku --effort low", "mechanical": "haiku --effort low",
                        "ui-automation": "sonnet --effort high"},
