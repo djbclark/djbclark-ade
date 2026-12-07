@@ -88,6 +88,17 @@ acceptance must precede any routing-policy change there. `bin/ade-pi-pools check
 and `bin/pi-default` refuse automatic routing to an unaccepted pool
 ([dynamic defaults](pi-defaults.md) B4).
 
+## Question cards
+
+Pi has no question tool of its own. Every Pi host carries
+`npm:@juicesharp/rpiv-ask-user-question` (tool `ask_user_question`, which Paseo
+shows as a question card). The required package list lives in
+[`config/pi-packages.toml`](../config/pi-packages.toml). The daily
+`20-pi-extensions` updater installs packages missing from `~/.pi/agent/settings.json`. To turn it off on one host, keep
+the entry and filter its extensions to `[]`. A running Pi session picks it up
+only after a restart or `/reload`. Dispatched workers still send questions to
+their lead.
+
 ## SIPB's 32k context
 
 Install `pi-extensions/service-context/index.mjs` as a Pi extension through
