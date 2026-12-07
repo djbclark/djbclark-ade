@@ -290,6 +290,31 @@ def provider_model_ident(value: str) -> tuple[str, str]:
     return provider, model
 
 
+def _is_valid_concrete_model(provider, model) -> bool:
+    """True when `model` is a valid concrete non-default model identifier for `provider`."""
+    if not isinstance(provider, str) or not isinstance(model, str) or not model:
+        return False
+    try:
+        provider_model_ident(f'{provider}/{model}')
+    except SessionError:
+        return False
+    return True
+
+
+def _is_post_accept_record(record) -> bool:
+    """True only after `accept()` (and any required first-turn proof) succeeded on `record`."""
+    if not isinstance(record, dict):
+        return False
+    ack = record.get('ack')
+    if not isinstance(ack, dict) or not ack or ack.get('agent_id') != record.get('successor'):
+        return False
+    if record.get('status') not in ('acknowledged', 'archive-unknown', 'archived'):
+        return False
+    if record.get('requires_first_turn') and not record.get('first_real_turn'):
+        return False
+    return True
+
+
 def provider_ident(value: str) -> str:
     if (not isinstance(value, str) or not value or any(c.isspace() or not c.isprintable() for c in value)
             or PROVIDER_RE.fullmatch(value) is None):
@@ -799,7 +824,9 @@ class Service:
         self.progress = progress or (lambda message: None)
 
     def native(self, *args, detached=False, env_overrides=None):
-        env = {**self.env, **(env_overrides or {})}
+        env = {k: v for k, v in self.env.items() if k != 'ADE_ALLOW_VENICE'}
+        if env_overrides:
+            env.update(env_overrides)
         if detached:
             for key in ('PASEO_AGENT_ID', 'PASEO_AGENT_CWD', 'PASEO_WORKSPACE_ID'):
                 env.pop(key, None)
@@ -1198,7 +1225,7 @@ class Service:
             self.validate_target_model(provider, target_model)
         return plan
 
-    def verify_successor(self, record, *, allow_failed=False):
+    def verify_successor(self, record, *, allow_failed=False, post_accept=False):
         verifier = self.verifier
         if verifier is None:
             verifier = _paseo_yolo().verify_unattended_snapshot
@@ -1209,11 +1236,17 @@ class Service:
             raise SessionError('successor runtime is not healthy; preserve predecessor')
         if not allow_failed and (row.get('stopReason') == 'error' or row.get('StopReason') == 'error'):
             raise SessionError('successor provider turn failed; preserve predecessor')
+        allow_model_drift = bool(post_accept and _is_post_accept_record(record))
+        observed_model = row.get('Model')
+        model_ok = (
+            observed_model == record['model']
+            or (isinstance(observed_model, str)
+                and observed_model == resolve_model_alias(record['provider'], record['model']))
+            or (allow_model_drift and _is_valid_concrete_model(record['provider'], observed_model))
+        )
         if (row.get('Archived') is not False or row.get('Cwd') != record['cwd']
                 or row.get('Provider') != record['provider']
-                or not (row.get('Model') == record['model']
-                        or (isinstance(row.get('Model'), str)
-                            and row.get('Model') == resolve_model_alias(record['provider'], record['model'])))
+                or not model_ok
                 or row.get('ParentAgentId') is not None or row.get('PendingPermissions') != []):
             raise SessionError('successor identity, placement, parent or permission readback mismatch')
         expected_thinking = record.get('thinking')
@@ -1221,7 +1254,12 @@ class Service:
         if (isinstance(expected_thinking, str) and expected_thinking not in NO_INHERITED_THINKING
                 and isinstance(observed_thinking, str) and observed_thinking not in ('', '-')
                 and observed_thinking != expected_thinking):
-            raise SessionError('successor thinking level readback mismatch')
+            if not allow_model_drift:
+                raise SessionError('successor thinking level readback mismatch')
+            try:
+                thinking_ident(observed_thinking)
+            except SessionError:
+                raise SessionError('successor thinking level readback mismatch') from None
         if record['provider'] == 'pi' and (
             record.get('requires_first_turn')
             or (isinstance(record.get('mode_plan'), dict)
@@ -2008,6 +2046,34 @@ class Service:
                         )
                     else:
                         plan = self.mode_plan(source, requested_mode)
+            vguard = _load_sibling('ade_venice_guard')
+            venice_approved = False
+            if vguard.is_venice_target(launch_source.get('Provider'), launch_source.get('Model')):
+                pred_labels = self._merged_labels(predecessor, source)
+                prior_chain_id = self.chain_identity(predecessor) or {}
+                prior_chain_labels = prior_chain_id.get('labels') if isinstance(prior_chain_id.get('labels'), dict) else {}
+                verified_roles = (
+                    enrolled_role,
+                    pred_labels.get('ade.role'),
+                    pred_labels.get('ade.coord.role'),
+                    prior_chain_labels.get('ade.role'),
+                    prior_chain_labels.get('ade.coord.role'),
+                )
+                v_ok, v_detail = vguard.check_venice_launch(
+                    launch_source.get('Provider'),
+                    launch_source.get('Model'),
+                    env=self.env,
+                    caller_labels=pred_labels,
+                    roles=verified_roles,
+                    cwds=(cwd,),
+                    agent_ids=(predecessor, self.env.get('PASEO_AGENT_ID')),
+                    paseo_home=self.home,
+                )
+                if not v_ok:
+                    raise SessionError(v_detail)
+                venice_approved = True
+                if v_detail != 'not-venice':
+                    self.progress(f'venice guard: {v_detail}')
             thinking = (
                 explicit_thinking
                 or (route.get('thinking') if route else None)
@@ -2203,13 +2269,18 @@ class Service:
                     if window_exc is not None else ()
                 )
                 where = ('--workspace', workspace) if placement == 'existing' else ('--new-workspace', 'local')
+                launch_env_overrides = (
+                    {vguard.ALLOW_VENICE_ENV: '1'}
+                    if venice_approved and vguard.is_paseo_shim('paseo', env=self.env)
+                    else None
+                )
                 result = self.native('agent', 'run', *where, '--cwd', cwd,
                                      '--provider', launch_source['Provider'] + '/' + launch_source['Model'],
                                      *(('--mode', plan['mode_id']) if plan['mode_id'] else ()),
                                      *thinking_args, *goal_args, *pi_env_args, *window_args, '--no-wait', '--label',
                                      'ade.handoff=' + token, '--title=' + identity['title'],
                                      *(a for k, v in identity['labels'].items() for a in ('--label', f'{k}={v}')),
-                                     '--', prompt, detached=True)
+                                     '--', prompt, detached=True, env_overrides=launch_env_overrides)
                 if not isinstance(result, dict):
                     raise SessionError('malformed creation receipt')
                 record['successor'] = ident(result.get('agentId', ''))
@@ -2947,7 +3018,43 @@ class Service:
                 if target is not None:
                     self.save(target, record)
                 raise SessionError('successor failed after acceptance; preserve predecessor and re-handoff')
-        row = self.verify_successor(record)
+        post_accept = _is_post_accept_record(record)
+        row = self.verify_successor(record, post_accept=post_accept)
+        if post_accept:
+            observed_model = row.get('Model')
+            model_matched = (
+                observed_model == record['model']
+                or (isinstance(observed_model, str)
+                    and observed_model == resolve_model_alias(record['provider'], record['model']))
+            )
+            expected_thinking = record.get('thinking')
+            observed_thinking = row.get('Thinking')
+            thinking_changed = (
+                isinstance(expected_thinking, str) and expected_thinking not in NO_INHERITED_THINKING
+                and isinstance(observed_thinking, str) and observed_thinking not in ('', '-')
+                and observed_thinking != expected_thinking
+            )
+            if not model_matched or thinking_changed:
+                change = {
+                    'provider': record['provider'],
+                    'recorded_model': record['model'],
+                    'observed_model': observed_model,
+                }
+                if expected_thinking is not None:
+                    change['recorded_thinking'] = expected_thinking
+                if isinstance(observed_thinking, str) and observed_thinking not in ('', '-'):
+                    change['observed_thinking'] = observed_thinking
+                if record.get('post_accept_model_change') != change:
+                    record['post_accept_model_change'] = change
+                    self.progress(
+                        f'post-accept same-provider model/thinking change observed '
+                        f'({record["provider"]}/{record["model"]} -> {record["provider"]}/{observed_model}); '
+                        'continuing retirement'
+                    )
+                    if target is not None:
+                        self.save(target, record)
+            elif record.pop('post_accept_model_change', None) is not None and target is not None:
+                self.save(target, record)
         if record.get('requires_first_turn'):
             from ade_first_turn import pi_first_turn, EvidenceError
             try:

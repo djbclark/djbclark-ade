@@ -92,6 +92,7 @@ import ade_lead_succession as succ  # bin/ is sys.path[0] for a script run by pa
 import ade_ws_names as wsn
 import ade_herdr_lead as hl  # `--lead herdr` / `none` / a pane id: the Herdr pane's bound Paseo agent (a Herdr session has no $PASEO_AGENT_ID)
 import ade_no_report as nrd  # launch receipt for the NO-REPORT watcher (issue #1287)
+import ade_venice_guard as vguard  # Venice.ai specific-operator-approval guard + Dann exemption (2026-12-07)
 
 ROOT = Path(__file__).resolve().parents[1]
 FOOTER = ROOT / "docs/dispatch-footer.md"
@@ -123,7 +124,7 @@ VALUE_FLAGS = ("--provider", "--model", "-m", "--mode", "--title", "--thinking",
                "--branch", "--new-branch", "--worktree-mode", "--worktree-slug", "--pr-number", "--forge", "--env", "-e",
                "--name", "--effort", "--system-prompt", "--timeout", "--output-schema")
 BOOL_FLAGS = ("--no-wait", "--json")  # `paseo run` has no -d/--detach/--background of its own
-STRIP = ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID")
+STRIP = ("PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID", vguard.ALLOW_VENICE_ENV)
 LEAD_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
@@ -1618,6 +1619,8 @@ BILLING_OR_ACCOUNT_ENV_KEYS = frozenset({
     "XAI_API_KEY",
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
+    "VENICE_API_KEY",
+    vguard.ALLOW_VENICE_ENV,
 })
 BILLING_OR_ACCOUNT_ENV_PREFIXES = (
     "AWS_",
@@ -1781,6 +1784,41 @@ def _check_launch_env_and_labels(options: list[tuple[str, str]], *, strict_allow
             key = (val or "").split("=", 1)[0].strip().lower()
             if key == "ade.launch_claim":
                 raise Refused("--label ade.launch_claim is reserved for ade-worker-run frontier launch tracking")
+
+
+def check_venice_launch_guard(
+    options: list[tuple[str, str]], *, lead: str, cwd: str, target_host: str | None = None,
+    lead_role: str | None = None,
+) -> bool:
+    """Enforce specific operator approval for Venice.ai targets, exempting verified Dann agents (2026-12-07).
+
+    Returns True when this launch is an allowed Venice target (so the single `paseo run` call can pass
+    `ADE_ALLOW_VENICE=1` only when invoking `libexec/agent-bin/paseo`, which immediately unsets it before execv).
+    """
+    _, provider_spec, model_spec = _frontier_info_from_options(options)
+    if not vguard.is_venice_target(provider_spec, model_spec):
+        return False
+    paseo_home = (_PASEO_ENV_OVERRIDE or {}).get("PASEO_HOME") or os.environ.get("PASEO_HOME")
+    agent_ids: list[str | None] = [lead, os.environ.get("PASEO_AGENT_ID")]
+    allowed, detail = vguard.check_venice_launch(
+        provider_spec,
+        model_spec,
+        env=os.environ,
+        roles=(lead_role,) if lead_role else (),
+        cwds=(cwd,),
+        agent_ids=agent_ids,
+        paseo_home=paseo_home,
+    )
+    if not allowed:
+        raise Refused(detail)
+    if target_host and target_host not in ("local", _fwr()._local_host_name()) and not detail.startswith("dann-exempt:"):
+        raise Refused(
+            f"refusing remote --target-host {target_host!r} launch for Venice.ai: single-launch "
+            f"{vguard.ALLOW_VENICE_ENV}=1 operator approval applies locally only (omit --target-host or run on local host)"
+        )
+    if detail != "not-venice":
+        sys.stderr.write(f"ade-worker-run: Venice launch allowed ({detail})\n")
+    return True
 
 
 def plan_frontier_reservation(
@@ -2036,6 +2074,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
     work = opts.window_middle or DEFAULT_WORK[box]  # structured work metadata
     if not main_place:
         build_name(box, repo, work)  # refuse a bad repo/work/over-long name before anything is launched
+    venice_approved = check_venice_launch_guard(
+        canonical_options, lead=lead, cwd=cwd, target_host=target_host, lead_role=lead_role,
+    )
     local_srv_for_claim: str | None = None
     if remote_claim_token:
         local_srv_for_claim = _fwr()._resolve_local_server_id({}, paseo_json, prefer_live_paseo=True) or None
@@ -2294,7 +2335,15 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                 raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
         try:
-            rc, out, err = paseo(final_argv, timeout=300)
+            launch_env_override: dict[str, str] | None = None
+            if venice_approved:
+                paseo_bin = (os.environ.get("ADE_WORKER_RUN_PASEO") or os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
+                if vguard.is_paseo_shim(paseo_bin, env=child_env()):
+                    launch_env_override = {vguard.ALLOW_VENICE_ENV: "1"}
+            if launch_env_override is not None:
+                rc, out, err = paseo(final_argv, timeout=300, env_override=launch_env_override)
+            else:
+                rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:

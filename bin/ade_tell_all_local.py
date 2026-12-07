@@ -183,6 +183,55 @@ def designation(agent):
             f'{agent["window"]}, {agent["tab"]}')
 
 
+def truthy_label(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off"}
+    return False
+
+
+def worker_reason(ident, row, assignments):
+    """Classify worker, internal, or retired sessions strictly from structured metadata."""
+    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+    if row.get("background") is True:
+        return "worker (background=true)"
+    if row.get("internal") is True:
+        return "worker (internal=true)"
+    box = str(labels.get("ade.box") or "").strip().upper()
+    if box in {"WORKER", "WORKERS"}:
+        return f"worker (label ade.box={box})"
+    placement = str(labels.get("ade.placement") or "").strip().lower()
+    if placement in {"worker", "workers"}:
+        return f"worker (label ade.placement={placement})"
+    if truthy_label(labels.get("ade.internal")):
+        return "worker (label ade.internal)"
+    if truthy_label(labels.get("baton-writer")):
+        return "worker (label baton-writer)"
+    if isinstance(labels.get("slice"), str) and labels["slice"].strip():
+        return "worker (label slice)"
+    herald_role = clean(labels.get("herald.role"), 40)
+    if herald_role:
+        return f"worker (label herald.role={herald_role})"
+    if truthy_label(labels.get("ade.retired")):
+        return "retired (label ade.retired)"
+    for key, value in (
+        ("ade.lead", labels.get("ade.lead")),
+        ("paseo.parent-agent-id", labels.get("paseo.parent-agent-id")),
+        ("parentAgentId", row.get("parentAgentId") or row.get("ParentAgentId")),
+    ):
+        if isinstance(value, str) and value.strip():
+            norm = value.strip().lower()
+            if norm != ident:
+                return f"worker ({key})"
+    assigned_owner = assignments.get(ident)
+    if assigned_owner and assigned_owner != ident:
+        return "worker (coordination assignment)"
+    return ""
+
+
 class Routing:
     def __init__(self, snapshot, assignments):
         self.snapshot = snapshot
@@ -1374,33 +1423,81 @@ class Monitor:
         self.previous = {}
         self.writer_windows = []
         self.env = send_environment(caller)
+        self.initialized = False
+        self.initial_scope = None
+        self.assignments = {}
+        self.skipped = {}
+
+    def record_skip(self, ident, reason, *, status_override=None):
+        desc = (
+            dict(self.snapshot.describe(ident))
+            if ident in self.snapshot.agents
+            else dict(self.previous.get(
+                ident, {"id": ident, "short_id": ident[:7], "workspace_id": "?", "window": "?", "tab": "?", "status": "unavailable", "provider": "?"}
+            ))
+        )
+        if status_override is not None:
+            desc["status"] = clean(status_override) or desc["status"]
+        self.skipped[ident] = {
+            "agent": desc,
+            "reason": clean(reason, 240),
+        }
 
     def refresh(self):
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
         scoped = bool(self.args.lead)
-        config = (ade_coord.config() or {}) if scoped else coordination()
+        idle_only = bool(getattr(self.args, "idle_only", False))
+        non_worker = bool(getattr(self.args, "non_worker", False))
+        direct = bool(getattr(self.args, "direct", False))
+        config = (ade_coord.config() or {}) if (scoped or non_worker) else coordination()
         assignments = assignment_owners(config)
+        self.assignments = assignments
         if scoped:
-            topology_agents = dict(self.snapshot.agents)
-            try:
-                disk = agent_records(verified_paseo_home(self.server))
-            except (DaemonError, OSError, ValueError):
-                disk = {}
-            for rows in disk.values():
-                for row in rows:
-                    ident = agent_id(row.get("id"))
-                    if ident and ident not in topology_agents:
-                        topology_agents[ident] = row
-            scope, _, _, _, windows, _ = select_transfer(
-                self.snapshot.windows, topology_agents, config, leads=self.args.lead)
-            self.writer_windows = [self.snapshot.windows[wid] for wid in sorted(windows)]
+            if idle_only and self.initialized and self.initial_scope is not None:
+                scope = self.initial_scope
+            else:
+                topology_agents = dict(self.snapshot.agents)
+                try:
+                    disk = agent_records(verified_paseo_home(self.server))
+                except (DaemonError, OSError, ValueError):
+                    disk = {}
+                for rows in disk.values():
+                    for row in rows:
+                        ident = agent_id(row.get("id"))
+                        if ident and ident not in topology_agents:
+                            topology_agents[ident] = row
+                scope, _, _, _, windows, _ = select_transfer(
+                    self.snapshot.windows, topology_agents, config, leads=self.args.lead)
+                self.writer_windows = [self.snapshot.windows[wid] for wid in sorted(windows)]
+                if idle_only:
+                    self.initial_scope = set(scope)
         else:
             scope = self.snapshot.agents.keys()
         self.running = {ident for ident in scope if
                         ident != caller and self.snapshot.status(ident) in ACTIVE}
-        self.required.update(self.running)
-        if self.args.quiet:
+        if idle_only:
+            if not self.initialized:
+                self.initialized = True
+                for ident in sorted(scope):
+                    if ident == caller or ident not in self.snapshot.agents:
+                        continue
+                    row = self.snapshot.agents[ident]
+                    status = self.snapshot.status(ident)
+                    if status != "idle":
+                        self.record_skip(ident, f"status={status}")
+                        continue
+                    if self.snapshot.permissions.get(ident) or row.get("pendingPermissions"):
+                        self.record_skip(ident, "pending_permissions")
+                        continue
+                    if non_worker:
+                        reason = worker_reason(ident, row, assignments)
+                        if reason:
+                            self.record_skip(ident, reason)
+                            continue
+                    self.required.add(ident)
+        elif self.args.quiet:
+            self.required.update(self.running)
             for worker, owner in assignments.items():
                 if worker != caller and (not scoped or (worker in scope and owner in scope)) and self.snapshot.status(owner) in LIVE:
                     if self.snapshot.status(worker) in LIVE:
@@ -1408,18 +1505,33 @@ class Monitor:
                     elif owner != caller:
                         self.required.add(owner)
         else:
-            for ident in scope:
-                if ident != caller and self.snapshot.status(ident) in LIVE:
-                    self.required.add(ident)
+            already_covered = set(self.acknowledged())
+            for delivery in self.deliveries:
+                already_covered.update(delivery.covered)
+            for ident in sorted(scope):
+                if ident == caller or self.snapshot.status(ident) not in LIVE:
+                    continue
+                if non_worker and ident in self.snapshot.agents:
+                    reason = worker_reason(ident, self.snapshot.agents[ident], assignments)
+                    if reason:
+                        if ident not in already_covered:
+                            self.required.discard(ident)
+                            self.record_skip(ident, reason)
+                        continue
+                    self.skipped.pop(ident, None)
+                self.required.add(ident)
         routing = Routing(self.snapshot, assignments)
         self.groups = defaultdict(set)
         self.caller_owned = set()
         self.routes = {}
         for worker in sorted(self.required):
             if worker in self.snapshot.agents:
-                target, reason = routing.target(worker)
-                if scoped and target not in scope and target != self.caller:
-                    target, reason = worker, "direct within selected leads"
+                if direct:
+                    target, reason = worker, "direct"
+                else:
+                    target, reason = routing.target(worker)
+                    if scoped and target not in scope and target != self.caller:
+                        target, reason = worker, "direct within selected leads"
                 self.previous[worker] = self.snapshot.describe(worker)
                 self.previous[target] = self.snapshot.describe(target)
             else:
@@ -1441,7 +1553,7 @@ class Monitor:
         return f"ack {self.caller or 'operator'} {message_id}"
 
     def check_ack(self, delivery):
-        if self.snapshot.status(delivery.target) not in LIVE:
+        if not getattr(self.args, "idle_only", False) and self.snapshot.status(delivery.target) not in LIVE:
             return False
         try:
             # The recipient replies in its timeline without waking the caller.
@@ -1456,6 +1568,16 @@ class Monitor:
             pass
         return False
 
+    def _skip_waiting(self, target, waiting, reason, *, status_override=None):
+        for ident in sorted(waiting):
+            self.required.discard(ident)
+            self.record_skip(ident, reason, status_override=status_override if ident == target else None)
+        remaining = self.groups.get(target, set()) - waiting
+        if remaining:
+            self.groups[target] = remaining
+        else:
+            self.groups.pop(target, None)
+
     def deliver(self):
         for delivery in self.deliveries:
             if delivery.status != "acknowledged" and self.check_ack(delivery):
@@ -1466,38 +1588,85 @@ class Monitor:
         for delivery in self.deliveries:
             attempted[delivery.target].update(delivery.covered)
         self.blocked = {}
-        for target, workers in self.groups.items():
+        idle_only = bool(getattr(self.args, "idle_only", False))
+        non_worker = bool(getattr(self.args, "non_worker", False))
+        delay = float(getattr(self.args, "delay", 0.0) or 0.0)
+        sent_in_pass = 0
+        for target, workers in list(sorted(self.groups.items())):
             waiting = workers - acknowledged - attempted[target]
             if not waiting:
                 continue
+
             if self.snapshot.status(target) != "idle" or self.snapshot.permissions.get(target):
-                self.blocked[target] = "waiting for an idle target with no pending permissions"
+                reason = "pending_permissions before send" if self.snapshot.permissions.get(target) else f"became {self.snapshot.status(target)} before send"
+                if idle_only:
+                    self._skip_waiting(target, waiting, reason)
+                else:
+                    self.blocked[target] = "waiting for an idle target with no pending permissions"
                 continue
+            if sent_in_pass > 0 and delay > 0:
+                self.sleep(delay)
             try:
                 decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local")
-                if decision.action != ade_send_guard.PASS or decision.target != target or decision.resumed:
-                    self.blocked[target] = clean(decision.reason) or "send guard did not pass"
+                guard_reason = clean(decision.reason)
+                guard_unverified = (
+                    bool(getattr(decision, "replaced_by", None))
+                    or "not guarded" in guard_reason.lower()
+                    or "state not checked here" in guard_reason.lower()
+                )
+                if (decision.action != ade_send_guard.PASS or decision.target != target
+                        or decision.resumed or guard_unverified):
+                    reason = guard_reason or "send guard did not pass"
+                    if idle_only:
+                        self._skip_waiting(target, waiting, reason)
+                    else:
+                        self.blocked[target] = reason
                     continue
                 info = self.client.inspect_agent(target, cli_shape=False)
+                fresh_status = info.get("status")
+                if non_worker:
+                    fresh_worker = worker_reason(target, info, self.assignments)
+                    if fresh_worker:
+                        if idle_only:
+                            self._skip_waiting(target, waiting, fresh_worker, status_override=fresh_status)
+                        else:
+                            self.blocked[target] = fresh_worker
+                        continue
                 if (agent_id(info.get("id")) != target or not local_row(info, self.server)
-                        or info.get("archivedAt") is not None or info.get("status") != "idle"
+                        or info.get("archivedAt") is not None or fresh_status != "idle"
                         or info.get("pendingPermissions") != []
                         or permissions_by_agent(self.client, self.server).get(target)):
-                    self.blocked[target] = "fresh idle and permission check did not pass"
+                    reason = "fresh idle and permission check did not pass"
+                    if idle_only:
+                        self._skip_waiting(target, waiting, reason, status_override=fresh_status)
+                    else:
+                        self.blocked[target] = reason
                     continue
             except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
-                self.blocked[target] = "Paseo or ownership data unavailable during final send check"
+                reason = "Paseo or ownership data unavailable during final send check"
+                if idle_only:
+                    self._skip_waiting(target, waiting, reason)
+                else:
+                    self.blocked[target] = reason
                 continue
             message_id = str(uuid.uuid4())
             status = queue_message(self.client, target, self.prompt(waiting, message_id), self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status))
+            sent_in_pass += 1
 
     def prompt(self, workers, message_id):
         body = self.args.message or QUIET
         if self.args.reason:
             body += "\nReason: " + self.args.reason
-        designations = "\n".join(designation(self.previous[worker]) for worker in sorted(workers))
         ack = self.ack_text(message_id)
+        if getattr(self.args, "direct", False) and len(workers) == 1:
+            reply = (
+                "Please include this exact line in your final response "
+                "(do not send a separate paseo send callback):\n"
+                f"{ack}"
+            )
+            return f"{body}\n\n{reply}"
+        designations = "\n".join(designation(self.previous[worker]) for worker in sorted(workers))
         reply = f"Please reply with this exact line in your final response:\n{ack}"
         return f"{body}\n\nCovered local agents (Paseo metadata):\n{designations}\n\n{reply}"
 
@@ -1519,8 +1688,9 @@ class Monitor:
                 pid_agents[pid] = process_agent(pid)
         acknowledged = self.acknowledged() if kind != "plan" else set()
         pending = self.required - self.caller_owned if kind == "plan" else self.pending()
+        mode_name = "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
         payload = {
-            "kind": kind, "mode": "quiet" if self.args.quiet else "broadcast",
+            "kind": kind, "mode": mode_name,
             "elapsed_seconds": round(self.clock() - start, 2),
             "report": number, "max_reports": getattr(self.args, "max_reports", 0),
             "interval_seconds": getattr(self.args, "interval", 0),
@@ -1541,6 +1711,8 @@ class Monitor:
                 for delivery in self.deliveries
             ],
         }
+        if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
+            payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
         if self.args.lead:
             payload["leads"] = self.args.lead
             payload["target_workspaces"] = [clean(row.get("workspaceId")) for row in self.writer_windows]
@@ -1548,8 +1720,8 @@ class Monitor:
                 payload["writers"] = writers if writers is not None else writer_status(self.writer_windows)
                 payload["complete"] = kind == "complete"
         if diagnose:
-            remaining = self.running | pending
-            remaining |= {self.routes[ident]["target"] for ident in pending}
+            remaining = set(pending) if getattr(self.args, "idle_only", False) else (self.running | pending)
+            remaining |= {self.routes[ident]["target"] for ident in pending if ident in self.routes}
             payload["diagnostics"] = [
                 self.diagnose(ident, processes, pid_agents) for ident in sorted(remaining)
             ]
@@ -1620,6 +1792,13 @@ def positive(value):
     return number
 
 
+def non_negative(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return number
+
+
 def reports(value):
     number = int(value)
     if number <= 0:
@@ -1648,7 +1827,7 @@ def main_transfer(args, client):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "run", "quiet", "status"):
+    for name in ("plan", "run", "quiet", "idle", "status"):
         command = subcommands.add_parser(name)
         command.add_argument("--json", action="store_true")
         if name != "plan":
@@ -1659,13 +1838,24 @@ def parse_args(argv):
         command.add_argument("--dry-run", action="store_true")
         command.add_argument("--lead", type=lead_argument, action="append", default=[])
         if name == "quiet":
-            command.set_defaults(quiet=True, message=None)
+            command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0)
             command.add_argument("positional_reason", nargs="?")
+        elif name == "idle":
+            command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=True)
+            command.add_argument("positional_message", nargs="?")
+            command.add_argument("--message")
+            command.add_argument("--include-workers", action="store_true")
+            command.add_argument("--delay", type=non_negative, default=1.5)
         else:
             mode = command.add_mutually_exclusive_group(required=name == "run")
             mode.add_argument("--quiet", action="store_true")
             mode.add_argument("--message")
-        command.add_argument("--reason")
+            command.add_argument("--direct", action="store_true")
+            command.add_argument("--idle-only", action="store_true")
+            command.add_argument("--non-worker", action="store_true")
+            command.add_argument("--delay", type=non_negative, default=0.0)
+        if name != "idle":
+            command.add_argument("--reason")
         if name != "plan":
             command.add_argument("--interval", type=positive, default=180)
             command.add_argument("--max-reports", type=reports, default=3)
@@ -1688,6 +1878,19 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.command in {"status", "transfer-plan", "transfer-rebind"}:
         return args
+    if args.command == "idle":
+        positional_msg = getattr(args, "positional_message", None)
+        if args.message is not None and positional_msg is not None:
+            parser.error("idle takes either --message or a positional message, not both")
+        args.message = args.message if args.message is not None else positional_msg
+        if args.message is None:
+            parser.error("idle requires a message (--message TEXT or positional TEXT)")
+        if args.include_workers:
+            args.non_worker = False
+    if args.quiet and (args.direct or args.idle_only or args.non_worker):
+        parser.error("--direct, --idle-only, and --non-worker cannot be combined with quiet mode")
+    if args.idle_only and not args.direct:
+        parser.error("--idle-only requires --direct (or use the idle subcommand)")
     positional = getattr(args, "positional_reason", None)
     if args.reason is not None and (positional is not None or not args.quiet):
         parser.error("--reason requires quiet mode and cannot be combined with a positional reason")

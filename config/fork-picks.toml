@@ -17,8 +17,8 @@ repo = "frdminc/paseo"
 branch = "feat/command-center-agent-id-search"
 expected_head = "7c670ad4cc56c2686ff15dbc231b9ad679ed9284"
 intent = "find a workspace by the start of (or a substring of) an agent ID in the command center"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/10534"
 order = 10
 notes = "one commit on upstream/main ec22b8265; upstream PR 10534 originally opened as a draft (Discussion 10120); CI green https://github.com/frdminc/paseo/actions/runs/45045661104; fork PR frdminc/paseo#3; obsolete earlier forms 36f49a46b and ffa8a54ac16437a7dba21f792ad4983ceea70e97 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10534 closed by paseo-bot under workflow-discussion policy -> linked at https://github.com/getpaseo/paseo/discussions/10120#discussioncomment-19863425 (2026-11-24)"
@@ -30,11 +30,11 @@ repo = "frdminc/paseo"
 commit = "62bac61f458a4e70e2dc601051efbf8149a006d5"
 intent = "desktop build ships .br/.gz beside web assets so the daemon-served web UI first load drops from ~25 MB to ~4 MB (build:desktop runs scripts/precompress-assets.mjs before electron-builder)"
 target = "desktop-build-2"
-status = "landed:2"
+status = "upstreamed"
 upstream = "https://github.com/getpaseo/paseo/issues/10536"
 trial_required = false
 order = 12
-notes = "branch fix/desktop-app-dist-precompress on upstream/main ec22b8265, pushed to frdminc/paseo (local worktree /Users/djbclark/src/paseo-app-dist-precompress-wt); report /Users/djbclark/.local/state/agent-reports/afa869f0-0e51-4ab7-937e-ccdc72f2c3af/app-dist-precompress-report.md; build-2 check: the packaged app-dist must contain .br/.gz beside index-*.js | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: 127.0.0.1:7263 serves .br 4,062,995 B / .gz 5,643,552 B vs 25,300,820 B identity | upstream PR https://github.com/getpaseo/paseo/pull/10635 (OPEN as of 2026-11-24, closes #10536)"
+notes = "branch fix/desktop-app-dist-precompress on upstream/main ec22b8265, pushed to frdminc/paseo (local worktree /Users/djbclark/src/paseo-app-dist-precompress-wt); report /Users/djbclark/.local/state/agent-reports/afa869f0-0e51-4ab7-937e-ccdc72f2c3af/app-dist-precompress-report.md; build-2 check: the packaged app-dist must contain .br/.gz beside index-*.js | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: 127.0.0.1:7263 serves .br 4,062,995 B / .gz 5,643,552 B vs 25,300,820 B identity | upstream PR https://github.com/getpaseo/paseo/pull/10635 (OPEN as of 2026-11-24, closes #10536) | Included in the fork 12 base via upstream e31f379d5 (#10635)."
 
 [[pick]]
 id = "paseo-sidebar-nav-divider"
@@ -42,8 +42,8 @@ component = "paseo"
 repo = "frdminc/paseo"
 commit = "d92ff0929d281a69e9f2575f22a3f303205c9bf3"
 intent = "draggable sidebar top-nav divider"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/discussions/10429"
 order = 15
 notes = "branch feat/sidebar-nav-divider; cherry-picked from 248cd11091076c758cf1d8c4b37b462e1bb97784 onto upstream/main ec22b8265, 10 files +395/-43; issue getpaseo/paseo#9872; upstream PR pending from lead b89b4844-9707-43b0-99c6-18795f4c7c29; already in build 2 base via 248cd110, so apply reports already-present | landed in desktop-build-2 (65d5323a0 in local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, 2026-11-23)"
@@ -60,18 +60,31 @@ order = 20
 notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2'"
 
 [[pick]]
+id = "paseo-shift-drag-copy-base"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "1dab838eefbff68959bddb1665cfefd99e23d296"
+intent = "install the Shift-drag copy controller"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+order = 24
+notes = "The fork 12 restoration records this original source SHA. The maintained Shift-drag branch rebased it as 208587096 with equivalent behavior and changed patch context."
+
+[[pick]]
 id = "paseo-shift-drag-copy"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "feat/shift-drag-copy"
-expected_head = "e2cd572a679c4efe18f44a18577f689aa43a5b06"
+expected_head = "637d432a6cd9b417da943e472de6454e3ef28db1"
+exclude = ["2085870963f8de732d7233ad0b42034b18d9142e"]
 intent = "Shift-drag copy"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/discussions/10542"
 order = 25
-notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | desktop-build-12 includes the Shift-click compatibility fix 637d432a6."
 
 [[pick]]
 id = "paseo-sync-sidebar-order"
@@ -103,30 +116,27 @@ notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | p
 id = "paseo-pi-permission-selected-action"
 component = "paseo"
 repo = "frdminc/paseo"
-branch = "trial/pi-8326-6643-on-fork2"
-expected_head = "43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4"
-exclude = ["f03734c402982fb0165a3b082a1e5da5cb1e2b04", "043f0995d4d7e91ab12f3eecef1afce055a81972"]
-intent = "Pi keeps an approved permission instead of turning it into a cancellation"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/issues/8326"
+intent = "Pi delivers the reason for a denied permission"
+target = "desktop-build-12"
+status = "queued"
+hold = "Denial-reason forwarding pending https://github.com/getpaseo/paseo/issues/11813"
+upstream = "https://github.com/getpaseo/paseo/issues/11813"
 order = 35
-notes = "STACK (final, 2026-11-22): branch trial/pi-8326-6643-on-fork2 on frdminc/paseo @ 43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4, base local/main-desktop-v0171-fork2-20261122 @ 1c03220bb03e683ea2658908d075860d9fbeca04, CI green https://github.com/frdminc/paseo/actions/runs/45055496124; carries the 8326 fix, getpaseo#6643 (cherry-picked), the adapter selectedActionId fixes, the N1 label cap and steer-the-deny-reason; SAFE FALLBACK b720fd6b6773b3036c59dd54a2efa89436a24f76; adversary approved up to 6da4d94ec; the last two commits bb51377cb and 43d4fa958: Pi stack confirmed by the paseo lead (last two commits approved); nothing pins the startTurn clear at agent.ts:1339; a test commit may move the head; exclude: v0.17.1 release-branch commits f03734c40 (changelog) and 043f0995d (cut 0.17.1, resets every package version) are in the stack range but must not be picked onto a newer base; needs a build-2 base that contains 1c03220bb, else the LARGE plan warning fires; this entry applies the whole stack, so paseo-pi-ask-user-question-scope then reports already-present; earlier form: branch fix/pi-permission-selected-action @ 4a58d3e529c94aeec3c495dab08874da3027a1f5 (two commits on upstream/main ec22b8265, CI green https://github.com/frdminc/paseo/actions/runs/45044468003) | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "The fork 2 stack at 43d4fa958 preserves the original patch. Fork 12 includes approval handling from upstream #11814 (a7d259374). Its denial-reason delivery and associated tests were set aside upstream in e08e44581 and remain on hold for #11813. Do not replay the combined fork 2 stack. The #6640 adapter pair is tracked separately by paseo-pi-ask-user-question-scope."
 
 [[pick]]
 id = "paseo-pi-ask-user-question-scope"
 component = "paseo"
 repo = "frdminc/paseo"
-branch = "trial/pi-8326-6643-on-fork2"
-expected_head = "43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4"
-exclude = ["f03734c402982fb0165a3b082a1e5da5cb1e2b04", "043f0995d4d7e91ab12f3eecef1afce055a81972"]
-intent = "DeepSeek via Pi gets the same question/permission behavior as Claude and Codex"
-target = "desktop-build-2"
-status = "landed:2"
-upstream = "https://github.com/getpaseo/paseo/pull/6643"
+branch = "fix/pi-ask-question-scope-6640"
+expected_head = "d565c67bc5bbada240f043fd3391a776a083dba8"
+intent = "Pi ask_user_question tracks cards and answers by tool call (getpaseo/paseo#6640)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/6640"
 trial_required = false
 order = 40
-notes = "fix(pi): scope ask_user_question forms to their tool call (closes getpaseo/paseo#6640): upstream #6643 c445b9b7c cherry-picked as ca6826bfc (a security reviewer read that diff in r3: identical to the upstream PR head); STACK (final, 2026-11-22): branch trial/pi-8326-6643-on-fork2 on frdminc/paseo @ 43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4, base local/main-desktop-v0171-fork2-20261122 @ 1c03220bb03e683ea2658908d075860d9fbeca04, CI green https://github.com/frdminc/paseo/actions/runs/45055496124; carries the 8326 fix, getpaseo#6643 (cherry-picked), the adapter selectedActionId fixes, the N1 label cap and steer-the-deny-reason; SAFE FALLBACK b720fd6b6773b3036c59dd54a2efa89436a24f76; adversary approved up to 6da4d94ec; the last two commits bb51377cb and 43d4fa958: Pi stack confirmed by the paseo lead (last two commits approved); nothing pins the startTurn clear at agent.ts:1339; a test commit may move the head; exclude: v0.17.1 release-branch commits f03734c40 (changelog) and 043f0995d (cut 0.17.1, resets every package version) are in the stack range but must not be picked onto a newer base; needs a build-2 base that contains 1c03220bb, else the LARGE plan warning fires; registered as the same pinned branch as paseo-pi-permission-selected-action (order 35 applies first, this entry then has nothing left); the 940 single-commit form ca6826bfc98033bcc0a08362be264d9d2ca73cff is superseded because the lead wants the whole stack | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac)"
+notes = "carried until upstream fixes #6640. Landed in build 2 and then lapsed from fork 10 on, because landed:N is history to apply. Commits: 16222ab1f (upstream PR #6643 by tycebot, rebased over #11814) and d565c67bc (full title matching with FIFO for identical dialogs, assuming Pi raises them in call order). On release/fork12-v0.20.0 f02f80f1a both pass build:server, typecheck, lint and 208 focused tests (2026-12-07)."
 
 [[pick]]
 id = "worktree-setup-sharp-global-libvips"
@@ -134,12 +144,24 @@ component = "paseo"
 repo = "frdminc/paseo"
 commit = "b21068d965e144963e54ac9ab617c4e504887a2a"
 intent = "paseo.json worktree setup runs SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci so new worktrees do not fail on Macs with Homebrew vips"
-target = "desktop-build-2"
-status = "landed:2"
+target = "desktop-build-12"
+status = "carried"
 upstream = "https://github.com/getpaseo/paseo/issues/10539"
 trial_required = false
 order = 13
 notes = "branch fix/worktree-setup-sharp-global-libvips on frdminc/paseo, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74; build-2 check: a fresh worktree from the build-2 app completes its Setup tab; only worktrees whose base contains the commit benefit | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | upstream PR https://github.com/getpaseo/paseo/pull/10636 (OPEN as of 2026-11-24, closes #10539)"
+
+[[pick]]
+id = "worktree-setup-sharp-windows"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "ddb397eb92b725d5dbf504290458cf99fc656df2"
+intent = "worktree setup ignores global libvips while keeping npm ci compatible with PowerShell"
+target = "desktop-build-12"
+status = "carried"
+trial_required = false
+order = 14
+notes = "Follow worktree-setup-sharp-global-libvips with the Node launcher from the fork 12 review branch so the Windows PowerShell setup path remains usable."
 
 [[pick]]
 id = "plugin-acp-elicitation-forms"
@@ -148,11 +170,11 @@ commit = "faa107e0cd0fe98c91dec53fb6a97f2a93e4fc12"
 local_path = "/Users/djbclark/src/paseo-plugin-elicitation-wt"
 intent = "Antigravity (agy acp) questions render as Paseo question cards: plugin ACP client advertises elicitation.form (opt-in) and implements createElicitation"
 target = "desktop-build-2"
-status = "landed:2"
+status = "upstreamed"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/discussions/7470"
 order = 45
-notes = "branch feat/plugin-acp-elicitation-forms in the local worktree /Users/djbclark/src/paseo-plugin-elicitation-wt, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74, local only (not pushed); also getpaseo/paseo issue 9355 (https://github.com/getpaseo/paseo/issues/9355); build-2 check: needs a live agy acp session in build 2, hence trial_required | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); live agy acp ask_question trial PASSED on bigmac (both single-select and multi-select with comma-containing labels), hold cleared and trial satisfied | upstream PR https://github.com/getpaseo/paseo/pull/10637 (rebased on upstream/main at 08fe5e5d5; closed 2026-11-24 by paseo-bot under workflow-discussion policy -> follow-up comment posted on https://github.com/getpaseo/paseo/discussions/7470#discussioncomment-19855124)"
+notes = "branch feat/plugin-acp-elicitation-forms in the local worktree /Users/djbclark/src/paseo-plugin-elicitation-wt, base upstream/main ec22b8265924164c7deb749e2d3b6c9c425f6d74, local only (not pushed); also getpaseo/paseo issue 9355 (https://github.com/getpaseo/paseo/issues/9355); build-2 check: needs a live agy acp session in build 2, hence trial_required | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); live agy acp ask_question trial PASSED on bigmac (both single-select and multi-select with comma-containing labels), hold cleared and trial satisfied | upstream PR https://github.com/getpaseo/paseo/pull/10637 (rebased on upstream/main at 08fe5e5d5; closed 2026-11-24 by paseo-bot under workflow-discussion policy -> follow-up comment posted on https://github.com/getpaseo/paseo/discussions/7470#discussioncomment-19855124) | Included in the fork 12 base via upstream e0eebe330 (#11135)."
 
 [[pick]]
 id = "paseo-settings-search"

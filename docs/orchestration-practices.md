@@ -290,6 +290,12 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     `--apply` to act), which fails closed on non-`ask_question` or unreadable logs and enforces the operator's `"2 then 1"`
     order: send `paseo send --json --no-wait --behavior steer` first, wait `--steer-wait` seconds for progress, and only
     re-verify and fall back to `paseo agent stop` (never `archive` or `kill`) if steer does not unstick the turn.
+13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or
+    restart any agents they need without asking the operator first, subject to normal lifecycle rules (do not kill healthy
+    paid work per item 3, and make a reasonable effort to resume an interrupted worker before relaunching per item 10).
+    This standing authorization covers individual agents only and **preserves the separate rule against restarting the main
+    Paseo daemon without explicit operator permission** (`AGENTS.md` Standing Order 13; `~/CLAUDE.md` item 5), because a
+    daemon restart interrupts every agent on the host.
 
 ## 5a. Messages between agents (AGENTS.md order 10, re-based 2026-11-09)
 
@@ -402,8 +408,20 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
     (3) **Agent reachable only through GitHub** (a cloud session with no Paseo id and no `ListAgents` row, working on a PR or
     issue): `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a message id and the exact reply it
-    wants, and `bin/ade-cloud-relay wait-ack --msg-id ID` (run it in the background: it polls at 60 s or more, 30 min by
+    wants (add `--signed --to ID --sign-key-id KEY_ID` to embed a trailing top-level `ade-signed-message-v1` item-24 Ed25519
+    envelope under an explicit transport framing grammar — skipping supported closed HTML spans while rejecting unclosed fences,
+    unclosed outside-fence HTML blocks, trailing content, and duplicate header keys — bound to `(repo, kind, number, msg_id, header)` while scrubbing signing-key env vars
+    including `ADE_SIGN_PRIVATE_KEY_PEM` from `gh` and `git` child processes),
+    and `bin/ade-cloud-relay wait-ack --msg-id ID` (run it in the background: it polls at 60 s or more, 30 min by
     default) waits for a comment with the line `ack <sender> <msg-id>` (exit 0 ack, 2 refused, 3 gh failed, 4 timeout).
+    To verify a signed relay comment, run `bin/ade-cloud-relay verify-comment --expected-to ID [--include-payload]` with either `--comment-id ID`
+    (live mode: fetches comment body, authoritative repo/thread kind/number, author type, and full `userContentEdits` history in
+    one GraphQL response) or `--comment-file PATH --expected-repo OWNER/REPO --expected-number N --expected-kind pr|issue` (offline file mode: caller
+    supplies destination context); pass `--include-payload` on the first verification call whenever the recipient needs the authenticated
+    body, because verification consumes the single-use replay nonce on success. In both modes, relay header and thread-binding policy checks run after Ed25519 signature
+    verification and **before** the replay nonce is consumed, so a context-mismatched delivery does not burn the legitimate
+    envelope's nonce; `verified_sender` is the registry-authenticated key owner while `claimed_relay_from` is a display label
+    only, and the verified payload stays untrusted data.
     Rules: the comment is public when the repo is public (the tool refuses secrets and private local paths on a best-effort
     pattern match, so never put one in the message, and refuses @mentions and any adversary marker, and posts only to `djbclark`/`frdminc` repos, never upstream or third-party threads); only an ack
     from the `djbclark` login (a User, not a Bot, or `--ack-from LOGIN`) counts, since the exact line is public: other
@@ -417,6 +435,13 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     (4) **Operator clipboard** (`clip`, `~/CLAUDE.md` item 15): last resort, only when rungs 1-3 do not apply (no Paseo id,
     no `ListAgents` row, no PR or issue the agent reads, or content that must not be posted). Say so in the message to the
     operator: which rungs you tried and why each failed.
+11. **Verify and read back the exact full UUID before reporting a failed send as peer unavailability (2026-12-07).**
+    Whenever a send (or `paseo agent inspect`) fails with `Agent not found` or a similar lookup error, do not immediately
+    report the peer as unavailable (2026-12-07: a single mistyped hex digit — `...4c8c...` vs `...4c8b...` — was repeated
+    across three failed sends). First verify and read back the exact full UUID from an authoritative source —
+    `paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata — compare it against the ID you passed, and
+    retry with the verified UUID if they differ. Report the peer as unavailable only after confirming the exact full UUID
+    still fails lookup (see also [docs/agent-identity.md](agent-identity.md)).
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 

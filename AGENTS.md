@@ -83,7 +83,7 @@ Each doc carries its own summary.
 | [skills/self-handoff/](skills/self-handoff/SKILL.md) | whole-session acknowledged self-handoff (`bin/ade-self-session`) and tab lifecycle (2026-11-24 split): the successor (a new lead, not a worker: its own placement, not the WORKER box of `docs/workspace-layout.md`) starts top-level (`env -u PASEO_AGENT_ID -u PASEO_AGENT_CWD -u PASEO_WORKSPACE_ID paseo run …`), reuses the chain's WORKER/OTHER boxes, archives its predecessor once it answers, and tells every sibling the new id; `skills/handoff/` and `skills/hand/` are now deprecated aliases to `/paseo-handoff` |
 | [skills/ade-paseo-gui/](skills/ade-paseo-gui/SKILL.md) | Renamed from `paseo-screen` (2026-12-02, tendcf Ruling D4; plugin disabled 2026-11-13, "super-buggy"): headless Playwright against the daemon web UI `http://127.0.0.1:7263/` is the route for Paseo GUI checks; safety rules |
 | [skills/tidy/](skills/tidy/SKILL.md) | `bin/ade-tidy` (2026-11-13): one repo's agents and windows: reconnect agents with no proven contact, list workers waiting on the lead and the operator, rename windows to `LEAD\|WORKER\|OTHER <repo> (<work>)`, report misplaced tabs (Paseo cannot move an agent) and windows beyond the three boxes (section H), archive finished workers and empty or extra windows of the lead's chain; observe-only unless `--apply` |
-| [skills/tell-all-local/](skills/tell-all-local/SKILL.md) | `bin/ade-tell-all-local` routes local broadcasts through owning leads and monitors graceful quiescence with three-minute reports. |
+| [skills/tell-all-local/](skills/tell-all-local/SKILL.md) | `bin/ade-tell-all-local` routes local broadcasts through owning leads, monitors graceful quiescence with three-minute reports, and supports direct staggered `idle` non-worker broadcasts (timeline ACK, no return-queue callbacks). |
 | [skills/rollout/](skills/rollout/SKILL.md), [docs/rollout.md](docs/rollout.md) | rolling a build out across hosts (2026-12-05): generic core (remote first, operator's Mac last, tell-all-local quiet gate per host, verify-then-next, rollback on failure) driven by the project's `.ade/rollout.toml`, validated by `bin/ade-rollout-check`; refuses to guess without it |
 | [docs/fleet-load-distribution.md](docs/fleet-load-distribution.md) | frontier-reviewed design (2026-12-06): automatic cross-host distribution of dispatched Paseo workers (`route_agent.py` + `ade-worker-run`) and `bgrun` local builds/tests across `vps-hub`, `mac`, and `bigmac` (`dann` excluded), manual `mac` ↔ `bigmac` interactive-host switch (planned `ade-fleet` CLI, `fleet-host` skill, and `load-watch` profiles), disjoint `ade.fleet.v1.*` NATS streams, and Phase-1B shared frontier ledger; no live wiring yet |
 | [skills/gh-event-streams/](skills/gh-event-streams/SKILL.md) | `bin/gh-pr-wait` (2026-11-25): wait for `github.com` PR checks, reviews, merges, or events via GitHub Event Streams (`gh event listen`, event-driven with slow safety-net re-checks, attach-then-read, safe keep-on-exit reuse relying on 24h TTL + `gh-pr-wait cleanup` with opt-in `--delete-on-exit`, and `>= 60 s` polling fallback); leads only — workers still report "CI running" and stop |
@@ -228,7 +228,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    message that needs to be known delivered asks for the named ack (`paseo send` has no `--ack`, so write
    `Please reply: ack <your id>` into the text and pass `--no-wait`, since a send to a busy peer can block for minutes); the first
    message to a new peer always asks for one, to prove the return path; check your own inbox for it, re-send when none
-   arrives, and report a peer you cannot reach to the operator, never assume it read. For completion notices (operator
+   arrives, and report a peer you cannot reach to the operator, never assume it read (on `Agent not found` or a similar
+   lookup error, verify and read back the exact full UUID from `paseo ls -g --json`, `bin/agent-id`, or incoming message
+   metadata before reporting the peer unavailable — `docs/orchestration-practices.md` 5a item 11, 2026-12-07). For completion notices (operator
    ruling 2026-11-12), proof uses dual routes: (a) prompt `ack <sender id> <msg-id>` sent only once target is `idle` (`paseo agent inspect`),
    worker ends turn immediately after sending; (b) atomic `<done>.ack` disk artifact. Unique msg-id allows deduplication.
    A local Claude Code session outside Paseo is reached with `ListAgents` + `SendMessage` (docs/orchestration-practices.md
@@ -265,7 +267,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     standing permissions already cover and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
-    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet). The one exception is the central,
+    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet; starting or
+    restarting any agents you need — never the main Paseo daemon, [docs/orchestration-practices.md](docs/orchestration-practices.md)
+    section 5 item 13, 2026-12-07). The one exception is the central,
     non-blocking questions system of queue 67 ([docs/central-questions-plan.md](docs/central-questions-plan.md)): it is
     live only once the operator amends this order to say so, and "enrolled" means that amendment names the agent by role or repo (ids change at every launch and handoff); until
     then, `/steps`; after it, an enrolled agent's question goes there and independent work continues. Detail:

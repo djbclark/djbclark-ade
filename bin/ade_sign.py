@@ -30,7 +30,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1590,7 +1590,7 @@ def verify_message(
     now_epoch: int | None = None,
     skew_sec: int = DEFAULT_SKEW_SEC,
     include_payload: bool = True,
-    payload_validator: Any | None = None,
+    payload_validator: Callable[[Any, KeyRecord], None] | None = None,
     extra_sql_hook: Any | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     now = int(dt.datetime.now(dt.timezone.utc).timestamp()) if now_epoch is None else int(now_epoch)
@@ -1765,7 +1765,8 @@ def verify_message(
         return fail("signature", "Ed25519 signature verification failed")
 
     # Step 7b: Optional caller policy validation AFTER Ed25519 signature verification
-    # and BEFORE Step 8/9 audit & atomic replay-nonce consumption.
+    # and BEFORE Step 8/9 audit & atomic replay-nonce consumption so context-mismatched
+    # deliveries never consume a legitimate envelope's nonce or log a false acceptance.
     if payload_validator is not None:
         try:
             payload_validator(copy.deepcopy(payload), rec)
@@ -1773,7 +1774,6 @@ def verify_message(
             return fail(exc.failure_class, exc.message)
         except ValueError as exc:
             return fail("policy", str(exc))
-
     # Step 8: Pre-flight JSONL audit path BEFORE consuming nonce (MEDIUM-5)
     try:
         preflight_audit(audit_path)
