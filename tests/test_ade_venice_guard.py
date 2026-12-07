@@ -534,6 +534,10 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
         def fake_runner(argv, **kwargs):
             calls.append({"argv": argv, "allow_venice": (kwargs.get("env") or {}).get("ADE_ALLOW_VENICE")})
             cmd = list(argv)
+            if cmd and Path(cmd[0]).name == "git":
+                if "rev-parse" in cmd and "HEAD" in cmd:
+                    return subprocess.CompletedProcess(argv, 0, stdout="a" * 40 + "\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             if cmd and Path(cmd[0]).name == "paseo":
                 cmd = cmd[1:]
             while cmd and cmd[0] in ("--home", "--json"):
@@ -613,7 +617,8 @@ def test_self_session_blocks_non_dann_venice_and_allows_dann_and_approved(tmp_pa
     )
     rec2 = svc2.handoff(str(ckpt), quiesced=True, requested_provider="pi/venice/openai-gpt-62-astra")
     assert rec2["successor"] == WORKER_UUID
-    assert all(c["allow_venice"] is None for c in calls_2)
+    paseo_calls_2 = [c for c in calls_2 if c["argv"] and Path(c["argv"][0]).name == "paseo"]
+    assert paseo_calls_2 and all(c["allow_venice"] is None for c in paseo_calls_2)
 
     # 3. Dann lead (persisted ade.role=techno-euphora-lead) WITHOUT ADE_ALLOW_VENICE -> allowed!
     calls_3: list = []
