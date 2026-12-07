@@ -62,6 +62,18 @@ etcd 3.7.4 (archive sha256 `a0d47d07...ac558e`), NATS Server 2.15.3 (`32e18c1e..
 
 Decide before starting. (a) **Authenticated disposable TCP proxy per fixture link** (recommended): the voters talk through fixture-owned proxy processes; a cut is stopping one proxy; evidence is the proxy's accepted/forwarded/refused counters and each side's failed connects, recorded with timestamps. (b) **Standalone nodes**: stop a node's fixture process; this is a process loss, not a link loss, and is reported as such. Packet capture on fixture ports needs a privileged capture right, which is a separate approval. The Holepunch route runs over UDP/UDX: a link cut needs a fixture-owned UDP relay that does not exist yet; without it the peer route can only be tested by process stop, and a peer link cut stays **unproven**. A timeout is never counted as a cut: record which links actually dropped.
 
+**Operator rulings (2026-12-07, `/steps`):** (1) Build the four missing pieces
+offline, with independent review: scenario orchestrator, remote mTLS sink for host
+C, fixture CA and credential generation, witness checkpoint writer. (2) Link cuts
+use **authenticated fixture-owned TCP proxies** for the ledger and NATS links, **plus
+a fixture-owned UDP relay** for the Holepunch peer link, and **privileged packet
+capture is permitted in principle**. The capture right itself is still granted per
+host by that host's owner and listed in section IX, so this ruling alone grants
+nothing on any host. The proxy, relay and capture tooling are not built yet. (3) Host
+names, owners, routes, ports, runtime cap, witness place and approval window are
+**deferred** until the build has been reviewed; they are collected in one pass
+against the finished manifest. Nothing has been provisioned or contacted.
+
 ## VII. Scenario sequence, with the adapter behavior each one exercises
 
 | # | Condition | Required observation | Adapter / evidence |
