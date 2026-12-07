@@ -7,6 +7,7 @@ import socket
 import stat
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -290,6 +291,40 @@ def test_tcp_tunnel_checks_both_leaf_pins_and_forwards(issued, tmp_path):
                 assert delivered == [b"fixture"]
             finally:
                 await egress.close()
+    asyncio.run(check())
+
+
+def test_tcp_close_aborts_streams_during_handler_cleanup(monkeypatch):
+    async def check():
+        draining = asyncio.Event()
+        aborted = []
+        peer = ("127.0.0.1", 1234)
+        client = SimpleNamespace(get_extra_info=lambda key: peer,
+                                 transport=SimpleNamespace(abort=lambda: aborted.append("client")))
+        upstream = SimpleNamespace(transport=SimpleNamespace(abort=lambda: aborted.append("upstream")))
+
+        async def connect(*args, **kwargs):
+            return None, upstream
+
+        async def pump(reader, writer):
+            if writer is client:
+                try:
+                    await asyncio.Future()
+                finally:
+                    draining.set()
+                    await asyncio.Future()
+
+        endpoint = links.Endpoint("A", "127.0.0.1", 1234)
+        proxy = links.TcpProxy(links.TcpLink(endpoint, endpoint, endpoint), "ingress",
+                               SimpleNamespace(context=None, peer_matches=lambda writer: True))
+        monkeypatch.setattr(proxy, "_copy", pump)
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        handler = asyncio.create_task(proxy._connect(None, client))
+        await asyncio.wait_for(draining.wait(), 1)
+        await asyncio.wait_for(proxy.close(), 1)
+        assert handler.done()
+        assert aborted == ["client", "upstream"]
+        assert not proxy._active
     asyncio.run(check())
 
 

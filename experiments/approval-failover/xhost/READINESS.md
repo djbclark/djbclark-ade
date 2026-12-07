@@ -7,12 +7,12 @@ Production NATS, Paseo, credentials, routing and live seats were not touched. `m
 ## What passed locally (synthetic, one machine)
 
 Command: `bin/pytest -q experiments/approval-failover/xhost/test_xhost.py experiments/approval-failover/xhost/test_xhost_components.py` via `bgrun`.
-Result: **110 passed**, 0 skipped, exit 0. The [earlier results](local-results.txt) list the 96 adapter tests.
+Result: **111 passed**, 0 skipped, exit 0. The [earlier results](local-results.txt) list the 96 adapter tests.
 
 - Manifest rules at `plan`/`provision`/`run`: loopback, public, DNS, unspecified, CGNAT, shared address/failure domain (IPv6 spellings normalized), Mac-like host names (including the witness), production ports, port range, shared listeners, public bootstrap, non-fixture NATS subject/stream/production reference, nested or non-normalized store paths, inline secret-shaped keys, missing listener pins, placeholders, approval window (expired, future, reversed, too long), witness not independent, unpinned or identical peers, firewall/Tailscale fault methods.
 - Preflight: offline exit codes; authenticated `etcd` argv rendering (https only, client and peer cert auth); `--online` refused without an approved, unexpired, error-free manifest and a repeated fixture id (no network touched in that test); listener and pin probes via fakes; owned-process records (pid, start time, command, fixture id in the command; reused or foreign pid refused; 0600 files).
 - Adapter against an in-memory linearizable store: duplicate and reordered delivery over both routes gives one commit, one sink effect and one receipt; a different answer, effect id or decision revision for a committed id is a conflict and never reaches the sink; two ids cannot share an effect id; no quorum fails closed and recovers; a lost approval reply is `commit-unknown`, then reconciled by the original id; a lost sink reply is retried with the same effect id and returns the original receipt; a lost receipt write leaves "applied, unrecorded" and later records once; missing, stale, future-dated or wrong-fixture witness gives no authority; revoked epoch is `stale`; a whole-store restore behind the witness is `quarantined` for commit and execute; a rollback never turns into "not committed".
-- The mutual-TLS client against a throwaway in-process fake gateway on 127.0.0.1: reads and compare-and-set work with the pinned certificate; a wrong pin, a refused connection, an error response and a server that demands a client certificate are all handled; a write fails over only after a definite pre-send failure, never after an ambiguous one; a lower revision or a changed or missing cluster id raises and the guard latches (and persists across a restart until cleared).
+- The mutual-TLS client against a throwaway in-process fake gateway on 127.0.0.1: reads and compare-and-set work with the pinned certificate. Wrong pins, refused connections, error responses, and client-certificate requirements are handled. The client can retry the same compare-and-set after a timeout because it writes the keys it compares. A lower revision or a changed or missing cluster ID raises and latches the guard, which persists across restart when configured.
 - A mutation check (removing each safeguard in turn) failed at least one test for every safeguard but one. The survivor is the redundant execute-time effect comparison, which is also enforced earlier by reconcile.
 - Offline components: the scenario driver stops on failed stock discovery and invokes cleanup. Generated fixture certificates support strict TLS verification. The pinned remote sink kept one effect and one receipt after an induced lost reply, the TCP tunnel rejected a wrong pin, and the UDP relay refused an unenrolled source socket. Transport tests used temporary loopback listeners. The witness rejected a restored ledger with a higher revision and lower counters. Capture tests parsed synthetic packet metadata and exported counts.
 
@@ -28,7 +28,9 @@ fixed. A second review of commit c5807541 returned BLOCK on two mediums (no comm
 The offline component review of `513831cc` blocked on three medium findings.
 The follow-up closes active tunnel streams before waiting for listener shutdown,
 checks each action's required observations before proceeding, and binds link
-ports and capture segments to the owner-approved topology.
+ports and capture segments to the owner-approved topology. The next review
+found a cancellation race in tunnel shutdown. The regression test now covers
+a cut while a connection handler is already unwinding.
 
 ## Unproven (do not read any of this as a pass)
 

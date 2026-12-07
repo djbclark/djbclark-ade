@@ -100,7 +100,7 @@ class TcpProxy:
             raise ValueError("TCP link has no current approval")
         endpoint = self.link.ingress if self.side == "ingress" else self.link.egress
         kwargs = {} if self.side == "ingress" else {
-            "ssl": self.tls.context, "ssl_handshake_timeout": self.timeout,
+            "ssl": self.tls.context, "ssl_handshake_timeout": self.timeout, "ssl_shutdown_timeout": self.timeout,
         }
         self._server = await asyncio.start_server(self._connect, *endpoint.socket, **kwargs)
         return self
@@ -144,6 +144,7 @@ class TcpProxy:
             if self.side == "ingress":
                 endpoint = self.link.egress
                 kwargs = {"ssl": self.tls.context, "ssl_handshake_timeout": self.timeout,
+                          "ssl_shutdown_timeout": self.timeout,
                           "local_addr": (self.link.ingress.address, 0)}
             reader, upstream = await asyncio.wait_for(
                 asyncio.open_connection(*endpoint.socket, **kwargs), self.timeout)
@@ -162,16 +163,18 @@ class TcpProxy:
         finally:
             for pump in pumps:
                 pump.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
-            for stream in (client, upstream):
-                if stream:
-                    if self._closing:
-                        stream.transport.abort()
-                    else:
-                        stream.close()
-            self._active.discard(task)
-            if accepted:
-                self.stats["closed"] += 1
+            try:
+                await asyncio.gather(*pumps, return_exceptions=True)
+            finally:
+                for stream in (client, upstream):
+                    if stream:
+                        if self._closing:
+                            stream.transport.abort()
+                        else:
+                            stream.close()
+                self._active.discard(task)
+                if accepted:
+                    self.stats["closed"] += 1
 
 
 @dataclass(frozen=True)
