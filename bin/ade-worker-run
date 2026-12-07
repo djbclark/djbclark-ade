@@ -2340,7 +2340,10 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                 paseo_bin = (os.environ.get("ADE_WORKER_RUN_PASEO") or os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
                 if vguard.is_paseo_shim(paseo_bin, env=child_env()):
                     launch_env_override = {vguard.ALLOW_VENICE_ENV: "1"}
-            rc, out, err = paseo(final_argv, timeout=300, env_override=launch_env_override)
+            if launch_env_override is not None:
+                rc, out, err = paseo(final_argv, timeout=300, env_override=launch_env_override)
+            else:
+                rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:

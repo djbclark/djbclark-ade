@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """ade_venice_guard: enforce specific operator approval for Venice.ai launches, with Dann-agent exemption.
 
 Solves: block unauthorized Venice.ai prepaid API launches (pi/venice/*) unless explicitly approved by the operator

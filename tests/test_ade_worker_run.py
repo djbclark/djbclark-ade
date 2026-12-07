@@ -2265,7 +2265,7 @@ def test_the_footer_path_never_names_the_worktree(env, tmp_path):
     _shutil.copytree(ROOT / "config", wt / "config")
     for f in (
         "ade-worker-run", "ade_ws_names.py", "ade_lead_succession.py", "ade_claims.py", "ade_mcp_on_demand.py",
-        "ade_no_report.py", "ade_herdr_lead.py", "ade_frontier_reservations.py", "route_agent.py",
+        "ade_no_report.py", "ade_herdr_lead.py", "ade_venice_guard.py", "ade_frontier_reservations.py", "route_agent.py",
         "ade_config.py", "ade_gates.py", "model_family.py", "model_tiers.py", "ade_install_catalog.py",
     ):
         (wt / "bin" / f).write_text((ROOT / "bin" / f).read_text())
