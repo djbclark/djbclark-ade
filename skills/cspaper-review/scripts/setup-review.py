@@ -77,10 +77,13 @@ def main():
         print(result.stdout, end="")
         try:
             receipt = json.loads(result.stdout)
+            resolved = receipt.get("agentId") if isinstance(receipt, dict) else None
+            # The send guard may have redirected the wake to a successor.
+            valid_recipient = isinstance(resolved, str) and str(UUID(resolved)) == resolved
         except ValueError:
             return result.returncode or 1
-        if (result.returncode in (0, 5) and isinstance(receipt, dict)
-                and receipt.get("agentId") == target and receipt.get("status") in ("queued", "sent", "completed")):
+        if (result.returncode in (0, 5) and valid_recipient
+                and receipt.get("status") in ("queued", "sent", "completed")):
             return 0
         return result.returncode or 1
     return 0
