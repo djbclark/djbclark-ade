@@ -602,9 +602,9 @@ def lead_ack(
 
 
 def send_argv(requester: str, message: str, *, paseo: str = "paseo", remote_host: str | None = None) -> list[str]:
-    """Argv for `paseo [--host H] send --json --no-wait -- REQUESTER MESSAGE`."""
+    """Argv for `paseo [--host H] send --json --no-wait --behavior queue -- REQUESTER MESSAGE`."""
     host_args = ["--host", remote_host] if remote_host else []
-    return [paseo, *host_args, "send", "--json", "--no-wait", "--", requester, message]
+    return [paseo, *host_args, "send", "--json", "--no-wait", "--behavior", "queue", "--", requester, message]
 
 
 def send_status(stdout: str) -> str:
@@ -798,7 +798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     rc, out, err = run_send(argv_send)
-    if rc != 0:
+    if rc not in (0, 5):
         sys.stderr.write(err or out or f"paseo send exited {rc}\n")
         return 1
     status = send_status(out)

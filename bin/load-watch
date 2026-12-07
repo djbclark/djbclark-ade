@@ -48,7 +48,7 @@ work is never pinned on a daemon or shell above the agent; a process that joins 
 goes to the operator with its process line, even when another agent was told in the same sample. No `paseo`, a failed
 `paseo ls` or an attribution crash is an operator notice too ("could not name the agent"), never an exception that stops
 the sampler. For each agent above LW_MIN_CORES (1.5) cores it writes a brief,
-sends the agent one line naming it (`paseo send --no-wait --json --behavior steer`, its `.status` read, never the exit
+sends the agent one line naming it (`paseo send --no-wait --json --behavior queue`, its `.status` read, never the exit
 code: `sent` is delivered, `queued` is logged "queued, not delivered"), and sends one hermes-ping (with a ready
 `paseo run --provider cursor/default …` line for a fixer unless the line was `sent`). An agent or repo is not told again
 for LW_COOLDOWN_H (6) hours (by agent, and by the repos its processes worked in). The brief names the
@@ -1165,7 +1165,7 @@ WATCHER_HOWTO = (
     "| head -20` and `/usr/bin/top -l 2 -s 5 -o cpu -n 20` by full path, since some agent shells shadow ps and top; "
     "`~/src/djbclark-ade/bin/load-watch status`, `incidents -n 5`, and `admit --json` for memory churn and free memory). "
     "Map a heavy process to its Paseo agent by working directory (`paseo ls -g --background --json`, `paseo agent inspect ID`); if it was "
-    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json ID \"...\"` and read `.status` (`queued` is not delivered); "
+    "not told and a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending permissions, send it one line with `paseo send --no-wait --json --behavior queue ID \"...\"` and read `.status` (`queued` is not delivered); "
     "a running one is listed for djbclark, not messaged. "
     "Load without CPU is processes stuck in state U, swap, or a pile at background priority. Never kill, stop or throttle "
     "another agent's or djbclark's work without his yes: steer future runs to CI (`load-watch ci decide`), guard a "
@@ -1175,9 +1175,8 @@ WATCHER_HOWTO = (
     "`bin/ade-tidy prune`), never archive, or ask about archiving, an agent with no `ade.lead` label (list it), and ask a worker's current owning lead "
     "(succession ledger; `paseo agent inspect ID --json` reads `Archived: false`, `Status` idle, no pending card; at most one "
     "message per lead per hour) to archive it, ending `Please reply: ack <your id>`. Send (to a blamed agent or a lead) only "
-    "from a Paseo session with `$PASEO_AGENT_ID` set, plain `--no-wait`, never `--behavior`: a sourceless send interrupts, and "
-    "any send to a running agent can replace its turn (steer falls back to interrupt) while every sourced message clears pending "
-    "permissions, so send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
+    "from a Paseo session with `$PASEO_AGENT_ID` set, using `--no-wait --behavior queue`. "
+    "Send only when a fresh `paseo agent inspect ID --json` reads `Status` idle, `Archived: false` and no pending "
     "permissions; a running blamed agent is listed for djbclark, not messaged. "
     "Dann (`techno-euphora`) is self-sufficient and runs its own watchers: step in on Dann agents only if Dann's own "
     "watchers cannot fix the problem, and coordinate with them. "
@@ -1250,8 +1249,7 @@ def send_status(r):
 
 
 def paseo_send(w, text):
-    """One line into a Paseo agent: `paseo send --no-wait --json --behavior steer -- ID TEXT` (steer, so a running turn
-    takes it without being torn down; `--` so text starting with `-` is never read as an option). Returns the `.status`
+    """One line into a Paseo agent: `paseo send --no-wait --json --behavior queue -- ID TEXT` (the daemon holds it while a turn runs). Returns the `.status`
     word: `sent` (delivered), `queued` (accepted for delivery after two quiet seconds: logged "queued, not delivered"),
     another status word, "unknown" (exit 0 and no readable status), or "failed" (no `paseo`, an error, a timeout). Retries up
     to SEND_RETRIES times, SEND_RETRY_PAUSE_S apart and inside SEND_RETRY_BUDGET_S, but only when the failure's error code
@@ -1283,7 +1281,7 @@ def paseo_send(w, text):
                 resolved_host = target_host
             if resolved_host:
                 host_args = ["--host", resolved_host]
-        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "steer", "--", w["target"], text]
+        argv = [cli, *host_args, "send", "--no-wait", "--json", "--behavior", "queue", "--", w["target"], text]
         try:
             left = 60 if attempt == 0 else min(60.0, SEND_RETRY_BUDGET_S - (time.monotonic() - started))
             r = subprocess.run(argv, capture_output=True, text=True, timeout=max(left, 1.0), env=env, check=False)

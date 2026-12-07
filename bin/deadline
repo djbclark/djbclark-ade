@@ -478,10 +478,9 @@ def hermes_ping(msg: str) -> str:
     return f"ping rc={rc}"
 
 
-# Sourceless-send contract (the contract the deleted Wave 6 relay shim had).
+# Sourceless owner-notice queue.
 _DELIVERED = ("sent", "completed")
 _SENDABLE = ("idle", "running", "closed")
-_STEER_PROVIDERS = ("claude", "codex", "opencode", "omp", "pi")
 
 
 def _send_status(obj: object) -> str:
@@ -489,7 +488,7 @@ def _send_status(obj: object) -> str:
 
 
 def _owner_send_refusal(info: object, aid: str) -> str | None:
-    """Why the owner must not get this notice yet (pending card / archive / non-steerable run)."""
+    """Why the owner must not get this notice yet (pending card / archive / unavailable agent)."""
     if not isinstance(info, dict) or info.get("Id") != aid:
         return f"`paseo agent inspect` did not describe {aid}"
     if info.get("Archived") is not False:
@@ -499,12 +498,6 @@ def _owner_send_refusal(info: object, aid: str) -> str | None:
     status = info.get("Status")
     if status not in _SENDABLE:
         return f"{aid} is {status!r}, not idle, running or closed"
-    if status == "running":
-        caps = info.get("Capabilities") if isinstance(info.get("Capabilities"), dict) else {}
-        steer = [v for k, v in caps.items() if "steer" in str(k).lower()]
-        provider = str(info.get("Provider") or "").split("/")[0]
-        if not (steer[0] is True if steer else provider in _STEER_PROVIDERS):
-            return f"{aid} is busy, not sent (provider {provider or '?'} cannot steer: its running turn would be replaced)"
     return None
 
 
@@ -548,9 +541,8 @@ def _paseo_json(*args: str, timeout: float = 30) -> tuple[int, object | None, st
 
 
 def relay_rc(owner: str, text: str) -> tuple[int, str]:
-    """Send to the owner. Default (2026-11-09, Wave 6): native sourceless `paseo send` (the contract the deleted relay shim had):
-    inspect for pending cards / non-steerable runs, `--behavior steer` (default without PASEO_AGENT_ID is interrupt),
-    and delivery only when JSON `.status` is `sent`/`completed` (`paseo send` exits 0 for every status).
+    """Queue an owner notice after checking the recipient and its pending cards.
+    A structured `queued` receipt ends submission retries. Only `sent` and `completed` confirm delivery.
 
     `DEADLINE_RELAY` (a test hook) names a stand-in program run as `PROGRAM ID --message-file -`."""
     if not owner or owner == "-":
@@ -585,10 +577,9 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
         path = os.path.join(tmp, "message.txt")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
-        # steer, not interrupt: clean_env drops PASEO_AGENT_ID, so Paseo's default would cancel the owner's turn
         try:
             r = subprocess.run(
-                paseo_cmd("send", owner, "--prompt-file", path, "--behavior", "steer", "--no-wait", "--json"),
+                paseo_cmd("send", owner, "--prompt-file", path, "--behavior", "queue", "--no-wait", "--json"),
                 capture_output=True, text=True, timeout=90, env=clean_env(), check=False,
             )
         except subprocess.TimeoutExpired:
@@ -606,7 +597,7 @@ def relay_rc(owner: str, text: str) -> tuple[int, str]:
     if st in _DELIVERED:
         return 0, f"relay rc=0: delivered ({st})"
     if st == "queued":
-        return 2, "relay rc=2: queued (accepted by the daemon, not delivered)"
+        return 0, "relay rc=0: queued (accepted by the daemon)"
     return 2, f"relay rc=2: {st or 'no status'}"
 
 
@@ -619,7 +610,7 @@ NOTICE_TRIES = 5
 
 def notify(rec: dict, text: str) -> None:
     """Order an owner notice (the caller saves the record and calls spawn_worker). The notice is TRACKED in rec["notice"]: a relay
-    that is not delivery-proven stays pending and later sweeps re-order it (at most NOTICE_TRIES, 60 s * attempt apart), separately
+    without confirmed submission stays pending and later sweeps re-order it (at most NOTICE_TRIES, 60 s * attempt apart), separately
     from the at-most-once kill and reroute."""
     rec["notice"] = {"text": text, "attempts": 0, "done": False, "want": True}
 

@@ -323,9 +323,7 @@ def test_parse_rejects_wrong_shape(text):
 def test_send_argv_is_paseo_send_json_no_wait_not_relay():
     msg = mod.build_message(title="t", detail="DONE", report=None, sender=SENDER, msg_id=TEST_MSG_ID)
     argv = mod.send_argv(REQUESTER, msg, paseo="/usr/bin/paseo")
-    assert argv[:5] == ["/usr/bin/paseo", "send", "--json", "--no-wait", "--"]
-    assert argv[5] == REQUESTER
-    assert argv[6] == msg
+    assert argv == ["/usr/bin/paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", REQUESTER, msg]
     assert "relay" not in " ".join(argv).lower()
 
 
