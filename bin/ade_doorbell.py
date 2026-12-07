@@ -39,6 +39,14 @@ def private_dir(path: Path) -> None:
         raise DoorbellError(f"directory must be private and owned by the current user: {path}")
 
 
+def sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def read_record(path: Path) -> dict:
     if path.is_symlink():
         raise DoorbellError(f"refusing symlink: {path}")
@@ -90,9 +98,12 @@ def send_request(base: Path, ws: paseo_client.WsClient, sender: str, requested: 
         raise DoorbellError("use the coordination inbox for enrolled roles")
 
     trusted_ancestors(base)
+    missing = [path for path in (base, *base.parents) if not path.exists()]
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     trusted_ancestors(base)
     private_dir(base)
+    for path in missing:
+        sync_dir(path.parent)
     folder = base / ident
     request_path, receipt_path, ack_path = (
         folder / name for name in ("request.json", "receipt.json", "ack.json")
@@ -137,11 +148,7 @@ def send_request(base: Path, ws: paseo_client.WsClient, sender: str, requested: 
             if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                 raise
             return recorded()
-        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_dir(base)
 
     ack_command = shlex.join(["ade-send", "--state-dir", str(base), "ack", ident])
     wake = (f"ADE request {ident} from {sender}. Read {json.dumps(str(request_path))}. "
