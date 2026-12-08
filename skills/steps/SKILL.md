@@ -62,7 +62,14 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    `request_user_input` chooser when the current mode permits it. It rejects
    calls in Default mode with `request_user_input is unavailable in Default
    mode`; explain that Plan mode is required and wait for the operator to
-   switch modes. The agent cannot switch collaboration mode itself.
+   switch modes unless the Paseo `ade-codex-plan` plugin already switched
+   `plan_mode` on before `/loose` or `/steps`. While in Plan mode, finish
+   asking all `/steps` questions via `request_user_input` first; the moment
+   questions are complete and you are ready to begin implementation, call
+   `ade_codex_exit_plan_mode` (when available from the `ade-codex-plan`
+   plugin) so `plan_mode` toggles off for the next turn and Paseo starts
+   implementation in normal mode automatically. Without that tool, the agent
+   cannot switch collaboration mode itself.
    `request_user_input_async` is a different surface: an `accepted` response
    establishes submission, not a visible arrow-key picklist. Use it only when
    the client is known to display its question UI. If the operator reports no

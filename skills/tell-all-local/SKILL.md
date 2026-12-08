@@ -1,6 +1,6 @@
 ---
 name: tell-all-local
-description: Broadcast through Paseo leads, directly message idle non-worker agents, quiesce work, and plan or rebind cross-host workspace transfers.
+description: Broadcast through Paseo leads, directly message eligible idle agents, quiesce work, and plan or rebind cross-host workspace transfers.
 Solves: Drain local work and preserve reporting relationships during cross-host Paseo workspace transfers.
 ---
 
@@ -16,38 +16,24 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   flags to preview targets and coverage.
 - `/tell-all-local idle <message>` runs `ade-tell-all-local idle --message TEXT`
   (or `ade-tell-all-local idle --dry-run --message TEXT --json` to preview).
-  Directly messages every currently **idle, non-worker** local Paseo session
-  without collapsing multiple interactive tabs onto one repo lead and without
-  waiting on or interrupting busy (`running`/`starting`/`initializing`),
-  `closed`, archived, or pending-permission agents. Pass `--include-workers`
-  only when worker/sub-agent sessions should also be included; `--delay SECS`
-  (default `1.5`) staggers outbound sends to avoid CPU/load spikes; pass
-  `--codex-plan-mode` (e.g. for `/loose-all`) to switch eligible OpenAI/Codex
-  targets into Plan mode (`plan_mode=true` feature) right before sending so
-  native `/steps` picklists work.
+  Directly messages eligible **idle** local Paseo sessions, including real
+  dispatched workers. `--non-worker` limits the sweep to non-workers.
+  `--include-workers` explicitly selects the default. `--delay SECS` defaults
+  to 3 seconds between sends. `--codex-plan-mode` enables native `/steps`
+  picklists on eligible non-worker Codex sessions before sending in idle
+  mode. Worker modes are preserved so finish requests can run.
 
-### Direct idle non-worker broadcasts (`idle` mode, e.g. fleet-wide `/loose`)
+### Direct idle broadcasts
 
-Use `ade-tell-all-local idle` when the operator asks to run a session-level
-command (such as `/loose`) in every idle non-worker agent:
+1. Check quota with `aiuse --available --json` and preview using
+   `ade-tell-all-local idle --dry-run --message TEXT --json`. Review
+   `plan` and `skipped`.
+2. Internal, plugin and retired helpers are always excluded by structured
+   metadata (`internal=true`, `ade.internal`, `baton-writer`, `herald.role`,
+   `ade.retired`). Worker metadata affects only `--non-worker`. Each send
+   rechecks idle status, permissions, helper and worker metadata, and a strict
+   send-guard pass. Closed or archived sessions are outside the idle sweep.
 
-1. **Check quota and preview first.** Check `aiuse --available --json` so you
-   do not fire into exhausted pools, then preview with
-   `ade-tell-all-local idle --dry-run --message TEXT --json` (or
-   `plan --idle-only --direct --non-worker --message TEXT --json`). Review
-   `plan` and `skipped` before sending.
-2. **How targets are filtered.** Worker/internal/retired exclusion uses
-   structured metadata only (`background=true`, `internal=true`,
-   `ade.box=WORKER|WORKERS`, `ade.placement=worker|workers`, `ade.internal`,
-   `baton-writer`, `herald.role`, `ade.retired`, and — for sessions not marked
-   `ade.box=LEAD` or `ade.interactive=1` — `slice`, non-empty
-   `ade.lead`/`paseo.parent-agent-id`/`parentAgentId`, and active coordination
-   assignments; never UI window/tab titles). Each candidate is re-checked
-   fresh (`status == idle`, zero pending permissions, `worker_reason` clean,
-   and strict `ade_send_guard` pass rejecting fail-open `"not guarded"`
-   decisions) immediately before its staggered send; any agent that becomes
-   busy or disqualified before its turn is moved to `skipped` rather than
-   queued onto an active turn.
 3. **Wrap slash commands explicitly.** Peer `<agent-message>` envelopes do not
    auto-expand TUI slash commands on every provider. Name the skill path in
    `--message`, e.g.:
@@ -59,28 +45,12 @@ command (such as `/loose`) in every idle non-worker agent:
    stacking up undelivered in the caller's Paseo input queue. The monitor
    verifies ACKs directly from each target's timeline (including sessions that
    cleanly archive themselves after `/loose` `finish_archive`).
-5. **Also tell all leads, then audit coverage (operator ruling 2026-12-08).**
-   For fleet-wide `/loose` sweeps, do **not** stop after the direct `idle` pass
-   alone:
-   - Also run lead-routed `ade-tell-all-local run --non-worker --message ...`
-     telling all leads to send `/loose` to their own idle
-     non-worker/interactive agents (switching OpenAI/Codex children to
-     `plan_mode=true` first, scoped strictly to each lead's own covered/owned
-     agents — interactive child tabs, `ade.box=LEAD` sub-leads, remote-host or
-     `herdr` interactive sessions — never an unscoped global
-     `ade-tell-all-local idle`).
-   - After the leads finish, audit every live non-worker/interactive agent
-     across local Paseo, connected remote Paseo hosts (`paseo host ls --json`),
-     and `herdr pane list` (read-only; never wake `closed` tabs or type into
-     `herdr` panes, `skills/agent-surfaces/SKILL.md`) to confirm zero idle
-     non-worker/interactive agents were missed across both passes, and send
-     directly to any missed idle target.
+5. Audit fleet-wide `/loose` coverage across local and connected remote hosts
+   and other supported agent surfaces. Contact missed eligible idle agents
+   directly as described in [loose-all](../loose-all/SKILL.md).
 
-When you own local workers in lead-routed modes (`quiet`/`run`), handle the
-request as their lead: the report lists those workers under `caller_owned` and
-the CLI skips a send to your own agent. In `idle` mode (`--direct`), workers
-are skipped by default (`--non-worker`), and passing `--include-workers`
-messages idle workers directly instead of collapsing them into `caller_owned`.
+Lead-routed `quiet` and `run` retain their ownership routing. The report
+lists agents you own under `caller_owned` without sending to your own agent.
 
 Launch the CLI once in the background with `run_in_background: true` and
 `NotificationTimeoutSeconds: 660` where supported. On clients with a different

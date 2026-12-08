@@ -589,3 +589,69 @@ def test_wake_clamp_hard_caps_at_wake_clamp_max_s(tmp_path: Path, monkeypatch) -
     assert st["wake_needs_fresh"] is False
     assert st["wake_clamp_until"] == 10300.0
 
+
+def test_read_provider_catalog_cached_splits_comma_separated_modes_and_thinking_options(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Paseo emits `modes` and `thinkingOptions` as comma-separated strings; do not iterate chars."""
+    def fake_paseo_json(_cli: str, args: list[str], **_kw):
+        if args[:1] == ["status"]:
+            return {"serverId": "srv_test", "daemonVersion": "0.19.3"}
+        if args[:2] == ["provider", "ls"]:
+            return [
+                {
+                    "id": "antigravity",
+                    "status": "available",
+                    "modes": "Default, Accept edits, Auto, Plan, Full access",
+                },
+                {
+                    "id": "codex",
+                    "status": "available",
+                    "availableModes": [{"id": "default"}, {"id": "full-access"}],
+                },
+                {
+                    "id": "pi",
+                    "status": "available",
+                    "modes": "",
+                },
+            ]
+        if args[:3] == ["provider", "models", "antigravity"]:
+            return [
+                {
+                    "id": "gemini-4-neon",
+                    "thinkingOptionIds": ["low", "medium", "high"],
+                    "thinkingOptions": "low, medium, high",
+                },
+                {
+                    "id": "gemini-4-carbon",
+                    "thinkingOptionIds": [],
+                    "thinkingOptions": "low, high, xhigh",
+                },
+            ]
+        if args[:3] == ["provider", "models", "codex"]:
+            return [{"id": "gpt-6.2-sol", "thinkingOptions": [{"id": "medium"}, {"id": "high"}]}]
+        if args[:3] == ["provider", "models", "pi"]:
+            return []
+        return None
+
+    monkeypatch.setattr(lwf, "_paseo_json", fake_paseo_json)
+    cat = lwf.read_provider_catalog_cached(tmp_path, now_ts=1000.0)
+
+    assert cat["provider_catalogs"]["antigravity"]["modes"] == [
+        "Default",
+        "Accept edits",
+        "Auto",
+        "Plan",
+        "Full access",
+    ]
+    assert cat["provider_catalogs"]["antigravity"]["thinking_options"] == [
+        "high",
+        "low",
+        "medium",
+        "xhigh",
+    ]
+    assert cat["provider_catalogs"]["codex"]["modes"] == ["default", "full-access"]
+    assert cat["provider_catalogs"]["codex"]["thinking_options"] == ["high", "medium"]
+    assert cat["provider_catalogs"]["pi"]["modes"] == []
+
+

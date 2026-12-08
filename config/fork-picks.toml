@@ -588,3 +588,17 @@ status = "queued"
 trial_required = false
 order = 98
 notes = "operator rule relayed 2026-12-05: only our fork builds are installed, by the cutover flow, never through the Paseo UI. Written by paseo-repo agent 194191ab-f10f-4ced-8b47-c1d438361d10 on branch fork/disable-app-updates (one commit on fork main dc9b900d8 = fork 9); touches packages/desktop assets/disable-app-updates, src/features/app-update-policy.ts (+test), src/features/auto-updater.ts (isPackaged gate), electron-builder.yml (extraResources; publish: null kept). 92/92 updater/policy tests on that base. The cutover check that the marker is a regular file in the new bundle is specified in RUNBOOK rev 27 (~/.local/state/agent-reports/1c8935a7-b4c1-48ee-803f-111b5dd40cf3/install-drafts-rev27/RUNBOOK.md). Upstream: flag-gated with upstream behaviour unchanged; filing as an upstream feature Discussion is still open (order 8)."
+
+[[pick]]
+id = "paseo-agent-prompt-before-hook"
+component = "paseo"
+repo = "frdminc/paseo"
+branch = "feat/agent-prompt-before-hook"
+expected_head = "62920434afff032e540454d8c96bb185daa0d0de"
+intent = "add blocking agent.prompt.before server plugin hook (prompt/sessionMode/options patch before turn start)"
+target = "desktop-build-12"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/discussions/7201"
+trial_required = false
+order = 99
+notes = "operator-approved 2026-12-08 (agent ba552b47-5152-45bf-b5ba-099e3af9e464): 1-commit branch on upstream/main a579aa553 (7 files, +233/-8) adding blocking agent.prompt.before server hook so plugins like ade-codex-plan can patch options (e.g. plan_mode=true) before turn/start across UI, CLI, MCP, and peer sends; verified 194/194 unit+boundary tests, 20/20 lifecycle.e2e tests, and @getpaseo/server typecheck clean; upstream Discussion comment https://github.com/getpaseo/paseo/discussions/7201#discussioncomment-20236187 posted before opening any upstream PR."

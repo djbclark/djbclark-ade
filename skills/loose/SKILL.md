@@ -347,7 +347,28 @@ It evaluates actual context utilization and headroom (auto-probed via `bin/conte
 
 Report the recorded `decision`, `reason_code`, `context.pct`, and (on `handoff`) chosen `provider/model/thinking` and `effective_floor_pct` in prose. On Grok Bot (G6), apply the same automatic decision rule without Paseo archive/handoff helpers (write durable state if transferring, finish cleanly if done, or keep working).
 
-**Lifecycle actions run only in the top-level session** (2026-10-20): a sub-agent or dispatched slice shares or inherits the parent's agent id, so it passes `--non-top-level`, never runs Rule 4's finish or `self-handoff` Step 9, and reports document-only.
+**Lifecycle uses the identity of the session being audited** (2026-12-08).
+An in-process sub-agent sharing its parent's Paseo UUID passes `--non-top-level`
+and reports only. A standalone `ade-worker-run` worker has its own Paseo UUID
+and an `ade.lead` label. It evaluates Rule 4 without `--non-top-level`.
+When the result is `finish_archive`, it requests clean archive of its own
+agent. The owning lead or watcher applies the exact-agent archive after idle.
+Workspace archival is a separate operation under `tidy` §G. Active claims
+block `finish_archive`; resolve outstanding work and claims before retrying.
+
+If the Codex Plan plugin enabled Plan mode, evaluate without `--record-decision` first.
+For a finishing worker, call `ade_codex_exit_plan_mode` with
+`resume_implementation=true` after any `/steps` questions. Carry the exact
+timeline ACK into the next turn. In that turn, rerun lifecycle with
+`--record-decision` before requesting archive and put the ACK in the final
+response. An idle fleet sweep leaves a worker in its existing mode. If a
+worker is already in manually enabled Plan mode, report the archive hold to
+its owning lead and preserve the session.
+
+If a worker is archived and still needed, its owning lead or successor can
+use `bin/ade-revive <WORKER_UUID> --message TEXT` or send a direct queued
+`paseo send` to the full UUID to resume it without operator approval.
+Recheck the workspace and claim before assigning another round.
 
 **Never finish or archive a session that holds a standing watcher role** (`WATCH all`, load, CFEngine, or Paseo watchers; 2026-10-25: a `/baton`-resumed load watcher queued its own archive). `ade-self-session lifecycle` probes `load-watch watcher show` and `ade.role` automatically and never emits `finish_archive` for a standing role; `bin/ade-request-archive` also refuses. To replace a standing watcher, hand the role over via acknowledged `self-handoff`.
 
@@ -398,19 +419,14 @@ Paseo, launchd, Keychain, `hermes-ping` or Mac process list.
   pushing, sending, posting and merging still need his explicit OK (`steps`
   2d.5).
 
-## Running `/loose` across all idle non-worker sessions
+## Running `/loose` across idle sessions
 
-Use the dedicated [`loose-all`](../loose-all/SKILL.md) skill (`/loose-all`)
-when the operator asks to run `/loose` across all idle non-worker/interactive
-agents. It wraps `bin/ade-tell-all-local idle --codex-plan-mode` (switching
-OpenAI/Codex agents into Plan mode via `plan_mode=true` before sending so
-`/steps` picklists work, staggered `--delay 1.5`, timeline-only ACKs), also
-runs lead-routed `bin/ade-tell-all-local run --non-worker` telling all leads to
-send `/loose` to their own non-worker/interactive agents (switching Codex
-children to `plan_mode=true` first), and finishes
-with a post-sweep coverage audit across local/remote Paseo and `herdr`.
-Standing watchers are safe to include: Rule 4 and `bin/ade-request-archive`
-refuse to finish/archive standing roles.
+Use [`loose-all`](../loose-all/SKILL.md) for fleet sweeps. It contacts eligible
+idle sessions directly via `ade-tell-all-local idle --codex-plan-mode`, including
+dispatched workers, with staggered sends and timeline-only ACKs. Internal,
+plugin and retired helpers are always skipped. Follow with the remote and
+local coverage audit. Standing watchers may receive `/loose` and retain
+their roles under Rule 4.
 
 ## What this is not
 
