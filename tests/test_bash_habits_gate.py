@@ -2906,4 +2906,7 @@ def test_claude_requires_an_explicit_paseo_send_behavior():
     assert not denied("paseo agent send --prompt '|' target --behavior=queue")
     assert not denied("echo paseo agent send -- target report")
     assert not denied("env ls paseo agent send -- target report")
+    assert not denied("timeout 1 printf '%s' paseo send note")
+    assert denied("timeout 1 paseo send -- target report")
+    assert not denied("timeout 1 paseo send --behavior queue -- target report")
     assert run("paseo send -- target report", tool="Read") is None

@@ -278,6 +278,25 @@ SHELL_PASEO_PREFIXES = {"!", "{", "if", "then", "elif", "else", "while", "until"
                         "sudo", "doas", "nohup", "timeout", "gtimeout", "time", "xargs", "ssh", "mosh", "flock", "rtk",
                         "nice", "gnice", "stdbuf", "gstdbuf", "unbuffer", "watch", "script", "bg", "deadline"}
 SHELL_PUNCTUATION = ";&|()<>"
+WRAPPER_POSITIONAL = {"timeout", "gtimeout", "ssh", "mosh", "flock"}
+WRAPPER_OPTION_VALUES = {
+    "env": {"-C", "-u", "-S", "--chdir", "--unset", "--split-string"},
+    "sudo": {"-u", "-g", "-h", "-D", "-C", "--user", "--group", "--host", "--chdir"},
+    "doas": {"-u", "-C"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "gtimeout": {"-k", "-s", "--kill-after", "--signal"},
+    "ssh": {"-B", "-b", "-c", "-D", "-e", "-F", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-R", "-S", "-W", "-w"},
+    "mosh": {"-p", "--port", "--ssh", "--server", "--client"},
+    "flock": {"-w", "--timeout"},
+    "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args", "--max-procs"},
+    "nice": {"-n", "--adjustment"},
+    "gnice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "gstdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "watch": {"-n", "--interval"},
+    "script": {"-t"},
+    "deadline": {"--max"},
+}
 
 
 def _routing_override(words: list[str]) -> bool:
@@ -340,11 +359,15 @@ def _has_shell_prefix(prefix: list[str]) -> bool:
             continue
         if name not in SHELL_PASEO_PREFIXES and not word.endswith(")"):
             return False
-        if name not in {"env", "command", "exec", "nohup", "rtk"}:
-            return True  # These wrappers can have operands before the command.
         i += 1
+        value_options = WRAPPER_OPTION_VALUES.get(name, ())
         while i < len(prefix) and prefix[i].startswith("-"):
-            i += 2 if prefix[i] in {"-C", "-u", "--chdir", "--unset"} else 1
+            opt = prefix[i]
+            i += 2 if opt in value_options else 1
+            if opt == "--":
+                break
+        if name in WRAPPER_POSITIONAL:
+            i += 1
     return True
 
 

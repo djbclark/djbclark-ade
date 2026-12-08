@@ -883,6 +883,7 @@ def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
     assert not d.allow and d.rule == "gate:paseo-control"
     assert verdict(rq(name="Bash", command=f"paseo send --behavior queue -- {aid} hi")).allow
     assert verdict(rq(name="Bash", command=f"echo paseo agent stop {aid}")).allow
+    assert verdict(rq(name="Bash", command=f"timeout 1 printf '%s' paseo agent stop {aid}")).allow
     assert W.PASEO_CONTROL_MARKER in (REPO / "claude/hooks/archived_send_gate.py").read_text()
 
 
