@@ -30,7 +30,7 @@ export const STAMP_METADATA_KEY = "ade-yolo.applied";
 export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
-export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "grok"];
+export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy"]; // grok un-retired 2026-12-08: the grok TUI (@xai-official/grok) is reinstalled and SuperGrok is active again (operator); see changelog feat-grok-tui-return
 /** Mirror of frdminc/better-paseo server/turn-refs.ts provider -> Ref prefix map. */
 export const REF_BOT_PREFIXES = Object.freeze({
   claude: "CLAUDE",

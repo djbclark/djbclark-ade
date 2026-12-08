@@ -46,7 +46,6 @@ RETIRED_PROVIDERS = frozenset({
     "opencode",
     "crush",
     "agy",
-    "grok",
 })
 
 # Legacy ID vocabulary only; membership here never proves a provider mode.

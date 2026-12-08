@@ -91,7 +91,7 @@ def test_plan_launch_config_refuses_modeless_unsupported_and_retired(provider, m
     assert y.plan_launch_config(provider, row, requested='plan')['status'] == 'unavailable'
 
 
-@pytest.mark.parametrize('retired', sorted(y.RETIRED_PROVIDERS) + ['OpenCode', 'OPENCODE', 'AGY', 'OMP', 'Grok', 'Crush'])
+@pytest.mark.parametrize('retired', sorted(y.RETIRED_PROVIDERS) + ['OpenCode', 'OPENCODE', 'AGY', 'OMP', 'Crush'])
 @pytest.mark.parametrize('requested', [None, 'plan'])
 def test_retired_providers_refused_even_with_restrictive_mode_and_any_case(retired, requested):
     assert y.plan_unattended_config(retired, catalog(retired, ['plan']), requested=requested)['status'] == 'unavailable'
