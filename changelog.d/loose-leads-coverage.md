@@ -1,0 +1,2 @@
+### Changed
+- `bin/ade_tell_all_local.py`, `skills/tell-all-local/SKILL.md`, `skills/loose/SKILL.md`: preserve `ade.box=LEAD` sub-leads and `ade.interactive=1` child sessions in `ade-tell-all-local idle` (while keeping `background`, `internal`, `ade.box=WORKER|WORKERS`, `ade.placement=worker|workers`, `ade.internal`, `baton-writer`, `herald.role`, and `ade.retired` hard-excluded), and codify telling all leads to `/loose` their own non-worker/interactive agents followed by a post-sweep coverage audit (#1403).
