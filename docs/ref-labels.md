@@ -202,11 +202,13 @@ their prefix from the lead's prefix or a per-slice override):
 ## Scope
 
 This page covers ADE-managed agents. The operator's global instruction files
-(`~/CLAUDE.md`, `home-agents.md`, and `cursor/home-agents.mdc`) use Claude Opus
-5.5+, the newest Codex Astra, or Gemini Neon (else Carbon) when available; if
-the router reports those unavailable, the home instruction's capable-editor
-fallback applies. The 2026-11-17 migration to this convention was applied by a
-Codex Astra agent, and `AGENTS.md` standing order 5 is migrated in PR #778.
+(`~/.claude/CLAUDE.md`, `~/CLAUDE.md`, `home-agents.md`, and
+`cursor/home-agents.mdc`) use Claude Opus 5.5+, the newest Codex Astra, or
+Gemini Neon (else Carbon); if unavailable, use `paseo run` per the home
+instructions, then any capable editor if those routes are unavailable. Do not
+use another Anthropic route. The 2026-11-17 migration to this convention was
+applied by a Codex Astra agent, and `AGENTS.md` standing order 5 is migrated in
+PR #778.
 
 ## Part C — copy-ready agent handoffs
 
