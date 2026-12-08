@@ -107,8 +107,11 @@ def repo_main(spec: str) -> tuple[Path, str]:
         p = Path.home() / "src" / spec
     if not p.is_dir():
         raise Refusal(f"no such repository directory: {p}")
-    top = git(p, "rev-parse", "--show-toplevel")
-    common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        top = git(p, "rev-parse", "--show-toplevel")
+        common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git rev-parse timed out in {p}", 2) from e
     if top.returncode or common.returncode:
         raise Refusal(f"not a git repository: {p}")
     cdir = Path(common.stdout.strip())
@@ -267,9 +270,9 @@ def valid_pr_row(item: object) -> bool:
         return False
     if not isinstance(item.get("headRefName"), str) or not isinstance(item.get("title"), str):
         return False
-    if item.get("body") is not None and not isinstance(item.get("body"), str):
+    if "body" not in item or (item["body"] is not None and not isinstance(item["body"], str)):
         return False
-    if item.get("url") is not None and not isinstance(item.get("url"), str):
+    if "url" not in item or (item["url"] is not None and not isinstance(item["url"], str)):
         return False
     return True
 
@@ -489,7 +492,11 @@ def run(a: argparse.Namespace) -> dict:
                           "use a directory outside every worktree")
     if wt.exists():
         raise Refusal(f"{wt} already exists; pick another --name or reuse it")
-    if git(main, "remote", "get-url", "origin").returncode != 0:
+    try:
+        origin_url = git(main, "remote", "get-url", "origin")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git remote get-url origin timed out in {main}", 2) from e
+    if origin_url.returncode != 0:
         raise Refusal(f"{main} has no remote named origin")
     try:
         f = git(main, "fetch", "--quiet", "origin", timeout=NET_TIMEOUT)

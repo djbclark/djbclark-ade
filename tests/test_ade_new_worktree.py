@@ -669,9 +669,6 @@ def test_issue_non_executable_gh_refuses_cleanly_and_allow_duplicate_overrides(t
 def test_issue_malformed_pr_row_refuses_incomplete_while_preserving_valid_match(tmp_path, env, monkeypatch, capsys):
     mod = _load_tool()
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
-    gh_stub = tmp_path / "malformed_gh"
-    gh_stub.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps([{}]))\n")
-    gh_stub.chmod(0o755)
     real = mod.git
 
     def fake_git(repo, *args, **kw):
@@ -680,13 +677,37 @@ def test_issue_malformed_pr_row_refuses_incomplete_while_preserving_valid_match(
         return real(repo, *args, **kw)
     monkeypatch.setattr(mod, "git", fake_git)
     env["root"].mkdir()
-    rc = mod.main([
-        "--repo", str(co), "--name", "mal", "--root", str(env["root"]),
-        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_stub),
+
+    # Missing body field must be treated as malformed (incomplete scan), not clean.
+    gh_missing_body = tmp_path / "missing_body_gh"
+    gh_missing_body.write_text(
+        "#!/usr/bin/env python3\nimport json\n"
+        "print(json.dumps([{'number': 123, 'headRefName': 'parser', 'title': 'Parser', 'url': 'https://github.com/o/r/pull/123'}]))\n"
+    )
+    gh_missing_body.chmod(0o755)
+    rc1 = mod.main([
+        "--repo", str(co), "--name", "mal1", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_missing_body),
     ])
-    err = capsys.readouterr().err
-    assert rc == 2 and "malformed PR record(s)" in err
-    assert not (env["root"] / "proj-mal-wt").exists()
+    err1 = capsys.readouterr().err
+    assert rc1 == 2 and "malformed PR record(s)" in err1
+    assert not (env["root"] / "proj-mal1-wt").exists()
+
+    # Valid matching PR survives alongside a malformed row.
+    gh_mixed = tmp_path / "mixed_gh"
+    gh_mixed.write_text(
+        "#!/usr/bin/env python3\nimport json\n"
+        "print(json.dumps([{}, {'number': 1311, 'headRefName': 'win-pin', 'title': 'Fix #1301', "
+        "'body': '', 'url': 'https://github.com/djbclark/djbclark-ade/pull/1311'}]))\n"
+    )
+    gh_mixed.chmod(0o755)
+    rc2 = mod.main([
+        "--repo", str(co), "--name", "mal2", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_mixed),
+    ])
+    err2 = capsys.readouterr().err
+    assert rc2 == 2 and "open PR #1311 [win-pin]" in err2 and "malformed PR record(s)" in err2
+    assert not (env["root"] / "proj-mal2-wt").exists()
 
 
 def test_issue_config_write_failure_refuses_exit_4(tmp_path, env, monkeypatch, capsys):
