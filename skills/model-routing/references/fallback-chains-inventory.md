@@ -1,20 +1,20 @@
 # Fallback-chain snapshot
 
-Verified 2026-12-07 against the live sources in SKILL.md section F2 (`~/.hermes/config.yaml`, `~/.hermes/cron/jobs.json`, `~/.litellm/config.yaml`, launchd `ai-model-switch`/`litellm`, and `skills/model-routing/scripts/chains-check.py`; prior full sweep 2026-10-17). Re-read those sources before using this file. If they differ, update this file in the same turn.
+Verified 2026-12-08 against the live sources in SKILL.md section F2 (`~/.hermes/config.yaml`, `~/.hermes/cron/jobs.json`, `~/.litellm/config.yaml`, launchd `ai-model-switch`/`litellm`, and `skills/model-routing/scripts/chains-check.py`; prior full sweep 2026-10-17). Re-read those sources before using this file. If they differ, update this file in the same turn.
 
 No hop has a separate version field. The model id is the version. Effort and thinking are listed only where a config or source field sets them. The only global effort knob is `agent.reasoning_effort: medium`.
 
 ## a. Hermes interactive failure chain
 
-Source: `~/.hermes/config.yaml`. An unpinned session walks this when the primary fails. No per-hop effort or thinking field.
+Source: `~/.hermes/config.yaml`. An unpinned session walks this when the primary fails. No per-hop effort or thinking field on the fallback entry itself; per-model effort is pinned in `agent.reasoning_overrides`.
 
 | Hop | Vendor | Model | Effort | Thinking |
 |---|---|---|---|---|
 | a1. Primary | xai-oauth | `grok-4.7` | medium (global) | not set |
 | a2. Fallback 1 | cline2 | `cline-pass/glm-5.3-flash` | medium (`reasoning_overrides`) | not set |
-| a3. Fallback 2 | xai-oauth | `grok-4.7` | not set | not set |
+| a3. Fallback 2 | claude-api | `claude-sonnet-5-5` | medium (`reasoning_overrides`) | adaptive (`output_config.effort`) |
 
-a4. Re-checked 2026-12-07 against `~/.hermes/config.yaml`: fallback 1 moved from `litellm-local` / `gemini-free-lite` to `cline2` `deepseek-v4-flash` on 2026-10-23, then to live-verified `cline2` / `cline-pass/glm-5.3-flash` on 2026-12-07 (operator `/steps`, replacing officially deprecated `deepseek-v4-flash`; note `api.cline.bot` returns HTTP 500/404 for `cline2-pass/glm-5.3-flash` and HTTP 200 OK for `cline-pass/glm-5.3-flash` on the `cline2` key). A comment in the file says `xai-oauth` was removed from the chain on 2026-10-06; that comment is stale, since a3 is `xai-oauth`.
+a4. Re-checked 2026-12-08 against `~/.hermes/config.yaml`: fallback 1 moved from `litellm-local` / `gemini-free-lite` to `cline2` `deepseek-v4-flash` on 2026-10-23, then to live-verified `cline2` / `cline-pass/glm-5.3-flash` on 2026-12-07 (operator `/steps`, replacing officially deprecated `deepseek-v4-flash`; note `api.cline.bot` returns HTTP 500/404 for `cline2-pass/glm-5.3-flash` and HTTP 200 OK for `cline-pass/glm-5.3-flash` on the `cline2` key). On 2026-12-08, fallback 2 replaced the redundant `xai-oauth` / `grok-4.7` cycle with `claude-api` / `claude-sonnet-5-5` (direct `https://api.anthropic.com` via `sudo-secretspec get ANTHROPIC_API_KEY`, clearing the Hermes cycle violation in `chains-check.py`), alongside `prompt_caching.cache_ttl: auto` and session-scoped `/dev-opus`, `/dev-sonnet`, `/dev-frontier`, `/dev-off` `quick_commands` aliases.
 
 ## b. This class of session pins
 
