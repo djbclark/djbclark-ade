@@ -370,8 +370,8 @@ def matching_branches(repo: Path, issue: int, base: str) -> list[str]:
     return matches
 
 
-def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[dict], str | None]:
-    """Return (matching_prs, incomplete_reason). incomplete_reason is None when the PR scan was complete."""
+def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[tuple[int, str]], str | None]:
+    """Return ([(pr_number, canonical_url), ...], incomplete_reason). incomplete_reason is None when complete."""
     try:
         u = git(repo, "remote", "get-url", "origin")
     except subprocess.TimeoutExpired:
@@ -409,7 +409,11 @@ def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[dict], 
             valid_prs.append(item)
         else:
             malformed += 1
-    matched = [pr for pr in valid_prs if pr_mentions_issue(pr, issue, slug)]
+    matched = [
+        (pr["number"], f"https://github.com/{slug}/pull/{pr['number']}")
+        for pr in valid_prs
+        if pr_mentions_issue(pr, issue, slug)
+    ]
     reasons: list[str] = []
     if malformed:
         reasons.append(f"gh pr list returned {malformed} malformed PR record(s)")
@@ -425,13 +429,8 @@ def check_issue_duplicates(repo: Path, issue: int, base: str, *, allow_duplicate
     if not prs and not branches and not pr_incomplete:
         return
     lines: list[str] = []
-    for pr in prs:
-        num = pr.get("number", "?")
-        head = pr.get("headRefName") or "?"
-        title = pr.get("title") or ""
-        url = pr.get("url") or ""
-        suffix = f" ({url})" if url else ""
-        lines.append(f"  - open PR #{num} [{head}]: {title}{suffix}")
+    for num, url in prs:
+        lines.append(f"  - open PR #{num} ({url})")
     for br in branches:
         lines.append(f"  - branch {br}")
     if pr_incomplete:

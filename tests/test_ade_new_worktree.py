@@ -607,7 +607,8 @@ def test_issue_refuses_on_matching_open_github_pr_with_explicit_host(tmp_path, e
     ])
     err = capsys.readouterr().err
     assert rc == 2
-    assert "open PR #1311 [win-pin]" in err and "pull/1311" in err
+    assert "open PR #1311 (https://github.com/djbclark/djbclark-ade/pull/1311)" in err
+    assert "Window pin" not in err and "win-pin" not in err
     gh_argv = json.loads(seen_args.read_text())
     assert gh_argv[gh_argv.index("-R") + 1] == "github.com/djbclark/djbclark-ade"
     assert not (env["root"] / "proj-dup-wt").exists()
@@ -706,7 +707,8 @@ def test_issue_malformed_pr_row_refuses_incomplete_while_preserving_valid_match(
         "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_mixed),
     ])
     err2 = capsys.readouterr().err
-    assert rc2 == 2 and "open PR #1311 [win-pin]" in err2 and "malformed PR record(s)" in err2
+    assert rc2 == 2 and "open PR #1311 (https://github.com/djbclark/djbclark-ade/pull/1311)" in err2
+    assert "Fix #1301" not in err2 and "malformed PR record(s)" in err2
     assert not (env["root"] / "proj-mal2-wt").exists()
 
 
