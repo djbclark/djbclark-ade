@@ -105,22 +105,31 @@ Treat a missing Codex skill catalog and failed input submission during native co
 reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 affected-surface
 evidence is stronger than the daemon log: `agent logs --json` has two warning-level provider notifications (Dec 7,
 15:45–18:00 UTC) reporting removed descriptions and distinct omitted-skill counts of 34 and 66; `daemon.log` has neither
-notification. On the same home, Codex 0.174.0 app-server `skills/list` returns 319 enabled rows with 3 discovery errors,
-while local debug renders 301 rows at both default and 10,000-token budgets, with 18 inventory rows absent by name
-multiplicity. `config/read` reports no active budget override and the Sol model catalog base is 500k.
+notification. The measured surface was Paseo 0.19.2 with Codex app-server 0.174.0, provider Codex, and model
+gpt-6.2-sol. `config/read` had no active model-context-window or skills-budget override and no catalog-deltas override.
+The same-home app-server `skills/list` returned 319 enabled rows with 3 discovery errors, while offline local debug
+rendered 301 rows at both default and 10,000-token budgets; 18 inventory rows were absent by name multiplicity. These
+are separate discovery surfaces and should not be conflated.
 
 The independent Dec 7 rollout evidence shows gpt-6-luna retained 266 name/path rows at 15:52Z; after remote plugin
-hydration at 16:28Z it retained 252 of 318 and `steps` disappeared. Both samples had zero descriptions. Later,
-gpt-6.2-sol retained all 318 names but only short descriptions. The 272k and 500k raw model windows correspond to
-default skill metadata budgets of 5,440 and 10,000 tokens. Use an inventory/curation profile canary: keep core skills
-visible and offer optional packs on demand. Consider a temporary per-profile budget bridge only if the canary needs it.
-Add local typed notifications and rollout retention metrics; Hermes escalation is deduplicated and event-triggered.
+hydration at 16:28Z it retained 252 of 318 and `steps` disappeared. Both samples had zero descriptions. At 19:28Z,
+gpt-6.2-sol retained all 318 names but only shortened descriptions. The 272k and 500k raw model windows correspond to
+default skill metadata budgets of 5,440 and 10,000 tokens. A bare 318-skill catalog plus its root table already needs
+6,641 tokens, above the 272k model's budget before any descriptions; remote plugin hydration adds more catalog cost.
+The larger Sol budget therefore avoids omissions but does not preserve full descriptions. Use an inventory/curation
+profile canary: keep core skills visible and offer optional packs on demand. Consider a temporary per-profile budget
+bridge only if the canary needs it. Add local typed notifications and rollout retention metrics; Hermes escalation is
+deduplicated and event-triggered.
 
-The separate live input evidence records both a queued peer dispatch and a session/operator input rejected during
-provider-native `Compact` with `ActiveTurnNotSteerable { turn_kind: Compact }`. Prior art in Paseo issue #11278 / PR
-#11915 retains queued messages on hold but does not prevent the failed input; that change is already in v0.19.2. Keep
-the initial input regression and fix scoped to `Compact`; do not broaden to other turn kinds until this case is fixed.
-Preserve these as observed reports and reproduce them on the effective profile before changing configuration.
+The separate live input trace records native Compact starting at 15:46:11.797Z, a queued peer input rejected at
+15:46:11.811Z, direct session input rejected at 15:46:30.500Z, and compaction completion at 15:46:34.008Z. Both
+`turn/start` failures used -32603 and the exact message `ActiveTurnNotSteerable { turn_kind: Compact }`. The report traces
+Codex rejecting before input mutation, while the generic RPC wrapper prevents Paseo from recognizing a structured busy
+result; Paseo starts compaction out of band without marking the adapter busy. Prior art in Paseo issue #11278 / PR #11915
+retains queued messages on hold but does not prevent the failed input; that change is already in v0.19.2. PR #12143 is
+orthogonal. Keep the initial input regression and fix scoped to `Compact`; do not broaden to other turn kinds until this
+case is fixed. Preserve these as reported evidence and reproduce them on the effective profile before changing
+configuration.
 
 The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent completed the read-only local
 reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
@@ -130,8 +139,10 @@ script-triggered escalation/orchestration path rather than a second polling loop
 Hermes telemetry may contain only normalized counts, reason, build, and profile; never skill descriptions or names.
 Deduplicate repeated notifications before escalation.
 
-Acceptance requires both peer and operator input to remain pending across native `Compact` and be delivered exactly
-once; handle its definitive turn-start rejection safely during races; never replay after an ambiguous timeout; and show
-the expected core and optional skills under the effective profile/canary. Keep configuration unchanged until the
-profile-specific reproduction identifies a root cause. Add regression coverage for queue dispatch and direct session
-input, including exact-once and ambiguous-timeout behavior.
+Acceptance requires an accepted native `Compact` to be treated as busy before its start notification and until correlated
+terminal completion. Preserve stable IDs and FIFO for queued peer and direct operator inputs, then drain once. Handle
+only the definitive Compact-specific rejection safely; timeouts, disconnects, malformed acknowledgments, and unknown RPC
+errors remain ambiguous and must be reconciled before replay. Cover delayed or absent notifications, rejection before
+admission, both input types during compaction, duplicates, restart, and timeout. Also show the expected core and optional
+skills under the effective profile/canary. Keep configuration unchanged until profile-specific reproduction identifies
+a root cause.
