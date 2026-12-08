@@ -83,7 +83,7 @@ override = "dialog"                          # macOS: a separate fresh Allow dia
 # a standing ruling only after verifying that the helper still matches its scope.
 [[quiet.allow]]
 id = "paseo-plugin-codex-app-server"
-hosts = ["vps-hub", "dann", "vps-primary"]
+hosts = ["vps-hub", "dann"]
 process = "codex app-server"
 parent = "plugin-process.js"
 unit = "paseo.service"
@@ -155,24 +155,8 @@ quiet_override = "operator-message"
 name = "vps-primary"
 platform = "nixos"
 role = "remote"
-service = "paseo.service"
-kill_mode = "control-group"         # a restart kills every process in the unit cgroup, plugin helpers included
 order = 30
-access = "ssh"
-service_account = "paseo.service user"
-data_root = "PASEO_HOME of paseo.service, read from the running supervisor by the drain check"
-run_base = "~/.local/state/paseo-cutover"
-install_paths = ["deploy ref of vps-primary (full published master range, listed in the report)"]
-rollback_copy = "the previous vps-primary deploy ref"
-# FLEET rev 38, as the service user. `capture` runs just before `systemctl start nixos-upgrade.service` and
-# writes the current supervisor (MainPID, start time, NRestarts, daemon.log position); the wait runs after the
-# upgrade unit reports Result=success. Every 5 s it looks for a NEW supervisor (other PID, later start,
-# NRestarts 0) publishing its own PID, listener and server id in paseo.pid; it fails at once if systemd reports the
-# unit stopped or the identity changed, or the log shows a worker failure; it gives up at 300 s and warns above
-# 120 s. The rollback has its own capture and wait files and runs them around its own activation.
-# vps-hub 2026-12-05: the port listened at +6 s, "Worker ready" came only at +62 s.
-readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = '/run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --capture > "$RUN/readiness-before.json"', run = '/run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json" 2> "$RUN/readiness-lifecycle.log"', rollback_capture = '/run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --capture > "$RUN/readiness-rollback-before.json"', rollback_run = '/run/current-system/sw/bin/python3 -I -B "$KIT"/fork10_wait_ready.py --paseo-home "$SERVICE_HOME" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json" 2> "$RUN/readiness-rollback-lifecycle.log"' }
-quiet_override = "operator-message"
+skip = "test-only host (Paseo/plugin/NATS testing); decommissioned from production rollout and routing in favor of vps-hub"
 
 [[hosts]]
 name = "defeat"
