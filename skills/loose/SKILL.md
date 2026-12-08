@@ -356,12 +356,14 @@ agent. The owning lead or watcher applies the exact-agent archive after idle.
 Workspace archival is a separate operation under `tidy` §G. Active claims
 block `finish_archive`; resolve outstanding work and claims before retrying.
 
-If Codex is still in Plan mode, evaluate without `--record-decision` first.
+If the Codex Plan plugin enabled Plan mode, evaluate without `--record-decision` first.
 For a finishing worker, call `ade_codex_exit_plan_mode` with
 `resume_implementation=true` after any `/steps` questions. Carry the exact
 timeline ACK into the next turn. In that turn, rerun lifecycle with
 `--record-decision` before requesting archive and put the ACK in the final
-response.
+response. An idle fleet sweep leaves a worker in its existing mode. If a
+worker is already in manually enabled Plan mode, report the archive hold to
+its owning lead and preserve the session.
 
 If a worker is archived and still needed, its owning lead or successor can
 use `bin/ade-revive <WORKER_UUID> --message TEXT` or send a direct queued

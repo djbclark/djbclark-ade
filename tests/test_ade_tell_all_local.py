@@ -1409,6 +1409,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     claude_agent = ident(63)
     codex_turns_busy = ident(64)
     codex_profile = ident(65)
+    codex_worker = ident(66)
     assert tell.is_codex_provider("codex-mcp-chrome-devtools")
     assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
     assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
@@ -1420,6 +1421,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
         row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
         row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
         row(codex_profile, "idle", provider="codex-mcp-chrome-devtools/gpt-6.2-sol"),
+        row(codex_worker, "idle", provider="codex", labels={"ade.lead": LEAD}),
     )
     feature_calls = []
 
@@ -1455,6 +1457,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     assert by_target[codex_ok]["plan_mode"] == "set"
     assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
     assert by_target[codex_profile]["plan_mode"] == "set"
+    assert by_target[codex_worker]["plan_mode"] == "preserved-worker-mode"
     assert "plan_mode" not in by_target[claude_agent]
     assert codex_busy not in by_target
     assert codex_turns_busy not in by_target

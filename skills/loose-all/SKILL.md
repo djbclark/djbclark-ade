@@ -2,7 +2,7 @@
 name: loose-all
 description: >-
   Run /loose directly across eligible idle agents, including dispatched workers.
-  Staggers sends, enables Codex Plan mode for /steps, and audits coverage.
+  Staggers sends, enables Codex Plan mode for lead and interactive /steps, and audits coverage.
 ---
 
 # loose-all — fleet-wide `/loose` across idle agents
@@ -30,15 +30,17 @@ includes lead and interactive tabs and real dispatched workers. Use
    ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --json \
      --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
    ```
-   - `--codex-plan-mode` sets Paseo feature `plan_mode=true` on every eligible
-     `codex`/`openai` target right after its fresh `idle`/permission/guard
+   - `--codex-plan-mode` sets Paseo feature `plan_mode=true` on eligible
+     non-worker `codex`/`openai` targets after a fresh `idle`/permission/guard
      check passes (and re-checks eligibility after the feature RPC) immediately
      before sending, enabling native `request_user_input` picklists during
      `/steps` (`skills/steps/SKILL.md` rule 3). Note that `plan_mode=true`
      persists on those Codex sessions until switched back; after the run,
      inspect each delivery's `plan_mode` field in `latest.json` and retry or
      report any target showing `plan_mode: "failed: …"` so it does not stall on
-     `/steps` in Default mode.
+     `/steps` in Default mode. Idle worker deliveries report
+     `preserved-worker-mode` and keep their existing mode so a finishing worker
+     can request archive in the normal turn.
    - Staggers sends (`--delay 3` default) and verifies ACKs strictly from
      each target's final-response timeline (no return `paseo send` callbacks,
      preventing inbound queue pile-up; still detects ACKs on sessions that
@@ -57,9 +59,8 @@ includes lead and interactive tabs and real dispatched workers. Use
      [skills/agent-surfaces/SKILL.md](../agent-surfaces/SKILL.md)).
 
    For any eligible `idle` Paseo agent still missed (e.g.,
-   became idle during the sweep), switch it to `plan_mode=true` if
-   `codex`/`openai`, send `/loose` with timeline-only ACK, and check
-   `plan_mode` status. For a `herdr` terminal agent without a Paseo bridge, use
+   became idle during the sweep), use the same mode and eligibility checks,
+   then send `/loose` with a timeline-only ACK. For a `herdr` terminal agent without a Paseo bridge, use
    the documented `skills/agent-surfaces/SKILL.md` fallback routes
    (`SendMessage` or a receiver-named reply file — do not require a Paseo
    timeline ACK), and explicitly report any unreachable agent.

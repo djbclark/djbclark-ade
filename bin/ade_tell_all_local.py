@@ -209,10 +209,11 @@ def helper_reason(row, labels):
     return ""
 
 
-def worker_reason(ident, row, labels, assignments):
+def worker_reason(ident, row, assignments):
     """Classify real workers from structured placement and ownership metadata."""
     if row.get("background") is True:
         return "worker (background=true)"
+    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
     box = str(labels.get("ade.box") or "").strip().upper()
     if box in {"WORKER", "WORKERS"}:
         return f"worker (label ade.box={box})"
@@ -244,7 +245,7 @@ def broadcast_exclusion_reason(ident, row, assignments, non_worker):
     labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
     reason = helper_reason(row, labels)
     if not reason and non_worker:
-        return worker_reason(ident, row, labels, assignments)
+        return worker_reason(ident, row, assignments)
     return reason
 
 
@@ -1671,7 +1672,12 @@ class Monitor:
                 continue
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
-            if getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value):
+            plan_codex = getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value)
+            # Direct fleet audits leave dispatched workers able to request their own archive.
+            if plan_codex and idle_only and worker_reason(target, info, self.assignments):
+                plan_mode_status = "preserved-worker-mode"
+                plan_codex = False
+            if plan_codex:
                 try:
                     self.client.set_agent_feature(target, "plan_mode", True)
                     plan_mode_status = "set"

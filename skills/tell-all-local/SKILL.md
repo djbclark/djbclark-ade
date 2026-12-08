@@ -20,7 +20,8 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   dispatched workers. `--non-worker` limits the sweep to non-workers.
   `--include-workers` explicitly selects the default. `--delay SECS` defaults
   to 3 seconds between sends. `--codex-plan-mode` enables native `/steps`
-  picklists on eligible Codex sessions before sending.
+  picklists on eligible non-worker Codex sessions before sending in idle
+  mode. Worker modes are preserved so finish requests can run.
 
 ### Direct idle broadcasts
 
