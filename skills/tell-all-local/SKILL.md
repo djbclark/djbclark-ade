@@ -21,7 +21,10 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   waiting on or interrupting busy (`running`/`starting`/`initializing`),
   `closed`, archived, or pending-permission agents. Pass `--include-workers`
   only when worker/sub-agent sessions should also be included; `--delay SECS`
-  (default `1.5`) staggers outbound sends to avoid CPU/load spikes.
+  (default `1.5`) staggers outbound sends to avoid CPU/load spikes; pass
+  `--codex-plan-mode` (e.g. for `/loose-all`) to switch eligible OpenAI/Codex
+  targets into Plan mode (`plan_mode=true` feature) right before sending so
+  native `/steps` picklists work.
 
 ### Direct idle non-worker broadcasts (`idle` mode, e.g. fleet-wide `/loose`)
 
@@ -36,9 +39,10 @@ command (such as `/loose`) in every idle non-worker agent:
 2. **How targets are filtered.** Worker/internal/retired exclusion uses
    structured metadata only (`background=true`, `internal=true`,
    `ade.box=WORKER|WORKERS`, `ade.placement=worker|workers`, `ade.internal`,
-   `baton-writer`, `slice`, `herald.role`, `ade.retired`, non-empty
+   `baton-writer`, `herald.role`, `ade.retired`, and — for sessions not marked
+   `ade.box=LEAD` or `ade.interactive=1` — `slice`, non-empty
    `ade.lead`/`paseo.parent-agent-id`/`parentAgentId`, and active coordination
-   assignments — never UI window/tab titles). Each candidate is re-checked
+   assignments; never UI window/tab titles). Each candidate is re-checked
    fresh (`status == idle`, zero pending permissions, `worker_reason` clean,
    and strict `ade_send_guard` pass rejecting fail-open `"not guarded"`
    decisions) immediately before its staggered send; any agent that becomes
@@ -55,9 +59,22 @@ command (such as `/loose`) in every idle non-worker agent:
    stacking up undelivered in the caller's Paseo input queue. The monitor
    verifies ACKs directly from each target's timeline (including sessions that
    cleanly archive themselves after `/loose` `finish_archive`).
-5. **Other surfaces.** Check connected remote Paseo hosts (`paseo host ls --json`)
-   and `herdr pane list` read-only if the operator asked fleet-wide; never wake
-   `closed` tabs or type into `herdr` panes (`skills/agent-surfaces/SKILL.md`).
+5. **Also tell all leads, then audit coverage (operator ruling 2026-12-08).**
+   For fleet-wide `/loose` sweeps, do **not** stop after the direct `idle` pass
+   alone:
+   - Also run lead-routed `ade-tell-all-local run --non-worker --message ...`
+     telling all leads to send `/loose` to their own idle
+     non-worker/interactive agents (switching OpenAI/Codex children to
+     `plan_mode=true` first, scoped strictly to each lead's own covered/owned
+     agents — interactive child tabs, `ade.box=LEAD` sub-leads, remote-host or
+     `herdr` interactive sessions — never an unscoped global
+     `ade-tell-all-local idle`).
+   - After the leads finish, audit every live non-worker/interactive agent
+     across local Paseo, connected remote Paseo hosts (`paseo host ls --json`),
+     and `herdr pane list` (read-only; never wake `closed` tabs or type into
+     `herdr` panes, `skills/agent-surfaces/SKILL.md`) to confirm zero idle
+     non-worker/interactive agents were missed across both passes, and send
+     directly to any missed idle target.
 
 When you own local workers in lead-routed modes (`quiet`/`run`), handle the
 request as their lead: the report lists those workers under `caller_owned` and

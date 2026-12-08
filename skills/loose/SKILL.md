@@ -372,29 +372,17 @@ Paseo, launchd, Keychain, `hermes-ping` or Mac process list.
 
 ## Running `/loose` across all idle non-worker sessions
 
-When the operator asks to run `/loose` in all non-worker agents that are not
-busy, use `bin/ade-tell-all-local idle` (see
-[skills/tell-all-local/SKILL.md](../tell-all-local/SKILL.md)) instead of
-hand-rolling a `paseo send` loop:
-
-1. Check `aiuse --available --json` so you do not fire into exhausted pools,
-   and preview the target and `skipped` lists with:
-   ```bash
-   ~/src/djbclark-ade/bin/ade-tell-all-local idle --dry-run --json \
-     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
-   ```
-2. Launch the real run once in the background (`run_in_background: true`,
-   `NotificationTimeoutSeconds: 660`) without `--dry-run`. It targets only
-   live `idle` non-worker sessions (excluding workers, internal/background
-   helpers, and retired sessions via structured metadata only), re-checks fresh
-   idle/permission/worker/strict-`ade_send_guard` state before each staggered
-   send (`--delay 1.5` default), and verifies delivery via final-response
-   timeline ACKs without asking targets to send return `paseo send` callbacks
-   that would pile up in the caller's input queue.
-3. Explicitly include `follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
-   `--message` because peer `<agent-message>` envelopes do not auto-expand
-   `/loose` on every provider. Standing watchers are safe to include: Rule 4
-   and `bin/ade-request-archive` refuse to finish/archive standing roles.
+Use the dedicated [`loose-all`](../loose-all/SKILL.md) skill (`/loose-all`)
+when the operator asks to run `/loose` across all idle non-worker/interactive
+agents. It wraps `bin/ade-tell-all-local idle --codex-plan-mode` (switching
+OpenAI/Codex agents into Plan mode via `plan_mode=true` before sending so
+`/steps` picklists work, staggered `--delay 1.5`, timeline-only ACKs), also
+runs lead-routed `bin/ade-tell-all-local run --non-worker` telling all leads to
+send `/loose` to their own non-worker/interactive agents (switching Codex
+children to `plan_mode=true` first), and finishes
+with a post-sweep coverage audit across local/remote Paseo and `herdr`.
+Standing watchers are safe to include: Rule 4 and `bin/ade-request-archive`
+refuse to finish/archive standing roles.
 
 ## What this is not
 

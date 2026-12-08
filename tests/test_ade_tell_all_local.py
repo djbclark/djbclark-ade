@@ -1089,6 +1089,12 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     running_agent = ident(17)
     # Human-renamed title starting with "worker" but no worker metadata MUST NOT be skipped.
     renamed_non_worker = ident(18)
+    # Explicitly marked LEAD sub-leads and interactive child tabs MUST NOT be skipped as workers,
+    # while hard exclusions (WORKER box, retired) still apply even if ade.interactive=1 is set.
+    sub_lead = ident(19)
+    interactive_child = ident(22)
+    interactive_worker = ident(23)
+    interactive_retired = ident(24)
     bg_worker = ident(30)
     internal_flag_worker = ident(31)
     internal_label_worker = ident(32)
@@ -1111,6 +1117,10 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
         row(LEAD, "idle"),
         row(SECOND, "idle"),
         row(renamed_non_worker, "idle", title="worker docs notes"),
+        row(sub_lead, "idle", labels={"ade.box": "LEAD", "ade.lead": LEAD, "slice": "sub-lead"}),
+        row(interactive_child, "idle", labels={"ade.interactive": "1", "paseo.parent-agent-id": LEAD}),
+        row(interactive_worker, "idle", labels={"ade.interactive": "1", "ade.box": "WORKER"}),
+        row(interactive_retired, "idle", labels={"ade.interactive": "1", "ade.retired": "1"}),
         row(box_worker, "idle", labels={"ade.box": "WORKER"}),
         row(boxes_worker, "idle", labels={"ade.box": "WORKERS"}),
         row(placement_worker, "idle", labels={"ade.placement": "worker"}),
@@ -1136,9 +1146,11 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     plan_report = session.report("plan", 0, 0)
     assert plan_report["mode"] == "idle"
     targets = {entry["target"]["id"] for entry in plan_report["plan"]}
-    assert targets == {LEAD, SECOND, renamed_non_worker}
+    assert targets == {LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child}
     assert all(entry["covered"][0]["via"] == "direct" for entry in plan_report["plan"])
     skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in plan_report["skipped"]}
+    assert skipped_by_id[interactive_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[interactive_retired] == "retired (label ade.retired)"
     assert skipped_by_id[box_worker] == "worker (label ade.box=WORKER)"
     assert skipped_by_id[boxes_worker] == "worker (label ade.box=WORKERS)"
     assert skipped_by_id[placement_worker] == "worker (label ade.placement=worker)"
@@ -1163,7 +1175,8 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     include_session.refresh()
     include_targets = {entry["target"]["id"] for entry in include_session.report("plan", 0, 0)["plan"]}
     assert include_targets == {
-        LEAD, SECOND, renamed_non_worker,
+        LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child,
+        interactive_worker, interactive_retired,
         box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
         parent_label_worker, parent_field_worker, herald_worker,
         bg_worker, internal_flag_worker, internal_label_worker, baton_worker, slice_worker,
@@ -1381,8 +1394,70 @@ def test_idle_cli_arg_validation():
         ["plan", "--quiet", "--idle-only"],
         ["plan", "--quiet", "--direct"],
         ["plan", "--quiet", "--non-worker"],
+        ["plan", "--quiet", "--codex-plan-mode"],
         ["plan", "--idle-only", "--message", "hi"],
         ["run", "--idle-only", "--message", "hi"],
     ):
         with pytest.raises(SystemExit):
             tell.parse_args(bad)
+
+
+def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkeypatch, tmp_path, capsys):
+    codex_ok = ident(60)
+    codex_fail = ident(61)
+    codex_busy = ident(62)
+    claude_agent = ident(63)
+    codex_turns_busy = ident(64)
+    codex_profile = ident(65)
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools")
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
+    assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
+    client = Daemon(
+        row(CALLER, "running"),
+        row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_fail, "idle", provider="openai/gpt-6"),
+        row(codex_busy, "running", provider="codex"),
+        row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
+        row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_profile, "idle", provider="codex-mcp-chrome-devtools/gpt-6.2-sol"),
+    )
+    feature_calls = []
+
+    def fake_set_feature(agent_id, feature_id, value):
+        feature_calls.append((agent_id, feature_id, value))
+        if agent_id == codex_turns_busy:
+            # Target becomes busy while set_agent_feature is in flight; post-feature recheck must skip send.
+            client.agents[codex_turns_busy]["status"] = "running"
+            return {"success": True}
+        if agent_id == codex_fail:
+            raise tell.DaemonError("unsupported feature")
+        return {"success": True}
+
+    client.set_agent_feature = fake_set_feature
+
+    def fake_send(_client, target, prompt, _env):
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--codex-plan-mode", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+
+    assert feature_calls == [
+        (codex_ok, "plan_mode", True),
+        (codex_fail, "plan_mode", True),
+        (codex_turns_busy, "plan_mode", True),
+        (codex_profile, "plan_mode", True),
+    ]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    by_target = {d["target"]: d for d in report["deliveries"]}
+    assert by_target[codex_ok]["plan_mode"] == "set"
+    assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
+    assert by_target[codex_profile]["plan_mode"] == "set"
+    assert "plan_mode" not in by_target[claude_agent]
+    assert codex_busy not in by_target
+    assert codex_turns_busy not in by_target
+    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
+    assert codex_turns_busy in skipped_by_id
+    assert skipped_by_id[codex_turns_busy]["agent"]["status"] == "running"
