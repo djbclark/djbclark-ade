@@ -250,6 +250,7 @@ def test_denylist_commands_stay_pending(command):
 @pytest.mark.parametrize("path", ["/etc/sudoers", "/etc/sudoers.d/agent", "/private/etc/pam.d/sudo", "/var/db/sudo-ask/grant",
                                   "/usr/local/libexec/sudo-ask-granted", "/Library/Keychains/System.keychain",
                                   "/usr/local/lib/security/pam_u2f.so", "/etc/u2f_mappings",
+                                  "/etc/SmartcardLogin.plist", "/Library/Preferences/com.apple.security.smartcard.plist",
                                   "/Users/tester/Library/Application Support/com.apple.TCC/TCC.db"])
 @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit"])
 def test_denylist_paths_in_file_tools_stay_pending(tool, path):

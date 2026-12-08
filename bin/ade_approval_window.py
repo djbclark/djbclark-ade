@@ -209,7 +209,7 @@ QUESTION_STEMS = ("question", "elicit", "askuser", "userinput", "exitplan", "ent
 TRIPWIRES = ("sudoers", "pam.d", "usr/lib/pam", "sudo.conf", "sudo-ask-grant", "sudo-ask-granted", "/db/sudo-ask",
              "secretspec", "com.apple.tcc", "tcc.db", "library/keychains", ".keychain", "dslocal",
              "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask",
-             "usr/local/lib/security", "u2f_mappings")
+             "usr/local/lib/security", "u2f_mappings", "smartcardlogin.plist", "com.apple.security.smartcard")
 NAME_DENY = frozenset("visudo csrutil nvram tccutil sc_auth pamu2fcfg fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
                       "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot "
                       "tendcf tendcf-validate tendcf-agent fiefd fief".split())
@@ -231,6 +231,7 @@ LAUNCHCTL_RUNS = frozenset({"submit", "asuser", "bootstrap", "load", "enable", "
 PROTECTED = (
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf", "/private/etc/pam.d", "/usr/lib/pam",
     "/usr/local/lib/security", "/private/etc/u2f_mappings", "/usr/local/etc/u2f_mappings",
+    "/private/etc/smartcardlogin.plist", "/library/preferences/com.apple.security.smartcard",
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log", "/usr/local/libexec", "/usr/local/sbin",
     "/private/var/db/dslocal", "/library/application support/com.apple.tcc", "/private/var/db/tcc", "/library/keychains",
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",
@@ -243,7 +244,8 @@ _REL_PROTECTED_STATE_RE = re.compile(
     re.I,
 )
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
-                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$", r"^/dev/r?disk",
+                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$",
+                r"^/library/preferences/com\.apple\.security\.smartcard[^/]*$", r"^/dev/r?disk",
                 r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)",
                 r"/(?:users|home)/[^/]+/\.cfagent(/|$)")
 # Commands the site helper treats as read-only (no protected-path check on their arguments; the tripwire strings still apply).
