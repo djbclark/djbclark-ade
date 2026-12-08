@@ -16,11 +16,11 @@ function makeFakePaseo(agentState) {
     },
     async setOptions(patch) {
       calls.push({ op: "setOptions", patch });
-      agentState.options = { ...(agentState.options ?? {}), ...patch };
+      agentState.options = { ...agentState.options, ...patch };
     },
     async setMetadata(patch) {
       calls.push({ op: "setMetadata", patch });
-      agentState.metadata = { ...(agentState.metadata ?? {}), ...patch };
+      agentState.metadata = { ...agentState.metadata, ...patch };
     },
     async send(text, options) {
       calls.push({ op: "send", text, options });

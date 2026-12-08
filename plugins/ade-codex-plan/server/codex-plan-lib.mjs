@@ -1,5 +1,4 @@
 import {
-  CODEX_PLAN_APPEND_SYSTEM_PROMPT,
   CODEX_PROVIDER,
   EXIT_PLAN_TOOL_NAME,
   META_ACTIVE,
@@ -66,6 +65,31 @@ export function createExitPlanModeExecutor(state) {
     const summary = typeof input?.summary === "string" ? input.summary.trim().slice(0, 1200) : "";
     const handle = paseo.agents.ref(agentId);
 
+    const refreshed = (await handle.refresh?.().catch(() => null))?.agent ?? null;
+    const meta = isPlainObject(refreshed?.metadata) ? refreshed.metadata : {};
+    const pluginOwned = state.active.has(agentId) || meta[META_ACTIVE] === true;
+    if (!pluginOwned) {
+      return {
+        isError: true,
+        text: "Refused: Plan Mode was not enabled by ade-codex-plan for /loose or /steps; manual Plan Mode is never exited by this tool.",
+        structuredContent: { changed: false, reason: "not_plugin_owned" },
+      };
+    }
+    if (meta[META_PENDING_TURN] === true) {
+      return {
+        isError: true,
+        text: "Refused: the queued /loose or /steps turn has not started yet.",
+        structuredContent: { changed: false, reason: "pending_turn" },
+      };
+    }
+    if (hasPendingQuestionOrPlan(refreshed)) {
+      return {
+        isError: true,
+        text: "Refused: pending question or plan approval cards must be resolved before exiting Plan Mode.",
+        structuredContent: { changed: false, reason: "pending_question_or_plan" },
+      };
+    }
+
     await handle.setOptions({ plan_mode: false });
 
     state.active.delete(agentId);
@@ -115,29 +139,21 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
 
   const cleanups = [];
 
-  // 1. Attach exit-plan tool + short Codex prompt guidance on interactive Codex opens.
+  // 1. Attach exit-plan tool on interactive Codex opens (strict-host safe: tools only, no appendSystemPrompt).
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }) => {
       if (request?.provider !== CODEX_PROVIDER || request?.purpose !== "interactive") {
         return;
       }
-      const existingPrompt = Array.isArray(request.appendSystemPrompt)
-        ? request.appendSystemPrompt
-        : [];
-      const appendSystemPrompt = existingPrompt.includes(CODEX_PLAN_APPEND_SYSTEM_PROMPT)
-        ? existingPrompt
-        : [...existingPrompt, CODEX_PLAN_APPEND_SYSTEM_PROMPT];
-
+      if (!exitPlanTool) return;
       const existingTools = Array.isArray(request.tools) ? request.tools : [];
-      const tools =
-        exitPlanTool && !existingTools.some((t) => t?.name === EXIT_PLAN_TOOL_NAME)
-          ? [...existingTools, exitPlanTool]
-          : existingTools;
+      if (existingTools.some((t) => t?.name === EXIT_PLAN_TOOL_NAME)) {
+        return;
+      }
 
       return {
         ...request,
-        appendSystemPrompt,
-        tools,
+        tools: [...existingTools, exitPlanTool],
       };
     }),
   );

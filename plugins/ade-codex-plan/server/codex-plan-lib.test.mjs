@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createExitPlanModeExecutor, registerAdeCodexPlanServer } from "./codex-plan-lib.mjs";
 import {
-  CODEX_PLAN_APPEND_SYSTEM_PROMPT,
   EXIT_PLAN_TOOL_NAME,
   META_ACTIVE,
   META_COMMAND,
@@ -30,15 +29,15 @@ function makeFakePaseo(agentState) {
   const handle = {
     async refresh() {
       calls.push({ op: "refresh" });
-      return { agent: { ...agentState, metadata: { ...(agentState.metadata ?? {}) } } };
+      return { agent: { ...agentState, metadata: { ...agentState.metadata } } };
     },
     async setOptions(patch) {
       calls.push({ op: "setOptions", patch });
-      agentState.options = { ...(agentState.options ?? {}), ...patch };
+      agentState.options = { ...agentState.options, ...patch };
     },
     async setMetadata(patch) {
       calls.push({ op: "setMetadata", patch });
-      agentState.metadata = { ...(agentState.metadata ?? {}) };
+      agentState.metadata = { ...agentState.metadata };
       for (const [k, v] of Object.entries(patch)) {
         if (v === null) delete agentState.metadata[k];
         else agentState.metadata[k] = v;
@@ -61,28 +60,28 @@ function makeFakePaseo(agentState) {
   };
 }
 
-test("agent.open.before injects exit tool and guidance only for interactive Codex sessions", async () => {
+test("agent.open.before injects exit tool only for interactive Codex sessions without appendSystemPrompt", async () => {
   const server = makeServer();
   const fakeTool = { name: EXIT_PLAN_TOOL_NAME };
   registerAdeCodexPlanServer(server, { exitPlanTool: fakeTool, log: () => {} });
 
   const openHook = server.hooks.get("agent.open.before");
   const claudeOut = await openHook({
-    request: { provider: "claude", purpose: "interactive", tools: [], appendSystemPrompt: [] },
+    request: { provider: "claude", purpose: "interactive", tools: [] },
   });
   assert.equal(claudeOut, undefined);
 
   const historyOut = await openHook({
-    request: { provider: "codex", purpose: "history", tools: [], appendSystemPrompt: [] },
+    request: { provider: "codex", purpose: "history", tools: [] },
   });
   assert.equal(historyOut, undefined);
 
   const codexOut = await openHook({
-    request: { provider: "codex", purpose: "interactive", tools: [], appendSystemPrompt: [] },
+    request: { provider: "codex", purpose: "interactive", tools: [] },
   });
   assert.equal(codexOut.tools.length, 1);
   assert.equal(codexOut.tools[0].name, EXIT_PLAN_TOOL_NAME);
-  assert.ok(codexOut.appendSystemPrompt.includes(CODEX_PLAN_APPEND_SYSTEM_PROMPT));
+  assert.equal("appendSystemPrompt" in codexOut, false);
 });
 
 test("agent.prompt.before enables plan_mode on /loose and /steps for Codex and skips non-matching", async () => {
@@ -169,6 +168,63 @@ test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on tur
     { paseo },
   );
   assert.equal(calls.filter((c) => c.op === "send").length, 1);
+});
+
+test("ade_codex_exit_plan_mode refuses manual Plan Mode, pendingTurn, and unresolved questions", async () => {
+  const state = { active: new Set(), pendingContinue: new Map() };
+  const execute = createExitPlanModeExecutor(state);
+
+  // Manual Plan Mode (no META_ACTIVE, not in state.active) -> must refuse.
+  const manualAgent = {
+    id: "a-manual",
+    provider: "codex",
+    options: { plan_mode: true },
+    metadata: {},
+    pendingPermissions: [],
+  };
+  const manual = makeFakePaseo(manualAgent);
+  const manualRes = await execute(
+    { resume_implementation: true },
+    { agent: { id: "a-manual", provider: "codex" }, paseo: manual.paseo },
+  );
+  assert.equal(manualRes.isError, true);
+  assert.equal(manualRes.structuredContent.reason, "not_plugin_owned");
+  assert.equal(manualAgent.options.plan_mode, true);
+  assert.equal(manual.calls.filter((c) => c.op === "setOptions").length, 0);
+
+  // Queued turn not started yet (META_PENDING_TURN) -> must refuse.
+  const queuedAgent = {
+    id: "a-queued",
+    provider: "codex",
+    options: { plan_mode: true },
+    metadata: { [META_ACTIVE]: true, [META_PENDING_TURN]: true },
+    pendingPermissions: [],
+  };
+  const queued = makeFakePaseo(queuedAgent);
+  const queuedRes = await execute(
+    { resume_implementation: true },
+    { agent: { id: "a-queued", provider: "codex" }, paseo: queued.paseo },
+  );
+  assert.equal(queuedRes.isError, true);
+  assert.equal(queuedRes.structuredContent.reason, "pending_turn");
+  assert.equal(queuedAgent.options.plan_mode, true);
+
+  // Pending question permission -> must refuse.
+  const pendingAgent = {
+    id: "a-pending",
+    provider: "codex",
+    options: { plan_mode: true },
+    metadata: { [META_ACTIVE]: true },
+    pendingPermissions: [{ id: "q1", kind: "question" }],
+  };
+  const pending = makeFakePaseo(pendingAgent);
+  const pendingRes = await execute(
+    { resume_implementation: true },
+    { agent: { id: "a-pending", provider: "codex" }, paseo: pending.paseo },
+  );
+  assert.equal(pendingRes.isError, true);
+  assert.equal(pendingRes.structuredContent.reason, "pending_question_or_plan");
+  assert.equal(pendingAgent.options.plan_mode, true);
 });
 
 test("turn.after fallback turns off plugin-owned plan_mode once no pending questions remain", async () => {

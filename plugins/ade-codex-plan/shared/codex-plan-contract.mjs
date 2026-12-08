@@ -23,12 +23,6 @@ export const META_CONTINUE_SUMMARY = "ade-codex-plan.continueSummary";
 
 export const EXIT_PLAN_TOOL_NAME = "ade_codex_exit_plan_mode";
 
-export const CODEX_PLAN_APPEND_SYSTEM_PROMPT =
-  "Paseo plugin ade-codex-plan is active: /loose and /steps automatically enable Codex Plan Mode " +
-  "so request_user_input picklists work. Finish asking all /steps questions while in Plan Mode; " +
-  `the moment questions are complete and you are ready to begin implementation, call ${EXIT_PLAN_TOOL_NAME} ` +
-  "(which toggles plan_mode off for the next turn and automatically starts the implementation turn in normal mode).";
-
 export function formatSlashCommand(name, args) {
   const trimmed = typeof args === "string" ? args.trim() : "";
   return trimmed ? `/${name} ${trimmed}` : `/${name}`;
