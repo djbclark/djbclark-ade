@@ -2909,4 +2909,7 @@ def test_claude_requires_an_explicit_paseo_send_behavior():
     assert not denied("timeout 1 printf '%s' paseo send note")
     assert denied("timeout 1 paseo send -- target report")
     assert not denied("timeout 1 paseo send --behavior queue -- target report")
+    assert denied("script -q /dev/null paseo send -- target report")
+    assert denied("deadline run --max 60 -- paseo send -- target report")
+    assert not denied("script -q /dev/null printf paseo send note")
     assert run("paseo send -- target report", tool="Read") is None

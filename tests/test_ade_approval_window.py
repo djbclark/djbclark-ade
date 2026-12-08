@@ -872,7 +872,12 @@ def test_frontier_gate_shaped_request_stays_pending():
 
 def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
     aid = "0cc175b9-c0f1-4ab6-a831-c399e2697726"
-    for command in (f"paseo agent stop {aid}", f"paseo send --prompt '|' {aid} --behavior=interrupt"):
+    for command in (
+        f"paseo agent stop {aid}",
+        f"script -q /dev/null paseo agent stop {aid}",
+        f"deadline run --max 60 -- paseo agent stop {aid}",
+        f"paseo send --prompt '|' {aid} --behavior=interrupt",
+    ):
         d = verdict(W.claude_hook_request("Bash", {"command": command}))
         assert not d.allow and d.rule == "gate:paseo-control"
     d = verdict(rq(name="mcp__paseo__send_agent_prompt", inp={"agentId": aid, "activeTurnBehavior": "interrupt"}))

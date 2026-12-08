@@ -278,7 +278,7 @@ SHELL_PASEO_PREFIXES = {"!", "{", "if", "then", "elif", "else", "while", "until"
                         "sudo", "doas", "nohup", "timeout", "gtimeout", "time", "xargs", "ssh", "mosh", "flock", "rtk",
                         "nice", "gnice", "stdbuf", "gstdbuf", "unbuffer", "watch", "script", "bg", "deadline"}
 SHELL_PUNCTUATION = ";&|()<>"
-WRAPPER_POSITIONAL = {"timeout", "gtimeout", "ssh", "mosh", "flock"}
+WRAPPER_POSITIONAL = {"timeout", "gtimeout", "ssh", "mosh", "flock", "script"}
 WRAPPER_OPTION_VALUES = {
     "env": {"-C", "-u", "-S", "--chdir", "--unset", "--split-string"},
     "sudo": {"-u", "-g", "-h", "-D", "-C", "--user", "--group", "--host", "--chdir"},
@@ -360,21 +360,34 @@ def _has_shell_prefix(prefix: list[str]) -> bool:
         if name not in SHELL_PASEO_PREFIXES and not word.endswith(")"):
             return False
         i += 1
+        if name == "deadline":
+            if prefix[i:i + 1] != ["run"]:
+                return False
+            i += 1
         value_options = WRAPPER_OPTION_VALUES.get(name, ())
         while i < len(prefix) and prefix[i].startswith("-"):
             opt = prefix[i]
+            if opt in value_options and i + 1 == len(prefix):
+                return False
             i += 2 if opt in value_options else 1
             if opt == "--":
                 break
         if name in WRAPPER_POSITIONAL:
+            if i == len(prefix):
+                return False  # The next word is still the wrapper operand.
             i += 1
+            if name == "mosh" and prefix[i:i + 1] == ["--"]:
+                i += 1
     return True
 
 
 def _one(words: list[str], depth: int, *, controls: bool = False, inherited_route: bool = False,
          restore: dict[int, str] | None = None) -> list[tuple[str, str | None]]:
-    """One simple command. The `paseo [agent] send` pair is looked for anywhere in it, so wrappers (timeout, env -u, nohup,
-    sudo, xargs, `{`, `if`, `!`) need no special case; `sh -c STRING` is parsed again."""
+    """Find Paseo invocations in a simple command.
+
+    Control checks require a known command prefix. The archival check can
+    search more broadly. A literal `sh -c` script is parsed recursively.
+    """
     if not words or Path(words[0]).name in NO_RUN:
         return []
     found: list[tuple[str, str | None]] = []
