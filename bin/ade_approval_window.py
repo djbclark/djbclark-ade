@@ -1977,7 +1977,8 @@ def _request_cwd(req: "Request") -> Optional[str]:
     return None
 
 
-GATE_MARKERS = ("Frontier sub-agent:",)          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
+GATE_MARKERS = ("Frontier sub-agent:",)
+PASEO_CONTROL_MARKER = "Paseo local control:"          # the text of claude/hooks/frontier_agent_gate.py's ask (`_ask`)
 SUBAGENT_TOOLS = frozenset({"agent", "task"})   # Claude's sub-agent launch tools (the frontier gate matches "Agent", "Task")
 FIEFD_TENDCF_PROGRAMS = frozenset({"tendcf", "tendcf-validate", "tendcf-agent", "fiefd", "fief"})
 _INTERPRETER_FIEFD_TENDCF_RE = re.compile(
@@ -2077,6 +2078,29 @@ def _is_fiefd_tendcf_consent(req: Request, compact: str) -> bool:
     return bool(FIEFD_TENDCF_CONSENT_RE.search(card_text))
 
 
+def _paseo_control_card(req: Request, commands: List[str]) -> bool:
+    tool = re.sub(r"[^a-z0-9]", "", req.name.casefold())
+    if "paseo" in tool:
+        if tool.endswith(("agentstop", "stopagent", "cancelagent")):
+            return True
+        if tool.endswith("sendagentprompt") and (req.input or {}).get("activeTurnBehavior") == "interrupt":
+            return True
+    candidates = [command for command in commands if "paseo" in command]
+    if not candidates:
+        return False
+    hook_dir = str(Path(__file__).resolve().parent.parent / "claude" / "hooks")
+    sys.path.insert(0, hook_dir)
+    try:
+        from archived_send_gate import targets_in_command  # noqa: PLC0415
+
+        return any(hit.verb == "stop" or hit.behavior == "interrupt"
+                   for command in candidates for hit in targets_in_command(command, controls=True))
+    except (ImportError, ValueError):
+        return True  # An unavailable parser cannot establish that this card is safe to clear.
+    finally:
+        sys.path.remove(hook_dir)
+
+
 def decide(req: Request, home: Optional[str] = None) -> Decision:
     """Allow or keep pending. Window state is the caller's business (`sweep`, the hook)."""
     home = home or os.path.expanduser("~")
@@ -2101,6 +2125,8 @@ def decide(req: Request, home: Optional[str] = None) -> Decision:
     reason_fields = json.dumps([req.title, req.description, req.detail, req.metadata], default=str)
     if any(marker in reason_fields for marker in GATE_MARKERS):
         return hold("gate:ade")
+    if PASEO_CONTROL_MARKER in reason_fields or _paseo_control_card(req, commands):
+        return hold("gate:paseo-control")
     if _is_fiefd_tendcf_consent(req, compact):
         return hold("gate:fiefd-tendcf")
     why = _unreadable(req, commands, paths, texts)

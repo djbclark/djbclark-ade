@@ -108,7 +108,16 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 41
+    assert len(by_id) == 44
+    prompt_before = by_id["paseo-agent-prompt-before-hook"]
+    assert prompt_before["component"] == "paseo"
+    assert prompt_before["repo"] == "frdminc/paseo"
+    assert prompt_before["branch"] == "feat/agent-prompt-before-hook"
+    assert prompt_before["expected_head"] == "62920434afff032e540454d8c96bb185daa0d0de"
+    assert prompt_before["targets"] == ["desktop-build-12"]
+    assert prompt_before["status"] == "carried"
+    assert prompt_before["upstream"] == "https://github.com/getpaseo/paseo/discussions/7201"
+    assert prompt_before["trial_required"] is False
     disable_updates = by_id["desktop-disable-app-updates"]
     assert disable_updates["component"] == "paseo"
     assert disable_updates["repo"] == "frdminc/paseo"
@@ -260,33 +269,47 @@ def test_shipped_registry_is_valid():
     assert "local_path" not in by_id["paseo-about-fork-marker"]
     assert by_id["paseo-about-fork-marker"]["repo"] == "frdminc/paseo"
     assert "local only" not in by_id["paseo-about-fork-marker"]["notes"]
-    sharp = by_id["worktree-setup-sharp-global-libvips"]
-    assert sharp["commit"] == "b21068d965e144963e54ac9ab617c4e504887a2a" and sharp["targets"] == ["desktop-build-2"]
-    assert sharp["status"] == "landed:2" and sharp["trial_required"] is False
-    elic = by_id["plugin-acp-elicitation-forms"]
-    assert "hold" not in elic and elic["trial_required"] is False and elic["local_path"].startswith("/") and "repo" not in elic
-    assert by_id["paseo-bump-wrangler-sharp-0-35"]["status"] == "dropped"
-    # 2026-11-22: every Pi entry is the whole stack branch at one pinned head
-    for pid in ("paseo-pi-permission-selected-action", "paseo-pi-ask-user-question-scope"):
-        assert by_id[pid]["branch"] == "trial/pi-8326-6643-on-fork2"
-        assert by_id[pid]["expected_head"] == "43d4fa9584f7ca5ca9bf3e69fffbd61c98c69cb4"
-        assert "b720fd6b6773b3036c59dd54a2efa89436a24f76" in by_id[pid]["notes"]
-    assert "hold" not in by_id["paseo-shift-drag-copy"] and by_id["paseo-shift-drag-copy"]["trial_required"] is False
-    assert by_id["paseo-android-fork-release"]["status"] == "landed:2"
-    assert "fork-android-v0.17.3-r2" in by_id["paseo-android-fork-release"]["notes"]
     for pid in (
         "paseo-workspace-id-search",
-        "desktop-app-dist-precompress",
         "paseo-sidebar-nav-divider",
         "worktree-setup-sharp-global-libvips",
-        "paseo-about-fork-marker",
         "paseo-shift-drag-copy",
-        "paseo-sync-sidebar-order",
-        "paseo-pi-permission-selected-action",
         "paseo-pi-ask-user-question-scope",
-        "plugin-acp-elicitation-forms",
     ):
-        assert by_id[pid]["status"] == "landed:2"
+        assert by_id[pid]["targets"] == ["desktop-build-12"]
+        assert by_id[pid]["status"] == "carried"
+        assert "hold" not in by_id[pid]
+    assert by_id["worktree-setup-sharp-global-libvips"]["commit"] == "b21068d965e144963e54ac9ab617c4e504887a2a"
+    sharp_windows = by_id["worktree-setup-sharp-windows"]
+    assert sharp_windows["status"] == "carried"
+    assert sharp_windows["targets"] == by_id["worktree-setup-sharp-global-libvips"]["targets"]
+    assert sharp_windows["order"] > by_id["worktree-setup-sharp-global-libvips"]["order"]
+    assert sharp_windows["commit"] == "ddb397eb92b725d5dbf504290458cf99fc656df2"
+    shift_base = by_id["paseo-shift-drag-copy-base"]
+    shift_followups = by_id["paseo-shift-drag-copy"]
+    assert shift_base["commit"] == "1dab838eefbff68959bddb1665cfefd99e23d296"
+    assert shift_base["status"] == "carried"
+    assert shift_base["targets"] == shift_followups["targets"]
+    assert shift_base["order"] < shift_followups["order"]
+    assert shift_followups["expected_head"] == "637d432a6cd9b417da943e472de6454e3ef28db1"
+    assert shift_followups["exclude"] == ["2085870963f8de732d7233ad0b42034b18d9142e"]
+    ask = by_id["paseo-pi-ask-user-question-scope"]
+    assert ask["branch"] == "fix/pi-ask-question-scope-6640"
+    assert ask["expected_head"] == "d565c67bc5bbada240f043fd3391a776a083dba8"
+    permission = by_id["paseo-pi-permission-selected-action"]
+    assert permission["targets"] == ["desktop-build-12"]
+    assert permission["status"] == "queued"
+    assert "https://github.com/getpaseo/paseo/issues/11813" in permission["hold"]
+    assert "43d4fa958" in permission["notes"]
+    assert not {"commit", "branch", "pr"}.intersection(permission)
+    for pid in ("desktop-app-dist-precompress", "plugin-acp-elicitation-forms"):
+        assert by_id[pid]["status"] == "upstreamed"
+    assert by_id["paseo-bump-wrangler-sharp-0-35"]["status"] == "dropped"
+    assert by_id["paseo-android-fork-release"]["status"] == "landed:2"
+    assert "fork-android-v0.17.3-r2" in by_id["paseo-android-fork-release"]["notes"]
+    assert by_id["paseo-about-fork-marker"]["status"] == "landed:2"
+    assert by_id["paseo-sync-sidebar-order"]["status"] == "landed:2"
+
 
 
 @pytest.mark.parametrize("kwargs, needle", [

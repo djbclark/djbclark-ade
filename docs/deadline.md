@@ -24,7 +24,8 @@ deadline install [--ade DIR] [--dry-run] [--backend auto|launchd|systemd|cron] [
 ```
 
 `--on-expire`: `kill` (default: SIGTERM to the process group, SIGKILL after `--grace`, default 60 s; Hermes is pinged), `notify` (owner and Hermes
-only, nothing killed), `relay` (kill, then tell the owner through native sourceless `paseo send` with inspect/steer/status gates — or the `DEADLINE_RELAY` test hook — with the name, budget, overrun and checkpoint). `reroute:RECORD`
+only, nothing killed), `relay` (kill, then queue an owner notice through Paseo with the name, budget, overrun and checkpoint).
+Tests can substitute the `DEADLINE_RELAY` hook. `reroute:RECORD`
 was retired on 2026-11-07 (slim-down E7; the dispatch shim had no `reroute`, and it was deleted 2026-11-14): `start` and `run` refuse it with exit 2 pointing at `relay`,
 whose owner re-dispatches the slice on the next rung (`model-routing` D2). A record registered with it before then is stopped, nothing is
 dispatched, and the owner and the operator are told "reroute FAILED ... nothing replaced it".
@@ -179,12 +180,14 @@ hand: two schedulers are safe (every record is under its own flock) but they dou
 2. `deadline run` reserves its name (a `starting` placeholder, left alone by the sweep for 60 s) BEFORE it starts the command, so a refused name never
    ran the command; and it only advances or finishes the record carrying its own `reg_id`, so an old `run` whose terminal name was registered again
    cannot mark the new registration done.
-3. The owner notice defaults to the native sourceless-send contract (2026-11-09, Wave 6; same gates as
-   the deleted `relay.py` shim): `paseo agent inspect` refuses pending permission/question cards and
-   non-steerable running turns; then `paseo send OWNER --prompt-file PATH --behavior steer --no-wait --json`.
-   Delivery is the JSON `.status` ∈ `{sent,completed}` only (`paseo send` exits 0 for every status). Other
-   outcomes stay pending and are retried. `DEADLINE_RELAY` stays a test hook: it names a stand-in program run as
-   `PROGRAM OWNER --message-file -`. `RELAY_SENDER_NAME` remains set for a launchd job with no Paseo id.
+3. The owner notice follows the [messaging policy](messaging-architecture.md#ordinary-messages).
+   Resolve a handed-off owner before sending. Inspect the exact recipient and require it to be unarchived,
+   with status `idle`, `running`, or `closed` and no pending permission or question card. Then send
+   `paseo send OWNER --prompt-file PATH --behavior queue --no-wait --json`.
+   A structured `queued` status confirms the daemon accepted the notice and ends submission retries.
+   `sent` and `completed` confirm delivery. Other outcomes stay pending and are retried.
+   The `DEADLINE_RELAY` test hook runs a stand-in program as `PROGRAM OWNER --message-file -`.
+   `RELAY_SENDER_NAME` is set for a launchd job with no Paseo id.
 4. A stop is confirmed only when the target is `gone` (or its pid was recycled). `unverified` (a leaderless group whose anchor exited while other
    members may still run) is never a confirmed stop: the record goes to `kill-failed`, the owner is told, nothing is rerouted. An empty group is `gone`.
 5. `deadline run` keeps enforcing after its command's leader exits: while the process group has survivors it sends SIGKILL after the grace and runs the

@@ -653,6 +653,30 @@ def _trigger_async_catalog_refresh(state_dir: Path, paseo_cli: str, paseo_env: d
         pass
 
 
+def _extract_string_items(raw: Any) -> list[str]:
+    """Normalize Paseo catalog string lists or comma-separated strings into clean string items."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, str):
+        for part in raw.split(","):
+            item = part.strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+    if isinstance(raw, (list, tuple)):
+        for elem in raw:
+            item = ""
+            if isinstance(elem, str):
+                item = elem.strip()
+            elif isinstance(elem, dict) and isinstance(elem.get("id"), str):
+                item = elem["id"].strip()
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
+
+
 def read_provider_catalog_cached(
     state_dir: Path,
     *,
@@ -719,17 +743,12 @@ def read_provider_catalog_cached(
                             model_ids.append(m)
                         elif isinstance(m, dict) and isinstance(m.get("id"), str):
                             model_ids.append(m["id"])
-                            for opt in (m.get("thinkingOptionIds") or m.get("thinkingOptions") or []):
-                                if isinstance(opt, str):
-                                    thinking.add(opt)
-                                elif isinstance(opt, dict) and isinstance(opt.get("id"), str):
-                                    thinking.add(opt["id"])
-                modes: list[str] = []
-                for mode in (row.get("modes") or row.get("availableModes") or []):
-                    if isinstance(mode, str):
-                        modes.append(mode)
-                    elif isinstance(mode, dict) and isinstance(mode.get("id"), str):
-                        modes.append(mode["id"])
+                            thinking.update(
+                                _extract_string_items(
+                                    m.get("thinkingOptionIds") or m.get("thinkingOptions")
+                                )
+                            )
+                modes = _extract_string_items(row.get("modes") or row.get("availableModes"))
                 catalogs[pid] = {
                     "models": model_ids[:40],
                     "thinking_options": sorted(thinking),

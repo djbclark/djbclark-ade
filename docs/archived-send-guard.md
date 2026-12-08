@@ -105,6 +105,9 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   full canonical lowercase UUID; any other string (an option such as `--host=...`, a prefix, trailing text) is refused as
   `enrolled owner id is malformed` without being echoed or handed to `paseo`, and `bin/ade-paseo-guard` refuses any redirect
   target that is not a full id before it edits `paseo send`'s argv.
+  The CLI shim follows redirects for ordinary sends. For explicit `steer` or `interrupt`, it refuses the
+  redirect and prints the successor ID so the caller can inspect it and reassess the control request.
+  Revival, if needed, is an explicit `bin/ade-revive` action. The shim performs no reload.
 
 ### Own archived workers (operator ruling, 2026-11-21)
 
@@ -200,6 +203,15 @@ operator-instruction wording of `decide()`, never the real id.
 other than not-found still refuses with `enrolled authority unavailable; no local fallback`, now followed by the coordination
 error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.
 
+**Claude messaging checks.** For a recognized Bash `paseo send`, give an explicit `--behavior`.
+Use `queue` for ordinary messages. The preflight rejects a control send when it cannot tie the
+recipient to the local daemon, when succession would redirect the send, or when a fresh inspect
+finds a pending card. It also checks the sender, running state and no-steer lease for `steer`.
+Claude asks for operator approval before a recognized `interrupt`, `paseo agent stop`, or Paseo MCP `cancel_agent`.
+The approval window keeps those requests pending for the operator. Apply
+[the local control policy](messaging-architecture.md#eligible-local-control) when deciding whether
+to request a steer, including the authority class and current provider capability.
+
 **Where to set the override.** The Claude hook is a PreToolUse hook: it sees the tool call (the command text), not the
 environment the command will run in, so it deliberately reads `ADE_ALLOW_ARCHIVED_SEND=<id>` (and `ADE_ALLOW_REPLACED_SEND=<id>`)
 **only as an assignment written before `paseo` in the same simple command**: `ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`
@@ -223,7 +235,7 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
 
 ## Who calls it
 
-1. `claude/hooks/archived_send_gate.py`, a Claude Code PreToolUse hook (matcher `Bash|mcp__.*send_agent_prompt`, in
+1. `claude/hooks/archived_send_gate.py`, a Claude Code PreToolUse hook (matcher `Bash|mcp__.*send_agent_prompt|mcp__paseo__cancel_agent`, in
    `agents/claude/settings.json.tmpl`, timeout 30 s). It finds a `paseo [agent] send` word pair anywhere in a simple command
    (so `timeout 30`, `env -u X`, `nohup`, `sudo`, `xargs`, `{ }`, `if` need no special case), re-parses `bash|sh|zsh -c STRING`,
    skips heredoc bodies and `echo`/`printf` text, reads the target after `--` or after the value options (`--prompt`,
@@ -232,8 +244,10 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
    `--home` daemon selector is not judged; an explicit `--host` selector IS judged fail-closed against the remote daemon (`_guard_remote`
    in `bin/ade_send_guard.py`, inspecting `Archived` on the target daemon and refusing with exit 4 when archived or unreachable unless
    explicitly allowed for an own worker or `ADE_ALLOW_ARCHIVED_SEND`). An MCP `send_agent_prompt` is always judged (a remote agent's id is unknown here, so it passes). The hook is inert until `~/.claude/hooks/archived_send_gate.py` is linked
-   (`[ -f ... ] || exit 0`) and `~/.claude/settings.json` is re-rendered from the template. A
-   `redirect` or `refuse` is **denied** with the successor named; the hook never rewrites the target. A target built by the shell
+   (`[ -f ... ] || exit 0`) and `~/.claude/settings.json` is re-rendered from the template.
+   Link `bash_habits_gate.py` and `archived_send_gate.py` from the same ADE checkout for explicit behavior checks.
+   The Bash hook reports a missing parser when it recognizes a Paseo send, while unrelated commands still run.
+   A `redirect` or `refuse` is **denied** with the successor named; the hook never rewrites the target. A target built by the shell
    (`$VAR`, a substitution, a glob) is not judged, nor a send inside a heredoc fed to a shell (`bash <<EOF`). Any error or missing module allows the call.
 2. **The `paseo` PATH shim** (ls-06, 2026-11-14): `libexec/agent-bin/paseo` (POSIX `sh`) and its helper `bin/ade-paseo-guard` (python3, no
    third-party modules). The hook sees only Claude's Bash and MCP tool calls and skips heredoc bodies, so a send made from Python

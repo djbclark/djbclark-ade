@@ -1073,3 +1073,394 @@ def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(
     assert len(sent) == 2
     assert not tell.transfer_rebind(reconcile_args, client, "")["blockers"]
     assert len(sent) == 2
+
+
+def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
+    # Even when a verified repo lead exists, idle mode targets each idle non-worker directly.
+    monkeypatch.setattr(tell.ade_lead_of, "infer_repo_from_agent", lambda _row: "repo")
+    monkeypatch.setattr(tell.ade_lead_of, "resolve_repo_lead", lambda *_a, **_kw: {"verified": True, "lead": LEAD})
+    box_worker = ident(10)
+    lead_worker = ident(11)
+    parent_label_worker = ident(12)
+    parent_field_worker = ident(13)
+    herald_worker = ident(14)
+    closed_agent = ident(15)
+    perm_agent = ident(16)
+    running_agent = ident(17)
+    # Human-renamed title starting with "worker" but no worker metadata MUST NOT be skipped.
+    renamed_non_worker = ident(18)
+    # Explicitly marked LEAD sub-leads and interactive child tabs MUST NOT be skipped as workers,
+    # while hard exclusions (WORKER box, retired) still apply even if ade.interactive=1 is set.
+    sub_lead = ident(19)
+    interactive_child = ident(22)
+    interactive_worker = ident(23)
+    interactive_retired = ident(24)
+    bg_worker = ident(30)
+    internal_flag_worker = ident(31)
+    internal_label_worker = ident(32)
+    baton_worker = ident(33)
+    slice_worker = ident(34)
+    boxes_worker = ident(35)
+    placement_worker = ident(36)
+    retired_agent = ident(37)
+    non_uuid_lead_worker = ident(38)
+    coord_worker = ident(39)
+
+    monkeypatch.setattr(tell.ade_coord, "config", lambda: {
+        "identity": {"host": "h1", "server": "s1"},
+        "roles": {"r1": {"state": "active", "ownership_epoch": 1, "owner": {"host": "h1", "server": "s1", "agent": LEAD}}},
+        "assignments": {coord_worker: {"recipient_role": "r1", "ownership_epoch": 1}},
+    })
+
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(SECOND, "idle"),
+        row(renamed_non_worker, "idle", title="worker docs notes"),
+        row(sub_lead, "idle", labels={"ade.box": "LEAD", "ade.lead": LEAD, "slice": "sub-lead"}),
+        row(interactive_child, "idle", labels={"ade.interactive": "1", "paseo.parent-agent-id": LEAD}),
+        row(interactive_worker, "idle", labels={"ade.interactive": "1", "ade.box": "WORKER"}),
+        row(interactive_retired, "idle", labels={"ade.interactive": "1", "ade.retired": "1"}),
+        row(box_worker, "idle", labels={"ade.box": "WORKER"}),
+        row(boxes_worker, "idle", labels={"ade.box": "WORKERS"}),
+        row(placement_worker, "idle", labels={"ade.placement": "worker"}),
+        row(lead_worker, "idle", labels={"ade.lead": LEAD}),
+        row(non_uuid_lead_worker, "idle", labels={"ade.lead": "main"}),
+        row(parent_label_worker, "idle", labels={"paseo.parent-agent-id": LEAD}),
+        row(parent_field_worker, "idle", parentAgentId=LEAD),
+        row(herald_worker, "idle", labels={"herald.role": "summarizer"}),
+        row(bg_worker, "idle", background=True),
+        row(internal_flag_worker, "idle", internal=True),
+        row(internal_label_worker, "idle", labels={"ade.internal": "1"}),
+        row(baton_worker, "idle", labels={"baton-writer": "1"}),
+        row(slice_worker, "idle", labels={"slice": "s1"}),
+        row(retired_agent, "idle", labels={"ade.retired": "1"}),
+        row(coord_worker, "idle"),
+        row(closed_agent, "closed"),
+        row(perm_agent, "idle", pendingPermissions=[{"id": "p1"}]),
+        row(running_agent, "running"),
+    )
+
+    session = monitor(client, command=("idle", "--non-worker", "--message", "Run /loose", "--delay", "0"))
+    session.refresh()
+    plan_report = session.report("plan", 0, 0)
+    assert plan_report["mode"] == "idle"
+    targets = {entry["target"]["id"] for entry in plan_report["plan"]}
+    assert targets == {LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child}
+    assert all(entry["covered"][0]["via"] == "direct" for entry in plan_report["plan"])
+    skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in plan_report["skipped"]}
+    assert skipped_by_id[interactive_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[interactive_retired] == "retired (label ade.retired)"
+    assert skipped_by_id[box_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[boxes_worker] == "worker (label ade.box=WORKERS)"
+    assert skipped_by_id[placement_worker] == "worker (label ade.placement=worker)"
+    assert skipped_by_id[lead_worker] == "worker (ade.lead)"
+    assert skipped_by_id[non_uuid_lead_worker] == "worker (ade.lead)"
+    assert skipped_by_id[parent_label_worker] == "worker (paseo.parent-agent-id)"
+    assert skipped_by_id[parent_field_worker] == "worker (parentAgentId)"
+    assert skipped_by_id[herald_worker] == "helper (label herald.role=summarizer)"
+    assert skipped_by_id[bg_worker] == "worker (background=true)"
+    assert skipped_by_id[internal_flag_worker] == "internal (internal=true)"
+    assert skipped_by_id[internal_label_worker] == "internal (label ade.internal)"
+    assert skipped_by_id[baton_worker] == "helper (label baton-writer)"
+    assert skipped_by_id[slice_worker] == "worker (label slice)"
+    assert skipped_by_id[retired_agent] == "retired (label ade.retired)"
+    assert skipped_by_id[coord_worker] == "worker (coordination assignment)"
+    assert skipped_by_id[closed_agent] == "status=closed"
+    assert skipped_by_id[perm_agent] == "pending_permissions"
+    assert skipped_by_id[running_agent] == "status=running"
+
+    # The default and explicit --include-workers select the same real workers.
+    for flags in ((), ("--include-workers",)):
+        include = monitor(client, command=("idle", *flags, "--message", "Run /loose", "--delay", "0"))
+        include.refresh()
+        report = include.report("plan", 0, 0)
+        assert {entry["target"]["id"] for entry in report["plan"]} == {
+            LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child, interactive_worker,
+            box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
+            parent_label_worker, parent_field_worker, bg_worker, slice_worker, coord_worker,
+        }
+        assert all(entry["covered"][0]["via"] == "direct" for entry in report["plan"])
+
+
+def test_idle_mode_staggers_toctou_and_acks_after_archive(monkeypatch, tmp_path, capsys):
+    third = ident(20)
+    busy_at_start = ident(21)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(SECOND, "idle"),
+        row(third, "idle"),
+        row(busy_at_start, "running"),
+    )
+    sleep_calls = []
+    sent = []
+
+    class StaggerClock(Clock):
+        def sleep(self, delay):
+            sleep_calls.append(delay)
+            super().sleep(delay)
+            # Simulate SECOND becoming busy during the stagger sleep before its fresh inspect.
+            if delay == 1.5 and len(sent) == 1:
+                client.agents[SECOND]["status"] = "running"
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append((target, prompt))
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": f"Done\n{ack_line}"}]
+        # Simulate LEAD completing /loose finish_archive and disappearing from live agents before next poll.
+        if target == LEAD:
+            client.agents[LEAD]["status"] = "closed"
+            client.agents[LEAD]["archivedAt"] = "2026-12-07T13:45:00Z"
+        # Simulate busy_at_start finishing later; idle mode must NOT pull it in mid-run.
+        client.agents[busy_at_start]["status"] = "idle"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    clock = StaggerClock()
+    args = tell.parse_args(["idle", "Per operator request: run /loose", "--interval", "30",
+                            "--poll-seconds", "1", "--delay", "1.5", "--json"])
+    session = tell.Monitor(args, client, CALLER, clock=clock, sleep=clock.sleep)
+    assert perform(session, tmp_path) == 0
+
+    sent_targets = [target for target, _prompt in sent]
+    assert sent_targets == [LEAD, third]
+    assert 1.5 in sleep_calls
+    for _target, prompt in sent:
+        assert "in your final response (do not send a separate paseo send callback)" in prompt
+        assert "Covered local agents" not in prompt
+
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["kind"] == "complete"
+    assert report["mode"] == "idle"
+    assert set(report["acknowledged"]) == {LEAD, third}
+    assert report["pending"] == []
+    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
+    assert SECOND in skipped_by_id
+    assert skipped_by_id[SECOND]["agent"]["status"] == "running"
+    assert busy_at_start in skipped_by_id
+
+
+def test_idle_mode_guards_fresh_toctou_and_fail_closed(monkeypatch, tmp_path, capsys):
+    a_refuse = ident(40)
+    a_redirect = ident(41)
+    a_resumed = ident(42)
+    a_unguarded = ident(43)
+    a_perm = ident(44)
+    a_archived = ident(45)
+    a_retired = ident(46)
+    a_err = ident(47)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(a_refuse, "idle"),
+        row(a_redirect, "idle"),
+        row(a_resumed, "idle"),
+        row(a_unguarded, "idle"),
+        row(a_perm, "idle"),
+        row(a_archived, "idle"),
+        row(a_retired, "idle"),
+        row(a_err, "idle"),
+    )
+
+    decisions = {
+        a_refuse: tell.ade_send_guard.Decision(tell.ade_send_guard.REFUSE, a_refuse, "archived"),
+        a_redirect: tell.ade_send_guard.Decision(tell.ade_send_guard.REDIRECT, LEAD, "replaced"),
+        a_resumed: tell.ade_send_guard.Decision(tell.ade_send_guard.PASS, a_resumed, "owner", resumed="owner"),
+        a_unguarded: tell.ade_send_guard.Decision(
+            tell.ade_send_guard.PASS, a_unguarded, "paseo could not inspect the target: not guarded",
+        ),
+    }
+    monkeypatch.setattr(
+        tell.ade_send_guard, "guard",
+        lambda target, **kw: decisions.get(target, tell.ade_send_guard.Decision(tell.ade_send_guard.PASS, target)),
+    )
+
+    orig_inspect = client.inspect_agent
+
+    def flaky_inspect(agent, *, cli_shape=True):
+        if not cli_shape:
+            if agent == a_perm:
+                client.agents[a_perm]["pendingPermissions"] = [{"id": "late-perm"}]
+            elif agent == a_archived:
+                client.agents[a_archived]["archivedAt"] = "2026-12-07T13:50:00Z"
+            elif agent == a_retired:
+                client.agents[a_retired]["labels"] = {"ade.retired": "1"}
+            elif agent == a_err:
+                raise tell.DaemonError("inspect failed")
+        return orig_inspect(agent, cli_shape=cli_shape)
+
+    monkeypatch.setattr(client, "inspect_agent", flaky_inspect)
+
+    sent = []
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append(target)
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+    assert sent == [LEAD]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in report["skipped"]}
+    assert set(skipped_by_id) == {a_refuse, a_redirect, a_resumed, a_unguarded, a_perm, a_archived, a_retired, a_err}
+    assert "not guarded" in skipped_by_id[a_unguarded]
+    assert skipped_by_id[a_retired] == "retired (label ade.retired)"
+
+
+def test_idle_dry_run_main_no_writes_and_timeout_skips_unrelated_running(monkeypatch, tmp_path, capsys):
+    unrelated_running = ident(50)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(unrelated_running, "running"),
+    )
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: client)
+    monkeypatch.setattr(tell, "resolve_paseo_agent_id", lambda: CALLER)
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: (_ for _ in ()).throw(AssertionError("dry-run sent")))
+    state_dir = tmp_path / "no-create"
+    assert tell.main(["idle", "--dry-run", "--state-dir", str(state_dir), "--message", "Run /loose", "--json"]) == 0
+    assert not state_dir.exists()
+    plan_out = json.loads(capsys.readouterr().out)
+    assert plan_out["kind"] == "plan"
+    assert [entry["target"]["id"] for entry in plan_out["plan"]] == [LEAD]
+
+    # Timeout diagnostics in idle mode must only diagnose pending targets, never unrelated running agents.
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: "queued")
+    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 2
+    final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    diag_ids = {d["agent"]["id"] for d in final["diagnostics"]}
+    assert diag_ids == {LEAD}
+    assert unrelated_running not in client.activity_reads
+
+
+def test_idle_lead_post_archive_ack_and_run_non_worker_reconciles(monkeypatch, tmp_path, capsys):
+    # idle --lead must not crash on poll 2 when the lead archives itself after /loose.
+    client = Daemon(row(CALLER, "running"), row(LEAD, "idle"))
+    monkeypatch.setattr(tell, "agent_records", lambda *_a: {})
+    monkeypatch.setattr(tell, "verified_paseo_home", lambda *_a: tmp_path)
+    sent = []
+
+    def fake_send(_client, target, prompt, _env):
+        sent.append(target)
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        client.agents[target]["status"] = "closed"
+        client.agents[target]["archivedAt"] = "2026-12-07T13:55:00Z"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--lead", LEAD, "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+    assert sent == [LEAD]
+
+    # run --non-worker reconciles dynamic worker labels for unattempted agents.
+    dynamic_worker = ident(55)
+    client2 = Daemon(row(CALLER, "running"), row(dynamic_worker, "running"))
+    session2 = monitor(client2, command=("run", "--non-worker", "--message", "Hi"))
+    session2.refresh()
+    assert dynamic_worker in session2.required
+    client2.agents[dynamic_worker]["labels"] = {"ade.box": "WORKER"}
+    session2.refresh()
+    assert dynamic_worker not in session2.required
+    assert dynamic_worker in session2.skipped
+
+
+def test_idle_cli_arg_validation():
+    parsed = tell.parse_args(["idle", "Run /loose"])
+    assert parsed.command == "idle"
+    assert parsed.direct is True
+    assert parsed.idle_only is True
+    assert parsed.non_worker is False
+    assert parsed.delay == 3.0
+    assert parsed.message == "Run /loose"
+
+    run_parsed = tell.parse_args(["run", "--message", "hi"])
+    assert run_parsed.direct is False
+    assert run_parsed.idle_only is False
+    assert run_parsed.non_worker is False
+    assert run_parsed.delay == 0.0
+
+    for bad in (
+        ["idle"],
+        ["idle", "   "],
+        ["idle", "pos", "--message", "flag"],
+        ["idle", "Run /loose", "--delay", "-1"],
+        ["idle", "Run /loose", "--include-workers", "--non-worker"],
+        ["plan", "--quiet", "--idle-only"],
+        ["plan", "--quiet", "--direct"],
+        ["plan", "--quiet", "--non-worker"],
+        ["plan", "--quiet", "--codex-plan-mode"],
+        ["plan", "--idle-only", "--message", "hi"],
+        ["run", "--idle-only", "--message", "hi"],
+    ):
+        with pytest.raises(SystemExit):
+            tell.parse_args(bad)
+
+
+def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkeypatch, tmp_path, capsys):
+    codex_ok = ident(60)
+    codex_fail = ident(61)
+    codex_busy = ident(62)
+    claude_agent = ident(63)
+    codex_turns_busy = ident(64)
+    codex_profile = ident(65)
+    codex_worker = ident(66)
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools")
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
+    assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
+    client = Daemon(
+        row(CALLER, "running"),
+        row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_fail, "idle", provider="openai/gpt-6"),
+        row(codex_busy, "running", provider="codex"),
+        row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
+        row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_profile, "idle", provider="codex-mcp-chrome-devtools/gpt-6.2-sol"),
+        row(codex_worker, "idle", provider="codex", labels={"ade.lead": LEAD}),
+    )
+    feature_calls = []
+
+    def fake_set_feature(agent_id, feature_id, value):
+        feature_calls.append((agent_id, feature_id, value))
+        if agent_id == codex_turns_busy:
+            # Target becomes busy while set_agent_feature is in flight; post-feature recheck must skip send.
+            client.agents[codex_turns_busy]["status"] = "running"
+            return {"success": True}
+        if agent_id == codex_fail:
+            raise tell.DaemonError("unsupported feature")
+        return {"success": True}
+
+    client.set_agent_feature = fake_set_feature
+
+    def fake_send(_client, target, prompt, _env):
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--codex-plan-mode", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+
+    assert feature_calls == [
+        (codex_ok, "plan_mode", True),
+        (codex_fail, "plan_mode", True),
+        (codex_turns_busy, "plan_mode", True),
+        (codex_profile, "plan_mode", True),
+    ]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    by_target = {d["target"]: d for d in report["deliveries"]}
+    assert by_target[codex_ok]["plan_mode"] == "set"
+    assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
+    assert by_target[codex_profile]["plan_mode"] == "set"
+    assert by_target[codex_worker]["plan_mode"] == "preserved-worker-mode"
+    assert "plan_mode" not in by_target[claude_agent]
+    assert codex_busy not in by_target
+    assert codex_turns_busy not in by_target
+    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
+    assert codex_turns_busy in skipped_by_id
+    assert skipped_by_id[codex_turns_busy]["agent"]["status"] == "running"

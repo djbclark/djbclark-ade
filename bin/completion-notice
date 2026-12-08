@@ -556,12 +556,13 @@ def lead_ack(
         else:
             argv = send_argv(target, ack_msg, paseo=paseo, remote_host=remote_host) if remote_host else send_argv(target, ack_msg, paseo=paseo)
             rc, out, err = run_send(argv)
-            if rc == 0:
+            status = send_status(out)
+            if rc in (0, 5) and status in ("queued", "sent", "completed"):
                 routes.append("prompt")
                 effective_post_ack = timeout if post_ack_timeout is None else max(0.0, post_ack_timeout)
                 if effective_post_ack > 0.0:
                     post_ack_kwargs: dict[str, Any] = dict(
-                        delivery_status=send_status(out),
+                        delivery_status=status,
                         timeout=effective_post_ack,
                         wake_window=post_ack_wake_window,
                         poll_interval=post_ack_poll_interval,
@@ -602,9 +603,9 @@ def lead_ack(
 
 
 def send_argv(requester: str, message: str, *, paseo: str = "paseo", remote_host: str | None = None) -> list[str]:
-    """Argv for `paseo [--host H] send --json --no-wait -- REQUESTER MESSAGE`."""
+    """Argv for `paseo [--host H] send --json --no-wait --behavior queue -- REQUESTER MESSAGE`."""
     host_args = ["--host", remote_host] if remote_host else []
-    return [paseo, *host_args, "send", "--json", "--no-wait", "--", requester, message]
+    return [paseo, *host_args, "send", "--json", "--no-wait", "--behavior", "queue", "--", requester, message]
 
 
 def send_status(stdout: str) -> str:
@@ -798,7 +799,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     rc, out, err = run_send(argv_send)
-    if rc != 0:
+    if rc not in (0, 5):
         sys.stderr.write(err or out or f"paseo send exited {rc}\n")
         return 1
     status = send_status(out)

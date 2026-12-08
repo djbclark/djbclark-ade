@@ -23,6 +23,7 @@ Each doc carries its own summary.
 | Doc | For |
 |---|---|
 | [docs/model-routing.md](docs/model-routing.md) | which provider, model and effort for what work; numbers are dated, re-probe (`route_agent.py show`) |
+| [docs/open-weights-routing.md](docs/open-weights-routing.md) | cross-service open-weights routing guide (2026-12-06): OpenCode Go (`$15`–`$200` cap math, `open_weights` boundary), ClinePass (flat reference-pricing burn, cache-write traps), Z.ai multipliers, Venice PAYG/`e2ee`, and peer plans |
 | [docs/dynamic-model-effort.md](docs/dynamic-model-effort.md) | design (2026-11-10): measured token efficiency → route/effort policy; gates; section J (2026-12-05): a confidence-gated escalation ladder for classification jobs, thresholds from measured agreement with rulings, `needs-decision` when unsure; no live auto-route / no Jev nudge / no Pi acceptance writes (queue #24) |
 | [docs/dated-quota-overrides.md](docs/dated-quota-overrides.md) | design (2026-11-21; Argon retired/removed 2026-11-30): which agy models share a Google quota window (on Ultra 20x: one shared Gemini pool for routed Neon + Carbon, one separate Claude/GPT pool, no per-model window); operator-entered dated price/menu/floor changes in a proposed `config/dated-changes.toml` with a separate-pool guard; Claude 5.5 via agy as a relief pool (proposal); no live wiring |
 | [docs/orchestration-practices.md](docs/orchestration-practices.md) | rules every fan-out follows: briefs, report classes, messaging, the stagger rule, paper-access bug handling, hung Antigravity `ask_question` recovery (`bin/ade-unstick-ask`, 2026-11-23), and the 5a item 10 route ladder to an agent outside Paseo (`bin/ade-cloud-relay`, GitHub comment + ack, before the clipboard, 2026-12-05) |
@@ -83,7 +84,7 @@ Each doc carries its own summary.
 | [skills/self-handoff/](skills/self-handoff/SKILL.md) | whole-session acknowledged self-handoff (`bin/ade-self-session`) and tab lifecycle (2026-11-24 split): the successor (a new lead, not a worker: its own placement, not the WORKER box of `docs/workspace-layout.md`) starts top-level (`env -u PASEO_AGENT_ID -u PASEO_AGENT_CWD -u PASEO_WORKSPACE_ID paseo run …`), reuses the chain's WORKER/OTHER boxes, archives its predecessor once it answers, and tells every sibling the new id; `skills/handoff/` and `skills/hand/` are now deprecated aliases to `/paseo-handoff` |
 | [skills/ade-paseo-gui/](skills/ade-paseo-gui/SKILL.md) | Renamed from `paseo-screen` (2026-12-02, tendcf Ruling D4; plugin disabled 2026-11-13, "super-buggy"): headless Playwright against the daemon web UI `http://127.0.0.1:7263/` is the route for Paseo GUI checks; safety rules |
 | [skills/tidy/](skills/tidy/SKILL.md) | `bin/ade-tidy` (2026-11-13): one repo's agents and windows: reconnect agents with no proven contact, list workers waiting on the lead and the operator, rename windows to `LEAD\|WORKER\|OTHER <repo> (<work>)`, report misplaced tabs (Paseo cannot move an agent) and windows beyond the three boxes (section H), archive finished workers and empty or extra windows of the lead's chain; observe-only unless `--apply` |
-| [skills/tell-all-local/](skills/tell-all-local/SKILL.md) | `bin/ade-tell-all-local` routes local broadcasts through owning leads and monitors graceful quiescence with three-minute reports. |
+| [skills/tell-all-local/](skills/tell-all-local/SKILL.md) | `bin/ade-tell-all-local` routes local broadcasts through owning leads, monitors graceful quiescence with three-minute reports, and supports direct staggered `idle` broadcasts to eligible leads and workers (timeline ACK, no return-queue callbacks). |
 | [skills/rollout/](skills/rollout/SKILL.md), [docs/rollout.md](docs/rollout.md) | rolling a build out across hosts (2026-12-05): generic core (remote first, operator's Mac last, tell-all-local quiet gate per host, verify-then-next, rollback on failure) driven by the project's `.ade/rollout.toml`, validated by `bin/ade-rollout-check`; refuses to guess without it |
 | [docs/fleet-load-distribution.md](docs/fleet-load-distribution.md) | frontier-reviewed design (2026-12-06): automatic cross-host distribution of dispatched Paseo workers (`route_agent.py` + `ade-worker-run`) and `bgrun` local builds/tests across `vps-hub`, `mac`, and `bigmac` (`dann` excluded), manual `mac` ↔ `bigmac` interactive-host switch (planned `ade-fleet` CLI, `fleet-host` skill, and `load-watch` profiles), disjoint `ade.fleet.v1.*` NATS streams, and Phase-1B shared frontier ledger; no live wiring yet |
 | [skills/gh-event-streams/](skills/gh-event-streams/SKILL.md) | `bin/gh-pr-wait` (2026-11-25): wait for `github.com` PR checks, reviews, merges, or events via GitHub Event Streams (`gh event listen`, event-driven with slow safety-net re-checks, attach-then-read, safe keep-on-exit reuse relying on 24h TTL + `gh-pr-wait cleanup` with opt-in `--delete-on-exit`, and `>= 60 s` polling fallback); leads only — workers still report "CI running" and stop |
@@ -195,8 +196,8 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
 9. **All development happens in an exclusively claimed task workspace, never in a shared checkout** (operator, 2026-10-25; Paseo
    wording 2026-11-07). Every source edit, stage, commit, build, test and one-line docs or queue change, in every repo, happens in
    a linked worktree created from a recorded base: a Paseo worktree (`paseo run --new-workspace worktree …`; Paseo copies
-   `paseo.json` only, while `.worktreeinclude` is read by Claude Code and `ade_fork_controller.py`, empty for this repo) or, best, `bin/ade-new-worktree --repo djbclark-ade --name NAME` (fetches, resolves the
-   base from the remote's own HEAD (else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`), creates `~/src/djbclark-ade-NAME-wt` and claims it), or by hand
+   `paseo.json` only, while `.worktreeinclude` is read by Claude Code and `ade_fork_controller.py`, empty for this repo) or, best, `bin/ade-new-worktree --repo djbclark-ade --name NAME [--issue N [--allow-duplicate]]` (fetches, resolves the
+   base from the remote's own HEAD (else `refs/remotes/origin/HEAD`, else `origin/main`, then `origin/master`), checks for duplicate issue work when `--issue N` is passed, creates `~/src/djbclark-ade-NAME-wt` and claims it), or by hand
    (`git fetch origin`, then `git worktree add -b NAME ~/src/djbclark-ade-NAME-wt refs/remotes/origin/HEAD`, which git
    resolves itself; never type or guess `origin/main` or `origin/master`: repos differ and a stale `origin/HEAD` is
    possible, which the helper checks against the remote); push there, remove the worktree after the merge. `~/src/<repo>` is a reference and integration checkout: it
@@ -218,19 +219,19 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    one stash stack, so a pop can apply another writer's WIP (2026-11-12: two workers swapped uncommitted edits); set work
    aside with `git diff > PATCH` and `git checkout -- PATHS`, or a WIP commit on your own branch.
 
-10. **A message to another agent is sent with `paseo send --json` (the session-finder relay shim was deleted
-   2026-11-14), and not delivered until you have proof** (operator, 2026-10-25: "we always need to verify that the other agent
-   got our message otherwise we may be on a broken one-way receive-only link"; mechanics re-based on Paseo 2026-11-06). A
-   sourceless send (deadline, load-watch) is delivered when `.status` reads `sent` or `completed` (exit 0); an agent's send
-   is accepted (exit 5: Paseo queues every agent-to-agent message and reports no later delivery) and proven only by the
-   peer's `ack <your agent id>`; exit 2 is not delivered; `paseo send`'s `$?` is never read as delivery. Writing an answer
-   in your own turn does not reach a peer: a message from a peer is answered by sending to that peer, not in prose. Every
-   message that needs to be known delivered asks for the named ack (`paseo send` has no `--ack`, so write
-   `Please reply: ack <your id>` into the text and pass `--no-wait`, since a send to a busy peer can block for minutes); the first
-   message to a new peer always asks for one, to prove the return path; check your own inbox for it, re-send when none
-   arrives, and report a peer you cannot reach to the operator, never assume it read. For completion notices (operator
-   ruling 2026-11-12), proof uses dual routes: (a) prompt `ack <sender id> <msg-id>` sent only once target is `idle` (`paseo agent inspect`),
-   worker ends turn immediately after sending; (b) atomic `<done>.ack` disk artifact. Unique msg-id allows deduplication.
+10. **Queue ordinary peer messages explicitly and verify receipt.** Use
+   `paseo send --json --no-wait --behavior queue` and ask for `Please reply: ack <your id>` on first contact
+   and whenever delivery matters. Read the structured receipt. `queued` records admission. A peer's named
+   ack proves delivery. For sourceless notices, `sent` or `completed` confirms delivery at the transport.
+   Answer a peer in its own inbox. Record the original message and ACK deadline. On expiry, reconcile receipts
+   and inspect the recipient. At most one short queued reminder may refer to the original message if the
+   recipient is idle and has no pending card. Keep the original queued while the recipient is running.
+   Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
+   permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
+   and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).
+   For completion notices (operator ruling 2026-11-12), verify dual routes. Queue the prompt `ack <sender id> <msg-id>`
+   once the worker is idle, and persist the atomic `<done>.ack` disk artifact. The worker ends its turn immediately
+   after submitting its notice. The unique message ID allows deduplication.
    A local Claude Code session outside Paseo is reached with `ListAgents` + `SendMessage` (docs/orchestration-practices.md
    5a item 6, 2026-11-14). Address a lead by its current id (its takeover message, the succession ledger followed from the
    last id you knew, never its newest file, or the last `LEAD <id> took over` line of a run log it named) and send only after `paseo agent inspect <id> --json` reads
@@ -265,7 +266,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     standing permissions already cover and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
-    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet). The one exception is the central,
+    own conditions (order 2 pushes; the lead's merge of a ready PR, see the "Master is PR-only" bullet; starting or
+    restarting any agents you need — never the main Paseo daemon, [docs/orchestration-practices.md](docs/orchestration-practices.md)
+    section 5 item 13, 2026-12-07). The one exception is the central,
     non-blocking questions system of queue 67 ([docs/central-questions-plan.md](docs/central-questions-plan.md)): it is
     live only once the operator amends this order to say so, and "enrolled" means that amendment names the agent by role or repo (ids change at every launch and handoff); until
     then, `/steps`; after it, an enrolled agent's question goes there and independent work continues. Detail:
@@ -300,7 +303,10 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     verify both that its commit/branch is merged or pushed **and** that no local-only work remains in the worktree
     (staged/unstaged edits, untracked deliverables, or relevant ignored artifacts; preserve them first). Never
     archive a running agent or paid work (`~/CLAUDE.md` item 9), LEAD, a predecessor's or shared lead workspace
-    mid-self-handoff, or a standing watcher (`skills/loose` Rule 4). Detail:
+    mid-self-handoff, or a standing watcher (`skills/loose` Rule 4). If this lead or its predecessor owns
+    an archived worker that is still needed, resume it with `bin/ade-revive <WORKER_UUID> --message TEXT`
+    or direct queued `paseo send` to the full UUID. Verify its workspace and claim for the new round.
+    A worker's clean archive request archives only its agent. Detail:
     `site-private-djbclark/memory/feedback_archive_finished_yourself.md`.
 
 ## Machine context
@@ -310,7 +316,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
   `paseo provider ls --json` (docs/model-routing.md).
 - **No shims (2026-11-14).** The session-finder relay, `bin/acp-dispatch` and `tools/acp-run` were deleted in the Wave 6
   follow-up (operator: "Let's get rid of that shim"); agents launch with native `paseo run` / `bin/ade-worker-run`
-  and message with `paseo send`.
+  and queue ordinary messages with `paseo send --behavior queue`.
 - Master is **PR-only** (branch protection includes admins). Work in a worktree
   (order 9). **Merge your own PR yourself when ready; never ask the operator to post or approve a marker** (operator, 2026-12-05: "We should no longer be doing the manual approve markers ... You should automatically merge when ready."). A PR you authored whose head the owner account pushed (your `gh` is the owner) passes `adversary-marker` with no marker and needs no operator step. **Ready** = required checks green (Tests: `pytest-linux`, `context-policy`), `bin/ade-merge-ready` reads `merge_now` (includes `adversary-marker` success; no `review_bot_*` class: triage bot reviews first), and the PR body quotes the independent `adversary` sub-agent's prose verdict for the exact current head (a review of an earlier head is re-run on the new head, read-only, before merging). Then merge, unasked, with `ade-merge-ready merge-now --prs N --yes` (re-reads the bot gate on the exact head; a raw `gh pr merge` skips the gate; it runs `gh pr merge --squash --match-head-commit`). Never write a live APPROVE marker (Code review item 1: fenced examples only); the operator's marker comment is the exception, for outside or App-pushed PRs (`cursor[bot]`, Codex; or push a fresh owner commit yourself after re-reviewing the full diff) and his own review. The hook and `gh` shim that deny a live marker are backstops, not a step. Before `--delete-branch`, `gh pr list --base <head-branch>` must be empty:
   deleting a stacked PR's base closes that PR unmerged and it cannot be reopened (2026-11-12, #567). Repo: `djbclark/djbclark-ade`.

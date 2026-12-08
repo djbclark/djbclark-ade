@@ -1,0 +1,70 @@
+# ADE messaging policy
+
+Ratified 2026-12-07. This is the policy for new and changed senders. The daemon
+defaults, doorbell command and enforcement hooks are implementation work.
+
+## Transport responsibilities
+
+| Transport | Responsibility |
+|---|---|
+| NATS JetStream | Authoritative coordination, ownership and operation receipts for enrolled roles. S9 uses its isolated `ade-nats-cloud` broker. |
+| Local disk, Holepunch and GitHub | Local request and receipt files anchor ordinary unenrolled messages. Holepunch can carry ordinary messages between peers. GitHub provides the Tier 2 fallback. |
+| Paseo | Runs local turns. An explicit queued prompt wakes the recipient to work. A small set of local control requests can qualify for native steer. |
+
+Store the request and its receipt location before sending an ordinary wake
+through a sender that owns a durable inbox. Use a stable message ID so retries
+and ACKs can refer to the same request. A transport receipt records acceptance
+or delivery as reported by that transport. A named ACK records that the peer
+read the request. A handled record or artifact records completion.
+
+## Ordinary messages
+
+Use `paseo send --json --no-wait --behavior queue ID --prompt '…'` and keep
+notify-on-finish off for routine peer sends. Queue worker progress, completion
+notices, ACKs, wake-ups and recovery notices. Use the recipient's full ID and
+resolve its current session before sending. Ask for a named ACK on first contact
+and when delivery matters. Follow [orchestration practices](orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09)
+for the one idle-only reminder at an ACK deadline and the standing watcher's
+role at a 30-minute operator-facing SLA breach.
+
+A queued message stays queued while its recipient runs. An expired timer never
+promotes a message to steer. Reconcile the initial receipt before sending the
+reminder. Pending question or permission cards go to the operator inbox.
+
+## Eligible local control
+
+Use `steer` only for a local, authenticated request with one of the following
+authorities and a concrete consequence the recipient can still prevent before
+its turn ends.
+
+| Authority | Scope |
+|---|---|
+| `control` | Verified `ade.lead` lineage. A lead can direct its own worker. A worker can ask its lead to hold or retract that worker's already delivered artifact. |
+| `safety` | A credible imminent safety or integrity problem within the sender's authority. |
+| `unstick` | The approved watch/unstick flow for a verified stalled turn. |
+| `operator` | A control request directly authorized by the operator. |
+
+Inspect the exact live recipient and confirm native steer capability for its
+current provider, turn and supported Paseo version. Check ownership, no pending
+permission or question card, and no unexpired `ade.nosteer_until=<UTC>` lease.
+An external reviewer (`ade.kind=external-review`) has no steer authority.
+If any check is unavailable or fails, keep the ordinary request queued or use
+the applicable operator route. A recipient checks its next mutation against the
+control request at a safe checkpoint. The sender still needs the named ACK.
+
+Cloud, NATS, Holepunch and GitHub messages never trigger steer, including fleet
+NATS controls. Enforce authorized fleet holds at existing mutation gates such
+as rollout, claims, `ade-git-guard` and `ade-merge-ready`. Operator approval
+covers explicit interrupt or agent stop, answering pending cards,
+cross-owner resurrection, and changing trust anchors or enrollment.
+
+## Implementation order
+
+1. Explicit queue behavior and structured receipts in ADE callers.
+2. Publish this policy and update operator and agent instructions.
+3. Carry safe configurable agent-send defaults through Paseo CLI/RPC and MCP.
+   Expose the durable queue to explicit sourceless MCP sends. Add the ADE disk-first doorbell,
+   succession refusal for control-mode sends and static enforcement after the
+   policy lands.
+4. Track upstream changes and keep the fork pick until the released behavior
+   passes queue, pending-card and acknowledgment regression checks.

@@ -254,8 +254,8 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    unfinished / agent still running = wait, do not re-dispatch; missing report
    = no-report; first line `BLOCKED:` = blocked). A quota stop is paused and
    resumed by Paseo's session-guard and usage-auto-resume plugins since
-   2026-11-06. Reach a running slice with
-   `paseo send <id> --prompt "…" --behavior steer --json --no-wait` and ask for
+   2026-11-06. Queue a message to the slice with
+   `paseo send <id> --prompt "…" --behavior queue --json --no-wait` and ask for
    `ack <your id>` (standing order 10). Claude Code refuses a
    sub-agent Write to a basename starting with `report`, `summary`,
    `findings` or `analysis`: a sub-agent writer writes `draft.md` in the run

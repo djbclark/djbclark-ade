@@ -47,9 +47,11 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
 1. **Claude Code, Cursor, Pi, and any agent with
    `AskUserQuestion`:** the native arrow-key chooser (`AskUserQuestion` on
    Claude-class agents). Keep using it even if you also have something else.
-   Pi is the sole third-party TUI (2026-11-08, queue item 36); it has no
-   OpenCode-style `question` tool — use `AskUserQuestion` when present, else
-   the numbered one-at-a-time fallback in rule 4 below.
+   Pi is the sole third-party TUI (2026-11-08, queue item 36). Its chooser is
+   `ask_user_question` (the rpiv package, docs/pi-services.md), not
+   `AskUserQuestion`: follow section 2a, with `header` at most 16 characters,
+   labels at most 60, 2–4 options, and no option labelled `Other`,
+   `Type something.` or `Next`. Without that tool, use rule 4.
 2. **Hermes:** `clarify`. On Telegram that is a native card: the **question**
    in the message, and **one full-width button per choice whose label is the
    choice text** (not `1`/`2`/`3`), plus "✏️ Other (type answer)".
@@ -60,7 +62,14 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    `request_user_input` chooser when the current mode permits it. It rejects
    calls in Default mode with `request_user_input is unavailable in Default
    mode`; explain that Plan mode is required and wait for the operator to
-   switch modes. The agent cannot switch collaboration mode itself.
+   switch modes unless the Paseo `ade-codex-plan` plugin already switched
+   `plan_mode` on before `/loose` or `/steps`. While in Plan mode, finish
+   asking all `/steps` questions via `request_user_input` first; the moment
+   questions are complete and you are ready to begin implementation, call
+   `ade_codex_exit_plan_mode` (when available from the `ade-codex-plan`
+   plugin) so `plan_mode` toggles off for the next turn and Paseo starts
+   implementation in normal mode automatically. Without that tool, the agent
+   cannot switch collaboration mode itself.
    `request_user_input_async` is a different surface: an `accepted` response
    establishes submission, not a visible arrow-key picklist. Use it only when
    the client is known to display its question UI. If the operator reports no
@@ -97,10 +106,10 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
         (`docs/ref-labels.md` Part B item 1). Keep pre-card text to one short line (rule 2.5)
         and reserve `Ref:` strictly for the turn-ending closing reply.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
-     in a hung `ask_question` turn, run `bin/ade-unstick-ask` (dry-run by
-     default; `--apply` to act), which tries `paseo send --behavior steer`
-     first and only falls back to canceling the active turn
-     (`paseo agent stop`) if steer does not unstick it.
+     in a hung `ask_question` turn, verify the stall with `bin/ade-unstick-ask --check --only-agent UUID`.
+     Check [local control eligibility](../../docs/messaging-architecture.md#eligible-local-control).
+     Use `bin/ade-unstick-ask --apply --only-agent UUID` with the same verified agent only after
+     obtaining explicit operator authorization for the stop fallback.
 4. **No native chooser (no `AskUserQuestion`/`clarify` tool in the
    function list, or Antigravity under a Paseo build/host known to lack ACP
    elicitation, rule 3a; and not Grok Bot, which has rule 5):** the walk falls back
