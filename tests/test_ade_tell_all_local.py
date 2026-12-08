@@ -1407,17 +1407,23 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     codex_fail = ident(61)
     codex_busy = ident(62)
     claude_agent = ident(63)
+    codex_turns_busy = ident(64)
     client = Daemon(
         row(CALLER, "running"),
         row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
         row(codex_fail, "idle", provider="openai/gpt-6"),
         row(codex_busy, "running", provider="codex"),
         row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
+        row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
     )
     feature_calls = []
 
     def fake_set_feature(agent_id, feature_id, value):
         feature_calls.append((agent_id, feature_id, value))
+        if agent_id == codex_turns_busy:
+            # Target becomes busy while set_agent_feature is in flight; post-feature recheck must skip send.
+            client.agents[codex_turns_busy]["status"] = "running"
+            return {"success": True}
         if agent_id == codex_fail:
             raise tell.DaemonError("unsupported feature")
         return {"success": True}
@@ -1436,6 +1442,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     assert feature_calls == [
         (codex_ok, "plan_mode", True),
         (codex_fail, "plan_mode", True),
+        (codex_turns_busy, "plan_mode", True),
     ]
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     by_target = {d["target"]: d for d in report["deliveries"]}
@@ -1443,3 +1450,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
     assert "plan_mode" not in by_target[claude_agent]
     assert codex_busy not in by_target
+    assert codex_turns_busy not in by_target
+    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
+    assert codex_turns_busy in skipped_by_id
+    assert skipped_by_id[codex_turns_busy]["agent"]["status"] == "running"

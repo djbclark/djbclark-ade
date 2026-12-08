@@ -42,9 +42,13 @@ Plan mode beforehand so native `/steps` picklists (`request_user_input`) work.
    ```
    - `--codex-plan-mode` sets Paseo feature `plan_mode=true` on every eligible
      `codex`/`openai` target right after its fresh `idle`/permission/guard
-     check passes and immediately before sending, enabling native
-     `request_user_input` picklists during `/steps` (`skills/steps/SKILL.md`
-     rule 3).
+     check passes (and re-checks eligibility after the feature RPC) immediately
+     before sending, enabling native `request_user_input` picklists during
+     `/steps` (`skills/steps/SKILL.md` rule 3). Note that `plan_mode=true`
+     persists on those Codex sessions until switched back; after the run,
+     inspect each delivery's `plan_mode` field in `latest.json` and retry or
+     report any target showing `plan_mode: "failed: …"` so it does not stall on
+     `/steps` in Default mode.
    - Staggers sends (`--delay 1.5` default) and verifies ACKs strictly from
      each target's final-response timeline (no return `paseo send` callbacks,
      preventing inbound queue pile-up; still detects ACKs on sessions that
@@ -54,11 +58,12 @@ Plan mode beforehand so native `/steps` picklists (`request_user_input`) work.
      `/loose` on every provider.
 
 3. **Pass 2 — Tell all leads to `/loose` their own non-worker/interactive agents.**
-   Run lead-routed `ade-tell-all-local run --codex-plan-mode` in the background
-   so every lead checks its own repo/child/remote-host/`herdr` interactive
-   agents:
+   Preview targets first (`ade-tell-all-local plan --non-worker --codex-plan-mode --message ... --json`),
+   then run lead-routed `ade-tell-all-local run --non-worker --codex-plan-mode`
+   in the background (`--non-worker` ensures any orphaned idle `WORKER` with no
+   live lead is excluded from recipient selection):
    ```bash
-   ~/src/djbclark-ade/bin/ade-tell-all-local run --codex-plan-mode --json \
+   ~/src/djbclark-ade/bin/ade-tell-all-local run --non-worker --codex-plan-mode --json \
      --message "Per operator request: send /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) to all of your idle non-worker/interactive agents that have not just completed /loose (switch any OpenAI/Codex target into Plan mode via feature plan_mode=true first; include ade.box=LEAD sub-leads, ade.interactive=1 child tabs, and remote-host or herdr interactive sessions you own; skip busy agents and WORKER/herald workers). Scope strictly to your own owned agents (do not run an unscoped global ade-tell-all-local idle), stagger sends, and use timeline-only ACKs."
    ```
 
@@ -72,7 +77,21 @@ Plan mode beforehand so native `/steps` picklists (`request_user_input`) work.
    - `herdr pane list` (read-only; never type into `herdr` panes,
      [skills/agent-surfaces/SKILL.md](../agent-surfaces/SKILL.md)).
 
-   For any live `idle` non-worker/interactive agent still missed (e.g., became
-   idle during the sweep), switch it to `plan_mode=true` if `codex`/`openai`,
-   send `/loose` with timeline-only ACK, and report full 4-field Paseo
-   designations for any remaining pending/skipped/error sessions.
+   For any live `idle` Paseo non-worker/interactive agent still missed (e.g.,
+   became idle during the sweep), switch it to `plan_mode=true` if
+   `codex`/`openai`, send `/loose` with timeline-only ACK, and check
+   `plan_mode` status. For a `herdr` terminal agent without a Paseo bridge, use
+   the documented `skills/agent-surfaces/SKILL.md` fallback routes
+   (`SendMessage` or a receiver-named reply file — do not require a Paseo
+   timeline ACK), and explicitly report any unreachable agent.
+
+5. **Pass 4 — Archive finished/unneeded workers and empty non-LEAD workspaces.**
+   Check for finished/unneeded workers and any resulting empty non-LEAD
+   workspaces and archive them strictly under
+   [skills/tidy/SKILL.md](../tidy/SKILL.md) §G safety preconditions (verify
+   completed/handled work, zero running agents, zero pending cards, zero open
+   terminals, zero active worktree claims in `ade_claims.py`, and for
+   `isolation=worktree` verify merged/clean branch with no local-only edits;
+   never archive LEAD windows, running/paid work, or standing watchers). Report
+   full 4-field Paseo designations for archived items and any remaining
+   pending/skipped/error sessions.

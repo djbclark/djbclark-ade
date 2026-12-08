@@ -1590,6 +1590,34 @@ class Monitor:
         else:
             self.groups.pop(target, None)
 
+    def _final_eligibility_check(self, target, non_worker):
+        """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
+        try:
+            decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local")
+            guard_reason = clean(decision.reason)
+            guard_unverified = (
+                bool(getattr(decision, "replaced_by", None))
+                or "not guarded" in guard_reason.lower()
+                or "state not checked here" in guard_reason.lower()
+            )
+            if (decision.action != ade_send_guard.PASS or decision.target != target
+                    or decision.resumed or guard_unverified):
+                return None, guard_reason or "send guard did not pass", None
+            info = self.client.inspect_agent(target, cli_shape=False)
+            fresh_status = info.get("status")
+            if non_worker:
+                fresh_worker = worker_reason(target, info, self.assignments)
+                if fresh_worker:
+                    return None, fresh_worker, fresh_status
+            if (agent_id(info.get("id")) != target or not local_row(info, self.server)
+                    or info.get("archivedAt") is not None or fresh_status != "idle"
+                    or info.get("pendingPermissions") != []
+                    or permissions_by_agent(self.client, self.server).get(target)):
+                return None, "fresh idle and permission check did not pass", fresh_status
+            return info, "", fresh_status
+        except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
+            return None, "Paseo or ownership data unavailable during final send check", None
+
     def deliver(self):
         for delivery in self.deliveries:
             if delivery.status != "acknowledged" and self.check_ack(delivery):
@@ -1618,48 +1646,12 @@ class Monitor:
                 continue
             if sent_in_pass > 0 and delay > 0:
                 self.sleep(delay)
-            try:
-                decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local")
-                guard_reason = clean(decision.reason)
-                guard_unverified = (
-                    bool(getattr(decision, "replaced_by", None))
-                    or "not guarded" in guard_reason.lower()
-                    or "state not checked here" in guard_reason.lower()
-                )
-                if (decision.action != ade_send_guard.PASS or decision.target != target
-                        or decision.resumed or guard_unverified):
-                    reason = guard_reason or "send guard did not pass"
-                    if idle_only:
-                        self._skip_waiting(target, waiting, reason)
-                    else:
-                        self.blocked[target] = reason
-                    continue
-                info = self.client.inspect_agent(target, cli_shape=False)
-                fresh_status = info.get("status")
-                if non_worker:
-                    fresh_worker = worker_reason(target, info, self.assignments)
-                    if fresh_worker:
-                        if idle_only:
-                            self._skip_waiting(target, waiting, fresh_worker, status_override=fresh_status)
-                        else:
-                            self.blocked[target] = fresh_worker
-                        continue
-                if (agent_id(info.get("id")) != target or not local_row(info, self.server)
-                        or info.get("archivedAt") is not None or fresh_status != "idle"
-                        or info.get("pendingPermissions") != []
-                        or permissions_by_agent(self.client, self.server).get(target)):
-                    reason = "fresh idle and permission check did not pass"
-                    if idle_only:
-                        self._skip_waiting(target, waiting, reason, status_override=fresh_status)
-                    else:
-                        self.blocked[target] = reason
-                    continue
-            except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
-                reason = "Paseo or ownership data unavailable during final send check"
+            info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
+            if info is None:
                 if idle_only:
-                    self._skip_waiting(target, waiting, reason)
+                    self._skip_waiting(target, waiting, fail_reason, status_override=fresh_status)
                 else:
-                    self.blocked[target] = reason
+                    self.blocked[target] = fail_reason
                 continue
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
@@ -1669,6 +1661,15 @@ class Monitor:
                     plan_mode_status = "set"
                 except (DaemonError, OSError, AttributeError) as exc:
                     plan_mode_status = f"failed: {clean(str(exc), 120)}"
+                # Re-verify eligibility after the feature RPC in case the target started a turn,
+                # gained a pending permission, or changed labels/ownership while waiting.
+                info2, fail_reason2, fresh_status2 = self._final_eligibility_check(target, non_worker)
+                if info2 is None:
+                    if idle_only:
+                        self._skip_waiting(target, waiting, fail_reason2, status_override=fresh_status2)
+                    else:
+                        self.blocked[target] = fail_reason2
+                    continue
             message_id = str(uuid.uuid4())
             status = queue_message(self.client, target, self.prompt(waiting, message_id), self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
