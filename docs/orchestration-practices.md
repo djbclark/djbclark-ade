@@ -82,6 +82,22 @@ Keep going through the plan. Stop for exactly four things and nothing else:
 
 **Ruling-ledger discipline:** if a question has a reversible default, pick it, act, and name the pick in the next report or commit; a choice with no safe reversible default falls under (1) or (3) as a stop (only (4) requires a broken-plan ledger entry). Commits already carry reversible rulings and irreversible choices are stops anyway, so a separate "cost if wrong" ledger line is only worth writing when a ruling is expensive either way. A wrong reversible pick costs rework a human can see and undo; a session parked on a question costs the day and buys nothing.
 
+**Authorized rebuilds and relayed rulings (operator, 2026-12-08).** When the
+authorized task requires a reversible correction to its disposable proof
+harness, make the correction and rerun the proof within the approved scope.
+Use the ordinary build and CI admission checks. Leave execution with the
+assigned writer so a relayed GO cannot start a duplicate proof.
+
+Relay GO and STOP with the operator's message or decision reference, the
+affected action, its limits, and the ruling's order. Compare the underlying
+rulings rather than their delivery order. If a delayed STOP repeats a
+restriction superseded by a newer explicit operator ruling, send the current
+ruling to the owning agent and continue within it. Keep independent holds in
+force, and ask the lead when provenance, order, or scope cannot be established.
+Ready PRs go through the existing gated merge without another operator
+approval. Release, publication, install, restart, live-boundary, and canary
+authorization follow their own rules.
+
 ## 2. Context: give each worker only what it needs
 
 1. **Always-load set:** the concurrency contract, security rules, the

@@ -143,7 +143,13 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    (only (d) requires a broken-plan ledger entry). A wrong reversible pick
    costs rework a human can see and undo; a session parked on a question costs
    the day and buys nothing
-   (see [docs/orchestration-practices.md](docs/orchestration-practices.md) section 1).
+   An authorized task covers necessary, reversible corrections and rebuilds of
+   its disposable proof harness. Follow build and CI admission. Apply the latest
+   explicit operator ruling to its stated scope and relay it to the owning
+   agent. An older STOP does not cancel a newer GO for the same work. Bring
+   unclear scope or a current blocker to the lead. Release, publication, install,
+   restart, live-boundary, and canary approvals remain separate.
+   (See [docs/orchestration-practices.md](docs/orchestration-practices.md) section 1.)
 2. **Commit AND push at opportune moments**, after each coherent unit of
    work; on a sweep, also catch artifacts outside any repo that should be
    tracked. Never push secrets or ignored local state.
@@ -318,7 +324,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
   follow-up (operator: "Let's get rid of that shim"); agents launch with native `paseo run` / `bin/ade-worker-run`
   and queue ordinary messages with `paseo send --behavior queue`.
 - Master is **PR-only** (branch protection includes admins). Work in a worktree
-  (order 9). **Merge your own PR yourself when ready; never ask the operator to post or approve a marker** (operator, 2026-12-05: "We should no longer be doing the manual approve markers ... You should automatically merge when ready."). A PR you authored whose head the owner account pushed (your `gh` is the owner) passes `adversary-marker` with no marker and needs no operator step. **Ready** = required checks green (Tests: `pytest-linux`, `context-policy`), `bin/ade-merge-ready` reads `merge_now` (includes `adversary-marker` success; no `review_bot_*` class: triage bot reviews first), and the PR body quotes the independent `adversary` sub-agent's prose verdict for the exact current head (a review of an earlier head is re-run on the new head, read-only, before merging). Then merge, unasked, with `ade-merge-ready merge-now --prs N --yes` (re-reads the bot gate on the exact head; a raw `gh pr merge` skips the gate; it runs `gh pr merge --squash --match-head-commit`). Never write a live APPROVE marker (Code review item 1: fenced examples only); the operator's marker comment is the exception, for outside or App-pushed PRs (`cursor[bot]`, Codex; or push a fresh owner commit yourself after re-reviewing the full diff) and his own review. The hook and `gh` shim that deny a live marker are backstops, not a step. Before `--delete-branch`, `gh pr list --base <head-branch>` must be empty:
+  (order 9). **Merge your own PR when ready, without asking for routine operator approval or a marker** (operator, 2026-12-05: "We should no longer be doing the manual approve markers ... You should automatically merge when ready."). A PR you authored whose head the owner account pushed (your `gh` is the owner) passes `adversary-marker` with no marker and needs no operator step. **Ready** = required checks green (Tests: `pytest-linux`, `context-policy`), `bin/ade-merge-ready` reads `merge_now` (includes `adversary-marker` success; no `review_bot_*` class: triage bot reviews first), and the PR body quotes the independent `adversary` sub-agent's prose verdict for the exact current head (a review of an earlier head is re-run on the new head, read-only, before merging). Then merge, unasked, with `ade-merge-ready merge-now --prs N --yes` (re-reads the bot gate on the exact head; a raw `gh pr merge` skips the gate; it runs `gh pr merge --squash --match-head-commit`). Never write a live APPROVE marker (Code review item 1: fenced examples only); the operator's marker comment is the exception, for outside or App-pushed PRs (`cursor[bot]`, Codex; or push a fresh owner commit yourself after re-reviewing the full diff) and his own review. The hook and `gh` shim that deny a live marker are backstops, not a step. Before `--delete-branch`, `gh pr list --base <head-branch>` must be empty:
   deleting a stacked PR's base closes that PR unmerged and it cannot be reopened (2026-11-12, #567). Repo: `djbclark/djbclark-ade`.
 - Facts carry snapshot dates; probes beat memory; update the doc when you verify
   (standing order 2). Ops-suite conventions live in `~/CLAUDE.md` / site-private.
