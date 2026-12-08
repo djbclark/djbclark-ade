@@ -108,7 +108,11 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 43
+    assert len(by_id) == 44
+    messaging = by_id["paseo-agent-message-queue-defaults"]
+    assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
+    assert messaging["status"] == "carried"
+    assert messaging["targets"] == ["desktop-build-12", "android-build-12"]
     disable_updates = by_id["desktop-disable-app-updates"]
     assert disable_updates["component"] == "paseo"
     assert disable_updates["repo"] == "frdminc/paseo"
@@ -1215,3 +1219,37 @@ def test_placeholder_with_merged_pr_link_is_a_candidate(world, tmp_path, fake_gh
     monkeypatch.setenv("FAKE_GH_JSON", json.dumps({"state": "MERGED", "mergedAt": "2026-11-20T00:00:00Z"}))
     path = registry(tmp_path, placeholder(extra='hold = "x"', upstream="https://github.com/getpaseo/paseo/pull/5"))
     assert run_main(path, "check-upstream", "--json") == 4
+
+
+@pytest.mark.parametrize("status,target,expected", [
+    ("carried", "desktop-build-12", True),
+    ("carried", "desktop-build-13", True),
+    ("carried", "desktop-build-100", True),
+    ("carried", "desktop-build-11", False),
+    ("carried", "android-build-13", True),
+    ("carried", "ios-build-13", False),
+    ("queued", "desktop-build-13", False),
+    ("queued", "desktop-build-12", True),
+    ("upstreamed", "desktop-build-13", False),
+    ("dropped", "desktop-build-13", False),
+    ("landed:12", "desktop-build-13", False),
+])
+def test_carried_target_matching(status, target, expected):
+    entry = {"status": status, "targets": ["desktop-build-14", "desktop-build-12", "android-build-12"]}
+    assert fp.target_matches(entry, target) is expected
+
+
+def test_carried_list_and_apply_share_future_selection(world, capsys):
+    reg = registry(world["tmp"],
+                   pick("carry", commit=world["single"], status="carried"),
+                   pick("queued", commit=world["f1"]),
+                   pick("held", commit=world["f1"], status="carried", extra='hold = "pending"'),
+                   pick("trial", commit=world["f1"], status="carried", extra='trial_required = true'),
+                   pick("gone", commit=world["f1"], status="upstreamed"))
+    assert run_main(reg, "list", "--target", "desktop-build-3", "--json") == 0
+    assert {e["id"] for e in json.loads(capsys.readouterr().out)["picks"]} == {"carry", "held", "trial"}
+    code, report = fp.do_apply(reg, FORKS, "desktop-build-3", world["wt"], True)
+    assert code == 0
+    assert [e["id"] for e in report["applied"]] == ["carry"]
+    assert {e["id"]: e["why"] for e in report["skipped"]} == {"held": "hold", "trial": "trial_required"}
+    assert report["start_head"] == report["head"] == sh(world["wt"], "rev-parse", "HEAD")

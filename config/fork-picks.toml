@@ -149,7 +149,7 @@ status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/12435"
 trial_required = false
 order = 50
-notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; add each new desktop/android build target while these PRs remain unmerged."
+notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; The listed desktop/android build-12 targets are starting builds; carried selection includes later builds automatically."
 
 [[pick]]
 id = "worktree-setup-sharp-global-libvips"
