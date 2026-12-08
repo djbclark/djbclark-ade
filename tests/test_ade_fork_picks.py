@@ -108,7 +108,16 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 43
+    assert len(by_id) == 44
+    prompt_before = by_id["paseo-agent-prompt-before-hook"]
+    assert prompt_before["component"] == "paseo"
+    assert prompt_before["repo"] == "frdminc/paseo"
+    assert prompt_before["branch"] == "feat/agent-prompt-before-hook"
+    assert prompt_before["expected_head"] == "62920434afff032e540454d8c96bb185daa0d0de"
+    assert prompt_before["targets"] == ["desktop-build-12"]
+    assert prompt_before["status"] == "carried"
+    assert prompt_before["upstream"] == "https://github.com/getpaseo/paseo/discussions/7201"
+    assert prompt_before["trial_required"] is False
     disable_updates = by_id["desktop-disable-app-updates"]
     assert disable_updates["component"] == "paseo"
     assert disable_updates["repo"] == "frdminc/paseo"
