@@ -7,7 +7,7 @@ of the rules it needs and links here for the reasons and sources.
 **Standing operator requirement:** every orchestration skill can dispatch to several providers. Since 2026-10-31 (Paseo is
 the only harness) every agent is a Paseo agent. Live ops launch with native `paseo run` (in process through the Agent tool
 or a Workflow; out of process with `paseo run --no-wait` in a claimed worktree), collect with `paseo wait`, and message
-with `paseo send --json`. Query `paseo provider ls --json` for the live registry. Since 2026-11-08 Pi is the sole
+with `paseo send --json --no-wait --behavior queue`. Query `paseo provider ls --json` for the live registry. Since 2026-11-08 Pi is the sole
 general-purpose third-party TUI; required monthly-plan vendor clients and the Hermes exception remain. Archived
 omp/OpenCode clients are not dispatch targets or fallbacks. `skills/fan-out` is the how-to.
 
@@ -196,12 +196,10 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    from three concurrent local pytest runs plus three dispatches): check `load-watch admit --json` before a large
    fan-out; builds and tests only through `bg` or CI, never `BG_LOAD_WAIT=0`; **one local test run at a time**; no new
    local pytest or dispatch while `load-watch admit` says hot (load per core above its 5.0 base, 50 on the 10-core Mac, since 2026-11-21; `uptime`).
-6. **Stagger sends to a working Claude agent** (PR 294, from the retired `helm` lead guide, 2026-11-06): one message
-   at a time, each gated on the target going idle (`paseo wait ID --json` reads `idle`, or `paseo agent inspect`),
-   sent in the background. Paseo replaces a Claude agent's current turn when a steer is declined (for example during
-   compaction). Use `--behavior steer` for notices that must interrupt a steerable running turn; a provider that cannot
-   steer must wait for idle — otherwise the running turn is replaced. A send that timed out waiting sent nothing: retry
-   next round.
+6. **Use the queue for routine notices.** Queue one message per logical request and track its receipt.
+   A long-running recipient may read it only after the current turn ends. When an ACK deadline expires,
+   reconcile the receipt and inspect the recipient before considering the one idle-only reminder in section 5a.
+   A timeout leaves the submission outcome unknown.
 
 ## 5. Failure handling: kill criteria in code
 
@@ -227,15 +225,9 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    edit or failed commit must never be followed by a push or a review brief
    claiming the edit landed. Match only your own changelog entry, since other
    agents may also have pending PR-number placeholders.
-5. **Never block on a job longer than about 2 minutes unless the next step
-   depends on its result (2026-11-02).** An agent sat 10+ minutes in a blocking
-   `wait` on `gh pr checks --watch` with nothing depending on it, and the
-   operator had to interrupt. **Why it is worse than idle: an agent inside a
-   long blocking wait never goes idle, so it cannot receive any peer
-   message** (Paseo queues a text for a working target until it has been quiet
-   for 2 s): it is deaf as well as silent. On 2026-11-02 the lead's messages sat queued
-   for hours behind such waits. Do other work; if there is none, end the turn with a status line (what
-   runs, where its log is, what to check next) and let the result wake you.
+5. **Run long waits in the background.** If a job can run independently, record the log path and expected
+   wake event and do other work. If no independent work remains, report the running job and end the turn
+   so queued messages can reach you. A blocking command keeps the turn active and can delay the queue for hours.
 6. **Never wait on CI** (`gh pr checks --watch`, `gh run watch`). Report
    "CI running" with the run URL and stop: the lead reads CI. For `github.com` PRs
    (since 2026-11-25, GitHub Event Streams public preview), the lead's preferred wait
@@ -254,12 +246,9 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    the finding count (`round 3: head 1a2b3c4, 2 findings`). A long serial
    loop that prints nothing looks the same as a hang to a human reading the
    pane.
-8. **A reply that cannot be delivered because its target waits on a question
-   or permission card is the operator's to unblock** (2026-11-02: a message
-   waited 184 minutes behind a card). Check `paseo agent inspect` / `paseo permit ls`
-   before sending; do not treat a busy non-steerable target or a pending card as delivered.
-   The asks / questions-please plugins are the operator's inbox. Report the message as
-   held behind a card and move on; do not retry or poll it.
+8. **Pending questions and permissions belong to the operator.** Check `paseo agent inspect` and
+   `paseo permit ls` when a receipt or acknowledgment stalls. Report a pending card as held and leave it
+   in the operator inbox. Preserve the existing receipt and continue other work.
 9. **Bulk GitHub API calls are budgeted (2026-11-14).** Any script that makes more than ~200 GitHub API calls first reads
    `gh api rate_limit`, paces itself (no more than a few concurrent calls, no `xargs -P`/thread fan-out in the thousands) and
    stops at `remaining < 500`; prefer one GraphQL query that batches many objects to one REST call each. The gate warns on
@@ -286,10 +275,12 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 12. **Recovering Antigravity sessions hung in `ask_question` (`"2 then 1"` ruling, 2026-11-23).** On Paseo builds without ACP
     `elicitationForms` (build 1), Antigravity's `ask_question` can hang indefinitely in `Status=running` with
     `PendingPermissions=[]`, blocking queued `paseo send` delivery (Paseo fork build 2+ `v0.17.3` with ACP `elicitationForms`
-    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Use `bin/ade-unstick-ask` (dry-run by default;
-    `--apply` to act), which fails closed on non-`ask_question` or unreadable logs and enforces the operator's `"2 then 1"`
-    order: send `paseo send --json --no-wait --behavior steer` first, wait `--steer-wait` seconds for progress, and only
-    re-verify and fall back to `paseo agent stop` (never `archive` or `kill`) if steer does not unstick the turn.
+    supports native `ask_question` live; see `skills/steps/SKILL.md` rule 3a). Verify the stall with
+    `bin/ade-unstick-ask --check --only-agent UUID`. A local steer must qualify under
+    [the control policy](messaging-architecture.md#eligible-local-control). Use the same verified UUID with
+    `bin/ade-unstick-ask --apply --only-agent UUID` after obtaining explicit operator authorization for the stop fallback.
+    The tool preserves the operator's `"2 then 1"` order: steer, wait `--steer-wait` seconds, recheck the stall, then stop
+    only if steer did not unblock the turn.
 13. **Standing authorization to start or restart agents (operator ruling 2026-12-07).** Agents are authorized to start or
     restart any agents they need without asking the operator first, subject to normal lifecycle rules (do not kill healthy
     paid work per item 3, and make a reasonable effort to resume an interrupted worker before relaunching per item 10).
@@ -299,42 +290,36 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 
 ## 5a. Messages between agents (AGENTS.md order 10, re-based 2026-11-09)
 
-1. Send with native `paseo send --json`. Shape: positional agent id (or unique shortId prefix — never a title)
-   plus `--prompt '…'` or `--prompt-file PATH` (not `--agent` / `--text`). Examples:
-   `paseo send --json --no-wait <id> --prompt '…'`, or `paseo send --json --no-wait -- <id> '…'` (positional message; **never** put `--` before `--prompt`, because `--` ends option parsing and sends the literal string `"--prompt"` as the message).
-   For owner / deadline / load-watch notices that must interrupt a steerable turn, add `--behavior steer`.
-2. **What counts as delivered**: a sourceless send (deadline, load-watch: no `$PASEO_AGENT_ID`) is delivered when
-   JSON `.status` is `sent` or `completed` only. An agent's send is **accepted** when Paseo queues it: agent-to-agent
-   messages report no later delivery, so only the peer's `ack <your id>` proves it. Treat any other `.status` (and a
-   pending card / non-steerable busy target from `paseo agent inspect`) as not delivered. `paseo send`'s own `$?` is
-   never read as delivery (it exits 0 for every status).
-   - **Deadline-bound peer handoffs (2026-11-29 incident):** a plain `paseo send --json --no-wait` to a running peer
-     queues until that peer's current turn ends, which can outlast an operator ACK deadline. Whenever a peer handoff
-     carries an ACK deadline, record the original send time and correlation token, distinguish `queued` from
-     `acknowledged`, and if the ACK goes overdue inspect the recipient first (`paseo agent inspect`): send **one**
-     short `--behavior steer` reminder pointing at the already-queued handoff only if the recipient is still
-     `running` (or a plain send if `idle`) — never duplicate the full handoff or restart the session.
-3. Ask for the named ack whenever delivery matters: put `Please reply: ack <your id>` in the text and pass
-   `--no-wait` (without it a send to a busy peer blocked over nine minutes, 2026-11-08). Always ask on first contact;
-   read your own inbox for it; re-send when none arrives; report a peer you cannot reach to the operator.
-4. A reply written in your own turn reaches nobody: answer a peer by sending to it. A slice's channel back is its
-   report file; a mid-run nudge is `paseo send --json --no-wait <id> --prompt '…'` (plus the ack ask), not a launcher
-   subcommand.
+1. Send routine messages with `paseo send --json --no-wait --behavior queue ID --prompt '…'`.
+   With positional text, use `paseo send --json --no-wait --behavior queue -- ID '…'`.
+   Resolve the current recipient before sending. Local control uses the eligibility checks in
+   [the messaging policy](messaging-architecture.md).
+2. **What counts as delivered.** `queued` confirms admission. For a sourceless notice, `sent` or
+   `completed` confirms transport delivery. For peer work, the named acknowledgment proves that the
+   recipient read the message. At the ACK deadline, reconcile the original receipt and inspect the peer.
+   Send at most one short, idle-only queued reminder referring to the original message ID, after verifying
+   the recipient is unarchived and has no pending card. Leave the original queued while it is running.
+   Hold for pending cards or unreadable state. Route a 30-minute operator-facing SLA breach to the standing
+   watcher with a `WAITING: peer-ack …` line and its bound. The watcher evaluates paging the operator.
+3. Ask for a named acknowledgment on first contact and whenever delivery matters. Use
+   `Please reply: ack <your id>` and include the original message ID when correlating a reply.
+   Check your inbox and any durable receipt before submitting a reminder.
+4. Answer peers by sending to their inbox. A worker also returns its report through the report file.
 
 5. **Push on completion (2026-11-09).** A delegated slice, once its report is finished and `.done` is touched, tells
-   its requester with `paseo send --json --no-wait` (never relay): two lines, `done: <title>, <PR URL>` (or
+   its requester with `paseo send --json --no-wait --behavior queue`: two lines, `done: <title>, <PR URL>` (or
    `done: <title>, <status>[, <report>]`) then `Please reply: ack <its id> <msg-id>`. The dispatch footer rule 22 and
    `bin/completion-notice` hold the shape; `skills/fan-out` Collect expects it so the lead does not poll. To re-task
    a finished slice, rename its `.done` to `.done.rN` first, then send (`skills/tidy` never archives past a `.done.r*`).
-   **Dual-route completion proof (operator ruling 2026-11-12):** Immediate prompt replies from a requester to a completing
-   worker trigger Paseo's `sendPreparedPromptToAgent` with `replaceRunning: true`, which cancels the worker's closing turn via
+   **Dual-route completion proof (operator ruling 2026-11-12):** In the original incident an interrupting prompt reply
+   from a requester to a completing worker triggered Paseo's `sendPreparedPromptToAgent` with `replaceRunning: true`, which cancels the worker's closing turn via
    `cancelAgentRunBefore('replace') -> session.interrupt()`. On provider `antigravity`, this turn cancellation triggers a fatal
    stream interruption error (`[System Error] The stream was interrupted. Please continue the task you were working on.`)
    because the provider adapter expects `result.error === 'interrupted'` rather than Antigravity 1.5+'s message and marks the
    agent `errored` (tracked upstream in https://github.com/getpaseo/paseo/issues/9498). To eliminate in-flight turn cancellation
    while preserving AGENTS.md standing order 10's strict delivery proof, every completion notice uses BOTH routes:
    (a) **Idle-gated prompt ack:** The worker ends its turn immediately after sending its completion notice (so it transitions
-       to `idle`). The lead checks `paseo agent inspect <worker-id> --json` and sends `ack <worker-id> <msg-id>` via `paseo send`
+       to `idle`). The lead checks `paseo agent inspect <worker-id> --json` and sends `ack <worker-id> <msg-id>` via `paseo send --behavior queue`
        ONLY once the worker is `idle` (never into an active closing turn).
    (b) **Atomic disk ack:** The lead atomically writes `<done-path>.ack` next to the worker's done file (via a temporary
        file in the same directory, then atomic rename/replace).
@@ -397,14 +382,14 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    `config/fork-picks.toml` orders 73–79 `landed:7`) ships the Antigravity passive-wait delivery fix (#11339), sourceless
    non-agent message queue (`features.nonAgentMessageQueue: true`, #11169), durable agent message inbox (#11346), and
    slash-command envelope neutralization (#11496), lifting the Build 6/7 interim scheduling hold on `bigmac`. Keep the
-   idle-turn workaround only when targeting older unpatched daemons; still reserve `--behavior steer` for urgent messages
-   that must interrupt an actively working peer.
+   idle-turn workaround when targeting older unpatched daemons. Local steer requires the
+   [eligibility checks](messaging-architecture.md#eligible-local-control).
 10. **Route ladder for reaching an agent (operator decision 2026-12-05; `bin/ade-cloud-relay`).** Try the rungs in order and
     take the first that reaches the recipient; never skip to the clipboard because the recipient is not in `ListAgents`
     (2026-12-05: a message to the cloud agent that authors the `dot/*` draft PRs 1273 and 1274 as the `djbclark` login went
     onto the operator's clipboard, although both PRs and tracker #1271 were a shared channel). A lead never hands the relay to
     another lead that has the same gap.
-    (1) **Paseo agent:** `paseo send --json --no-wait <id> --prompt '…'` with a named ack (items 1-2).
+    (1) **Paseo agent:** `paseo send --json --no-wait --behavior queue <id> --prompt '…'` with a named ack (items 1-2).
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
     (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** Once S9 Phase 2 lands and
     `ade-nats-cloud` is live, for a cloud session with no Paseo id and no `ListAgents` row, send and receive item-24

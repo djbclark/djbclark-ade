@@ -99,10 +99,10 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
         (`docs/ref-labels.md` Part B item 1). Keep pre-card text to one short line (rule 2.5)
         and reserve `Ref:` strictly for the turn-ending closing reply.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
-     in a hung `ask_question` turn, run `bin/ade-unstick-ask` (dry-run by
-     default; `--apply` to act), which tries `paseo send --behavior steer`
-     first and only falls back to canceling the active turn
-     (`paseo agent stop`) if steer does not unstick it.
+     in a hung `ask_question` turn, verify the stall with `bin/ade-unstick-ask --check --only-agent UUID`.
+     Check [local control eligibility](../../docs/messaging-architecture.md#eligible-local-control).
+     Use `bin/ade-unstick-ask --apply --only-agent UUID` with the same verified agent only after
+     obtaining explicit operator authorization for the stop fallback.
 4. **No native chooser (no `AskUserQuestion`/`clarify` tool in the
    function list, or Antigravity under a Paseo build/host known to lack ACP
    elicitation, rule 3a; and not Grok Bot, which has rule 5):** the walk falls back
