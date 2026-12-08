@@ -295,7 +295,7 @@ WRAPPER_OPTION_VALUES = {
     "gstdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
     "watch": {"-n", "--interval"},
     "script": {"-t"},
-    "deadline": {"--max"},
+    "deadline": {"--budget", "--heartbeat", "--grace", "--on-expire", "--name", "--owner"},
 }
 
 

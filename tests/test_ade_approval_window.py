@@ -875,7 +875,7 @@ def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
     for command in (
         f"paseo agent stop {aid}",
         f"script -q /dev/null paseo agent stop {aid}",
-        f"deadline run --max 60 -- paseo agent stop {aid}",
+        f"deadline run --budget 1m --owner test-owner -- paseo agent stop {aid}",
         f"paseo send --prompt '|' {aid} --behavior=interrupt",
     ):
         d = verdict(W.claude_hook_request("Bash", {"command": command}))
