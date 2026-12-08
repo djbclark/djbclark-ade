@@ -348,6 +348,34 @@ The explicit pilot excludes arbitrary untracked filesystem writes; no hard
 filesystem fencing guarantee is made. Further adapters can supply independently
 verified remote retirement/census under the same evidence contract.
 
+## Planned automatic project-lead recovery
+
+The current `role recover` command is the controlled recovery primitive. The
+automatic controller is planned work. A project-lead lookup or supervisor
+alert alone provides no authority to replace an enrolled role.
+
+- Detect a verified archived or errored registered project lead. Read native
+  agent state and the authoritative role generation, owner, epoch and revision.
+  Require no pending permissions and fresh provider and quota evidence before
+  launching a candidate. Use a durable per-project recovery attempt to deduplicate
+  overlapping scans and launches, and resume that attempt after restart.
+- For an enrolled role, run the existing recovery primitive from the owner's
+  host outside the claim roots. Prefer a same-host candidate with a safe,
+  unclaimed starting cwd and no role label. Give it only recovery instructions
+  until the controller verifies the new owner, alias, claim projections,
+  checkpoint or worktree inventory, and repo-lead pointer. Preserve unprocessed
+  inbox items. Use the legacy succession path only for verified unenrolled
+  ownership.
+- Pause and surface the exact blocker on unresolved archive or wake outcomes,
+  unknown process or job state, claim conflicts, stale routing evidence, or
+  unsupported cross-host resources. Reconcile a lost acknowledgement from
+  durable attempt state before retrying. Preserve both sessions and recoverable
+  work until authority is verified.
+- Prove single ownership on a disposable boundary with an errored lead holding a
+  claim, including duplicate scans, restart mid-recovery, an owner that resumes,
+  and lost archive or transfer receipts. Then verify on an enrolled same-host
+  pilot before enabling unattended execution.
+
 ## Evidence and instrumentation
 
 `ADE_COORD_METRICS` optionally records command, real request/response byte counts,
