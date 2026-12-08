@@ -244,8 +244,10 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
    `--home` daemon selector is not judged; an explicit `--host` selector IS judged fail-closed against the remote daemon (`_guard_remote`
    in `bin/ade_send_guard.py`, inspecting `Archived` on the target daemon and refusing with exit 4 when archived or unreachable unless
    explicitly allowed for an own worker or `ADE_ALLOW_ARCHIVED_SEND`). An MCP `send_agent_prompt` is always judged (a remote agent's id is unknown here, so it passes). The hook is inert until `~/.claude/hooks/archived_send_gate.py` is linked
-   (`[ -f ... ] || exit 0`) and `~/.claude/settings.json` is re-rendered from the template. A
-   `redirect` or `refuse` is **denied** with the successor named; the hook never rewrites the target. A target built by the shell
+   (`[ -f ... ] || exit 0`) and `~/.claude/settings.json` is re-rendered from the template.
+   Link `bash_habits_gate.py` and `archived_send_gate.py` from the same ADE checkout for explicit behavior checks.
+   The Bash hook reports a missing parser when it recognizes a Paseo send, while unrelated commands still run.
+   A `redirect` or `refuse` is **denied** with the successor named; the hook never rewrites the target. A target built by the shell
    (`$VAR`, a substitution, a glob) is not judged, nor a send inside a heredoc fed to a shell (`bash <<EOF`). Any error or missing module allows the call.
 2. **The `paseo` PATH shim** (ls-06, 2026-11-14): `libexec/agent-bin/paseo` (POSIX `sh`) and its helper `bin/ade-paseo-guard` (python3, no
    third-party modules). The hook sees only Claude's Bash and MCP tool calls and skips heredoc bodies, so a send made from Python

@@ -349,9 +349,31 @@ def targets_in_command(command: str, depth: int = 0, *, controls: bool = False,
     return out
 
 
+def _wrapper_options(words: list[str], start: int, name: str) -> tuple[int, list[str]]:
+    """Consume wrapper options and their operands up to the first command word."""
+    opts: list[str] = []
+    i = start
+    value_options = WRAPPER_OPTION_VALUES.get(name, ())
+    while i < len(words):
+        opt = words[i]
+        if opt == "--":
+            return i + 1, opts
+        if not opt.startswith("-") or opt == "-":
+            break
+        opts.append(opt)
+        i += 2 if opt in value_options else 1
+    return i, opts
+
+
 def _has_shell_prefix(prefix: list[str]) -> bool:
     i = 0
     while i < len(prefix):
+        after_redirect = _after_redirect(prefix, i)
+        if after_redirect is not None:
+            if after_redirect > len(prefix):
+                return False  # The next word is the redirect destination.
+            i = after_redirect
+            continue
         word = prefix[i]
         name = Path(word).name
         if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
@@ -364,14 +386,9 @@ def _has_shell_prefix(prefix: list[str]) -> bool:
             if prefix[i:i + 1] != ["run"]:
                 return False
             i += 1
-        value_options = WRAPPER_OPTION_VALUES.get(name, ())
-        while i < len(prefix) and prefix[i].startswith("-"):
-            opt = prefix[i]
-            if opt in value_options and i + 1 == len(prefix):
-                return False
-            i += 2 if opt in value_options else 1
-            if opt == "--":
-                break
+        i, _ = _wrapper_options(prefix, i, name)
+        if i > len(prefix):
+            return False
         if name in WRAPPER_POSITIONAL:
             if i == len(prefix):
                 return False  # The next word is still the wrapper operand.
@@ -392,6 +409,18 @@ def _one(words: list[str], depth: int, *, controls: bool = False, inherited_rout
         return []
     found: list[tuple[str, str | None]] = []
     restore = restore or {}
+    if controls and depth < 3:
+        for i, word in enumerate(words):
+            if Path(word).name != "watch" or not _has_shell_prefix(words[:i]):
+                continue
+            start, opts = _wrapper_options(words, i + 1, "watch")
+            uses_exec = any(opt == "--exec" or re.fullmatch(r"-[A-Za-z]*x[A-Za-z]*", opt) for opt in opts)
+            if not uses_exec and start < len(words):
+                # Without --exec, watch joins argv with spaces and runs it through sh -c.
+                script = " ".join(words[start:]).translate(restore)
+                return targets_in_command(script, depth + 1, controls=True,
+                                          inherited_route=inherited_route or _routing_override(words[:i]))
+            break
     shell = next((i for i, w in enumerate(words) if Path(w).name in SHELLS), None)  # behind a wrapper too: timeout 30 bash -c
     if depth < 3 and shell is not None and (not controls or _has_shell_prefix(words[:shell])):
         cflag = next((i for i in range(shell + 1, len(words)) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", words[i])), None)

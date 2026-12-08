@@ -1473,9 +1473,10 @@ SEND_WRAPPERS = frozenset({
 })
 
 
-def risky_send_reason(cmd: str) -> str | None:
+def risky_send_reason(cmd: str, *, missing_paseo_parser: bool = False) -> str | None:
     """A denial reason when a `paseo [agent] send` or `ade-worker-run` command carries a double-quoted argument with a
-    backtick or `$(` (the shell would run it before the tool starts, not pass it as text)."""
+    backtick or `$(` (the shell would run it before the tool starts, not pass it as text).
+    If the Paseo behavior parser is missing, use the same scan to report the installation error on a recognized send."""
     if "send" not in cmd and "ade-worker-run" not in cmd:
         return None
     todo, seen = [_drop_heredocs(cmd)], 0
@@ -1484,7 +1485,7 @@ def risky_send_reason(cmd: str) -> str | None:
         bodies: list[str] = []
         parsed = simple_commands(todo.pop(), bodies)
         todo.extend(b for b in bodies if "send" in b or "ade-worker-run" in b)
-        reason = _send_in(parsed)
+        reason = _send_in(parsed, missing_paseo_parser=missing_paseo_parser)
         if reason:
             return reason
     return None
@@ -1517,7 +1518,7 @@ _WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
 }
 
 
-def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
+def _send_in(parsed: list[list[tuple[str, bool]]], *, missing_paseo_parser: bool = False) -> str | None:
     for words_ in parsed:
         names = [os.path.basename(w) for w, _ in words_]
         lead = 0                                        # leading `VAR=x` assignments are not the command word
@@ -1570,6 +1571,9 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                 break
         if start is None:
             continue
+        if kind == "send" and missing_paseo_parser:
+            return ("The Paseo send policy could not load archived_send_gate.py. "
+                    "Install both hooks from the same ADE checkout before using Paseo sends in Claude Bash.")
         for _w, bad in words_[start + 1:]:
             if bad:
                 if kind == "worker-run":
@@ -2332,9 +2336,12 @@ def _budget() -> float:
 def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None]:
     reason, warning = check(cmd)
     if explicit_sends and (reason is None or _rewritable(reason)):
-        from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
-
-        reason = explicit_behavior_reason(cmd) or reason
+        try:
+            from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
+        except ImportError:
+            reason = risky_send_reason(cmd, missing_paseo_parser=True) or reason
+        else:
+            reason = explicit_behavior_reason(cmd) or reason
     return reason, warning
 
 

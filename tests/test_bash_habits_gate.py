@@ -2912,4 +2912,36 @@ def test_claude_requires_an_explicit_paseo_send_behavior():
     assert denied("script -q /dev/null paseo send -- target report")
     assert denied("deadline run --budget 1m --owner test-owner -- paseo send -- target report")
     assert not denied("script -q /dev/null printf paseo send note")
+    assert denied(">paseo.log paseo send -- target report")
+    assert denied("2>&1 paseo send -- target report")
+    assert denied("watch -n 1 'paseo send -- target report'")
+    assert not denied("watch -n 1 'printf paseo send note'")
+    assert not denied("watch --exec printf paseo send note")
     assert run("paseo send -- target report", tool="Read") is None
+
+
+@pytest.mark.parametrize("use_fork", [True, False])
+def test_missing_paseo_parser_does_not_block_other_bash_commands(tmp_path, use_fork):
+    hook = shutil.copyfile(HOOK, tmp_path / HOOK.name)
+    argv = [sys.executable, "-E", str(hook)]
+    if not use_fork:
+        driver = ("import os, runpy, sys; "
+                  "hasattr(os, 'fork') and delattr(os, 'fork'); "
+                  "runpy.run_path(sys.argv.pop(1), run_name='__main__')")
+        argv = [sys.executable, "-E", "-c", driver, str(hook)]
+
+    for command, expects_deny in (
+        ("echo paseo", False),
+        ("echo paseo send target report", False),
+        ("paseo agent inspect target", False),
+        ("paseo agent send -- target report", True),
+    ):
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        result = subprocess.run(argv, input=payload, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        if expects_deny:
+            decision = json.loads(result.stdout)["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert "could not load archived_send_gate.py" in decision["permissionDecisionReason"]
+        else:
+            assert result.stdout == ""

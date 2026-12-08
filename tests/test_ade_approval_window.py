@@ -874,6 +874,9 @@ def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
     aid = "0cc175b9-c0f1-4ab6-a831-c399e2697726"
     for command in (
         f"paseo agent stop {aid}",
+        f">paseo.log paseo agent stop {aid}",
+        f"2>&1 paseo agent stop {aid}",
+        f"watch -n 1 'paseo agent stop {aid}'",
         f"script -q /dev/null paseo agent stop {aid}",
         f"deadline run --budget 1m --owner test-owner -- paseo agent stop {aid}",
         f"paseo send --prompt '|' {aid} --behavior=interrupt",

@@ -1258,7 +1258,13 @@ def test_local_steer_preserves_the_pending_card_and_lease(world):
     assert "external reviewer" in denial(run_hook(world, "Bash", command))
 
 
-@pytest.mark.parametrize("command", [f"paseo agent stop {A}", f"paseo send --behavior interrupt -- {A} hold"])
+@pytest.mark.parametrize("command", [
+    f"paseo agent stop {A}",
+    f">paseo.log paseo agent stop {A}",
+    f"2>&1 paseo agent stop {A}",
+    f"watch -n 1 'paseo agent stop {A}'",
+    f"paseo send --behavior interrupt -- {A} hold",
+])
 def test_stop_and_interrupt_ask_for_operator_approval(world, command):
     world.live(**{A: {"Archived": False, "PendingPermissions": []}})
     result = run_hook(world, "Bash", {"command": command})
