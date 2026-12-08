@@ -870,6 +870,20 @@ def test_frontier_gate_shaped_request_stays_pending():
     assert verdict(rq(name="mcp__paseo__create_agent", inp={"title": "x", "initialPrompt": "go"})).allow   # not Claude's launch tool
 
 
+def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
+    aid = "0cc175b9-c0f1-4ab6-a831-c399e2697726"
+    for command in (f"paseo agent stop {aid}", f"paseo send --prompt '|' {aid} --behavior=interrupt"):
+        d = verdict(W.claude_hook_request("Bash", {"command": command}))
+        assert not d.allow and d.rule == "gate:paseo-control"
+    d = verdict(rq(name="mcp__paseo__send_agent_prompt", inp={"agentId": aid, "activeTurnBehavior": "interrupt"}))
+    assert not d.allow and d.rule == "gate:paseo-control"
+    d = verdict(rq(name="Bash", command="ls", title=W.PASEO_CONTROL_MARKER))
+    assert not d.allow and d.rule == "gate:paseo-control"
+    assert verdict(rq(name="Bash", command=f"paseo send --behavior queue -- {aid} hi")).allow
+    assert verdict(rq(name="Bash", command=f"echo paseo agent stop {aid}")).allow
+    assert W.PASEO_CONTROL_MARKER in (REPO / "claude/hooks/archived_send_gate.py").read_text()
+
+
 def test_the_marker_is_the_text_the_frontier_gate_really_asks_with():
     gate = (REPO / "claude/hooks/frontier_agent_gate.py").read_text()
     assert all(marker in gate for marker in W.GATE_MARKERS)

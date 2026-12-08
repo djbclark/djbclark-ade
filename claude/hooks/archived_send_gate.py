@@ -18,12 +18,15 @@ Block form: stdout JSON permissionDecision "deny" and exit 0 (same as upstream_r
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 
@@ -67,7 +70,7 @@ def strip_heredocs(command: str) -> str:
     return "\n".join(out)
 
 
-def strip_comments(text: str) -> str:
+def strip_comments(text: str, protect: dict[int, str] | None = None) -> str:
     """The command as one logical line per simple command, without shell comments, and with command substitutions turned into
     separators. A `#` that starts a word outside quotes runs to the end of its line; a `#` inside a word (a URL fragment, or
     glued to the end of a `$(...)`/backtick) or a quote is text. `\\`+newline is a line continuation (removed outside quotes and
@@ -75,6 +78,7 @@ def strip_comments(text: str) -> str:
     stays. `$(` and a backtick start a command outside quotes and inside double quotes, where the quote is closed around the
     body and reopened after it (`"a $(b) c"` -> `"a " ; b ; " c"`); inside single quotes they are text (a markdown `code span`
     in a message is not a command). (shlex's own comment handling cuts at any `#`, so it is switched off.)"""
+    protect = protect or {}
     out, quote, i, n = [], None, 0, len(text)
     word_start = True  # the last thing emitted ended a word (blank, separator, newline), so a `#` here starts a comment
     # open substitutions and groups: "p" a bare `(`; "s" a `$(` outside quotes; "a" each `(` of `$((`; "u" a backtick outside quotes; "d" a `$(` and "b" a
@@ -83,27 +87,27 @@ def strip_comments(text: str) -> str:
     while i < n:
         c = text[i]
         if quote == "'":
-            out.append(c)
+            out.append(c.translate(protect))
             if c == "'":
                 quote, word_start = None, False
         elif quote == '"':
             if c == "\\" and i + 1 < n:
                 i += 1
                 if text[i] != "\n":  # a continuation vanishes; any other escaped pair stays
-                    out.append(c + text[i])
+                    out.append(c + text[i].translate(protect))
             elif (c == "$" and text.startswith("$(", i) and not text.startswith("$((", i)) or c == "`":
                 out.append('" ; ')  # close the quote around the substitution body
                 stack.append("b" if c == "`" else "d")
                 quote, word_start = None, True
                 i += c == "$"  # skip the `(`
             else:
-                out.append(c)
+                out.append(c.translate(protect))
                 if c == '"':
                     quote, word_start = None, False
         elif c == "\\" and i + 1 < n:
             i += 1
             if text[i] != "\n":  # a continuation leaves word_start as it was
-                out.append(c + text[i])
+                out.append(c + text[i].translate(protect))
                 word_start = False  # an escaped blank or separator is text: `echo a\ #x` has no comment
         elif c in "'\"":
             quote = c
@@ -256,18 +260,52 @@ class Hit(tuple):
     replaced: str | None
     host: str | None
 
-    def __new__(cls, target: str, allow: str | None, replaced: str | None = None, host: str | None = None):
+    def __new__(cls, target: str, allow: str | None, replaced: str | None = None,
+                host: str | None = None, *, behavior: str | None = None, opaque: bool = False,
+                alternate_home: bool = False, verb: str = "send"):
         self = super().__new__(cls, (target, allow))
         self.replaced = replaced
         self.host = host
+        self.behavior = behavior
+        self.opaque = opaque
+        self.alternate_home = alternate_home
+        self.verb = verb
         return self
 
 
-def targets_in_command(command: str, depth: int = 0) -> list[tuple[str, str | None]]:
+ROUTING_KEYS = {"PASEO_HOST", "PASEO_HOME", "PASEO_SOCKET", "PASEO_AGENT_ID"}
+SHELL_PASEO_PREFIXES = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "command", "exec", "env",
+                        "sudo", "doas", "nohup", "timeout", "gtimeout", "time", "xargs", "ssh", "mosh", "flock", "rtk",
+                        "nice", "gnice", "stdbuf", "gstdbuf", "unbuffer", "watch", "script", "bg", "deadline"}
+SHELL_PUNCTUATION = ";&|()<>"
+
+
+def _routing_override(words: list[str]) -> bool:
+    return any(
+        word.split("=", 1)[0] in ROUTING_KEYS
+        or word.removeprefix("--unset=") in ROUTING_KEYS
+        or word in {"-i", "--ignore-environment"}
+        or Path(word).name in {"ssh", "mosh", "sudo", "doas"}
+        for word in words
+    )
+
+
+def targets_in_command(command: str, depth: int = 0, *, controls: bool = False,
+                       inherited_route: bool = False) -> list[tuple[str, str | None]]:
     """[(target, allow)] for every `paseo [agent] send` found in a shell command line. `allow` is the value of an
     ADE_ALLOW_ARCHIVED_SEND=... assignment seen before it (the agent id the operator allowed), else None; the value of an
     ADE_ALLOW_REPLACED_SEND=... assignment is the hit's `.replaced`."""
-    text = strip_comments(strip_heredocs(command))
+    stripped = strip_heredocs(command)
+    taken = set(stripped)
+    spare = (chr(i) for i in range(0xE000, 0xF900) if chr(i) not in taken)
+    protect = {}
+    for char in SHELL_PUNCTUATION:
+        encoded = next(spare, None)
+        if encoded is None:
+            raise ValueError("cannot preserve quoted shell punctuation")
+        protect[char] = encoded
+    restore = str.maketrans({encoded: char for char, encoded in protect.items()})
+    text = strip_comments(stripped, str.maketrans(protect))
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""  # comments were removed above, with the shell's rule
@@ -277,39 +315,73 @@ def targets_in_command(command: str, depth: int = 0) -> list[tuple[str, str | No
         return []
     out: list[tuple[str, str | None]] = []
     simple: list[str] = []
+    route_opaque = inherited_route
     for tok in tokens + [";"]:
         if tok in SEPARATORS or (tok and set(tok) <= set(";&|()")):
-            out.extend(_one(simple, depth))
+            out.extend(_one(simple, depth, controls=controls, inherited_route=route_opaque, restore=restore))
+            if controls and simple and (simple[0] in {"source", "."}
+                                       or (simple[0] in {"export", "unset"} and _routing_override(simple[1:]))
+                                       or (all(re.match(r"[A-Za-z_][A-Za-z0-9_]*=", w) for w in simple)
+                                           and _routing_override(simple))):
+                route_opaque = True
             simple = []
         else:
             simple.append(tok)
     return out
 
 
-def _one(words: list[str], depth: int) -> list[tuple[str, str | None]]:
+def _has_shell_prefix(prefix: list[str]) -> bool:
+    i = 0
+    while i < len(prefix):
+        word = prefix[i]
+        name = Path(word).name
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
+            i += 1
+            continue
+        if name not in SHELL_PASEO_PREFIXES and not word.endswith(")"):
+            return False
+        if name not in {"env", "command", "exec", "nohup", "rtk"}:
+            return True  # These wrappers can have operands before the command.
+        i += 1
+        while i < len(prefix) and prefix[i].startswith("-"):
+            i += 2 if prefix[i] in {"-C", "-u", "--chdir", "--unset"} else 1
+    return True
+
+
+def _one(words: list[str], depth: int, *, controls: bool = False, inherited_route: bool = False,
+         restore: dict[int, str] | None = None) -> list[tuple[str, str | None]]:
     """One simple command. The `paseo [agent] send` pair is looked for anywhere in it, so wrappers (timeout, env -u, nohup,
     sudo, xargs, `{`, `if`, `!`) need no special case; `sh -c STRING` is parsed again."""
     if not words or Path(words[0]).name in NO_RUN:
         return []
     found: list[tuple[str, str | None]] = []
+    restore = restore or {}
     shell = next((i for i, w in enumerate(words) if Path(w).name in SHELLS), None)  # behind a wrapper too: timeout 30 bash -c
-    if depth < 3 and shell is not None:
+    if depth < 3 and shell is not None and (not controls or _has_shell_prefix(words[:shell])):
         cflag = next((i for i in range(shell + 1, len(words)) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", words[i])), None)
         if cflag is not None and cflag + 1 < len(words):  # -c, -lc, -ec ...
-            found.extend(targets_in_command(words[cflag + 1], depth + 1))
+            found.extend(targets_in_command(words[cflag + 1].translate(restore), depth + 1, controls=controls,
+                                            inherited_route=inherited_route or _routing_override(words[:shell])))
     for i, w in enumerate(words):
         if Path(w).name != "paseo":
             continue
-        kind, j, host = locate_send_host(words[i + 1:])
-        if kind == "other":
-            return found
-        if kind != "send":
+        prefix = words[:i]
+        if controls and not _has_shell_prefix(prefix):
             continue
-        target = words[i + 1 + j] if j is not None else None
-        if target:  # an override counts only as an assignment before the command, never as a word of the message
-            allow = next((x.split("=", 1)[1] for x in words[:i] if x.startswith(ALLOW_VAR + "=")), None)
-            replaced = next((x.split("=", 1)[1] for x in words[:i] if x.startswith(REPLACED_VAR + "=")), None)
-            found.append(Hit(target, allow, replaced, host))
+        invocation = parse_paseo_command(words[i + 1:])
+        kind, j, host, behavior, alternate_home = invocation
+        if kind != "send" and not (kind == "stop" and controls):
+            break
+        if alternate_home and not controls:
+            break
+        target = words[i + 1 + j].translate(restore) if j is not None else None
+        if target or (controls and kind == "send" and behavior in {"steer", "interrupt"}):
+            allow = next((x.split("=", 1)[1] for x in prefix if x.startswith(ALLOW_VAR + "=")), None)
+            replaced = next((x.split("=", 1)[1] for x in prefix if x.startswith(REPLACED_VAR + "=")), None)
+            opaque = alternate_home or inherited_route or _routing_override(prefix)
+            found.append(Hit(target or "", allow, replaced, None if host is None else host.translate(restore),
+                             behavior=behavior, opaque=opaque,
+                             alternate_home=alternate_home, verb=kind))
         break
     return found
 
@@ -348,76 +420,106 @@ def _after_redirect(args: list[str], j: int, shell: bool = True) -> int | None:
     return k + 2 if REDIRECT.fullmatch(args[k]) else None
 
 
-def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None]:
-    """(index of the agent word, whether --home was seen, optional --host value) in the arguments after `send`.
-    Value options are skipped with their values; the first word after `--` is the agent when none came before it and
-    the rest is message text."""
-    target, j, host = None, 0, None
+SEND_BEHAVIORS = {"queue", "steer", "interrupt"}
+CONTROL_ACTIONS = {"steer", "interrupt", "stop"}
+
+
+class PaseoCommand(NamedTuple):
+    kind: str
+    target_index: int | None = None
+    host: str | None = None
+    behavior: str | None = None
+    alternate_home: bool = False
+
+
+def _scan(args: list[str], shell: bool = True) -> tuple[int | None, bool, str | None, str | None]:
+    """Read the target, daemon and explicit behavior without treating option operands as flags."""
+    target, j, host, behavior, other = None, 0, None, None, False
     while j < len(args):
         a = args[j]
-        after = _after_redirect(args, j, shell)  # `paseo send A >--home=x.log`, `xargs paseo send <<< "A B"`, `paseo send 2>x A`
+        after = _after_redirect(args, j, shell)
         if after is not None:
             j = after
             continue
         if _daemon_option(a):
-            return None, True, None
+            other = True
+            j += 2 if a == "--home" else 1
+            continue
         hval, nxt = _host_option(args, j)
         if hval is not None:
             host = hval
             j = nxt
             continue
         if a == "--":
-            k = j + 1  # the shell still takes redirects after `--` (`paseo send -- 2>x A`): the first word that is none is the agent
+            k = j + 1
             while target is None and k < len(args):
                 after = _after_redirect(args, k, shell)
                 if after is None:
                     target = k
                 k = k + 1 if after is None else after
             break
+        if a == "--behavior":
+            behavior = args[j + 1] if j + 1 < len(args) else ""
+            j += 2
+            continue
+        if a.startswith("--behavior="):
+            behavior = a.split("=", 1)[1]
         if a in VALUE_FLAGS or _takes_value(a):
             j += 2
         else:
-            if (not a.startswith("-") or a == "-") and target is None:  # a lone `-` is an operand for Commander
+            if (not a.startswith("-") or a == "-") and target is None:
                 target = j
             j += 1
-    return target, False, host
+    return target, other, host, behavior
 
 
 def _target_index(args: list[str]) -> int | None:
-    """Where the agent word of `paseo send` arguments is; None when --home is present or nothing is found."""
-    target, other, _host = _scan(args)
+    target, other, _host, _behavior = _scan(args)
     return None if other else target
 
 
-def locate_send_host(args: list[str], shell: bool = True) -> tuple[str, int | None, str | None]:
-    """Classify the arguments that follow `paseo`: ("send", target_idx, host_or_None), ("other", None, None) for --home,
-    or ("none", None, None). Captures `--host` before `agent`, between `agent` and `send`, or after `send`."""
-    i, agent, host = 0, False, None
+def parse_paseo_command(args: list[str], shell: bool = True) -> PaseoCommand:
+    """Parse options around `paseo [agent] send` or `paseo agent stop`."""
+    i, agent, host, alternate = 0, False, None, False
     while i < len(args):
-        a = args[i]
-        if _daemon_option(a):
-            return "other", None, None
+        word = args[i]
+        if _daemon_option(word):
+            alternate = True
+            i += 2 if word == "--home" else 1
+            continue
         hval, nxt = _host_option(args, i)
         if hval is not None:
             host = hval
             i = nxt
             continue
-        if a == "send":
-            break
-        if a == "agent" and not agent:
+        if word in {"send", "stop"}:
+            target, other, post_host, behavior = _scan(args[i + 1:], shell)
+            return PaseoCommand(word, None if target is None else i + 1 + target,
+                                post_host if post_host is not None else host, behavior, alternate or other)
+        if word == "agent" and not agent:
             agent = True
             i += 1
-        elif a.startswith("-"):
-            i += 2 if (_takes_value(a) or a == "--format") else 1
+        elif word.startswith("-"):
+            i += 2 if (_takes_value(word) or word == "--format") else 1
         else:
-            return "none", None, None
-    else:
-        return "none", None, None
-    j, other, post_host = _scan(args[i + 1:], shell)
-    if other:
+            break
+    return PaseoCommand("none", alternate_home=alternate)
+
+
+def locate_send_host(args: list[str], shell: bool = True) -> tuple[str, int | None, str | None]:
+    invocation = parse_paseo_command(args, shell)
+    if invocation.alternate_home:
         return "other", None, None
-    eff_host = post_host if post_host is not None else host
-    return "send", None if j is None else i + 1 + j, eff_host
+    if invocation.kind == "send":
+        return invocation.kind, invocation.target_index, invocation.host
+    return "none", None, None
+
+
+def explicit_behavior_reason(command: str) -> str | None:
+    for hit in targets_in_command(command, controls=True):
+        if hit.verb == "send" and hit.behavior not in SEND_BEHAVIORS:
+            return "When calling `paseo send`, select an explicit `--behavior queue`, `steer`, or `interrupt`. Use queue for routine messages."
+    return None
 
 
 def locate_send(args: list[str], shell: bool = True) -> tuple[str, int | None]:
@@ -459,9 +561,17 @@ def backstop_targets(command: str, found: list[tuple[str, str | None]]) -> list[
 
 
 def judge(target: str, allow: str | None, backstop: bool = False, replaced: str | None = None,
-          remote_host: str | None = None) -> str | None:
+          remote_host: str | None = None, *, behavior: str | None = None, opaque: bool = False) -> str | None:
     """A denial reason, or None to allow. `backstop`: the id was only found written in a command the parser could not follow,
     so the reason says that (the command may already send to the successor, and `Re-send to X` would loop)."""
+    if behavior in CONTROL_ACTIONS:
+        if behavior != "stop" and (opaque or remote_host is not None or os.environ.get("PASEO_HOST")
+                                   or os.environ.get("ADE_PASEO_URL")):
+            return "Paseo control requires a verified local daemon. Use queue for ordinary messages."
+        if not UUID.fullmatch(target):
+            return "Paseo control requires the verified recipient's full agent UUID."
+        if behavior == "stop":
+            return None
     if not target or any(c in target for c in SHELL_BUILT):
         return None
     sys.path.insert(0, str(BIN))
@@ -478,7 +588,11 @@ def judge(target: str, allow: str | None, backstop: bool = False, replaced: str 
         ("PASEO_PASSWORD", os.environ.get("PASEO_PASSWORD")),
     ) if v}
     d = guard.guard(target, env=env, source="hook-precheck", remote_host=remote_host)
+    if d.action == guard.REDIRECT and behavior in CONTROL_ACTIONS:
+        return f"{d.reason}. Recheck the successor before any control request. See bin/ade-revive."
     if d.action not in (guard.REDIRECT, guard.REFUSE):
+        if behavior in {"steer", "interrupt"}:
+            return check_control_target(guard, env, target, behavior)
         return None
     me = (os.environ.get("PASEO_AGENT_ID") or "").strip()
     if backstop and d.action == guard.REDIRECT and d.target == me:
@@ -499,6 +613,42 @@ def judge(target: str, allow: str | None, backstop: bool = False, replaced: str 
     return f"Blocked by archived_send_gate: {d.reason}."
 
 
+def check_control_target(guard, env: dict, target: str, behavior: str) -> str | None:
+    try:
+        inspect = guard.paseo_inspect(env=env)
+        recipient = inspect(target)
+        if recipient.get("Id") != target or recipient.get("Archived") is not False:
+            return "Paseo control requires an unarchived local recipient."
+        if recipient.get("PendingPermissions") != []:
+            return "The Paseo recipient has a pending card or unavailable permission state."
+        if behavior != "steer":
+            return None
+        sender_id = env.get(guard.SENDER_ENV, "")
+        sender = inspect(sender_id) if UUID.fullmatch(sender_id) else {}
+        if sender.get("Id") != sender_id or sender.get("Archived") is not False:
+            return "A Paseo steer requires a verified local agent sender."
+        sender_labels = sender.get("Labels")
+        recipient_labels = recipient.get("Labels")
+        if not isinstance(sender_labels, dict) or not isinstance(recipient_labels, dict):
+            return "Paseo steer requires verified sender and recipient labels. Use queue."
+        if sender_labels.get("ade.kind") == "external-review":
+            return "An external reviewer cannot steer a Paseo recipient."
+        if recipient.get("Status") != "running":
+            return "Paseo steer requires a running turn. Use queue for routine messages."
+        lease = recipient_labels.get("ade.nosteer_until")
+        if lease is not None:
+            expires = datetime.fromisoformat(lease.replace("Z", "+00:00"))
+            if expires.tzinfo is None or expires > datetime.now(timezone.utc):
+                return "The recipient's no-steer lease is active or unverified. Use queue."
+    except (OSError, LookupError, AttributeError, TypeError, ValueError, subprocess.SubprocessError):
+        return "Paseo control eligibility could not be verified. Use queue for ordinary messages."
+    return None
+
+
+def ask_control() -> None:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                             "permissionDecisionReason": "Paseo local control: explicit operator approval is required for stop or interrupt."}}))
+
 def main() -> int:
     try:
         event = json.load(sys.stdin)
@@ -506,19 +656,39 @@ def main() -> int:
         found: list[tuple[str, str | None]] = []
         extra: list[tuple[str, str | None]] = []  # ids the backstop picked out of text the parser could not follow
         if tool == "Bash" and isinstance(tin.get("command"), str):
-            found = targets_in_command(tin["command"])
+            found = targets_in_command(tin["command"], controls=True)
             try:
                 extra = backstop_targets(tin["command"], found)
             except Exception as exc:  # noqa: BLE001 - a backstop bug must not un-judge a send the parser found
                 print(f"archived_send_gate: backstop {type(exc).__name__}: {exc}", file=sys.stderr)
         elif tool.startswith("mcp__") and tool.endswith("send_agent_prompt"):
             ident = next((tin[k] for k in MCP_ID_KEYS if isinstance(tin.get(k), str)), "")
-            found = [(ident, None)] if ident else []  # another host's agent id is unknown here: decide() passes it
+            behavior = tin.get("activeTurnBehavior")
+            found = [Hit(ident, None, behavior=behavior if isinstance(behavior, str) else None,
+                         opaque=(not tool.startswith("mcp__paseo__")
+                                 or any(tin.get(key) is not None for key in ("serverId", "server_id"))))] if ident else []
+        needs_approval = False
         for hit, back in [(h, False) for h in found] + [(h, True) for h in extra]:
-            reason = judge(hit[0], hit[1], back, getattr(hit, "replaced", None), getattr(hit, "host", None))
+            behavior = getattr(hit, "behavior", None)
+            if getattr(hit, "verb", "send") == "stop":
+                behavior = "stop"
+            args = (hit[0], hit[1], back, getattr(hit, "replaced", None), getattr(hit, "host", None))
+            if behavior in CONTROL_ACTIONS:
+                try:
+                    reason = judge(*args, behavior=behavior, opaque=getattr(hit, "opaque", False))
+                except Exception as exc:  # noqa: BLE001 - an unverified control must never pass after a probe failure
+                    print(f"archived_send_gate: control check {type(exc).__name__}", file=sys.stderr)
+                    reason = "Paseo control eligibility could not be verified. Use queue for ordinary messages."
+            elif getattr(hit, "alternate_home", False):
+                continue
+            else:
+                reason = judge(*args)
             if reason:
                 deny(reason)
                 return 0
+            needs_approval |= behavior in {"interrupt", "stop"}
+        if needs_approval:
+            ask_control()
     except Exception as exc:  # noqa: BLE001 - a guard must never block on its own bug
         print(f"archived_send_gate: {type(exc).__name__}: {exc}", file=sys.stderr)
     return 0

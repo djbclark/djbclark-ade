@@ -1288,46 +1288,46 @@ def test_gs02_backtick_or_dollar_paren_in_a_double_quoted_send_argument_is_denie
 
 
 @pytest.mark.parametrize("command", [
-    "paseo send ab 'see `foo` call'",
-    "paseo send ab 'x $(date)'",
-    'paseo send ab "plain text, no substitution"',
-    'paseo send ab "$LEAD"',
-    'paseo send ab "price is \\$5 and \\`quoted\\`"',
-    'paseo send ab "\\$(not run)"',
-    'paseo send ab "it\'s fine"',
-    'echo "`date`"; paseo send ab ok',
+    "paseo send --behavior queue ab 'see `foo` call'",
+    "paseo send --behavior queue ab 'x $(date)'",
+    'paseo send --behavior queue ab "plain text, no substitution"',
+    'paseo send --behavior queue ab "$LEAD"',
+    'paseo send --behavior queue ab "price is \\$5 and \\`quoted\\`"',
+    'paseo send --behavior queue ab "\\$(not run)"',
+    'paseo send --behavior queue ab "it\'s fine"',
+    'echo "`date`"; paseo send --behavior queue ab ok',
     'echo "paseo send `x`"',
     'git commit -m "paseo send `x`"',
     'rg "paseo send `x`" docs',
-    "paseo send ab --prompt-file /tmp/m.txt",
-    'paseo send ab "retry in $((n*2)) s"',                       # arithmetic runs no command
-    'paseo send ab "$(( (a+(b)) * 2 ))"',
+    "paseo send --behavior queue ab --prompt-file /tmp/m.txt",
+    'paseo send --behavior queue ab "retry in $((n*2)) s"',                       # arithmetic runs no command
+    'paseo send --behavior queue ab "$(( (a+(b)) * 2 ))"',
     'echo paseo send "$(date)"',                                  # only prints text
     'printf "%s\\n" paseo send "`x`"',
-    'paseo send ${LEAD} ok; echo "`date`"',
-    'r=$(paseo send --json ab ok); echo "`date`"',
+    'paseo send --behavior queue ${LEAD} ok; echo "`date`"',
+    'r=$(paseo send --behavior queue --json ab ok); echo "`date`"',
     'echo $(echo send "`x`")',
-    '(paseo send ab ok)',
+    '(paseo send --behavior queue ab ok)',
     'paseo agent inspect "$(cat /tmp/id)" --json',
     'paseo run "`x`" --name a',
-    "cat > /tmp/m.txt <<'EOF'\nsee `foo` and $(bar)\nEOF\npaseo send ab --prompt-file /tmp/m.txt",
+    "cat > /tmp/m.txt <<'EOF'\nsee `foo` and $(bar)\nEOF\npaseo send --behavior queue ab --prompt-file /tmp/m.txt",
     "# paseo send ab \"`x`\"\necho ok",
     'echo "unterminated paseo send ab "`x`',
     'paseo run --name send "`x`"',                  # `send` appears, but the verb is `run`
-    'X="$(date)" paseo send ab ok',                  # before the verb: not an argument of the send
+    'X="$(date)" paseo send --behavior queue ab ok',                  # before the verb: not an argument of the send
     "cat <<'EOF'\npaseo send ab \"`x`\"\nEOF",        # a heredoc body is data
-    'paseo send ab ok; echo "`date`"',               # the substitution belongs to the next command
-    'paseo send ab ok && echo "$(date)"',
-    'paseo send ab ok | cat "`x`"',
-    '(paseo send ab ok) ; echo "`x`"',
+    'paseo send --behavior queue ab ok; echo "`date`"',               # the substitution belongs to the next command
+    'paseo send --behavior queue ab ok && echo "$(date)"',
+    'paseo send --behavior queue ab ok | cat "`x`"',
+    '(paseo send --behavior queue ab ok) ; echo "`x`"',
     'ls paseo send "$(date)"',                      # Codex P2 r4575540749: `paseo` is data for `ls`, not the command word
     "printf '%s\\n' paseo send \"$(date)\"",
     'rg -e relay.py "$(printf pattern)" docs',
     'cmd paseo send "`x`"',
     'A=1 ls paseo send "`x`"',
-    'echo {a,b} "`x`"; paseo send ab ok',           # a brace word is not a group
+    'echo {a,b} "`x`"; paseo send --behavior queue ab ok',           # a brace word is not a group
     'echo x) paseo send "`y`"',                     # gs-03: `echo` is not a sender, whatever follows
-    'f) paseo send ab ok',                          # a case-arm pattern word, nothing to run
+    'f) paseo send --behavior queue ab ok',                          # a case-arm pattern word, nothing to run
     'ssh host ls paseo "`x`"',                      # no `send` verb
     '{paseo} ls "`x`"',
 ])
@@ -2895,3 +2895,15 @@ def test_words_splits_a_glued_brace_except_in_options_and_assignments():
     assert gate.words("open{,} .") == ["open", ",}", "."]
     assert gate.words("xargs --replace={} open {}") == ["xargs", "--replace={}", "open", "}"]
     assert gate.words("A={} open x") == ["A={}", "open", "x"]
+
+
+def test_claude_requires_an_explicit_paseo_send_behavior():
+    result = run("paseo agent send -- target report")
+    assert result["permissionDecision"] == "deny"
+    assert "explicit `--behavior queue`" in result["permissionDecisionReason"]
+    assert not denied("paseo agent send --behavior queue -- target report")
+    assert not denied("paseo agent send target --prompt '' --behavior=queue")
+    assert not denied("paseo agent send --prompt '|' target --behavior=queue")
+    assert not denied("echo paseo agent send -- target report")
+    assert not denied("env ls paseo agent send -- target report")
+    assert run("paseo send -- target report", tool="Read") is None

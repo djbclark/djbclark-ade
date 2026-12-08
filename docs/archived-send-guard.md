@@ -203,6 +203,15 @@ operator-instruction wording of `decide()`, never the real id.
 other than not-found still refuses with `enrolled authority unavailable; no local fallback`, now followed by the coordination
 error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.
 
+**Claude messaging checks.** For a recognized Bash `paseo send`, give an explicit `--behavior`.
+Use `queue` for ordinary messages. The preflight rejects a control send when it cannot tie the
+recipient to the local daemon, when succession would redirect the send, or when a fresh inspect
+finds a pending card. It also checks the sender, running state and no-steer lease for `steer`.
+Claude asks for operator approval before a recognized `interrupt` or `paseo agent stop`.
+The approval window keeps those requests pending for the operator. Apply
+[the local control policy](messaging-architecture.md#eligible-local-control) when deciding whether
+to request a steer, including the authority class and current provider capability.
+
 **Where to set the override.** The Claude hook is a PreToolUse hook: it sees the tool call (the command text), not the
 environment the command will run in, so it deliberately reads `ADE_ALLOW_ARCHIVED_SEND=<id>` (and `ADE_ALLOW_REPLACED_SEND=<id>`)
 **only as an assignment written before `paseo` in the same simple command**: `ADE_ALLOW_ARCHIVED_SEND=<id> paseo send <id> ...`

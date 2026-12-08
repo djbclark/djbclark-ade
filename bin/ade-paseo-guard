@@ -64,17 +64,7 @@ def explicit_send_behavior(args: list[str]) -> str | None:
     """Read the behavior option from real Paseo argv, skipping values and positional text."""
     import archived_send_gate as gate  # noqa: PLC0415
 
-    behavior = None
-    words = iter(args)
-    for word in words:
-        if word == "--":
-            break
-        name, separator, value = word.partition("=")
-        if name == "--behavior":
-            behavior = value if separator else next(words, None)
-        elif not separator and (word in gate.VALUE_FLAGS or gate._takes_value(word)):
-            next(words, None)
-    return behavior
+    return gate.parse_paseo_command(args, shell=False).behavior
 
 
 def run(argv: list[str], env=None) -> int:

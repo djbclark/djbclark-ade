@@ -2329,15 +2329,25 @@ def _budget() -> float:
     return min(value, BUDGET_MAX) if value > 0 else BUDGET_SECONDS
 
 
-def _check_guarded(cmd: str) -> tuple[str | None, str | None]:
+def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None]:
+    reason, warning = check(cmd)
+    if explicit_sends and (reason is None or _rewritable(reason)):
+        from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
+
+        reason = explicit_behavior_reason(cmd) or reason
+    return reason, warning
+
+
+def _check_guarded(cmd: str, explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)` as `main()` ran it before the budget: an error inside the scan passes the command on (None, None)."""
     try:
-        return check(cmd)
+        return _check_shell(cmd, explicit_sends)
     except (re.error, TypeError, AttributeError, IndexError):
         return None, None
 
 
-def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | None, str | None]:
+def check_within_budget(cmd: str, deadline: float | None = None, *,
+                        explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)`, failing CLOSED when it runs past the budget: a gate killed by the hook timeout lets the command run
     unchecked (rounds 1 to 3 of PR 918 each found a quadratic scan, and `$((` x 2000 is slow on master too). `check` runs in
     a forked child that reports through a pipe; the parent waits with a timeout and kills the child. A signal timer is not
@@ -2357,7 +2367,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
         if left <= 0:
             return BUDGET_REASON.format(budget=budget), None
     if not hasattr(os, "fork"):
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     rfd = wfd = -1
     try:
         rfd, wfd = os.pipe()
@@ -2369,7 +2379,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
                     os.close(fd)
                 except OSError:
                     pass
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     if pid == 0:
         status = 1
         try:
@@ -2377,7 +2387,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(int(math.ceil(left)) + CHILD_GRACE)
             try:
-                payload = json.dumps(["ok", *check(cmd)])
+                payload = json.dumps(["ok", *_check_shell(cmd, explicit_sends)])
             except (re.error, TypeError, AttributeError, IndexError):
                 payload = json.dumps(["skip", None, None])      # main() passes the command on these, as before
             data = payload.encode()
@@ -2477,7 +2487,10 @@ def main() -> None:
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
     deadline = time.monotonic() + _budget()
-    reason, warn = check_within_budget(cmd, deadline)
+    if mode == "--claude" and data.get("tool_name") == "Bash" and "paseo" in cmd:
+        reason, warn = check_within_budget(cmd, deadline, explicit_sends=True)
+    else:
+        reason, warn = check_within_budget(cmd, deadline)
     rewritten = None
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
