@@ -363,9 +363,11 @@ alert alone provides no authority to replace an enrolled role.
   host outside the claim roots. Prefer a same-host candidate with a safe,
   unclaimed starting cwd and no role label. Give it only recovery instructions
   until the controller verifies the new owner, alias, claim projections,
-  checkpoint or worktree inventory, and repo-lead pointer. Preserve unprocessed
-  inbox items. Use the legacy succession path only for verified unenrolled
-  ownership.
+  checkpoint or worktree inventory, and repo-lead pointer. Verify current owner
+  and epoch through broker `role get` and check the successor's live repo-lead
+  lookup. `agent relationships` reports local configured edges and always
+  returns `current_owner_verified:false`. Preserve unprocessed inbox items.
+  Use the legacy succession path only for verified unenrolled ownership.
 - Pause and surface the exact blocker on unresolved archive or wake outcomes,
   unknown process or job state, claim conflicts, stale routing evidence, or
   unsupported cross-host resources. Reconcile a lost acknowledgement from
