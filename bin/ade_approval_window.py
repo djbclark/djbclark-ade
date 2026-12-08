@@ -226,7 +226,7 @@ DSCL_READ = frozenset({"read", "readall", "readpl", "readpli", "list", "search",
 SECURITY_OK = frozenset({"find-certificate", "find-identity", "show-keychain-info", "verify-cert", "error", "help",
                          "list-keychains"})
 LAUNCHCTL_RUNS = frozenset({"submit", "asuser", "bootstrap", "load", "enable", "kickstart"})
-# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at f6dd14ba, PROTECTED and
+# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at 101a4a78, PR #360, PROTECTED and
 # PROTECTED_RE, incl. the persistence paths a root process could use to outlive the window). Compared on a case-folded realpath.
 PROTECTED = (
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf", "/private/etc/pam.d", "/usr/lib/pam",

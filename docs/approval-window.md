@@ -132,8 +132,9 @@ everyday agent text and holding it would defeat the window: its body is parsed a
 ***c.*** *The sudo-ask denylist* (rule `denylist:*`), mirrored from the site helper's `PROTECTED`, `TRIPWIRE`, `ALWAYS_DENY` and
 verb lists: any string of the request (command, path, title, reason, raw ACP input; never file content or diff text) containing
 `sudoers`, `pam.d`, `sudo.conf`, `sudo-ask-grant`, `sudo-ask-granted`, `/db/sudo-ask`, `secretspec` (the
-`sudo-secretspec` broker, its policy, its test boundary), `/usr/local/libexec`, `/usr/local/sbin`, `com.apple.TCC`, `tcc.db`,
-`Library/Keychains`, `.keychain` or `dslocal`; and a command that runs `visudo`, `csrutil`, `nvram`, `tccutil`, `fdesetup`,
+`sudo-secretspec` broker, its policy, its test boundary), `/usr/local/libexec`, `/usr/local/sbin`, `/usr/local/lib/security`,
+`u2f_mappings`, `SmartcardLogin.plist`, `com.apple.security.smartcard`, `com.apple.TCC`, `tcc.db`,
+`Library/Keychains`, `.keychain` or `dslocal`; and a command that runs `visudo`, `csrutil`, `nvram`, `tccutil`, `sc_auth`, `pamu2fcfg`, `fdesetup`,
 `pwpolicy`, `systemsetup`, `dseditgroup`, `sysadminctl`, `passwd`, `profiles`, `fdisk`, `gpt`, `asr`, `newfs_*`, `mkfs*`,
 `sudo-ask grant|revoke`, `diskutil` with any verb outside the read-only list (so `erase*`, `secureErase`, `apfs delete*`),
 `dscl` unless it only reads, or `security` unless its verb is read-only (so keychain edits stay pending). Since the site head `f6dd14ba` (round 2 of its PR) the list also holds the persistence paths a root process could use to outlive
@@ -361,7 +362,7 @@ there and is the same policy either way.
 
 ***2.*** Codex file changes (`CodexFileChange`) and other requests that expose no path stay pending by rule (III 1b).
 
-***3.*** The grant schema and the denylist are mirrored from the site branch `feat/sudo-ask-grant-window` (pinned head `f6dd14ba778bb76bbbb0df226659de9754e4993e`); when the site tool changes either,
+***3.*** The grant schema and the denylist are mirrored from `site-djbclark` (`roles/sudo_ask_grant/files/sudo-ask-granted`, pinned head `101a4a78383f2ead7e451dd443062922f374fa35`, site PR #360); when the site tool changes either,
 update `read_window` and the lists here in the same change (`tests/test_ade_approval_window.py` pins both).
 
 ***4.*** `ade-auto-permit` (a separate, name-only, always-on sweep, template only) is unchanged.

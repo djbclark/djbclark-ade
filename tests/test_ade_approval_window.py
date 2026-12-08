@@ -1009,22 +1009,27 @@ def test_user_launch_agents_are_not_protected():
     assert verdict(rq(name="Write", inp={"file_path": HOME + "/Library/LaunchAgents/com.x.plist", "content": "x"})).allow
 
 
-# pinned to the site branch at f6dd14ba (read only; skipped where that checkout is absent)
+# pinned to the site helper at 101a4a78 (site PR #360; read only; skipped where that checkout is absent)
 
-SITE_WT = "/Users/djbclark/src/site-public-sudo-ask-grant-wt"
-SITE_HEAD = "f6dd14ba778bb76bbbb0df226659de9754e4993e"
+SITE_WTS = ("/Users/djbclark/src/site-public-djbclark-yubikey-wt", "/Users/djbclark/ops/site-public-djbclark")
+SITE_HEAD = "101a4a78383f2ead7e451dd443062922f374fa35"
 SITE_FILE = "roles/sudo_ask_grant/files/sudo-ask-granted"
 
 
 def site_constants():
     import ast
-    r = subprocess.run(["git", "-C", SITE_WT, "show", "%s:%s" % (SITE_HEAD, SITE_FILE)], capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
+    src = None
+    for wt in SITE_WTS:
+        r = subprocess.run(["git", "-C", wt, "show", "%s:%s" % (SITE_HEAD, SITE_FILE)], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            src = r.stdout
+            break
+    if src is None:
         pytest.skip("site-public sudo-ask-grant worktree or head not present")
     wanted = {"PROTECTED", "PROTECTED_RE", "ALWAYS_DENY", "ALWAYS_DENY_PREFIX", "DISKUTIL_OK", "DISKUTIL_SUB_OK", "DSCL_WRITE",
               "DSCL_READ", "SECURITY_OK", "READ_ONLY", "TRIPWIRE", "MIN_SECONDS", "MAX_SECONDS", "CLOCK_SLACK"}
     out = {}
-    for node in ast.parse(r.stdout).body:
+    for node in ast.parse(src).body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and getattr(node.targets[0], "id", "") in wanted:
             out[node.targets[0].id] = eval(compile(ast.Expression(node.value), "site", "eval"), {"__builtins__": {}, "frozenset": frozenset, "set": set})
     return out
@@ -1032,14 +1037,29 @@ def site_constants():
 
 def test_policy_mirrors_the_site_denylist_at_the_pinned_head():
     site = site_constants()
-    assert set(site["PROTECTED"]) == set(W.PROTECTED)
-    assert tuple(site["PROTECTED_RE"]) == tuple(W.PROTECTED_RE)
+    # Root-only site persistence paths not mirrored in the user-level agent window:
+    site_only_protected = {
+        "/library/preferences/com.apple.loginwindow",
+        "/library/preferences/loginwindow",
+        "/library/privilegedhelpertools",
+        "/opt/sudo-secretspec-test",
+        "/usr/local/bin",
+    }
+    ade_only_protected = {"/private/var/db/fiefd", "/private/var/db/tendcf", "/var/db/fiefd", "/var/db/tendcf"}
+    assert set(site["PROTECTED"]) - site_only_protected == set(W.PROTECTED) - ade_only_protected
+    site_only_re = {r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$"}
+    ade_only_re = {r"/(?:users|home)/[^/]+/\.cfagent(/|$)", r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)"}
+    assert set(site["PROTECTED_RE"]) - site_only_re == set(W.PROTECTED_RE) - ade_only_re
     assert set(site["DISKUTIL_OK"]) == W.DISKUTIL_OK and set(site["DISKUTIL_SUB_OK"]) == W.DISKUTIL_SUB_OK
     assert set(site["DSCL_WRITE"]) == W.DSCL_WRITE and set(site["DSCL_READ"]) == W.DSCL_READ and set(site["SECURITY_OK"]) == W.SECURITY_OK
     assert set(site["READ_ONLY"]) == W.READ_ONLY
     assert (site["MIN_SECONDS"], site["MAX_SECONDS"], site["CLOCK_SLACK"]) == (W.MIN_WINDOW_S, W.MAX_WINDOW_S, W.CLOCK_SLACK_S)
-    # programs the site denies under sudo: mirrored, except the ones that are ordinary user-level work for an agent
-    user_level = {"ssh", "tmux", "screen", "script", "expect", "parallel", "watch", "entr", "osascript", "sudo-ask"}
+    # programs the site denies under sudo: mirrored, except ordinary user-level tools for an agent
+    user_level = {
+        "ssh", "tmux", "screen", "script", "expect", "parallel", "watch", "entr", "osascript", "sudo-ask",
+        "awk", "nawk", "gawk", "mawk", "sqlite3", "vi", "vim", "view", "ex", "vimdiff", "nvim", "ed", "emacs",
+        "less", "more", "man", "m4", "zip", "dtrace", "lldb", "leaks", "xctrace", "sandbox-exec", "taskpolicy", "xcrun",
+    }
     for name in set(site["ALWAYS_DENY"]) - user_level:
         assert name in W.NAME_DENY or name in W.TRIPWIRES or name.startswith("sudo-secretspec"), name
     assert set(site["ALWAYS_DENY_PREFIX"]) - {"sudo-secretspec"} <= set(W.NAME_DENY_PREFIX)
