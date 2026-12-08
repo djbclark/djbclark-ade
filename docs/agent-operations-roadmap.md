@@ -102,16 +102,23 @@ ignored deliverables. Preserve evidence and fail closed when any check is unread
 ## Plan F — preserve Codex discovery and input across compaction
 
 Treat a missing Codex skill catalog and failed input submission during native compaction as separate symptoms to
-reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 incident report
-describes Codex CLI 0.174.0 debug output omitting skills at the default and 10,000-token budgets while a lower-budget
-control listed them; it also reports `ActiveTurnNotSteerable { turn_kind: Compact }` when both a queued peer message and a
-session send were submitted shortly before provider-native compaction. These observations are lead evidence, not yet an
-independent reproduction.
+reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 affected-surface
+evidence is stronger than the daemon log: `agent logs --json` has two warning-level provider notifications (Dec 7,
+15:45–18:00 UTC) reporting removed descriptions and 34 of 66 skills omitted; `daemon.log` has neither notification. On
+the same home, Codex 0.174.0 app-server `skills/list` returns 319 enabled rows with 3 discovery errors, while local
+debug renders 301 rows at both default and 10,000-token budgets, with 18 inventory rows absent by name multiplicity.
+`config/read` reports no active budget override and the Sol model catalog base is 500k. The separate compaction report
+records `ActiveTurnNotSteerable { turn_kind: Compact }` on queued peer dispatch and session input shortly before native
+compaction. Preserve these as observed reports and reproduce them on the effective profile before changing
+configuration.
 
 The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent owns the read-only local
 reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
 profile/version/catalog-count and sanitized failure-class telemetry, deduplicate incidents, and use Hermes as a
 script-triggered escalation/orchestration path rather than a second polling loop.
+
+Hermes telemetry may contain only normalized counts, reason, build, and profile; never skill descriptions or names.
+Deduplicate repeated notifications before escalation.
 
 Acceptance requires both peer and operator input to remain pending across native compaction and be delivered exactly
 once; handle a definitive turn-start rejection safely during races; never replay after an ambiguous timeout; and show
