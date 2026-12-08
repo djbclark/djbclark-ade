@@ -520,6 +520,7 @@ def test_branch_mentions_issue(branch, issue, match):
     ({"headRefName": "other", "title": "x", "body": "See other/repo#42"}, 42, "o/r", False),
     ({"headRefName": "other", "title": "x", "body": "See https://example.com/other/issues/42"}, 42, "o/r", False),
     ({"headRefName": "other", "title": "Fix #42abc", "body": "/issues/42abc"}, 42, "o/r", False),
+    ({"headRefName": "other", "title": "Fix #42_suffix", "body": "https://github.com/o/r/issues/42_suffix"}, 42, "o/r", False),
 ])
 def test_pr_mentions_issue(pr, issue, slug, match):
     mod = _load_tool()
@@ -663,3 +664,59 @@ def test_issue_non_executable_gh_refuses_cleanly_and_allow_duplicate_overrides(t
         "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_stub), "--allow-duplicate",
     ])
     assert rc2 == 0 and (env["root"] / "proj-noexec-wt").exists()
+
+
+def test_issue_malformed_pr_row_refuses_incomplete_while_preserving_valid_match(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    gh_stub = tmp_path / "malformed_gh"
+    gh_stub.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps([{}]))\n")
+    gh_stub.chmod(0o755)
+    real = mod.git
+
+    def fake_git(repo, *args, **kw):
+        if args == ("remote", "get-url", "origin"):
+            return subprocess.CompletedProcess(args, 0, "https://github.com/djbclark/djbclark-ade.git\n", "")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", fake_git)
+    env["root"].mkdir()
+    rc = mod.main([
+        "--repo", str(co), "--name", "mal", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_stub),
+    ])
+    err = capsys.readouterr().err
+    assert rc == 2 and "malformed PR record(s)" in err
+    assert not (env["root"] / "proj-mal-wt").exists()
+
+
+def test_issue_config_write_failure_refuses_exit_4(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    real = mod.git
+
+    def fail_cfg(repo, *args, **kw):
+        if args[:2] == ("config", "branch.cfgfail.ade-issue"):
+            return subprocess.CompletedProcess(args, 1, "", "error: could not lock config file")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", fail_cfg)
+    env["root"].mkdir()
+    rc = mod.main([
+        "--repo", str(co), "--name", "cfgfail", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301",
+    ])
+    err = capsys.readouterr().err
+    assert rc == 4 and "recording branch.cfgfail.ade-issue=1301 failed" in err
+
+
+def test_issue_recorded_local_branch_matching_base_name_still_blocks(tmp_path, env):
+    bare = make_remote(tmp_path, ["main"], "main")
+    co = make_clone(tmp_path, bare)
+    # Create a detached checkout and delete local `main`, then create `--branch main --issue 1301`.
+    git("checkout", "-q", "--detach", "HEAD", cwd=co)
+    git("branch", "-D", "main", cwd=co)
+    first = run_tool(env, co, "--branch", "main", "--issue", "1301", name="base-one")
+    assert first.returncode == 0, first.stderr
+    second = run_tool(env, co, "--issue", "1301", name="base-two")
+    assert second.returncode == 2
+    assert "main (recorded for issue #1301)" in second.stderr
+    assert not (env["root"] / "proj-base-two-wt").exists()

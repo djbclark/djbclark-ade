@@ -243,24 +243,42 @@ def pr_mentions_issue(pr: dict, issue: int, slug: str | None = None) -> bool:
         return True
     text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
     # Bare #N (not qualified by another owner/repo) or qualified by this repo's slug.
-    if re.search(rf"(?<![A-Za-z0-9_./-])#{issue}(?![A-Za-z0-9])", text):
+    if re.search(rf"(?<![A-Za-z0-9_./-])#{issue}(?![A-Za-z0-9_])", text):
         return True
     if slug:
         esc = re.escape(slug)
-        if re.search(rf"(?<![A-Za-z0-9_./-]){esc}#{issue}(?![A-Za-z0-9])", text, re.IGNORECASE):
+        if re.search(rf"(?<![A-Za-z0-9_./-]){esc}#{issue}(?![A-Za-z0-9_])", text, re.IGNORECASE):
             return True
-        if re.search(rf"https?://github\.com/{esc}/issues/{issue}(?![A-Za-z0-9])", text, re.IGNORECASE):
+        if re.search(rf"https?://github\.com/{esc}/issues/{issue}(?![A-Za-z0-9_])", text, re.IGNORECASE):
             return True
-        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+(?:{esc})?#?{issue}(?![A-Za-z0-9])"
+        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+(?:{esc})?#?{issue}(?![A-Za-z0-9_])"
     else:
-        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+#?{issue}(?![A-Za-z0-9])"
+        kw_pat = rf"\b(?:issues?|fix(?:es|ed)?|clos(?:es?|ed)|resolv(?:es?|ed))\s+#?{issue}(?![A-Za-z0-9_])"
     if re.search(kw_pat, text, re.IGNORECASE):
         return True
     return False
 
 
+def valid_pr_row(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    num = item.get("number")
+    if isinstance(num, bool) or not isinstance(num, int):
+        return False
+    if not isinstance(item.get("headRefName"), str) or not isinstance(item.get("title"), str):
+        return False
+    if item.get("body") is not None and not isinstance(item.get("body"), str):
+        return False
+    if item.get("url") is not None and not isinstance(item.get("url"), str):
+        return False
+    return True
+
+
 def git_common_dir(repo: Path) -> Path:
-    r = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        r = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except subprocess.TimeoutExpired as e:
+        raise Refusal(f"git rev-parse timed out resolving git common dir for {repo}", 2) from e
     if r.returncode != 0 or not r.stdout.strip():
         raise Refusal(f"could not resolve git common dir for {repo}: {r.stderr.strip()[:200]}")
     return Path(r.stdout.strip())
@@ -269,12 +287,24 @@ def git_common_dir(repo: Path) -> Path:
 @contextmanager
 def issue_guard_lock(repo: Path):
     lock_path = git_common_dir(repo) / "ade-new-worktree-issue.lock"
-    with open(lock_path, "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+    except OSError as e:
+        raise Refusal(f"could not open issue guard lock {lock_path}: {e}", 2) from e
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError as e:
+            raise Refusal(f"could not acquire issue guard lock {lock_path}: {e}", 2) from e
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        fh.close()
 
 
 def matching_branches(repo: Path, issue: int, base: str) -> list[str]:
@@ -312,7 +342,7 @@ def matching_branches(repo: Path, issue: int, base: str) -> list[str]:
             if val != str(issue) or not key.startswith("branch.") or not key.endswith(".ade-issue"):
                 continue
             bname = key[len("branch."):-len(".ade-issue")]
-            if bname in local_names and bname != base_short and bname not in seen:
+            if bname in local_names and bname not in seen:
                 matches.append(f"{bname} (recorded for issue #{issue})")
                 seen.add(bname)
     elif cfg.returncode not in (0, 1):
@@ -339,9 +369,12 @@ def matching_branches(repo: Path, issue: int, base: str) -> list[str]:
 
 def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[dict], str | None]:
     """Return (matching_prs, incomplete_reason). incomplete_reason is None when the PR scan was complete."""
-    u = git(repo, "remote", "get-url", "origin")
+    try:
+        u = git(repo, "remote", "get-url", "origin")
+    except subprocess.TimeoutExpired:
+        return [], "git remote get-url origin timed out"
     if u.returncode != 0:
-        return [], None
+        return [], f"git remote get-url origin failed: {u.stderr.strip()[:200]}"
     slug = github_repo_slug(u.stdout)
     if not slug:
         return [], None
@@ -364,10 +397,22 @@ def matching_open_prs(repo: Path, issue: int, gh_bin: str) -> tuple[list[dict], 
         prs = json.loads(raw)
     except json.JSONDecodeError as e:
         return [], f"gh pr list returned invalid JSON ({e})"
-    if not isinstance(prs, list) or any(not isinstance(item, dict) for item in prs):
+    if not isinstance(prs, list):
         return [], "gh pr list returned unexpected JSON shape"
-    matched = [pr for pr in prs if pr_mentions_issue(pr, issue, slug)]
-    incomplete = f"open PR count reached limit ({GH_PR_LIMIT}); scan may be incomplete" if len(prs) >= GH_PR_LIMIT else None
+    valid_prs: list[dict] = []
+    malformed = 0
+    for item in prs:
+        if valid_pr_row(item):
+            valid_prs.append(item)
+        else:
+            malformed += 1
+    matched = [pr for pr in valid_prs if pr_mentions_issue(pr, issue, slug)]
+    reasons: list[str] = []
+    if malformed:
+        reasons.append(f"gh pr list returned {malformed} malformed PR record(s)")
+    if len(prs) >= GH_PR_LIMIT:
+        reasons.append(f"open PR count reached limit ({GH_PR_LIMIT}); scan may be incomplete")
+    incomplete = "; ".join(reasons) if reasons else None
     return matched, incomplete
 
 
@@ -473,10 +518,18 @@ def run(a: argparse.Namespace) -> dict:
         if w.returncode != 0:
             raise Refusal(f"git worktree add failed: {w.stderr.strip()[:300]}", 4)
         if issue is not None:
-            cfg = git(main, "config", f"branch.{branch}.ade-issue", str(issue))
+            try:
+                cfg = git(main, "config", f"branch.{branch}.ade-issue", str(issue))
+            except subprocess.TimeoutExpired as e:
+                raise Refusal(
+                    f"worktree {wt} and branch {branch!r} were created, but recording branch.{branch}.ade-issue={issue} "
+                    "timed out; record it or remove the worktree with `git worktree remove` before retrying", 4
+                ) from e
             if cfg.returncode != 0:
-                print(f"ade-new-worktree: warning: could not record branch.{branch}.ade-issue={issue}: "
-                      f"{cfg.stderr.strip()[:200]}", file=sys.stderr)
+                raise Refusal(
+                    f"worktree {wt} and branch {branch!r} were created, but recording branch.{branch}.ade-issue={issue} "
+                    f"failed: {cfg.stderr.strip()[:200]}; record it or remove the worktree before retrying", 4
+                )
     claims_bin = a.claims_bin or str(HERE / "ade_claims.py")
     cid = claim(wt, claims_bin, owner_flags, branch, issue=issue)
     if owner_flags == ["--ownerless"]:
