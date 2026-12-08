@@ -1473,9 +1473,10 @@ SEND_WRAPPERS = frozenset({
 })
 
 
-def risky_send_reason(cmd: str) -> str | None:
+def risky_send_reason(cmd: str, *, missing_paseo_parser: bool = False) -> str | None:
     """A denial reason when a `paseo [agent] send` or `ade-worker-run` command carries a double-quoted argument with a
-    backtick or `$(` (the shell would run it before the tool starts, not pass it as text)."""
+    backtick or `$(` (the shell would run it before the tool starts, not pass it as text).
+    If the Paseo behavior parser is missing, use the same scan to report the installation error on a recognized send."""
     if "send" not in cmd and "ade-worker-run" not in cmd:
         return None
     todo, seen = [_drop_heredocs(cmd)], 0
@@ -1484,7 +1485,7 @@ def risky_send_reason(cmd: str) -> str | None:
         bodies: list[str] = []
         parsed = simple_commands(todo.pop(), bodies)
         todo.extend(b for b in bodies if "send" in b or "ade-worker-run" in b)
-        reason = _send_in(parsed)
+        reason = _send_in(parsed, missing_paseo_parser=missing_paseo_parser)
         if reason:
             return reason
     return None
@@ -1517,7 +1518,7 @@ _WRAPPER_VAL_OPTS: dict[str, frozenset[str]] = {
 }
 
 
-def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
+def _send_in(parsed: list[list[tuple[str, bool]]], *, missing_paseo_parser: bool = False) -> str | None:
     for words_ in parsed:
         names = [os.path.basename(w) for w, _ in words_]
         lead = 0                                        # leading `VAR=x` assignments are not the command word
@@ -1570,6 +1571,9 @@ def _send_in(parsed: list[list[tuple[str, bool]]]) -> str | None:
                 break
         if start is None:
             continue
+        if kind == "send" and missing_paseo_parser:
+            return ("The Paseo send policy could not load archived_send_gate.py. "
+                    "Install both hooks from the same ADE checkout before using Paseo sends in Claude Bash.")
         for _w, bad in words_[start + 1:]:
             if bad:
                 if kind == "worker-run":
@@ -2329,15 +2333,28 @@ def _budget() -> float:
     return min(value, BUDGET_MAX) if value > 0 else BUDGET_SECONDS
 
 
-def _check_guarded(cmd: str) -> tuple[str | None, str | None]:
+def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None]:
+    reason, warning = check(cmd)
+    if explicit_sends and (reason is None or _rewritable(reason)):
+        try:
+            from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
+        except ImportError:
+            reason = risky_send_reason(cmd, missing_paseo_parser=True) or reason
+        else:
+            reason = explicit_behavior_reason(cmd) or reason
+    return reason, warning
+
+
+def _check_guarded(cmd: str, explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)` as `main()` ran it before the budget: an error inside the scan passes the command on (None, None)."""
     try:
-        return check(cmd)
+        return _check_shell(cmd, explicit_sends)
     except (re.error, TypeError, AttributeError, IndexError):
         return None, None
 
 
-def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | None, str | None]:
+def check_within_budget(cmd: str, deadline: float | None = None, *,
+                        explicit_sends: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)`, failing CLOSED when it runs past the budget: a gate killed by the hook timeout lets the command run
     unchecked (rounds 1 to 3 of PR 918 each found a quadratic scan, and `$((` x 2000 is slow on master too). `check` runs in
     a forked child that reports through a pipe; the parent waits with a timeout and kills the child. A signal timer is not
@@ -2357,7 +2374,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
         if left <= 0:
             return BUDGET_REASON.format(budget=budget), None
     if not hasattr(os, "fork"):
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     rfd = wfd = -1
     try:
         rfd, wfd = os.pipe()
@@ -2369,7 +2386,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
                     os.close(fd)
                 except OSError:
                     pass
-        return _check_guarded(cmd)
+        return _check_guarded(cmd, explicit_sends)
     if pid == 0:
         status = 1
         try:
@@ -2377,7 +2394,7 @@ def check_within_budget(cmd: str, deadline: float | None = None) -> tuple[str | 
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(int(math.ceil(left)) + CHILD_GRACE)
             try:
-                payload = json.dumps(["ok", *check(cmd)])
+                payload = json.dumps(["ok", *_check_shell(cmd, explicit_sends)])
             except (re.error, TypeError, AttributeError, IndexError):
                 payload = json.dumps(["skip", None, None])      # main() passes the command on these, as before
             data = payload.encode()
@@ -2477,7 +2494,10 @@ def main() -> None:
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
     deadline = time.monotonic() + _budget()
-    reason, warn = check_within_budget(cmd, deadline)
+    if mode == "--claude" and data.get("tool_name") == "Bash" and "paseo" in cmd:
+        reason, warn = check_within_budget(cmd, deadline, explicit_sends=True)
+    else:
+        reason, warn = check_within_budget(cmd, deadline)
     rewritten = None
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
