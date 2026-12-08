@@ -234,6 +234,8 @@ PROTECTED = (
     "/private/etc/smartcardlogin.plist", "/library/preferences/com.apple.security.smartcard",
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log", "/usr/local/libexec", "/usr/local/sbin",
     "/private/var/db/dslocal", "/library/application support/com.apple.tcc", "/private/var/db/tcc", "/library/keychains",
+    "/usr/local/bin", "/library/privilegedhelpertools", "/opt/sudo-secretspec-test",
+    "/library/preferences/com.apple.loginwindow", "/library/preferences/loginwindow",
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",
     "/private/etc/periodic", "/private/etc/zshenv", "/private/etc/zprofile", "/private/etc/zshrc", "/private/etc/profile",
     "/private/etc/bashrc", "/private/var/root", "/private/etc/ssh", "/library/security/securityagentplugins",
@@ -245,6 +247,7 @@ _REL_PROTECTED_STATE_RE = re.compile(
 )
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
                 r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$",
+                r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$",
                 r"^/library/preferences/com\.apple\.security\.smartcard[^/]*$", r"^/dev/r?disk",
                 r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)",
                 r"/(?:users|home)/[^/]+/\.cfagent(/|$)")

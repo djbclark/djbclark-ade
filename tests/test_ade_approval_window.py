@@ -251,6 +251,7 @@ def test_denylist_commands_stay_pending(command):
                                   "/usr/local/libexec/sudo-ask-granted", "/Library/Keychains/System.keychain",
                                   "/usr/local/lib/security/pam_u2f.so", "/etc/u2f_mappings",
                                   "/etc/SmartcardLogin.plist", "/Library/Preferences/com.apple.security.smartcard.plist",
+                                  "/Library/PrivilegedHelperTools/com.example.helper", "/Library/Preferences/com.apple.loginwindow.plist",
                                   "/Users/tester/Library/Application Support/com.apple.TCC/TCC.db"])
 @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit"])
 def test_denylist_paths_in_file_tools_stay_pending(tool, path):
@@ -1037,19 +1038,10 @@ def site_constants():
 
 def test_policy_mirrors_the_site_denylist_at_the_pinned_head():
     site = site_constants()
-    # Root-only site persistence paths not mirrored in the user-level agent window:
-    site_only_protected = {
-        "/library/preferences/com.apple.loginwindow",
-        "/library/preferences/loginwindow",
-        "/library/privilegedhelpertools",
-        "/opt/sudo-secretspec-test",
-        "/usr/local/bin",
-    }
     ade_only_protected = {"/private/var/db/fiefd", "/private/var/db/tendcf", "/var/db/fiefd", "/var/db/tendcf"}
-    assert set(site["PROTECTED"]) - site_only_protected == set(W.PROTECTED) - ade_only_protected
-    site_only_re = {r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$"}
+    assert set(site["PROTECTED"]) == set(W.PROTECTED) - ade_only_protected
     ade_only_re = {r"/(?:users|home)/[^/]+/\.cfagent(/|$)", r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)"}
-    assert set(site["PROTECTED_RE"]) - site_only_re == set(W.PROTECTED_RE) - ade_only_re
+    assert set(site["PROTECTED_RE"]) == set(W.PROTECTED_RE) - ade_only_re
     assert set(site["DISKUTIL_OK"]) == W.DISKUTIL_OK and set(site["DISKUTIL_SUB_OK"]) == W.DISKUTIL_SUB_OK
     assert set(site["DSCL_WRITE"]) == W.DSCL_WRITE and set(site["DSCL_READ"]) == W.DSCL_READ and set(site["SECURITY_OK"]) == W.SECURITY_OK
     assert set(site["READ_ONLY"]) == W.READ_ONLY
