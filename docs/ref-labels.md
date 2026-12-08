@@ -202,8 +202,19 @@ their prefix from the lead's prefix or a per-slice override):
 ## Scope
 
 This page covers ADE-managed agents. The operator's global instruction files
-(`~/.claude/CLAUDE.md` item 8, `cursor/home-agents.mdc`) are edited only by
-Claude Opus 5.5+, the newest Codex Astra (gpt-6-astra) or Gemini Neon (operator
-2026-11-22 originally named "gemini neon and argon ... with neon taking precidnce"; Argon retired 2026-11-30 and was removed from routing); the 2026-11-17 migration to this
-convention was applied by a Codex Astra agent, and `AGENTS.md` standing order 5
-is migrated in PR #778 (merge after this PR).
+(`~/CLAUDE.md`, `home-agents.md`, and `cursor/home-agents.mdc`) use Claude Opus
+5.5+, the newest Codex Astra, or Gemini Neon (else Carbon) when available; if
+the router reports those unavailable, the home instruction's capable-editor
+fallback applies. The 2026-11-17 migration to this convention was applied by a
+Codex Astra agent, and `AGENTS.md` standing order 5 is migrated in PR #778.
+
+## Part C — copy-ready agent handoffs
+
+When a peer-agent message is pasted into a session, decide whether the source
+agent needs a reply. If it does, provide the exact, clean reply in a Markdown
+fenced code block so the operator can copy it. The first line inside the block
+identifies the sender's host, interface, repo, and agent name, then `->` or `→`,
+then the receiving interface and agent name when known; use `?` for unknown
+fields. Example: `bigmac paseo djbclark-ade antigravity → cloud chatgpt adam`.
+Use the approved clipboard helper only when appropriate under home instruction
+rule 15. A direct Paseo send remains the route when the peer has an agent ID.

@@ -24,6 +24,17 @@ carry it as a hint (`[wt: …]`, below), not by its window.
 
 The worker launcher applies the tab topic limit below when it generates a title.
 
+## Shared title policy (operator ruling, 2026-12-08)
+
+This same policy governs automatic renamers (`ade-window-name`, `ade_ws_autoname.py`, and the planned tab renamer),
+worker-launch titles, and an agent choosing its own tab or window title. Keep the required LEAD/WORKER/OTHER structure;
+put the task's most distinctive subject or entity first in the available task-title text (for example, `Hermes move`,
+not `Move to Hermes`). Aim for the first ~18 tab characters and ~21 window characters to identify the work. Rank common
+dictionary words below specific names and nouns. Omit articles and fillers (`the`, `a`, `an`, `to`, `for`, `of`) unless
+the whole title already fits within the visible prefix budget. Use familiar abbreviations, clear symbols, and immediately
+unambiguous emoji (`PR`, `CI`, `Auth`, `WS`, `→`, `&`, `🔒`, `🐛`, `📦`, `🚀`) when they add more useful signal. These are
+human UI labels only; structured ADE labels and records remain authoritative.
+
 ## Display names are UI labels only, never metadata (operator ruling, 2026-11-25)
 
 Operator, 2026-11-25 (verbatim): "In general, we need to do a better job keeping workspace, window and tab names up to date with beginnings ("LEAD djbclark-ade") that are understandable by humans. We should never use the names as a resource for metadata exchange between agents as a human may rename them."
@@ -200,6 +211,7 @@ overrides: `lead`|`main`, `worker`|`workers`, `other`|`user`; `OTHER` is never g
 never touched**, only the window's first agent names it, and `ade-worker-run` launches (labels `slice` + `ade.lead`) are left to it. `paseo run --new-workspace` creates the window before the agent and
 sends no prompt or label with it, which is why the hook is on the agent, not on `workspace.create.before`. A plugin-made window is
 one more box of its lead: `ade-worker-run` and `ade-tidy` find and count it by ownership evidence like any other.
+The `<work>` phrase follows the shared title policy above, whether it comes from an agent title or an automatic rename.
 
 ## Renaming
 
