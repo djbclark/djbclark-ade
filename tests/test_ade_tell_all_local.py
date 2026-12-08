@@ -1408,6 +1408,10 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
     codex_busy = ident(62)
     claude_agent = ident(63)
     codex_turns_busy = ident(64)
+    codex_profile = ident(65)
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools")
+    assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
+    assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
     client = Daemon(
         row(CALLER, "running"),
         row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
@@ -1415,6 +1419,7 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
         row(codex_busy, "running", provider="codex"),
         row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
         row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_profile, "idle", provider="codex-mcp-chrome-devtools/gpt-6.2-sol"),
     )
     feature_calls = []
 
@@ -1443,11 +1448,13 @@ def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkey
         (codex_ok, "plan_mode", True),
         (codex_fail, "plan_mode", True),
         (codex_turns_busy, "plan_mode", True),
+        (codex_profile, "plan_mode", True),
     ]
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     by_target = {d["target"]: d for d in report["deliveries"]}
     assert by_target[codex_ok]["plan_mode"] == "set"
     assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
+    assert by_target[codex_profile]["plan_mode"] == "set"
     assert "plan_mode" not in by_target[claude_agent]
     assert codex_busy not in by_target
     assert codex_turns_busy not in by_target

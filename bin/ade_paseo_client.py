@@ -1408,7 +1408,7 @@ class WsClient:
             "value": value,
         }
         payload, _ = self.rpc(req, expected_type="set_agent_feature_response", timeout=timeout)
-        if payload.get("accepted") is not True:
+        if payload.get("accepted") is not True or payload.get("agentId") not in (None, agent_id):
             err = str(payload.get("error") or "set_agent_feature rejected")[:160]
             raise DaemonError(f"set_agent_feature not confirmed: {err}")
         return {"success": True, **payload}

@@ -62,11 +62,13 @@ command (such as `/loose`) in every idle non-worker agent:
 5. **Also tell all leads, then audit coverage (operator ruling 2026-12-08).**
    For fleet-wide `/loose` sweeps, do **not** stop after the direct `idle` pass
    alone:
-   - Also run lead-routed `ade-tell-all-local run --message ...` telling all
-     leads to send `/loose` to their own idle non-worker/interactive agents
-     (scoped strictly to each lead's own covered/owned agents — interactive
-     child tabs, `ade.box=LEAD` sub-leads, remote-host or `herdr` interactive
-     sessions — never an unscoped global `ade-tell-all-local idle`).
+   - Also run lead-routed `ade-tell-all-local run --non-worker --message ...`
+     telling all leads to send `/loose` to their own idle
+     non-worker/interactive agents (switching OpenAI/Codex children to
+     `plan_mode=true` first, scoped strictly to each lead's own covered/owned
+     agents — interactive child tabs, `ade.box=LEAD` sub-leads, remote-host or
+     `herdr` interactive sessions — never an unscoped global
+     `ade-tell-all-local idle`).
    - After the leads finish, audit every live non-worker/interactive agent
      across local Paseo, connected remote Paseo hosts (`paseo host ls --json`),
      and `herdr pane list` (read-only; never wake `closed` tabs or type into

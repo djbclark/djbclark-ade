@@ -476,7 +476,7 @@ def is_codex_provider(provider):
     if not isinstance(provider, str):
         return False
     norm = provider.strip().lower()
-    return norm in {"codex", "openai"} or norm.startswith(("codex/", "openai/"))
+    return norm in {"codex", "openai"} or norm.startswith(("codex/", "codex-", "openai/", "openai-"))
 
 
 @dataclass

@@ -377,8 +377,9 @@ when the operator asks to run `/loose` across all idle non-worker/interactive
 agents. It wraps `bin/ade-tell-all-local idle --codex-plan-mode` (switching
 OpenAI/Codex agents into Plan mode via `plan_mode=true` before sending so
 `/steps` picklists work, staggered `--delay 1.5`, timeline-only ACKs), also
-runs lead-routed `bin/ade-tell-all-local run --codex-plan-mode` telling all
-leads to send `/loose` to their own non-worker/interactive agents, and finishes
+runs lead-routed `bin/ade-tell-all-local run --non-worker` telling all leads to
+send `/loose` to their own non-worker/interactive agents (switching Codex
+children to `plan_mode=true` first), and finishes
 with a post-sweep coverage audit across local/remote Paseo and `herdr`.
 Standing watchers are safe to include: Rule 4 and `bin/ade-request-archive`
 refuse to finish/archive standing roles.

@@ -58,12 +58,15 @@ Plan mode beforehand so native `/steps` picklists (`request_user_input`) work.
      `/loose` on every provider.
 
 3. **Pass 2 — Tell all leads to `/loose` their own non-worker/interactive agents.**
-   Preview targets first (`ade-tell-all-local plan --non-worker --codex-plan-mode --message ... --json`),
-   then run lead-routed `ade-tell-all-local run --non-worker --codex-plan-mode`
-   in the background (`--non-worker` ensures any orphaned idle `WORKER` with no
-   live lead is excluded from recipient selection):
+   Preview targets first (`ade-tell-all-local plan --non-worker --message ... --json`),
+   then run lead-routed `ade-tell-all-local run --non-worker` in the background
+   (`--non-worker` ensures any orphaned idle `WORKER` with no live lead is
+   excluded from recipient selection; omit `--codex-plan-mode` on the Pass 2
+   lead broadcast itself so Codex leads stay in execution mode while
+   dispatching, and instead instruct leads to switch their OpenAI/Codex child
+   targets to `plan_mode=true` before sending `/loose`):
    ```bash
-   ~/src/djbclark-ade/bin/ade-tell-all-local run --non-worker --codex-plan-mode --json \
+   ~/src/djbclark-ade/bin/ade-tell-all-local run --non-worker --json \
      --message "Per operator request: send /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) to all of your idle non-worker/interactive agents that have not just completed /loose (switch any OpenAI/Codex target into Plan mode via feature plan_mode=true first; include ade.box=LEAD sub-leads, ade.interactive=1 child tabs, and remote-host or herdr interactive sessions you own; skip busy agents and WORKER/herald workers). Scope strictly to your own owned agents (do not run an unscoped global ade-tell-all-local idle), stagger sends, and use timeline-only ACKs."
    ```
 
