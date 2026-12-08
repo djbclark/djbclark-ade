@@ -14,7 +14,10 @@ Canonical copy: `~/src/djbclark-ade/skills/fan-out/` (edit it there, never throu
 
 Launch each new slice with the `ade-worker-run` line that `route_agent.py plan` prints (section 3): it wraps
 native `paseo run` and places the worker, which a bare `paseo run` or `create_agent` does not. Keep the routing,
-claimed workspaces, report and review requirements below. For another computer, select its host explicitly and
+claimed workspaces, report and review requirements below. For native command syntax, read the
+matching Paseo checkout's CLI declarations (for `paseo run`, `packages/cli/src/commands/agent/run.ts`)
+or the installed MCP tool schema. Do not probe live-service CLI subcommands with `--help`.
+For another computer, select its host explicitly and
 transfer any needed files before launch; a local brief/report path is not shared storage.
 See [old way versus new way](../../docs/old-way-new-way.md), including plugin advice and the
 cross-host acceptance checks. Keep `{serverId, agentId}` together and prove receipt with an ack.

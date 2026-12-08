@@ -368,6 +368,14 @@ alert alone provides no authority to replace an enrolled role.
   lookup. `agent relationships` reports local configured edges and always
   returns `current_owner_verified:false`. Preserve unprocessed inbox items.
   Use the legacy succession path only for verified unenrolled ownership.
+- Publish a host-qualified lead result for enrolled repos. Resolve the broker's
+  active owner first, then inspect that exact UUID on its reported host and
+  server. Include host, server, UUID, generation, epoch and observed agent
+  state in the result. A closed local repo-lead record can return
+  `verified:true` for its own identity and still be obsolete. If the owner
+  host is unreachable, report the authoritative owner with liveness
+  unverified and block local replacement. Avoid offline registration of
+  remote UUIDs in the local daemon's lead record.
 - Pause and surface the exact blocker on unresolved archive or wake outcomes,
   unknown process or job state, claim conflicts, stale routing evidence, or
   unsupported cross-host resources. Reconcile a lost acknowledgement from
@@ -375,8 +383,9 @@ alert alone provides no authority to replace an enrolled role.
   work until authority is verified.
 - Prove single ownership on a disposable boundary with an errored lead holding a
   claim, including duplicate scans, restart mid-recovery, an owner that resumes,
-  and lost archive or transfer receipts. Then verify on an enrolled same-host
-  pilot before enabling unattended execution.
+  and lost archive or transfer receipts. Test lookup from another host with a
+  closed legacy lead record and an unreachable owner daemon. Then verify on
+  an enrolled same-host recovery pilot before enabling unattended execution.
 
 ## Evidence and instrumentation
 
