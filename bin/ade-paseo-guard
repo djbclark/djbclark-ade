@@ -60,6 +60,23 @@ def send_target_index(args: list[str]) -> int | None:
     return send_target_and_host(args)[0]
 
 
+def explicit_send_behavior(args: list[str]) -> str | None:
+    """Read the behavior option from real Paseo argv, skipping values and positional text."""
+    import archived_send_gate as gate  # noqa: PLC0415
+
+    behavior = None
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            break
+        name, separator, value = word.partition("=")
+        if name == "--behavior":
+            behavior = value if separator else next(words, None)
+        elif not separator and (word in gate.VALUE_FLAGS or gate._takes_value(word)):
+            next(words, None)
+    return behavior
+
+
 def run(argv: list[str], env=None) -> int:
     """Decide for `argv` (paseo's arguments) and exec the real paseo, or return the exit code of a refusal."""
     env = os.environ if env is None else env
@@ -94,6 +111,12 @@ def run(argv: list[str], env=None) -> int:
                 print("ade-paseo-guard: refused, nothing was sent: the redirect target is not a full agent id.", file=sys.stderr)
                 return EXIT_REFUSED
             if d.action == sg.REDIRECT:
+                behavior = explicit_send_behavior(args)
+                if behavior in ("steer", "interrupt"):
+                    print(f"ade-paseo-guard: {target} was replaced by {d.target}. Control request refused. "
+                          f"Recheck eligibility for the successor and use bin/ade-revive if it needs revival.",
+                          file=sys.stderr)
+                    return EXIT_REFUSED
                 print(f"ade-paseo-guard: {target} was replaced by {d.target}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
     except Exception as exc:  # noqa: BLE001 - send guard fails open on its own bug, never blocks unrelated paseo calls

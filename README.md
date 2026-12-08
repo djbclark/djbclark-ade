@@ -60,6 +60,13 @@ clear permissions, and `ade-tell-all-local status` reads the latest three-minute
 progress or completion report. `ade-update` links the CLI onto PATH, and
 `skill-everywhere tell-all-local` links the skill into the local TUIs.
 
+## Local peer messages
+
+`ade-send send RECIPIENT_UUID --prompt "…"` saves a request and its receipt to the local state
+directory before queueing a wake on the local Paseo daemon. The daemon must guarantee that peer messages cannot revive archived agents (available in Fork 12). The receipt reports the submission state and the path where
+the recipient records its acknowledgment using `ade-send ack REQUEST_UUID`. Repeating the same request
+with its original `--id` returns the existing receipt. [Messaging policy](docs/messaging-architecture.md)
+
 ## The review gate
 
 Master takes changes **by PR only** (branch protection, admins included). The PR body carries the adversary's

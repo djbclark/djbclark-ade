@@ -135,6 +135,25 @@ def test_a_replaced_target_is_redirected_and_the_real_paseo_receives_the_success
     assert f"{A} was replaced by {D}; sending to {D}" in p.stderr
 
 
+@pytest.mark.parametrize("flags", [("--behavior", "steer"), ("--behavior=interrupt",)])
+def test_control_is_refused_on_a_redirect_without_reloading(sw, flags):
+    write_link(sw.state, sw.home, A, B)
+    sw.live(**{A: True, B: False})
+    result = sw.run("send", "--json", A, *flags, "--prompt", "hold")
+    assert result.returncode == guard.EXIT_REFUSED
+    assert B in result.stderr and "bin/ade-revive" in result.stderr
+    assert not sw.sends()
+    assert not any("reload" in argv for argv in sw.calls())
+
+
+def test_redirect_ignores_behavior_shaped_prompt_values(sw):
+    write_link(sw.state, sw.home, A, B)
+    sw.live(**{A: True, B: False})
+    result = sw.run("send", "--behavior", "queue", A, "--prompt", "--behavior=interrupt")
+    assert result.returncode == 0
+    assert sw.sends() == [["send", "--behavior", "queue", B, "--prompt", "--behavior=interrupt"]]
+
+
 def test_a_resurrected_ex_lead_is_redirected_too(sw):
     write_link(sw.state, sw.home, A, B)
     sw.live(**{A: False, B: False})
