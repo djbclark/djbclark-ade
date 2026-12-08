@@ -239,9 +239,11 @@ A lead that makes the claim before the worker exists runs `new --path <worktree>
   `<report>.done` after finishing and uses that explicit ID for every retry of the round's completion.
   See [NATS coordination](../../docs/nats-coordination.md) for retries and assignment lookup.
 - **Re-tasking an ARCHIVED worker of yours (operator ruling 2026-11-21, no operator yes needed):** when resuming it with its
-  context is cheaper than routing a fresh worker, `paseo send` to its full id: the guard (docs/archived-send-guard.md) lets a
-  send from the lead that launched it (its `ade.lead=<you or a lead you replaced>` label, or you as its Paseo parent) through
-  and logs it; the send un-archives it, so treat it as a new round (new `.done.rN`, re-read its workspace and claim). Any
+  context is cheaper than routing a fresh worker, use
+  `bin/ade-revive <WORKER_UUID> --message TEXT` or direct
+  `paseo send --json --no-wait --behavior queue` to its full UUID. The send guard
+  verifies the owning lead or successor ([archived-send guard](../../docs/archived-send-guard.md)).
+  Treat resumed work as a new round (new `.done.rN`, re-read its workspace and claim). Any
   other archived agent stays refused (only the operator's `ADE_ALLOW_ARCHIVED_SEND=<its full id>` resumes it). Resume when the worker's
   context (workspace, claim, files read, rulings) is what the next round needs; route fresh when the task is unrelated, its context
   is stale or large, or it needs another model or effort.

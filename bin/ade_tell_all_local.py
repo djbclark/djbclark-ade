@@ -193,28 +193,33 @@ def truthy_label(value):
     return False
 
 
+def helper_reason(row, labels):
+    """Exclude service and retired sessions regardless of worker selection."""
+    if row.get("internal") is True:
+        return "internal (internal=true)"
+    if truthy_label(labels.get("ade.internal")):
+        return "internal (label ade.internal)"
+    if truthy_label(labels.get("baton-writer")):
+        return "helper (label baton-writer)"
+    herald_role = clean(labels.get("herald.role"), 40)
+    if herald_role:
+        return f"helper (label herald.role={herald_role})"
+    if truthy_label(labels.get("ade.retired")):
+        return "retired (label ade.retired)"
+    return ""
+
+
 def worker_reason(ident, row, assignments):
-    """Classify worker, internal, or retired sessions strictly from structured metadata."""
-    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+    """Classify real workers from structured placement and ownership metadata."""
     if row.get("background") is True:
         return "worker (background=true)"
-    if row.get("internal") is True:
-        return "worker (internal=true)"
+    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
     box = str(labels.get("ade.box") or "").strip().upper()
     if box in {"WORKER", "WORKERS"}:
         return f"worker (label ade.box={box})"
     placement = str(labels.get("ade.placement") or "").strip().lower()
     if placement in {"worker", "workers"}:
         return f"worker (label ade.placement={placement})"
-    if truthy_label(labels.get("ade.internal")):
-        return "worker (label ade.internal)"
-    if truthy_label(labels.get("baton-writer")):
-        return "worker (label baton-writer)"
-    herald_role = clean(labels.get("herald.role"), 40)
-    if herald_role:
-        return f"worker (label herald.role={herald_role})"
-    if truthy_label(labels.get("ade.retired")):
-        return "retired (label ade.retired)"
     # Explicitly marked LEAD boxes and human-interactive child sessions (not WORKER/internal/retired)
     # stay eligible even when launched with a slice/parent/lead provenance link.
     if box == "LEAD" or truthy_label(labels.get("ade.interactive")):
@@ -234,6 +239,14 @@ def worker_reason(ident, row, assignments):
     if assigned_owner and assigned_owner != ident:
         return "worker (coordination assignment)"
     return ""
+
+
+def broadcast_exclusion_reason(ident, row, assignments, non_worker):
+    labels = mapping(row.get("labels") if isinstance(row.get("labels"), dict) else row.get("Labels"))
+    reason = helper_reason(row, labels)
+    if not reason and non_worker:
+        return worker_reason(ident, row, assignments)
+    return reason
 
 
 class Routing:
@@ -1502,11 +1515,10 @@ class Monitor:
                     if self.snapshot.permissions.get(ident) or row.get("pendingPermissions"):
                         self.record_skip(ident, "pending_permissions")
                         continue
-                    if non_worker:
-                        reason = worker_reason(ident, row, assignments)
-                        if reason:
-                            self.record_skip(ident, reason)
-                            continue
+                    reason = broadcast_exclusion_reason(ident, row, assignments, non_worker)
+                    if reason:
+                        self.record_skip(ident, reason)
+                        continue
                     self.required.add(ident)
         elif self.args.quiet:
             self.required.update(self.running)
@@ -1516,6 +1528,13 @@ class Monitor:
                         self.required.add(worker)
                     elif owner != caller:
                         self.required.add(owner)
+            for ident in sorted(self.required):
+                row = self.snapshot.agents.get(ident)
+                if row is not None:
+                    reason = broadcast_exclusion_reason(ident, row, assignments, non_worker=False)
+                    if reason:
+                        self.required.discard(ident)
+                        self.record_skip(ident, reason)
         else:
             already_covered = set(self.acknowledged())
             for delivery in self.deliveries:
@@ -1523,14 +1542,13 @@ class Monitor:
             for ident in sorted(scope):
                 if ident == caller or self.snapshot.status(ident) not in LIVE:
                     continue
-                if non_worker and ident in self.snapshot.agents:
-                    reason = worker_reason(ident, self.snapshot.agents[ident], assignments)
-                    if reason:
-                        if ident not in already_covered:
-                            self.required.discard(ident)
-                            self.record_skip(ident, reason)
-                        continue
-                    self.skipped.pop(ident, None)
+                reason = broadcast_exclusion_reason(ident, self.snapshot.agents[ident], assignments, non_worker)
+                if reason:
+                    if ident not in already_covered:
+                        self.required.discard(ident)
+                        self.record_skip(ident, reason)
+                    continue
+                self.skipped.pop(ident, None)
                 self.required.add(ident)
         routing = Routing(self.snapshot, assignments)
         self.groups = defaultdict(set)
@@ -1605,10 +1623,9 @@ class Monitor:
                 return None, guard_reason or "send guard did not pass", None
             info = self.client.inspect_agent(target, cli_shape=False)
             fresh_status = info.get("status")
-            if non_worker:
-                fresh_worker = worker_reason(target, info, self.assignments)
-                if fresh_worker:
-                    return None, fresh_worker, fresh_status
+            reason = broadcast_exclusion_reason(target, info, self.assignments, non_worker)
+            if reason:
+                return None, reason, fresh_status
             if (agent_id(info.get("id")) != target or not local_row(info, self.server)
                     or info.get("archivedAt") is not None or fresh_status != "idle"
                     or info.get("pendingPermissions") != []
@@ -1655,7 +1672,12 @@ class Monitor:
                 continue
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
-            if getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value):
+            plan_codex = getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value)
+            # Direct fleet audits leave dispatched workers able to request their own archive.
+            if plan_codex and idle_only and worker_reason(target, info, self.assignments):
+                plan_mode_status = "preserved-worker-mode"
+                plan_codex = False
+            if plan_codex:
                 try:
                     self.client.set_agent_feature(target, "plan_mode", True)
                     plan_mode_status = "set"
@@ -1865,12 +1887,15 @@ def parse_args(argv):
             command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0, codex_plan_mode=False)
             command.add_argument("positional_reason", nargs="?")
         elif name == "idle":
-            command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=True)
+            command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=False)
             command.add_argument("positional_message", nargs="?")
             command.add_argument("--message")
-            command.add_argument("--include-workers", action="store_true")
+            workers = command.add_mutually_exclusive_group()
+            workers.add_argument("--include-workers", dest="non_worker", action="store_false",
+                                 help="include eligible idle workers (the default)")
+            workers.add_argument("--non-worker", action="store_true", help="exclude dispatched workers")
             command.add_argument("--codex-plan-mode", action="store_true")
-            command.add_argument("--delay", type=non_negative, default=1.5)
+            command.add_argument("--delay", type=non_negative, default=3.0)
         else:
             mode = command.add_mutually_exclusive_group(required=name == "run")
             mode.add_argument("--quiet", action="store_true")
@@ -1911,8 +1936,6 @@ def parse_args(argv):
         args.message = args.message if args.message is not None else positional_msg
         if args.message is None:
             parser.error("idle requires a message (--message TEXT or positional TEXT)")
-        if args.include_workers:
-            args.non_worker = False
     if args.quiet and (args.direct or args.idle_only or args.non_worker or args.codex_plan_mode):
         parser.error("--direct, --idle-only, --non-worker, and --codex-plan-mode cannot be combined with quiet mode")
     if args.idle_only and not args.direct:
