@@ -208,8 +208,9 @@ QUESTION_STEMS = ("question", "elicit", "askuser", "userinput", "exitplan", "ent
 # the diskutil/dscl/security verb lists). Substrings are matched case-folded anywhere in a path or command string.
 TRIPWIRES = ("sudoers", "pam.d", "usr/lib/pam", "sudo.conf", "sudo-ask-grant", "sudo-ask-granted", "/db/sudo-ask",
              "secretspec", "com.apple.tcc", "tcc.db", "library/keychains", ".keychain", "dslocal",
-             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask")
-NAME_DENY = frozenset("visudo csrutil nvram tccutil fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
+             "/usr/local/libexec", "/usr/local/sbin", "/var/log/sudo-ask",
+             "usr/local/lib/security", "u2f_mappings", "smartcardlogin.plist", "com.apple.security.smartcard")
+NAME_DENY = frozenset("visudo csrutil nvram tccutil sc_auth pamu2fcfg fdesetup passwd pwpolicy profiles systemsetup dseditgroup sysadminctl "
                       "fdisk gpt asr sudo-secretspec sudo-ask-granted sntp ntpdate su login at batch chroot "
                       "tendcf tendcf-validate tendcf-agent fiefd fief".split())
 NAME_DENY_PREFIX = ("newfs_", "mkfs")
@@ -225,12 +226,16 @@ DSCL_READ = frozenset({"read", "readall", "readpl", "readpli", "list", "search",
 SECURITY_OK = frozenset({"find-certificate", "find-identity", "show-keychain-info", "verify-cert", "error", "help",
                          "list-keychains"})
 LAUNCHCTL_RUNS = frozenset({"submit", "asuser", "bootstrap", "load", "enable", "kickstart"})
-# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at f6dd14ba, PROTECTED and
+# Path roots the site helper protects (site-public-djbclark roles/sudo_ask_grant/files/sudo-ask-granted at 101a4a78, PR #360, PROTECTED and
 # PROTECTED_RE, incl. the persistence paths a root process could use to outlive the window). Compared on a case-folded realpath.
 PROTECTED = (
     "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/sudo.conf", "/private/etc/pam.d", "/usr/lib/pam",
+    "/usr/local/lib/security", "/private/etc/u2f_mappings", "/usr/local/etc/u2f_mappings",
+    "/private/etc/smartcardlogin.plist", "/library/preferences/com.apple.security.smartcard",
     "/private/var/db/sudo-ask", "/private/var/log/sudo-ask-grant.log", "/usr/local/libexec", "/usr/local/sbin",
     "/private/var/db/dslocal", "/library/application support/com.apple.tcc", "/private/var/db/tcc", "/library/keychains",
+    "/usr/local/bin", "/library/privilegedhelpertools", "/opt/sudo-secretspec-test",
+    "/library/preferences/com.apple.loginwindow", "/library/preferences/loginwindow",
     "/library/launchdaemons", "/library/launchagents", "/library/startupitems", "/private/var/at", "/usr/lib/cron",
     "/private/etc/periodic", "/private/etc/zshenv", "/private/etc/zprofile", "/private/etc/zshrc", "/private/etc/profile",
     "/private/etc/bashrc", "/private/var/root", "/private/etc/ssh", "/library/security/securityagentplugins",
@@ -241,7 +246,9 @@ _REL_PROTECTED_STATE_RE = re.compile(
     re.I,
 )
 PROTECTED_RE = (r"^/private/etc/paths(\.d(/|$)|$)", r"/users/[^/]+/library/application support/com\.apple\.tcc(/|$)",
-                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$", r"^/dev/r?disk",
+                r"/users/[^/]+/library/keychains(/|$)", r"(^|/)login\.keychain[^/]*$",
+                r"^/library/preferences/(com\.apple\.)?loginwindow[^/]*$",
+                r"^/library/preferences/com\.apple\.security\.smartcard[^/]*$", r"^/dev/r?disk",
                 r"/(?:users|home)/[^/]+/\.local/state/(?:fiefd|tendcf)(/|$)",
                 r"/(?:users|home)/[^/]+/\.cfagent(/|$)")
 # Commands the site helper treats as read-only (no protected-path check on their arguments; the tripwire strings still apply).
