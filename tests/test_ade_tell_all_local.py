@@ -1075,7 +1075,7 @@ def test_transfer_rebind_remaps_parent_label_and_reconciles_pending_orientation(
     assert len(sent) == 2
 
 
-def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_path):
+def test_idle_mode_filters_helpers_and_includes_real_workers_by_default(monkeypatch, tmp_path):
     # Even when a verified repo lead exists, idle mode targets each idle non-worker directly.
     monkeypatch.setattr(tell.ade_lead_of, "infer_repo_from_agent", lambda _row: "repo")
     monkeypatch.setattr(tell.ade_lead_of, "resolve_repo_lead", lambda *_a, **_kw: {"verified": True, "lead": LEAD})
@@ -1141,7 +1141,7 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
         row(running_agent, "running"),
     )
 
-    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    session = monitor(client, command=("idle", "--non-worker", "--message", "Run /loose", "--delay", "0"))
     session.refresh()
     plan_report = session.report("plan", 0, 0)
     assert plan_report["mode"] == "idle"
@@ -1158,11 +1158,11 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     assert skipped_by_id[non_uuid_lead_worker] == "worker (ade.lead)"
     assert skipped_by_id[parent_label_worker] == "worker (paseo.parent-agent-id)"
     assert skipped_by_id[parent_field_worker] == "worker (parentAgentId)"
-    assert skipped_by_id[herald_worker] == "worker (label herald.role=summarizer)"
+    assert skipped_by_id[herald_worker] == "helper (label herald.role=summarizer)"
     assert skipped_by_id[bg_worker] == "worker (background=true)"
-    assert skipped_by_id[internal_flag_worker] == "worker (internal=true)"
-    assert skipped_by_id[internal_label_worker] == "worker (label ade.internal)"
-    assert skipped_by_id[baton_worker] == "worker (label baton-writer)"
+    assert skipped_by_id[internal_flag_worker] == "internal (internal=true)"
+    assert skipped_by_id[internal_label_worker] == "internal (label ade.internal)"
+    assert skipped_by_id[baton_worker] == "helper (label baton-writer)"
     assert skipped_by_id[slice_worker] == "worker (label slice)"
     assert skipped_by_id[retired_agent] == "retired (label ade.retired)"
     assert skipped_by_id[coord_worker] == "worker (coordination assignment)"
@@ -1170,18 +1170,17 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     assert skipped_by_id[perm_agent] == "pending_permissions"
     assert skipped_by_id[running_agent] == "status=running"
 
-    # --include-workers opts idle workers/internal/retired back in while keeping busy/closed/permission filters.
-    include_session = monitor(client, command=("idle", "--include-workers", "--message", "Run /loose", "--delay", "0"))
-    include_session.refresh()
-    include_targets = {entry["target"]["id"] for entry in include_session.report("plan", 0, 0)["plan"]}
-    assert include_targets == {
-        LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child,
-        interactive_worker, interactive_retired,
-        box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
-        parent_label_worker, parent_field_worker, herald_worker,
-        bg_worker, internal_flag_worker, internal_label_worker, baton_worker, slice_worker,
-        retired_agent, coord_worker,
-    }
+    # The default and explicit --include-workers select the same real workers.
+    for flags in ((), ("--include-workers",)):
+        include = monitor(client, command=("idle", *flags, "--message", "Run /loose", "--delay", "0"))
+        include.refresh()
+        report = include.report("plan", 0, 0)
+        assert {entry["target"]["id"] for entry in report["plan"]} == {
+            LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child, interactive_worker,
+            box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
+            parent_label_worker, parent_field_worker, bg_worker, slice_worker, coord_worker,
+        }
+        assert all(entry["covered"][0]["via"] == "direct" for entry in report["plan"])
 
 
 def test_idle_mode_staggers_toctou_and_acks_after_archive(monkeypatch, tmp_path, capsys):
@@ -1376,8 +1375,8 @@ def test_idle_cli_arg_validation():
     assert parsed.command == "idle"
     assert parsed.direct is True
     assert parsed.idle_only is True
-    assert parsed.non_worker is True
-    assert parsed.delay == 1.5
+    assert parsed.non_worker is False
+    assert parsed.delay == 3.0
     assert parsed.message == "Run /loose"
 
     run_parsed = tell.parse_args(["run", "--message", "hi"])
@@ -1391,6 +1390,7 @@ def test_idle_cli_arg_validation():
         ["idle", "   "],
         ["idle", "pos", "--message", "flag"],
         ["idle", "Run /loose", "--delay", "-1"],
+        ["idle", "Run /loose", "--include-workers", "--non-worker"],
         ["plan", "--quiet", "--idle-only"],
         ["plan", "--quiet", "--direct"],
         ["plan", "--quiet", "--non-worker"],
