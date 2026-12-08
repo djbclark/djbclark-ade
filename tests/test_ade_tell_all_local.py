@@ -1394,8 +1394,52 @@ def test_idle_cli_arg_validation():
         ["plan", "--quiet", "--idle-only"],
         ["plan", "--quiet", "--direct"],
         ["plan", "--quiet", "--non-worker"],
+        ["plan", "--quiet", "--codex-plan-mode"],
         ["plan", "--idle-only", "--message", "hi"],
         ["run", "--idle-only", "--message", "hi"],
     ):
         with pytest.raises(SystemExit):
             tell.parse_args(bad)
+
+
+def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkeypatch, tmp_path, capsys):
+    codex_ok = ident(60)
+    codex_fail = ident(61)
+    codex_busy = ident(62)
+    claude_agent = ident(63)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
+        row(codex_fail, "idle", provider="openai/gpt-6"),
+        row(codex_busy, "running", provider="codex"),
+        row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
+    )
+    feature_calls = []
+
+    def fake_set_feature(agent_id, feature_id, value):
+        feature_calls.append((agent_id, feature_id, value))
+        if agent_id == codex_fail:
+            raise tell.DaemonError("unsupported feature")
+        return {"success": True}
+
+    client.set_agent_feature = fake_set_feature
+
+    def fake_send(_client, target, prompt, _env):
+        ack_line = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    session = monitor(client, command=("idle", "--codex-plan-mode", "--message", "Run /loose", "--delay", "0"))
+    assert perform(session, tmp_path) == 0
+
+    assert feature_calls == [
+        (codex_ok, "plan_mode", True),
+        (codex_fail, "plan_mode", True),
+    ]
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    by_target = {d["target"]: d for d in report["deliveries"]}
+    assert by_target[codex_ok]["plan_mode"] == "set"
+    assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
+    assert "plan_mode" not in by_target[claude_agent]
+    assert codex_busy not in by_target

@@ -472,12 +472,20 @@ def write_report(directory, directory_fd, report):
         Path(path).unlink(missing_ok=True)
 
 
+def is_codex_provider(provider):
+    if not isinstance(provider, str):
+        return False
+    norm = provider.strip().lower()
+    return norm in {"codex", "openai"} or norm.startswith(("codex/", "openai/"))
+
+
 @dataclass
 class Delivery:
     target: str
     covered: set
     message_id: str
     status: str
+    plan_mode: str = ""
 
 
 def send_environment(caller):
@@ -1653,9 +1661,17 @@ class Monitor:
                 else:
                     self.blocked[target] = reason
                 continue
+            plan_mode_status = ""
+            provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
+            if getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value):
+                try:
+                    self.client.set_agent_feature(target, "plan_mode", True)
+                    plan_mode_status = "set"
+                except (DaemonError, OSError, AttributeError) as exc:
+                    plan_mode_status = f"failed: {clean(str(exc), 120)}"
             message_id = str(uuid.uuid4())
             status = queue_message(self.client, target, self.prompt(waiting, message_id), self.env)
-            self.deliveries.append(Delivery(target, waiting | {target}, message_id, status))
+            self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
             sent_in_pass += 1
 
     def prompt(self, workers, message_id):
@@ -1710,8 +1726,11 @@ class Monitor:
             "acknowledged": sorted(acknowledged),
             "pending": sorted(pending),
             "deliveries": [
-                {"target": delivery.target, "covered": sorted(delivery.covered),
-                 "message_id": delivery.message_id, "status": delivery.status}
+                {
+                    "target": delivery.target, "covered": sorted(delivery.covered),
+                    "message_id": delivery.message_id, "status": delivery.status,
+                    **({"plan_mode": delivery.plan_mode} if delivery.plan_mode else {}),
+                }
                 for delivery in self.deliveries
             ],
         }
@@ -1842,13 +1861,14 @@ def parse_args(argv):
         command.add_argument("--dry-run", action="store_true")
         command.add_argument("--lead", type=lead_argument, action="append", default=[])
         if name == "quiet":
-            command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0)
+            command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0, codex_plan_mode=False)
             command.add_argument("positional_reason", nargs="?")
         elif name == "idle":
             command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=True)
             command.add_argument("positional_message", nargs="?")
             command.add_argument("--message")
             command.add_argument("--include-workers", action="store_true")
+            command.add_argument("--codex-plan-mode", action="store_true")
             command.add_argument("--delay", type=non_negative, default=1.5)
         else:
             mode = command.add_mutually_exclusive_group(required=name == "run")
@@ -1857,6 +1877,7 @@ def parse_args(argv):
             command.add_argument("--direct", action="store_true")
             command.add_argument("--idle-only", action="store_true")
             command.add_argument("--non-worker", action="store_true")
+            command.add_argument("--codex-plan-mode", action="store_true")
             command.add_argument("--delay", type=non_negative, default=0.0)
         if name != "idle":
             command.add_argument("--reason")
@@ -1891,8 +1912,8 @@ def parse_args(argv):
             parser.error("idle requires a message (--message TEXT or positional TEXT)")
         if args.include_workers:
             args.non_worker = False
-    if args.quiet and (args.direct or args.idle_only or args.non_worker):
-        parser.error("--direct, --idle-only, and --non-worker cannot be combined with quiet mode")
+    if args.quiet and (args.direct or args.idle_only or args.non_worker or args.codex_plan_mode):
+        parser.error("--direct, --idle-only, --non-worker, and --codex-plan-mode cannot be combined with quiet mode")
     if args.idle_only and not args.direct:
         parser.error("--idle-only requires --direct (or use the idle subcommand)")
     positional = getattr(args, "positional_reason", None)

@@ -21,7 +21,10 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   waiting on or interrupting busy (`running`/`starting`/`initializing`),
   `closed`, archived, or pending-permission agents. Pass `--include-workers`
   only when worker/sub-agent sessions should also be included; `--delay SECS`
-  (default `1.5`) staggers outbound sends to avoid CPU/load spikes.
+  (default `1.5`) staggers outbound sends to avoid CPU/load spikes; pass
+  `--codex-plan-mode` (e.g. for `/loose-all`) to switch eligible OpenAI/Codex
+  targets into Plan mode (`plan_mode=true` feature) right before sending so
+  native `/steps` picklists work.
 
 ### Direct idle non-worker broadcasts (`idle` mode, e.g. fleet-wide `/loose`)
 

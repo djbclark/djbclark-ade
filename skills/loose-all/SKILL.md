@@ -1,0 +1,78 @@
+---
+name: loose-all
+description: >-
+  Run /loose across every idle non-worker/interactive agent on the fleet:
+  switches OpenAI/Codex targets into Plan mode (plan_mode=true so /steps
+  picklists work), runs direct staggered ade-tell-all-local idle, also tells
+  all leads to send /loose to their own non-worker/interactive agents, and
+  audits coverage afterward to confirm zero idle non-worker/interactive agents
+  were missed. Use for /loose-all, "run /loose in all idle non-worker agents",
+  or fleet-wide /loose sweeps.
+---
+
+# loose-all — fleet-wide `/loose` across all idle non-worker/interactive agents
+
+Runs `/loose` ([skills/loose/SKILL.md](../loose/SKILL.md)) across every idle
+non-worker/interactive session without interrupting busy work, without piling
+up return `paseo send` callbacks, and with OpenAI/Codex agents switched into
+Plan mode beforehand so native `/steps` picklists (`request_user_input`) work.
+
+## Procedure
+
+1. **Check quota and preview targets.**
+   Run `aiuse --available --json` so you do not fire into exhausted pools, then
+   preview the direct idle non-worker target list:
+   ```bash
+   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --dry-run --json \
+     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
+   ```
+   Review `plan` and `skipped`. Worker/internal/retired sessions are excluded
+   from structured metadata only (`background`, `internal`,
+   `ade.box=WORKER|WORKERS`, `ade.placement=worker|workers`, `ade.internal`,
+   `baton-writer`, `herald.role`, `ade.retired`, and unlabeled `slice`/parent
+   workers), while `ade.box=LEAD` sub-leads and `ade.interactive=1` child tabs
+   stay included.
+
+2. **Pass 1 — Direct idle non-worker sweep (with Codex Plan mode).**
+   Launch once in the background (`run_in_background: true`,
+   `NotificationTimeoutSeconds: 660`):
+   ```bash
+   ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --json \
+     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
+   ```
+   - `--codex-plan-mode` sets Paseo feature `plan_mode=true` on every eligible
+     `codex`/`openai` target right after its fresh `idle`/permission/guard
+     check passes and immediately before sending, enabling native
+     `request_user_input` picklists during `/steps` (`skills/steps/SKILL.md`
+     rule 3).
+   - Staggers sends (`--delay 1.5` default) and verifies ACKs strictly from
+     each target's final-response timeline (no return `paseo send` callbacks,
+     preventing inbound queue pile-up; still detects ACKs on sessions that
+     self-archive via `/loose` `finish_archive`).
+   - Always include `follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
+     `--message` because peer `<agent-message>` envelopes do not auto-expand
+     `/loose` on every provider.
+
+3. **Pass 2 — Tell all leads to `/loose` their own non-worker/interactive agents.**
+   Run lead-routed `ade-tell-all-local run --codex-plan-mode` in the background
+   so every lead checks its own repo/child/remote-host/`herdr` interactive
+   agents:
+   ```bash
+   ~/src/djbclark-ade/bin/ade-tell-all-local run --codex-plan-mode --json \
+     --message "Per operator request: send /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) to all of your idle non-worker/interactive agents that have not just completed /loose (switch any OpenAI/Codex target into Plan mode via feature plan_mode=true first; include ade.box=LEAD sub-leads, ade.interactive=1 child tabs, and remote-host or herdr interactive sessions you own; skip busy agents and WORKER/herald workers). Scope strictly to your own owned agents (do not run an unscoped global ade-tell-all-local idle), stagger sends, and use timeline-only ACKs."
+   ```
+
+4. **Pass 3 — Post-sweep coverage audit.**
+   After both passes finish, audit every live non-worker/interactive session
+   across:
+   - Local Paseo (`paseo ls -g --json` + recent timeline check via
+     `PaseoClient.iter_agent_timeline_pages`),
+   - Connected remote Paseo hosts (`paseo host ls --json`, read-only; never
+     wake `closed` tabs),
+   - `herdr pane list` (read-only; never type into `herdr` panes,
+     [skills/agent-surfaces/SKILL.md](../agent-surfaces/SKILL.md)).
+
+   For any live `idle` non-worker/interactive agent still missed (e.g., became
+   idle during the sweep), switch it to `plan_mode=true` if `codex`/`openai`,
+   send `/loose` with timeline-only ACK, and report full 4-field Paseo
+   designations for any remaining pending/skipped/error sessions.
