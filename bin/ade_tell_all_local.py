@@ -210,13 +210,17 @@ def worker_reason(ident, row, assignments):
         return "worker (label ade.internal)"
     if truthy_label(labels.get("baton-writer")):
         return "worker (label baton-writer)"
-    if isinstance(labels.get("slice"), str) and labels["slice"].strip():
-        return "worker (label slice)"
     herald_role = clean(labels.get("herald.role"), 40)
     if herald_role:
         return f"worker (label herald.role={herald_role})"
     if truthy_label(labels.get("ade.retired")):
         return "retired (label ade.retired)"
+    # Explicitly marked LEAD boxes and human-interactive child sessions (not WORKER/internal/retired)
+    # stay eligible even when launched with a slice/parent/lead provenance link.
+    if box == "LEAD" or truthy_label(labels.get("ade.interactive")):
+        return ""
+    if isinstance(labels.get("slice"), str) and labels["slice"].strip():
+        return "worker (label slice)"
     for key, value in (
         ("ade.lead", labels.get("ade.lead")),
         ("paseo.parent-agent-id", labels.get("paseo.parent-agent-id")),

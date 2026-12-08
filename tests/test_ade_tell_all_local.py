@@ -1089,6 +1089,12 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     running_agent = ident(17)
     # Human-renamed title starting with "worker" but no worker metadata MUST NOT be skipped.
     renamed_non_worker = ident(18)
+    # Explicitly marked LEAD sub-leads and interactive child tabs MUST NOT be skipped as workers,
+    # while hard exclusions (WORKER box, retired) still apply even if ade.interactive=1 is set.
+    sub_lead = ident(19)
+    interactive_child = ident(22)
+    interactive_worker = ident(23)
+    interactive_retired = ident(24)
     bg_worker = ident(30)
     internal_flag_worker = ident(31)
     internal_label_worker = ident(32)
@@ -1111,6 +1117,10 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
         row(LEAD, "idle"),
         row(SECOND, "idle"),
         row(renamed_non_worker, "idle", title="worker docs notes"),
+        row(sub_lead, "idle", labels={"ade.box": "LEAD", "ade.lead": LEAD, "slice": "sub-lead"}),
+        row(interactive_child, "idle", labels={"ade.interactive": "1", "paseo.parent-agent-id": LEAD}),
+        row(interactive_worker, "idle", labels={"ade.interactive": "1", "ade.box": "WORKER"}),
+        row(interactive_retired, "idle", labels={"ade.interactive": "1", "ade.retired": "1"}),
         row(box_worker, "idle", labels={"ade.box": "WORKER"}),
         row(boxes_worker, "idle", labels={"ade.box": "WORKERS"}),
         row(placement_worker, "idle", labels={"ade.placement": "worker"}),
@@ -1136,9 +1146,11 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     plan_report = session.report("plan", 0, 0)
     assert plan_report["mode"] == "idle"
     targets = {entry["target"]["id"] for entry in plan_report["plan"]}
-    assert targets == {LEAD, SECOND, renamed_non_worker}
+    assert targets == {LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child}
     assert all(entry["covered"][0]["via"] == "direct" for entry in plan_report["plan"])
     skipped_by_id = {entry["agent"]["id"]: entry["reason"] for entry in plan_report["skipped"]}
+    assert skipped_by_id[interactive_worker] == "worker (label ade.box=WORKER)"
+    assert skipped_by_id[interactive_retired] == "retired (label ade.retired)"
     assert skipped_by_id[box_worker] == "worker (label ade.box=WORKER)"
     assert skipped_by_id[boxes_worker] == "worker (label ade.box=WORKERS)"
     assert skipped_by_id[placement_worker] == "worker (label ade.placement=worker)"
@@ -1163,7 +1175,8 @@ def test_idle_mode_filters_workers_busy_closed_and_permissions(monkeypatch, tmp_
     include_session.refresh()
     include_targets = {entry["target"]["id"] for entry in include_session.report("plan", 0, 0)["plan"]}
     assert include_targets == {
-        LEAD, SECOND, renamed_non_worker,
+        LEAD, SECOND, renamed_non_worker, sub_lead, interactive_child,
+        interactive_worker, interactive_retired,
         box_worker, boxes_worker, placement_worker, lead_worker, non_uuid_lead_worker,
         parent_label_worker, parent_field_worker, herald_worker,
         bg_worker, internal_flag_worker, internal_label_worker, baton_worker, slice_worker,

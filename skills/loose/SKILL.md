@@ -395,6 +395,15 @@ hand-rolling a `paseo send` loop:
    `--message` because peer `<agent-message>` envelopes do not auto-expand
    `/loose` on every provider. Standing watchers are safe to include: Rule 4
    and `bin/ade-request-archive` refuse to finish/archive standing roles.
+4. **Also tell all leads, then verify zero misses (operator ruling
+   2026-12-08):** run lead-routed `bin/ade-tell-all-local run` instructing
+   every lead to send `/loose` to its own idle non-worker/interactive agents
+   (scoped strictly to its own covered/owned interactive child, `ade.box=LEAD`,
+   remote-host, or `herdr` sessions — never an unscoped global
+   `ade-tell-all-local idle`). Once the leads finish, audit all live local and
+   remote Paseo agents plus `herdr pane list` to confirm no idle
+   non-worker/interactive agent was missed across both passes, and directly
+   catch any missed idle target.
 
 ## What this is not
 
