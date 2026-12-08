@@ -1287,3 +1287,10 @@ def test_steer_does_not_assume_labels_omitted_by_legacy_inspect_are_empty(world)
     world.live(**{A: {"Archived": False, "Status": "running", "PendingPermissions": []}, B: False})
     command = {"command": f"paseo send --behavior steer -- {A} hold"}
     assert "verified sender and recipient labels" in denial(run_hook(world, "Bash", command))
+
+
+def test_mcp_cancel_asks_for_operator_approval(world):
+    result = run_hook(world, "mcp__paseo__cancel_agent", {"agentId": A})
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
+    settings = (ROOT / "agents" / "claude" / "settings.json.tmpl").read_text()
+    assert "Bash|mcp__.*send_agent_prompt|mcp__paseo__cancel_agent" in settings

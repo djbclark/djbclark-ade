@@ -661,12 +661,14 @@ def main() -> int:
                 extra = backstop_targets(tin["command"], found)
             except Exception as exc:  # noqa: BLE001 - a backstop bug must not un-judge a send the parser found
                 print(f"archived_send_gate: backstop {type(exc).__name__}: {exc}", file=sys.stderr)
-        elif tool.startswith("mcp__") and tool.endswith("send_agent_prompt"):
+        elif tool.startswith("mcp__") and (tool.endswith("send_agent_prompt") or tool == "mcp__paseo__cancel_agent"):
             ident = next((tin[k] for k in MCP_ID_KEYS if isinstance(tin.get(k), str)), "")
             behavior = tin.get("activeTurnBehavior")
+            action = "stop" if tool == "mcp__paseo__cancel_agent" else "send"
             found = [Hit(ident, None, behavior=behavior if isinstance(behavior, str) else None,
                          opaque=(not tool.startswith("mcp__paseo__")
-                                 or any(tin.get(key) is not None for key in ("serverId", "server_id"))))] if ident else []
+                                 or any(tin.get(key) is not None for key in ("serverId", "server_id"))),
+                         verb=action)] if ident else []
         needs_approval = False
         for hit, back in [(h, False) for h in found] + [(h, True) for h in extra]:
             behavior = getattr(hit, "behavior", None)

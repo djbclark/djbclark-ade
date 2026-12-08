@@ -877,6 +877,8 @@ def test_paseo_control_cards_stay_pending_with_or_without_the_hook_reason():
         assert not d.allow and d.rule == "gate:paseo-control"
     d = verdict(rq(name="mcp__paseo__send_agent_prompt", inp={"agentId": aid, "activeTurnBehavior": "interrupt"}))
     assert not d.allow and d.rule == "gate:paseo-control"
+    d = verdict(rq(name="mcp__paseo__cancel_agent", inp={"agentId": aid}))
+    assert not d.allow and d.rule == "gate:paseo-control"
     d = verdict(rq(name="Bash", command="ls", title=W.PASEO_CONTROL_MARKER))
     assert not d.allow and d.rule == "gate:paseo-control"
     assert verdict(rq(name="Bash", command=f"paseo send --behavior queue -- {aid} hi")).allow

@@ -207,7 +207,7 @@ error code when there is one (`(ROLE_RETIRED)`), and no override bypasses it.
 Use `queue` for ordinary messages. The preflight rejects a control send when it cannot tie the
 recipient to the local daemon, when succession would redirect the send, or when a fresh inspect
 finds a pending card. It also checks the sender, running state and no-steer lease for `steer`.
-Claude asks for operator approval before a recognized `interrupt` or `paseo agent stop`.
+Claude asks for operator approval before a recognized `interrupt`, `paseo agent stop`, or Paseo MCP `cancel_agent`.
 The approval window keeps those requests pending for the operator. Apply
 [the local control policy](messaging-architecture.md#eligible-local-control) when deciding whether
 to request a steer, including the authority class and current provider capability.
@@ -235,7 +235,7 @@ CLI: `python3 bin/ade_send_guard.py TARGET` prints the decision as JSON and exit
 
 ## Who calls it
 
-1. `claude/hooks/archived_send_gate.py`, a Claude Code PreToolUse hook (matcher `Bash|mcp__.*send_agent_prompt`, in
+1. `claude/hooks/archived_send_gate.py`, a Claude Code PreToolUse hook (matcher `Bash|mcp__.*send_agent_prompt|mcp__paseo__cancel_agent`, in
    `agents/claude/settings.json.tmpl`, timeout 30 s). It finds a `paseo [agent] send` word pair anywhere in a simple command
    (so `timeout 30`, `env -u X`, `nohup`, `sudo`, `xargs`, `{ }`, `if` need no special case), re-parses `bash|sh|zsh -c STRING`,
    skips heredoc bodies and `echo`/`printf` text, reads the target after `--` or after the value options (`--prompt`,
