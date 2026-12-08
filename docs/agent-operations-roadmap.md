@@ -104,15 +104,25 @@ ignored deliverables. Preserve evidence and fail closed when any check is unread
 Treat a missing Codex skill catalog and failed input submission during native compaction as separate symptoms to
 reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 affected-surface
 evidence is stronger than the daemon log: `agent logs --json` has two warning-level provider notifications (Dec 7,
-15:45–18:00 UTC) reporting removed descriptions and 34 of 66 skills omitted; `daemon.log` has neither notification. On
-the same home, Codex 0.174.0 app-server `skills/list` returns 319 enabled rows with 3 discovery errors, while local
-debug renders 301 rows at both default and 10,000-token budgets, with 18 inventory rows absent by name multiplicity.
-`config/read` reports no active budget override and the Sol model catalog base is 500k. The separate compaction report
-records `ActiveTurnNotSteerable { turn_kind: Compact }` on queued peer dispatch and session input shortly before native
-compaction. Preserve these as observed reports and reproduce them on the effective profile before changing
-configuration.
+15:45–18:00 UTC) reporting removed descriptions and distinct omitted-skill counts of 34 and 66; `daemon.log` has neither
+notification. On the same home, Codex 0.174.0 app-server `skills/list` returns 319 enabled rows with 3 discovery errors,
+while local debug renders 301 rows at both default and 10,000-token budgets, with 18 inventory rows absent by name
+multiplicity. `config/read` reports no active budget override and the Sol model catalog base is 500k.
 
-The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent owns the read-only local
+The independent Dec 7 rollout evidence shows gpt-6-luna retained 266 name/path rows at 15:52Z; after remote plugin
+hydration at 16:28Z it retained 252 of 318 and `steps` disappeared. Both samples had zero descriptions. Later,
+gpt-6.2-sol retained all 318 names but only short descriptions. The 272k and 500k raw model windows correspond to
+default skill metadata budgets of 5,440 and 10,000 tokens. Use an inventory/curation profile canary: keep core skills
+visible and offer optional packs on demand. Consider a temporary per-profile budget bridge only if the canary needs it.
+Add local typed notifications and rollout retention metrics; Hermes escalation is deduplicated and event-triggered.
+
+The separate live input evidence records both a queued peer dispatch and a session/operator input rejected during
+provider-native `Compact` with `ActiveTurnNotSteerable { turn_kind: Compact }`. Prior art in Paseo issue #11278 / PR
+#11915 retains queued messages on hold but does not prevent the failed input; that change is already in v0.19.2. Keep
+the initial input regression and fix scoped to `Compact`; do not broaden to other turn kinds until this case is fixed.
+Preserve these as observed reports and reproduce them on the effective profile before changing configuration.
+
+The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent completed the read-only local
 reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
 profile/version/catalog-count and sanitized failure-class telemetry, deduplicate incidents, and use Hermes as a
 script-triggered escalation/orchestration path rather than a second polling loop.
@@ -120,8 +130,8 @@ script-triggered escalation/orchestration path rather than a second polling loop
 Hermes telemetry may contain only normalized counts, reason, build, and profile; never skill descriptions or names.
 Deduplicate repeated notifications before escalation.
 
-Acceptance requires both peer and operator input to remain pending across native compaction and be delivered exactly
-once; handle a definitive turn-start rejection safely during races; never replay after an ambiguous timeout; and show
-the expected skills under the effective profile. Keep configuration unchanged until the profile-specific reproduction
-identifies a root cause. Add regression coverage for queue dispatch and direct session input, including exact-once and
-ambiguous-timeout behavior.
+Acceptance requires both peer and operator input to remain pending across native `Compact` and be delivered exactly
+once; handle its definitive turn-start rejection safely during races; never replay after an ambiguous timeout; and show
+the expected core and optional skills under the effective profile/canary. Keep configuration unchanged until the
+profile-specific reproduction identifies a root cause. Add regression coverage for queue dispatch and direct session
+input, including exact-once and ambiguous-timeout behavior.
