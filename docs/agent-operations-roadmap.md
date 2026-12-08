@@ -98,3 +98,23 @@ ignored deliverables. Preserve evidence and fail closed when any check is unread
    watcher registration.
 6. Enable worker and empty-workspace archival only after tidy §G checks pass in observe mode and every destructive
    boundary is revalidated immediately before action.
+
+## Plan F — preserve Codex discovery and input across compaction
+
+Treat a missing Codex skill catalog and failed input submission during native compaction as separate symptoms to
+reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 incident report
+describes Codex CLI 0.174.0 debug output omitting skills at the default and 10,000-token budgets while a lower-budget
+control listed them; it also reports `ActiveTurnNotSteerable { turn_kind: Compact }` when both a queued peer message and a
+session send were submitted shortly before provider-native compaction. These observations are lead evidence, not yet an
+independent reproduction.
+
+The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent owns the read-only local
+reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
+profile/version/catalog-count and sanitized failure-class telemetry, deduplicate incidents, and use Hermes as a
+script-triggered escalation/orchestration path rather than a second polling loop.
+
+Acceptance requires both peer and operator input to remain pending across native compaction and be delivered exactly
+once; handle a definitive turn-start rejection safely during races; never replay after an ambiguous timeout; and show
+the expected skills under the effective profile. Keep configuration unchanged until the profile-specific reproduction
+identifies a root cause. Add regression coverage for queue dispatch and direct session input, including exact-once and
+ambiguous-timeout behavior.
