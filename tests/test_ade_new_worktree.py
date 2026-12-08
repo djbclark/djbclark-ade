@@ -466,7 +466,7 @@ def test_parse_issue_valid(raw, expected):
     assert mod.parse_issue(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["0", "-5", "abc", "", "#", "13a"])
+@pytest.mark.parametrize("raw", ["0", "-5", "abc", "", "#", "13a", "9" * 5000])
 def test_parse_issue_invalid_refuses(tmp_path, env, raw):
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
     r = run_tool(env, co, "--issue", raw)
@@ -476,9 +476,10 @@ def test_parse_issue_invalid_refuses(tmp_path, env, raw):
 
 @pytest.mark.parametrize("url,slug", [
     ("https://github.com/djbclark/djbclark-ade.git", "djbclark/djbclark-ade"),
-    ("https://github.com/djbclark/djbclark-ade/", "djbclark/djbclark-ade"),
+    ("https://GITHUB.COM/djbclark/djbclark-ade/", "djbclark/djbclark-ade"),
     ("git@github.com:frdminc/aiuse.git", "frdminc/aiuse"),
     ("ssh://git@github.com/djbclark/paseo.git", "djbclark/paseo"),
+    ("ssh://git@github.com:22/djbclark/paseo.git", "djbclark/paseo"),
     ("/tmp/local/remote.git", None),
     ("https://forgejo.mit.edu/djbclark/foo.git", None),
     ("https://github.com/-bad/repo.git", None),
@@ -495,27 +496,54 @@ def test_github_repo_slug(url, slug):
     ("1301-guard", 1301, True),
     ("gh-42", 42, True),
     ("issue42", 42, True),
+    ("issue-2026-12-08", 2026, True),
     ("feat/foo-13010", 1301, False),
     ("feat/v2-something", 2, False),
     ("feat/s9-phase2", 9, False),
     ("feat/foo-2026-12-08", 12, False),
     ("feat/foo-2026-12-08", 8, False),
+    ("release_2026-12-08_snapshot", 12, False),
+    ("release_2026-12-08_snapshot", 8, False),
 ])
 def test_branch_mentions_issue(branch, issue, match):
     mod = _load_tool()
     assert mod.branch_mentions_issue(branch, issue) is match
 
 
-@pytest.mark.parametrize("pr,issue,match", [
-    ({"headRefName": "fix/issue-1301", "title": "unrelated", "body": ""}, 1301, True),
-    ({"headRefName": "other", "title": "Fix #1301 window", "body": ""}, 1301, True),
-    ({"headRefName": "other", "title": "x", "body": "Closes 1301"}, 1301, True),
-    ({"headRefName": "other", "title": "x", "body": "See https://github.com/o/r/issues/1301"}, 1301, True),
-    ({"headRefName": "other", "title": "Fix #13010", "body": "issue 13010"}, 1301, False),
+@pytest.mark.parametrize("pr,issue,slug,match", [
+    ({"headRefName": "fix/issue-1301", "title": "unrelated", "body": ""}, 1301, "o/r", True),
+    ({"headRefName": "other", "title": "Fix #1301 window", "body": ""}, 1301, "o/r", True),
+    ({"headRefName": "other", "title": "x", "body": "Closes 1301"}, 1301, "o/r", True),
+    ({"headRefName": "other", "title": "x", "body": "See o/r#1301"}, 1301, "o/r", True),
+    ({"headRefName": "other", "title": "x", "body": "See https://github.com/o/r/issues/1301"}, 1301, "o/r", True),
+    ({"headRefName": "other", "title": "Fix #13010", "body": "issue 13010"}, 1301, "o/r", False),
+    ({"headRefName": "other", "title": "x", "body": "See other/repo#42"}, 42, "o/r", False),
+    ({"headRefName": "other", "title": "x", "body": "See https://example.com/other/issues/42"}, 42, "o/r", False),
+    ({"headRefName": "other", "title": "Fix #42abc", "body": "/issues/42abc"}, 42, "o/r", False),
 ])
-def test_pr_mentions_issue(pr, issue, match):
+def test_pr_mentions_issue(pr, issue, slug, match):
     mod = _load_tool()
-    assert mod.pr_mentions_issue(pr, issue) is match
+    assert mod.pr_mentions_issue(pr, issue, slug) is match
+
+
+def test_issue_second_worktree_without_issue_in_branch_name_is_refused(tmp_path, env):
+    """P1: --name parser --issue 1301 records branch.parser.ade-issue so a later --name parser-followup --issue 1301 refuses."""
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    first = run_tool(env, co, "--issue", "1301", name="parser")
+    assert first.returncode == 0, first.stderr
+    second = run_tool(env, co, "--issue", "1301", name="parser-followup")
+    assert second.returncode == 2
+    assert "parser (recorded for issue #1301)" in second.stderr
+    assert not (env["root"] / "proj-parser-followup-wt").exists()
+
+
+def test_issue_deleted_remote_branch_does_not_stale_block(tmp_path, env):
+    """P2: ls-remote --heads sees live remote branches, so a deleted remote branch not pruned locally does not block."""
+    bare = make_remote(tmp_path, ["main", "issue-1301-stale"], "main")
+    co = make_clone(tmp_path, bare)
+    git("branch", "-D", "issue-1301-stale", cwd=bare)
+    r = run_tool(env, co, "--issue", "1301")
+    assert r.returncode == 0, r.stderr
 
 
 def test_issue_refuses_when_remote_branch_matches(tmp_path, env):
@@ -535,7 +563,7 @@ def test_issue_allow_duplicate_warns_and_proceeds(tmp_path, env):
     co = make_clone(tmp_path, bare)
     r = run_tool(env, co, "--issue", "#1301", "--allow-duplicate")
     assert r.returncode == 0, r.stderr
-    assert "warning: issue #1301 already has existing work" in r.stderr
+    assert "warning: issue #1301 duplicate check triggered" in r.stderr
     assert "--allow-duplicate" in r.stderr
     j = json.loads(r.stdout)
     assert j["issue"] == 1301
@@ -552,13 +580,14 @@ def test_issue_clean_passes_and_records_issue(tmp_path, env):
     assert j["issue"] == 1301
 
 
-def test_issue_refuses_on_matching_open_github_pr(tmp_path, env, monkeypatch, capsys):
+def test_issue_refuses_on_matching_open_github_pr_with_explicit_host(tmp_path, env, monkeypatch, capsys):
     mod = _load_tool()
     co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    seen_args = tmp_path / "gh_args.json"
     gh_stub = tmp_path / "fake_gh"
     gh_stub.write_text(
         "#!/usr/bin/env python3\n"
-        "import json\n"
+        f"import json, sys\nopen({str(seen_args)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
         "print(json.dumps([{'number': 1311, 'title': 'Window pin (#1301)', "
         "'headRefName': 'win-pin', 'body': '', 'url': 'https://github.com/djbclark/djbclark-ade/pull/1311'}]))\n"
     )
@@ -578,10 +607,12 @@ def test_issue_refuses_on_matching_open_github_pr(tmp_path, env, monkeypatch, ca
     err = capsys.readouterr().err
     assert rc == 2
     assert "open PR #1311 [win-pin]" in err and "pull/1311" in err
+    gh_argv = json.loads(seen_args.read_text())
+    assert gh_argv[gh_argv.index("-R") + 1] == "github.com/djbclark/djbclark-ade"
     assert not (env["root"] / "proj-dup-wt").exists()
 
 
-def test_issue_gh_failure_warns_and_still_checks_branches(tmp_path, env, monkeypatch, capsys):
+def test_issue_gh_failure_refuses_incomplete_and_reports_branches(tmp_path, env, monkeypatch, capsys):
     mod = _load_tool()
     co = make_clone(tmp_path, make_remote(tmp_path, ["main", "issue-1301-branch"], "main"))
     gh_stub = tmp_path / "failing_gh"
@@ -601,6 +632,34 @@ def test_issue_gh_failure_warns_and_still_checks_branches(tmp_path, env, monkeyp
     ])
     err = capsys.readouterr().err
     assert rc == 2
-    assert "warning: gh pr list failed" in err
+    assert "open GitHub PR check incomplete: gh pr list failed" in err
     assert "origin/issue-1301-branch" in err
     assert not (env["root"] / "proj-dup-wt").exists()
+
+
+def test_issue_non_executable_gh_refuses_cleanly_and_allow_duplicate_overrides(tmp_path, env, monkeypatch, capsys):
+    mod = _load_tool()
+    co = make_clone(tmp_path, make_remote(tmp_path, ["main"], "main"))
+    gh_stub = tmp_path / "noexec_gh"
+    gh_stub.write_text("#!/usr/bin/env python3\n")
+    gh_stub.chmod(0o644)
+    real = mod.git
+
+    def fake_git(repo, *args, **kw):
+        if args == ("remote", "get-url", "origin"):
+            return subprocess.CompletedProcess(args, 0, "https://github.com/djbclark/djbclark-ade.git\n", "")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(mod, "git", fake_git)
+    env["root"].mkdir()
+    rc = mod.main([
+        "--repo", str(co), "--name", "noexec", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_stub),
+    ])
+    err = capsys.readouterr().err
+    assert rc == 2 and "cannot verify open GitHub PRs" in err
+    assert not (env["root"] / "proj-noexec-wt").exists()
+    rc2 = mod.main([
+        "--repo", str(co), "--name", "noexec", "--root", str(env["root"]),
+        "--claims-bin", str(env["stub"]), "--issue", "1301", "--gh-bin", str(gh_stub), "--allow-duplicate",
+    ])
+    assert rc2 == 0 and (env["root"] / "proj-noexec-wt").exists()
