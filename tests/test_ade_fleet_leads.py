@@ -370,7 +370,14 @@ def test_coord_fleet_lead_client_over_unix_coord_sock() -> None:
                 except OSError:
                     break
                 with conn:
-                    raw = conn.recv(65536).decode("utf-8").strip()
+                    conn.settimeout(2.0)
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    raw = buf.split(b"\n", 1)[0].decode("utf-8").strip()
                     if not raw:
                         continue
                     req = json.loads(raw)
@@ -411,3 +418,67 @@ def test_coord_fleet_lead_client_over_unix_coord_sock() -> None:
         finally:
             stop.set()
             t.join(timeout=2)
+
+
+def test_coderabbit_hardening_invariants(tmp_path: Path) -> None:
+    """Regression coverage for CodeRabbit review findings on PR #1436."""
+    repo = _init_git_repo_with_remote(tmp_path)
+    lead_id = "11111111-1111-4111-8111-111111111111"
+    succ_id = "22222222-2222-4222-8222-222222222222"
+
+    # 1. `repo_lead_host="auto"` must NOT override `.ade/fleet.toml` `lead_host = "local"`.
+    (repo / ".ade").mkdir()
+    (repo / ".ade" / "fleet.toml").write_text('schema = 1\nlead_host = "local"\n', encoding="utf-8")
+    ok_pin, why_pin = afl.is_headless_lead_eligible({"ade.lead_mode": "headless"}, repo_dir=repo, repo_lead_host="auto")
+    assert ok_pin is False and why_pin == "repo_pinned_local"
+    (repo / ".ade" / "fleet.toml").unlink()
+    (repo / ".ade").rmdir()
+
+    # 2. Transferring owner carrying `ade.creating_attempt` is NOT flagged as an orphan standby candidate.
+    xfer_rec = {
+        "repo": "demo", "epoch": 2, "state": "transferring",
+        "owner": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": lead_id},
+        "candidate": {"host": "vps-hub", "server_id": "srv_VPS", "attempt_id": "xf-2", "fence_deadline_ms": 1_700_000_200_000},
+        "predecessor": None,
+    }
+    assert afl.is_orphaned_standby_candidate({"ade.creating_attempt": "att-orig"}, lead_id, xfer_rec, now_ms=1_700_000_050_000) is False
+    assert afl.is_orphaned_standby_candidate({"ade.creating_attempt": "att-other"}, succ_id, xfer_rec, now_ms=1_700_000_050_000) is True
+
+    # 3. `accept_lead_transfer` rejects mismatched successor host/server_id even when seq/epoch/attempt match.
+    store = _MockLeadStore()
+    t0 = 1_700_000_000_000
+    s1, _ = store.cas_lead("demo", 0, {
+        "repo": "demo", "epoch": 1, "state": "transferring",
+        "owner": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": lead_id},
+        "candidate": {"host": "mac", "server_id": "srv_MAC", "attempt_id": "xf-1", "fence_deadline_ms": t0 + 120_000},
+        "predecessor": None,
+    })
+    bad_host = afl.accept_lead_transfer(
+        store, "demo", expected_seq=s1, expected_epoch=1, attempt_id="xf-1",
+        successor_host="vps-hub", successor_server_id="srv_VPS", successor_agent_id=succ_id, now_ms=t0 + 5_000,
+    )
+    assert bad_host["status"] == "aborted_fenced"
+
+    # 4. Detached HEAD local-only commit blocks cross-host handoff preflight.
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach", "HEAD"], check=True)
+    (repo / "README.md").write_text("detached local commit\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-am", "detached"], check=True)
+    claims_dir = tmp_path / "c_empty"
+    reports_dir = tmp_path / "r_empty"
+    claims_dir.mkdir()
+    reports_dir.mkdir()
+    det = afl.check_cross_host_handoff_preflight(
+        repo, lead_id=lead_id, claims_dir=claims_dir, reports_dir=reports_dir, labels={"ade.lead_mode": "headless"}
+    )
+    assert det["ok"] is False and "unpushed_local_commits" in det["blockers"]
+
+    # 5. Unprovisioned `provisioned: false` response returns distinct error instead of empty success.
+    class _UnprovClient:
+        def _call(self, cmd: str, _body: dict[str, Any]):
+            if cmd == "fleet lead get":
+                return {"provisioned": False, "repo": "demo", "seq": 0, "record": None}, None
+            return {"provisioned": False, "leads": []}, None
+
+    uc = afl.CoordFleetLeadClient(coord_client=_UnprovClient())  # type: ignore[arg-type]
+    assert uc.get_lead("demo") == (0, None, "fleet_leads_not_provisioned")
+    assert uc.list_leads() == (None, "fleet_leads_not_provisioned")

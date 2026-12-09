@@ -52,15 +52,15 @@ def is_headless_lead_eligible(
     lbl = labels if isinstance(labels, dict) else {}
     if lbl.get("ade.lead_mode") != "headless":
         return False, "lead_not_headless_opt_in"
-    eff_lead_host = repo_lead_host
-    if eff_lead_host is None and repo_dir is not None:
+    if repo_lead_host == "local":
+        return False, "repo_pinned_local"
+    if repo_dir is not None:
         try:
             rcfg = fleet_cfg.load_repo_fleet_config(repo_dir)
-            eff_lead_host = str(rcfg.get("lead_host") or "auto")
+            if str(rcfg.get("lead_host") or "auto") == "local":
+                return False, "repo_pinned_local"
         except fleet_cfg.FleetConfigError as exc:
             return False, f"invalid_repo_fleet_config:{exc}"
-    if eff_lead_host == "local":
-        return False, "repo_pinned_local"
     return True, "eligible"
 
 
@@ -89,6 +89,8 @@ class CoordFleetLeadClient:
             return 0, None, err
         if not isinstance(res, dict):
             return 0, None, "coord_bad_response"
+        if res.get("provisioned") is False:
+            return 0, None, "fleet_leads_not_provisioned"
         seq = res.get("seq", 0)
         if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
             return 0, None, "coord_bad_seq"
@@ -118,6 +120,8 @@ class CoordFleetLeadClient:
             return None, err
         if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
             return None, "coord_bad_response"
+        if res.get("provisioned") is False:
+            return None, "fleet_leads_not_provisioned"
         out: list[dict[str, Any]] = []
         for item in res["leads"]:
             if not isinstance(item, dict):
@@ -277,16 +281,21 @@ def commit_lead_create(
     validate_repo_slug(repo)
     if not UUID_RE.fullmatch(agent_id):
         raise FleetLeadError(f"invalid agent_id: {agent_id!r}")
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     cur_seq, cur_rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if cur_seq != expected_seq or not isinstance(cur_rec, dict) or cur_rec.get("state") != "creating":
         return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
     if int(cur_rec.get("epoch") or 0) != int(epoch):
         return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
     cand = cur_rec.get("candidate") if isinstance(cur_rec.get("candidate"), dict) else None
-    if cand is None or cand.get("attempt_id") != attempt_id:
+    if (
+        cand is None
+        or cand.get("attempt_id") != attempt_id
+        or cand.get("host") != host
+        or cand.get("server_id") != server_id
+    ):
         return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
     fence_dl = int(cand.get("fence_deadline_ms") or 0)
     if t_ms >= fence_dl:
@@ -330,9 +339,11 @@ def is_orphaned_standby_candidate(
         return True
     state = lead_record.get("state")
     owner = lead_record.get("owner") if isinstance(lead_record.get("owner"), dict) else None
+    if state in ("active", "transferring") and owner is not None and owner.get("agent_id") == agent_id:
+        # Active or transferring owner is never an orphan standby candidate.
+        return False
     if state == "active":
-        # If this agent IS the committed active owner, it is NOT an orphan!
-        return owner is None or owner.get("agent_id") != agent_id
+        return True
     cand = lead_record.get("candidate") if isinstance(lead_record.get("candidate"), dict) else None
     if state == "creating" and cand is not None:
         if cand.get("attempt_id") != attempt:
@@ -392,16 +403,29 @@ def check_cross_host_handoff_preflight(
     elif out_stash.strip():
         blockers.append("non_empty_stash")
 
-    # 3. Dirty or unpushed submodules
+    # 3. Dirty, uninitialized, or unpushed submodules (fail closed if inspection fails)
     rc_sub, out_sub = _git_out(repo, ["submodule", "status", "--recursive"])
-    if rc_sub == 0 and out_sub.strip():
+    if rc_sub != 0:
+        blockers.append("git_submodule_check_failed")
+    elif out_sub.strip():
         for ln in out_sub.splitlines():
-            if ln and ln[0] in ("+", "-", "U"):
+            if not ln:
+                continue
+            if ln[0] in ("+", "-", "U"):
                 blockers.append("dirty_or_uninit_submodule")
                 break
+            # Format: " <sha> <path> (<describe>)" or " <sha> <path>"
+            parts = ln[1:].split(None, 2)
+            if len(parts) >= 2:
+                sub_path = repo / parts[1]
+                rc_sst, out_sst = _git_out(sub_path, ["status", "--porcelain"])
+                rc_sun, out_sun = _git_out(sub_path, ["log", "HEAD", "--branches", "--not", "--remotes", "--oneline", "-n", "1"])
+                if rc_sst != 0 or rc_sun != 0 or out_sst.strip() or out_sun.strip():
+                    blockers.append("dirty_or_unpushed_submodule")
+                    break
 
-    # 4. Unpushed commits on HEAD or local branches (against upstream / origin)
-    rc_unpushed, out_unpushed = _git_out(repo, ["log", "--branches", "--not", "--remotes", "--oneline", "-n", "1"])
+    # 4. Unpushed commits on HEAD (including detached HEAD) or local branches (against remotes)
+    rc_unpushed, out_unpushed = _git_out(repo, ["log", "HEAD", "--branches", "--not", "--remotes", "--oneline", "-n", "1"])
     if rc_unpushed != 0:
         blockers.append("git_unpushed_check_failed")
     elif out_unpushed.strip():
@@ -524,10 +548,10 @@ def accept_lead_transfer(
     validate_repo_slug(repo)
     if not UUID_RE.fullmatch(successor_agent_id):
         raise FleetLeadError(f"invalid successor_agent_id: {successor_agent_id!r}")
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     seq, rec, err = client.get_lead(repo)
     if err is not None:
         return {"status": "error", "error": err}
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if not isinstance(rec, dict) or seq != expected_seq or rec.get("state") != "transferring":
         return {"status": "aborted_fenced", "reason": "transfer_no_longer_pending"}
     cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
@@ -535,9 +559,11 @@ def accept_lead_transfer(
         int(rec.get("epoch") or 0) != int(expected_epoch)
         or cand is None
         or cand.get("attempt_id") != attempt_id
+        or cand.get("host") != successor_host
+        or cand.get("server_id") != successor_server_id
         or t_ms >= int(cand.get("fence_deadline_ms") or 0)
     ):
-        return {"status": "aborted_fenced", "reason": "fence_expired_or_attempt_mismatch"}
+        return {"status": "aborted_fenced", "reason": "fence_expired_or_candidate_mismatch"}
 
     next_epoch = int(expected_epoch) + 1
     active_rec: dict[str, Any] = {
