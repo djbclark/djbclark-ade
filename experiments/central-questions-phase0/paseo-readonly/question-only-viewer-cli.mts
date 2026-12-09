@@ -76,22 +76,27 @@ function render(): void {
   }
 }
 
-await viewer.connectAndSnapshot(credentials);
+const initialPanel = await viewer.connectAndSnapshot(credentials);
 render();
 
 if (once) {
   await viewer.signOutAndDisconnect();
   viewer.close();
-  process.exit(0);
+  process.exit(initialPanel.kind === "unknown" ? 1 : 0);
 }
 
 const menu = "Commands: r Refresh | c Reconnect (fresh sign-in) | x Disconnect | d <text> Save local draft (card 1) | q Quit";
 process.stdout.write(`\n${menu}\n`);
 
 const rl = createInterface({ input: process.stdin, output: process.stdout, historySize: 0 });
-rl.on("line", async (line) => {
+let commandQueue = Promise.resolve();
+let closing = false;
+
+async function handleLine(line: string): Promise<void> {
+  if (closing) return;
   const trimmed = line.trim();
   if (trimmed === "q") {
+    closing = true;
     rl.close();
     return;
   }
@@ -111,10 +116,17 @@ rl.on("line", async (line) => {
   }
   render();
   process.stdout.write(`\n${menu}\n`);
+}
+
+rl.on("line", (line) => {
+  commandQueue = commandQueue.then(() => handleLine(line));
 });
 
-rl.on("close", async () => {
-  await viewer.signOutAndDisconnect();
-  viewer.close();
-  process.exit(0);
+rl.on("close", () => {
+  closing = true;
+  void commandQueue.finally(async () => {
+    await viewer.signOutAndDisconnect();
+    viewer.close();
+    process.exit(0);
+  });
 });

@@ -1112,3 +1112,580 @@ test("interactive CLI preserves local draft across disconnect and fresh reconnec
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Finding 1: verified-empty (idle) snapshots enforce snapshot TTL and remaining admission expiry on both timer and clock", async () => {
+  let currentNow = 1_733_770_600_000;
+  let scheduledFn: (() => void) | null = null;
+  let scheduledDelay: number | null = null;
+  let invalidations = 0;
+
+  const server = await startQuestionOnlyProjectionServer({
+    viewers: [VIEWER_A],
+    now: () => currentNow,
+    admissionTtlMs: 10_000,
+    snapshotTtlMs: 1_500,
+    privateReader: {
+      readScopeSnapshot: (_scopeId, t) => ({
+        state: "verified",
+        observedAt: t,
+        questions: [],
+      }),
+    },
+  });
+
+  const viewer = createQuestionOnlyViewerClient({
+    baseUrl: server.baseUrl!,
+    now: () => currentNow,
+    schedule: (fn, delayMs) => {
+      scheduledFn = fn;
+      scheduledDelay = delayMs;
+      return fn;
+    },
+    cancelTimer: (timer) => {
+      if (scheduledFn === timer) scheduledFn = null;
+    },
+    onInvalidate: () => {
+      invalidations += 1;
+    },
+  });
+
+  try {
+    // 1. Timer-driven expiry on empty (idle) snapshot with snapshotTtlMs=1500 (< 5000ms).
+    const p1 = await viewer.connectAndSnapshot({
+      principalId: VIEWER_A.principalId,
+      secret: VIEWER_A.secret,
+      scopeId: "scope-alpha",
+    });
+    assert.equal(p1.kind, "idle");
+    assert.ok(scheduledFn !== null);
+    assert.ok(scheduledDelay !== null && scheduledDelay <= 1_500, `expected delay <= 1500, got ${scheduledDelay}`);
+
+    currentNow += 1_500;
+    scheduledFn!();
+    assert.ok(invalidations >= 1);
+    assert.equal(viewer.panel().kind, "unknown");
+
+    // 2. Clock-read-driven expiry on empty (idle) snapshot without firing timer.
+    const p2 = await viewer.connectAndSnapshot({
+      principalId: VIEWER_A.principalId,
+      secret: VIEWER_A.secret,
+      scopeId: "scope-alpha",
+    });
+    assert.equal(p2.kind, "idle");
+    currentNow += 1_600;
+    assert.equal(viewer.panel().kind, "unknown", "empty snapshot must not outlive snapshotTtlMs on clock read");
+
+    // 3. Remaining admission TTL shorter than 5000ms clamps timer and expires at session.expiresAt.
+    const serverShortAdm = await startQuestionOnlyProjectionServer({
+      viewers: [VIEWER_A],
+      now: () => currentNow,
+      admissionTtlMs: 2_000,
+      snapshotTtlMs: 4_000,
+      privateReader: {
+        readScopeSnapshot: (_scopeId, t) => ({
+          state: "verified",
+          observedAt: t,
+          questions: [],
+        }),
+      },
+    });
+    const viewer2 = createQuestionOnlyViewerClient({
+      baseUrl: serverShortAdm.baseUrl!,
+      now: () => currentNow,
+      schedule: (fn, delayMs) => {
+        scheduledFn = fn;
+        scheduledDelay = delayMs;
+        return fn;
+      },
+      cancelTimer: (timer) => {
+        if (scheduledFn === timer) scheduledFn = null;
+      },
+      onInvalidate: () => {
+        invalidations += 1;
+      },
+    });
+    try {
+      const p3 = await viewer2.connectAndSnapshot({
+        principalId: VIEWER_A.principalId,
+        secret: VIEWER_A.secret,
+        scopeId: "scope-alpha",
+      });
+      assert.equal(p3.kind, "idle");
+      assert.ok(scheduledDelay !== null && scheduledDelay <= 2_000, `expected delay <= 2000, got ${scheduledDelay}`);
+      currentNow += 2_000;
+      assert.equal(viewer2.panel().kind, "unknown");
+      assert.equal(serverShortAdm.stats().activeAdmissions, 0, "expired admission must not count as active");
+    } finally {
+      viewer2.close();
+      await serverShortAdm.close();
+    }
+  } finally {
+    viewer.close();
+    await server.close();
+  }
+});
+
+test("Finding 2: async read timeout/abort, concurrency cap, pre-await readSeq order fence, no TTL extension or future observedAt coercion", async () => {
+  let currentNow = 1_733_770_700_000;
+  let mode: "hang" | "out_of_order" | "slow_expire" | "future_obs" | "stale_obs" | "clock_rollback" = "hang";
+  let abortedCount = 0;
+  const resolvers: Array<() => void> = [];
+
+  const server = await startQuestionOnlyProjectionServer({
+    viewers: [VIEWER_A],
+    now: () => currentNow,
+    admissionTtlMs: 20_000,
+    snapshotTtlMs: 2_000,
+    readTimeoutMs: 80,
+    maxConcurrentReadsPerAdmission: 2,
+    privateReader: {
+      async readScopeSnapshot(_scopeId, t, signal) {
+        signal?.addEventListener("abort", () => {
+          abortedCount += 1;
+        });
+        if (mode === "hang") {
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { state: "unknown", observedAt: t, reason: "aborted" };
+        }
+        if (mode === "out_of_order") {
+          const idx = resolvers.length;
+          await new Promise<void>((resolve) => resolvers.push(resolve));
+          return {
+            state: "verified",
+            observedAt: t,
+            questions: [
+              makeCedarMapleQuestion({
+                turnId: idx === 0 ? "turn-older-1" : "turn-newer-2",
+                rpcDialogId:
+                  idx === 0
+                    ? "11111111-1111-4111-8111-111111111111"
+                    : "22222222-2222-4222-8222-222222222222",
+              }),
+            ],
+          };
+        }
+        if (mode === "slow_expire") {
+          // Simulate clock advancing past readStartTime + snapshotTtlMs during async read.
+          currentNow += 2_500;
+          return { state: "verified", observedAt: t, questions: [makeCedarMapleQuestion()] };
+        }
+        if (mode === "future_obs") {
+          return { state: "verified", observedAt: t + 500, questions: [makeCedarMapleQuestion()] };
+        }
+        if (mode === "stale_obs") {
+          return { state: "verified", observedAt: t - 3_000, questions: [makeCedarMapleQuestion()] };
+        }
+        // clock_rollback
+        currentNow -= 10;
+        return { state: "verified", observedAt: t, questions: [makeCedarMapleQuestion()] };
+      },
+    },
+  });
+
+  try {
+    const base = server.baseUrl!;
+    const signIn = await rawHttp(
+      base,
+      "POST",
+      "/fixture/v1/viewer/sign-in",
+      { "Content-Type": "application/json" },
+      JSON.stringify({ principalId: VIEWER_A.principalId, secret: VIEWER_A.secret, scopeId: "scope-alpha" }),
+    );
+    assert.equal(signIn.status, 200);
+    const adm = JSON.parse(signIn.bodyText);
+    const headers = {
+      Authorization: `Bearer ${adm.token}`,
+      "X-Fixture-Admission-Id": adm.admissionId,
+      "X-Fixture-Scope": "scope-alpha",
+    };
+
+    // 1. Hung async read times out promptly (504) and triggers AbortSignal.
+    const rTimeout = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(rTimeout.status, 504);
+    assert.ok(abortedCount >= 1);
+
+    // 2. Out-of-order async server reads + concurrency cap (3rd concurrent returns 429).
+    mode = "out_of_order";
+    const req1 = rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    while (resolvers.length < 1) await delay(5);
+    const req2 = rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    while (resolvers.length < 2) await delay(5);
+    // 3rd concurrent request exceeds maxConcurrentReadsPerAdmission=2 -> 429 without calling privateReader.
+    const callsBeforeCap = server.stats().privateReaderCalls;
+    const req3 = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(req3.status, 429);
+    assert.equal(server.stats().privateReaderCalls, callsBeforeCap);
+
+    // Release newer read #2 FIRST, then older read #1.
+    resolvers[1]();
+    const res2 = await req2;
+    assert.equal(res2.status, 200);
+    const snap2 = JSON.parse(res2.bodyText);
+    assert.equal(snap2.state, "verified");
+    assert.equal(snap2.questions[0].binding.turnId, "turn-newer-2");
+
+    resolvers[0]();
+    const res1 = await req1;
+    assert.equal(res1.status, 409, "older read completing after newer readSeq must fail closed with 409");
+
+    // 3. Slow read that exceeds snapshotTtlMs during await -> unknown (no post-read TTL extension).
+    mode = "slow_expire";
+    const resSlow = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(resSlow.status, 200);
+    const snapSlow = JSON.parse(resSlow.bodyText);
+    assert.equal(snapSlow.state, "unknown");
+    assert.equal(snapSlow.reason, "snapshot_expired_during_read");
+
+    // 4. Future observedAt -> unknown (never silently coerced to postReadTime).
+    mode = "future_obs";
+    const resFuture = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(resFuture.status, 200);
+    const snapFuture = JSON.parse(resFuture.bodyText);
+    assert.equal(snapFuture.state, "unknown");
+    assert.equal(snapFuture.reason, "invalid_observed_at");
+
+    // 5. Already-stale observedAt -> unknown (snapshot_expired_during_read).
+    mode = "stale_obs";
+    const resStale = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(resStale.status, 200);
+    const snapStale = JSON.parse(resStale.bodyText);
+    assert.equal(snapStale.state, "unknown");
+    assert.equal(snapStale.reason, "snapshot_expired_during_read");
+
+    // 6. Clock rollback during async read -> 503 clock_unavailable.
+    mode = "clock_rollback";
+    const resRollback = await rawHttp(base, "GET", "/fixture/v1/viewer/snapshot", headers);
+    assert.equal(resRollback.status, 503);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Finding 3: pi-private-reader requires positive title match, retires per-turn witnesses, enforces workspaceId, single-agent binding, chunked stderr, and exact inventory identity", async () => {
+  const pendingMap = new Map<string, Record<string, unknown>>();
+  let providerInventory: unknown[] | null = null;
+  let workspaceId: string | undefined = "ws-1";
+  let agentSession: { id: string; getPendingPermissions?: () => unknown[] } = {
+    id: "sess-1",
+    getPendingPermissions: () => providerInventory ?? [...pendingMap.values()],
+  };
+  let listener: ((entry: Record<string, unknown>) => void) | null = null;
+
+  const fakeManager = {
+    getAgent: (id: string) =>
+      id === "agent-pi-1" || id === "agent-pi-2"
+        ? {
+            id,
+            workspaceId,
+            provider: "pi",
+            session: agentSession,
+            pendingPermissions: pendingMap,
+          }
+        : undefined,
+    subscribe: (fn: (entry: Record<string, unknown>) => void) => {
+      listener = fn;
+      return () => {
+        listener = null;
+      };
+    },
+  };
+
+  const reader = createPiPrivateQuestionReader({
+    daemonId: "daemon-1",
+    scopeId: "scope-pi",
+    workspaceId: "ws-1",
+    agentId: "agent-pi-1",
+    agentManager: fakeManager,
+  });
+
+  const makeFakeChild = (pid: number) =>
+    Object.assign(new EventEmitter(), {
+      pid,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null,
+      signalCode: null,
+    });
+
+  const child1 = makeFakeChild(5101);
+  reader.observeSpawnedPiChild(child1 as unknown as ReturnType<typeof spawn>, "agent-pi-1");
+  child1.stdout.write(JSON.stringify({ type: "response", command: "get_state", success: true }) + "\n");
+  await delay(15);
+
+  const req1 = {
+    id: "rpiv-question:call_fixture_tree_1",
+    provider: "pi",
+    kind: "question",
+    input: makeCedarMapleQuestion().questionnaire,
+  };
+  pendingMap.set(req1.id, req1);
+  listener!({
+    type: "agent_stream",
+    agentId: "agent-pi-1",
+    event: { type: "permission_requested", provider: "pi", request: req1, turnId: "turn-1" },
+  });
+
+  // Chunk-split stderr witness across two writes (tests line buffering).
+  child1.stderr.write('RPIV_FIXTURE {"toolCall');
+  await delay(10);
+  child1.stderr.write('Id":"call_fixture_tree_1"}\n');
+  await delay(15);
+
+  // Unmatched/wrong-title select dialog MUST NOT correlate (no untitled fallback!).
+  child1.stdout.write(
+    JSON.stringify({
+      type: "extension_ui_request",
+      method: "select",
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      title: "[Other] Unrelated dialog title",
+    }) + "\n",
+  );
+  await delay(15);
+  const wrongTitle = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(wrongTitle.state, "unknown");
+  if (wrongTitle.state === "unknown") assert.equal(wrongTitle.reason, "rpc_dialog_uuid_not_observed");
+
+  // Positively matched dialog correlates cleanly.
+  child1.stdout.write(
+    JSON.stringify({
+      type: "extension_ui_request",
+      method: "select",
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      title: "[Tree] Which fictional tree?",
+    }) + "\n",
+  );
+  await delay(15);
+  const turn1Snap = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(turn1Snap.state, "verified");
+  if (turn1Snap.state === "verified") {
+    assert.equal(turn1Snap.questions[0].rpcDialogId, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  }
+
+  // Exact inventory identity mismatch (same length 1, cloned object) -> unknown!
+  providerInventory = [{ ...req1 }];
+  const invMismatch = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(invMismatch.state, "unknown");
+  if (invMismatch.state === "unknown") assert.equal(invMismatch.reason, "provider_inventory_disagreement");
+  providerInventory = null;
+
+  // Missing/undefined workspaceId fails closed (not skipped).
+  workspaceId = undefined;
+  const noWs = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(noWs.state, "unknown");
+  if (noWs.state === "unknown") assert.equal(noWs.reason, "workspace_mismatch");
+  workspaceId = "ws-1";
+
+  // Foreign-agent child does not hijack agent-pi-1's active launch.
+  const foreignChild = makeFakeChild(5999);
+  reader.observeSpawnedPiChild(foreignChild as unknown as ReturnType<typeof spawn>, "agent-foreign");
+  foreignChild.stdout.write(JSON.stringify({ type: "response", command: "get_state", success: true }) + "\n");
+  await delay(10);
+  assert.equal(reader.activeLaunch()?.pid, 5101);
+
+  // Retire Turn 1 on the SAME Pi child -> then start Turn 2 reusing call_fixture_tree_1.
+  // Turn 1's stderr witness and dialog UUID MUST be retired and NOT reused by Turn 2!
+  pendingMap.delete(req1.id);
+  listener!({
+    type: "agent_stream",
+    agentId: "agent-pi-1",
+    event: { type: "permission_resolved", provider: "pi", requestId: req1.id },
+  });
+
+  const req2 = {
+    id: "rpiv-question:call_fixture_tree_1",
+    provider: "pi",
+    kind: "question",
+    input: makeCedarMapleQuestion().questionnaire,
+  };
+  pendingMap.set(req2.id, req2);
+  listener!({
+    type: "agent_stream",
+    agentId: "agent-pi-1",
+    event: { type: "permission_requested", provider: "pi", request: req2, turnId: "turn-2" },
+  });
+
+  // Without fresh Turn 2 witness/dialog -> MUST stay unknown!
+  const turn2BeforeWitness = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(turn2BeforeWitness.state, "unknown");
+  if (turn2BeforeWitness.state === "unknown") {
+    assert.equal(turn2BeforeWitness.reason, "rpiv_tool_call_not_witnessed");
+  }
+
+  // Fresh Turn 2 witness alone (still missing fresh dialog) -> MUST stay unknown!
+  child1.stderr.write('RPIV_FIXTURE {"toolCallId":"call_fixture_tree_1"}\n');
+  await delay(15);
+  const turn2BeforeDialog = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(turn2BeforeDialog.state, "unknown");
+  if (turn2BeforeDialog.state === "unknown") {
+    assert.equal(turn2BeforeDialog.reason, "rpc_dialog_uuid_not_observed");
+  }
+
+  // Fresh Turn 2 dialog arrives -> verifies with Turn 2's NEW dialog UUID!
+  child1.stdout.write(
+    JSON.stringify({
+      type: "extension_ui_request",
+      method: "select",
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      title: "[Tree] Which fictional tree?",
+    }) + "\n",
+  );
+  await delay(15);
+  const turn2Snap = reader.readScopeSnapshot("scope-pi", Date.now());
+  assert.equal(turn2Snap.state, "verified");
+  if (turn2Snap.state === "verified") {
+    assert.equal(turn2Snap.questions[0].binding.turnId, "turn-2");
+    assert.equal(turn2Snap.questions[0].rpcDialogId, "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+  }
+
+  // Rebinding to agent-pi-2 retires agent-pi-1's launch so agent-pi-2 cannot inherit it.
+  reader.bindAgent("agent-pi-2");
+  assert.equal(reader.activeLaunch(), null);
+  reader.close();
+});
+
+test("Finding 4: aligned MAX_QUESTIONS=8 cap accepts 8 questions and fails closed to unknown at 9", async () => {
+  const currentNow = 1_733_770_800_000;
+  const makeNQuestions = (n: number): PrivateQuestionRecord[] =>
+    Array.from({ length: n }, (_, i) =>
+      makeCedarMapleQuestion({
+        toolCallId: `call_fixture_tree_${i + 1}`,
+        rpcDialogId: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+      }),
+    );
+
+  let count = 8;
+  const server = await startQuestionOnlyProjectionServer({
+    viewers: [VIEWER_A],
+    now: () => currentNow,
+    privateReader: {
+      readScopeSnapshot: (_scopeId, t) => ({
+        state: "verified",
+        observedAt: t,
+        questions: makeNQuestions(count),
+      }),
+    },
+  });
+
+  const viewer = createQuestionOnlyViewerClient({
+    baseUrl: server.baseUrl!,
+    now: () => currentNow,
+    schedule: () => null,
+    cancelTimer: () => {},
+  });
+
+  try {
+    const p8 = await viewer.connectAndSnapshot({
+      principalId: VIEWER_A.principalId,
+      secret: VIEWER_A.secret,
+      scopeId: "scope-alpha",
+    });
+    assert.equal(p8.kind, "cards");
+    assert.equal(p8.questions.length, 8);
+
+    count = 9;
+    const p9 = await viewer.refresh();
+    assert.equal(p9.kind, "unknown");
+    assert.match(p9.reason, /question_inventory_out_of_bounds/);
+  } finally {
+    viewer.close();
+    await server.close();
+  }
+});
+
+test("low hardening: strict envelope keys, routine refresh suppresses false onInvalidate, and CLI --once exits 1 on unknown", async () => {
+  const currentNow = 1_733_770_900_000;
+  let stateMode: "valid" | "unknown" = "valid";
+  const server = await startQuestionOnlyProjectionServer({
+    viewers: [VIEWER_A],
+    now: () => currentNow,
+    privateReader: {
+      readScopeSnapshot: (_scopeId, t) =>
+        stateMode === "valid"
+          ? { state: "verified", observedAt: t, questions: [makeCedarMapleQuestion()] }
+          : { state: "unknown", observedAt: t, reason: "not_ready" },
+    },
+  });
+
+  let invalidations = 0;
+  const viewer = createQuestionOnlyViewerClient({
+    baseUrl: server.baseUrl!,
+    now: () => currentNow,
+    schedule: () => null,
+    cancelTimer: () => {},
+    onInvalidate: () => {
+      invalidations += 1;
+    },
+  });
+
+  try {
+    const p1 = await viewer.connectAndSnapshot({
+      principalId: VIEWER_A.principalId,
+      secret: VIEWER_A.secret,
+      scopeId: "scope-alpha",
+    });
+    assert.equal(p1.kind, "cards");
+    const invAfterConnect = invalidations;
+    const p2 = await viewer.refresh();
+    assert.equal(p2.kind, "cards");
+    assert.equal(invalidations, invAfterConnect, "routine refresh must not fire spurious onInvalidate");
+
+    // Corrupt snapshot envelope with extra unknown key must fail closed without advancing seq.
+    const realTransport = createLoopbackHttpTransport({ baseUrl: server.baseUrl! });
+    const extraKeyViewer = createQuestionOnlyViewerClient({
+      now: () => currentNow,
+      schedule: () => null,
+      cancelTimer: () => {},
+      transport: {
+        async request(req) {
+          const res = await realTransport.request(req);
+          if (req.path === "/fixture/v1/viewer/snapshot" && res.status === 200) {
+            const obj = JSON.parse(res.bodyText);
+            obj.unexpectedExtraField = true;
+            return { status: 200, bodyText: JSON.stringify(obj) };
+          }
+          return res;
+        },
+      },
+    });
+    try {
+      const bad = await extraKeyViewer.connectAndSnapshot({
+        principalId: VIEWER_A.principalId,
+        secret: VIEWER_A.secret,
+        scopeId: "scope-alpha",
+      });
+      assert.equal(bad.kind, "unknown");
+      assert.equal(bad.reason, "snapshot_envelope_mismatch");
+    } finally {
+      extraKeyViewer.close();
+    }
+
+    // CLI --once exits 1 when server returns unknown.
+    stateMode = "unknown";
+    const cliUnknown = await new Promise<{ code: number | null; stdout: string }>((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [join(import.meta.dirname, "question-only-viewer-cli.mts"), "--url", server.baseUrl!, "--once"],
+        {
+          env: {
+            PATH: process.env.PATH,
+            ADE_QOV_PRINCIPAL: VIEWER_A.principalId,
+            ADE_QOV_SECRET: VIEWER_A.secret,
+            ADE_QOV_SCOPE: "scope-alpha",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stdout = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout }));
+    });
+    assert.equal(cliUnknown.code, 1);
+    assert.match(cliUnknown.stdout, /Questions: UNKNOWN/);
+  } finally {
+    viewer.close();
+    await server.close();
+  }
+});

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -52,6 +53,42 @@ const observeExtension = join(scratchRoot, "observe-question.ts");
 const source = (rel: string) =>
   import(pathToFileURL(join(fork12Root, "packages/server/src/server", rel)).href);
 const logger = createRequire(join(fork12Root, "package.json"))("pino")({ level: "silent" });
+
+const PINNED_PI_LOCK_SHA256 = "b4bac5df54d3d6d100348ef35ecb716896e3ae56c23c9a3236d9365cdf8062ea";
+const PINNED_FORK12_REV = "b26c8fc52c70bef5175a74c061a1cd1be5d6c897";
+
+const piLockSha256 = createHash("sha256")
+  .update(readFileSync(join(scratchRoot, "package-lock.json")))
+  .digest("hex");
+assert.equal(
+  piLockSha256,
+  PINNED_PI_LOCK_SHA256,
+  `Scratch package-lock.json SHA-256 mismatch: ${piLockSha256}`,
+);
+
+const fork12Pkg = JSON.parse(readFileSync(join(fork12Root, "package.json"), "utf8")) as {
+  name?: string;
+  version?: string;
+};
+assert.equal(fork12Pkg.version, "0.20.1", `Unexpected Fork 12 package.json version: ${fork12Pkg.version}`);
+
+const provenanceFile = join(scratchRoot, ".fork12-provenance.json");
+let fork12SourceRev = "unattested_external_scratch";
+let fork12ProvenanceVerified = false;
+let fork12TreeSha: string | null = null;
+if (existsSync(provenanceFile)) {
+  const prov = JSON.parse(readFileSync(provenanceFile, "utf8")) as {
+    commit?: string;
+    treeSha?: string;
+    archiveSha256?: string;
+  };
+  if (typeof prov.commit === "string" && /^[a-f0-9]{40}$/.test(prov.commit)) {
+    assert.equal(prov.commit, PINNED_FORK12_REV, `Scratch Fork 12 commit mismatch: ${prov.commit}`);
+    fork12SourceRev = prov.commit;
+    fork12ProvenanceVerified = true;
+    fork12TreeSha = typeof prov.treeSha === "string" ? prov.treeSha : null;
+  }
+}
 
 const QUESTION_TEXT = "Which fictional tree?";
 const REUSED_TOOL_CALL_ID = "call_fixture_tree_1";
@@ -235,7 +272,7 @@ try {
   const runtime = new PiCliRuntime({
     logger,
     command: [piBinary],
-    requestTimeoutMs: 5_000,
+    requestTimeoutMs: 10_000,
     spawnProcess: (spec: { argv: string[]; cwd: string; wrap?: unknown }) => {
       assert.equal(spec.argv[0], piBinary);
       assert(spec.argv.includes("rpc"));
@@ -456,8 +493,10 @@ try {
 
   try {
     await ctx!.client.refreshAgent(row1.id);
-    // Allow brief settle for reopened Pi child spawn + handshake.
-    for (let i = 0; i < 40 && piReader.launches().length <= launchesBeforeReopen; i++) {
+    // Allow brief settle for reopened Pi child spawn + verified get_state handshake.
+    for (let i = 0; i < 60; i++) {
+      const active = piReader.activeLaunch();
+      if (active && active.generation > q1.launch.generation && !active.exited) break;
       await delay(50);
     }
   } catch {
@@ -468,9 +507,15 @@ try {
   const midPanel = await viewerClient.refresh();
   assert.notEqual(midPanel.kind, "cards", "old launch 1 question must not remain visible after cancel/reopen");
 
-  if (reopenKind === "stable_agent_reopen" && piReader.launches().length <= launchesBeforeReopen) {
-    // refreshAgent did not spawn a new Pi child process; explicitly fall back to a
-    // replacement Pi agent on the same disposable daemon and record it honestly.
+  const activeAfterReopen = piReader.activeLaunch();
+  if (
+    reopenKind !== "stable_agent_reopen" ||
+    piReader.launches().length <= launchesBeforeReopen ||
+    !activeAfterReopen ||
+    activeAfterReopen.generation <= q1.launch.generation
+  ) {
+    // refreshAgent did not leave a live handshaked replacement Pi child; fall back to
+    // a replacement Pi agent on the same disposable daemon and record it honestly.
     reopenKind = "replacement_agent_same_daemon";
     const row2 = (await ctx!.client.createAgent({
       workspaceId,
@@ -540,7 +585,14 @@ try {
 
   receipt = {
     fixtureNotice: FIXTURE_NOTICE,
-    fork12SourceRev: "b26c8fc52c70bef5175a74c061a1cd1be5d6c897",
+    fork12SourceRev,
+    runtimeProvenance: {
+      piLockSha256,
+      piLockMatchesPinned: piLockSha256 === PINNED_PI_LOCK_SHA256,
+      fork12PackageVersion: fork12Pkg.version,
+      fork12ProvenanceVerified,
+      fork12TreeSha,
+    },
     deliveryMode: "snapshot-only",
     viewerPushVerified: false,
     viewerAuthVerified: true,

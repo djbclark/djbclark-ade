@@ -15,7 +15,7 @@ import { createRequire } from "node:module";
 export const EXPECTED_FIXTURE_NOTICE =
   "DISPOSABLE_QUESTION_ONLY_PROJECTION_FIXTURE_NOT_NATIVE_PASEO_AUTH" as const;
 const MAX_RESPONSE_BYTES = 16 * 1024;
-const MAX_QUESTIONS = 24;
+const MAX_QUESTIONS = 8; // aligned with scratch-console-lease.cjs MAX_ROWS
 const MAX_DRAFTS = 64;
 const DEFAULT_TIMEOUT_MS = 3_000;
 
@@ -485,6 +485,9 @@ interface ActiveSession {
   principalId: string;
   scopeId: string;
   expiresAt: number;
+  snapshotExpiresAt: number | null;
+  pendingEffectiveExpiry: number | null;
+  refreshingLease: boolean;
   acceptedSnapshotSeq: number;
   controller: LeaseController;
   notifySource: Listener;
@@ -536,6 +539,9 @@ export function createQuestionOnlyViewerClient(
     return t;
   };
   const onInvalidate = options.onInvalidate ?? (() => {});
+  const scheduleFn = options.schedule ?? ((fn: Listener, delay: number) => setTimeout(fn, delay));
+  const cancelTimerFn =
+    options.cancelTimer ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
 
   // Local in-process draft store only. Never transmitted over the wire.
   const drafts = new Map<string, string>();
@@ -570,6 +576,10 @@ export function createQuestionOnlyViewerClient(
     const t = now();
     if (!safeNat(t) || t >= session.expiresAt) {
       invalidateSession("admission_expired");
+      return null;
+    }
+    if (session.snapshotExpiresAt === null || t >= session.snapshotExpiresAt) {
+      invalidateSession("snapshot_expired");
       return null;
     }
     const rows = session.controller.rows(session.lease);
@@ -698,8 +708,50 @@ export function createQuestionOnlyViewerClient(
       return panel();
     }
 
+    const verifiedEnvelopeKeys = [
+      "fixtureNotice",
+      "version",
+      "deliveryMode",
+      "pushVerified",
+      "admissionId",
+      "principalId",
+      "scopeId",
+      "snapshotSeq",
+      "observedAt",
+      "expiresAt",
+      "state",
+      "questions",
+    ] as const;
+    const unknownEnvelopeKeys = [
+      "fixtureNotice",
+      "version",
+      "deliveryMode",
+      "pushVerified",
+      "admissionId",
+      "principalId",
+      "scopeId",
+      "snapshotSeq",
+      "observedAt",
+      "expiresAt",
+      "state",
+      "reason",
+      "questions",
+    ] as const;
+
     if (!isPlainObject(parsed)) {
       invalidateSession("invalid_snapshot_shape");
+      return panel();
+    }
+    const isVerifiedEnvelope =
+      parsed.state === "verified" && hasExactKeys(parsed, verifiedEnvelopeKeys);
+    const isUnknownEnvelope =
+      parsed.state === "unknown" &&
+      hasExactKeys(parsed, unknownEnvelopeKeys) &&
+      parsed.questions === null &&
+      typeof parsed.reason === "string" &&
+      parsed.reason.length > 0;
+    if (!isVerifiedEnvelope && !isUnknownEnvelope) {
+      invalidateSession("snapshot_envelope_mismatch");
       return panel();
     }
     if (
@@ -720,23 +772,27 @@ export function createQuestionOnlyViewerClient(
     }
 
     const currentTime = now();
-    if (!safeNat(currentTime) || parsed.expiresAt <= currentTime || parsed.expiresAt > session.expiresAt) {
+    if (!safeNat(currentTime) || parsed.observedAt > currentTime || parsed.expiresAt > session.expiresAt) {
       invalidateSession("snapshot_expired");
       return panel();
     }
 
-    if (parsed.state !== "verified") {
+    if (isUnknownEnvelope) {
       // Unknown is never empty: hide any previous view immediately while keeping
       // the session fenced to unknown until a later complete verified snapshot.
       session.acceptedSnapshotSeq = parsed.snapshotSeq;
+      session.snapshotExpiresAt = null;
+      session.pendingEffectiveExpiry = null;
       session.setPendingReport(null);
       session.lease = null;
       session.cards = [];
       session.notifySource();
-      lastReason =
-        typeof parsed.reason === "string" && parsed.reason.length > 0
-          ? `server_unknown:${parsed.reason}`
-          : "server_unknown";
+      lastReason = `server_unknown:${parsed.reason as string}`;
+      return panel();
+    }
+
+    if (parsed.expiresAt <= currentTime || parsed.observedAt > parsed.expiresAt) {
+      invalidateSession("snapshot_expired");
       return panel();
     }
 
@@ -780,24 +836,39 @@ export function createQuestionOnlyViewerClient(
       })),
     };
 
+    session.pendingEffectiveExpiry = effectiveExpiry;
     session.setPendingReport(leaseReport);
-    const lease = session.controller.refresh();
-    if (
-      !lease ||
-      closed ||
-      active !== session ||
-      connectionEpoch !== attemptEpoch ||
-      myRefresh !== refreshNonce
-    ) {
+    session.refreshingLease = true;
+    let lease: Lease | null = null;
+    try {
+      lease = session.controller.refresh();
+    } finally {
+      session.refreshingLease = false;
+    }
+    // Re-entrancy guard: if a callback started a newer session or closed the
+    // viewer while refreshing, never clobber the newer session!
+    if (closed || active !== session || connectionEpoch !== attemptEpoch || myRefresh !== refreshNonce) {
+      return panel();
+    }
+    if (!lease) {
       invalidateSession("lease_acquisition_failed");
       return panel();
     }
+    const postLeaseTime = now();
+    if (!safeNat(postLeaseTime) || postLeaseTime >= effectiveExpiry) {
+      invalidateSession("snapshot_expired");
+      return panel();
+    }
     const rows = session.controller.rows(lease);
+    if (closed || active !== session || connectionEpoch !== attemptEpoch || myRefresh !== refreshNonce) {
+      return panel();
+    }
     if (!rows || rows.length !== validatedCards.length) {
       invalidateSession("lease_rows_failed");
       return panel();
     }
     session.acceptedSnapshotSeq = parsed.snapshotSeq;
+    session.snapshotExpiresAt = effectiveExpiry;
     session.lease = lease;
     session.cards = rows.map((row, idx) => Object.freeze({ handle: row.handle, card: validatedCards[idx] }));
     lastReason = "verified";
@@ -918,6 +989,11 @@ export function createQuestionOnlyViewerClient(
           if (closed || !sessionRef || active !== sessionRef || connectionEpoch !== attemptEpoch) {
             return null;
           }
+          const bound = sessionRef.pendingEffectiveExpiry ?? sessionRef.snapshotExpiresAt;
+          const tNow = now();
+          if (!safeNat(tNow) || tNow >= sessionRef.expiresAt || (bound !== null && tNow >= bound)) {
+            return null;
+          }
           return currentReport;
         },
         subscribe: (fn) => {
@@ -927,8 +1003,17 @@ export function createQuestionOnlyViewerClient(
       },
       {
         now,
-        schedule: options.schedule,
-        cancelTimer: options.cancelTimer,
+        // Clamp lease timer strictly to snapshot/admission expiry, including empty (idle) snapshots.
+        schedule(fn, delay) {
+          const bound = sessionRef?.pendingEffectiveExpiry ?? sessionRef?.expiresAt ?? null;
+          const checked = now();
+          if (bound === null || !safeNat(checked) || checked >= bound) {
+            fn();
+            return null;
+          }
+          return scheduleFn(fn, Math.min(delay, bound - checked));
+        },
+        cancelTimer: cancelTimerFn,
         storage: {
           getItem(key) {
             if (closed || !sessionRef || active !== sessionRef || connectionEpoch !== attemptEpoch) {
@@ -949,7 +1034,10 @@ export function createQuestionOnlyViewerClient(
         },
         onInvalidate() {
           if (!sessionRef || active !== sessionRef) return;
+          if (sessionRef.refreshingLease) return;
           sessionRef.lease = null;
+          sessionRef.snapshotExpiresAt = null;
+          sessionRef.pendingEffectiveExpiry = null;
           sessionRef.cards = [];
           lastReason = "lease_invalidated";
           onInvalidate();
@@ -964,6 +1052,9 @@ export function createQuestionOnlyViewerClient(
       principalId: parsed.principalId,
       scopeId: parsed.scopeId,
       expiresAt: parsed.expiresAt,
+      snapshotExpiresAt: null,
+      pendingEffectiveExpiry: null,
+      refreshingLease: false,
       acceptedSnapshotSeq: 0,
       controller,
       notifySource,

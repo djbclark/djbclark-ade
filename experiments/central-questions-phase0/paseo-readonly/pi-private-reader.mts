@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import {
+  MAX_QUESTIONS,
   sha256Hex,
   type NativeQuestionnaire,
   type PrivateQuestionReader,
@@ -13,39 +14,67 @@ import {
 /**
  * PRIVATE DAEMON READER ADAPTER FOR REAL PI / RPIV IN A DISPOSABLE FORK 12 DAEMON.
  *
- * Lives strictly on the private daemon side (NEVER imported by the viewer
- * client). Correlates:
- *  1. Actual spawned Pi child process launch/generation + verified `get_state`
- *     JSON-RPC handshake on that child's stdout.
- *  2. Separate Pi RPC `extension_ui_request` (`select`) dialog UUID observed on
- *     that same child's stdout + `RPIV_FIXTURE` toolCallId witness on stderr.
+ * Single-agent private adapter (one enrolled agent per reader instance; NEVER
+ * imported by the viewer client). Correlates:
+ *  1. Actual spawned Pi child process launch/generation bound to this single
+ *     enrolled agent + verified `get_state` JSON-RPC handshake on stdout.
+ *  2. Positively title-matched, unretired Pi RPC `extension_ui_request`
+ *     (`select`) dialog UUID observed on that same child's stdout + line-buffered
+ *     unretired `RPIV_FIXTURE` toolCallId witness on stderr.
  *  3. Real Fork 12 `AgentManager` `permission_requested` / `permission_resolved`
- *     events carrying the native `turnId` and `rpiv-question:<toolCallId>` card.
+ *     events carrying the native `turnId` and `rpiv-question:<toolCallId>` card,
+ *     cross-checked by exact ID and object identity against live pending maps.
  *
- * Fail-closed: any missing handshake, exited child, missing turnId, missing or
- * colliding rpcDialogId, or inventory disagreement returns `{ state: "unknown" }`.
+ * Fail-closed: missing handshake, exited child, missing/mismatched workspaceId,
+ * missing/retired witness, missing/unmatched/colliding rpcDialogId, session
+ * mismatch, or inventory disagreement returns `{ state: "unknown" }`.
  */
+
+export interface ObservedToolCallWitness {
+  readonly seq: number;
+  readonly toolCallId: string;
+  readonly observedAt: number;
+  boundKey: string | null;
+  retired: boolean;
+}
+
+export interface ObservedSelectDialog {
+  readonly seq: number;
+  readonly id: string;
+  readonly title: string;
+  readonly observedAt: number;
+  boundKey: string | null;
+  retired: boolean;
+}
 
 export interface ObservedPiChildLaunch {
   readonly generation: number;
   readonly launchNonce: string;
   readonly child: ChildProcess;
+  ownerAgentId: string | null;
+  boundSession: unknown;
   pid: number | null;
   launched: boolean;
   handshakeVerified: boolean;
   exited: boolean;
-  readonly observedToolCallIds: Set<string>;
-  readonly observedSelectDialogs: Array<{ id: string; title: string; observedAt: number }>;
+  retiredForRebind: boolean;
+  readonly observedToolCalls: ObservedToolCallWitness[];
+  readonly observedSelectDialogs: ObservedSelectDialog[];
   stderrTail: string;
 }
 
 interface PendingPermissionObservation {
+  readonly obsKey: string;
   readonly request: Record<string, unknown>;
   readonly cardId: string;
   readonly toolCallId: string;
   readonly turnId: string;
   readonly launchGeneration: number;
   readonly observedAt: number;
+  readonly questionHeader: string | null;
+  readonly questionText: string | null;
+  matchedToolCallSeq: number | null;
+  matchedDialogSeq: number | null;
 }
 
 export interface AgentManagerLike {
@@ -74,7 +103,7 @@ export interface PiPrivateReaderOptions {
 
 export interface PiPrivateQuestionReader extends PrivateQuestionReader {
   bindAgent(agentId: string): void;
-  observeSpawnedPiChild(child: ChildProcess): ObservedPiChildLaunch;
+  observeSpawnedPiChild(child: ChildProcess, ownerAgentId?: string): ObservedPiChildLaunch;
   activeLaunch(): ObservedPiChildLaunch | null;
   launches(): readonly ObservedPiChildLaunch[];
   waitForAttestedQuestion(timeoutMs?: number): Promise<{
@@ -85,6 +114,23 @@ export interface PiPrivateQuestionReader extends PrivateQuestionReader {
     rpcDialogId: string;
   }>;
   close(): void;
+}
+
+const cleanLineEndings = (text: string): string => text.replace(/\r\n/g, "\n").replace(/\r/g, "");
+
+/**
+ * Positive title correlation mirroring Fork 12 rpiv-ask-user-question's `asks()`
+ * contract: `[Header] question` or `question` (exact or followed by `\n`).
+ * No untitled or arbitrary fallback is permitted.
+ */
+function dialogMatchesQuestion(title: string, header: string, question: string): boolean {
+  if (!title || !header || !question) return false;
+  const cleanTitle = cleanLineEndings(title);
+  const cleanHeader = cleanLineEndings(header);
+  const cleanQuestion = cleanLineEndings(question);
+  return [`[${cleanHeader}] ${cleanQuestion}`, cleanQuestion].some(
+    (asked) => cleanTitle === asked || cleanTitle.startsWith(`${asked}\n`),
+  );
 }
 
 function extractNativeQuestionnaire(request: Record<string, unknown>): NativeQuestionnaire | null {
@@ -133,6 +179,7 @@ export function createPiPrivateQuestionReader(
   const waiters = new Set<() => void>();
   let currentAgentId: string | null = options.agentId ?? null;
   let generationCounter = 0;
+  let witnessSeq = 0;
   let closed = false;
   let retiredAny = false;
   let unsubscribe: () => void = () => {};
@@ -141,26 +188,74 @@ export function createPiPrivateQuestionReader(
     for (const fn of [...waiters]) fn();
   };
 
+  function retireObservationWitnesses(obs: PendingPermissionObservation): void {
+    const launch = launches.find((l) => l.generation === obs.launchGeneration);
+    if (!launch) return;
+
+    if (obs.matchedToolCallSeq !== null) {
+      const bound = launch.observedToolCalls.find((w) => w.seq === obs.matchedToolCallSeq);
+      if (bound) bound.retired = true;
+    } else {
+      for (let i = launch.observedToolCalls.length - 1; i >= 0; i--) {
+        const w = launch.observedToolCalls[i];
+        if (!w.retired && w.boundKey === null && w.toolCallId === obs.toolCallId) {
+          w.retired = true;
+          break;
+        }
+      }
+    }
+
+    if (obs.matchedDialogSeq !== null) {
+      const bound = launch.observedSelectDialogs.find((d) => d.seq === obs.matchedDialogSeq);
+      if (bound) bound.retired = true;
+    } else if (obs.questionHeader && obs.questionText) {
+      for (let i = launch.observedSelectDialogs.length - 1; i >= 0; i--) {
+        const d = launch.observedSelectDialogs[i];
+        if (
+          !d.retired &&
+          d.boundKey === null &&
+          d.id !== obs.toolCallId &&
+          d.id !== obs.cardId &&
+          dialogMatchesQuestion(d.title, obs.questionHeader, obs.questionText)
+        ) {
+          d.retired = true;
+          break;
+        }
+      }
+    }
+  }
+
   function currentActiveLaunch(): ObservedPiChildLaunch | null {
     for (let i = launches.length - 1; i >= 0; i--) {
       const rec = launches[i];
-      if (!rec.exited && rec.launched && rec.handshakeVerified && typeof rec.pid === "number" && rec.pid > 0) {
+      if (
+        !rec.exited &&
+        !rec.retiredForRebind &&
+        rec.launched &&
+        rec.handshakeVerified &&
+        typeof rec.pid === "number" &&
+        rec.pid > 0 &&
+        (currentAgentId === null || rec.ownerAgentId === null || rec.ownerAgentId === currentAgentId)
+      ) {
         return rec;
       }
     }
     return null;
   }
 
-  function observeSpawnedPiChild(child: ChildProcess): ObservedPiChildLaunch {
+  function observeSpawnedPiChild(child: ChildProcess, ownerAgentId?: string): ObservedPiChildLaunch {
     const rec: ObservedPiChildLaunch = {
       generation: ++generationCounter,
       launchNonce: randomBytes(16).toString("hex"),
       child,
+      ownerAgentId: ownerAgentId ?? currentAgentId,
+      boundSession: null,
       pid: typeof child.pid === "number" ? child.pid : null,
       launched: typeof child.pid === "number" && child.pid > 0,
       handshakeVerified: false,
       exited: false,
-      observedToolCallIds: new Set<string>(),
+      retiredForRebind: false,
+      observedToolCalls: [],
       observedSelectDialogs: [],
       stderrTail: "",
     };
@@ -173,9 +268,11 @@ export function createPiPrivateQuestionReader(
     });
     child.once("close", () => {
       rec.exited = true;
-      // Clear any pending observations tied to the exited child launch.
       for (const [cardId, obs] of pendingByCardId) {
-        if (obs.launchGeneration === rec.generation) pendingByCardId.delete(cardId);
+        if (obs.launchGeneration === rec.generation) {
+          retireObservationWitnesses(obs);
+          pendingByCardId.delete(cardId);
+        }
       }
       notifyWaiters();
     });
@@ -196,12 +293,17 @@ export function createPiPrivateQuestionReader(
           frame.type === "extension_ui_request" &&
           frame.method === "select" &&
           typeof frame.id === "string" &&
-          frame.id.length > 0
+          frame.id.length > 0 &&
+          typeof frame.title === "string" &&
+          frame.title.length > 0
         ) {
           rec.observedSelectDialogs.push({
+            seq: ++witnessSeq,
             id: frame.id,
-            title: typeof frame.title === "string" ? frame.title : "",
+            title: frame.title,
             observedAt: now(),
+            boundKey: null,
+            retired: false,
           });
           notifyWaiters();
         }
@@ -209,21 +311,25 @@ export function createPiPrivateQuestionReader(
     }
 
     if (child.stderr) {
-      child.stderr.on("data", (chunk: Buffer | string) => {
-        const text = String(chunk);
-        rec.stderrTail = (rec.stderrTail + text).slice(-8_000);
-        for (const line of text.split(/\r?\n/)) {
-          const idx = line.indexOf("RPIV_FIXTURE ");
-          if (idx === -1) continue;
-          try {
-            const payload = JSON.parse(line.slice(idx + "RPIV_FIXTURE ".length)) as { toolCallId?: unknown };
-            if (typeof payload.toolCallId === "string" && payload.toolCallId.length > 0) {
-              rec.observedToolCallIds.add(payload.toolCallId);
-              notifyWaiters();
-            }
-          } catch {
-            // Ignore malformed non-fixture stderr lines.
+      // Line-buffered stderr parsing so chunk boundaries never split RPIV_FIXTURE lines.
+      createInterface({ input: child.stderr }).on("line", (line: string) => {
+        rec.stderrTail = (rec.stderrTail + line + "\n").slice(-8_000);
+        const idx = line.indexOf("RPIV_FIXTURE ");
+        if (idx === -1) return;
+        try {
+          const payload = JSON.parse(line.slice(idx + "RPIV_FIXTURE ".length)) as { toolCallId?: unknown };
+          if (typeof payload.toolCallId === "string" && payload.toolCallId.length > 0) {
+            rec.observedToolCalls.push({
+              seq: ++witnessSeq,
+              toolCallId: payload.toolCallId,
+              observedAt: now(),
+              boundKey: null,
+              retired: false,
+            });
+            notifyWaiters();
           }
+        } catch {
+          // Ignore malformed non-fixture stderr lines.
         }
       });
     }
@@ -232,10 +338,32 @@ export function createPiPrivateQuestionReader(
   }
 
   function subscribeAgent(agentId: string): void {
+    const previousAgentId = currentAgentId;
     unsubscribe();
+    for (const obs of pendingByCardId.values()) {
+      retireObservationWitnesses(obs);
+    }
     pendingByCardId.clear();
     retiredAny = false;
     currentAgentId = agentId;
+
+    if (previousAgentId !== null && previousAgentId !== agentId) {
+      // Rebinding to a different agent retires all launches from the previous agent
+      // so the new agent cannot inherit an earlier agent's child process launch.
+      for (const l of launches) {
+        if (l.ownerAgentId === previousAgentId || l.ownerAgentId === null) {
+          l.retiredForRebind = true;
+        }
+      }
+    } else if (previousAgentId === null) {
+      // Claim pre-bind launches created during initial createAgent for this single agent.
+      for (const l of launches) {
+        if (l.ownerAgentId === null && !l.exited) {
+          l.ownerAgentId = agentId;
+        }
+      }
+    }
+
     unsubscribe = options.agentManager.subscribe(
       (entry) => {
         if (closed || currentAgentId !== agentId) return;
@@ -248,6 +376,9 @@ export function createPiPrivateQuestionReader(
         if (entryAgentId !== agentId) return;
 
         if (entry.type === "agent_removed" || entry.type === "timeline_retirement") {
+          for (const obs of pendingByCardId.values()) {
+            retireObservationWitnesses(obs);
+          }
           pendingByCardId.clear();
           notifyWaiters();
           return;
@@ -273,20 +404,36 @@ export function createPiPrivateQuestionReader(
           }
           const toolCallId = request.id.slice("rpiv-question:".length);
           if (!toolCallId) return;
+          const existing = pendingByCardId.get(request.id);
+          if (existing) {
+            retireObservationWitnesses(existing);
+          }
+          const questionnaire = extractNativeQuestionnaire(request);
+          const firstQ = questionnaire?.questions[0] ?? null;
           pendingByCardId.set(request.id, {
+            obsKey: `${launch.generation}:${turnId}:${request.id}`,
             request,
             cardId: request.id,
             toolCallId,
             turnId,
             launchGeneration: launch.generation,
             observedAt: now(),
+            questionHeader: firstQ?.header ?? null,
+            questionText: firstQ?.question ?? null,
+            matchedToolCallSeq: null,
+            matchedDialogSeq: null,
           });
           notifyWaiters();
         } else if (event.type === "permission_resolved") {
           const reqId = event.requestId;
-          if (typeof reqId === "string" && pendingByCardId.delete(reqId)) {
-            retiredAny = true;
-            notifyWaiters();
+          if (typeof reqId === "string") {
+            const obs = pendingByCardId.get(reqId);
+            if (obs) {
+              retireObservationWitnesses(obs);
+              pendingByCardId.delete(reqId);
+              retiredAny = true;
+              notifyWaiters();
+            }
           }
         }
       },
@@ -298,6 +445,62 @@ export function createPiPrivateQuestionReader(
     subscribeAgent(currentAgentId);
   }
 
+  function resolveToolCallWitness(
+    launch: ObservedPiChildLaunch,
+    obs: PendingPermissionObservation,
+  ): ObservedToolCallWitness | null {
+    if (obs.matchedToolCallSeq !== null) {
+      const bound = launch.observedToolCalls.find(
+        (w) => w.seq === obs.matchedToolCallSeq && !w.retired && w.boundKey === obs.obsKey,
+      );
+      return bound ?? null;
+    }
+    for (let i = launch.observedToolCalls.length - 1; i >= 0; i--) {
+      const w = launch.observedToolCalls[i];
+      if (!w.retired && w.boundKey === null && w.toolCallId === obs.toolCallId) {
+        w.boundKey = obs.obsKey;
+        obs.matchedToolCallSeq = w.seq;
+        return w;
+      }
+    }
+    return null;
+  }
+
+  function resolvePositiveSelectDialog(
+    launch: ObservedPiChildLaunch,
+    obs: PendingPermissionObservation,
+    header: string,
+    question: string,
+  ): ObservedSelectDialog | null {
+    if (obs.matchedDialogSeq !== null) {
+      const bound = launch.observedSelectDialogs.find(
+        (d) =>
+          d.seq === obs.matchedDialogSeq &&
+          !d.retired &&
+          d.boundKey === obs.obsKey &&
+          d.id !== obs.toolCallId &&
+          d.id !== obs.cardId &&
+          dialogMatchesQuestion(d.title, header, question),
+      );
+      return bound ?? null;
+    }
+    for (let i = launch.observedSelectDialogs.length - 1; i >= 0; i--) {
+      const d = launch.observedSelectDialogs[i];
+      if (
+        !d.retired &&
+        d.boundKey === null &&
+        d.id !== obs.toolCallId &&
+        d.id !== obs.cardId &&
+        dialogMatchesQuestion(d.title, header, question)
+      ) {
+        d.boundKey = obs.obsKey;
+        obs.matchedDialogSeq = d.seq;
+        return d;
+      }
+    }
+    return null;
+  }
+
   function readScopeSnapshot(scopeId: string, nowMs: number): PrivateScopeReadResult {
     if (closed || scopeId !== options.scopeId || !currentAgentId) {
       return { state: "unknown", observedAt: nowMs, reason: "scope_not_enrolled" };
@@ -306,23 +509,43 @@ export function createPiPrivateQuestionReader(
     if (!agent || agent.id !== currentAgentId || agent.provider !== "pi") {
       return { state: "unknown", observedAt: nowMs, reason: "agent_unavailable" };
     }
-    if (agent.workspaceId && agent.workspaceId !== options.workspaceId) {
+    // Fail-closed workspaceId check: undefined or mismatched workspaceId is rejected.
+    if (typeof agent.workspaceId !== "string" || agent.workspaceId !== options.workspaceId) {
       return { state: "unknown", observedAt: nowMs, reason: "workspace_mismatch" };
     }
     const launch = currentActiveLaunch();
     if (!launch || typeof launch.pid !== "number") {
       return { state: "unknown", observedAt: nowMs, reason: "pi_launch_unattested" };
     }
+    if (agent.session !== undefined && agent.session !== null) {
+      if (launch.boundSession === null) {
+        launch.boundSession = agent.session;
+      } else if (launch.boundSession !== agent.session) {
+        return { state: "unknown", observedAt: nowMs, reason: "session_launch_mismatch" };
+      }
+    }
+
     const managerPending = agent.pendingPermissions;
     if (!(managerPending instanceof Map)) {
       return { state: "unknown", observedAt: nowMs, reason: "pending_map_unavailable" };
     }
 
-    // Reconcile manager pending map against provider session inventory if available.
+    // Reconcile provider session inventory by exact ID and object identity against manager map.
     if (agent.session && typeof agent.session.getPendingPermissions === "function") {
       const providerPending = agent.session.getPendingPermissions();
       if (!Array.isArray(providerPending) || providerPending.length !== managerPending.size) {
         return { state: "unknown", observedAt: nowMs, reason: "provider_inventory_disagreement" };
+      }
+      const seenIds = new Set<string>();
+      for (const item of providerPending) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return { state: "unknown", observedAt: nowMs, reason: "provider_inventory_disagreement" };
+        }
+        const itemId = (item as { id?: unknown }).id;
+        if (typeof itemId !== "string" || seenIds.has(itemId) || managerPending.get(itemId) !== item) {
+          return { state: "unknown", observedAt: nowMs, reason: "provider_inventory_disagreement" };
+        }
+        seenIds.add(itemId);
       }
     }
 
@@ -333,9 +556,11 @@ export function createPiPrivateQuestionReader(
       }
     }
 
+    if (questionEntries.length > MAX_QUESTIONS) {
+      return { state: "unknown", observedAt: nowMs, reason: "question_inventory_out_of_bounds" };
+    }
+
     if (questionEntries.length === 0) {
-      // Only claim verified-empty after an attested launch + settled retirement
-      // or explicitly zero pending with zero stale observations.
       if (pendingByCardId.size > 0) {
         return { state: "unknown", observedAt: nowMs, reason: "stale_pending_observation" };
       }
@@ -360,7 +585,8 @@ export function createPiPrivateQuestionReader(
       if (!obs || obs.request !== req || obs.launchGeneration !== launch.generation) {
         return { state: "unknown", observedAt: nowMs, reason: "question_launch_not_attested" };
       }
-      if (!launch.observedToolCallIds.has(obs.toolCallId)) {
+      const witness = resolveToolCallWitness(launch, obs);
+      if (!witness) {
         return { state: "unknown", observedAt: nowMs, reason: "rpiv_tool_call_not_witnessed" };
       }
       const questionnaire = extractNativeQuestionnaire(req);
@@ -368,11 +594,7 @@ export function createPiPrivateQuestionReader(
         return { state: "unknown", observedAt: nowMs, reason: "questionnaire_shape_invalid" };
       }
       const firstQ = questionnaire.questions[0];
-      const dialog =
-        launch.observedSelectDialogs.find(
-          (d) => d.title.includes(firstQ.question) && d.id !== obs.toolCallId && d.id !== obs.cardId,
-        ) ??
-        launch.observedSelectDialogs.find((d) => d.id !== obs.toolCallId && d.id !== obs.cardId);
+      const dialog = resolvePositiveSelectDialog(launch, obs, firstQ.header, firstQ.question);
       if (!dialog) {
         return { state: "unknown", observedAt: nowMs, reason: "rpc_dialog_uuid_not_observed" };
       }
@@ -449,6 +671,9 @@ export function createPiPrivateQuestionReader(
       if (closed) return;
       closed = true;
       unsubscribe();
+      for (const obs of pendingByCardId.values()) {
+        retireObservationWitnesses(obs);
+      }
       pendingByCardId.clear();
       waiters.clear();
     },

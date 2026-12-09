@@ -21,10 +21,13 @@ export const FIXTURE_NOTICE =
   "DISPOSABLE_QUESTION_ONLY_PROJECTION_FIXTURE_NOT_NATIVE_PASEO_AUTH" as const;
 export const MAX_REQUEST_BYTES = 4_096;
 export const MAX_SNAPSHOT_BYTES = 16 * 1024;
-export const MAX_QUESTIONS = 24;
+export const MAX_QUESTIONS = 8; // aligned with scratch-console-lease.cjs MAX_ROWS
 export const DEFAULT_ADMISSION_TTL_MS = 15_000;
 export const MAX_ADMISSION_TTL_MS = 60_000;
 export const DEFAULT_SNAPSHOT_TTL_MS = 5_000;
+export const DEFAULT_READ_TIMEOUT_MS = 2_000;
+export const DEFAULT_MAX_CONCURRENT_READS_PER_ADMISSION = 2;
+export const DEFAULT_MAX_CONCURRENT_READS_GLOBAL = 8;
 
 const PRINCIPAL_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
 const SCOPE_RE = /^[a-z0-9][a-z0-9:_-]{1,63}$/;
@@ -87,7 +90,11 @@ export type PrivateScopeReadResult =
     };
 
 export interface PrivateQuestionReader {
-  readScopeSnapshot(scopeId: string, nowMs: number): Promise<PrivateScopeReadResult> | PrivateScopeReadResult;
+  readScopeSnapshot(
+    scopeId: string,
+    nowMs: number,
+    signal?: AbortSignal,
+  ): Promise<PrivateScopeReadResult> | PrivateScopeReadResult;
 }
 
 export interface DisposableViewerAccount {
@@ -159,6 +166,9 @@ export interface ProjectionServerOptions {
   socketPath?: string;
   admissionTtlMs?: number;
   snapshotTtlMs?: number;
+  readTimeoutMs?: number;
+  maxConcurrentReadsPerAdmission?: number;
+  maxConcurrentReadsGlobal?: number;
   now?: () => number;
 }
 
@@ -176,7 +186,9 @@ interface ActiveAdmission {
   issuedAt: number;
   expiresAt: number;
   active: boolean;
-  snapshotSeq: number;
+  nextReadSeq: number;
+  completedReadSeq: number;
+  inFlightReads: number;
 }
 
 const safeNat = (n: unknown): n is number =>
@@ -431,6 +443,9 @@ function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<{ 
       }
     });
     req.on("error", () => done({ ok: false, status: 400 }));
+    req.on("close", () => {
+      if (!req.complete) done({ ok: false, status: 400 });
+    });
   });
 }
 
@@ -478,15 +493,29 @@ export async function startQuestionOnlyProjectionServer(
   }
   const admissionTtlMs = options.admissionTtlMs ?? DEFAULT_ADMISSION_TTL_MS;
   const snapshotTtlMs = options.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
+  const readTimeoutMs = options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+  const maxConcurrentReadsPerAdmission =
+    options.maxConcurrentReadsPerAdmission ?? DEFAULT_MAX_CONCURRENT_READS_PER_ADMISSION;
+  const maxConcurrentReadsGlobal =
+    options.maxConcurrentReadsGlobal ?? DEFAULT_MAX_CONCURRENT_READS_GLOBAL;
   if (
     !safeNat(admissionTtlMs) ||
     admissionTtlMs < 100 ||
     admissionTtlMs > MAX_ADMISSION_TTL_MS ||
     !safeNat(snapshotTtlMs) ||
     snapshotTtlMs < 100 ||
-    snapshotTtlMs > MAX_ADMISSION_TTL_MS
+    snapshotTtlMs > MAX_ADMISSION_TTL_MS ||
+    !safeNat(readTimeoutMs) ||
+    readTimeoutMs < 20 ||
+    readTimeoutMs > MAX_ADMISSION_TTL_MS ||
+    !safeNat(maxConcurrentReadsPerAdmission) ||
+    maxConcurrentReadsPerAdmission < 1 ||
+    maxConcurrentReadsPerAdmission > 8 ||
+    !safeNat(maxConcurrentReadsGlobal) ||
+    maxConcurrentReadsGlobal < 1 ||
+    maxConcurrentReadsGlobal > 32
   ) {
-    throw new Error("Invalid fixture TTL configuration");
+    throw new Error("Invalid fixture TTL or concurrency configuration");
   }
   if (!Array.isArray(options.viewers) || options.viewers.length === 0) {
     throw new Error("At least one disposable viewer account is required");
@@ -537,7 +566,9 @@ export async function startQuestionOnlyProjectionServer(
 
   const admissions = new Map<string, ActiveAdmission>();
   const revokedPrincipals = new Set<string>();
+  const activeReadAborts = new Set<AbortController>();
   let privateReaderCalls = 0;
+  let globalInFlightReads = 0;
   let authFailures = 0;
   let deniedRoutes = 0;
   let closed = false;
@@ -701,7 +732,9 @@ export async function startQuestionOnlyProjectionServer(
         issuedAt,
         expiresAt,
         active: true,
-        snapshotSeq: 0,
+        nextReadSeq: 0,
+        completedReadSeq: 0,
+        inFlightReads: 0,
       });
 
       const response: ViewerSignInResponse = {
@@ -763,19 +796,98 @@ export async function startQuestionOnlyProjectionServer(
       }
 
       const admission = auth.admission;
-      privateReaderCalls++;
-      let rawResult: PrivateScopeReadResult;
-      try {
-        rawResult = await options.privateReader.readScopeSnapshot(admission.scopeId, t);
-      } catch {
-        rawResult = { state: "unknown", observedAt: t, reason: "private_reader_error" };
+      const readStartTime = t;
+      const remainingAdmissionMs = admission.expiresAt - readStartTime;
+      if (remainingAdmissionMs <= 0) {
+        admission.active = false;
+        authFailures++;
+        writeJson(res, 401, { fixtureNotice: FIXTURE_NOTICE, error: "unauthorized" });
+        return;
+      }
+      if (
+        admission.inFlightReads >= maxConcurrentReadsPerAdmission ||
+        globalInFlightReads >= maxConcurrentReadsGlobal
+      ) {
+        writeJson(res, 429, { fixtureNotice: FIXTURE_NOTICE, error: "too_many_concurrent_reads" });
+        return;
       }
 
-      // Re-verify admission after async private read in case sign-out,
-      // revocation, or superseding sign-in occurred while reading.
+      // Assign monotonic readSeq BEFORE awaiting the private reader so an older
+      // slow read can never receive a higher snapshotSeq than a newer read.
+      const readSeq = ++admission.nextReadSeq;
+      const effectiveTimeoutMs = Math.min(readTimeoutMs, remainingAdmissionMs, snapshotTtlMs);
+      const readAbort = new AbortController();
+      activeReadAborts.add(readAbort);
+
+      let clientDisconnected = false;
+      let timedOut = false;
+      let finishWait: (() => void) | null = null;
+      const onResClose = () => {
+        if (!res.writableFinished) {
+          clientDisconnected = true;
+          readAbort.abort();
+          finishWait?.();
+        }
+      };
+      res.once("close", onResClose);
+
+      const timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        readAbort.abort();
+        finishWait?.();
+      }, effectiveTimeoutMs);
+
+      admission.inFlightReads += 1;
+      globalInFlightReads += 1;
+      privateReaderCalls += 1;
+
+      const readerPromise: Promise<{ ok: true; value: PrivateScopeReadResult } | { ok: false }> =
+        Promise.resolve()
+          .then(() => options.privateReader.readScopeSnapshot(admission.scopeId, readStartTime, readAbort.signal))
+          .then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const }),
+          );
+
+      // Always release in-flight slot once the underlying promise settles (even if abandoned on timeout/abort).
+      void readerPromise.finally(() => {
+        admission.inFlightReads = Math.max(0, admission.inFlightReads - 1);
+        globalInFlightReads = Math.max(0, globalInFlightReads - 1);
+        activeReadAborts.delete(readAbort);
+      });
+
+      const waitAbort = new Promise<{ aborted: true }>((resolve) => {
+        finishWait = () => resolve({ aborted: true });
+        if (closed || clientDisconnected || timedOut) resolve({ aborted: true });
+      });
+
+      const outcome = await Promise.race([
+        readerPromise.then((r) => ({ aborted: false as const, r })),
+        waitAbort,
+      ]);
+
+      clearTimeout(timeoutHandle);
+      res.off("close", onResClose);
+
+      if (closed || clientDisconnected || res.writableFinished) {
+        return;
+      }
+      if (outcome.aborted || timedOut) {
+        writeJson(res, 504, { fixtureNotice: FIXTURE_NOTICE, error: "private_reader_timeout" });
+        return;
+      }
+
+      const rawResult: PrivateScopeReadResult = outcome.r.ok
+        ? outcome.r.value
+        : { state: "unknown", observedAt: readStartTime, reason: "private_reader_error" };
+
+      // Re-verify admission and monotonic clock after async private read.
       const postReadTime = now();
+      if (postReadTime === null) {
+        writeJson(res, 503, { fixtureNotice: FIXTURE_NOTICE, error: "clock_unavailable" });
+        return;
+      }
       if (
-        postReadTime === null ||
         !admission.active ||
         postReadTime >= admission.expiresAt ||
         revokedPrincipals.has(admission.principalId) ||
@@ -786,10 +898,15 @@ export async function startQuestionOnlyProjectionServer(
         return;
       }
 
-      admission.snapshotSeq += 1;
-      const snapshotExpiresAt = Math.min(admission.expiresAt, postReadTime + snapshotTtlMs);
+      // Reject out-of-order stale read whose readSeq was already superseded by a newer completed read.
+      if (readSeq <= admission.completedReadSeq) {
+        writeJson(res, 409, { fixtureNotice: FIXTURE_NOTICE, error: "stale_read_superseded" });
+        return;
+      }
+      admission.completedReadSeq = readSeq;
 
-      const sendUnknown = (reason: string): void => {
+      const unknownExpiresAt = Math.min(admission.expiresAt, readStartTime + snapshotTtlMs);
+      const sendUnknown = (reason: string, expiresAt = unknownExpiresAt): void => {
         const body: ViewerSnapshotResponse = {
           fixtureNotice: FIXTURE_NOTICE,
           version: 1,
@@ -798,9 +915,9 @@ export async function startQuestionOnlyProjectionServer(
           admissionId: admission.admissionId,
           principalId: admission.principalId,
           scopeId: admission.scopeId,
-          snapshotSeq: admission.snapshotSeq,
+          snapshotSeq: readSeq,
           observedAt: postReadTime,
-          expiresAt: snapshotExpiresAt,
+          expiresAt,
           state: "unknown",
           reason,
           questions: null,
@@ -817,8 +934,22 @@ export async function startQuestionOnlyProjectionServer(
         return;
       }
 
+      // Strict observedAt validation: never coerce invalid or future observedAt to postReadTime.
+      if (!safeNat(rawResult.observedAt) || rawResult.observedAt > postReadTime) {
+        sendUnknown("invalid_observed_at");
+        return;
+      }
+
+      // Bound snapshot TTL from readStartTime / observedAt (never extend TTL after a slow async read).
+      const ttlBase = Math.min(readStartTime, rawResult.observedAt);
+      const snapshotExpiresAt = Math.min(admission.expiresAt, ttlBase + snapshotTtlMs);
+      if (postReadTime >= snapshotExpiresAt) {
+        sendUnknown("snapshot_expired_during_read", snapshotExpiresAt);
+        return;
+      }
+
       if (!Array.isArray(rawResult.questions) || rawResult.questions.length > MAX_QUESTIONS) {
-        sendUnknown("question_inventory_out_of_bounds");
+        sendUnknown("question_inventory_out_of_bounds", snapshotExpiresAt);
         return;
       }
 
@@ -828,7 +959,7 @@ export async function startQuestionOnlyProjectionServer(
       for (const q of rawResult.questions) {
         const card = validateAndProjectQuestion(q, admission.scopeId);
         if (!card || seenCards.has(card.cardId) || seenDialogs.has(card.rpcDialogId)) {
-          sendUnknown("unattested_or_invalid_question_record");
+          sendUnknown("unattested_or_invalid_question_record", snapshotExpiresAt);
           return;
         }
         seenCards.add(card.cardId);
@@ -836,9 +967,6 @@ export async function startQuestionOnlyProjectionServer(
         projected.push(card);
       }
 
-      const observedAt = safeNat(rawResult.observedAt) && rawResult.observedAt <= postReadTime
-        ? rawResult.observedAt
-        : postReadTime;
       const verifiedBody: ViewerSnapshotResponse = {
         fixtureNotice: FIXTURE_NOTICE,
         version: 1,
@@ -847,14 +975,14 @@ export async function startQuestionOnlyProjectionServer(
         admissionId: admission.admissionId,
         principalId: admission.principalId,
         scopeId: admission.scopeId,
-        snapshotSeq: admission.snapshotSeq,
-        observedAt,
+        snapshotSeq: readSeq,
+        observedAt: rawResult.observedAt,
         expiresAt: snapshotExpiresAt,
         state: "verified",
         questions: projected,
       };
       if (Buffer.byteLength(JSON.stringify(verifiedBody), "utf8") > MAX_SNAPSHOT_BYTES) {
-        sendUnknown("snapshot_exceeds_frame_bound");
+        sendUnknown("snapshot_exceeds_frame_bound", snapshotExpiresAt);
         return;
       }
       writeJson(res, 200, verifiedBody);
@@ -875,8 +1003,16 @@ export async function startQuestionOnlyProjectionServer(
       server.listen(socketPath, () => {
         try {
           chmodSync(socketPath, 0o600);
-        } catch {
-          // Best-effort permission tightening; if unlinkable, let close fail cleanly.
+        } catch (err) {
+          server.close(() => {
+            try {
+              unlinkSync(socketPath);
+            } catch {
+              // Ignore cleanup error after failed chmod.
+            }
+            reject(err);
+          });
+          return;
         }
         resolve();
       });
@@ -894,14 +1030,22 @@ export async function startQuestionOnlyProjectionServer(
     port: boundPort,
     socketPath,
     server,
-    stats: () =>
-      Object.freeze({
+    stats: () => {
+      const sample = readClock();
+      const liveTime = safeNat(sample) && sample >= clockFloor ? sample : null;
+      return Object.freeze({
         privateReaderCalls,
         authFailures,
         deniedRoutes,
         answersSent: 0 as const,
-        activeAdmissions: [...admissions.values()].filter((a) => a.active).length,
-      }),
+        activeAdmissions:
+          liveTime === null
+            ? 0
+            : [...admissions.values()].filter(
+                (a) => a.active && liveTime < a.expiresAt && !revokedPrincipals.has(a.principalId),
+              ).length,
+      });
+    },
     revokeAdmission(admissionId: string) {
       const rec = admissions.get(admissionId);
       if (!rec) return false;
@@ -927,6 +1071,8 @@ export async function startQuestionOnlyProjectionServer(
     async close() {
       if (closed) return;
       closed = true;
+      for (const ac of activeReadAborts) ac.abort();
+      activeReadAborts.clear();
       for (const rec of admissions.values()) rec.active = false;
       admissions.clear();
       secretKey.fill(0);
