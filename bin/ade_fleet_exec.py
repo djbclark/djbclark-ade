@@ -38,6 +38,7 @@ EX_TEMPFAIL = 75
 EX_SECURITY = 77
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_SYNC_PAYLOAD_BYTES = 64 * 1024 * 1024
 DEFAULT_LEASE_TIMEOUT_S = 45.0
 KILL_GRACE_S = 5.0
 PRESERVED_ENV_DIRS = (".venv", "node_modules", "target", ".gradle")
@@ -931,8 +932,13 @@ def run_leased_command(
             print(f"ade-fleet-exec: terminated remote build PGID {pgid} ({killed_reason[0]})", file=sys.stderr, flush=True)
 
 
-def handle_exec_stream(stdin: io.TextIOBase) -> int:
-    """NDJSON entrypoint: Line 1 = JSON launch request, subsequent lines = 15 s lease heartbeats."""
+def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = None) -> int:
+    """NDJSON entrypoint: Line 1 = JSON launch request, subsequent lines = 15 s lease heartbeats.
+
+    When `shadow_lock_fd` is passed by the NATS RPC dispatcher (`--shadow-lock-fd <N>`), the caller already
+    holds the non-blocking exclusive shadow `flock` across object download + sync + execution so this helper
+    verifies and reuses that FD instead of re-acquiring the lock and self-conflicting (`shadow_busy`).
+    """
     first_line = stdin.readline()
     if not first_line:
         print("ade-fleet-exec: empty request on stdin", file=sys.stderr)
@@ -977,30 +983,80 @@ def handle_exec_stream(stdin: io.TextIOBase) -> int:
 
     lock_path = shadow_dir.parent / f"{shadow_dir.name}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fh = open(lock_path, "a+")
-    try:
+    lock_fh = None
+    if shadow_lock_fd is not None:
+        if shadow_lock_fd < 3:
+            print(f"ade-fleet-exec: unsafe --shadow-lock-fd {shadow_lock_fd}", file=sys.stderr)
+            return 2
         try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"ade-fleet-exec: shadow_busy ({shadow_dir.name})", file=sys.stderr)
-            return EX_TEMPFAIL
+            st_fd = os.fstat(shadow_lock_fd)
+            st_path = os.lstat(lock_path)
+            if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                print("ade-fleet-exec: --shadow-lock-fd does not match shadow lock file", file=sys.stderr)
+                return EX_SECURITY
+        except OSError as exc:
+            print(f"ade-fleet-exec: invalid --shadow-lock-fd {shadow_lock_fd}: {exc}", file=sys.stderr)
+            return EX_SECURITY
+    else:
+        lock_fh = open(lock_path, "a+")
+    try:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"ade-fleet-exec: shadow_busy ({shadow_dir.name})", file=sys.stderr)
+                return EX_TEMPFAIL
 
-        def _dec(key: str) -> bytes | None:
-            raw = req.get(key)
+        def _read_payload_file(path_str: str, key: str) -> bytes:
+            p = Path(path_str)
+            if not p.is_absolute():
+                raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} must be an absolute path", EX_SECURITY)
+            allowed_parent = shadow_dir.parent.resolve()
+            resolved_parent = p.parent.resolve()
+            if not _is_within_root(allowed_parent, resolved_parent):
+                raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} outside shadow cache root refused", EX_SECURITY)
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError as exc:
+                raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"cannot open {key}: {exc}", EX_SECURITY) from exc
+            fd_owned = True
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} must be a regular file", EX_SECURITY)
+                if st.st_size > MAX_SYNC_PAYLOAD_BYTES:
+                    raise FleetExecError("ARTIFACT_TOO_LARGE", f"{key} exceeds {MAX_SYNC_PAYLOAD_BYTES} bytes", EX_SECURITY)
+                fd_owned = False
+                with os.fdopen(fd, "rb") as fh:
+                    return fh.read()
+            finally:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        def _dec(b64_key: str, file_key: str) -> bytes | None:
+            raw_file = req.get(file_key)
+            if raw_file:
+                if not isinstance(raw_file, str):
+                    raise FleetExecError("INVALID_ARTIFACT_FILE", f"{file_key} must be a path string", 2)
+                return _read_payload_file(raw_file, file_key)
+            raw = req.get(b64_key)
             if not raw:
                 return None
             if not isinstance(raw, str):
-                raise FleetExecError("INVALID_B64", f"{key} must be base64 string", 2)
+                raise FleetExecError("INVALID_B64", f"{b64_key} must be base64 string", 2)
             return base64.b64decode(raw.encode("ascii"))
 
         sync_shadow_worktree(
             shadow_dir,
             head_sha=head_sha,
             origin_url=req.get("origin_url"),
-            bundle_bytes=_dec("bundle_b64"),
-            staged_patch=_dec("staged_patch_b64"),
-            unstaged_patch=_dec("unstaged_patch_b64"),
-            untracked_tar=_dec("untracked_tar_b64"),
+            bundle_bytes=_dec("bundle_b64", "bundle_file"),
+            staged_patch=_dec("staged_patch_b64", "staged_patch_file"),
+            unstaged_patch=_dec("unstaged_patch_b64", "unstaged_patch_file"),
+            untracked_tar=_dec("untracked_tar_b64", "untracked_tar_file"),
         )
         run_cwd = (shadow_dir / rel_subdir).resolve()
         if not _is_within_root(shadow_dir.resolve(), run_cwd) or not run_cwd.is_dir():
@@ -1021,8 +1077,9 @@ def handle_exec_stream(stdin: io.TextIOBase) -> int:
         print(f"ade-fleet-exec: {exc.code}: {exc}", file=sys.stderr)
         return exc.exit_code
     finally:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()

@@ -424,3 +424,71 @@ def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_
         (shadow2 / ".venv").unlink(missing_ok=True)
 
 
+def test_shadow_lock_fd_handoff_and_file_payloads(tmp_path: Path, monkeypatch) -> None:
+    """Phase 2C (--shadow-lock-fd + *_file): dispatcher holds flock across download and hands FD to ade-fleet-exec without self-conflict."""
+    import fcntl
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    shadow = afe.resolve_shadow_dir("vps-hub", "demo", "11223344aabb")
+    lock_path = shadow.parent / f"{shadow.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = shadow.parent / f"{shadow.name}.tmp-run1"
+    tmp_dir.mkdir(parents=True, mode=0o700)
+    bundle_file = tmp_dir / "bundle.bin"
+    bundle_file.write_bytes(bundle)
+
+    # Parent holds exclusive flock on shadow.lock and hands inherited FD via --shadow-lock-fd!
+    with open(lock_path, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        req = {
+            "caller_host": "vps-hub",
+            "repo_slug": "demo",
+            "wt_hash": "11223344aabb",
+            "head_sha": head_sha,
+            "bundle_file": str(bundle_file),
+            "argv": [sys.executable, "-c", "print('handoff-ok')"],
+            "use_bgrun": False,
+            "use_caffeinate": False,
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(BIN / "ade-fleet-exec"), "--shadow-lock-fd", str(fh.fileno())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            pass_fds=(fh.fileno(),),
+            env={**os.environ, "ADE_FLEET_BUILD_CACHE": str(cache)},
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=15)
+        out_txt = proc.stdout.read()
+        err_txt = proc.stderr.read()
+        proc.stdin.close()
+        assert rc == 0, err_txt
+        assert "handoff-ok" in out_txt
+
+        # Passing a mismatched FD pointing at a different file MUST fail EX_SECURITY!
+        other = tmp_path / "other.lock"
+        other.write_text("", encoding="utf-8")
+        with open(other, "a+") as bad_fh:
+            p_bad = subprocess.run(
+                [sys.executable, str(BIN / "ade-fleet-exec"), "--shadow-lock-fd", str(bad_fh.fileno())],
+                input=json.dumps(req) + "\n",
+                capture_output=True,
+                text=True,
+                pass_fds=(bad_fh.fileno(),),
+                env={**os.environ, "ADE_FLEET_BUILD_CACHE": str(cache)},
+                timeout=15,
+                check=False,
+            )
+            assert p_bad.returncode == afe.EX_SECURITY
+            assert "does not match shadow lock file" in p_bad.stderr
+
+
+
