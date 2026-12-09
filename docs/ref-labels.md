@@ -217,6 +217,6 @@ agent needs a reply. If it does, provide the exact, clean reply in a Markdown
 fenced code block so the operator can copy it. The first line inside the block
 identifies the sender's host, interface, repo, and agent name, then `->` or `→`,
 then the receiving interface and agent name when known; use `?` for unknown
-fields. Example: `bigmac paseo djbclark-ade antigravity → cloud chatgpt adam`.
+fields. Example: `workstation paseo djbclark-ade antigravity → cloud chatgpt reviewer`.
 Use the approved clipboard helper only when appropriate under home instruction
 rule 15. A direct Paseo send remains the route when the peer has an agent ID.

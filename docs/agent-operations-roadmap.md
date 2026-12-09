@@ -3,6 +3,14 @@
 **Status:** proposed design, 2026-12-08. This document records the operator's connected roadmap; it does not claim that
 the proposed observer, queue API, or unattended lifecycle actions are implemented. Paseo owns daemon-level queue behavior.
 
+- **Already shipped in `djbclark-ade`:** `ade-window-name`, `ade_ws_autoname.py`, `docs/workspace-layout.md` box/label
+  rules, `ade-subagent-stalls`, `ade-no-report-watch`, `ade-selfeval`, `load-watch`, `gui-hog`, and `skills/tidy` §G
+  archival proofs.
+- **Proposed (not yet implemented):** the shared title-policy helper module (Plan A), the event-driven title/attention
+  observer and low-cost classifier (Plan B), Paseo's queue/readiness API and ADE's queue-age observer (Plan C), Hermes
+  script-orchestration wiring (Plan D), automated worker/empty-workspace archival (Plan E), and the Codex skill-catalog
+  canary / `Compact` busy-state handling (Plan F).
+
 ## Goals
 
 Keep live agent tabs and windows scannable, surface operator-only blockers even without question cards, deliver queued
@@ -52,27 +60,29 @@ stable message IDs and receipts. A queued status means admitted, not delivered; 
 Do not trigger a steer while the recipient has an active turn or while its provider adapter has unfinished tools,
 compaction, or readiness gates.
 
-The 2026-12-08 incident is the motivating case: four PR #1403 change-request-update messages remained in Antigravity's
-queue UI until a human clicked its up-arrow. Forensic notes report that the running 0.19.2 and Fork 12 qualification
-heads omit `fix/antigravity-deferred-queue-deadlock` (8ffe91fe3); Antigravity `run_command` may keep a turn open, pending
-compactions/readiness can block passive drain, and `delivery.ts` persists `inbox.phase='held'` without an idle auto-drain
-for peer/system messages. The Paseo repo lead owns the daemon fix and queue API. ADE owns a bounded observer/fallback:
-detect aged queued messages for idle recipients, correlate receipts, and alert once with a safe next step. It must not
-blindly resend, click the UI, or cancel an active run.
+A 2026-12-08 Antigravity queue stall is the motivating case: several queued PR `change-request-update` notifications
+remained held in the queue UI until manually nudged. Keep two separate upstream/fork tracks distinct: the earlier Fork 7
+cherry-pick (`paseo-antigravity-deferred-queue-deadlock`, upstream `getpaseo/paseo#11339`) addressed an earlier
+v0.18.1 deferred-queue deadlock, whereas the later v0.19.2 / Fork 12 regression involves distinct queue-drain gaps
+(`delivery.ts` persisting `inbox.phase='held'` without passive idle auto-drain for peer/system messages, turns held open
+by active tools, and pending compaction/readiness gates). The Paseo repo lead owns the daemon fix and queue API. ADE
+owns a bounded observer/fallback: detect aged queued messages for idle recipients, correlate receipts, and alert once
+with a safe next step. It must not blindly resend, click the UI, or cancel an active run.
 
 ## Plan D — Hermes coordinates scripts; it does not own polling loops
 
 Use Hermes as the overall development orchestrator only through finite script, hook, and event-triggered jobs. Scripts
 remain the authority for state collection, thresholds, deduplication, locking, and safe mutations. Hermes can sequence
 `/loose-all` sweeps, summarize detector output, and coordinate bounded work, but must not hold a second long-running
-observer loop or duplicate a registered watcher. This respects AGENTS order 13's script-first recurring work and order
-14's single-instance watch-function rule.
+observer loop or duplicate a registered watcher. This respects `~/AGENTS.md` item 13 (and
+[`docs/scheduling.md`](scheduling.md)) for script-first recurring work and `djbclark-ade` `AGENTS.md` standing order 14
+for the single-instance standing watch/unstick agent.
 
-Integrate the existing `ade-subagent-stalls`, `ade-no-report-watch`, `ade-selfeval`, `load-watch`, `gui-hog`, and archive
-handling through their documented interfaces. `WATCH all` remains the single owner of the relevant watch functions;
-handoffs transfer those functions explicitly, rename the replaced tab `RETIRING`/`RETIRED`, and archive it only after its
-other duties, children, claims, and pending messages are clear. Dann's own watchers retain their self-sufficiency
-boundary.
+Wire the proposed orchestration into the already-shipped `ade-subagent-stalls`, `ade-no-report-watch`, `ade-selfeval`,
+`load-watch`, `gui-hog`, and archive helpers through their documented interfaces. `WATCH all` remains the single owner
+of the relevant watch functions; handoffs transfer those functions explicitly, rename the replaced tab
+`RETIRING`/`RETIRED`, and archive it only after its other duties, children, claims, and pending messages are clear.
+Dann's own watchers retain their self-sufficiency boundary.
 
 ## Plan E — safe automatic worker and empty-workspace cleanup
 
@@ -102,34 +112,31 @@ ignored deliverables. Preserve evidence and fail closed when any check is unread
 ## Plan F — preserve Codex discovery and input across compaction
 
 Treat a missing Codex skill catalog and failed input submission during native compaction as separate symptoms to
-reproduce against the effective Paseo app-server profile before changing configuration. The 2026-12-08 affected-surface
-evidence is stronger than the daemon log: `agent logs --json` has two warning-level provider notifications (Dec 7,
-15:45–18:00 UTC) reporting removed descriptions and distinct omitted-skill counts of 34 and 66; `daemon.log` has neither
-notification. The measured surface was Paseo 0.19.2 with Codex app-server 0.174.0, provider Codex, and model
-gpt-6.2-sol. `config/read` had no active model-context-window or skills-budget override and no catalog-deltas override.
-The same-home app-server `skills/list` returned 319 enabled rows with 3 discovery errors, while offline local debug
-rendered 301 rows at both default and 10,000-token budgets; 18 inventory rows were absent by name multiplicity. These
-are separate discovery surfaces and should not be conflated.
+reproduce against the effective Paseo app-server profile before changing configuration. In the 2026-12-08 diagnostic
+sample (Paseo 0.19.2, Codex app-server 0.174.0, provider Codex), `agent logs --json` recorded two warning-level provider
+notifications reporting removed descriptions and distinct omitted-skill counts (34 and 66), while `daemon.log` recorded
+neither notification. `config/read` showed no active model-context-window, skills-budget, or catalog-deltas override.
+The app-server `skills/list` returned 319 enabled rows with 3 discovery errors, while offline local debug rendered 301
+rows at both default and 10,000-token budgets (18 inventory rows absent by name multiplicity). These are separate
+discovery surfaces and should not be conflated.
 
-The independent Dec 7 rollout evidence shows gpt-6-luna retained 266 name/path rows at 15:52Z; after remote plugin
-hydration at 16:28Z it retained 252 of 318 and `steps` disappeared. Both samples had zero descriptions. At 19:28Z,
-gpt-6.2-sol retained all 318 names but only shortened descriptions. The 272k and 500k raw model windows correspond to
-default skill metadata budgets of 5,440 and 10,000 tokens. A bare 318-skill catalog plus its root table already needs
-6,641 tokens, above the 272k model's budget before any descriptions; remote plugin hydration adds more catalog cost.
-The larger Sol budget therefore avoids omissions but does not preserve full descriptions. Use an inventory/curation
-profile canary: keep core skills visible and offer optional packs on demand. Consider a temporary per-profile budget
-bridge only if the canary needs it. Add local typed notifications and rollout retention metrics; Hermes escalation is
-deduplicated and event-triggered.
+Across two measured profiles, the smaller-window model (`gpt-6-luna`, 272k raw window, 5,440-token default skill
+metadata budget) dropped skill descriptions and omitted skills once the catalog grew past budget (266 name/path rows
+before remote plugin hydration, dropping to 252 of 318 afterwards with core skills such as `steps` omitted). The
+larger-window model (`gpt-6.2-sol`, 500k raw window, 10,000-token default budget) retained all 318 names with shortened
+descriptions. A bare 318-skill catalog plus its root table already needs ~6,641 tokens before descriptions, and remote
+plugin hydration adds further catalog cost. Use an inventory/curation profile canary: keep core skills visible and offer
+optional packs on demand. Consider a temporary per-profile budget bridge only if the canary needs it. Add local typed
+notifications and rollout retention metrics; Hermes escalation is deduplicated and event-triggered.
 
-The separate live input trace records native Compact starting at 15:46:11.797Z, a queued peer input rejected at
-15:46:11.811Z, direct session input rejected at 15:46:30.500Z, and compaction completion at 15:46:34.008Z. Both
-`turn/start` failures used -32603 and the exact message `ActiveTurnNotSteerable { turn_kind: Compact }`. The report traces
-Codex rejecting before input mutation, while the generic RPC wrapper prevents Paseo from recognizing a structured busy
-result; Paseo starts compaction out of band without marking the adapter busy. Prior art in Paseo issue #11278 / PR #11915
-retains queued messages on hold but does not prevent the failed input; that change is already in v0.19.2. PR #12143 is
-orthogonal. Keep the initial input regression and fix scoped to `Compact`; do not broaden to other turn kinds until this
-case is fixed. Preserve these as reported evidence and reproduce them on the effective profile before changing
-configuration.
+A separate sanitized live-input trace captured native `Compact` rejecting both a queued peer input (~14 ms after start)
+and a direct session input (~19 s after start) before compaction completed (~22 s after start). Both `turn/start`
+failures returned `-32603` with `ActiveTurnNotSteerable { turn_kind: Compact }`. Codex rejects before input mutation,
+while the generic RPC wrapper prevents Paseo from recognizing a structured busy result; Paseo starts compaction out of
+band without marking the adapter busy. Prior art in Paseo issue #11278 / PR #11915 retains queued messages on hold but
+does not prevent the failed input; that change is already in v0.19.2. PR #12143 is orthogonal. Keep the initial input
+regression and fix scoped to `Compact`; do not broaden to other turn kinds until this case is fixed. Preserve these as
+reported evidence and reproduce them on the effective profile before changing configuration.
 
 The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent completed the read-only local
 reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
