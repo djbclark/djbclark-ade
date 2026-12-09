@@ -170,8 +170,8 @@ test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on tur
   assert.equal(calls.filter((c) => c.op === "send").length, 1);
 });
 
-test("exit executor keeps at most 1200 characters when invoked without the tool validator", async () => {
-  const atLimit = "a".repeat(1200);
+test("exit executor keeps at most 1200 UTF-16 code units without the tool validator", async () => {
+  const atLimit = "a".repeat(1198) + "🙂";
   for (const summary of [atLimit, `${atLimit}b`]) {
     const agentState = {
       id: "summary-agent",

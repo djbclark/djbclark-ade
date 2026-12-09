@@ -13,7 +13,7 @@ export default function contribute(server: PluginServerContext) {
     name: EXIT_PLAN_TOOL_NAME,
     title: "Exit Codex Plan Mode for implementation",
     description:
-      `Disable Codex Plan Mode (plan_mode=false) once all /loose or /steps questions are answered and you are ready to implement. Paseo starts the next turn in normal mode by default. Omit summary or provide brief next steps (at most ${EXIT_PLAN_SUMMARY_MAX_LENGTH} characters).`,
+      `Disable Codex Plan Mode (plan_mode=false) once all /loose or /steps questions are answered and you are ready to implement. Paseo starts the next turn in normal mode by default. Omit summary or provide brief next steps (at most ${EXIT_PLAN_SUMMARY_MAX_LENGTH} UTF-16 code units).`,
     input: z.object({
       resume_implementation: z
         .boolean()
@@ -24,7 +24,7 @@ export default function contribute(server: PluginServerContext) {
         .string()
         .max(EXIT_PLAN_SUMMARY_MAX_LENGTH)
         .optional()
-        .describe(`Optional bullets with agreed next steps for the implementation turn. Maximum ${EXIT_PLAN_SUMMARY_MAX_LENGTH} characters.`),
+        .describe(`Optional bullets with agreed next steps for the implementation turn. Maximum ${EXIT_PLAN_SUMMARY_MAX_LENGTH} UTF-16 code units.`),
     }),
     execute: createExitPlanModeExecutor(state),
   });
