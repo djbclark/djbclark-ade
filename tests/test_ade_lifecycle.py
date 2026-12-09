@@ -1183,14 +1183,86 @@ def test_r2_l2_model_spec_strictness_and_contraction_quote_goal(tmp_path):
     assert ass.checkpoint_frontmatter_goal(str(doc)) == goal_text
 
 
+def test_codex_lifecycle_uses_exact_native_context_pair(tmp_path):
+    actor = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    paseo_home = tmp_path / "paseo"
+    codex_home = tmp_path / "codex"
+    dates = tmp_path / "private-sessions" / "2026" / "12" / "08"
+    dates.mkdir(parents=True)
+    codex_home.mkdir()
+    (codex_home / "sessions").symlink_to(dates.parents[2], target_is_directory=True)
+    agent = paseo_home / "agents" / "workspace" / f"{actor}.json"
+    agent.parent.mkdir(parents=True)
+    snapshot = {
+        "id": actor,
+        "provider": "codex",
+        "runtimeInfo": {"sessionId": session},
+        "persistence": {"sessionId": session},
+    }
+    agent.write_text(json.dumps(snapshot))
+    rollout = dates / f"rollout-2026-12-08T11-48-53-{session}.jsonl"
+    source = {
+        "Provider": "codex",
+        "Model": "gpt-6.2-sol",
+        "LastUsage": {"InputTokens": 395_112, "CachedTokens": 393_216},
+    }
+
+    def probe():
+        return alc.probe_non_claude_context(
+            source, agent_id=actor, paseo_home=paseo_home, codex_home=codex_home,
+        )
+
+    header = {"type": "session_meta", "payload": {"id": session}}
+    count = {
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 97_000_000},
+            "last_token_usage": {"total_tokens": 395_440},
+            "model_context_window": 475_000,
+        }},
+    }
+    known = json.dumps(header) + "\n" + json.dumps(count) + "\n"
+    rollout.write_text(known + '{"type":')
+    assert probe() == (395_440, 475_000)
+    decision = alc.evaluate_lifecycle(context_tokens=395_440, context_ceiling=475_000)
+    assert decision["context"]["pct"] == 83.3
+
+    # Cached Paseo usage must not take precedence over a newer compaction.
+    source["LastUsage"].update(ContextWindowUsedTokens=395_440, ContextWindowMaxTokens=475_000)
+    rollout.write_text(known + '{"type":"compacted","payload":{}}\n')
+    assert probe() == (None, None)
+    rollout.write_text(known + '{"type":"event_msg","payload":{"type":"context_compacted"}}\n')
+    assert probe() == (None, None)
+
+    count["payload"]["info"]["last_token_usage"]["total_tokens"] = 70_079
+    rollout.write_text(known + '{"type":"compacted","payload":{}}\n' + json.dumps(count) + "\n")
+    assert probe() == (70_079, 475_000)
+
+    # A mismatched embedded ID or a symlink below the trusted root is unusable.
+    header["payload"]["id"] = actor
+    rollout.write_text(json.dumps(header) + "\n" + json.dumps(count) + "\n")
+    assert probe() == (None, None)
+    unrelated = tmp_path / "other-rollout.jsonl"
+    unrelated.write_text(known)
+    rollout.unlink()
+    rollout.symlink_to(unrelated)
+    assert probe() == (None, None)
+
+    # New inspect versions can supply both values without a local rollout.
+    rollout.unlink()
+    source["LastUsage"].update(ContextWindowUsedTokens=500_001, ContextWindowMaxTokens=500_000)
+    assert probe() == (500_001, 500_000)
+
+
 def test_1164_probe_non_claude_context_and_unknown_reason_code():
     """#1164: probe LastUsage.InputTokens (never cumulative CachedTokens) and distinguish unknown context."""
-    # Codex: CachedTokens is a subset of InputTokens -> InputTokens / 272_000.
+    # Codex: CachedTokens is a subset of InputTokens; the model ceiling is unknown here.
     toks, ceil = alc.probe_non_claude_context({
         "Provider": "codex", "Model": "gpt-6.2-astra",
         "LastUsage": {"InputTokens": 183_321, "OutputTokens": 233, "CachedTokens": 183_168},
     })
-    assert (toks, ceil) == (183_321, 272_000)
+    assert (toks, ceil) == (183_321, None)
 
     # Antigravity's aggregate cached usage cannot recover context without a transcript.
     toks, ceil = alc.probe_non_claude_context({
@@ -1623,7 +1695,7 @@ def test_1243_usage_fallback_without_transcript(cache):
     }) == (expected, 512_000)
     assert alc.probe_non_claude_context({
         "Provider": "codex", "LastUsage": {"InputTokens": 150_000, "CachedTokens": 120_000},
-    }) == (150_000, 272_000)
+    }) == (150_000, None)
 
 
 @pytest.mark.parametrize("with_checkpoint", [False, True])
