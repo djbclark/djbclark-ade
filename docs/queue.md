@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+155. **PR 315 review follow-ups** (2026-12-09): Assess replacing the per-request service-check subprocess in Pi dynamic defaults, update the stale routing test fixture so it exercises the 15% floor for Cursor and Z.ai, and align the accepted /ade-task judgment and frontier options with the routes the command supports.
+
 154. **Automatic recovery of errored project leads** (operator, 2026-12-08): build a supervised, idempotent recovery controller that verifies failed owners and fresh routing evidence, launches a gated successor, and transfers owned work and claims through the existing role recovery procedure for enrolled projects. Prove failure recovery and a same-host pilot before unattended rollout. See [planned automatic project-lead recovery](nats-coordination.md#planned-automatic-project-lead-recovery) and the controlled recovery primitive from [#1126](https://github.com/djbclark/djbclark-ade/issues/1126).
 
 153. **Attach operator-opened Paseo tabs to repo leads** (2026-12-08): Blocked on a Paseo app/daemon contract that records authoritative, immutable operator-tab creation provenance and exposes it to plugins. Once available, ADE should use it to attach the tab to the live repo lead or atomically register it when no lead exists, queue notices idempotently, and preserve succession and role exclusions. Treat missing or unreadable provenance as ineligible.
