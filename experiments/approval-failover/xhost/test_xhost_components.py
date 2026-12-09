@@ -22,6 +22,7 @@ import xhost_capture as capture
 import xhost_credentials as credentials
 import xhost_controller as controller
 import xhost_links as links
+import xhost_offline_roles as offline_roles
 import xhost_scenarios as scenarios
 import xhost_sink as sink
 import xhost_witness as witness
@@ -113,6 +114,31 @@ def test_action_driver_passes_exact_observations_and_shares_case_ids():
     assert result["status"] == "verified-synthetic"
     assert {case for step, case in exercised if step in ("2a", "2b")} == {"2"}
     assert {case for step, case in exercised if step in ("5a", "5b")} == {"5"}
+
+
+def test_offline_role_adapters_execute_all_scenarios_and_cleanup(tmp_path):
+    config = good("run")
+    roles = offline_roles.OfflineScenarioRoles(config, tmp_path / "offline-witness")
+    observations = []
+
+    def invoke(case_id, action, deadline):
+        result = roles(case_id, action, deadline)
+        observations.append((case_id, action.operation, result))
+        return result
+
+    result = scenarios.run_actions(config, invoke, timeout_seconds=60)
+
+    assert result["status"] == "verified-synthetic", result["steps"]
+    assert [item["step"] for item in result["steps"]] == [
+        "0", "1", "2a", "2b", "3", "4a", "4b", "5a", "5b", "6",
+    ]
+    assert all(item["status"] == "verified-synthetic" for item in result["steps"])
+    records = {(case, operation): value for case, operation, value in observations}
+    assert records[("2", "count-receipts-and-effects")] == {"receipts": 1, "effects": 1}
+    assert records[("3", "probe-isolated-voter")]["isolated_result"] == State.NO_QUORUM.value
+    assert records[("5", "probe-stale-worker")]["stale_worker"] == State.STALE.value
+    assert records[("5", "probe-quarantine")]["restored_ledger"] == State.QUARANTINED.value
+    assert records[("6", "check-ports-and-baseline")]["fixture_ports_closed"] is True
 
 
 def test_local_controller_starts_owned_role_and_cleans_only_fixture(monkeypatch):
