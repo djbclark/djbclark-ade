@@ -2,14 +2,15 @@
 name: loose-all
 description: >-
   Run /loose directly across eligible idle agents, including dispatched workers.
-  Staggers sends, enables Codex Plan mode for lead and interactive /steps, and audits coverage.
+  Staggers sends per connected Paseo box and audits timeline coverage.
 ---
 
 # loose-all — fleet-wide `/loose` across idle agents
 
 Contact eligible idle agents directly (operator ruling, 2026-12-08). This
-includes lead and interactive tabs and real dispatched workers. Use
-`--non-worker` when the operator asks for a non-worker-only sweep.
+includes lead and interactive tabs and real dispatched workers on every online
+connected Paseo box. Dann runs its own sweep. Use `--local-only` for this box,
+or `--non-worker` when the operator asks for that narrower sweep.
 
 ## Procedure
 
@@ -18,43 +19,41 @@ includes lead and interactive tabs and real dispatched workers. Use
    preview the direct idle target list:
    ```bash
    ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --dry-run --json \
-     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
+     --message '/loose
+   Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
-   Review `plan` and `skipped`. Skip internal, Herald, baton-writer, retired,
+   Review `plan`, `skipped`, and `unavailable_hosts`. Skip internal, Herald, baton-writer, retired,
    archived, closed, busy, and permission-blocked sessions.
 
-2. **Direct idle sweep (with Codex Plan mode).**
+2. **Direct idle sweep.**
    Launch once in the background (`run_in_background: true`,
    `NotificationTimeoutSeconds: 660`):
    ```bash
    ~/src/djbclark-ade/bin/ade-tell-all-local idle --codex-plan-mode --json \
-     --message "Per operator request: run /loose (follow ~/src/djbclark-ade/skills/loose/SKILL.md) for this session."
+     --message '/loose
+   Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
-   - `--codex-plan-mode` sets Paseo feature `plan_mode=true` on eligible
-     non-worker `codex`/`openai` targets after a fresh `idle`/permission/guard
-     check passes (and re-checks eligibility after the feature RPC) immediately
-     before sending, enabling native `request_user_input` picklists during
-     `/steps` (`skills/steps/SKILL.md` rule 3). Note that `plan_mode=true`
-     persists on those Codex sessions until switched back; after the run,
-     inspect each delivery's `plan_mode` field in `latest.json` and retry or
-     report any target showing `plan_mode: "failed: …"` so it does not stall on
-     `/steps` in Default mode. Idle worker deliveries report
-     `preserved-worker-mode` and keep their existing mode so a finishing worker
-     can request archive in the normal turn.
-   - Staggers sends (`--delay 3` default) and verifies ACKs strictly from
-     each target's final-response timeline (no return `paseo send` callbacks,
-     preventing inbound queue pile-up; still detects ACKs on sessions that
-     self-archive via `/loose` `finish_archive`).
+   - Each box has its own stagger (`--delay 10` seconds by default). The sweep
+     rechecks eligibility before each send. Reports identify each box by its
+     registered server ID and show unavailable boxes.
+   - `--codex-plan-mode` leaves the leading slash invocation for eligible
+     non-worker Codex tabs so a daemon-side Plan Mode plugin can own the turn.
+     Hosts without the prompt hook receive the sweep in their current mode.
+     `plan_mode: "plugin-requested"` records that the slash invocation was sent.
+     If a previous sweep left a tab
+     stuck, run `ade-tell-all-local reset-plan-mode <UUID>` on its box once it is
+     idle with no pending permissions or cards.
+   - Coverage uses exact timeline ACKs, including from workers that later
+     self-archive. Recipients put the ACK in their final response.
    - Always include `follow ~/src/djbclark-ade/skills/loose/SKILL.md` in
      `--message` because peer `<agent-message>` envelopes do not auto-expand
      `/loose` on every provider.
 
 3. **Post-sweep coverage audit.**
    After the direct pass, audit eligible sessions across:
-   - Local Paseo (`paseo ls -g --json` + recent timeline check via
-     `PaseoClient.iter_agent_timeline_pages`),
-   - Connected remote Paseo hosts (`paseo host ls --json`, read-only; never
-     wake `closed` tabs),
+   - The sweep report across all boxes (`hosts`, `skipped` and
+     `unavailable_hosts`). Verify missing ACKs in the agent's own timeline.
+     Discovery uses `paseo host ls --json`. Leave closed tabs closed.
    - `herdr pane list` (read-only; never type into `herdr` panes,
      [skills/agent-surfaces/SKILL.md](../agent-surfaces/SKILL.md)).
 

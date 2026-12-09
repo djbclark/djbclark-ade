@@ -14,20 +14,26 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
   Send the operator's message through owning leads where available. Pass the
   message or reason as a single literal argument. Use `plan` with the same mode
   flags to preview targets and coverage.
-- `/tell-all-local idle <message>` runs `ade-tell-all-local idle --message TEXT`
-  (or `ade-tell-all-local idle --dry-run --message TEXT --json` to preview).
-  Directly messages eligible **idle** local Paseo sessions, including real
-  dispatched workers. `--non-worker` limits the sweep to non-workers.
-  `--include-workers` explicitly selects the default. `--delay SECS` defaults
-  to 3 seconds between sends. `--codex-plan-mode` enables native `/steps`
-  picklists on eligible non-worker Codex sessions before sending in idle
-  mode. Worker modes are preserved so finish requests can run.
+- `/tell-all-local idle <message>` runs `ade-tell-all-local idle --message TEXT`.
+  It contacts eligible idle agents directly on every online connected Paseo
+  box, including dispatched workers by default. Use `--non-worker` to omit
+  dispatched workers and `--local-only` to target this box. A selected
+  `--lead` scopes the sweep to that lead on this box. Dann runs its own sweep.
+  `--delay SECS` defaults to 10 seconds between sends on each box.
+  For a message starting with `/loose` or `/steps`, `--codex-plan-mode` routes
+  the slash invocation to eligible non-worker Codex tabs so a supported
+  daemon-side plugin can enable and own Plan Mode. Hosts without the prompt
+  hook use the tab's current mode.
+- `ade-tell-all-local reset-plan-mode <UUID>` clears Plan Mode on one explicitly
+  selected, idle, unarchived local Codex tab with no pending permissions or
+  cards. Use it on the box that owns a tab left stuck by an older sweep.
 
 ### Direct idle broadcasts
 
 1. Check quota with `aiuse --available --json` and preview using
    `ade-tell-all-local idle --dry-run --message TEXT --json`. Review
-   `plan` and `skipped`.
+   `plan`, `skipped`, and `unavailable_hosts`. The report includes host labels
+   and server IDs for fleet targets and deliveries.
 2. Internal, plugin and retired helpers are always excluded by structured
    metadata (`internal=true`, `ade.internal`, `baton-writer`, `herald.role`,
    `ade.retired`). Worker metadata affects only `--non-worker`. Each send
