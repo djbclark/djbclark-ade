@@ -52,6 +52,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Mapping
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_lead_succession as succ  # noqa: E402
@@ -59,6 +60,7 @@ import ade_paseo_client as paseo_client  # noqa: E402
 import ade_ws_names as ws_names  # noqa: E402
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 UUID_RE = succ.UUID_RE
 REPO_LEADS_ENV = "ADE_REPO_LEADS_DIR"
 MAX_RECORD_BYTES = 65536
@@ -483,18 +485,20 @@ def probe_state(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> tupl
     return lead_state(info), info if isinstance(info, dict) else None
 
 
-def _coord():
-    """The trusted sibling `ade_coord` (same loader as `ade_send_guard._coord`): valid after temporary -I paths restore."""
+def _load_sibling(module_name: str):
+    """Load a trusted sibling module beside `ade_lead_of.py` without pulling optional fleet deps into guard AST closure."""
     import importlib.util
-    path = Path(__file__).resolve().with_name("ade_coord.py")
-    name = "ade_coord"
-    found = sys.modules.get(name)
-    if found is not None and Path(found.__file__).resolve() == path:
+
+    path = Path(__file__).resolve().with_name(f"{module_name}.py")
+    found = sys.modules.get(module_name)
+    if found is not None and getattr(found, "__file__", None) and Path(found.__file__).resolve() == path:
         return found
-    key = name if found is None else "_ade_coord_" + str(path)
+    key = module_name if found is None else f"_{module_name}_{path}"
     if key in sys.modules:
         return sys.modules[key]
     spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sibling {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[key] = module
     try:
@@ -503,6 +507,11 @@ def _coord():
         sys.modules.pop(key, None)
         raise
     return module
+
+
+def _coord():
+    """The trusted sibling `ade_coord` (same loader as `ade_send_guard._coord`): valid after temporary -I paths restore."""
+    return _load_sibling("ade_coord")
 
 
 def _archived_here(inspect: Callable[[str], dict[str, Any]], agent_id: str) -> bool:
@@ -1439,6 +1448,16 @@ def lead_brief(repo: str, cwd: str, predecessor: str | None, state: str) -> str:
     )
 
 
+def standby_lead_brief(repo: str, cwd: str, attempt_id: str) -> str:
+    """Standby prompt for Phase 2D standby-before-CAS creation (`docs/fleet-load-distribution.md` §XII.E.2)."""
+    return (
+        f"STANDBY lead candidate for `{repo}` (cwd {cwd}, attempt `{attempt_id}`). "
+        f"Do NOT start repository work, edit files, run builds, or dispatch workers yet. "
+        f"Wait cleanly for the activation message confirming your `ADE_FLEET_LEADS_V1` CAS commit; "
+        f"if activation never arrives and you are archived as an orphan standby, exit silently."
+    )
+
+
 def launch_top_level_lead(
     repo: str,
     *,
@@ -1449,10 +1468,22 @@ def launch_top_level_lead(
     paseo: str = "paseo",
     env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
+    remote_host: str | None = None,
+    creating_attempt: str | None = None,
+    headless: bool = True,
 ) -> str:
     """`paseo run` the routed flags as a top-level lead (own workspace, caller's agent variables removed); returns the new agent id."""
-    argv = [paseo, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
+    host_prefix: list[str] = []
+    if remote_host:
+        if not SERVER_ID_RE.fullmatch(remote_host):
+            raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
+        host_prefix = ["--host", remote_host]
+    argv = [paseo, *host_prefix, "run", "--new-workspace", "local", "--cwd", cwd, *flags,
             "--label", f"ade.repo={repo}", "--label", "ade.box=LEAD", "--title", f"lead {repo}"]
+    if headless:
+        argv += ["--label", "ade.lead_mode=headless"]
+    if creating_attempt:
+        argv += ["--label", f"ade.creating_attempt={creating_attempt}"]
     if predecessor:
         argv += ["--label", f"ade.predecessor={predecessor}"]
     argv += ["--json", "--", brief]
@@ -1472,6 +1503,269 @@ def launch_top_level_lead(
     return agent_id
 
 
+def activate_standby_lead(
+    agent_id: str,
+    brief: str,
+    *,
+    paseo: str = "paseo",
+    remote_host: str | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> None:
+    """Deliver the activation turn to a standby lead ONLY after its `ADE_FLEET_LEADS_V1` CAS commit succeeds."""
+    if not UUID_RE.fullmatch(agent_id):
+        raise EnsureError(f"cannot activate invalid agent_id: {agent_id!r}")
+    host_prefix: list[str] = []
+    if remote_host:
+        if not SERVER_ID_RE.fullmatch(remote_host):
+            raise EnsureError(f"invalid remote_host selector: {remote_host!r}")
+        host_prefix = ["--host", remote_host]
+    argv = [paseo, *host_prefix, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, brief]
+    try:
+        proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EnsureError(f"committed lead {agent_id} but activation send failed ({type(exc).__name__})") from None
+    if proc.returncode not in (0, 5):
+        raise EnsureError(
+            f"committed lead {agent_id} but activation send failed (rc {proc.returncode}): "
+            f"{(proc.stderr or proc.stdout or '').strip()[:200]}"
+        )
+
+
+def archive_orphan_standby(
+    agent_id: str,
+    *,
+    paseo: str = "paseo",
+    remote_host: str | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> bool:
+    """Best-effort archive of an aborted standby candidate after a failed `commit_lead_create` CAS."""
+    if not UUID_RE.fullmatch(agent_id):
+        return False
+    host_prefix: list[str] = []
+    if remote_host:
+        if not SERVER_ID_RE.fullmatch(remote_host):
+            return False
+        host_prefix = ["--host", remote_host]
+    try:
+        proc = runner(
+            [paseo, *host_prefix, "agent", "archive", agent_id],
+            env=_launch_env(env),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _local_server_id_for_lead(env: Mapping[str, str], home: Path) -> str:
+    explicit = (env.get("ADE_LOCAL_SERVER_ID") or "").strip()
+    if explicit and SERVER_ID_RE.fullmatch(explicit):
+        return explicit
+    try:
+        sid = (Path(home) / "server-id").read_text(encoding="utf-8").strip()
+        if sid and SERVER_ID_RE.fullmatch(sid):
+            return sid
+    except OSError:
+        pass
+    try:
+        fcfg = _load_sibling("ade_fleet_config")
+        cfg = fcfg.load_fleet_config()
+        detected = cfg.detect_local_host()
+        hcfg = cfg.host_by_name(detected) if detected else None
+        if hcfg and hcfg.server_id and SERVER_ID_RE.fullmatch(hcfg.server_id):
+            return hcfg.server_id
+    except Exception:  # noqa: BLE001
+        pass
+    return "local"
+
+
+def _fleet_inspect_owner_fn(
+    *,
+    paseo: str,
+    local_server_id: str,
+    local_inspect: Callable[[str], dict[str, Any]],
+    env: Mapping[str, str],
+) -> Callable[[dict[str, Any]], str]:
+    """Inspect a fleet lead owner on its own server: returns 'live', 'absent', or 'unreachable' (fail-closed)."""
+    def _inspect_owner(owner: dict[str, Any]) -> str:
+        aid = owner.get("agent_id")
+        srv = owner.get("server_id")
+        if not isinstance(aid, str) or not UUID_RE.fullmatch(aid):
+            return "absent"
+        if not isinstance(srv, str) or not srv.strip() or srv == local_server_id:
+            st, _ = probe_state(local_inspect, aid)
+            if st == "live":
+                return "live"
+            if st in DEAD_STATES:
+                return "absent"
+            return "unreachable"
+        if not SERVER_ID_RE.fullmatch(srv):
+            return "unreachable"
+        try:
+            proc = subprocess.run(
+                [paseo, "--host", srv, "agent", "inspect", aid, "--json"],
+                env=_launch_env(env),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "unreachable"
+        if proc.returncode != 0:
+            text = (proc.stderr + proc.stdout).lower()
+            if "agent_not_found" in text or "agent not found" in text or "no agent" in text:
+                return "absent"
+            return "unreachable"
+        try:
+            info = json.loads(proc.stdout)
+        except ValueError:
+            return "unreachable"
+        st = lead_state(info)
+        if st == "live":
+            return "live"
+        if st in DEAD_STATES:
+            return "absent"
+        return "unreachable"
+    return _inspect_owner
+
+
+def _select_fleet_lead_host(
+    repo: str,
+    cwd: str,
+    *,
+    env: Mapping[str, str],
+    home: Path,
+    fleet_host_selector: Callable[..., tuple[str, str]] | None = None,
+    provider_hint: str | None = None,
+    model_hint: str | None = None,
+) -> tuple[str, str, bool]:
+    """Select `(target_host, target_server_id, is_remote)` honoring `.ade/fleet.toml` `lead_host = 'local'`."""
+    local_sid = _local_server_id_for_lead(env, home)
+    explicit_host = (env.get("ADE_LOCAL_HOST") or "").strip()
+    local_host = explicit_host or "local"
+    repo_lead_host = "auto"
+    try:
+        fcfg = _load_sibling("ade_fleet_config")
+    except Exception:  # noqa: BLE001
+        fcfg = None
+    if fcfg is not None:
+        try:
+            rcfg = fcfg.load_repo_fleet_config(cwd)
+            repo_lead_host = str(rcfg.get("lead_host") or "auto")
+        except fcfg.FleetConfigError as exc:
+            raise EnsureError(f"invalid .ade/fleet.toml in {cwd}: {exc}") from None
+        except Exception:  # noqa: BLE001
+            pass
+        if not explicit_host:
+            try:
+                cfg = fcfg.load_fleet_config()
+                detected = cfg.detect_local_host()
+                if detected:
+                    local_host = detected
+            except Exception:  # noqa: BLE001
+                pass
+
+    if repo_lead_host == "local":
+        return local_host, local_sid, False
+
+    if fleet_host_selector is not None:
+        thost, tsrv = fleet_host_selector(repo, cwd)
+        return thost, tsrv, bool(tsrv and tsrv != local_sid and thost != local_host)
+
+    try:
+        frouter = _load_sibling("ade_fleet_router")
+        snap = frouter.load_fleet_snapshot()
+        if snap.get("settings", {}).get("enabled"):
+            if provider_hint:
+                cands = [
+                    {
+                        "service": provider_hint,
+                        "provider": provider_hint,
+                        "model": model_hint or "",
+                        "rank": 1,
+                    }
+                ]
+            else:
+                cands = [
+                    {"service": "claude", "provider": "claude", "model": "", "rank": 1},
+                    {"service": "codex", "provider": "codex", "model": "", "rank": 2},
+                    {"service": "antigravity", "provider": "antigravity", "model": "", "rank": 3},
+                ]
+            caller = local_host if local_host != "local" else None
+            online_ids = frouter.read_online_server_ids()
+            repo_cfg = frouter.load_repo_constraints(Path(cwd))
+            req_os = repo_cfg.get("worker_os") if isinstance(repo_cfg.get("worker_os"), str) else None
+            req_caps = (
+                [str(x) for x in repo_cfg["required_capabilities"]]
+                if isinstance(repo_cfg.get("required_capabilities"), list)
+                else None
+            )
+            hp = frouter.select_host_for_slice(
+                kind="lead",
+                ranked_candidates=cands,
+                snapshot=snap,
+                caller_host=caller,
+                requested_host="auto",
+                requested_os=req_os,
+                required_caps=req_caps,
+                online_server_ids=online_ids,
+                repo_name=repo,
+            )
+            chosen_name = getattr(hp, "target_host", None)
+            chosen_srv = getattr(hp, "target_server_id", None)
+            if isinstance(chosen_name, str) and chosen_name and isinstance(chosen_srv, str) and chosen_srv:
+                is_rem = bool(getattr(hp, "is_remote", False) and chosen_srv != local_sid and chosen_name != local_host)
+                return chosen_name, chosen_srv, is_rem
+    except Exception:  # noqa: BLE001
+        pass
+    return local_host, local_sid, False
+
+
+def _probe_fleet_lead_client(
+    clean: str,
+    *,
+    explicit_client: Any,
+    env: Mapping[str, str],
+    home: Path,
+) -> tuple[Any, tuple[int, dict[str, Any] | None, str | None] | None]:
+    """Return `(client, initial_get_tuple)` when `ADE_FLEET_LEADS_V1` is active/provisioned or configured-but-unreachable.
+
+    Confirmed non-provisioning (`fleet_leads_not_provisioned`, `UNKNOWN_COMMAND`, `FLEET_NOT_PROVISIONED`) or an
+    unconfigured local host returns `(None, None)` so legacy single-host flows keep working; transport/socket
+    failures on a configured coordination host fail closed by returning `(client, (0, None, err))`.
+    """
+    if explicit_client is not None:
+        return explicit_client, explicit_client.get_lead(clean)
+    if (env.get("ADE_FLEET_DISABLE_LEADS") or "").strip() == "1":
+        return None, None
+    eff_home = Path(env["HOME"]).expanduser() if env.get("HOME") else Path.home()
+    explicit_sock = (env.get("ADE_FLEET_COORD_SOCK") or "").strip()
+    explicit_cfg = (env.get("ADE_COORD_CONFIG") or "").strip()
+    marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(eff_home / ".local/state/ade-coord/enrollment.json"))
+    default_sock = eff_home / ".local/state/ade-coord/coord.sock"
+    configured = bool(explicit_sock or explicit_cfg or marker.is_file() or default_sock.exists())
+    if not configured:
+        return None, None
+    try:
+        fleads = _load_sibling("ade_fleet_leads")
+        client = fleads.CoordFleetLeadClient(environ=dict(env), home=eff_home, timeout_s=2.0)
+        seq, rec, err = client.get_lead(clean)
+    except Exception as exc:  # noqa: BLE001
+        return object(), (0, None, f"fleet_authority_error:{type(exc).__name__}")
+    if err == "fleet_leads_not_provisioned":
+        return None, None
+    if isinstance(err, str) and err.startswith(("coord_error:UNKNOWN_COMMAND", "coord_error:FLEET_NOT_PROVISIONED", "coord_error:UNSUPPORTED")):
+        return None, None
+    # Transport/socket outage on a configured coordination host MUST fail closed (never bypass fleet CAS).
+    return client, (seq, rec, err)
+
+
 def ensure_repo_lead(
     repo: str,
     *,
@@ -1489,6 +1783,12 @@ def ensure_repo_lead(
     home: Path | None = None,
     ws_state_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    fleet_lead_client: Any = None,
+    fleet_host_selector: Callable[..., tuple[str, str]] | None = None,
+    fleet_inspect_owner: Callable[[dict[str, Any]], str] | None = None,
+    fleet_activate: Callable[..., None] | None = None,
+    fleet_archive: Callable[..., bool] | None = None,
+    fleet_now_ms: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
 
@@ -1636,9 +1936,179 @@ def ensure_repo_lead(
 
     def open_one(dead_id: str | None, state: str, where: str) -> dict[str, Any]:
         hint = dead_id if (dead_id and UUID_RE.fullmatch(dead_id)) else (e.get("PASEO_AGENT_ID") or NIL_UUID)
+        fclient, fprobe = _probe_fleet_lead_client(clean, explicit_client=fleet_lead_client, env=e, home=phome)
+        if fclient is not None:
+            if fprobe is not None and fprobe[2] is not None:
+                raise EnsureError(
+                    f"fleet lead authority unavailable for {clean} ({fprobe[2]}); refusing to bypass fleet CAS"
+                )
+            fleads = _load_sibling("ade_fleet_leads")
+            local_sid = _local_server_id_for_lead(e, phome)
+            inspect_owner = (
+                fleet_inspect_owner
+                if fleet_inspect_owner is not None
+                else _fleet_inspect_owner_fn(paseo=paseo, local_server_id=local_sid, local_inspect=inspect, env=e)
+            )
+            now_fn = fleet_now_ms if fleet_now_ms is not None else (lambda: int(time.time() * 1000))
+            t_host, t_srv, is_remote = _select_fleet_lead_host(
+                clean, where, env=e, home=phome, fleet_host_selector=fleet_host_selector
+            )
+            if dry_run:
+                _seq, cur_rec, f_err = fprobe if fprobe is not None else fclient.get_lead(clean)
+                if f_err is not None:
+                    raise EnsureError(f"cannot read fleet lead authority for {clean} ({f_err}); refusing dry-run")
+                if isinstance(cur_rec, dict):
+                    f_state = cur_rec.get("state")
+                    cand = cur_rec.get("candidate") if isinstance(cur_rec.get("candidate"), dict) else None
+                    fence_dl = int(cand.get("fence_deadline_ms") or 0) if cand else 0
+                    if f_state in ("creating", "transferring") and now_fn() < fence_dl:
+                        return {
+                            "status": "in_progress",
+                            "repo": clean,
+                            "state": f_state,
+                            "epoch": cur_rec.get("epoch"),
+                            "fence_deadline_ms": fence_dl,
+                            "message": f"{clean} lead {f_state} already in progress (epoch {cur_rec.get('epoch')}); nothing opened",
+                        }
+                    if f_state in ("active", "transferring") and isinstance(cur_rec.get("owner"), dict):
+                        ost = inspect_owner(cur_rec["owner"])
+                        if ost == "live":
+                            aid = cur_rec["owner"]["agent_id"]
+                            return {
+                                "status": "live",
+                                "repo": clean,
+                                "lead": aid,
+                                "host": cur_rec["owner"].get("host"),
+                                "server_id": cur_rec["owner"].get("server_id"),
+                                "epoch": cur_rec.get("epoch"),
+                                "source": "fleet-leads",
+                                "message": f"{clean} already has a live fleet lead {aid[:7]} ({aid}) on {cur_rec['owner'].get('host')}; nothing opened",
+                            }
+                        if ost != "absent":
+                            raise EnsureError(f"fleet lead owner server unreachable ({ost}); failing closed")
+                flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+                return {
+                    "repo": clean,
+                    "predecessor": dead_id,
+                    "predecessor_state": state,
+                    "cwd": where,
+                    "flags": flags,
+                    "status": "dry-run",
+                    "target_host": t_host,
+                    "target_server_id": t_srv,
+                    "fleet_lead": True,
+                    "message": f"would open a fresh {clean} fleet lead on {t_host} ({t_srv}) in {where}",
+                }
+
+            attempt_id = f"ens-{uuid.uuid4().hex[:12]}"
+            begin_res = fleads.begin_lead_create(
+                fclient,
+                clean,
+                attempt_id=attempt_id,
+                target_host=t_host,
+                target_server_id=t_srv,
+                inspect_owner_fn=inspect_owner,
+                now_ms=now_fn(),
+            )
+            bstatus = begin_res.get("status")
+            if bstatus in ("already_active", "rolled_back"):
+                owner = begin_res["owner"]
+                aid = owner["agent_id"]
+                return {
+                    "status": "live",
+                    "repo": clean,
+                    "lead": aid,
+                    "host": owner.get("host"),
+                    "server_id": owner.get("server_id"),
+                    "epoch": begin_res.get("epoch"),
+                    "source": "fleet-leads" if bstatus == "already_active" else "fleet-leads-rollback",
+                    "message": f"{clean} already has a live fleet lead {aid[:7]} ({aid}) on {owner.get('host')}; nothing opened",
+                }
+            if bstatus == "in_progress":
+                return {
+                    "status": "in_progress",
+                    "repo": clean,
+                    "state": begin_res.get("state"),
+                    "epoch": begin_res.get("epoch"),
+                    "fence_deadline_ms": begin_res.get("fence_deadline_ms"),
+                    "message": f"{clean} lead {begin_res.get('state')} already in progress (epoch {begin_res.get('epoch')}); nothing opened",
+                }
+            if bstatus != "creating":
+                raise EnsureError(
+                    f"fleet lead creation fenced ({bstatus}): {begin_res.get('error') or 'CAS conflict or unreachable owner'}"
+                )
+
+            flags = plan(clean, cwd=where, lead_hint=hint, env=e)
+            brief = lead_brief(clean, where, dead_id, state)
+            out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
+            standby = standby_lead_brief(clean, where, attempt_id)
+            remote_sel = t_srv if is_remote else None
+            if launch is launch_top_level_lead:
+                new_id = launch_top_level_lead(
+                    clean,
+                    cwd=where,
+                    flags=flags,
+                    brief=standby,
+                    predecessor=dead_id,
+                    paseo=paseo,
+                    env=e,
+                    remote_host=remote_sel,
+                    creating_attempt=attempt_id,
+                    headless=True,
+                )
+            else:
+                new_id = launch(clean, cwd=where, flags=flags, brief=standby, predecessor=dead_id, paseo=paseo, env=e)
+
+            commit_res = fleads.commit_lead_create(
+                fclient,
+                clean,
+                expected_seq=begin_res["seq"],
+                epoch=begin_res["epoch"],
+                attempt_id=attempt_id,
+                host=t_host,
+                server_id=t_srv,
+                agent_id=new_id,
+                predecessor=begin_res["record"].get("predecessor"),
+                now_ms=now_fn(),
+            )
+            if commit_res.get("status") != "active":
+                arch_fn = fleet_archive if fleet_archive is not None else archive_orphan_standby
+                arch_fn(new_id, paseo=paseo, remote_host=remote_sel, env=e)
+                raise EnsureError(
+                    f"standby lead creation CAS aborted ({commit_res.get('status')}:{commit_res.get('reason') or 'conflict'}); "
+                    f"archived orphan standby {new_id}"
+                )
+            act_fn = fleet_activate if fleet_activate is not None else activate_standby_lead
+            act_fn(new_id, brief, paseo=paseo, remote_host=remote_sel, env=e)
+            if not is_remote:
+                try:
+                    _write_repo_lead_unlocked(
+                        clean,
+                        new_id,
+                        source="auto-open",
+                        predecessor=dead_id if dead_id and UUID_RE.fullmatch(dead_id) else None,
+                        cwd=where,
+                        repo_leads_dir=rdir,
+                        state_dir=sdir,
+                        home=phome,
+                        env=e,
+                    )
+                except OSError as exc:
+                    raise EnsureError(f"opened lead {new_id} but could not record it ({exc}); run `{ENSURE_BIN} set {clean} {new_id}`") from None
+            return {
+                **out,
+                "status": "opened",
+                "lead": new_id,
+                "host": t_host,
+                "server_id": t_srv,
+                "epoch": begin_res["epoch"],
+                "fleet_lead": True,
+                "message": f"opened a fresh {clean} fleet lead {new_id[:7]} ({new_id}) on {t_host} (epoch {begin_res['epoch']})",
+            }
+
         flags = plan(clean, cwd=where, lead_hint=hint, env=e)
         brief = lead_brief(clean, where, dead_id, state)
-        out: dict[str, Any] = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
+        out = {"repo": clean, "predecessor": dead_id, "predecessor_state": state, "cwd": where, "flags": flags}
         if dry_run:
             return {**out, "status": "dry-run", "message": f"would open a fresh {clean} lead in {where} with: paseo run {' '.join(shlex.quote(f) for f in flags)}"}
         new_id = launch(clean, cwd=where, flags=flags, brief=brief, predecessor=dead_id, paseo=paseo, env=e)
@@ -1837,7 +2307,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2, sort_keys=True))
         else:
             print(out["message"])
-        return EXIT_LIVE if out["status"] in ("live", "candidate", "enrolled") else EXIT_OK
+        return EXIT_LIVE if out["status"] in ("live", "candidate", "enrolled", "in_progress") else EXIT_OK
 
     if args.cmd == "check":
         try:

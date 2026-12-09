@@ -1093,3 +1093,20 @@ agent id as `ade.lead`, so worker reports and acks reach the pane through the bi
 when `$HERDR_PANE_ID` is unset, the bind fails or returns no agent id. Inside a Paseo agent (`$PASEO_AGENT_ID` set), `herdr`,
 `none` and that session's own `$HERDR_PANE_ID` all mean the agent itself: its own id, no binding, with or without
 `--on-behalf-of-lead`; only a different pane id is bound. `rename-main` still takes a full id. Finishing: `bin/ade-request-archive` resolves the same binding.
+
+## J. Fenced cross-host headless lead migration (Phase 2D, 2026-12-09)
+
+Headless repo leads can relocate across enrolled fleet hosts (`bigmac`, `vps-hub`, `mac`) at natural boundaries (`bin/ade-lead-of ensure` and `bin/ade-self-session handoff`) using single-epoch `ADE_FLEET_LEADS_V1` CAS authority (see [`docs/fleet-load-distribution.md`](fleet-load-distribution.md) §XII.E). Human-opened unlabeled chats and hardware-bound repos with `.ade/fleet.toml` `lead_host = "local"` always stay local.
+
+```sh
+# Opt in as a headless lead and allow fleet host placement on handoff
+bin/ade-self-session handoff --checkpoint FILE --quiesced --headless --migrate-host auto
+
+# Step 3 recovery if the remote successor fails to accept before fence_deadline_ms (120 s)
+bin/ade-self-session rollback-fleet --record /abs/state/handoff-PREDECESSOR_UUID.json
+```
+
+1. **Step 0 preflight & artifact staging (`--migrate-host auto`).** Checks explicit `ade.lead_mode=headless` opt-in, `.ade/fleet.toml` `lead_host`, clean git worktree, empty stash, clean/pushed submodules, zero unpushed commits (including detached `HEAD`), zero active local `ade_claims`, and zero in-flight workers or unacked `.done` markers. Any blocker degrades cleanly to a normal local handoff (`fleet_migration.outcome: "local_fallback"`). When another headless host is selected via `ade_fleet_router.select_host_for_slice(kind="lead", ...)`, the checkpoint, Tier-1 `SESSION_LOG.md` (`/baton`), and transaction record are staged and SHA-256 verified on the destination host with destination-valid paths before fencing the predecessor; staging failure likewise falls back cleanly to a local handoff without fencing.
+2. **Step 1 fence & standby spawn.** `begin_lead_transfer()` CAS-transitions `ADE_FLEET_LEADS_V1` from `active(E, owner=P)` to `transferring(E, candidate={target_host, target_server_id, attempt_id, fence_deadline_ms: now+120s})`. While `transferring`, `bin/ade-paseo-guard` / `bin/ade_send_guard.py` refuses external sends to `P` (`exit 4`). The successor `S` is spawned in standby on `--host <target_server_id>` with destination-valid checkpoint/record/ack paths, `ade.lead_mode=headless`, and `ade.predecessor_server`.
+3. **Step 2 atomic `accept` & Step 3 cross-host `finish` / `rollback-fleet`.** `S` runs `bin/ade-self-session accept` on its own host, executing the sole atomic NATS CAS `transferring(E, attempt_id) -> active(E+1, owner=S, predecessor=P)`. Once committed, `bin/ade-self-session finish` on `S`'s host verifies `S` locally and retires `P` on `P`'s daemon via `--host <predecessor_server_id>` (if `P`'s host is temporarily unreachable across a network blip after `S`'s commit, `finish` records `predecessor_retirement: "deferred_to_predecessor_reconciler"` so `P`'s own host reconciler archives `P` locally). If `S` never commits before `fence_deadline_ms`, `P` runs `bin/ade-self-session rollback-fleet --record FILE`, which CAS-bumps `epoch` to `E+1` (`status: "predecessor-restored"`), permanently fencing any late `S` whose `accept` then fails closed.
+
