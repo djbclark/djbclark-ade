@@ -71,9 +71,10 @@ runtime paths are unchanged by this foundation.
    Run `ade-tool-updates --only 30-paseo-plugins --dry-run`, then
    `ade-tool-updates --only 30-paseo-plugins` after daemon readiness. This updates
    non-fork remote plugins; it deliberately does not install a fork's unreviewed
-   default-branch tip. For each fork in `config/forks.toml`, record the installed
-   source and revision, select its latest qualified version on the configured
-   channel, and update through the fork's reviewed install path. For directory
+   default-branch tip. For each installed Paseo plugin mapped to a fork in
+   `config/forks.toml`, record its source and revision, select its latest
+   qualified version on the configured channel, and update through the fork's
+   reviewed install path. For directory
    plugins, record the owning source/snapshot identity and verify it is current
    through that owner's deployment path. Recheck the complete inventory and hold
    the host if any plugin remains stale, errors, or has no verifiable owner or
