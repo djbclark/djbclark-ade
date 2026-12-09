@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ade-paseo-guard: the decision half of the `paseo` PATH shim (libexec/agent-bin/paseo), ls-06, 2026-11-14; Venice guard 2026-12-07.
+"""ade-paseo-guard: the decision half of the `paseo` PATH shim (libexec/agent-bin/paseo), ls-06, 2026-11-14; Venice guard 2026-12-07; permit guard 2026-12-09.
 
-Two guards run in the `paseo` CLI path itself, whoever builds the command:
+Three guards run in the `paseo` CLI path itself, whoever builds the command:
   1. Archived/replaced send guard (docs/archived-send-guard.md): judge `[global opts] [agent] send [opts] TARGET ...`,
      pass, redirect to successor (rewriting `--host` on cross-host redirects), or refuse (exit 4). Fails closed (exit 4)
      on unexpected errors (`docs/fleet-load-distribution.md` §XII.E.3).
@@ -9,9 +9,14 @@ Two guards run in the `paseo` CLI path itself, whoever builds the command:
      `agent run|create|update`, and `schedule create|update`; refuse `--env`/`-e` setting `ADE_ALLOW_VENICE` or
      `VENICE_API_KEY`, and refuse `pi/venice/*` / `venice/*` targets unless Dann-exempt or explicitly approved via
      `ADE_ALLOW_VENICE=1` (fails closed, exit 4). Always unsets `ADE_ALLOW_VENICE` before `os.execv` of the real paseo.
+  3. Peer-elicitation / permission-response guard (Rule 11, 2026-12-09, `bin/ade_permit_guard.py`, getpaseo/paseo#12787):
+     judge `[global opts] permit allow|deny ...`; refuse operator `ask_question`/`elicitation`/plan/mode cards, `--all`,
+     remote (`--host`/`PASEO_HOST`) or alternate `--home`, and non-owned peer agents (fails closed, exit 4). Always unsets
+     `ADE_ALLOW_PEER_PERMIT` before `os.execv` of the real paseo.
 
 Environment: ADE_REAL_PASEO (popped before exec), PASEO_AGENT_ID, ADE_ALLOW_ARCHIVED_SEND=<id>, ADE_ALLOW_REPLACED_SEND=<id>,
-ADE_ALLOW_VENICE=1 (popped unconditionally before exec), ADE_SEND_GUARD_LOG.
+ADE_ALLOW_VENICE=1 (popped unconditionally before exec), ADE_ALLOW_PEER_PERMIT=<target>:<req_id> (popped unconditionally
+before exec; never overrides elicitation cards), ADE_SEND_GUARD_LOG.
 """
 from __future__ import annotations
 
@@ -240,8 +245,40 @@ def run(argv: list[str], env=None) -> int:
             print(f"ade-paseo-guard: Venice guard error ({type(exc).__name__}: {exc}); failing closed.", file=sys.stderr)
             return EXIT_REFUSED
 
+    # Peer-elicitation / permission-response guard (Rule 11, 2026-12-09; getpaseo/paseo#12787):
+    # fail closed on `paseo permit allow|deny` from agent sessions targeting operator ask_question/elicitation
+    # cards, `--all`, remote hosts, or non-owned peer agents.
+    if "permit" in args:
+        try:
+            import ade_permit_guard as pguard  # noqa: PLC0415
+            pcmd = pguard.parse_permit_argv(args)
+            if pcmd.verb is not None:
+                inspect_fn, ls_label_fn = pguard.default_inspect_and_ls(paseo=real, env=env)
+                eff_remote = pcmd.remote_host or (env.get("PASEO_HOST") or "").strip() or None
+                pdec = pguard.check_permit_call(
+                    pcmd.target,
+                    pcmd.request_id,
+                    allow_all=pcmd.allow_all,
+                    input_json=pcmd.input_json,
+                    sender=env.get("PASEO_AGENT_ID"),
+                    require_agent_caller=True,
+                    inspect=inspect_fn,
+                    ls_label=ls_label_fn,
+                    remote_host=eff_remote,
+                    paseo_home=pcmd.paseo_home,
+                    parse_error=pcmd.parse_error,
+                    allow_peer_override=env.get(pguard.ALLOW_PEER_PERMIT_ENV),
+                )
+                if not pdec.allowed:
+                    print(f"ade-paseo-guard: {pdec.reason}.", file=sys.stderr)
+                    return EXIT_REFUSED
+        except Exception as exc:  # noqa: BLE001 - fail closed when `permit` appears in argv
+            print(f"ade-paseo-guard: permit guard error ({type(exc).__name__}: {exc}); failing closed.", file=sys.stderr)
+            return EXIT_REFUSED
+
     if env is os.environ:
         os.environ.pop("ADE_ALLOW_VENICE", None)
+        os.environ.pop("ADE_ALLOW_PEER_PERMIT", None)
     sys.stdout.flush()
     sys.stderr.flush()
     try:

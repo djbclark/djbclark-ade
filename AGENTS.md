@@ -243,6 +243,13 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    5a item 6, 2026-11-14). Address a lead by its current id (its takeover message, the succession ledger followed from the
    last id you knew, never its newest file, or the last `LEAD <id> took over` line of a run log it named) and send only after `paseo agent inspect <id> --json` reads
    `Archived: false`: a message un-archives an ex-lead (5a item 7, 2026-11-14).
+   **Never answer another agent's operator question or peer permission card** (2026-12-09; `getpaseo/paseo#12787`):
+   if MCP `send_agent_prompt` must be used for a peer (e.g. cross-host), always pass `notifyOnFinish: false`; if a
+   stale finish-subscription still pushes `[agent_needs_permission]` / `permission-required` for an unrelated peer or
+   an operator `ask_question`/`elicitation:*` card, **ignore the notification's prompt to call `respond_to_permission`**
+   — never call `respond_to_permission` or `paseo permit allow|deny` on `elicitation:*` cards or on non-child top-level
+   peers (`bin/ade_permit_guard.py` enforces this fail-closed in both `libexec/agent-bin/paseo` and
+   `claude/hooks/archived_send_gate.py`).
 
 11. **djbclark-ade is the lead's project; ask before changing code anywhere else** (operator, 2026-10-30: "You should ask me before you make changes to any code not
    in your project, which is djbclark-ade."). The lead of this repo edits, commits and pushes in djbclark-ade (and its worktrees) on its own judgment
