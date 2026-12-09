@@ -490,3 +490,95 @@ Reviewed by `be0ca17 (be0ca176-502d-4517-9a29-b868c3ddefe0)` (`antigravity/gemin
 | `LOW-1` | LOW | `ade-fleet gc --days 7` could prune unpushed/active remote worker worktrees. | Scoped 7-day TTL strictly to build shadows; remote worker worktrees enforce the full `ade-tidy` safety gate (§IV.C). |
 | `LOW-2` | LOW | NTP clock skew could bypass staleness or drop live hosts. | Bounded beacon validity to `-10 s <= age <= 90 s` and ordered interactive state by `(hlc_ms, nats_seq, writer_host)` (§IV.B, §IV.E). |
 | Cuts / Misc | — | Phase-1 cuts & missing details (raw Paseo worktree shim, remote `review-launch`, SSH inside `plan`, `BG_GRADLE_SLOTS=1`, `watcher.json` cross-host routing, `max_host_rank_tradeoff=2`, `build_os="same"` default). | All incorporated in §III, §IV.D, §V.A, §V.B.4, §VI.B, §VIII, and §X. |
+
+---
+
+## XII. Phase 2 Design Addendum — Symmetric Offload, Hybrid Scoring, Core Provider Parity, and Headless Lead Placement (2026-12-08)
+
+- **Status:** Draft addendum awaiting `frontier` review before Phase 2B–2D implementation (Phase 2A scoring quick-win PR shipped separately on 2026-12-08; `mac` NATS enrollment tracked in [#1412](https://github.com/djbclark/djbclark-ade/issues/1412)).
+- **Motivation (measured live 2026-12-08):** With Phase 1C live (`fleet.enabled = true`), interactive `bigmac` still routinely hits `9/6`–`13/6` active agents (`refused`) while `vps-hub` sits at `0/12` (`load/c = 0.12`, `13.5 GiB` avail) and headless `mac` sits at `0/8` (`load/c = 0.64`) because: (1) repo leads and self-handoffs always spawn locally, (2) `vps-hub`-originated leads cannot offload onto headless Macs (`bin/ade_fleet_router.py:L441`), (3) `mac` is not yet enrolled in NATS `ade-coord` (#1412), (4) `mac` lacks `antigravity`/`claude-mit` and `vps-hub` lacks `claude-mit`, and (5) `_capacity_score()` lacked `warm_repo` wiring, absolute GiB/pressure weighting, and inter-beacon anti-herd reservations.
+
+### A. Operator Rulings Locked In via `/steps` (2026-12-08)
+
+1. **Hybrid affinity + effective-headroom scoring:** Prefer `vps-hub` for Linux/Gradle/general background work, prefer headless `bigmac` (64 GiB) for heavy memory/Xcode/Swift/browser work when interactive on `mac` or away (`interactive_host = mac | none`), use headless `mac` (16 GiB) for macOS-parity builds and overflow, wire `warm_repo` locality, score effective absolute GiB + Linux cgroup v2 / macOS compressor headroom, and add short-TTL NATS anti-herd reservations across concurrent leads.
+2. **Core provider parity across all three hosts:** Add `antigravity` + `claude-mit` to `mac` and `claude-mit` to `vps-hub` so all core coding/judgment/frontier pools (`claude`, `claude-mit`, `codex`, `antigravity`, `pi`) can land on any of `bigmac`, `vps-hub`, or `mac`. Keep `cursor` and `claude-mcp-chrome-devtools` optional where they already work.
+3. **Automatic headless lead placement at natural boundaries:** Extend `bin/ade-lead-of ensure` and `bin/ade-self-session` to consult `ade-fleet` so new or handing-off **non-interactive** repo leads land on the best headless host (`vps-hub` or headless Mac). Never interrupt running turns; human-opened interactive sessions (`ade.interactive = "1"`) remain local.
+4. **Delivery sequence:** Ship the zero-risk Phase-1 scoring quick-win PR (`warm_repo` + effective GiB/cgroup/pressure scoring + hybrid affinity) immediately; run a `frontier` review on this Phase 2 addendum before implementing Phase 2C (Core NATS RPC + anti-herd) and Phase 2D (headless lead placement).
+
+### B. Scoped 5-Verb Core NATS RPC (`ade.fleet.v1.exec.<host>`) for Symmetric `vps-hub ↔ Mac` Offload
+
+Preserves the asymmetric SSH boundary (`vps-hub` receives **zero** SSH keys into `bigmac` or `mac`) while enabling full 3-node offload from `vps-hub` leads to headless `mac` and headless `bigmac`:
+
+1. **Transport & strict namespace isolation:**
+   - Control plane request-reply runs on **plain Core NATS** subject `ade.fleet.v1.exec.<host>` (outside all JetStream streams; never enters `ADE_COORD_V1` / `ade.v1.>`).
+   - Handled inside each enrolled host's existing `lib/ade-coord/daemon.js` (no second daemon, no extra `sudo-secretspec` calls).
+   - Streaming build output, heartbeats, and cancel signals for `bgrun-exec` use per-run Core NATS inbox subjects `ade.fleet.v1.exec.<host>.run.<run_id>.{out,hb,cancel}` with output chunks bounded `<= 256 KiB` (well below NATS `max_payload`).
+   - Dirty-worktree bundles and filtered untracked tarballs for `bgrun-exec` transfer through a dedicated, short-TTL JetStream Object Store bucket **`OBJ_ADE_FLEET_TMP_V1`** (`max_bytes: 256 MiB`, object TTL / sweep `<= 10 min`, **separate from `OBJ_ADE_ARTIFACTS_V1`**), preserving the exact Phase-1B pre-read secret/symlink filter and `10 MiB` file / `32 MiB` payload caps (§VI.C.2).
+2. **Closed 5-verb allowlist (zero arbitrary shell execution):**
+
+   | Verb | Request Schema (strict, unknown keys rejected) | Target Execution (`shell=False`, pinned repo binaries) | Refusal / Guard Invariants |
+   | --- | --- | --- | --- |
+   | `admit` | `{kind, wait_s, max_agents, req_id}` | `bin/load-watch admit --wait 0 [--max-agents] --json` | Rejects if host is currently interactive (`profile == "interactive"`) unless caller explicitly allows Tier-2 spillover with `allow_interactive: true` and interactive limits still pass. |
+   | `remote-worktree` | `{repo, slice, base_sha, origin_url, push_remote_url?, host_tag}` | `bin/ade-remote-worktree` (pinned path) | Validates `repo`/`slice` regex, enforces owned remote allowlist (`djbclark`, `frdminc`, `forgejo.mit.edu/djbclark`), creates `--ownerless` local claim, never copies caller `.git/config`. |
+   | `worker-run` | `{lead_id, lead_host, lead_server_id, slice, repo, worktree, brief_text, paseo_args, frontier_claim_token?, req_id}` | `bin/ade-worker-run --on-behalf-of-lead --brief-file -` | Rejects arbitrary binary/flag injection in `paseo_args` (strict allowlist: `--provider`, `--model`, `--thinking`, `--mode`, `--label`, `--no-wait`); verifies `frontier_claim_token` on `ade.fleet.v1.frontier.ledger`; refuses `ade.kind=external-review` (stays local). |
+   | `bgrun-exec` | `{run_id, repo_slug, origin_wt_hash, rel_subdir, argv, bundle_obj_key?, staged_patch_obj_key?, unstaged_patch_obj_key?, untracked_tar_obj_key?, env_allowlist, caller_host}` | `bin/ade-fleet-exec` (`BG_FLEET_OFFLOAD=0`, `ADE_FLEET_NO_RECURSION=1`, `caffeinate -i -w` on AC headless Macs) | Refuses forbidden host-bound argv (`sudo`, `sudo-ask`, `launchctl`, `osascript`, `paseo`, `adb`, `tart`, `container`, `open`, `pbcopy`, `ci_release` verbs); enforces non-blocking per-shadow `flock`, 15 s caller heartbeat on `.hb`, and immediate PGID `SIGTERM → 5 s → SIGKILL` on 45 s missed heartbeat or `.cancel`. |
+   | `archive-window` | `{target_agent_id, lead_id, repo, worktree, done_path}` | `bin/ade-worker-run archive-window` | Enforces `.done.ack` present, clean `git status --porcelain`, and branch `HEAD` confirmed pushed (`git ls-remote`) before archiving. |
+
+3. **Request authentication, authorization, and replay protection:**
+   - Every RPC request envelope carries `{schema_version: 1, req_id, caller_host, caller_server_id, target_host, issued_at_ms, ttl_ms (<= 30000), verb, payload}` signed with **Phase 0 Ed25519 `lib/ade-sign/`** (`docs/signed-agent-message.md`, domain `ade.fleet.exec.v1`) verified against the target's static host-key registry before payload parsing, with replay rejection via `req_id` + `issued_at_ms` window in host-local SQLite WAL. *(Frontier review question: verify whether per-host static Ed25519 keys in `lib/ade-sign/` are sufficient or if NATS per-host subject ACLs should also restrict publish/subscribe permissions at the broker.)*
+   - Target refuses any request whose `target_host != local_host_name()` or whose `caller_host` is not in the target's `fleet.toml` with `eligible_workers == true` (so `dann` or an unlisted host can never invoke Mac RPC verbs).
+   - Once Phase 2C passes canary verification, `bin/ade_fleet_router.py` removes the Phase-1B `no_phase1_transport_from_linux` gate when the target host's beacon advertises `rpc_exec_ready: true` and `CoordDaemon` `coord.sock` is live locally.
+
+### C. Hybrid Scoring v2 & Short-TTL Anti-Herd Reservations
+
+1. **Scoring formula (Phase 2A quick win shipped in parallel):**
+   - `free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + warm_repo_bonus + affinity_bonus - pressure_penalty`, where:
+     - `mem_headroom = 0.4 * (eff_avail / eff_total) + 0.6 * min(1.0, eff_avail / 16384 MiB)` with `eff_avail = min(mem_avail_mb, slice_mem_max_mb - slice_non_reclaimable_mb)` on Linux cgroup v2.
+     - `pressure_penalty` (capped at `0.75`): linear ramps on macOS `compressor_churn_pages_s` (`5k..30k → 0.35`), `pageins_s` (`1k..4k → 0.25`), `swapins_s` (`50..300 → 0.25`), and Linux `slice_psi_full_avg10` (`5..50 → 0.50`).
+     - `warm_repo_bonus = +0.5` when `repo_name` matches a slug in `beacon["warm_repos"]` (populated by non-symlink 1-level scan of `repo_roots`, excluding `*-wt`, capped at 64 slugs).
+     - `affinity_bonus`: `+0.25` when `required_caps` intersects `{xcode, swift, browser, tart, apple-container}` on a host with `memory_cap_gb >= 32`; `+0.15` when `kind in {bulk, mechanical, research, code}` with no special caps on a non-interactive Linux host (`vps-hub`).
+2. **Cross-lead anti-herd reservations (Phase 2C):**
+   - **Problem:** `extra_reserved_by_host` inside `route_agent.py plan` spreads slices launched by a *single* lead, but two independent leads planning within the same 20 s beacon window both observe stale `running_agents` and dogpile the same target host.
+   - **Design:** Add a bounded JetStream subject **`ade.fleet.v1.pending.<host>`** on `ADE_FLEET_STATE_V1` (`max_msgs_per_subject: 64`, CAS via `expect.lastSubjectSequence`, mirrored locally in `CoordDaemon`).
+     - Before spawning a remote (or local fleet-planned) worker, `ade-worker-run` acquires a short-TTL lease `{lease_id, host, caller_host, slice, created_at_ms, expires_at_ms = now + 30000}` via `coord.sock` (`fleet pending reserve`), and releases it immediately in `finally` once the worker appears in `running_agents` or launch fails (`fleet pending release`).
+     - Expired leases (`now > expires_at_ms`) are pruned on read/write (so a crashed launcher never leaks capacity for > 30 s).
+     - `route_agent.py plan` adds active `pending_leases` count into `extra_reserved_by_host` before calling `select_host_for_slice()`, eliminating multi-lead dogpiling without adding any SSH calls to `plan` (`< 50 ms` budget preserved).
+
+### D. Core Provider Parity Plan (Phase 2B)
+
+| Host | Current (2026-12-08) | Phase 2B Target Additions | Optional / Host-Specific |
+| --- | --- | --- | --- |
+| **`bigmac`** | `antigravity`, `claude`, `claude-mit`, `codex`, `pi`, `cursor`, `claude-mcp-chrome-devtools` | Already complete (fast-forward past PR #1410) | `cursor`, `claude-mcp-chrome-devtools` |
+| **`vps-hub`** | `antigravity`, `claude`, `codex`, `pi`, `claude-mcp-chrome-devtools` | Add **`claude-mit`** Paseo profile provider (`docs/claude-account-profiles.md`) | `claude-mcp-chrome-devtools` (present), `cursor` optional |
+| **`mac`** | `claude`, `codex`, `pi` | 1. Complete [#1412](https://github.com/djbclark/djbclark-ade/issues/1412) (`sudo-secretspec` `0.21.1-sudo.14`, `ADE_NATS_URL`/`ADE_NATS_TOKEN`, `ade-coord` enrollment)<br>2. Install **`antigravity`** CLI/provider<br>3. Add **`claude-mit`** Paseo profile provider | `cursor`, `claude-mcp-chrome-devtools` optional |
+
+### E. Automatic Headless Lead Placement (`ade-lead-of ensure` & `ade-self-session`, Phase 2D)
+
+1. **Scope and strict opt-out boundaries:**
+   - Applies **only** to non-interactive repo leads (`ade.interactive != "1"`, no `--host local` pin, and not a standing host-bound watcher like `WATCH all` / `load-watch`).
+   - Human-opened interactive chats stay on whichever host the operator opened them on.
+   - Running turns are **never** interrupted or migrated mid-flight; relocation happens strictly at **creation** (`ade-lead-of ensure`) or **self-handoff** (`ade-self-session handoff`).
+2. **`bin/ade-lead-of ensure`:**
+   - When creating a new repo lead (no live enrolled owner exists), consult `ade_fleet_router.select_host_for_slice(kind="lead", repo_name=repo, ...)` preferring non-interactive Tier 1 (`vps-hub`, else headless Mac) unless `--host local` or `.ade/fleet.toml` pins `worker_os = "macos"` with no headless Mac available.
+   - Records `{host, server_id, agent_id}` in the lead registry / NATS role ownership so `ade-lead-of` and `ade-paseo-guard` route subsequent messages via paired `{serverId, agentId}` seamlessly.
+3. **Cross-host `bin/ade-self-session handoff` (natural-boundary rebalancing):**
+   - When a non-interactive repo lead running on `interactive_host` triggers `ade-self-session handoff`:
+     1. **Unpushed-work & dirty-checkout preflight (fail-closed to local):** If the lead's checkout or any claimed worktree has uncommitted tracked edits, untracked non-ignored files, or unpushed local commits unreachable from `origin`/push remote, **refuse cross-host migration** and perform a normal local handoff on the same host (zero risk of silent work loss).
+     2. **Target selection & checkout sync:** Call `select_host_for_slice` with `repo_name=repo`; if a Tier-1 headless host wins, ensure `~/src/<repo>` is fetched and clean on the target host via `remote-worktree` / `git fetch` (over SSH from Mac or Core NATS RPC from `vps-hub`).
+     3. **Cross-host successor spawn & acknowledged takeover:** Write Tier-1/Tier-2 checkpoint artifacts (and publish via NATS Object Store `OBJ_ADE_ARTIFACTS_V1` when enrolled, or transfer over SSH/RPC to the target host's `~/.local/state/djbclark-ade/self-session/`), spawn the top-level successor on the target daemon with `ade.predecessor=<old_server_id>:<old_agent_id>` and `ade.chain=<chain_id>`, wait for explicit successor `accept` (`ack`), update NATS role ownership + sibling leads/watchers with `{new_server_id, new_agent_id}`, and only then archive the predecessor (never `--force`).
+     4. **Remote succession in `ade-paseo-guard` / `ade_send_guard.py`:** Extend succession lookup so any message still addressed to `{old_server_id, old_agent_id}` resolves the cross-host redirect `{new_server_id, new_agent_id}` via `ADE_FLEET_STATE_V1` / NATS role registry or fails closed (`exit 4`) instead of un-archiving the retired lead.
+
+### F. Phased Rollout & Verification Gates (2A → 2D)
+
+- **Phase 2A (Immediate, separate PR):** Wire `warm_repo` in beacons + `route_agent.py`, upgrade `_capacity_score()` with effective GiB/cgroup/pressure/hybrid-affinity scoring, unit tests.
+- **Phase 2B (Host Prerequisites):** Complete [#1412](https://github.com/djbclark/djbclark-ade/issues/1412) (`mac` `sudo-secretspec` + NATS enrollment), add `claude-mit` to `vps-hub` + `mac` and `antigravity` to `mac`, verify `ade-fleet status` shows all 3 hosts `ok` with clean parsed `modes`/`thinking_options`.
+- **Phase 2C (Symmetric NATS RPC & Anti-Herd):** Implement signed `ade.fleet.v1.exec.<host>` 5-verb RPC in `lib/ade-coord/daemon.js`, `OBJ_ADE_FLEET_TMP_V1` build bundle transfer, and `ade.fleet.v1.pending.<host>` 30 s anti-herd leases; lift `no_phase1_transport_from_linux` when `rpc_exec_ready: true`. Canary: dispatch a macOS `pytest` build and a worker from a `vps-hub` lead onto headless `mac` (and headless `bigmac` when `interactive_host = mac`), verifying zero VPS→Mac SSH keys, PGID kill on cancel, and simultaneous two-lead anti-herd spread.
+- **Phase 2D (Headless Lead Placement):** Wire `ade-fleet` placement into `ade-lead-of ensure` and cross-host `ade-self-session handoff` (with unpushed-work fail-closed local fallback and cross-host `ade-paseo-guard` succession). Canary: hand off a clean non-interactive test lead from interactive `bigmac` onto `vps-hub`, verify explicit `accept`, cross-host redirect on a send to the predecessor, and clean predecessor archive.
+
+### G. Specific Questions for `frontier` Design Review
+
+1. **RPC Security & AuthZ (`§XII.B.3`):** Are Ed25519 signed envelopes (`lib/ade-sign/`) + static host-key registry + replay SQLite sufficient to protect `ade.fleet.v1.exec.<host>` on the tailnet NATS broker, or should we also require per-host NATS broker subject ACLs (separate tokens per host) so a compromised `vps-hub` cannot spoof `caller_host = bigmac` or publish to `ade.fleet.v1.health.bigmac`?
+2. **`bgrun-exec` Streaming & Cancellation over Core NATS (`§XII.B.1`):** What failure modes exist when streaming build stdout/stderr over Core NATS (backpressure, slow-consumer drops, reconnect mid-build, orphaned `OBJ_ADE_FLEET_TMP_V1` objects) vs. keeping `bgrun-exec` output bounded/pulled or heartbeat-acknowledged?
+3. **Anti-Herd Lease Races (`§XII.C.2`):** Does `ade.fleet.v1.pending.<host>` CAS on `ADE_FLEET_STATE_V1` create contention or stale-lease starvation under rapid multi-lead bursts, and what exact double-counting guard is needed between a `pending` lease and `beacon.running_agents` on the next 20 s tick?
+4. **Cross-Host Lead Handoff Split-Brain (`§XII.E.3`):** What edge cases can leave two live leads across `bigmac` and `vps-hub` (e.g., successor starts on `vps-hub`, NATS drops before `accept` reaches `bigmac`, or an external message wakes the predecessor during handoff), and what exact fencing/timeout invariant closes them?
+
