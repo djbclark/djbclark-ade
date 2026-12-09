@@ -364,7 +364,7 @@ def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_
     assert ei3.value.exit_code == afe.EX_SECURITY
     assert not (shadow2 / "hook-link").exists()
 
-    # 4. Escaping directory symlink named after a preserved env dir (.venv -> outside dir) via unstaged patch MUST be rejected and cleaned up!
+    # 4. Escaping directory symlink named after a preserved env dir (.venv -> outside dir) via unstaged patch MUST be rejected BEFORE apply!
     outside_venv = tmp_path / "outside-venv"
     (outside_venv / "bin").mkdir(parents=True)
     os.symlink(str(outside_venv), repo / ".venv")
@@ -374,11 +374,48 @@ def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_
 
     with pytest.raises(afe.FleetExecError) as ei4:
         afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_venv_patch)
-    assert ei4.value.code == "UNSAFE_SYMLINK"
+    assert ei4.value.code == "UNSAFE_PATCH_PATH"
     assert ei4.value.exit_code == afe.EX_SECURITY
     assert not (shadow2 / ".venv").is_symlink()
 
-    # 5. build_exec_env() itself refuses to prepend a symlinked .venv/bin onto PATH.
+    # 5. Unstaged patch planting a symlink INSIDE a real preserved .venv/bin directory MUST be rejected before apply, preserving real .venv!
+    (shadow2 / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    (shadow2 / ".venv" / "bin" / "keep-tool").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    os.symlink("/etc/passwd", repo / ".venv" / "bin" / "leak")
+    subprocess.run(["git", "-C", str(repo), "add", "-f", ".venv/bin/leak"], check=True)
+    evil_nested_venv = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", ".venv/bin/leak"], check=True)
+    with pytest.raises(afe.FleetExecError) as ei5:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_nested_venv)
+    assert ei5.value.code == "UNSAFE_PATCH_PATH"
+    assert ei5.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / ".venv" / "bin" / "leak").exists()
+    assert (shadow2 / ".venv" / "bin" / "keep-tool").is_file()
+
+    # 6. Staged escaping symlink shadowed by a safe unstaged working-tree symlink MUST still be rejected via index blob inspection!
+    os.symlink("/etc/passwd", repo / "shadowed")
+    subprocess.run(["git", "-C", str(repo), "add", "shadowed"], check=True)
+    staged_unsafe = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    (repo / "shadowed").unlink()
+    os.symlink("hello.txt", repo / "shadowed")
+    unstaged_safe = subprocess.run(["git", "-C", str(repo), "diff", "--binary"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "shadowed"], check=True)
+    with pytest.raises(afe.FleetExecError) as ei6:
+        afe.sync_shadow_worktree(
+            shadow2,
+            head_sha=head_sha,
+            bundle_bytes=bundle,
+            staged_patch=staged_unsafe,
+            unstaged_patch=unstaged_safe,
+        )
+    assert ei6.value.code == "UNSAFE_SYMLINK"
+    assert ei6.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "shadowed").exists()
+
+    # 7. build_exec_env() itself refuses to prepend a symlinked .venv/bin onto PATH.
+    import shutil
+    shutil.rmtree(shadow2 / ".venv", ignore_errors=True)
     os.symlink(str(outside_venv), shadow2 / ".venv")
     try:
         env_out = afe.build_exec_env(shadow2, None)
