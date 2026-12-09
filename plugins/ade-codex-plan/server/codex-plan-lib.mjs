@@ -1,5 +1,6 @@
 import {
   CODEX_PROVIDER,
+  EXIT_PLAN_SUMMARY_MAX_LENGTH,
   EXIT_PLAN_TOOL_NAME,
   META_ACTIVE,
   META_COMMAND,
@@ -62,7 +63,9 @@ export function createExitPlanModeExecutor(state) {
     }
 
     const resumeImplementation = input?.resume_implementation !== false;
-    const summary = typeof input?.summary === "string" ? input.summary.trim().slice(0, 1200) : "";
+    const summary = typeof input?.summary === "string"
+      ? input.summary.trim().slice(0, EXIT_PLAN_SUMMARY_MAX_LENGTH)
+      : "";
     const handle = paseo.agents.ref(agentId);
 
     const refreshed = (await handle.refresh?.().catch(() => null))?.agent ?? null;
