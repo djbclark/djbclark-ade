@@ -799,6 +799,32 @@ def test_phase2c_linux_origin_lifts_transport_gate_only_when_rpc_exec_ready() ->
     assert "no_phase1_transport_from_linux" in hp_no_sock.host_candidates_rejected["mac"]
 
 
+def test_resolve_caller_rpc_ready_checks_live_listening_socket(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import socket
+    import tempfile
+
+    # 1. Nonexistent configured socket -> False (fail closed)
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(tmp_path / "missing.sock"))
+    assert afr._resolve_caller_rpc_ready(None) is False
+
+    # 2. Live listening Unix socket -> True; closed/stale socket -> False!
+    with tempfile.TemporaryDirectory(prefix="rpcr-", dir="/tmp") as sdir:
+        os.chmod(sdir, 0o700)
+        sock_path = Path(sdir) / "coord.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_path))
+        try:
+            assert afr._resolve_caller_rpc_ready(None) is True
+        finally:
+            srv.close()
+        # Stale socket file still on disk after daemon stopped -> False!
+        assert sock_path.exists()
+        assert afr._resolve_caller_rpc_ready(None) is False
+
+
 
 
 

@@ -465,14 +465,32 @@ def host_supports_provider(
 
 
 def _resolve_caller_rpc_ready(explicit: bool | None) -> bool:
-    """True when caller has a live `coord.sock` for Phase 2C Core NATS RPC."""
+    """True iff caller has a live, trusted, accepting `coord.sock` for Phase 2C Core NATS RPC."""
     if explicit is not None:
         return bool(explicit)
+    import socket  # noqa: PLC0415
+    import stat  # noqa: PLC0415
+
     try:
         import ade_fleet_state as _fs  # noqa: PLC0415
 
-        return _fs.resolve_coord_sock() is not None
-    except Exception:  # noqa: BLE001
+        sock_path = _fs.resolve_coord_sock()
+        if sock_path is None:
+            return False
+        pst = os.lstat(sock_path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            return False
+        sst = os.lstat(sock_path)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.2)
+            sock.connect(str(sock_path))
+            return True
+        finally:
+            sock.close()
+    except Exception:  # noqa: BLE001 - fail closed when daemon is stopped or socket is stale
         return False
 
 
