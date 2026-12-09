@@ -4,7 +4,7 @@
 
 | Host | Plugin | Registry id | Notes |
 |------|--------|---------------|--------|
-| macOS (this machine) | **Resources** | `zedobaia/resources` | Uses `memory_pressure` and Activity Monitor–style footprints. |
+| Operator Mac (`bigmac`) | **Resources** | `zedobaia/resources` | Uses `memory_pressure` and Activity Monitor–style footprints. |
 | `mac` | **Vitals** | `tomgrin10/vitals` | Observed at `1.0.0` on 2026-12-09; move to at least `1.3.1` in the next fork rollout, then verify the registry check is current. |
 | Linux daemons | **Vitals** optional | `tomgrin10/vitals` | Per-agent `/proc` trees; Linux `MemAvailable` is already correct. |
 
@@ -18,6 +18,12 @@ is updated.
 Pre-launch admission stays **`bin/load-watch admit`** (`vm_stat` reclaimable memory), not either plugin.
 
 ## Install / doctor
+
+Run these commands on the intended host as its Paseo daemon owner, with
+`PASEO_HOME` set to that daemon's effective data root and inherited `PASEO_HOST`
+and `PASEO_AGENT_ID` unset. Check that the resulting plugin inventory belongs to
+that host before updating; stop if the profile cannot be established. The
+`vitals` update below is for `mac` during its approved fork rollout.
 
 ```bash
 paseo plugin add zedobaia/resources   # mac operator default (2026-11-10)
