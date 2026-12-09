@@ -149,17 +149,19 @@ if [ -z "$real" ]; then
   exit 127
 fi
 
-# 1: fast path: only `send` or Venice-mentioning invocations need Python
+# 1: fast path: only `send`, `permit`, or Venice-mentioning invocations need Python
 has_send=0
 has_venice=0
+has_permit=0
 for a in "$@"; do
   if [ "$a" = send ]; then has_send=1; fi
+  if [ "$a" = permit ]; then has_permit=1; fi
   case "$a" in
     *[Vv][Ee][Nn][Ii][Cc][Ee]*) has_venice=1 ;;
   esac
 done
-if [ "$has_send" = 0 ] && [ "$has_venice" = 0 ]; then
-  unset ADE_ALLOW_VENICE
+if [ "$has_send" = 0 ] && [ "$has_venice" = 0 ] && [ "$has_permit" = 0 ]; then
+  unset ADE_ALLOW_VENICE ADE_ALLOW_PEER_PERMIT
   exec "$real" "$@"
 fi
 
@@ -176,9 +178,13 @@ helper_path() {
 py="${ADE_PYTHON:-python3}"
 helper=$(helper_path)
 if ! command -v "$py" > /dev/null 2>&1 || ! [ -f "$helper" ]; then
-  unset ADE_ALLOW_VENICE
+  unset ADE_ALLOW_VENICE ADE_ALLOW_PEER_PERMIT
   if [ "$has_venice" = 1 ]; then
     echo "paseo shim: Venice guard unavailable (needs python3 and bin/ade-paseo-guard); failing closed" >&2
+    exit 4
+  fi
+  if [ "$has_permit" = 1 ]; then
+    echo "paseo shim: permit guard unavailable (needs python3 and bin/ade-paseo-guard); failing closed" >&2
     exit 4
   fi
   echo "paseo shim: guard unavailable (needs python3 and bin/ade-paseo-guard); running paseo unguarded" >&2
