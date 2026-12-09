@@ -13,23 +13,37 @@ permissions:
   contents: read
 jobs:
   patch:
+    # A dispatched ref is caller-selected code. Run only the default branch,
+    # and check that branch out below, so the App token never meets a fork of this file.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Mint a fresh fork-sync App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.FORK_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.FORK_SYNC_APP_PRIVATE_KEY }}
+          owner: frdminc
+          repositories: |
+            paseo
+            paseo-baton
+            paseo-plugins-omercnet
+            paseo-session-recovery
+          permission-contents: write
+          permission-pull-requests: write
       - name: Open patch pull requests and arm auto-merge
         env:
-          FORK_SYNC_APP_TOKEN: ${{ secrets.FORK_SYNC_APP_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           COMPONENT: ${{ github.event.inputs.component || 'all' }}
         shell: bash
         run: |
           set -eu
-          if [ -z "${FORK_SYNC_APP_TOKEN}" ]; then
-            printf '%s\n' '{"status":"held","reason":"github_app_token_required","authorized":false}'
-            exit 1
-          fi
           case "${COMPONENT}" in
             all) ids="paseo baton pr-radar session-recovery" ;;
             paseo|baton|pr-radar|session-recovery) ids="${COMPONENT}" ;;
@@ -38,7 +52,6 @@ jobs:
               exit 1
               ;;
           esac
-          export GH_TOKEN="${FORK_SYNC_APP_TOKEN}"
           unset GITHUB_TOKEN || true
           export ADE_FORK_APP_TOKEN_CI=1
           gh auth setup-git
@@ -47,6 +60,8 @@ jobs:
             fork_url="$(python3 -c 'import sys; sys.path.insert(0, "bin"); from ade_forks import load_policy; print({r["id"]: r["fork"] for r in load_policy()}[sys.argv[1]])' "${id}")"
             work="$(mktemp -d)"
             git clone --no-tags "${fork_url}" "${work}"
+            git -C "${work}" config user.name ade-fork-sync
+            git -C "${work}" config user.email ade-fork-sync@users.noreply.github.com
             if ! bin/ade-fork-sync patch --id "${id}" --workspace "${work}"; then
               rc=1
             fi

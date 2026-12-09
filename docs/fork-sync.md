@@ -92,13 +92,17 @@ branch or manual dispatch, plus foundation tests when present. No cron, model,
 or token installation is enabled there.
 
 `.github/workflows/fork-patch-release.yml` is the daily and manual patch job.
-It reads the `FORK_SYNC_APP_TOKEN` secret, refuses the default `GITHUB_TOKEN`,
-and for each of the four forks clones that fork and runs `bin/ade-fork-sync patch`.
-A missing token, a conflict, or a base branch with no required check fails the
+It runs only when the selected ref is the repository default branch, checks
+that branch out with credentials persistence off, and mints a one-hour
+installation token on each run from `FORK_SYNC_APP_CLIENT_ID` and
+`FORK_SYNC_APP_PRIVATE_KEY`. The minted token is `GH_TOKEN`; the job unsets
+`GITHUB_TOKEN`. Each cloned fork gets a git identity before the merge commit.
+A missing key, a conflict, or a base branch with no required check fails the
 job. A release that is not a patch exits skipped and does not push. The job
-does not install or activate the resulting build. The App that owns
-`FORK_SYNC_APP_TOKEN` is provisioned outside this repository; until that secret
-exists the scheduled job holds.
+does not install or activate the resulting build. The App is provisioned
+outside this repository and installed on `frdminc` for `paseo`, `paseo-baton`,
+`paseo-plugins-omercnet`, and `paseo-session-recovery`. Until those credentials
+exist the scheduled job fails closed.
 
 Primary documentation: [Git push](https://git-scm.com/docs/git-push),
 [GitHub triggering workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
