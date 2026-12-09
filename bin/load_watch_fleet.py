@@ -965,6 +965,7 @@ def build_beacon(
     power: dict[str, Any],
     running_agent_ids: list[str] | None = None,
     agent_census_ts_ms: int | None = None,
+    reserved_reservation_ids: list[str] | None = None,
     now_ts: float | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
@@ -1025,6 +1026,11 @@ def build_beacon(
         for x in (running_agent_ids or [])
         if isinstance(x, str) and x.strip()
     ][:32]
+    clean_reserved_ids = [
+        str(x).strip()
+        for x in (reserved_reservation_ids or [])
+        if isinstance(x, str) and x.strip()
+    ][:32]
 
     return {
         "schema_version": BEACON_SCHEMA_VERSION,
@@ -1055,6 +1061,7 @@ def build_beacon(
         "running_agents": running_agents,
         "running_agent_ids": clean_running_ids,
         "reserved_agents": reserved_agents,
+        "reserved_reservation_ids": clean_reserved_ids,
         "max_agents": max_agents,
         "test_slots_used": test_used,
         "test_slots_max": test_max,

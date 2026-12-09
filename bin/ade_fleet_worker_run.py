@@ -653,6 +653,8 @@ def launch_remote(
             sys.stderr.write(f"ade-worker-run: target host {target_host} busy (rc 75): {admit_err}\n")
             return 75, None
         raise RuntimeError(f"target host {target_host} admission failed: {admit_err}")
+    if launch_lease is not None and admit_res_id:
+        launch_lease.bind_admit_reservation(admit_res_id)
 
     try:
         # 5. Provision clean repo + collision-free worktree + --ownerless claim on target host.

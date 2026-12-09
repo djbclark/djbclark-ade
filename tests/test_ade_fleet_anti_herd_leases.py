@@ -133,6 +133,21 @@ def test_two_phase_lease_deduplication_eliminates_under_and_double_count() -> No
     # Expired launching lease no longer counts.
     assert afs.lease_counts_against_host(launching, stale_beacon, t0 + afs.LEASE_TTL_MS + 1) is False
 
+    # Launching lease bound to a target `admit_reservation_id` already in beacon.reserved_reservation_ids deduplicates to 0 (no double-count)!
+    bound_launching = afs.build_lease_record(
+        lease_id="ls-1",
+        host="vps-hub",
+        caller_host="bigmac",
+        slice_name="s1",
+        phase="launching",
+        admit_reservation_id="res-999",
+        now_ms=t0,
+    )
+    beacon_with_res = dict(stale_beacon, reserved_agents=1, reserved_reservation_ids=["res-999"])
+    assert afs.lease_counts_against_host(bound_launching, beacon_with_res, t0 + 5_000) is False
+    # If beacon has not yet observed res-999, lease still counts (+1)!
+    assert afs.lease_counts_against_host(bound_launching, stale_beacon, t0 + 5_000) is True
+
     # 2. Released (definite pre-spawn failure) immediately counts 0.
     released = afs.build_lease_record(
         lease_id="ls-1",

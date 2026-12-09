@@ -2558,6 +2558,7 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
         running, frontier_agents = census_res[:2]
         running_agent_ids, census_ts_ms = [], int(t * 1000)
     reserved = reservations_active() if ADMIT_RESERVE_S > 0 else 0
+    reserved_ids = reservations_active_ids() if ADMIT_RESERVE_S > 0 else []
     catalog = fm.read_provider_catalog_cached(
         STATE_DIR, paseo_cli=paseo_cli(), paseo_env=paseo_env(), now_ts=t, non_blocking=True
     )
@@ -2574,6 +2575,7 @@ def fleet_beacon_tick(st, t, load1, ncpu, churn, prof, dry):
         running_agent_ids=running_agent_ids,
         agent_census_ts_ms=census_ts_ms,
         reserved_agents=reserved,
+        reserved_reservation_ids=reserved_ids,
         active_frontier_agents=frontier_agents,
         catalog=catalog,
         cgroup_mem=cgroup_mem,
@@ -3981,6 +3983,20 @@ def reservations_active(now_t=None):
     """Number of unexpired agent reservations (an unlocked read: it only reports; `agent_reserve` decides)."""
     now_t = now() if now_t is None else now_t
     return sum(1 for x in _res_read() if x["until"] > now_t)
+
+
+def reservations_active_ids(now_t=None):
+    """Active unexpired reservation IDs (up to 32) so Phase 2C anti-herd leases never double-count target admit holds."""
+    now_t = now() if now_t is None else now_t
+    out = []
+    for x in _res_read():
+        if x["until"] > now_t:
+            rid = x.get("id")
+            if isinstance(rid, str) and rid.strip():
+                out.append(rid.strip())
+                if len(out) >= 32:
+                    break
+    return out
 
 
 def _res_locked(fn):

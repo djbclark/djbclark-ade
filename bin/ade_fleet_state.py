@@ -866,6 +866,7 @@ def build_lease_record(
     created_at_ms: int | None = None,
     spawned_at_ms: int | None = None,
     agent_id: str | None = None,
+    admit_reservation_id: str | None = None,
     ttl_ms: int = LEASE_TTL_MS,
 ) -> dict[str, Any]:
     """Build and validate a canonical two-phase anti-herd lease payload."""
@@ -880,7 +881,7 @@ def build_lease_record(
     t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     created = t_ms if created_at_ms is None else int(created_at_ms)
     expires = t_ms if phase == "released" else t_ms + max(1_000, int(ttl_ms))
-    return {
+    rec: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "lease_id": lease_id,
         "host": host,
@@ -892,6 +893,9 @@ def build_lease_record(
         "agent_id": str(agent_id) if isinstance(agent_id, str) and agent_id.strip() else None,
         "expires_at_ms": expires,
     }
+    if isinstance(admit_reservation_id, str) and admit_reservation_id.strip():
+        rec["admit_reservation_id"] = admit_reservation_id.strip()
+    return rec
 
 
 def lease_counts_against_host(
@@ -919,6 +923,11 @@ def lease_counts_against_host(
     t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if t_ms > int(exp):
         return False
+    if phase == "launching" and isinstance(beacon, dict):
+        admit_rid = lease.get("admit_reservation_id")
+        res_ids = beacon.get("reserved_reservation_ids")
+        if isinstance(admit_rid, str) and admit_rid and isinstance(res_ids, list) and admit_rid in res_ids:
+            return False
     if phase == "spawned" and isinstance(beacon, dict):
         aid = lease.get("agent_id")
         running_ids = beacon.get("running_agent_ids")
@@ -1038,6 +1047,7 @@ class ActiveLaunchLease:
         self._thread: threading.Thread | None = None
         self._terminal = False
         self._active = False
+        self._admit_reservation_id: str | None = None
 
     def _valid_hosts(self) -> bool:
         return (
@@ -1067,6 +1077,7 @@ class ActiveLaunchLease:
                 created_at_ms=self._created_at_ms,
                 spawned_at_ms=spawned_at_ms,
                 agent_id=agent_id,
+                admit_reservation_id=self._admit_reservation_id if phase == "launching" else None,
                 ttl_ms=self.ttl_ms,
             )
             res, err = self._client.publish_lease(
@@ -1108,6 +1119,16 @@ class ActiveLaunchLease:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=0.5)
         self._thread = None
+
+    def bind_admit_reservation(self, admit_reservation_id: str | None) -> bool:
+        """Attach target `load-watch admit` reservation ID onto an active `launching` lease so beacons never double-count it."""
+        if not isinstance(admit_reservation_id, str) or not admit_reservation_id.strip():
+            return False
+        with self._lock:
+            if self._terminal or not self._active:
+                return False
+            self._admit_reservation_id = admit_reservation_id.strip()
+            return self._publish("launching")
 
     def mark_spawned(self, agent_id: str, *, spawned_at_ms: int | None = None) -> bool:
         """Transition lease to `spawned` (retained until beacon census deduplicates or TTL expires)."""
